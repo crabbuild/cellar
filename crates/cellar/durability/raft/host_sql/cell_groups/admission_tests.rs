@@ -778,3 +778,57 @@ async fn equal_size_claims_queue_in_order_and_cancel_without_losing_credit() -> 
     }
     f.close().await
 }
+
+#[tokio::test]
+async fn capture_growth_charges_both_banks_or_refunds_the_node() -> anyhow::Result<()> {
+    let f = Fixture::new(4, 3).await?;
+    let group = group(6)?;
+    let charge = CaptureCharge {
+        queued: 8,
+        full: 56,
+    };
+    let (lease, mut bytes) = f
+        .admission
+        .reserve(&cell(group, "a")?, group, charge.queued)?;
+    let held = f.admission.reserve_read(group, 16)?;
+    assert!(matches!(
+        Bytes::grow_capture(&mut bytes, charge),
+        Err(ExecutionError::Refused(CommandFailure::Overloaded))
+    ));
+    assert_eq!(f.admission.usage()?, (1, 24, 2));
+    drop(held);
+    let shared = bytes.clone();
+    assert!(matches!(
+        Bytes::grow_capture(&mut bytes, charge),
+        Err(ExecutionError::Invalid(_))
+    ));
+    drop(shared);
+    Bytes::grow_capture(&mut bytes, charge)?;
+    assert_eq!(f.admission.usage()?, (1, 56, 1));
+    assert!(f.admission.reserve_read(group, 9).is_err());
+    Bytes::shrink(&mut bytes, 4)?;
+    assert_eq!(f.admission.usage()?, (1, 4, 1));
+    drop((lease, bytes));
+    f.close().await
+}
+
+#[tokio::test]
+async fn capture_growth_cannot_overdraw_the_node_or_leak_on_cancellation() -> anyhow::Result<()> {
+    let f = Fixture::new(4, 3).await?;
+    let local = group(6)?;
+    let held = f.admission.reserve_read(group(7)?, 64)?;
+    let other = f.admission.reserve_read(group(8)?, 16)?;
+    let (lease, mut bytes) = f.admission.reserve(&cell(local, "a")?, local, 8)?;
+    let charge = CaptureCharge {
+        queued: 8,
+        full: 56,
+    };
+    assert!(matches!(
+        Bytes::grow_capture(&mut bytes, charge),
+        Err(ExecutionError::Refused(CommandFailure::Overloaded))
+    ));
+    assert_eq!(f.admission.usage()?, (1, 88, 3));
+    drop((lease, bytes, held, other));
+    assert_eq!(f.admission.usage()?, (0, 0, 0));
+    f.close().await
+}

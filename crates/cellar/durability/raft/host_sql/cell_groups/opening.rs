@@ -7,6 +7,7 @@ use super::*;
 use std::task::{Context, Poll, Waker};
 
 struct CommandStart {
+    growth: Option<admission::CaptureCharge>,
     stage: Capture,
     authority: Option<CellExecutionAuthority>,
     activation: Option<RpcActivation>,
@@ -92,6 +93,7 @@ pub(super) struct Opening {
     starting: Starting,
     reply: oneshot::Sender<SqlReply>,
     timer: crate::raft::performance::Timer,
+    opening_timer: crate::raft::performance::Timer,
     waker: Waker,
     _slot: super::cleanup::Reservation,
 }
@@ -100,6 +102,7 @@ impl Opening {
     pub(super) fn close(mut self, closure: rpc::Closure) -> Result<(), ExecutionError> {
         let joined = self.task.close(&self.waker);
         let retired = self.starting.close_activation();
+        self.opening_timer.finish(false);
         self.timer.finish(false);
         closure.complete(self.reply);
         joined.and(retired)
@@ -164,6 +167,7 @@ impl Cells {
                         None
                     };
                     let Stage {
+                        growth,
                         options,
                         authority,
                         attempt,
@@ -183,6 +187,7 @@ impl Cells {
                     Ok(Start::Opening(Box::new((
                         options,
                         Starting::Command(Box::new(CommandStart {
+                            growth,
                             stage: capture,
                             authority: Some(authority),
                             activation,
@@ -243,6 +248,9 @@ impl Cells {
                     Starting::Enrollment(_) => task,
                 };
                 self.opening.push_back(Opening {
+                    opening_timer: self
+                        .performance
+                        .timer(crate::raft::performance::Operation::SqlPrivateOpen),
                     task,
                     cell,
                     starting,
@@ -333,17 +341,30 @@ impl Cells {
                 frame
                     .task
                     .poll_with(&mut cx, admission, |root| match &mut frame.starting {
-                        Starting::Command(command) => command
-                            .stage
-                            .options
-                            .clone()
-                            .open(
-                                root,
-                                command.authority.take().ok_or_else(unavailable)?,
-                                self.root_apply_limits,
-                            )
-                            .map(Box::new)
-                            .map(Opened::Command),
+                        Starting::Command(command) => {
+                            // The physical lane has prepared its separately charged
+                            // workspace. Refuse without entering application code
+                            // if either byte bank cannot fund the entire capture.
+                            if let Some(charge) = command.growth.take() {
+                                let timer = self
+                                    .performance
+                                    .timer(crate::raft::performance::Operation::SqlCaptureGrowth);
+                                let result = Bytes::grow_capture(&mut command.stage.bytes, charge);
+                                timer.finish(result.is_ok());
+                                result?;
+                            }
+                            command
+                                .stage
+                                .options
+                                .clone()
+                                .open(
+                                    root,
+                                    command.authority.take().ok_or_else(unavailable)?,
+                                    self.root_apply_limits,
+                                )
+                                .map(Box::new)
+                                .map(Opened::Command)
+                        }
                         Starting::Enrollment(enrollment) => enrollment
                             .options
                             .clone()
@@ -366,6 +387,7 @@ impl Cells {
                 }
                 Poll::Ready(result) => result,
             };
+            frame.opening_timer.finish(opened.is_ok());
             if matches!(frame.starting, Starting::Command(_))
                 && matches!(
                     opened,
@@ -377,8 +399,18 @@ impl Cells {
             }
             let success = match opened {
                 Err(error) => {
+                    let command = matches!(&frame.starting, Starting::Command(command)
+                        if command.activation.is_none() && matches!(&command.stage.callback,
+                            Callback::Registered { admission: CommandAdmission::Public, commits: None, .. }));
                     let retired = frame.starting.close_activation();
-                    let _ = frame.reply.send(retired.and(Err(error)));
+                    // The worker joined workspace cleanup, and no callback or
+                    // proposal entered. A lost delivery still remains uncertain.
+                    let result = if command {
+                        Ok(CellSqlOutcome::FailedBeforeCheckpoint(error))
+                    } else {
+                        Err(error)
+                    };
+                    let _ = frame.reply.send(retired.and(result));
                     false
                 }
                 Ok(Opened::Command(executor)) => {

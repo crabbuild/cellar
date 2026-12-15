@@ -15,6 +15,32 @@ from raft_topology import local_placement, members, verify_topology, verify_reso
 from raft_groups import profile_layout
 
 
+def audit_recovery(root):
+    """Check the post-failure evidence independently of the qualification verdict."""
+    root = Path(root)
+    report = read_json(root / 'report.json')
+    profile = validate_profile(report['profile'])
+    require(report['profile_sha256'] == input_digest(profile) and report.get('reconciliation_phase')
+            and report['completed'] is False and report['traffic_objectives_met'] is False,
+            'expected a failed diagnostic run')
+    layout = profile_layout(profile)
+    recovery, resolutions = recovery_evidence(root, report)
+    require(recovery == report.get('recovery') and resolutions, 'diagnostic receipts differ')
+    history = reconcile(root / 'operations.jsonl', resolutions=resolutions)
+    reads = read_json(root / 'recovery-reads.json')
+    require(len(resolutions) == report['replayed_commands'] == history['recovered_commands']
+            == len(reads) == report['recovery_reads'], 'incomplete receipt audit')
+    for result, read in zip(resolutions, reads):
+        cell, expected, reply = result['cell'], result['response'], read['response']
+        verify_reply(reply, cell, layout)
+        require(cell == read['cell'] and reply['served_by'] == layout.members(cell, profile['topology']['nodes'])[1]
+                and reply['state'] == expected['state'] and reply['index'] >= expected['index']
+                and all(reply[k] == expected[k] for k in ('cell', 'group', 'group_incarnation', 'incarnation')),
+                'post-recovery read differs from receipt')
+    return {'traffic_objectives_met': False, 'confirmed_receipts': len(resolutions),
+            'verified_follower_reads': len(reads)}
+
+
 def analyze(root):
     root = Path(root)
     report = read_json(root / 'report.json')
@@ -97,4 +123,6 @@ def analyze(root):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('run_directory', type=Path)
-    print(json.dumps(analyze(parser.parse_args().run_directory), indent=2))
+    parser.add_argument('--recovery-only', action='store_true', help='verify a failed diagnostic receipt audit')
+    args = parser.parse_args()
+    print(json.dumps((audit_recovery if args.recovery_only else analyze)(args.run_directory), indent=2))

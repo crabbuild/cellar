@@ -114,6 +114,40 @@ class Recovery(unittest.TestCase):
                     self.assertFalse(state[0]['blocked'])
                     self.assertEqual(state[0]['next_sequence'], 3)
 
+    def test_quorum_audit_preserves_failed_phase_and_checks_duplicate_receipt(self):
+        for phase in ('warmup', 'measurement'):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                report, events, response, _ = fixture(root)
+                report.update(scenario='healthy', completed=False, reconciliation_phase=phase)
+                report['profile'].update(durability='quorum', cell_schedule='balanced')
+                report['profile']['timing'][phase + '_seconds'] = 20
+                if phase == 'warmup':
+                    report['warmup'] = report.pop('measurement')
+                for event in events[2:]:
+                    event['phase'] = phase
+                    event['id'] = event['id'].replace('measurement', phase)
+                response['durability'] = events[1]['response']['durability'] = 'quorum'
+                write_events(root / 'operations.jsonl', events)
+                original = (root / 'operations.jsonl').read_bytes()
+                calls = []
+                def send(cell, kind, body, headers):
+                    calls.append(headers)
+                    return 200, copy.deepcopy(response)
+                result, resolutions = recover(root, report, send)
+                self.assertEqual(calls, [{key: events[2][key] for key in ('command_id', 'retry_until_ms')}] * 2)
+                self.assertEqual(result['resolved_commands'], 1)
+                self.assertEqual(history(root, report, resolutions)['recovered_commands'], 1)
+                self.assertEqual((root / 'operations.jsonl').read_bytes(), original)
+                self.assertEqual(report[phase]['ambiguous'], 1)
+                with self.assertRaisesRegex(ValueError, 'diagnostic recovery'):
+                    recovery_evidence(root, {**report, 'completed': True})
+                entries = [json.loads(line) for line in (root / 'recovery.jsonl').read_text().splitlines()]
+                entries[-1]['response']['group_incarnation'] = 'other'
+                write_events(root / 'recovery.jsonl', entries)
+                with self.assertRaisesRegex(ValueError, 'scope differs'):
+                    recovery_evidence(root, report)
+
     def test_no_op_still_requires_one_stable_receipt(self):
         for adapter in ('raft', 'bucket'):
             with self.subTest(adapter=adapter), tempfile.TemporaryDirectory() as directory:

@@ -743,7 +743,12 @@ impl CellCommandInvocation {
         credit: Option<SqlStageCredit>,
     ) -> Result<CellCommandPreparation, CellDispatchError> {
         let authority = runtime
-            .independent_cell_authority(attempt.route().history, self.cell.clone())
+            .log()
+            .performance()
+            .measure(
+                crate::raft::performance::Operation::CellCommandAuthority,
+                runtime.independent_cell_authority(attempt.route().history, self.cell.clone()),
+            )
             .await
             .map_err(CellDispatchError::runtime)?;
         if authority.route() != attempt.route() {
@@ -894,13 +899,21 @@ impl CellCommandInvocation {
             )
             .await
         } else {
+            // Budget for observed in-flight settlement before entering private
+            // SQL. This only shortens speculative work. The invocation and
+            // receipt keep the caller's original deadline and retry identity.
+            let latest = attempt.deadline_ms().saturating_sub(
+                runtime
+                    .settle_bound_ms(&attempt.route().history)
+                    .unwrap_or_default(),
+            );
             sql.stage_registered_owned(
                 options,
                 authority,
                 command,
                 self.dispatcher.class.clone(),
                 self.request.input.clone(),
-                CellSqlStageMode::InvokeBefore(attempt.deadline_ms()).entry(credit),
+                CellSqlStageMode::InvokeBefore(latest).entry(credit),
             )
             .await
         };

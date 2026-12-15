@@ -386,6 +386,8 @@ def main():
     parser.add_argument('--context', default='colima-cellar-multi-raft')
     parser.add_argument('--port-base', type=port_base, default=20000)
     parser.add_argument('--isolated-storage', action='store_true', help='require three pre-mounted guest filesystems')
+    parser.add_argument('--reconcile-ambiguous', action='store_true',
+                        help='audit original IDs after a failed short Quorum phase, preserving the failure')
     parser.add_argument('--capacity-only', action='store_true')
     parser.add_argument('--observe-log-reclamation', action='store_true', help='retain engine file censuses and a ten-second quiet drain')
     args = parser.parse_args()
@@ -401,6 +403,13 @@ def main():
     require(args.port_base <= 65535 - profile['topology']['nodes'], 'port base cannot cover all nodes')
     check_capacity(profile)
     check_arrivals(profile)
+    if args.reconcile_ambiguous:
+        require(args.scenario == 'healthy' and not profile.get('sustained')
+                and profile.get('cell_schedule') == 'balanced' and profile['durability'] == 'quorum'
+                and profile['read_consistency'] == 'at-least'
+                and sum(math.ceil(profile['arrival']['rate_per_second'] * profile['timing'][key])
+                        for key in ('measurement_seconds', 'warmup_seconds')) <= 160000,
+                'diagnostic recovery requires a short balanced healthy Quorum profile')
     require(not profile.get('sustained') or args.scenario == 'healthy', 'sustained profile requires healthy scenario')
     require(profile['timing']['soak_seconds'] == 0, 'soak requires fault scheduling and bounded offline history checking')
     require(args.context.startswith('colima-cellar-multi-raft'), 'use the separate Cellar Colima profile')
@@ -725,6 +734,31 @@ def run(args, profile, build, docker, cpus, memory):
                 if fault and phase == 'measurement':
                     fault.finish()
                 boundary(phase, 'after')
+                if getattr(args, 'reconcile_ambiguous', False) and report[phase]['ambiguous']:
+                    # Stop issuing traffic. Audit exact duplicate commands in a
+                    # separate journal, and never resume or credit this phase.
+                    report['traffic_objectives_met'] = False
+                    report['reconciliation_phase'] = phase
+                    save()
+                    report['recovery'], resolutions = recover_commands(root, report, send)
+                    history = reconcile(root / 'operations.jsonl', resolutions=resolutions)
+                    report['replayed_commands'] = history['recovered_commands']
+                    save()
+                    confirmations = []
+                    for result in resolutions:
+                        cell = result['cell']
+                        expected = result['response']
+                        code, reply = send(cell, 'query', {'consistency': 'at-least'},
+                                           {'min_version': expected['version_token']})
+                        require(code == 200 and reply['state'] == expected['state']
+                                and reply['served_by'] == layout.members(cell, node_count)[1]
+                                and reply['index'] >= expected['index']
+                                and all(reply[k] == expected[k] for k in ('cell', 'group', 'group_incarnation', 'incarnation')),
+                                'recovered receipt differs from follower')
+                        confirmations.append({'cell': cell, 'response': reply})
+                    (root / 'recovery-reads.json').write_text(json.dumps(confirmations) + '\n')
+                    report['recovery_reads'] = len(confirmations)
+                    raise ValueError('ambiguous traffic failed despite subsequent receipt reconciliation')
                 if not (args.scenario == 's3-recovery' and phase == 'measurement'):
                     require(not report[phase]['ambiguous'] and not report[phase]['blocked_cells'], 'ambiguous history requires reconciliation before continuing')
         resolutions = []

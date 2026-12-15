@@ -105,9 +105,14 @@ pub(crate) enum Operation {
     CellRootSettleAppendWait,
     ObjectList,
     ObjectDelete,
+    SqlCreditWait,
+    CellCommandAuthority,
+    SqlPrivateOpen,
+    SqlWriterWait,
+    SqlCaptureGrowth,
 }
 
-const OPERATIONS: [Operation; 68] = [
+const OPERATIONS: [Operation; 73] = [
     Operation::EngineQueue,
     Operation::EngineFileSync,
     Operation::EngineDirectorySync,
@@ -176,6 +181,11 @@ const OPERATIONS: [Operation; 68] = [
     Operation::CellRootSettleAppendWait,
     Operation::ObjectList,
     Operation::ObjectDelete,
+    Operation::SqlCreditWait,
+    Operation::CellCommandAuthority,
+    Operation::SqlPrivateOpen,
+    Operation::SqlWriterWait,
+    Operation::SqlCaptureGrowth,
 ];
 
 impl Operation {
@@ -248,6 +258,11 @@ impl Operation {
             Self::CellRootSettle => "cell_root_settle",
             Self::ObjectList => "object_list",
             Self::ObjectDelete => "object_delete",
+            Self::SqlCreditWait => "sql_credit_wait",
+            Self::CellCommandAuthority => "cell_command_authority",
+            Self::SqlPrivateOpen => "sql_private_open",
+            Self::SqlWriterWait => "sql_writer_wait",
+            Self::SqlCaptureGrowth => "sql_capture_growth",
             Self::CellRootSettleAppendWait => "cell_root_settle_append_wait",
         }
     }

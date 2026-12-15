@@ -30,8 +30,24 @@ def read_events(path):
         return [json.loads(line) for line in stream]
 
 
+def diagnostic_phase(report):
+    """Only a stopped short Quorum trial can opt into an identity audit."""
+    phase = report.get('reconciliation_phase')
+    if phase is None:
+        return None
+    profile = report['profile']
+    require(report['scenario'] == 'healthy' and report.get('adapter', 'raft') == 'raft'
+            and report.get('completed') is False and not profile.get('sustained')
+            and profile['durability'] == 'quorum' and profile.get('cell_schedule') == 'balanced'
+            and phase in ('warmup', 'measurement') and phase in report
+            and (phase == 'measurement' or 'measurement' not in report),
+            'invalid diagnostic recovery phase')
+    return phase
+
+
 def inspect_history(events, report):
     """Validate request identity and quarantine before any recovery mutation."""
+    phase = diagnostic_phase(report) or 'measurement'
     seeds, states, pending, busy, blocked, seen, ambiguous = {}, {}, {}, set(), set(), set(), {}
     for order, event in enumerate(events, 1):
         require(type(event['order']) is int and event['order'] == order, 'original ledger order changed')
@@ -68,7 +84,7 @@ def inspect_history(events, report):
                     and not event.get('violation'), 'recovery completion identity or violation')
             busy.remove(cell)
             if event['outcome'] == 'ambiguous':
-                require(event['operation'] == 'command' and event['phase'] == invocation['phase'] == 'measurement'
+                require(event['operation'] == 'command' and event['phase'] == invocation['phase'] == phase
                         and event['status'] != 200, 'unsupported ambiguous operation')
                 deadline = invocation['retry_until_ms']
                 require(type(deadline) is int and deadline > 0, 'invalid original retry deadline')
@@ -90,7 +106,7 @@ def inspect_history(events, report):
             raise ValueError('unknown original recovery event')
     require(not seeds and not pending and not busy, 'original workload has unfinished requests')
     require(ambiguous, 'recovery scenario observed no ambiguous commands')
-    declared = report['measurement']
+    declared = report[phase]
     require(isinstance(declared['blocked_cells'], list) and all(type(cell) is int for cell in declared['blocked_cells'])
             and len(declared['blocked_cells']) == len(blocked) and set(declared['blocked_cells']) == blocked
             and type(declared['ambiguous']) is int and declared['ambiguous'] == len(ambiguous), 'recorded ambiguity/quarantine differs')
@@ -102,6 +118,15 @@ def ambiguous_commands(events, report):
 
 
 def recovery_window(root, report):
+    phase_name = diagnostic_phase(report)
+    if phase_name:
+        phase = report[phase_name]
+        start, duration = phase['started_monotonic_seconds'], phase['elapsed_seconds']
+        require(number(start) and number(duration) and duration >= report['profile']['timing'][phase_name + '_seconds'],
+                'incomplete traffic before diagnostic recovery')
+        # A diagnostic can never repair the scored window. Every send must
+        # also respect its own original retry_until_ms, including journal time.
+        return start + duration, start + duration + report['profile']['timing']['retry_window_ms'] / 1000
     require(report['scenario'] in ('s3-recovery', 's3-fenced-recovery'), 'undeclared command recovery')
     phase = report['measurement']
     require(number(phase['started_monotonic_seconds']) and number(phase['elapsed_seconds'])
@@ -121,6 +146,7 @@ def check_reply(reply, command, report):
             and reply['durability'] == report['profile']['durability'], 'recovered command result or durability differs')
     if report.get('adapter', 'raft') == 'raft':
         require(reply['group'] == before['group'] and reply['incarnation'] == before['incarnation']
+                and reply['cell'] == before['cell'] and reply['group_incarnation'] == before['group_incarnation']
                 and type(reply['index']) is int and reply['index'] > before['index']
                 and type(reply['term']) is int and reply['term'] >= before['term']
                 and isinstance(reply['version_token'], str) and bool(reply['version_token']), 'recovered Raft position or scope differs')
@@ -143,7 +169,7 @@ def stable_receipt(reply, report):
 def recovery_evidence(root, report):
     """Return verified logical completions *after* the measured operation log."""
     root = Path(root)
-    if report['scenario'] not in ('s3-recovery', 's3-fenced-recovery'):
+    if not diagnostic_phase(report) and report['scenario'] not in ('s3-recovery', 's3-fenced-recovery'):
         require(not (root / 'recovery.jsonl').exists(), 'undeclared recovery ledger')
         return None, []
     operations = read_events(root / 'operations.jsonl')

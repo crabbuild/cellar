@@ -31,6 +31,7 @@ pub(super) enum Callback {
 }
 
 pub(super) struct Stage {
+    pub growth: Option<admission::CaptureCharge>,
     pub options: CellSqlOptions,
     pub authority: CellExecutionAuthority,
     pub attempt: CommandAttempt,
@@ -239,6 +240,14 @@ impl Cells {
                     // The public waiter can expire while unrelated physical
                     // work holds this worker. Keep the original admission
                     // fence through dequeue, before opening a private writer.
+                    Action::Stage(stage) if stage.growth.is_some() && stage.mode.expired(now) => {
+                        // No application or producer has entered. Preserve any
+                        // uncertainty from attempts before this SQL invocation.
+                        timer.finish(false);
+                        let _ =
+                            reply.send(Ok(CellSqlOutcome::FailedBeforeCheckpoint(overloaded())));
+                        return;
+                    }
                     Action::Stage(stage) if stage.mode.expired(now) => Err(
                         crate::raft::execution::authority_failure(RuntimeError::DeadlineExceeded),
                     ),

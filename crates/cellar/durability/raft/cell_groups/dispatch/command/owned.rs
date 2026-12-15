@@ -604,8 +604,13 @@ impl CellCommandInvocation {
                         .map_err(CellDispatchError::execution)?;
                     let wake = self.estimate_wake(runtime, &group);
                     if let Some(wait) = &self.capacity_wait {
-                        credit = self
-                            .wait_for_capacity(wait, attempt, roster, progress, wake)
+                        credit = runtime
+                            .log()
+                            .performance()
+                            .measure(
+                                crate::raft::performance::Operation::SqlCreditWait,
+                                self.wait_for_capacity(wait, attempt, roster, progress, wake),
+                            )
                             .await?;
                     } else {
                         let timer = self
@@ -613,11 +618,16 @@ impl CellCommandInvocation {
                             .domain
                             .sleep_until(wake)
                             .map_err(|_| closed())?;
+                        let waiting = runtime
+                            .log()
+                            .performance()
+                            .timer(crate::raft::performance::Operation::SqlWriterWait);
                         crate::asyncrt::select! {
                             result = progress.changed() => result.map_err(|_| closed())?,
                             result = writers.changed() => result.map_err(|_| closed())?,
                             _ = timer => (),
                         }
+                        waiting.finish(true);
                     }
                     waited = true;
                 }

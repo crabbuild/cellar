@@ -145,7 +145,33 @@ pub(super) struct Bytes {
     _group: Permit,
 }
 
+/// Queue and physical workspace preparation hold only the request and
+/// result allowance. The full capture must fit before the executor opens.
+#[derive(Clone, Copy)]
+pub(super) struct CaptureCharge {
+    pub queued: usize,
+    pub full: usize,
+}
+
 impl Bytes {
+    pub(super) fn grow_capture(
+        bytes: &mut Arc<Self>,
+        charge: CaptureCharge,
+    ) -> Result<(), ExecutionError> {
+        let unique =
+            Arc::get_mut(bytes).ok_or(ExecutionError::Invalid("shared capture admission"))?;
+        if !unique._node.grow_to(charge.full) {
+            return Err(overloaded());
+        }
+        if !unique._group.grow_to(charge.full) {
+            if !unique._node.shrink_to(charge.queued) {
+                return Err(ExecutionError::Invalid("SQL capture rollback"));
+            }
+            return Err(overloaded());
+        }
+        Ok(())
+    }
+
     /// Only a joined, uniquely owned immutable result may refund operation
     /// items. Shared physical owners keep both banks active; all bytes and the
     /// SQL pool lease remain charged in the original allocation until drop.

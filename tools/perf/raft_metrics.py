@@ -199,7 +199,14 @@ ROOT_SETTLE_COUNTERS = RETAINED_COUNTERS[:WRITER_COUNTER_OFFSET] + (
     'sql_invocation_writer_parks',
     'sql_invocation_writer_resumes',
 ) + RETAINED_COUNTERS[WRITER_COUNTER_OFFSET:]
-OPERATIONS = ROOT_SETTLE_OPERATIONS + ('object_list', 'object_delete')
+OBJECT_OPERATIONS = ROOT_SETTLE_OPERATIONS + ('object_list', 'object_delete')
+OPERATIONS = OBJECT_OPERATIONS + (
+    'sql_credit_wait',
+    'cell_command_authority',
+    'sql_private_open',
+    'sql_writer_wait',
+    'sql_capture_growth',
+)
 REQUEST_COUNTERS = ROOT_SETTLE_COUNTERS + (
     'object_head_requests', 'object_not_found', 'object_precondition_failures', 'object_list_entries',
 )
@@ -274,7 +281,8 @@ SCHEMAS = ((LEGACY_OPERATIONS, LEGACY_COUNTERS, LEGACY_BOUNDS),
            (APPLY_PHASE_OPERATIONS, RETAINED_COUNTERS, BOUNDS),
            (APPLY_PHASE_OPERATIONS, ROOT_SETTLE_COUNTERS, BOUNDS),
            (ROOT_SETTLE_OPERATIONS, ROOT_SETTLE_COUNTERS, BOUNDS),
-           (OPERATIONS, REQUEST_COUNTERS, BOUNDS),
+           (OBJECT_OPERATIONS, REQUEST_COUNTERS, BOUNDS),
+           (OBJECT_OPERATIONS, COUNTERS, BOUNDS),
            (OPERATIONS, COUNTERS, BOUNDS))
 FIELDS = ('started', 'succeeded', 'failed', 'abandoned', 'timing_unavailable', 'count', 'sum_us')
 

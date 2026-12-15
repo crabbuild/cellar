@@ -363,8 +363,8 @@ pub(crate) struct CellSqlStageFailure {
     pub before_enqueue: bool,
     /// The SQL worker proved this RPC was refused before application entry.
     pub refused_before_rpc_entry: bool,
-    /// The SQL worker proved this RPC's callback failed before it staged any
-    /// root checkpoint, so the attempt's private writes all rolled back.
+    /// The worker proved private opening failed before application entry or
+    /// the callback rolled back before staging any root checkpoint.
     pub failed_before_checkpoint: bool,
     /// The writer lease refused before enqueue or application callback entry.
     pub writer_busy: bool,
@@ -401,7 +401,7 @@ pub enum CellSqlOutcome {
     Receipt(Box<CellSqlReceipt>),
     /// A received overload before starting the application RPC.
     OverloadedBeforeRpcEntry,
-    /// A received callback failure before any staged root checkpoint.
+    /// A received pre-entry refusal or rollback before any staged root checkpoint.
     FailedBeforeCheckpoint(ExecutionError),
     Submitted,
     Reconciled(CellSqlReconciliation),
@@ -1175,17 +1175,27 @@ impl CellGroupSqlPool {
             worker::Callback::Verification(_) | worker::Callback::ReceiptSettlement(_) => 0,
             worker::Callback::Registered { input, .. } => input.len(),
         };
-        // Bound simultaneous encoded capture, entry, preview verification and
-        // result buffers before queueing or opening SQLite. Disk/workspace
-        // reservation is separately enforced by the chosen image owner.
-        let bytes = limits
+        let queued = input_bytes
+            .checked_add(limits.max_result_bytes)
+            .and_then(|n| n.checked_add(4096))
+            .ok_or_else(|| self.stage_failure(overloaded(), true))?;
+        let full = limits
             .envelope
             .max_payload_bytes
             .checked_mul(4)
-            .and_then(|n| n.checked_add(input_bytes))
-            .and_then(|n| n.checked_add(limits.max_result_bytes))
-            .and_then(|n| n.checked_add(4096))
+            .and_then(|n| n.checked_add(queued))
             .ok_or_else(|| self.stage_failure(overloaded(), true))?;
+        // Only a public, single-stage invocation can defer capture credit.
+        // RPC continuations and maintenance keep their joined reservations.
+        let incremental = matches!(mode, CellSqlStageMode::InvokeBefore(_))
+            && matches!(&callback, worker::Callback::Registered {
+                admission: CommandAdmission::Public, commits: None, class, ..
+            } if !class.is_cell_rpc(&attempt.request.operation));
+        if full > self.inner.admission.limits().group_bytes {
+            return Err(self.stage_failure(overloaded(), true));
+        }
+        let growth = incremental.then_some(admission::CaptureCharge { queued, full });
+        let bytes = if incremental { queued } else { full };
         let cell = authority.cell().version.history.clone();
         let group = authority.route().history;
         let (lease, bytes) = if let (
@@ -1261,6 +1271,7 @@ impl CellGroupSqlPool {
         Ok((
             cell,
             worker::Action::Stage(Box::new(worker::Stage {
+                growth,
                 options,
                 authority,
                 attempt,
