@@ -161,6 +161,11 @@ impl Producer {
     }
 }
 
+// A worker prepares one rooted workspace at a time. Keep one successor
+// ready to feed that lane, without using all pending-cell slots to queue
+// speculative work whose deadline can expire behind physical cleanup.
+const MAX_SPECULATIVE_OPENINGS: usize = 2;
+
 pub(in crate::raft::host_sql) struct Cells {
     opening: VecDeque<opening::Opening>,
     workspace_lane: Arc<tokio::sync::Semaphore>,
@@ -237,13 +242,21 @@ impl Cells {
             Ok(now) if !stopped.load(Ordering::Acquire) => {
                 queued.finish(true);
                 match action {
-                    // The public waiter can expire while unrelated physical
-                    // work holds this worker. Keep the original admission
-                    // fence through dequeue, before opening a private writer.
-                    Action::Stage(stage) if stage.growth.is_some() && stage.mode.expired(now) => {
-                        // No application or producer has entered. Preserve any
-                        // uncertainty from attempts before this SQL invocation.
+                    // Only incremental public commands can be shed here. RPC
+                    // continuations, enrollment and apply keep their own bounds.
+                    Action::Stage(stage)
+                        if stage.growth.is_some()
+                            && (stage.mode.expired(now)
+                                || (matches!(&stage.options, CellSqlOptions::Extents(_))
+                                    && self.opening.len() >= MAX_SPECULATIVE_OPENINGS)) =>
+                    {
+                        performance.increment(
+                            crate::raft::performance::Counter::SqlPrivateOpenRefusals,
+                            1,
+                        );
                         timer.finish(false);
+                        // No callback or proposal entered. Preserve uncertainty
+                        // from attempts preceding this invocation.
                         let _ =
                             reply.send(Ok(CellSqlOutcome::FailedBeforeCheckpoint(overloaded())));
                         return;
