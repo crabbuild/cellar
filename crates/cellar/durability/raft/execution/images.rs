@@ -625,9 +625,7 @@ impl Images {
     pub fn retire(&self, preview: &Preview) -> anyhow::Result<()> {
         match (self, preview) {
             (Self::Materialized(store), Preview::Materialized(pin)) => Ok(store.retire(pin.id())?),
-            (Self::Extents { store, .. }, Preview::Rooted(root)) => {
-                Ok(store.retire_root(root.reference())?)
-            }
+            (Self::Extents { store, .. }, Preview::Rooted(root)) => Ok(store.retire_preview(root)?),
             _ => anyhow::bail!("preview storage kind differs"),
         }
     }

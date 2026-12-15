@@ -237,7 +237,61 @@ impl Cells {
         match start {
             Ok(Start::Opening(starting)) => {
                 let (options, starting) = *starting;
-                let task = SqlOpening::new(&options, &cell, domain, self.workspace_lane.clone());
+                if let (Starting::Command(command), CellSqlOptions::Extents(root)) =
+                    (&starting, &options)
+                {
+                    if command.growth.is_some()
+                        && self.warm.as_ref().is_some_and(|writer| {
+                            command.authority.as_ref().is_some_and(|authority| {
+                                writer.matches(
+                                    authority,
+                                    &root.images,
+                                    root.application_digest,
+                                    &root.sqlite_vfs,
+                                )
+                            })
+                        })
+                    {
+                        let Starting::Command(command) = starting else {
+                            unreachable!()
+                        };
+                        let mut command = *command;
+                        let reuse = self
+                            .performance
+                            .timer(crate::raft::performance::Operation::SqlWorkspaceReuse);
+                        let opened = (|| {
+                            let charge = command.growth.take().ok_or_else(unavailable)?;
+                            let growth = self
+                                .performance
+                                .timer(crate::raft::performance::Operation::SqlCaptureGrowth);
+                            let result = Bytes::grow_capture(&mut command.stage.bytes, charge);
+                            growth.finish(result.is_ok());
+                            result?;
+                            let authority = command.authority.take().ok_or_else(unavailable)?;
+                            self.warm.take().ok_or_else(unavailable)?.resume(authority)
+                        })();
+                        reuse.finish(opened.is_ok());
+                        let success = match opened {
+                            Ok(executor) => self.capture_stage(
+                                cell,
+                                command.stage,
+                                reply,
+                                executor,
+                                domain,
+                                now,
+                            ),
+                            Err(error) => {
+                                let _ =
+                                    reply.send(Ok(CellSqlOutcome::FailedBeforeCheckpoint(error)));
+                                false
+                            }
+                        };
+                        timer.finish(success);
+                        return;
+                    }
+                }
+                let task = SqlOpening::new(&options, &cell, domain, self.workspace_lane.clone())
+                    .observed(self.performance.clone());
                 let task = match &starting {
                     Starting::Command(command) => match command.stage.mode {
                         CellSqlStageMode::InvokeBefore(deadline) => {
@@ -345,6 +399,7 @@ impl Cells {
                             // The physical lane has prepared its separately charged
                             // workspace. Refuse without entering application code
                             // if either byte bank cannot fund the entire capture.
+                            let reusable = command.growth.is_some() && self.reuse_cell_writers;
                             if let Some(charge) = command.growth.take() {
                                 let timer = self
                                     .performance
@@ -362,7 +417,12 @@ impl Cells {
                                     command.authority.take().ok_or_else(unavailable)?,
                                     self.root_apply_limits,
                                 )
-                                .map(Box::new)
+                                .map(|mut executor| {
+                                    if reusable {
+                                        executor.allow_reuse();
+                                    }
+                                    Box::new(executor)
+                                })
                                 .map(Opened::Command)
                         }
                         Starting::Enrollment(enrollment) => enrollment

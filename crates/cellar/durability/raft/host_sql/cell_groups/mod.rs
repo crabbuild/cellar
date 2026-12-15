@@ -566,12 +566,13 @@ impl CellGroupSqlPool {
     }
 
     pub fn start(log: &ReplicaLog, limits: CellSqlLimits) -> Result<Self, ExecutionError> {
-        Self::start_with_apply_limits(log, limits, None)
+        Self::start_with_apply_limits(log, limits, false, None)
     }
 
     pub(crate) fn start_with_apply_limits(
         log: &ReplicaLog,
         limits: CellSqlLimits,
+        reuse_cell_writers: bool,
         root_apply_limits: Option<cellar_ltx::apply::ApplyLimits>,
     ) -> Result<Self, ExecutionError> {
         limits.validate()?;
@@ -591,6 +592,7 @@ impl CellGroupSqlPool {
             limits.queue_per_worker,
             limits.max_pending_cells,
             log.performance(),
+            reuse_cell_writers,
             root_apply_limits,
         )?;
         let workers = (0..limits.workers)

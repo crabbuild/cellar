@@ -27,6 +27,7 @@ pub(crate) mod test_support;
 use super::cell_groups::*;
 use crate::application::consensus::{RaftCells, RaftClass};
 use crate::raft::hosting::{RaftCellsOperator, VersionKeys};
+use anyhow::Context as _;
 use cellar_logic::cell_group::GroupHistory;
 use std::{path::PathBuf, sync::Arc};
 
@@ -235,9 +236,30 @@ pub(crate) async fn start(
         registration::refresh_routes(&mut prepared, &log, options.managed.is_some())?;
         // Every namespace applier below uses this same node profile. Preview
         // verification must use it too; execution/capture bounds stay separate.
+        if let Some(extents) = options.extents.filter(|e| e.reuse_cell_writers) {
+            // Parking must leave room for a fresh workspace on every worker,
+            // plus the existing current, snapshot, prepare and receive allowance.
+            let owners = limits
+                .sql
+                .workers
+                .checked_mul(2)
+                .context("warm SQL workers")?;
+            let charge =
+                crate::raft::execution::RootPrivateOptions::workspace_bounds(options.execution)?
+                    .reservation()?;
+            let bytes = charge
+                .checked_mul(owners as u64)
+                .and_then(|n| n.checked_add(4 * options.execution.max_image_bytes))
+                .context("warm SQL capacity")?;
+            anyhow::ensure!(
+                extents.inventory.max_workspaces >= owners && extents.inventory.max_bytes >= bytes,
+                "warm SQL capacity must cover active and idle writers"
+            );
+        }
         let sql = CellGroupSqlPool::start_with_apply_limits(
             &log,
             limits.sql,
+            options.extents.is_some_and(|o| o.reuse_cell_writers),
             Some(options.images.apply),
         )?;
         startup.sql = Some(sql.clone());

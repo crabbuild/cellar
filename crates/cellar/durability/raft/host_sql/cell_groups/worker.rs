@@ -168,6 +168,8 @@ const MAX_SPECULATIVE_OPENINGS: usize = 2;
 
 pub(in crate::raft::host_sql) struct Cells {
     opening: VecDeque<opening::Opening>,
+    reuse_cell_writers: bool,
+    warm: Option<Box<crate::raft::execution::WarmCellWriter>>,
     workspace_lane: Arc<tokio::sync::Semaphore>,
     pending: BTreeMap<CellHistory, Pending>,
     suspended: VecDeque<rpc::Suspended>,
@@ -184,10 +186,13 @@ impl Cells {
         activations: Arc<RpcCache>,
         wake: Arc<crate::raft::host_sql::WorkerWake>,
         performance: Arc<crate::raft::performance::Registry>,
+        reuse_cell_writers: bool,
         root_apply_limits: Option<cellar_ltx::apply::ApplyLimits>,
     ) -> Self {
         Self {
             opening: VecDeque::new(),
+            reuse_cell_writers,
+            warm: None,
             workspace_lane: Arc::new(tokio::sync::Semaphore::new(1)),
             pending: BTreeMap::new(),
             suspended: VecDeque::new(),
@@ -250,6 +255,14 @@ impl Cells {
                                 || (matches!(&stage.options, CellSqlOptions::Extents(_))
                                     && self.opening.len() >= MAX_SPECULATIVE_OPENINGS)) =>
                     {
+                        performance.increment(
+                            if stage.mode.expired(now) {
+                                crate::raft::performance::Counter::SqlOpeningExpired
+                            } else {
+                                crate::raft::performance::Counter::SqlOpeningFull
+                            },
+                            1,
+                        );
                         performance.increment(
                             crate::raft::performance::Counter::SqlPrivateOpenRefusals,
                             1,
@@ -553,6 +566,9 @@ impl Cells {
                     result = Err(error);
                 }
             }
+        }
+        if let Some(writer) = self.warm.take() {
+            result = result.and(writer.close());
         }
         let cached = self.activations.close();
         result.and(cached)

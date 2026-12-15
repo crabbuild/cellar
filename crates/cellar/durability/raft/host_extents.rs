@@ -14,6 +14,9 @@ pub use cellar_ltx::internal::{
 /// entire node, including closed roots, incoming data and private workspaces.
 #[derive(Clone, Copy, Debug)]
 pub struct RaftExtentOptions {
+    /// Experimentally retain at most one settled rooted SQLite writer per
+    /// SQL worker. The full workspace reservation remains charged while idle.
+    pub reuse_cell_writers: bool,
     pub inventory: RaftExtentLimits,
     pub cache: RaftExtentCacheLimits,
     pub cache_scratch: ScratchLimits,
@@ -24,6 +27,7 @@ pub struct RaftExtentOptions {
 impl Default for RaftExtentOptions {
     fn default() -> Self {
         Self {
+            reuse_cell_writers: false,
             inventory: RaftExtentLimits::default(),
             cache: RaftExtentCacheLimits::default(),
             cache_scratch: ScratchLimits {

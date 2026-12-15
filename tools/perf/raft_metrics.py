@@ -200,12 +200,20 @@ ROOT_SETTLE_COUNTERS = RETAINED_COUNTERS[:WRITER_COUNTER_OFFSET] + (
     'sql_invocation_writer_resumes',
 ) + RETAINED_COUNTERS[WRITER_COUNTER_OFFSET:]
 OBJECT_OPERATIONS = ROOT_SETTLE_OPERATIONS + ('object_list', 'object_delete')
-OPERATIONS = OBJECT_OPERATIONS + (
+PREPARATION_OPERATIONS = OBJECT_OPERATIONS + (
     'sql_credit_wait',
     'cell_command_authority',
     'sql_private_open',
     'sql_writer_wait',
     'sql_capture_growth',
+)
+OPERATIONS = PREPARATION_OPERATIONS + (
+    'sql_workspace_lane',
+    'sql_workspace_capacity',
+    'sql_workspace_allocate',
+    'sql_executor_open',
+    'sql_workspace_reuse',
+    'sql_writer_cleanup',
 )
 REQUEST_COUNTERS = ROOT_SETTLE_COUNTERS + (
     'object_head_requests', 'object_not_found', 'object_precondition_failures', 'object_list_entries',
@@ -213,9 +221,10 @@ REQUEST_COUNTERS = ROOT_SETTLE_COUNTERS + (
 OBJECT_FAMILIES = ('catalog', 'directory', 'registry', 'checkpoint', 'tail', 'payload', 'other')
 OBJECT_SUBSETS = ('object_confirmation_reads', 'object_verification_reads', 'object_collection_reads',
                   'object_restore_reads', 'object_background_starts', 'object_foreground_starts')
-COUNTERS = REQUEST_COUNTERS + tuple(
+OBJECT_COUNTERS = REQUEST_COUNTERS + tuple(
     f'object_{family}_{verb}' for family in OBJECT_FAMILIES for verb in ('reads', 'writes')
 ) + OBJECT_SUBSETS
+COUNTERS = OBJECT_COUNTERS + ('sql_opening_full', 'sql_opening_expired')
 RECOVERY_COUNTERS = COUNTERS[:COUNTERS.index('cell_command_rpc_attempts')]
 # The main-line archive used these routing counters before the recovery block.
 MAIN_ROUTING_COUNTERS = (
@@ -282,7 +291,8 @@ SCHEMAS = ((LEGACY_OPERATIONS, LEGACY_COUNTERS, LEGACY_BOUNDS),
            (APPLY_PHASE_OPERATIONS, ROOT_SETTLE_COUNTERS, BOUNDS),
            (ROOT_SETTLE_OPERATIONS, ROOT_SETTLE_COUNTERS, BOUNDS),
            (OBJECT_OPERATIONS, REQUEST_COUNTERS, BOUNDS),
-           (OBJECT_OPERATIONS, COUNTERS, BOUNDS),
+           (OBJECT_OPERATIONS, OBJECT_COUNTERS, BOUNDS),
+           (PREPARATION_OPERATIONS, OBJECT_COUNTERS, BOUNDS),
            (OPERATIONS, COUNTERS, BOUNDS))
 FIELDS = ('started', 'succeeded', 'failed', 'abandoned', 'timing_unavailable', 'count', 'sum_us')
 

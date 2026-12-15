@@ -59,6 +59,17 @@ def read_json(path):
     return decode_json(Path(path).read_text())
 
 
+def verify_workspace_settings(rows, report):
+    if 'workspace_slots' not in report and 'reuse_cell_writers' not in report:
+        return
+    slots, reuse = report.get('workspace_slots'), report.get('reuse_cell_writers')
+    require(type(slots) is int and 1 <= slots <= 16 and type(reuse) is bool, 'invalid workspace settings')
+    for row in rows:
+        resource = row['sample']['resources']
+        require(type(resource.get('workspace_slots')) is int and resource['workspace_slots'] == slots
+                and resource.get('reuse_cell_writers') is reuse, 'workspace settings differ from node')
+
+
 def check_archive_elapsed(profile, elapsed):
     require(type(elapsed) in (int, float) and 0 <= elapsed <= profile['slo']['max_archive_lag_seconds'],
             'archive drain exceeded declared SLO or lacks timing evidence')
@@ -390,6 +401,9 @@ def main():
     parser.add_argument('--output', type=Path)
     parser.add_argument('--context', default='colima-cellar-multi-raft')
     parser.add_argument('--port-base', type=port_base, default=20000)
+    parser.add_argument('--workspace-slots', type=int, default=1, choices=range(1,17))
+    parser.add_argument('--reuse-cell-writers', action='store_true')
+    parser.add_argument('--seed-delay-ms', type=int, default=0)
     parser.add_argument('--isolated-storage', action='store_true', help='require three pre-mounted guest filesystems')
     parser.add_argument('--reconcile-ambiguous', action='store_true',
                         help='audit original IDs after a failed short Quorum phase, preserving the failure')
@@ -408,6 +422,11 @@ def main():
     require(args.port_base <= 65535 - profile['topology']['nodes'], 'port base cannot cover all nodes')
     check_capacity(profile)
     check_arrivals(profile)
+    require(0 <= args.seed_delay_ms <= 1000, 'invalid seed pacing')
+    if args.workspace_slots != 1 or args.reuse_cell_writers:
+        require(args.isolated_storage and profile.get('image_mode','extents') == 'extents'
+                and 'sql_workers' in profile and (not args.reuse_cell_writers or args.workspace_slots >= 2*profile['sql_workers']),
+                'workspace experiment requires isolated storage, explicit workers and sufficient slots')
     if args.reconcile_ambiguous:
         require(args.scenario == 'healthy' and not profile.get('sustained')
                 and profile.get('cell_schedule') == 'balanced' and profile['durability'] == 'quorum'
@@ -545,6 +564,21 @@ def run(args, profile, build, docker, cpus, memory):
         execution_env = ['-e', 'RAFT_SMALL_DELTA=1'] if 'max_payload_bytes' in profile else []
         if 'sql_workers' in profile:
             execution_env.extend(['-e', f"RAFT_SQL_WORKERS={profile['sql_workers']}"])
+        slots = getattr(args, 'workspace_slots', 1)
+        reuse = getattr(args, 'reuse_cell_writers', False)
+        report.update(workspace_slots=slots, reuse_cell_writers=reuse, seed_delay_ms=getattr(args,'seed_delay_ms',0))
+        if slots != 1:
+            # Hold room for the full 16 MiB envelope, regardless of actual
+            # scratch occupancy. The three voters may share one guest disk.
+            free = docker('run', '--rm', '--network', 'none', '--label', owner,
+                          '--mount', 'type=bind,src=/mnt/cellar-sql,dst=/sql,readonly',
+                          '--entrypoint', 'df', args.image, '-Pk', '/sql')
+            require(int(free.splitlines()[-1].split()[3]) >= node_count * (640 * slots + 768) * 1024,
+                    'SQL device cannot cover requested workspace reservations')
+        if slots != 1:
+            execution_env.extend(['-e', f'RAFT_WORKSPACE_SLOTS={slots}'])
+        if reuse:
+            execution_env.extend(['-e','RAFT_REUSE_CELL_WRITERS=1'])
         report['initialization'] = json.loads(docker('run', '--rm', *runtime_bounds, '--label', owner, '--network', prefix,
             *node_flags(0, resources),
             *storage(nodes[0]), '-v', config_volume + ':/config:ro',
@@ -647,6 +681,7 @@ def run(args, profile, build, docker, cpus, memory):
             measurements.setdefault(phase, {})[edge] = capture()
             (root / 'measurements.json').write_text(json.dumps(measurements) + '\n')
             samples(measurements[phase][edge], node_count)
+            verify_workspace_settings(measurements[phase][edge], report)
             verify_populations(measurements[phase][edge], planned, profile)
 
         def sample():
@@ -670,6 +705,7 @@ def run(args, profile, build, docker, cpus, memory):
                         internal.write(json.dumps(observations) + '\n')
                         internal.flush()
                         samples(observations, node_count)
+                        verify_workspace_settings(observations, report)
                         verify_populations(observations, planned, profile)
                         # Diagnostic-only: incomplete/failed reads remain explicit
                         # and cannot establish a fault witness or qualify a run.
@@ -692,6 +728,8 @@ def run(args, profile, build, docker, cpus, memory):
         report['seeding_started_monotonic_seconds'] = time.monotonic()
         state = {}
         for cell in range(profile['cells']['total']):
+            if report['seed_delay_ms']:
+                time.sleep(report['seed_delay_ms'] / 1000)
             change = {'kind': 'initialize', 'database_bytes': profile['database_bytes'][cell % len(profile['database_bytes'])]}
             command_id = hashlib.sha256(f'{run_id}:{cell}'.encode()).hexdigest()[:32] + ':1'
             headers = {'command_id': command_id, 'retry_until_ms': int(time.time()*1000) + profile['timing']['retry_window_ms']}

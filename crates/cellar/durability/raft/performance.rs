@@ -110,9 +110,15 @@ pub(crate) enum Operation {
     SqlPrivateOpen,
     SqlWriterWait,
     SqlCaptureGrowth,
+    SqlWorkspaceLane,
+    SqlWorkspaceCapacity,
+    SqlWorkspaceAllocate,
+    SqlExecutorOpen,
+    SqlWorkspaceReuse,
+    SqlWriterCleanup,
 }
 
-const OPERATIONS: [Operation; 73] = [
+const OPERATIONS: [Operation; 79] = [
     Operation::EngineQueue,
     Operation::EngineFileSync,
     Operation::EngineDirectorySync,
@@ -186,6 +192,12 @@ const OPERATIONS: [Operation; 73] = [
     Operation::SqlPrivateOpen,
     Operation::SqlWriterWait,
     Operation::SqlCaptureGrowth,
+    Operation::SqlWorkspaceLane,
+    Operation::SqlWorkspaceCapacity,
+    Operation::SqlWorkspaceAllocate,
+    Operation::SqlExecutorOpen,
+    Operation::SqlWorkspaceReuse,
+    Operation::SqlWriterCleanup,
 ];
 
 impl Operation {
@@ -263,6 +275,12 @@ impl Operation {
             Self::SqlPrivateOpen => "sql_private_open",
             Self::SqlWriterWait => "sql_writer_wait",
             Self::SqlCaptureGrowth => "sql_capture_growth",
+            Self::SqlWorkspaceLane => "sql_workspace_lane",
+            Self::SqlWorkspaceCapacity => "sql_workspace_capacity",
+            Self::SqlWorkspaceAllocate => "sql_workspace_allocate",
+            Self::SqlExecutorOpen => "sql_executor_open",
+            Self::SqlWorkspaceReuse => "sql_workspace_reuse",
+            Self::SqlWriterCleanup => "sql_writer_cleanup",
             Self::CellRootSettleAppendWait => "cell_root_settle_append_wait",
         }
     }
@@ -414,9 +432,11 @@ pub(crate) enum Counter {
     ObjectRestoreReads,
     ObjectBackgroundStarts,
     ObjectForegroundStarts,
+    SqlOpeningFull,
+    SqlOpeningExpired,
 }
 
-const COUNTERS: [Counter; 127] = [
+const COUNTERS: [Counter; 129] = [
     Counter::EngineReadBytes,
     Counter::EngineWriteRequestedBytes,
     Counter::EngineWriteCompletedBytes,
@@ -544,6 +564,8 @@ const COUNTERS: [Counter; 127] = [
     Counter::ObjectRestoreReads,
     Counter::ObjectBackgroundStarts,
     Counter::ObjectForegroundStarts,
+    Counter::SqlOpeningFull,
+    Counter::SqlOpeningExpired,
 ];
 
 impl Counter {
@@ -585,6 +607,8 @@ impl Counter {
             Self::ObjectRestoreReads => "object_restore_reads",
             Self::ObjectBackgroundStarts => "object_background_starts",
             Self::ObjectForegroundStarts => "object_foreground_starts",
+            Self::SqlOpeningFull => "sql_opening_full",
+            Self::SqlOpeningExpired => "sql_opening_expired",
             Self::ObjectListEntries => "object_list_entries",
             Self::CellResourceHistoryDiscoveries => "cell_resource_history_discoveries",
             Self::SqlWorkerAdmissionRefusals => "sql_worker_admission_refusals",

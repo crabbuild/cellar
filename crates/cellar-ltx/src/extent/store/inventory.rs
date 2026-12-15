@@ -43,8 +43,9 @@ impl NodeExtentStore {
         Self::open_with_admission(directory, filesystem, limits, false)
     }
 
-    /// Serialize physical operations from bounded blocking owners sharing one
-    /// node inventory. Waiting operations retain their caller's admission and
+    /// Serialize image operations from bounded blocking owners sharing one
+    /// node inventory. Disposable workspace directories have independent IDs
+    /// and share the byte ledger without taking the image I/O lane. Waiting operations retain their caller's admission and
     /// must be joined at shutdown. Never call this mode on an async executor.
     pub fn open_serialized(
         directory: PathBuf,

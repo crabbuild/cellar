@@ -5,7 +5,7 @@
 import argparse
 import json
 from pathlib import Path
-from raft_run import check_archive_elapsed, decode_json, input_digest, read_json, require, summarize_ledger, traffic_objectives, validate_profile
+from raft_run import verify_workspace_settings, check_archive_elapsed, decode_json, input_digest, read_json, require, summarize_ledger, traffic_objectives, validate_profile
 from raft_workload import reconcile
 from raft_metrics import phases, periodic
 from raft_faults import fault_evidence, validate_scenario
@@ -62,11 +62,13 @@ def analyze(root):
     performance = phases(raw_phases, bool(profile['timing']['warmup_seconds']), node_count)
     for phase in raw_phases.values():
         for rows in phase.values():
+            verify_workspace_settings(rows, report)
             verify_populations(rows, planned, profile)
     require(performance == report.get('performance'), 'performance differs from raw owner samples')
     def observations(stream):
         for line in stream:
             rows = decode_json(line)
+            verify_workspace_settings(rows, report)
             verify_populations(rows, planned, profile)
             yield rows
     with (root / 'node-samples.jsonl').open() as stream:

@@ -159,9 +159,29 @@ impl From<WorkerReservation> for Reservation {
     }
 }
 
+enum Release {
+    Close(Box<crate::raft::execution::CellPrivateCleanup>),
+    Retire(Box<CellPrivateRetirement>),
+}
+
+impl super::super::cleanup_task::CleanupWork for Release {
+    type Output = ();
+
+    fn finish(self) -> Result<(), ExecutionError> {
+        match self {
+            Self::Close(work) => work.finish(),
+            Self::Retire(work) => work.finish(),
+        }
+    }
+}
+
+type IdleWriter = Option<Box<crate::raft::execution::WarmCellWriter>>;
+
 pub(super) struct Retiring {
     // Join also on unwinding, before activation, lease, bytes or lane drop.
-    task: CleanupTask,
+    task: CleanupTask<Release>,
+    candidate: IdleWriter,
+    cleanup_timer: crate::raft::performance::Timer,
     pub(super) cell: CellHistory,
     prepared: CellSqlPrepared,
     activation: Option<RpcActivation>,
@@ -179,10 +199,12 @@ impl Retiring {
         mut self,
         cache: &RpcCache,
         cleaned: Result<(), ExecutionError>,
+        idle: Option<&mut IdleWriter>,
         closure: rpc::Closure,
     ) -> Result<(), ExecutionError> {
         let action = self.settlement.action();
-        let result = match cleaned {
+        self.cleanup_timer.finish(cleaned.is_ok());
+        let mut result = match cleaned {
             Ok(()) => self.settlement.complete(
                 self.cell,
                 self.prepared,
@@ -199,6 +221,15 @@ impl Retiring {
                 Err(error)
             }
         };
+        if let Some(candidate) = self.candidate {
+            if let Some(slot) =
+                idle.filter(|slot| slot.is_none() && result.is_ok() && !self.reply.is_closed())
+            {
+                *slot = Some(candidate);
+            } else if let Err(error) = candidate.close() {
+                result = Err(error);
+            }
+        }
         if let Err(error) = &result {
             tracing::trace!(target: "cellar::raft::sql_publish", action, ?error,
                 "private publication cleanup failed");
@@ -228,7 +259,7 @@ impl Retiring {
         closure: rpc::Closure,
     ) -> Result<(), ExecutionError> {
         let result = self.task.join(&self.waker);
-        self.finish(cache, result, closure)
+        self.finish(cache, result, None, closure)
     }
 }
 
@@ -362,8 +393,43 @@ impl Cells {
                     activation,
                     ..
                 } = pending;
+                let cleanup_timer = self
+                    .performance
+                    .timer(crate::raft::performance::Operation::SqlWriterCleanup);
+                // The SQL owner keeps the connection. Only the retirement proof
+                // and physical reservation travel to the blocking task.
+                let mut candidate = None;
                 let cleanup = match producer {
-                    Producer::Command(executor) => (*executor).close_writer(retirement),
+                    Producer::Command(executor) => {
+                        let fence = match &settlement {
+                            Settlement::Finished {
+                                receipt,
+                                fence,
+                                maintenance: false,
+                                ..
+                            } if self.reuse_cell_writers
+                                && activation.is_none()
+                                && self.warm.is_none()
+                                && !self.retiring.iter().any(|task| task.candidate.is_some())
+                                && executor.can_park(&receipt.version)
+                                && fence.current() =>
+                            {
+                                Some((**fence).clone())
+                            }
+                            _ => None,
+                        };
+                        if let Some(fence) = fence {
+                            (*executor).park(fence, at).map(|writer| {
+                                candidate = Some(writer);
+                                Release::Retire(Box::new(retirement))
+                            })
+                        } else {
+                            (*executor)
+                                .close_writer(retirement)
+                                .map(Box::new)
+                                .map(Release::Close)
+                        }
+                    }
                     Producer::Enrollment(executor) => (*executor)
                         .close()
                         .and(Err(ExecutionError::Invalid("command cleanup required"))),
@@ -371,6 +437,8 @@ impl Cells {
                 match cleanup {
                     Ok(cleanup) => {
                         self.retiring.push_back(Retiring {
+                            candidate,
+                            cleanup_timer,
                             task: CleanupTask::new(cleanup, domain),
                             cell,
                             prepared,
@@ -388,6 +456,7 @@ impl Cells {
                         return;
                     }
                     Err(error) => {
+                        cleanup_timer.finish(false);
                         if let Some(activation) = activation {
                             if let Err(close) = activation.close() {
                                 tracing::error!(%close, "failed to close activation after writer close failure");
@@ -426,7 +495,12 @@ impl Cells {
                 }
                 Poll::Ready(result) => result,
             };
-            let _ = frame.finish(&self.activations, result, rpc::Closure::Graceful);
+            let _ = frame.finish(
+                &self.activations,
+                result,
+                Some(&mut self.warm),
+                rpc::Closure::Graceful,
+            );
             return Ok(true);
         }
         Ok(false)

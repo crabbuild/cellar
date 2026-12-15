@@ -175,11 +175,24 @@ impl NodeExtentStore {
         durability: CreationDurability,
     ) -> Result<NodeWorkspace, StoreError> {
         let charge = bounds.reservation()?;
-        let operation = self.begin()?;
+        // Restart inventory is exclusive. During service only the final pin
+        // and this reservation touch a disposable directory. Its ID and byte
+        // charge are inserted atomically under the same lock as image charges.
+        // It cannot contribute to the owed durability set. Keep the Busy
+        // contract for non-serialized stores and serialize durable creation.
+        let operation =
+            if self.inner.serialized && matches!(durability, CreationDurability::Disposable) {
+                None
+            } else {
+                Some(self.begin()?)
+            };
         let path = self.inner.directory.join(name(&id));
         let result = (|| {
             {
                 let mut state = self.inner.state()?;
+                if state.quarantined {
+                    return Err(StoreError::Quarantined);
+                }
                 if state.workspaces.contains_key(&id) {
                     return Err(StoreError::Busy);
                 }
@@ -194,6 +207,12 @@ impl NodeExtentStore {
                 state.bytes = bytes;
                 state.workspaces.insert(id, charge);
             }
+            // Also quarantine on an unwinding filesystem callback when this
+            // creation does not own the global inventory operation.
+            let mut guard = Cleanup {
+                inner: &self.inner,
+                complete: false,
+            };
             let created = (|| {
                 match self.inner.filesystem.symlink_metadata(&path) {
                     Err(error) if error.kind() == io::ErrorKind::NotFound => (),
@@ -210,23 +229,74 @@ impl NodeExtentStore {
                 }
                 Ok(())
             })();
-            if let Err(error) = created {
-                self.inner.quarantine();
-                return Err(error);
-            }
-            Ok(NodeWorkspace(Arc::new(Directory {
+            created?;
+            let workspace = NodeWorkspace(Arc::new(Directory {
                 inner: self.inner.clone(),
                 id,
                 path: path.clone(),
                 bounds,
                 charge,
-            })))
+            }));
+            guard.complete = true;
+            if self.inner.state()?.quarantined {
+                return Err(StoreError::Quarantined);
+            }
+            Ok(workspace)
         })();
-        operation.finish()?;
+        if let Some(operation) = operation {
+            operation.finish()?;
+        }
         result
     }
 
     pub fn owns_workspace(&self, workspace: &NodeWorkspace) -> bool {
         Arc::ptr_eq(&self.inner, &workspace.0.inner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn disposable_allocation_does_not_park_behind_unrelated_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = NodeExtentStore::open_serialized(
+            dir.path().join("store"),
+            Arc::new(crate::DirectFileSystem),
+            NodeExtentLimits::default(),
+        )
+        .unwrap();
+        let publication = store.begin().unwrap();
+        let bounds = WorkspaceBounds {
+            image_bytes: 4096,
+            wal_bytes: 4096,
+            capture_bytes: 4096,
+        };
+        let (send, receive) = std::sync::mpsc::channel();
+        let writer = store.clone();
+        let thread = std::thread::spawn(move || {
+            let result = writer.create_disposable_workspace([1; 32], bounds);
+            let _ = send.send(result);
+        });
+        let opened = receive.recv_timeout(std::time::Duration::from_secs(5));
+        let usage = store.usage().unwrap();
+        publication.finish().unwrap();
+        thread.join().unwrap();
+        let workspace = opened.unwrap().unwrap();
+        assert!(usage.busy);
+        assert_eq!(usage.workspace_bytes, bounds.reservation().unwrap());
+        assert!(matches!(
+            store.create_disposable_workspace([1; 32], bounds),
+            Err(StoreError::Busy)
+        ));
+        drop(workspace);
+        assert_eq!(store.usage().unwrap().workspace_bytes, 0);
+        store.inner.quarantine();
+        assert!(matches!(
+            store.create_disposable_workspace([2; 32], bounds),
+            Err(StoreError::Quarantined)
+        ));
     }
 }

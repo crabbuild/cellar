@@ -16,6 +16,10 @@ use crate::raft::receipts::{
 };
 use cellar_logic::cell_group::{CellVersion, MutationSequence};
 
+#[path = "warm_writer.rs"]
+mod warm_writer;
+pub(crate) use warm_writer::WarmCellWriter;
+
 #[path = "cell_preparation.rs"]
 mod preparation;
 pub(crate) use preparation::{CellPrivatePreparation, CellPrivatePrepared, CellStageCapture};
@@ -200,6 +204,7 @@ pub struct CellPrivateExecutor {
     pending: Option<PendingCell>,
     preparing: Option<PreparationOwner>,
     poisoned: bool,
+    reusable: bool,
     receipt_cursor: Option<ClientId>,
     _lock: PrivateLock,
 }
@@ -402,6 +407,7 @@ impl CellPrivateExecutor {
             pending: None,
             preparing: None,
             poisoned: false,
+            reusable: false,
             receipt_cursor: None,
             _lock: lock,
         })

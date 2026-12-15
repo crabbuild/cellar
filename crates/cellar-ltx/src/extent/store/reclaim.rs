@@ -132,6 +132,34 @@ impl NodeExtentStore {
         result
     }
 
+    /// A live preview pin proves this root cannot be reclaimed. A transient
+    /// root with no retained reference already satisfies retirement. Observe
+    /// that fact under the metadata lock without queuing behind archive I/O.
+    /// A real retention change still joins the normal inventory operation.
+    pub fn retire_preview(&self, image: &SealedImageRoot) -> Result<(), StoreError> {
+        if !self.owns_image(image) {
+            return Err(StoreError::Integrity);
+        }
+        let reference = image.reference();
+        {
+            let state = self.inner.state()?;
+            if state.quarantined {
+                return Err(StoreError::Quarantined);
+            }
+            let entry = state
+                .roots
+                .get(&reference.root)
+                .ok_or(StoreError::Missing)?;
+            if entry.bytes != u64::from(reference.length) {
+                return Err(StoreError::Integrity);
+            }
+            if !entry.retained {
+                return Ok(());
+            }
+        }
+        self.retire_root(reference)
+    }
+
     pub fn retire_root(&self, reference: ExtentRootReference) -> Result<(), StoreError> {
         let operation = self.begin()?;
         let result = (|| {

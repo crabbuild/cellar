@@ -6,6 +6,7 @@
 use super::cleanup_task::CleanupTask;
 use super::*;
 use crate::raft::execution::CellPrivateCleanup;
+use crate::raft::performance::{Operation, Registry, Timer};
 use futures_util::future::BoxFuture;
 use std::future::Future;
 use std::pin::Pin;
@@ -30,6 +31,9 @@ pub(super) struct SqlOpening {
     capacity_retry: Option<crate::asyncrt::Sleep>,
     cleanup: Option<CleanupTask>,
     denied: Option<ExecutionError>,
+    performance: Option<Arc<Registry>>,
+    lane_time: Option<Timer>,
+    capacity_time: Option<Timer>,
     finished: bool,
 }
 
@@ -56,8 +60,16 @@ impl SqlOpening {
             capacity_retry: None,
             cleanup: None,
             denied: None,
+            performance: None,
+            lane_time: None,
+            capacity_time: None,
             finished: false,
         }
+    }
+
+    pub(super) fn observed(mut self, performance: Arc<Registry>) -> Self {
+        self.performance = Some(performance);
+        self
     }
 
     /// Only allocation can wait here, before the supplied SQL closure enters.
@@ -117,6 +129,10 @@ impl SqlOpening {
         }
         // At most one entered creation per existing SQL worker retains this
         // lane. Neither SQL nor another blocking owner waits for disk credit.
+        self.capacity_time = self
+            .performance
+            .as_ref()
+            .map(|p| p.timer(Operation::SqlWorkspaceCapacity));
         self.capacity_retry = Some(
             self.domain
                 .sleep_until(now.saturating_add(5).min(deadline))
@@ -217,9 +233,16 @@ impl SqlOpening {
                         return Poll::Pending;
                     }
                     self.capacity_retry = None;
+                    if let Some(timer) = self.capacity_time.take() {
+                        timer.finish(true);
+                    }
                 }
                 if self.permit.is_none() {
                     if self.waiting.is_none() {
+                        self.lane_time = self
+                            .performance
+                            .as_ref()
+                            .map(|p| p.timer(Operation::SqlWorkspaceLane));
                         let lane = self.lane.clone();
                         self.waiting = Some(Box::pin(async move { lane.acquire_owned().await }));
                     }
@@ -238,6 +261,9 @@ impl SqlOpening {
                         }
                     };
                     self.waiting = None;
+                    if let Some(timer) = self.lane_time.take() {
+                        timer.finish(true);
+                    }
                     self.permit = Some(permit);
                 }
                 let CellSqlOptions::Extents(options) = &self.options else {
@@ -248,9 +274,17 @@ impl SqlOpening {
                 let returned = self.returned.clone();
                 self.entered.store(false, Ordering::Release);
                 let entered = self.entered.clone();
+                let performance = self.performance.clone();
                 match self.domain.blocking(move || {
                     entered.store(true, Ordering::Release);
-                    let root = options.prepare(&cell)?;
+                    let timer = performance
+                        .as_ref()
+                        .map(|p| p.timer(Operation::SqlWorkspaceAllocate));
+                    let root = options.prepare(&cell);
+                    if let Some(timer) = timer {
+                        timer.finish(root.is_ok());
+                    }
+                    let root = root?;
                     *returned.lock().unwrap() = Some(root);
                     Ok(())
                 }) {
@@ -262,8 +296,15 @@ impl SqlOpening {
                 }
                 continue;
             }
+            let timer = self
+                .performance
+                .as_ref()
+                .map(|p| p.timer(Operation::SqlExecutorOpen));
             let result =
                 open.take().expect("one SQL open per preparation")(self.prepared.as_ref().cloned());
+            if let Some(timer) = timer {
+                timer.finish(result.is_ok());
+            }
             match result {
                 Ok(opened) => {
                     // The returned SQL owner now pins this same workspace.

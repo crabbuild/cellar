@@ -386,7 +386,33 @@ async fn main() -> Result<()> {
         );
         raft_limits::small_delta(&mut host)?;
     }
-    host.extents = Some(raft_limits::extents(&host)?);
+    let mut extents = raft_limits::extents(&host)?;
+    let workspace_slots: usize = std::env::var("RAFT_WORKSPACE_SLOTS")
+        .unwrap_or_else(|_| "1".into())
+        .parse()?;
+    let reuse = match std::env::var("RAFT_REUSE_CELL_WRITERS").as_deref() {
+        Ok("1") => true,
+        Err(std::env::VarError::NotPresent) => false,
+        _ => anyhow::bail!("invalid workspace reuse"),
+    };
+    if workspace_slots != 1 || reuse {
+        ensure!(
+            workload
+                && fleet.is_none()
+                && (1..=16).contains(&workspace_slots)
+                && (!reuse || workspace_slots >= 2 * sql_workers),
+            "unsupported local workspace budget"
+        );
+        let charge =
+            cellar::raft::verification::RootPrivateOptions::workspace_bounds(host.execution)?
+                .reservation()?;
+        extents.inventory.max_bytes = charge
+            .checked_mul((workspace_slots - 1) as u64)
+            .and_then(|extra| extra.checked_add(extents.inventory.max_bytes))
+            .context("workspace inventory overflow")?;
+        extents.reuse_cell_writers = reuse;
+    }
+    host.extents = Some(extents);
     host.close_report.max_groups = host.max_groups;
     host.archive.max_producers = archive_producers;
     host.archive.max_blocking_jobs = archive_blocking_jobs;
@@ -677,6 +703,8 @@ async fn main() -> Result<()> {
             match resource_snapshot(&metrics).await {
                 Ok(mut resources) => {
                     resources["execution_max_payload_bytes"] = max_payload_bytes.into();
+                    resources["workspace_slots"] = workspace_slots.into();
+                    resources["reuse_cell_writers"] = reuse.into();
                     resources["sql_workers"] = sql_workers.into();
                     (axum::http::StatusCode::OK,axum::Json(serde_json::json!({"resources":resources,"performance":RaftCellsOperator::new(&metrics).performance()})))
                 }

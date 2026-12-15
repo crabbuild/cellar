@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import unittest
 from raft_metrics import (
-    APPLY_PHASE_OPERATIONS, OBJECT_OPERATIONS, BOUNDS, CHECKPOINT_COUNTERS, CHECKPOINT_OPERATIONS, COMMAND_OPERATIONS,
+    APPLY_PHASE_OPERATIONS, OBJECT_COUNTERS, PREPARATION_OPERATIONS, OBJECT_OPERATIONS, BOUNDS, CHECKPOINT_COUNTERS, CHECKPOINT_OPERATIONS, COMMAND_OPERATIONS,
     COUNTERS, FIELDS, FIRST_GROUP_OPERATIONS, OPERATIONS, RETAINED_COUNTERS, ROOT_SETTLE_COUNTERS,
     ROOT_SETTLE_OPERATIONS, SETTLEMENT_COUNTERS,
     SETTLEMENT_OPERATIONS, delta, node_samples, periodic, phases, samples, snapshot, window_delta,
@@ -256,12 +256,20 @@ class ReclamationVocabulary(unittest.TestCase):
             snapshot(partial)
 
     def test_preparation_timers_require_complete_matching_windows(self):
-        prior = observation(operations=OBJECT_OPERATIONS)
+        prior = observation(operations=OBJECT_OPERATIONS, counters=OBJECT_COUNTERS)
+        previous = observation(operations=PREPARATION_OPERATIONS, counters=OBJECT_COUNTERS)
+        self.assertIn('sql_credit_wait', snapshot(previous)['operations'])
+        self.assertNotIn('sql_workspace_lane', snapshot(previous)['operations'])
+        for counter in ('sql_opening_full', 'sql_opening_expired'):
+            with self.assertRaisesRegex(ValueError, 'vocabulary differs'):
+                snapshot(observation(counters=tuple(x for x in COUNTERS if x != counter)))
         self.assertNotIn('sql_credit_wait', snapshot(prior)['operations'])
         with self.assertRaisesRegex(ValueError, 'vocabulary changed'):
             delta(prior, observation(stamp=2))
         for op in ('sql_credit_wait', 'sql_private_open', 'cell_command_authority',
-                   'sql_writer_wait', 'sql_capture_growth'):
+                   'sql_writer_wait', 'sql_capture_growth', 'sql_workspace_lane',
+                   'sql_workspace_capacity', 'sql_workspace_allocate', 'sql_executor_open',
+                   'sql_writer_cleanup', 'sql_workspace_reuse'):
             self.assertIn(op, snapshot(observation())['operations'])
             with self.assertRaisesRegex(ValueError, 'vocabulary differs'):
                 snapshot(observation(operations=tuple(x for x in OPERATIONS if x != op)))

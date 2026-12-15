@@ -373,6 +373,7 @@ impl Pool {
         queue: usize,
         max_cells: usize,
         performance: Arc<Performance>,
+        reuse_cell_writers: bool,
         root_apply_limits: Option<cellar_ltx::apply::ApplyLimits>,
     ) -> Result<Self, ExecutionError> {
         let stopped = Arc::new(AtomicBool::new(false));
@@ -419,6 +420,7 @@ impl Pool {
                         activations,
                         worker_wake,
                         performance.clone(),
+                        reuse_cell_writers,
                         root_apply_limits,
                     );
                     // Drop apply owners before cells/connections on unwinding.

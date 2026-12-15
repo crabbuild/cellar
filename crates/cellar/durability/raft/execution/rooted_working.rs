@@ -142,7 +142,15 @@ impl RootWorking {
         options: &Options,
         base: &crate::raft::rooted::RootPublishedImage,
     ) -> bool {
-        self.frozen == Some(RootState::of(&base.image()))
+        self.matches_pin(options, &base.image())
+    }
+
+    pub(super) fn matches_pin(
+        &self,
+        options: &Options,
+        base: &cellar_ltx::internal::SealedImageRoot,
+    ) -> bool {
+        self.frozen == Some(RootState::of(base))
             && options
                 .host
                 .metadata(&self.capture.wal_path())

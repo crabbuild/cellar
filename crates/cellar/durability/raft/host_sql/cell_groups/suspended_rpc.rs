@@ -892,6 +892,15 @@ impl Cells {
         let Ok(now) = domain.mono_ms() else {
             return Ok(false);
         };
+        if self
+            .warm
+            .as_ref()
+            .is_some_and(|writer| writer.expired(now) || retire_parked.load(Ordering::Acquire))
+        {
+            if let Some(writer) = self.warm.take() {
+                writer.close()?;
+            }
+        }
         // A newly opened callback cannot monopolize continuation progress.
         // Finish the bounded existing pass as well before serving queued work.
         let opened = self.poll_opening(domain, stopped, now)?;

@@ -14,7 +14,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from raft_run import (capacity, check_capacity, main, matched_comparison, parse_manifest, read_json, reference_read_headers,
+from raft_run import (verify_workspace_settings, capacity, check_capacity, main, matched_comparison, parse_manifest, read_json, reference_read_headers,
                       summarize_ledger, validate_profile, verify_image)
 from raft_groups import Layout, group_members, profile_layout
 from raft_topology import verify_traffic
@@ -24,6 +24,14 @@ from raft_workload import BatchedLedger, Ledger, WorkloadViolation, input_digest
 class Profiles(unittest.TestCase):
     def profile(self):
         return read_json(Path(__file__).with_name('raft_profiles.json'))['profiles']['local-q0']
+
+    def test_live_sql_workspace_policy_must_match_the_declared_budget(self):
+        config = {'workspace_slots': 8, 'reuse_cell_writers': True}
+        rows = [{'sample': {'resources': dict(config)}}]
+        verify_workspace_settings(rows, config)
+        for key, value in [('workspace_slots', 1), ('reuse_cell_writers', False), ('reuse_cell_writers', 1)]:
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, 'workspace'):
+                verify_workspace_settings(rows, {**config, key: value})
 
     def test_only_at_least_reads_send_a_minimum_version(self):
         for consistency in ('linearizable', 'stale', 'owner'):
