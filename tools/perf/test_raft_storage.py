@@ -1,0 +1,36 @@
+# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+import unittest
+from unittest.mock import Mock
+
+import raft_storage as storage
+
+
+class SplitStorage(unittest.TestCase):
+    run_id = 'a' * 24
+    prefix = 'cellar-mr14-' + run_id
+    store = prefix + '-store'
+
+    def test_shared_filesystem_stops_before_mkdir(self):
+        docker = Mock(return_value='1\n2\n1')
+        with self.assertRaisesRegex(ValueError, 'distinct'):
+            storage.prepare(docker, 'image', 'owner', [self.prefix + '-node1'], self.store)
+        docker.assert_called_once()
+        self.assertIn('stat', docker.call_args.args)
+        self.assertNotIn('mkdir', docker.call_args.args)
+
+    def test_node_and_store_mounts(self):
+        nodes = [self.prefix + '-node' + str(i) for i in range(1, 4)]
+        docker = Mock(side_effect=['1\n2\n3', 'xfs\nxfs\nxfs', ''])
+        devices = storage.prepare(docker, 'image', 'owner', nodes, self.store)
+        self.assertIn('mkdir', docker.call_args.args)
+        self.assertNotIn('-p', docker.call_args.args)
+        report = dict(run_id=self.run_id, storage_devices=devices,
+                      storage_mounts={name: storage.mounts(name) for name in nodes + [self.store]})
+        storage.verify(report, 3)
+        self.assertEqual(report['storage_mounts'][nodes[0]],
+                         {'/data': '/mnt/cellar-raft/' + nodes[0],
+                          '/data/node/raft-cells': '/mnt/cellar-sql/' + nodes[0]})
+        report['storage_mounts'][nodes[0]] = storage.mounts(nodes[1])
+        with self.assertRaisesRegex(ValueError, 'differ'):
+            storage.verify(report, 3)
