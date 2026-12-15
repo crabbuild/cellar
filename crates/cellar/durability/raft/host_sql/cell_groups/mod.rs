@@ -3,7 +3,7 @@
 //! Cell-history admission and commands on the existing fixed node SQL workers.
 
 mod admission;
-pub(crate) use admission::SqlCapacityWait;
+pub(crate) use admission::{SqlCapacityWait, SqlStageCredit};
 pub(super) mod progress;
 mod rpc_cache;
 mod rpc_commit;
@@ -461,7 +461,16 @@ pub(crate) enum CellSqlStageMode {
     InvokeBefore(u64),
 }
 
+pub(crate) struct StageEntry {
+    mode: CellSqlStageMode,
+    credit: Option<SqlStageCredit>,
+}
+
 impl CellSqlStageMode {
+    pub(crate) fn entry(self, credit: Option<SqlStageCredit>) -> StageEntry {
+        StageEntry { mode: self, credit }
+    }
+
     fn verification(allow_new: bool) -> Self {
         if allow_new {
             Self::Verification
@@ -911,7 +920,7 @@ impl CellGroupSqlPool {
             attempt,
             class,
             input,
-            CellSqlStageMode::verification(allow_new),
+            CellSqlStageMode::verification(allow_new).entry(None),
         )
         .await
         .map_err(|failure| failure.error)
@@ -924,13 +933,13 @@ impl CellGroupSqlPool {
         attempt: CommandAttempt,
         class: Arc<crate::application::consensus::RaftClass>,
         input: Vec<u8>,
-        mode: CellSqlStageMode,
+        entry: StageEntry,
     ) -> Result<CellSqlOutcome, CellSqlStageFailure> {
         self.stage_compiled_owned(
             options,
             authority,
             attempt,
-            mode,
+            entry,
             worker::Callback::Registered {
                 class,
                 input: input.into_boxed_slice(),
@@ -954,7 +963,7 @@ impl CellGroupSqlPool {
             options,
             authority,
             attempt,
-            CellSqlStageMode::InvokeBefore(commits.deadline),
+            CellSqlStageMode::InvokeBefore(commits.deadline).entry(None),
             worker::Callback::Registered {
                 class,
                 input: input.into_boxed_slice(),
@@ -978,7 +987,7 @@ impl CellGroupSqlPool {
             options,
             authority,
             attempt,
-            CellSqlStageMode::Lookup,
+            CellSqlStageMode::Lookup.entry(None),
             worker::Callback::Registered {
                 class,
                 input: input.into_boxed_slice(),
@@ -1002,7 +1011,7 @@ impl CellGroupSqlPool {
             options,
             authority,
             attempt,
-            mode,
+            mode.entry(None),
             worker::Callback::Registered {
                 class,
                 input: input.into_boxed_slice(),
@@ -1026,7 +1035,7 @@ impl CellGroupSqlPool {
                 options,
                 authority,
                 attempt,
-                CellSqlStageMode::InvokeBefore(deadline),
+                CellSqlStageMode::InvokeBefore(deadline).entry(None),
                 worker::Callback::ReceiptSettlement(settlement),
             )
             .await?
@@ -1046,7 +1055,7 @@ impl CellGroupSqlPool {
         options: CellSqlOptions,
         authority: CellExecutionAuthority,
         attempt: CommandAttempt,
-        mode: CellSqlStageMode,
+        entry: StageEntry,
         callback: worker::Callback,
     ) -> Result<CellSqlOutcome, CellSqlStageFailure> {
         let worker::Callback::Registered { input, .. } = &callback else {
@@ -1057,7 +1066,7 @@ impl CellGroupSqlPool {
         if input.len() > options.limits().envelope.max_payload_bytes {
             return Err(CellSqlStageFailure::known(overloaded()));
         }
-        self.stage_owned(options, authority, attempt, mode, callback)
+        self.stage_owned(options, authority, attempt, entry, callback)
             .await
     }
 
@@ -1073,7 +1082,7 @@ impl CellGroupSqlPool {
             options,
             authority,
             attempt,
-            CellSqlStageMode::verification(allow_new),
+            CellSqlStageMode::verification(allow_new).entry(None),
             callback,
         )
         .await
@@ -1085,11 +1094,11 @@ impl CellGroupSqlPool {
         options: CellSqlOptions,
         authority: CellExecutionAuthority,
         attempt: CommandAttempt,
-        mode: CellSqlStageMode,
+        entry: StageEntry,
         callback: worker::Callback,
     ) -> Result<CellSqlOutcome, CellSqlStageFailure> {
         let (cell, action) = self
-            .stage_request(options, authority, attempt, mode, callback)
+            .stage_request(options, authority, attempt, entry, callback)
             .await?;
         let wait = self
             .send_ordinary(cell, action)
@@ -1146,9 +1155,10 @@ impl CellGroupSqlPool {
         options: CellSqlOptions,
         mut authority: CellExecutionAuthority,
         attempt: CommandAttempt,
-        mode: CellSqlStageMode,
+        entry: StageEntry,
         callback: worker::Callback,
     ) -> Result<(CellHistory, worker::Action), CellSqlStageFailure> {
+        let StageEntry { mode, credit } = entry;
         self.admit()
             .map_err(|error| self.stage_failure(error, true))?;
         if !authority.belongs_to_engine(&self.inner.engine_owner) {
@@ -1245,7 +1255,7 @@ impl CellGroupSqlPool {
         } else {
             self.inner
                 .admission
-                .reserve_stage(&cell, group, bytes)
+                .reserve_retry(&cell, group, bytes, credit)
                 .map_err(|failure| self.stage_reservation_failure(failure))?
         };
         Ok((

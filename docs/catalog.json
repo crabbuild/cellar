@@ -1634,6 +1634,18 @@
       "category": "Design and evidence"
     },
     {
+      "path": "design/multi-raft/quorum-performance-plan.md",
+      "title": "Multi-Raft Quorum performance qualification",
+      "summary": "Define how to qualify Quorum throughput and latency using TiKV scheduling, persistence and replication techniques while preserving Cellar's SQLite and recovery guarantees.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
       "path": "design/multi-raft/read-audit.md",
       "title": "MR-08 read-contract audit",
       "summary": "Record read barriers, committed-image ownership, origin identity, capability checks, and MR-08 evidence.",

@@ -110,7 +110,7 @@ Run every relevant cut with restart, leader change, and delayed duplicate comple
 - Mixed-owner restart, cold/disaster restore and broader long-outage recovery remain open.
 - The runners refuse other unimplemented fault scenarios and soak before creating workload resources.
 - `tools/perf/raft-performance.md` gives its current executable interface and qualification limits.
-- MR-15's concurrent `raft_history.py` checker and complete fault/result qualification remain future outputs.
+- [Offline history indexes](../../../tools/perf/raft_history.py) support serialized per-cell replay. MR-15 still requires a concurrent history checker and complete fault and result qualification.
 
 Required runner interface:
 
@@ -132,6 +132,8 @@ Compare the same build mode/hardware/workload against the existing all-follower 
 ## Measurements and gates
 
 Measure command/query p50/p95/p99/p99.9, throughput, error rate, commit/apply/query lag, fsync latency, logical/LTX/network/disk/S3 bytes, CPU, memory, open files, group count, controller work, archive backlog, and time to business readiness after failure. Distinguish leader election from successful state recovery and from restored redundancy. Report each cell's recovery tail, not only fleet means.
+
+The [Quorum performance plan](quorum-performance-plan.md) proposes the first independent-host profile, separate read and mutation gates, and the experiments needed before claiming a rate.
 
 MR-14 must establish a versioned SLO profile for each intended deployment before MR-15 can pass. It names numeric latency/error/throughput objectives, maximum recovery time, maximum archive lag, supported failure domains and resource headroom. No universal production numbers are invented in this design. Missing numeric targets block performance qualification but do not block implementing correctness.
 

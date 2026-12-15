@@ -826,7 +826,84 @@ activity overlapped these experiments. None reached measurement, so the
 effect on admission and throughput remains unknown. Isolate the disks and
 repeat both limits on the same build before drawing conclusions.
 
-### Priorities after sustained load
+### Admission, batching and committed tails on `25c42a520`
+
+**Qualification failed.** The 1,000 ops/s objective requires a continuous
+30-minute run with zero unresolved commands. The short trials below already
+failed the history check. An ambiguous deadline can hide a committed write.
+The generator quarantined each affected cell and never issued a replacement
+mutation. Preserve those ledgers for receipt reconciliation. No short rate
+below represents certified capacity.
+
+The [distributed runner](../../../../tools/perf/raft-performance.md#distributed-traffic-across-1000-active-cells)
+used the same 15-second profile with no warmup, 256 in flight, 1,020 offered/s,
+five-second deadlines and fresh data. Each measured run offered 7,650 reads
+and 7,650 mutations across 1,000 cells in 50 RF3 groups. Planned ingress on
+three nodes was 5,049 / 5,202 / 5,049 requests. On five it was 3,060 per node.
+One Colima VM hosted voters and RustFS on a shared filesystem. The optional
+split-filesystem mode requires distinct guest mounts and remains unqualified.
+These results cannot establish Amazon S3 latency or physical device isolation.
+
+Counts of reads, mutations and distinct successful cells exclude drain.
+The p99s cover successful responses including drain. Refusals and ambiguous
+outcomes cover submitted mutations. Unsubmitted arrivals count against the
+objective. Rates are the sum of successful reads and mutations divided by 15.
+
+| Nodes | Mode | Delta MiB | Submitted | Reads | Mutations | Cells | Ops/s | Read p99 ms | Write p99 ms | Refused | Ambiguous |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3 | Quorum | 16 | 2,602 | 1,257 | 846 | 852 | 140.2 | 88.5 | 4,914.5 | 1 | 320 |
+| 3 | S3 | 16 | 6,765 | 3,287 | 64 | 717 | 223.4 | 78.2 | 4,999.9 | 2,968 | 426 |
+| 3 | Quorum | 1 | 11,182 | 5,325 | 707 | 983 | 402.1 | 790.5 | 4,965.7 | 4,867 | 31 |
+| 5 | Quorum | 16 | 1,983 | 1,004 | 288 | 702 | 86.1 | 234.5 | 4,969.0 | 13 | 597 |
+
+Five-node S3 verified placement and acknowledged 128 seeds. Seed 129
+returned an ambiguous deadline before measurement. Host compiler activity
+overlapped this attempt. Ten-second samples saw no active compiler in the
+four measured trials. No trial met the prerequisites for sustained load.
+
+**Admission.** An ordinary public command waiting on the node budget can
+now claim the exact byte and item credit before repeating the authority and
+writer checks. Other contenders wait for another release. On three nodes,
+internal node refusals fell from 39,357 to 1,344 vs the prior Quorum pilot.
+That counter records failed stage reservations and excludes unsuccessful
+credit probes. Mean preparation remained high at 3,156 ms vs 3,250 ms.
+In-window throughput rose 14% from 123.0 ops/s. Ambiguous commands rose from
+311 to 320. The build and storage conditions changed between the two runs,
+so the comparison cannot isolate the effect of SQL admission.
+
+The 1 MiB profile eliminated node and group SQL budget refusals but had
+4,863 pre-enqueue overloads and 4,349 worker queue waits. In-window mutations
+fell from 846 to 707. Keep the default envelope. Instrument worker queue
+occupancy, stage residence and private workspace acquisition before increasing
+concurrency. Account for waits against the original request deadline.
+
+**Persistence.** The owner can drain already queued work on a disk completion
+or timer wake before the next poll, subject to the 64-request turn limit. The
+default three-node Quorum trial persisted 6,012 group records across 3,133
+engine file syncs (1.92 per sync, previously 1.93). This provides no evidence
+of improved batch density. Mean engine sync took 13.24 ms on three nodes and
+39.31 ms on five. Repeat on independent devices before attributing the change
+to node count.
+
+**S3.** Foreground publication can now reuse a journal-held checkpoint with
+a committed suffix capped at two entries and 1 MiB total. It retains physical
+replay and exact receipt validation. The three-node run recorded 510 S3
+coverage operations averaging 3,487 ms, including failed attempts. Directory
+and registry reads accounted for 50,715 and 34,496 of 116,777 logical GET
+starts. The run recorded 1,384 PUT starts. These phase counters include
+background activity and drain. They cannot establish a cost improvement.
+Trace repeated authority lookups per exact cut and coalesce concurrent
+proof work while retaining publication, fencing and revocation checks.
+
+**Long-window verifier.** `--sustained --seconds 1800 --warmup 30` permits
+1,866,600 balanced arrivals. Each minute needs 60,000 successful responses
+and the full ledger must reconcile. A separate synthetic history exercised
+3,735,200 ordered events including seeds, both phases and every completion.
+The checker replayed 934,300 commands including seeds and 933,300 queries,
+validated all ordinals and counted all 1,000 cells. Peak process RSS was
+about 165 MiB. No cluster traffic was generated by this offline check.
+
+### Remaining qualification work
 
 1. **Measure SQL admission and avoid repeated contention.** Record outstanding
    byte and item credits separately, per-stage wait time, grants, wakeups
@@ -848,13 +925,12 @@ repeat both limits on the same build before drawing conclusions.
    coverage and no unresolved commands. Apply the distributed objectives
    above in repeated short runs, then in a continuous 30-minute measurement.
    At 1,020 arrivals/s the measurement alone needs 1,836,000 ledger entries
-   for arrivals. Implement bounded streaming reconciliation first. The
-   current local cap is one million arrivals. Inspect five-minute intervals
-   to catch degradation hidden by an aggregate pass.
+   for arrivals. Use the sustained verifier and inspect the individual
+   minute counts for degradation hidden by the aggregate.
 3. **Reduce foreground work as state grows.** Measure changed SQLite bytes,
    serialized checkpoint bytes and verified bytes per command. Compare
-   bounded contiguous tails for small changes against the current full
-   foreground checkpoint, including replay cost. A tail must independently
+   bounded contiguous tails for small changes against full foreground
+   checkpoints, including replay cost. A tail must independently
    reconstruct the same cut and preserve every payload dependency, receipt,
    authority and retention check. Avoid adding a batching delay for sparse
    writes. Require lower total request spend and bounded recovery debt.

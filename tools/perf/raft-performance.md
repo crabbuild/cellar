@@ -117,9 +117,36 @@ hot skew and the original one-record journal. This diagnostic retains the
 original completion accounting including drain. Compare in-window counts
 directly from its ledger. A comparison to balanced traffic changes both the
 cell schedule and the journal, so it cannot isolate either effect.
-The one-million-arrival analysis cap currently excludes a continuous
-30-minute run at the new rate. Keep the cap until a bounded streaming
-history checker supports that workload.
+
+### Continuous measurement and storage placement
+
+Use this profile for a continuous 30-minute measurement after the short
+diagnostic reaches all 1,000 cells without unresolved commands.
+
+```sh
+python3 -B tools/perf/raft_distributed.py --nodes 5 --sustained --seconds 1800 \
+  --warmup 30 > "$lab/sustained.json"
+```
+
+Pass that catalog to the same runner and analyzer. The additional gate
+requires 60,000 successful completions in each of the 30 minutes. It uses
+completion time, excludes drain and rejects ambiguity. The balanced profile
+admits at most 1,866,600 scheduled arrivals including warmup. Short profiles
+retain the one-million cap. Offline replay places exact offer IDs, token
+scopes and acknowledged prefixes in temporary SQLite tables beside the
+ledger. These indexes are discarded after each pass. Keep space there for
+both the original evidence and scratch. The summary retains latency samples
+in memory for exact quantiles.
+
+By default Docker volumes may share one filesystem. For separate filesystems
+use `--isolated-storage` on the runner with three dedicated, pre-mounted
+guest roots. Mount SQLite working data and cell images at `/mnt/cellar-sql`,
+the Raft engine at `/mnt/cellar-raft` and RustFS at `/mnt/cellar-store`.
+The runner checks the three device numbers before creating exclusive per-run
+directories. It records writable bind mounts for verification. Retain these
+directories with the evidence after stopping the containers. The runner
+does not provision disks. Distinct filesystem IDs alone cannot establish
+independent physical I/O paths. Check the backing devices separately.
 
 ## Three-voter placement across up to five nodes
 

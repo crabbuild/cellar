@@ -18,7 +18,7 @@ const TABLE: &str = "__sys_raft_facet_databases";
 const SCHEMA: &str = "CREATE TABLE __sys_raft_facet_databases(
     generation INTEGER PRIMARY KEY CHECK(generation>0),
     path BLOB NOT NULL UNIQUE CHECK(typeof(path)='blob' AND length(path) BETWEEN 2 AND 774),
-    image BLOB NOT NULL CHECK(typeof(image)='blob' AND length(image) BETWEEN 512 AND 1048576),
+    image BLOB NOT NULL CHECK(typeof(image)='blob' AND length(image) BETWEEN 512 AND 2097152),
     digest BLOB NOT NULL CHECK(typeof(digest)='blob' AND length(digest)=32))";
 const ALLOCATOR: &str = "__sys_raft_facet_allocator";
 const ALLOCATOR_SCHEMA: &str = "CREATE TABLE __sys_raft_facet_allocator(
@@ -37,8 +37,8 @@ const ALARM_EDIT_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS __sys_raft_facet_ala
 ) STRICT";
 const DEPTH: usize = 3;
 const NAME_BYTES: usize = 256;
-const IMAGE_BYTES: u64 = 1024 * 1024;
-const TOTAL_BYTES: u64 = 8 * IMAGE_BYTES;
+const IMAGE_BYTES: u64 = 2 * 1024 * 1024;
+const TOTAL_BYTES: u64 = 8 * 1024 * 1024;
 pub(crate) const CHILDREN: usize = 64;
 const APPLICATION_ID: u32 = 0x43464143;
 
@@ -92,6 +92,19 @@ pub struct FacetDatabase {
 }
 
 impl FacetDatabase {
+    pub(super) fn factory_digest(&self) -> Result<[u8; 32]> {
+        let digest: Vec<u8> = as_framework_sql(|| {
+            self.database.query_row(
+                "SELECT digest FROM __sys_raft_facet_factory WHERE singleton=1",
+                [],
+                |r| r.get(0),
+            )
+        })?;
+        digest
+            .try_into()
+            .map_err(|_| CommandFailure::CorruptState.into())
+    }
+
     /// The durable generation allocated when this facet was created.
     pub fn generation(&self) -> u64 {
         self.generation
@@ -232,17 +245,7 @@ pub(super) fn read_startup(
         );
         as_framework_sql(|| {
             let startup = startup(&child.database)?.ok_or(CommandFailure::CorruptState)?;
-            let digest: Vec<u8> = child.database.query_row(
-                "SELECT digest FROM __sys_raft_facet_factory WHERE singleton=1",
-                [],
-                |r| r.get(0),
-            )?;
-            Ok((
-                startup,
-                digest
-                    .try_into()
-                    .map_err(|_| CommandFailure::CorruptState)?,
-            ))
+            Ok((startup, child.factory_digest()?))
         })
     })?
     .ok_or_else(|| CommandFailure::CorruptState.into())
@@ -565,6 +568,48 @@ pub(super) fn generation(parent: &Connection, path: &[&str]) -> Result<Option<u6
                 |row| row.get(0),
             )
             .optional()?)
+    })
+}
+
+/// Switch only the constructor binding. The private edit preserves the child
+/// generation, descendants, pending alarms, identity and application pages.
+pub(super) fn upgrade(
+    parent: &Connection,
+    path: &[&str],
+    expected: (&str, &[u8], &[u8; 32]),
+    replacement: (&str, &[u8], &[u8; 32]),
+) -> Result<()> {
+    ensure!(
+        generation(parent, path)?.is_some(),
+        CommandFailure::Unavailable
+    );
+    edit(parent, path, |child| {
+        as_framework_sql(|| {
+            let mut old = startup(&child.database)?.ok_or(CommandFailure::UnsupportedCapability)?;
+            ensure!(
+                old.class == expected.0 && old.props == expected.1,
+                CommandFailure::UnsupportedCapability
+            );
+            let before = old.digest(expected.2);
+            old.class = replacement.0.to_owned();
+            old.props = replacement.1.to_vec();
+            let after = old.digest(replacement.2);
+            ensure!(
+                child.database.execute(
+                    "UPDATE __sys_raft_facet_factory SET digest=?1 WHERE singleton=1 AND digest=?2",
+                    rusqlite::params![after, before],
+                )? == 1,
+                CommandFailure::CorruptState
+            );
+            ensure!(
+                child.database.execute(
+                    "UPDATE __sys_raft_facet_startup SET class=?1,props=?2 WHERE singleton=1",
+                    rusqlite::params![old.class, old.props],
+                )? == 1,
+                CommandFailure::CorruptState
+            );
+            Ok(())
+        })
     })
 }
 

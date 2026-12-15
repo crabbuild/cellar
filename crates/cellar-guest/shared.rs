@@ -42,7 +42,7 @@ pub enum Backend {
 }
 
 impl Backend {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::JavaScriptV8 => "javascript-v8",
             Self::JavaScriptNode => "javascript-node",
@@ -76,8 +76,51 @@ impl Events {
 /// the child's SQL schema or stored formats change.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FacetClass {
+    pub fetch: bool,
+    pub rpc: bool,
+    pub alarm: bool,
+    pub dynamic: bool,
     pub class: String,
     pub schema_digest: [u8; 32],
+}
+
+impl FacetClass {
+    /// Derive a static child's contract from the owning runtime's registrations.
+    pub fn registered(
+        class: &str,
+        schema_digest: [u8; 32],
+        events: impl Iterator<Item = &'static str>,
+    ) -> Result<Self> {
+        let (fetch, rpc, alarm) = Self::handlers(events)
+            .ok_or_else(|| anyhow::anyhow!("invalid registered facet handlers"))?;
+        ensure!(schema_digest != [0; 32], "invalid facet schema");
+        Ok(Self {
+            class: class.into(),
+            schema_digest,
+            fetch,
+            rpc,
+            alarm,
+            dynamic: false,
+        })
+    }
+
+    fn handlers(events: impl Iterator<Item = &'static str>) -> Option<(bool, bool, bool)> {
+        let mut supplied = (false, false, false);
+        for event in events {
+            match event {
+                "fetch" if !supplied.0 => supplied.0 = true,
+                "facet_rpc" if !supplied.1 => supplied.1 = true,
+                "alarm" if !supplied.2 => supplied.2 = true,
+                _ => return None,
+            }
+        }
+        (supplied.0 || supplied.1).then_some(supplied)
+    }
+
+    /// Validate the final registration, including any changes after declaration.
+    pub fn matches(&self, events: impl Iterator<Item = &'static str>) -> bool {
+        Self::handlers(events) == Some((self.fetch, self.rpc, self.alarm))
+    }
 }
 
 /// One declared shared class with its registrations.
@@ -112,9 +155,9 @@ const CONTRACT: &[u8] = b"cellar-language-shared-class-1";
 const INITIALIZER: &[u8] = b"cellar-language-initializer-1";
 const FETCH: &[u8] = b"cellar-language-cell-fetch-1";
 const FACET: &[u8] = b"cellar-language-facet-1";
-const BRIDGE_FORMAT: u32 = 1;
+pub(crate) const BRIDGE_FORMAT: u32 = 1;
 
-fn sha256(parts: &[&[u8]]) -> [u8; 32] {
+pub(crate) fn sha256(parts: &[&[u8]]) -> [u8; 32] {
     let mut digest = DigestStream::new(DigestAlgorithm::Hash(HashAlgorithm::Sha256));
     for part in parts {
         // Length prefixes keep adjacent fields from sharing a boundary.
@@ -154,7 +197,9 @@ pub fn validate(class: &Class<'_>) -> Result<()> {
     );
     for (index, facet) in class.facets.iter().enumerate() {
         ensure!(
-            facet.schema_digest != [0; 32] && facet.class != class.name,
+            facet.schema_digest != [0; 32]
+                && facet.class != class.name
+                && (facet.fetch || facet.rpc),
             "shared cell {} declares an invalid facet class {}",
             class.name,
             facet.class
@@ -194,7 +239,7 @@ pub fn definition(class: &Class<'_>, backend: Backend) -> Result<RaftClass> {
     if events.fetch {
         definition = definition.cell_fetch(sha256(&[FETCH]))?;
     }
-    if events.alarm || events.websockets() {
+    if events.alarm || events.websockets() || class.facets.iter().any(|facet| facet.alarm) {
         definition = definition.durable_callbacks()?;
     }
     if events.websockets() {
@@ -245,6 +290,12 @@ pub fn registry_with_bindings<'a>(
                 &BRIDGE_FORMAT.to_be_bytes(),
                 facet.class.as_bytes(),
                 &facet.schema_digest,
+                &[
+                    facet.fetch as u8,
+                    facet.rpc as u8,
+                    facet.alarm as u8,
+                    facet.dynamic as u8,
+                ],
             ]);
             definition =
                 definition.facet_class(&facet.class, digest, move |context, identity| {

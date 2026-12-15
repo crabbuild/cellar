@@ -760,6 +760,52 @@ pub(crate) async fn s3_namespace_minimum(rooted: bool, store: Arc<dyn ObjectStor
     h.close().await
 }
 
+pub(crate) async fn s3_incremental_cut(rooted: bool) -> Result<()> {
+    let h = Harness::new(rooted, Arc::new(object_store::memory::InMemory::new()), 1).await?;
+    let work = async {
+        let original = h.fixture.runtimes[0]
+            .status(h.route.history)
+            .await?
+            .applied
+            .index;
+        let reply = h
+            .command(1, b"incremental", Durability::S3, Duration::from_secs(15))
+            .await?
+            .response()
+            .await?;
+        assert_eq!(reply.durability(), Durability::S3);
+        assert_eq!(reply.result(), b"incremental");
+        drop(reply);
+        // With one controller slot a successful response must permit an
+        // immediate duplicate without retrying admission or re-entering SQL.
+        let duplicate = h
+            .command(1, b"incremental", Durability::S3, Duration::from_secs(15))
+            .await?
+            .response()
+            .await?;
+        assert_eq!(duplicate.result(), b"incremental");
+        assert_eq!(duplicate.durability(), Durability::S3);
+        drop(duplicate);
+        let coverage =
+            archive_controller::verified_selected(&h.fixture, &h.archive, rooted, "s3-incremental")
+                .await?;
+        let checkpoint = coverage
+            .recovery()
+            .checkpoint()
+            .checkpoint()
+            .marker()
+            .position()
+            .index;
+        assert_eq!(checkpoint, original);
+        assert!(coverage.marker().position().index > original);
+        assert_eq!(h.calls.load(Ordering::SeqCst), 1);
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    h.close().await?;
+    work
+}
+
 pub(crate) async fn s3_commands(
     rooted: bool,
     store: Arc<dyn object_store::ObjectStore>,

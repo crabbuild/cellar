@@ -18,6 +18,7 @@ import threading
 import time
 
 from raft_groups import BalancedSchedule
+from raft_history import indexes, record_offer
 
 
 class Ledger:
@@ -340,7 +341,12 @@ def run_load(profile, phase, seconds, state, ledger, send, run_id, *, clock=time
             'blocked_cells': sorted(blocked)}
 
 
-def reconcile(path, *, resolutions=()):
+def reconcile(path, *, resolutions=(), sustained=False):
+    with indexes(path, sustained) as (offers, tokens, prefixes):
+        return _replay(path, resolutions, offers, tokens, prefixes)
+
+
+def _replay(path, resolutions, seen, token_scopes, prefixes):
     """Replay this runner's per-cell serialized history from durable invocations.
 
     This is deliberately narrower than the MR-15 concurrent linearizability
@@ -348,12 +354,13 @@ def reconcile(path, *, resolutions=()):
     resolution; the original cell remains quarantined until then. Overlapping
     per-cell invocations always refuse reconciliation.
     """
-    states, seeds, pending, busy, seen = {}, {}, {}, set(), set()
+    states, seeds, pending, busy = {}, {}, {}, set()
     quarantined = set()
     recovered = 0
     order = 0
     commands = queries = 0
-    token_scopes = {}
+    def prefix(cell, sequence):
+        return json.dumps((cell, sequence))
 
     def check_token(reply):
         token = reply['version_token']
@@ -363,7 +370,7 @@ def reconcile(path, *, resolutions=()):
         # fingerprints, so replay cannot borrow a token already observed on
         # another cell or a different version of the same cell.
         fingerprint = hashlib.sha256(token.encode()).digest()
-        scope = reply['cell'], reply['incarnation'], reply['sequence']
+        scope = json.dumps((reply['cell'], reply['incarnation'], reply['sequence']))
         if token_scopes.setdefault(fingerprint, scope) != scope:
             raise ValueError('version token reused across logical cell versions')
 
@@ -390,13 +397,14 @@ def reconcile(path, *, resolutions=()):
                                 'client': invocation['command_id'].split(':')[0], 'group': reply['group'],
                                 'incarnation': reply['incarnation'], 'group_incarnation': reply['group_incarnation'],
                                 'cell': reply['cell'], 'sequence': reply['sequence'], 'durability': reply['durability'],
-                                'version_token': reply['version_token'], 'prefixes': {reply['sequence']: json.dumps(expected, sort_keys=True)}}
+                                'version_token': reply['version_token']}
+                prefixes.setdefault(prefix(cell, reply['sequence']), json.dumps(expected, sort_keys=True))
                 commands += 1
             elif kind in ('invoke', 'reject'):
                 key = event['id']
-                if key in seen or cell not in states:
+                if cell not in states:
                     raise ValueError('duplicate offered identity or unseeded cell')
-                seen.add(key)
+                record_offer(seen, key)
                 if kind == 'reject':
                     continue
                 if cell in busy or input_digest(event['input']) != event['input_sha256']:
@@ -440,7 +448,7 @@ def reconcile(path, *, resolutions=()):
                             or reply['durability'] != current['durability']):
                         raise ValueError('command sequence, transition or durability mismatch')
                     current.update(state=expected, index=reply['index'], sequence=reply['sequence'], version_token=reply['version_token'], next_sequence=current['next_sequence']+1)
-                    current['prefixes'][reply['sequence']] = json.dumps(expected, sort_keys=True)
+                    prefixes.setdefault(prefix(cell, reply['sequence']), json.dumps(expected, sort_keys=True))
                     commands += 1
                 else:
                     consistency = invocation['input']['consistency']
@@ -450,7 +458,7 @@ def reconcile(path, *, resolutions=()):
                             raise ValueError('query does not cover preceding write')
                         if consistency == 'at-least' and invocation['min_version'] != current['version_token']:
                             raise ValueError('query minimum token mismatch')
-                    elif current['prefixes'].get(reply['sequence']) != json.dumps(reply['state'], sort_keys=True):
+                    elif prefixes.get(prefix(cell, reply['sequence'])) != json.dumps(reply['state'], sort_keys=True):
                         raise ValueError('stale query is not an acknowledged prefix')
                     queries += 1
             else:
@@ -459,4 +467,4 @@ def reconcile(path, *, resolutions=()):
         raise ValueError('incomplete ledger')
     return {'commands_including_seed': commands, 'queries': queries, 'cells': len(states),
             **({'recovered_commands': recovered} if resolutions else {}),
-            'final': {cell: {key: value for key, value in state.items() if key != 'prefixes'} for cell, state in states.items()}}
+            'final': states}

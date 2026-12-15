@@ -7,10 +7,10 @@ import json
 from pathlib import Path
 
 from raft_run import check_capacity, read_json, validate_profile
-from raft_topology import local_placement
+from raft_topology import check_arrivals, local_placement
 
 
-def catalog(nodes, schedule, seconds, warmup, small_delta=False):
+def catalog(nodes, schedule, seconds, warmup, small_delta=False, sustained=False):
     templates = read_json(Path(__file__).with_name('raft_profiles.json'))['profiles']
     profiles = {}
     for suffix in ('', '-s3'):
@@ -22,6 +22,8 @@ def catalog(nodes, schedule, seconds, warmup, small_delta=False):
             profile['cell_schedule'] = 'balanced'
         elif schedule != 'uniform':
             raise ValueError('unsupported schedule')
+        if sustained:
+            profile['sustained'] = True
         if small_delta:
             profile['max_payload_bytes'] = 1024 * 1024
         profile['arrival'] = dict(rate_per_second=1020, max_inflight=256, max_lateness_ms=100)
@@ -30,8 +32,7 @@ def catalog(nodes, schedule, seconds, warmup, small_delta=False):
         profile['qualification'] = 'Distributed RF3 pilot in a single Colima VM with RustFS. Production capacity remains unqualified.'
         check_capacity(validate_profile(profile))
         local_placement(profile)
-        if (seconds + warmup) * profile['arrival']['rate_per_second'] > 1_000_000:
-            raise ValueError('local ledger analysis bound is one million arrivals')
+        check_arrivals(profile)
         profiles[f'local-{nodes}-1k{suffix}'] = profile
     return {'format': 1, 'profiles': profiles}
 
@@ -41,6 +42,7 @@ if __name__ == '__main__':
     parser.add_argument('--nodes', type=int, choices=(3, 4, 5), required=True)
     parser.add_argument('--schedule', choices=('uniform', 'balanced'), default='balanced')
     parser.add_argument('--small-delta', action='store_true', help='enforce a 1 MiB encoded delta ceiling')
+    parser.add_argument('--sustained', action='store_true', help='allow a balanced 1800-second run with disk-backed replay')
     parser.add_argument('--seconds', type=int, default=120)
     parser.add_argument('--warmup', type=int, default=30)
     print(json.dumps(catalog(**vars(parser.parse_args())), indent=2))

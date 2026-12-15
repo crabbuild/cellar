@@ -33,7 +33,20 @@ pub(super) async fn qualify(rooted: bool, backend: Arc<dyn ObjectStore>) -> Resu
     let base = archive
         .upload_checkpoint(&cluster.domain, source(&sources, &cluster)?)
         .await?;
+    let group = cluster.voters[0]
+        .log
+        .cell_group(&cluster.birth.route().history)?;
+    let tails = CellGroupArchiveTailPool::new(Default::default())?;
+    let mut prefix = None;
     for name in ["alpha", "beta", "cell-000", "cell-001"] {
+        if name == "cell-001" {
+            let current = cluster.voters[0].owner.as_ref().unwrap().manifest().clone();
+            prefix = Some(
+                archive
+                    .upload_tail(&cluster.domain, &tails, &base, &group, &current)
+                    .await?,
+            );
+        }
         checkpoint_fixture::advance_partition(&mut cluster, name, &expected[name], rooted, Some(2))
             .await?;
         expected.insert(
@@ -41,11 +54,7 @@ pub(super) async fn qualify(rooted: bool, backend: Arc<dyn ObjectStore>) -> Resu
             images::image(Some(&expected[name]), "UPDATE value SET n=n+1")?,
         );
     }
-    let group = cluster.voters[0]
-        .log
-        .cell_group(&cluster.birth.route().history)?;
     let current = cluster.voters[0].owner.as_ref().unwrap().manifest().clone();
-    let tails = CellGroupArchiveTailPool::new(Default::default())?;
     let reference = archive
         .upload_tail(&cluster.domain, &tails, &base, &group, &current)
         .await?;
@@ -57,6 +66,61 @@ pub(super) async fn qualify(rooted: bool, backend: Arc<dyn ObjectStore>) -> Resu
         .map(|entry| tail_fixture::entry_path(&index, entry))
         .collect::<Result<Vec<_>>>()?;
     ensure!(paths.len() == 4, "expected four real committed changes");
+    // Re-uploading the exact source rechecks the previously created entries.
+    // Hold their confirmation reads to observe the upload window independently
+    // of download/replay. Finishing the second first must preserve log order.
+    let hold = store.hold_object_reads(paths.clone());
+    let mut uploading =
+        Box::pin(archive.upload_tail(&cluster.domain, &tails, &base, &group, &current));
+    cellar::asyncrt::select! {
+        result = &mut uploading => {
+            result?;
+            anyhow::bail!("tail upload skipped entry confirmations");
+        }
+        result = tokio::time::timeout(Duration::from_secs(5), entered(&hold.0)) => {
+            result.context("tail upload serialized independent confirmations")?;
+        }
+    }
+    hold.0.release(1);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(40), &mut uploading)
+            .await
+            .is_err()
+    );
+    assert_eq!(hold.0.started.load(Ordering::Acquire), 3);
+    assert_eq!(tails.usage().operations, 1);
+    for n in 0..paths.len() {
+        hold.0.release(n);
+    }
+    assert_eq!(uploading.await?.reference(), reference.reference());
+    assert_eq!(hold.0.started.load(Ordering::Acquire), 15);
+    drop(hold);
+    // A one-entry successor can confirm its entry and index together. The
+    // index alone cannot return a witness, even if its bytes already exist.
+    let prefix = prefix.context("three-entry prefix")?;
+    let hold = store.hold_object_reads(vec![paths[3].clone(), index]);
+    let mut extending =
+        Box::pin(archive.extend_tail(&cluster.domain, &tails, &prefix, &group, &current));
+    cellar::asyncrt::select! {
+        result = &mut extending => {
+            result?;
+            anyhow::bail!("tail extension skipped confirmations");
+        }
+        result = tokio::time::timeout(Duration::from_secs(5), entered(&hold.0)) => {
+            result.context("tail extension serialized the entry and index")?;
+        }
+    }
+    hold.0.release(1);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(40), &mut extending)
+            .await
+            .is_err()
+    );
+    assert_eq!(tails.usage().operations, 1);
+    hold.0.release(0);
+    assert_eq!(extending.await?.reference(), reference.reference());
+    drop(hold);
+    drop(prefix);
     let applier = destination(&cluster).await?;
     let pool = CellGroupCheckpointPool::new(checkpoint_fixture::limits())?;
     let receiver_group = cluster.voters[2]

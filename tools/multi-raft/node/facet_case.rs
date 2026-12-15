@@ -1,6 +1,6 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Ordinary native SDK workload for the owned Docker/RustFS facet drill.
+//! Ordinary native SDK workload for the owned process and Docker/RustFS facet drill.
 
 use super::*;
 use cellar::engine_api::{HttpResponse, RequestBody, RpcData};
@@ -26,6 +26,17 @@ pub(super) fn application(class: RaftClass, commands: Arc<AtomicUsize>) -> Resul
             Ok(Arc::new(Ledger { depth, storage }))
         },
     )?;
+    let class = class.facet_class("LedgerV2", [94; 32], |context, _| {
+        let depth = context
+            .facet()
+            .context("upgraded child startup context")?
+            .depth;
+        ensure!(depth == 1);
+        Ok(Arc::new(Ledger {
+            depth,
+            storage: context.storage()?,
+        }))
+    })?;
     let registry = Registry::new(|_, _| Box::pin(async { Ok(Output::Done) })).raft_cell(
         class,
         move |context, identity| {
@@ -40,10 +51,18 @@ pub(super) fn application(class: RaftClass, commands: Arc<AtomicUsize>) -> Resul
 }
 
 fn get(context: &Turn, name: &str) -> Result<cellar::sdk::facets::Facet> {
-    context.facets()?.get(context, name, |context| {
+    open_class(context, name, "Ledger")
+}
+
+fn open_class(
+    context: &Turn,
+    name: &str,
+    class: &'static str,
+) -> Result<cellar::sdk::facets::Facet> {
+    context.facets()?.get(context, name, move |context| {
         Box::pin(async move {
             Ok(Startup {
-                class: context.exported_cell_class("Ledger")?,
+                class: context.exported_cell_class(class)?,
                 id: Some(StructuredValue::from_json(json!("fixture-ledger"))?),
             })
         })
@@ -89,7 +108,7 @@ impl Cell for Parent {
             self.commands.fetch_add(1, Ordering::AcqRel);
             let (sequence, input): (u64, Vec<u8>) = serde_json::from_value(json_rpc(args)?)?;
             ensure!(
-                matches!(input.as_slice(), [1] | [3]),
+                matches!(input.as_slice(), [1] | [2] | [3] | [4]),
                 "bounded increment input"
             );
             ensure!(
@@ -97,7 +116,8 @@ impl Cell for Parent {
                 "undeclared facet admitted"
             );
             let facets = context.facets()?;
-            let handle = get(&context, "account")?;
+            let implementation = if input == [4] { "LedgerV2" } else { "Ledger" };
+            let handle = open_class(&context, "account", implementation)?;
             if input == [3] {
                 // The child writes its own DB and a nested DB before refusing.
                 // The parent catches that error, then checks the saved child.
@@ -130,6 +150,9 @@ impl Cell for Parent {
                 .sql("UPDATE value SET n=n+1 RETURNING n", &[])?;
             let value = rows[0][0].as_u64().context("native parent value")?;
             handle.rpc(&context, "write", rpc(json!(value))).await?;
+            if input == [2] {
+                handle.rpc(&context, "large", rpc(Value::Null)).await?;
+            }
             let response = handle
                 .fetch(
                     &context,
@@ -170,7 +193,7 @@ impl Cell for Parent {
                         == Some(&CommandFailure::UnsupportedCapability)
                 );
             }
-            let replacement = get(&context, "account")?;
+            let replacement = open_class(&context, "account", implementation)?;
             let count = json_rpc(replacement.rpc(&context, "read", rpc(Value::Null)).await?)?;
             ensure!(count == value, "abort lost the child data");
             if value == 1 {
@@ -187,6 +210,27 @@ impl Cell for Parent {
                 let recreated = get(&context, "temporary")?;
                 ensure!(json_rpc(recreated.rpc(&context, "read", rpc(Value::Null)).await?)? == 0);
                 facets.delete(&context, "temporary").await?;
+            }
+            if input == [2] {
+                facets.upgrade(
+                    &context,
+                    "account",
+                    context.exported_cell_class("Ledger")?,
+                    context.exported_cell_class("LedgerV2")?,
+                )?;
+                ensure!(replacement
+                    .rpc(&context, "read", rpc(Value::Null))
+                    .await
+                    .err()
+                    .is_some_and(|err| err.is::<AbortError>()));
+                let upgraded = open_class(&context, "account", "LedgerV2")?;
+                ensure!(
+                    json_rpc(
+                        upgraded
+                            .rpc(&context, "read-child", rpc(Value::Null))
+                            .await?
+                    )? == value
+                );
             }
             let identity = context.identity().context("parent identity")?;
             ensure!(identity.scope == self.scope);
@@ -220,7 +264,9 @@ impl Cell for Ledger {
                 })),
                 Invocation::CellRpc { method, args } if method == "write" || method == "fail" => {
                     let value = json_rpc(args)?;
-                    let marker = if self.depth == 1 {
+                    let marker = if context.identity().is_some_and(|id| id.class == "LedgerV2") {
+                        "upgraded"
+                    } else if self.depth == 1 {
                         "balance"
                     } else {
                         "entries"
@@ -235,6 +281,16 @@ impl Cell for Ledger {
                         child.rpc(&context, "write", rpc(value)).await?;
                     }
                     ensure!(method != "fail", "facet rollback probe");
+                    Ok(Output::Rpc(rpc(Value::Null)))
+                }
+                Invocation::CellRpc { method, .. } if method == "large" => {
+                    self.storage.sql(
+                        "CREATE TABLE payload(id INTEGER PRIMARY KEY, data BLOB)",
+                        &[],
+                    )?;
+                    self.storage.sql(
+                        "WITH RECURSIVE chunks(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM chunks WHERE n<288)
+                         INSERT INTO payload SELECT n, CAST(printf('%04096d',n) AS BLOB) FROM chunks", &[])?;
                     Ok(Output::Rpc(rpc(Value::Null)))
                 }
                 Invocation::CellRpc { method, .. } if method == "read" => {

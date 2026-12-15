@@ -1795,7 +1795,6 @@ impl Worker {
             crate::asyncrt::select! {
                 request = requests.recv() => {
                     let Some(request) = request else { return Ok(()); }; self.dispatch(request);
-                    for _ in 1..64 { let Ok(request) = requests.try_recv() else { break; }; self.dispatch(request); }
                 }
                 _ = stop.notified() => return Ok(()),
                 result = io => self.finish_batch(result)?,
@@ -1805,6 +1804,18 @@ impl Worker {
                 capacity = events.reserve(), if !self.outbox.is_empty() => { if capacity.is_err() { return Ok(()); } }
                 _ = output.wake.notified() => (),
                 _ = std::future::ready(()), if made => (),
+            }
+            // When disk completion wins the select, already queued commands
+            // can join the next Ready and cross-group persistence batch too.
+            // Keep the 64-request turn bound and never wait to fill a batch.
+            for _ in 1..64 {
+                if closing.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                let Ok(request) = requests.try_recv() else {
+                    break;
+                };
+                self.dispatch(request);
             }
         }
     }

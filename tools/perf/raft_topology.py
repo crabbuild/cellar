@@ -3,6 +3,8 @@
 """Bounded local placement and evidence checks for three-voter groups."""
 import math
 
+import raft_storage
+
 from raft_groups import BalancedSchedule, cached_layout, profile_layout, group_members
 
 
@@ -80,6 +82,7 @@ def verify_topology(rows, total, nodes, occupancy):
 
 
 def verify_resources(report, nodes):
+    raft_storage.verify(report, nodes)
     minimum = vm_requirements(nodes)
     require(report['vm']['cpus'] >= minimum['cpus'] and report['vm']['memory_bytes'] >= minimum['memory_bytes'],
             'insufficient recorded VM resources')
@@ -120,6 +123,21 @@ def verify_populations(rows, planned, profile):
             require(type(groups.get(key)) is int and groups[key] == value, 'physical group population differs from placement')
 
 
+def check_arrivals(profile):
+    timing = profile['timing']
+    rate = profile['arrival']['rate_per_second']
+    count = sum(math.ceil(timing[key] * rate) for key in ('warmup_seconds', 'measurement_seconds'))
+    if 'sustained' in profile:
+        require(profile['sustained'] is True and profile.get('cell_schedule') == 'balanced'
+                and timing['measurement_seconds'] == 1800 and timing['warmup_seconds'] <= 30
+                and profile['cells'] == dict(active=1000, total=1000, per_group=20)
+                and rate == 1020 and count <= 1_866_600
+                and profile['slo']['min_completed_per_second'] >= 1000,
+                'invalid sustained RF3 profile')
+    else:
+        require(count <= 1_000_000, 'local ledger analysis bound is one million arrivals')
+
+
 class BalancedTraffic:
     """Account for every planned arrival and only credit replies within the window."""
 
@@ -129,7 +147,7 @@ class BalancedTraffic:
         self.rate = profile['arrival']['rate_per_second']
         counts = {phase: arrival_count(profile['timing'][phase + '_seconds'], self.rate)
                   for phase in ('warmup', 'measurement')}
-        require(sum(counts.values()) <= 1_000_000, 'balanced schedule exceeds local ledger bound')
+        check_arrivals(profile)
         self.seen = {phase: bytearray(count) for phase, count in counts.items()}
         self.seconds = profile['timing']['measurement_seconds']
         self.layout = profile_layout(profile)
@@ -137,6 +155,7 @@ class BalancedTraffic:
         self.ingress = [{'node': node, 'offered': 0, 'submitted': 0, 'in_window': 0,
                          'queries': 0, 'commands': 0} for node in range(1, self.nodes + 1)]
         self.completed = set()
+        self.minutes = [0] * 30 if profile.get('sustained') else []
 
     def observe(self, event):
         kind = event['event']
@@ -164,6 +183,8 @@ class BalancedTraffic:
             require(type(end) in (float, int) and math.isfinite(end) and end >= event['scheduled_seconds'],
                     'invalid completion time')
             if end <= self.seconds:
+                if self.minutes:
+                    self.minutes[min(int(end // 60), 29)] += 1
                 self.completed.add(event['cell'])
                 row['in_window'] += 1
                 row['queries' if query else 'commands'] += 1
@@ -171,6 +192,7 @@ class BalancedTraffic:
     def summary(self):
         require(all(all(rows) for rows in self.seen.values()), 'incomplete balanced schedule')
         return {'planned_ingress': self.ingress, 'completed_cells': len(self.completed),
+                **({'completions_per_minute': self.minutes} if self.minutes else {}),
                 'in_window_per_second': sum(row['in_window'] for row in self.ingress) / self.seconds}
 
 

@@ -412,18 +412,19 @@ records the execution model and the remaining increments.
 ### Facets
 
 A shared class can open child cells whose databases live inside its own
-replicated image. Register the child's `Fetch` handler and declare it as a
+replicated image. Register the child's handlers and declare it as a
 facet of the parent:
 
 ```rust
 let source = source
-    .cell_events("Ledger", [EventKind::Fetch])
+    .cell_events("Ledger", [EventKind::Fetch, EventKind::FacetRpc, EventKind::Alarm])
     .shared_facet("Counter", "Ledger", LEDGER_SCHEMA)?; // change with the schema
 ```
 
 ```js
 const ledger = ctx.facets.get("ledger", { class: "Ledger", id: "account" });
 const response = await ledger.fetch(request("http://facet/add", { method: "POST" }));
+const balance = await ledger.rpc("balance");
 await ctx.facets.abort("ledger", "reset"); // keeps the child's database
 await ctx.facets.delete("ledger"); // deletes the child's subtree
 ```
@@ -431,9 +432,29 @@ await ctx.facets.delete("ledger"); // deletes the child's subtree
 A child's writes commit with the parent's command; a child that throws rolls
 back its own writes, and the parent can continue. A child may open its own
 facets, three levels deep. Handles belong to the invocation, open the child on
-the first fetch, and refuse with `FacetAborted` after `abort` or `delete`.
-A child registers only `Fetch` and is not itself shared. Fleet cells refuse
-facets with `UnsupportedCapability`. See the
+the first fetch or RPC, and refuse with `FacetAborted` after upgrade, abort or
+delete. Register Fetch or FacetRpc or both. The child dispatches JSON calls
+in `async facet_rpc({method, args}, ctx)`. To schedule an alarm, register Alarm,
+implement `async alarm(event, ctx)` and call
+`await ctx.storage.apply({alarm_at_ms: (await ctx.now()) + 1000})`.
+
+For a parent and child in different languages, register the child's events
+and call `Source::export_facet` on the providing source. In the Rust host,
+obtain `provider.facet_provider("Ledger")?` from the running application and
+pass it to `parent.with_facet("Counter", ledger)?`. Start the voters with the
+returned application and keep both runtimes alive. Use `FacetProvider::native`
+to supply a Rust child or `FacetProvider::install` on a Rust parent class.
+
+To switch implementations, declare both classes, then call
+`await ctx.facets.upgrade("ledger", {class: "Ledger"}, {class: "LedgerV2"})`
+on the existing child. Include any props on each class. Reopen with the new
+class and original id. Upgrades preserve the database, descendants and alarms.
+The replacement must support the existing schema and any declared alarms.
+
+Embedded V8 also supports `Source::dynamic_facet` for host-approved class
+expressions supplied at runtime. Each event runs in its own isolate in the
+host process. Use only reviewed code. Fleet cells refuse facets with
+`UnsupportedCapability`. See the
 [facets design](../../docs/design/multi-raft/cell-groups/facets.md#javascript-and-python-cells).
 
 ## Build and deliver

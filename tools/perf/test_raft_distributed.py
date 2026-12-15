@@ -156,6 +156,29 @@ class Distributed(unittest.TestCase):
         self.assertEqual(profile['skew'], dict(hot_fraction=0, hot_probability=0))
         self.assertEqual(profile['cells']['active'], 1000)
 
+    def test_long_ledgers_require_explicit_balanced_sustained_profile(self):
+        for nodes in (3, 5):
+            profiles = catalog(nodes, 'balanced', 1800, 30, sustained=True)['profiles']
+            for profile in profiles.values():
+                self.assertTrue(validate_profile(profile)['sustained'])
+                with self.assertRaisesRegex(ValueError, 'sustained'):
+                    validate_profile({**profile, 'arrival': {**profile['arrival'], 'rate_per_second': 1021}})
+        for mode, seconds, warmup in [('uniform', 1800, 0), ('balanced', 1801, 0), ('balanced', 1800, 31)]:
+            with self.assertRaisesRegex(ValueError, 'sustained'):
+                catalog(5, mode, seconds, warmup, sustained=True)
+
+    def test_sustained_gate_refuses_a_short_minute_or_an_ambiguous_result(self):
+        profile = catalog(3, 'balanced', 1800, 0, sustained=True)['profiles']['local-3-1k']
+        summary = dict(latency_ms={'p99': 5}, error_fraction=0, counts={}, completed_per_second=1010)
+        minutes = [60600] * 30
+        distribution = dict(completed_cells=1000, in_window_per_second=1010, completions_per_minute=minutes)
+        self.assertTrue(traffic_objectives(summary, profile, distribution))
+        minutes[2] = 59999
+        self.assertFalse(traffic_objectives(summary, profile, distribution))
+        minutes[2] = 60600
+        summary['counts']['ambiguous'] = 1
+        self.assertFalse(traffic_objectives(summary, profile, distribution))
+
     def test_invalid_profiles_are_refused(self):
         profile = catalog(5, 'balanced', 15, 0)['profiles']['local-5-1k']
         for field, value in [('cell_schedule', 'invalid'), ('read_fraction', 1),

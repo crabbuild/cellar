@@ -689,18 +689,21 @@ pub(super) async fn drive(
         .map_err(CellGroupArchiveError::from)?;
     tracing::debug!(target: "cellar::raft::group_archive", ?node, ?group, stage = "captured",
         index = source.marker().position().index.get());
-    let uploaded = if demand.outputs {
-        // A waiting S3 response needs this exact cut. Prefer a complete image
-        // over reading and replaying an older checkpoint's tail on its original
-        // request budget. Background publication may amortize image uploads.
-        upload
-            .upload_cut(execution, &registration.tails, source)
-            .await?
-    } else {
-        upload
-            .upload_next_cut(execution, &registration.tails, record.head.as_ref(), source)
-            .await?
-    };
+    // Foreground cuts may extend the exact journal-owned checkpoint too.
+    // The immutable suffix still goes through independent physical replay
+    // and receipt verification. A same-index retry needs a complete cut.
+    let previous = record.head.as_ref().filter(|head| {
+        !demand.outputs || head.marker().position().index != source.marker().position().index
+    });
+    let uploaded = upload
+        .upload_next_cut(
+            execution,
+            &registration.tails,
+            previous,
+            source,
+            demand.outputs,
+        )
+        .await?;
     tracing::debug!(target: "cellar::raft::group_archive", ?node, ?group, stage = "uploaded");
     // A new cut is selected only after its publisher read every object, so a
     // damaged dependency still stops publication and the coverage can prove

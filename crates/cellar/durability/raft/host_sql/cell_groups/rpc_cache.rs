@@ -167,8 +167,19 @@ impl RpcCache {
                 state.idle.remove(&cell)
             })
         };
-        if let Some(evicted) = evicted {
+        if let Some(mut evicted) = evicted {
+            // Keep the slot charged while closing the old instance, then
+            // transfer it directly. Releasing it to the semaphore first lets
+            // a concurrent worker steal it and spuriously refuse this caller
+            // even when more idle instances could have been evicted.
+            let permit = evicted.value.permit.take();
             self.retire(evicted.value)?;
+            if self.closed.load(Ordering::Acquire) {
+                return Err(unavailable());
+            }
+            if let Some(slot) = permit.and_then(Arc::into_inner) {
+                return Ok(slot);
+            }
         }
         self.slots
             .clone()

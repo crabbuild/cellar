@@ -1124,8 +1124,8 @@ class _Cell:
 
 
 class _Facet:
-    """A facet handle. It opens the child on its first fetch, belongs to the
-    invocation that created it, and refuses with FacetAborted after abort or
+    """A facet handle. It opens the child on its first fetch or RPC, belongs to the
+    invocation that created it, and refuses with FacetAborted after upgrade, abort or
     delete. Call ``facets.get`` again to reopen the child."""
 
     def __init__(self, context: Context, name: str, startup) -> None:
@@ -1152,6 +1152,11 @@ class _Facet:
         value = await self._context._call("facet.fetch", handle=handle, request=request._wire())
         return Response(base64.b64decode(value["body"]), value["status"], value["headers"])
 
+    async def rpc(self, method: str, *args: JSON) -> JSON:
+        """Invoke the child's facet_rpc handler with owned JSON arguments."""
+        return await self._context._call("facet.rpc", handle=await self._open(),
+                                         method=method, args=list(args))
+
 
 class _Facets:
     """Child cells of a shared parent, declared with ``Source::shared_facet``.
@@ -1165,6 +1170,10 @@ class _Facets:
         """``startup`` is ``{"class": ..., "id"?: str, "props"?: dict}`` or a
         callable (sync or async) returning one; it runs at most once."""
         return _Facet(self._context, name, startup)
+
+    async def upgrade(self, name: str, expected: Mapping, replacement: Mapping) -> None:
+        """Compare class and props, preserving the stored identity and database."""
+        await self._context._call("facet.upgrade", name=name, expected=expected, replacement=replacement)
 
     async def abort(self, name: str, reason: JSON = None) -> None:
         """Retire the running child and keep its database."""
