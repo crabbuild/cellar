@@ -329,3 +329,211 @@ async fn bundle_gc_skips_its_listing_only_while_an_empty_prefix_is_provably_unch
     checked??;
     Ok(())
 }
+
+async fn with_throttled_log(
+    check: impl AsyncFnOnce(
+        &NodeLogManager,
+        &object_store::throttle::ThrottledStore<object_store::memory::InMemory>,
+    ) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    use crate::ltx_replication::Replication;
+    use crate::sdk::{ExecutionDomain, ReplicaStorage, ReplicaStorageOptions, ReplicationOptions};
+
+    let directory = tempfile::tempdir()?;
+    let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
+    let checked = domain
+        .run(async {
+            let bucket = Arc::new(crate::bucket::Bucket::open_dev(
+                &directory.path().join("objects.sqlite"),
+            )?);
+            let ownership = Arc::new(crate::ownership_store::BucketOwnership::new(
+                (*bucket).clone(),
+                (*bucket).clone(),
+                "bundle-index".into(),
+                "bundle-index-generation".into(),
+            ));
+            ownership.prepare_lineage().await?;
+            let replica = Replication::start(
+                &directory.path().join("replicas"),
+                ReplicaStorage::new(
+                    bucket.store.clone(),
+                    ReplicaStorageOptions {
+                        prefix: bucket.prefix.clone(),
+                        ..Default::default()
+                    },
+                )?,
+                ReplicationOptions {
+                    compaction: None,
+                    ..Default::default()
+                },
+            )?;
+            let mut slow = (*bucket).clone();
+            let throttle = Arc::new(object_store::throttle::ThrottledStore::new(
+                object_store::memory::InMemory::new(),
+                object_store::throttle::ThrottleConfig::default(),
+            ));
+            slow.store = throttle.clone();
+            let manager = Arc::new(NodeLogManager::new(
+                &ownership.log_session()?,
+                Arc::new(slow),
+                Arc::new(OwnLog {
+                    ownership,
+                    nudge: Box::new(|| {}),
+                    write_lock: tokio::sync::Mutex::new(()),
+                }),
+                replica.ltx(),
+                Arc::new(NoPeers),
+                LogOptions::default(),
+            )?);
+            let mut owner = DurabilityOwner::new(manager.clone(), false);
+            let result = check(&manager, &throttle).await;
+            owner.shutdown_local().await;
+            result
+        })
+        .await;
+    domain.shutdown().await;
+    checked??;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn historical_gc_drains_proven_rows_and_backs_off_until_coverage_arrives(
+) -> anyhow::Result<()> {
+    use cellar_ltx::{bundle, ltx, TXID};
+    with_throttled_log(async |manager, throttle| {
+        let header = ltx::Header {
+            version: ltx::VERSION,
+            flags: ltx::HEADER_FLAG_NO_CHECKSUM,
+            page_size: 4096,
+            commit: 1,
+            min_txid: TXID(1),
+            max_txid: TXID(1),
+            ..Default::default()
+        };
+        let body = bundle::encode(&[bundle::BundleEntry {
+            cell: "Counter:slow".into(),
+            cell_epoch: 1,
+            txid: 1,
+            bytes: ltx::encode_file(&header, &[(1, vec![0; 4096])], 0)?,
+        }])?;
+
+        let segment = ltx::encode_file(&header, &[(1, vec![0; 4096])], 0)?;
+        manager
+            .ltx
+            .upload_raw_l0("Counter:slow", 1, 1, 1, &segment)
+            .await?;
+        let history = format!("log/{}/{}/old/bundle", manager.node, manager.lineage);
+        let current = format!("log/{}/bundle/live", manager.session);
+        let missing = format!("{history}/uncovered");
+        manager.bucket.put(&current, body.clone()).await?;
+        manager
+            .bucket
+            .put(
+                &missing,
+                bundle::encode(&[bundle::BundleEntry {
+                    cell: "Counter:slow".into(),
+                    cell_epoch: 2,
+                    txid: 1,
+                    bytes: segment.clone(),
+                }])?,
+            )
+            .await?;
+        for i in 0..20 {
+            manager
+                .bucket
+                .put(&format!("{history}/{i:02}"), body.clone())
+                .await?;
+        }
+        throttle.config_mut(|cfg| cfg.wait_get_per_call = std::time::Duration::from_millis(150));
+        manager.gc_other_generations().await?;
+        let remaining = manager.bucket.list(&history).await?.len();
+        anyhow::ensure!(
+            remaining > 1 && remaining < 21,
+            "expected a partial batch, got {remaining} objects"
+        );
+        throttle.config_mut(|cfg| cfg.wait_get_per_call = std::time::Duration::ZERO);
+        for _ in 0..2 {
+            manager.gc_other_generations().await?;
+        }
+        anyhow::ensure!(manager.bucket.list(&history).await?.len() == 1);
+        anyhow::ensure!(manager.bucket.get(&missing).await?.is_some());
+        anyhow::ensure!(manager.bucket.get(&current).await?.is_some());
+
+        // Advance two whole cycles with only uncovered history left.
+        for _ in 0..2 {
+            manager.gc_other_generations().await?;
+        }
+        let idle = manager.other_generation_gc_idle.lock().unwrap().idle_ms;
+        anyhow::ensure!(idle >= 2 * LOG_MAINTENANCE_TICK_MS);
+        manager
+            .ltx
+            .upload_raw_l0("Counter:slow", 2, 1, 1, &segment)
+            .await?;
+        throttle.config_mut(|cfg| cfg.wait_list_per_call = std::time::Duration::from_secs(30));
+        manager.gc_other_generations_if_due().await?;
+        throttle.config_mut(|cfg| cfg.wait_list_per_call = std::time::Duration::ZERO);
+        anyhow::ensure!(manager.bucket.get(&missing).await?.is_some());
+        manager.gc_other_generations().await?;
+        anyhow::ensure!(manager.bucket.get(&missing).await?.is_none());
+        anyhow::ensure!(manager.bucket.get(&current).await?.is_some());
+        anyhow::ensure!(manager.other_generation_gc_idle.lock().unwrap().idle_ms == 0);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dead_leader_sweep_reuses_only_unchanged_logless_tombstones() -> anyhow::Result<()> {
+    with_throttled_log(async |manager, throttle| {
+        let node = "peer-test";
+        let key = lease_key(node);
+        let mut lease = crate::ownership_store::NodeLeaseWire {
+            lineage: manager.lineage.clone(),
+            node: node.into(),
+            expires_ms: 0,
+            addr: String::new(),
+            probe_public_key: String::new(),
+            peer_protocol: 1,
+            paced_handoff: true,
+            generation: "peer-generation".into(),
+            log: None,
+            load: Default::default(),
+        };
+        manager
+            .bucket
+            .put(&key, serde_json::to_vec(&lease)?)
+            .await?;
+        manager.sweep_dead_leaders().await?;
+        // A single GET would exceed the entire test window.
+        throttle.config_mut(|cfg| cfg.wait_get_per_call = std::time::Duration::from_secs(30));
+        crate::asyncrt::timeout(
+            std::time::Duration::from_secs(2),
+            manager.sweep_dead_leaders(),
+        )
+        .await??;
+        throttle.config_mut(|cfg| cfg.wait_get_per_call = std::time::Duration::ZERO);
+        // Reuse the key with a sealed record. A fresh read must drive
+        // the sealed-session collector even though expiry is still zero.
+        lease.log = Some(crate::ownership_store::NodeLogWire {
+            state: "sealed".into(),
+            epoch: 1,
+            ensemble: Vec::new(),
+            tiered: 0,
+            may_have_fleet_acks: false,
+            claimant: None,
+            claimed_ms: None,
+        });
+        let bundle = format!("log/{node}/{}/{}/bundle/1", lease.lineage, lease.generation);
+        manager.bucket.put(&bundle, vec![0]).await?;
+        manager
+            .bucket
+            .put(&key, serde_json::to_vec(&lease)?)
+            .await?;
+        manager.sweep_dead_leaders().await?;
+        anyhow::ensure!(manager.bucket.get(&bundle).await?.is_none());
+        anyhow::ensure!(manager.bucket.get(&key).await?.is_some());
+
+        Ok(())
+    })
+    .await
+}
