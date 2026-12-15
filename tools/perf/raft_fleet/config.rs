@@ -14,6 +14,10 @@ pub struct Config {
     pub physical_host: [u8; 16],
     pub owner: String,
     pub nodes: u8,
+    /// Nodes seeded initially when the last node is staged empty for a later
+    /// scale-out. Absent, a six-node policy stages its sixth node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_active: Option<u8>,
     pub cells: u32,
     pub cells_per_group: u32,
     pub group_capacity: u32,
@@ -43,8 +47,13 @@ impl Config {
         if self.ec2.as_ref().is_some_and(|host| host.start_balanced) {
             self.nodes
         } else {
-            self.nodes.min(5)
+            self.initial_active.unwrap_or(self.nodes.min(5))
         }
+    }
+
+    /// Whether the last node starts Registered and empty for scale-out.
+    pub fn staged(&self) -> bool {
+        self.initial_nodes() < self.nodes
     }
 
     pub fn placement(&self) -> Result<Placement> {
@@ -65,6 +74,12 @@ impl Config {
                 (3..=6).contains(&self.nodes)
             },
             "invalid managed fleet size for platform"
+        );
+        ensure!(
+            self.initial_active.is_none_or(|active| self.ec2.is_none()
+                && matches!(active, 4 | 5)
+                && active + 1 == self.nodes),
+            "initial_active must stage exactly one node after four or five active nodes"
         );
         ensure!(
             (1..=4096).contains(&self.group_capacity),

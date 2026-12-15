@@ -1,0 +1,81 @@
+{
+  "nodes": 5,
+  "initial_active": 4,
+  "cells": 1000,
+  "cells_per_group": 10,
+  "group_capacity": 112,
+  "image_bytes": 1048576,
+  "extent_bytes": 10152312832,
+  "replay_extent_bytes": 134217728,
+  "durable_bytes": 21267218432,
+  "incarnation": [
+    61,
+    61,
+    61,
+    61,
+    61,
+    61,
+    61,
+    61,
+    61,
+    61,
+    61,
+    61,
+    61,
+    61,
+    61,
+    61
+  ],
+  "physical_host": [
+    62,
+    62,
+    62,
+    62,
+    62,
+    62,
+    62,
+    62,
+    62,
+    62,
+    62,
+    62,
+    62,
+    62,
+    62,
+    62
+  ],
+  "owner": "four-plus-one",
+  "storage": {
+    "metadata_bytes": 134217728,
+    "raft_bytes": 1073741824,
+    "images_bytes": 22342008832,
+    "replay_bytes": 402653184,
+    "object_store_bytes": 17179869184,
+    "snapshot_scratch_bytes": 134217728,
+    "extent_cache_bytes": 67108864
+  },
+  "resources": {
+    "placement": {
+      "revision": 1,
+      "distinct_zones": false,
+      "distinct_regions": false,
+      "max_work": 1000000
+    },
+    "durable_overhead_bytes": 11871977472,
+    "resident": {
+      "engine_slots": 1,
+      "durable_bytes": 83886080,
+      "memory_bytes": 8388608
+    },
+    "peak": {
+      "engine_slots": 1,
+      "durable_bytes": 167772160,
+      "memory_bytes": 16777216
+    },
+    "reserve": {
+      "engine_slots": 0,
+      "durable_bytes": 0,
+      "memory_bytes": 0
+    }
+  }
+}

@@ -65,6 +65,9 @@ def engine(context, failure_directory=None):
 
 def validate_policy(policy):
     require(type(policy['nodes']) is int and 3 <= policy['nodes'] <= 6, 'three to six nodes required')
+    active = policy.get('initial_active')
+    require(active is None or (type(active) is int and active in (4, 5) and active + 1 == policy['nodes']),
+            'initial_active must stage exactly one node after four or five active nodes')
     require(type(policy['group_capacity']) is int and 1 <= policy['group_capacity'] <= 4096, 'invalid group capacity')
     require(type(policy['cells']) is int and 1 <= policy['cells'] <= 1000000
             and type(policy['cells_per_group']) is int and 1 <= policy['cells_per_group'] <= MAX_OCCUPANCY,
@@ -88,7 +91,15 @@ def validate_policy(policy):
 
 
 def initial_nodes(policy):
-    return min(policy['nodes'], 5)
+    """Nodes that receive the initial RF3 seed. A six-node policy stages its
+    last node implicitly; `initial_active` stages one after four or five."""
+    active = policy.get('initial_active')
+    return min(policy['nodes'], 5) if active is None else active
+
+
+def staged_node(policy):
+    """The empty node that scale-out qualifies and activates, if any."""
+    return policy['nodes'] if initial_nodes(policy) < policy['nodes'] else None
 
 
 def provision(args):

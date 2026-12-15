@@ -31,6 +31,7 @@ fn config() -> Config {
         physical_host: [90; 16],
         owner: "managed-lab-test".into(),
         nodes: 5,
+        initial_active: None,
         cells: 4,
         cells_per_group: 2,
         group_capacity: 4,
@@ -425,5 +426,30 @@ fn ec2_dense_counter_requires_backing_for_all_replica_images() -> Result<()> {
     ensure!(short.validate().is_err());
     input.ec2 = None;
     ensure!(input.validate().is_err());
+    Ok(())
+}
+
+#[test]
+fn managed_policy_stages_one_node_after_four_active() -> Result<()> {
+    let mut input = config();
+    ensure!(input.initial_nodes() == 5 && !input.staged());
+    input.initial_active = Some(4);
+    input.validate()?;
+    ensure!(input.initial_nodes() == 4 && input.staged());
+    ensure!(input.placement()?.voters(0) == [1, 2, 3]);
+    let mut six = config();
+    six.nodes = 6;
+    ensure!(six.initial_nodes() == 5 && six.staged());
+    six.initial_active = Some(5);
+    six.validate()?;
+    for (nodes, active) in [(5, 3), (5, 5), (6, 4), (4, 3)] {
+        let mut invalid = config();
+        invalid.nodes = nodes;
+        invalid.initial_active = Some(active);
+        ensure!(
+            invalid.validate().is_err(),
+            "accepted {nodes} nodes with {active} active"
+        );
+    }
     Ok(())
 }

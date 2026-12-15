@@ -324,7 +324,7 @@ def measure(run, transition_seconds, interrupt_controller, keep=None, *, seed_re
         load('warmup-six', profile['timing']['warmup_seconds'])
         load('steady-six', profile['timing']['measurement_seconds'])
         report['correctness'] = {}
-        boots = {6: placement['sixth_boot']}
+        boots = {placement['staged_node']: placement['staged_boot']}
         verify('scale-out', placement, ingress, boots)
         steady = ['steady-five', 'steady-six']
         if keep is not None:

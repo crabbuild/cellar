@@ -10,6 +10,31 @@ failure lab, not independent-host availability qualification.
 
 ## Scale-out and scale-in
 
+A policy can stage one empty node for scale-out. With `nodes` set to `6`, the
+sixth node is staged implicitly. Set `"initial_active": 4` with `"nodes": 5`
+to seed four nodes and stage the fifth (4+1), or `"initial_active": 5` with
+`"nodes": 6` to state the six-node default. No other combination is accepted.
+The seed, `scale-out`, `scale-in` and `online-scale-in` commands below act on
+the staged node, whichever profile it belongs to. A staged profile uses the
+topology controller, so `StartRecovery` is refused there as in the six-node lab.
+
+### Four active nodes and one staged node
+
+[`raft_fleet_four_plus_one.json`](raft_fleet_four_plus_one.json) is a starting
+policy for 1,000 counter cells in 100 groups of ten. Replace its
+`incarnation`, `physical_host` and `owner` for each run. The seed places all
+four three-node voter sets, giving every node 75 groups: 250 leader cells and
+750 served cells. Losing one of the four nodes leaves every survivor with all
+100 groups. `group_capacity` is 112 to hold those 100 groups plus movement
+headroom. After `scale-out` activates node five, each node serves 600 cells.
+
+Each lab image charge reserves eight times the 1-MiB image quota, so every
+cell copy reserves 8 MiB. The policy therefore needs about 22.4 GiB of backing
+per node and about 128 GiB for the fleet with RustFS. The ten-, five- and
+25-cell group layouts need the same disk, because the reservation scales with
+cells. Provisioning also needs seven VM CPUs and 19 GiB of VM memory. These are
+configuration bounds, not measured capacity or a performance recommendation.
+
 With `nodes` set to `6`, provisioning stages an empty sixth node. `admit` and
 `seed` activate and distribute the initial groups over nodes 1 through 5. The
 sixth node retains its Registered boot until the scale-out command qualifies
