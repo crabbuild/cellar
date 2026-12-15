@@ -5,7 +5,7 @@
 import argparse
 import json
 from pathlib import Path
-from raft_run import decode_json, input_digest, read_json, require, summarize_ledger, validate_profile
+from raft_run import decode_json, input_digest, read_json, require, summarize_ledger, traffic_objectives, validate_profile
 from raft_workload import reconcile
 from raft_metrics import phases, periodic
 from raft_faults import fault_evidence, validate_scenario
@@ -47,9 +47,12 @@ def analyze(root):
     require(recovery == report.get('recovery'), 'recovery differs from raw ledger')
     history = reconcile(root / 'operations.jsonl', resolutions=resolutions)
     with (root / 'operations.jsonl').open() as stream:
-        verify_traffic((decode_json(line) for line in stream), profile)
+        distribution = verify_traffic((decode_json(line) for line in stream), profile)
+    require(distribution == report.get('distribution'), 'traffic distribution differs from ledger')
     require(history['cells'] == profile['cells']['total'], 'missing seeded cells')
     summary = summarize_ledger(root / 'operations.jsonl', 'measurement', profile['timing']['measurement_seconds'])
+    passed = traffic_objectives(summary, profile, distribution)
+    require(passed is report.get('traffic_objectives_met'), 'traffic objective differs from ledger')
     require(summary == report['summary'], 'summary differs from raw operation ledger')
     require(summary['counts']['offered'] == report['measurement']['offered'], 'offered count differs')
     expected_offered = __import__('math').ceil(profile['arrival']['rate_per_second'] * profile['timing']['measurement_seconds'])
@@ -87,7 +90,8 @@ def analyze(root):
     return {'verified': True, 'scope': report['scenario'] + ' serialized workload, assigned three-voter replicas and archive coverage', 'placement': planned,
             'fault': fault, 'kernel': kernel, **({'log_reclamation': reclaimed} if report.get('log_reclamation_observed') else {}), **({'recovery': recovery} if recovery is not None else {}),
             'commands_including_seed': history['commands_including_seed'], 'queries': history['queries'],
-            'replicas': len(seen), 'summary': summary, 'performance': performance, 'limitations': report['limitations']}
+            'replicas': len(seen), 'summary': summary, 'traffic_objectives_met': passed, 'distribution': distribution,
+            'performance': performance, 'limitations': report['limitations']}
 
 
 if __name__ == '__main__':

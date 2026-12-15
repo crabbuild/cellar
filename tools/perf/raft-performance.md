@@ -52,6 +52,62 @@ stopped and that the network's `Containers` map is empty. Save that inspection,
 then remove only its immutable network ID. Keep data volumes and stopped
 containers as inspection artifacts; use a fresh directory for the next run.
 
+## Distributed traffic across 1,000 active cells
+
+The throughput goal is **1,000 successful operations/s across the fleet**.
+Score Quorum and S3 separately. The 50/50 mix exercises about 500 mutations/s
+and 500 at-least reads/s at the target. A write-only goal needs its own trial.
+Use fresh storage per mode and topology. The earlier 10 ops/s workload tracks
+latency under hot-cell skew and cannot establish the throughput ceiling.
+
+Set `lab` to a private directory outside the source tree on the workspace
+volume. Run the build above first and
+use the immutable image from that checkout. Use `--nodes 3`, `4` or `5`.
+For a 15-second diagnostic, add `--seconds 15 --warmup 0`. The default
+measurement lasts 120 seconds after a 30-second warmup.
+
+```sh
+python3 -B tools/perf/raft_distributed.py --nodes 5 > "$lab/distributed.json"
+python3 -B tools/perf/raft_run.py --profile "$lab/distributed.json" \
+  --profile-name local-5-1k --capacity-only
+python3 -B tools/perf/raft_run.py --profile "$lab/distributed.json" \
+  --profile-name local-5-1k --image "$image" --scenario healthy \
+  --output "$lab/quorum"
+python3 -B tools/perf/raft_analyze.py "$lab/quorum"
+```
+
+Stop the trial as
+described above before using `local-5-1k-s3` and a new output directory.
+Change the number in both names for other node counts.
+
+Each of 50 RF3 groups holds 20 cells. Every 50 arrivals visit all groups once.
+Every 1,000 visit all cells once and the next cycle reverses each cell's
+operation. Mutations target the assigned leader and reads the assigned follower.
+On five nodes, each leads 10 groups, stores 30 and receives 200 arrivals per
+cycle. With three or four nodes the group counts differ by at most one.
+The generator offers 1,020 operations/s with 256 outstanding requests at most.
+It never replaces a busy or quarantined cell. Concurrent ledger writes share
+a sync in batches of up to 32 records. Invocation records still reach durable
+storage before dispatch and completion records before cell reuse.
+
+The analyzer checks every scheduled ordinal including generator rejections.
+It reports planned ingress by node and counts successful replies received
+inside the measurement window. A pass requires at least one such response
+for each cell, 1,000 in-window completions/s, overall p99 at most 200 ms,
+at most 1% errors including generator rejections and full history, topology,
+replica and archive verification. Check the memory objective separately.
+Reported placement is a routing plan. Follower identity is checked in the
+read response. An unresolved mutation stops verification.
+
+Use `--schedule uniform` for the original seeded random sampler with zero
+hot skew and the original one-record journal. This diagnostic retains the
+original completion accounting including drain. Compare in-window counts
+directly from its ledger. A comparison to balanced traffic changes both the
+cell schedule and the journal, so it cannot isolate either effect.
+The one-million-arrival analysis cap currently excludes a continuous
+30-minute run at the new rate. Keep the cap until a bounded streaming
+history checker supports that workload.
+
 ## Three-voter placement across up to five nodes
 
 Use `local-five` or `local-five-s3` to run 150 cells with 30 active cells on five

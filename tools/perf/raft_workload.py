@@ -16,6 +16,8 @@ import random
 import threading
 import time
 
+from raft_groups import BalancedSchedule
+
 
 class Ledger:
     def __init__(self, path):
@@ -163,6 +165,7 @@ def run_load(profile, phase, seconds, state, ledger, send, run_id, *, clock=time
     rate = arrival['rate_per_second']
     limit = arrival['max_inflight']
     rng = random.Random(f"{profile['seed']}:{phase}")
+    schedule = BalancedSchedule(profile) if profile.get('cell_schedule') == 'balanced' else None
     active = profile['cells']['active']
     hot = max(1, math.ceil(active * profile['skew']['hot_fraction']))
     lock = threading.Lock()
@@ -234,8 +237,11 @@ def run_load(profile, phase, seconds, state, ledger, send, run_id, *, clock=time
         for index in range(offered):
             scheduled = index / rate
             sleep(max(0, began + scheduled - clock()))
-            cell = rng.randrange(hot) if rng.random() < profile['skew']['hot_probability'] else rng.randrange(active)
-            operation = 'query' if rng.random() < profile['read_fraction'] else 'command'
+            if schedule is not None:
+                cell, operation = schedule.arrival(index)
+            else:
+                cell = rng.randrange(hot) if rng.random() < profile['skew']['hot_probability'] else rng.randrange(active)
+                operation = 'query' if rng.random() < profile['read_fraction'] else 'command'
             # Draw the full offered operation before admission. A busy cell or
             # slow response must not change later RNG draws and workload skew.
             change = None

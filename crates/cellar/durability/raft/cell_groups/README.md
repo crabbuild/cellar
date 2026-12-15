@@ -439,6 +439,21 @@ per operation for I/O and staging in addition to its index and descriptor
 charges. With default limits that totals 28 MiB per operation and 56 MiB
 for two concurrent operations. Explicit byte budgets remain enforced.
 
+During verification, the blocking receiver merges the validated metadata
+sections with the payload stream in wire order. Only remote payloads occupy
+download slots. The receiver reuses its admitted extent scratch buffer across
+seals. Each image still requires the full physical checks. Seed downloads
+continue to check the pending ticket before every delivered fragment.
+
+For a full checkpoint with an empty tail, the upload fixes the checkpoint
+index locator after confirming all chunks. It selects the protected parent
+generation on a content match, otherwise the pending generation. The index
+and tail can then be created and read back concurrently under one archive
+permit. A failed attempt can leave an unselected object in the pending
+generation. Both confirmations must finish and the ticket must still be
+pending before the caller gets the cut. Neither object selects a head.
+Independent recovery and the publication CAS still follow.
+
 This is a format-1 hard cutover. Readers refuse indexes lacking the
 `metadata_before` field. Use fresh test namespaces. Existing archives
 must stay on a compatible binary.

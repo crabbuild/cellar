@@ -19,7 +19,7 @@ import urllib.error
 import urllib.request
 
 from raft import captured_node_limits, port_base, wait_for_placement
-from raft_workload import Ledger, input_digest, model, run_load, reconcile, raft_position
+from raft_workload import BatchedLedger, Ledger, input_digest, model, run_load, reconcile, raft_position
 from raft_metrics import phases, samples
 from raft_faults import SlowFollower, fault_evidence, preflight_pause, validate_scenario
 from store_faults import StorePause, is_store_fault
@@ -60,7 +60,7 @@ def read_json(path):
 def validate_profile(profile):
     required = {'topology', 'cells', 'database_bytes', 'write_bytes', 'read_fraction', 'read_consistency',
                 'skew', 'arrival', 'timing', 'durability', 'resources', 'tick_ms', 'seed', 'slo', 'qualification'}
-    require(required <= set(profile) <= required | {'payload_pattern', 'image_mode'}, 'missing or unknown workload fields')
+    require(required <= set(profile) <= required | {'payload_pattern', 'image_mode', 'cell_schedule'}, 'missing or unknown workload fields')
     require(profile.get('image_mode', 'extents') in ('extents', 'materialized'), 'invalid image mode')
     require(profile.get('payload_pattern', 'repeated') in ('repeated', 'random_ascii'), 'invalid payload pattern')
     def integer(value, minimum, maximum, name):
@@ -87,6 +87,11 @@ def validate_profile(profile):
     fields(profile['skew'], 'hot_fraction hot_probability', 'skew')
     for value in profile['skew'].values():
         number(value, 0, 1, 'skew')
+    if 'cell_schedule' in profile:
+        require(profile['cell_schedule'] == 'balanced' and not any(profile['skew'].values())
+                and profile['cells']['active'] == profile['cells']['total']
+                and profile['cells']['total'] % profile['cells']['per_group'] == 0
+                and profile['read_fraction'] == .5, 'balanced traffic requires full groups, all cells active, no skew and half reads')
     fields(profile['arrival'], 'rate_per_second max_inflight max_lateness_ms', 'arrival')
     number(profile['arrival']['rate_per_second'], 0, 100000, 'offered rate')
     integer(profile['arrival']['max_inflight'], 1, 256, 'inflight limit')
@@ -305,6 +310,18 @@ def summarize_ledger(path, phase, seconds, *, cells=None, deadline_ms=None, sche
     return summary
 
 
+def traffic_objectives(summary, profile, distribution):
+    slo = profile['slo']
+    if profile.get('cell_schedule') == 'balanced':
+        require(distribution is not None, 'missing balanced traffic evidence')
+        if (distribution['completed_cells'] != profile['cells']['active']
+                or distribution['in_window_per_second'] < slo['min_completed_per_second']):
+            return False
+    return (summary['latency_ms']['p99'] is not None and summary['latency_ms']['p99'] <= slo['p99_ms']
+            and summary['error_fraction'] <= slo['max_error_fraction']
+            and summary['completed_per_second'] >= slo['min_completed_per_second'])
+
+
 def observe_failed_seed(cell, bases, token, docker, nodes, run_id, layout):
     """Read-only diagnostics; never retry or change the failed command outcome."""
     replicas, kernel = [], []
@@ -420,7 +437,9 @@ def run(args, profile, build, docker, cpus, memory):
     def save():
         (root / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
     save()
-    ledger = Ledger(root / 'operations.jsonl')
+    ledger_class = BatchedLedger if profile.get('cell_schedule') == 'balanced' else Ledger
+    report['ledger_sync'] = {'max_records': getattr(ledger_class, 'MAX_BATCH', 1)}
+    ledger = ledger_class(root / 'operations.jsonl')
     stop = threading.Event()
     sampler = None
     fault = None
@@ -695,7 +714,9 @@ def run(args, profile, build, docker, cpus, memory):
         require(report['summary']['counts']['offered'] == report['measurement']['offered'], 'offered ledger mismatch')
         report['history'] = reconcile(root / 'operations.jsonl', resolutions=resolutions)
         with (root / 'operations.jsonl').open() as stream:
-            verify_traffic((decode_json(line) for line in stream), profile)
+            distribution = verify_traffic((decode_json(line) for line in stream), profile)
+        if distribution is not None:
+            report['distribution'] = distribution
         report['fault_result'] = fault_evidence(root, report, summarize_ledger, decode_json)
         report['cgroups'] = [{'node': node, 'cpu_max': docker('exec', node, 'cat', '/sys/fs/cgroup/cpu.max'),
             'memory_max': int(docker('exec', node, 'cat', '/sys/fs/cgroup/memory.max')),
@@ -705,8 +726,7 @@ def run(args, profile, build, docker, cpus, memory):
             'memory_events': docker('exec', node, 'cat', '/sys/fs/cgroup/memory.events')} for node in nodes]
         require(all(row['cpu_max'] == '100000 100000' and row['memory_max'] == 3 * 1024**3 and row['swap_max'] == 0 for row in report['cgroups']), 'actual cgroup mismatch')
         report['reconciled'] = True
-        summary, slo = report['summary'], profile['slo']
-        report['traffic_objectives_met'] = bool(summary['latency_ms']['p99'] is not None and summary['latency_ms']['p99'] <= slo['p99_ms'] and summary['error_fraction'] <= slo['max_error_fraction'] and summary['completed_per_second'] >= slo['min_completed_per_second'])
+        report['traffic_objectives_met'] = traffic_objectives(report['summary'], profile, distribution)
         report['completed'] = True
     except Exception as error:
         report['failure'] = str(error)
