@@ -444,6 +444,14 @@ async fn group_reclaim_restart_keeps_history() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn archive_cut_joins_both_confirmations_and_refuses_abort() -> Result<()> {
+    for rooted in [false, true] {
+        publication_fixture::paired_cut_confirmations(rooted).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn archive_cut_upload_survives_quorum_progress() -> Result<()> {
     for rooted in [false, true] {
         publication_fixture::moving_upload_cut(rooted).await?;
@@ -560,6 +568,14 @@ async fn archive_upload_owners_bound_source_witness_lifetimes() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn checkpoint_archive_roundtrip_and_reuse() -> Result<()> {
     checkpoint_roundtrip_and_reuse(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn incremental_checkpoint_rewrites_only_changed_payload_and_metadata() -> Result<()> {
+    for rooted in [false, true] {
+        checkpoint_window_fixture::incremental(rooted).await?;
+    }
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
@@ -774,12 +790,18 @@ async fn checkpoint_archive_limits_and_cancelled_receiver() -> Result<()> {
         ] {
             let limited =
                 new_archive(&cluster, store.clone(), Path::from("limited"), limits).await?;
+            let starts = store.gets.load(Ordering::Acquire);
+            let creates = store.puts.load(Ordering::Acquire);
             assert!(matches!(
                 limited
                     .upload_checkpoint(&cluster.domain, source(&sources, &cluster)?)
                     .await,
                 Err(CellGroupArchiveError::Limit)
             ));
+            if limits.max_chunks == 1 {
+                assert_eq!(store.gets.load(Ordering::Acquire), starts);
+                assert_eq!(store.puts.load(Ordering::Acquire), creates);
+            }
             assert_eq!(limited.usage().operations, 0);
             assert_eq!(sources.usage().sources, 0);
             let objects: Vec<_> = store

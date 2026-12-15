@@ -7,7 +7,8 @@ import re
 import unittest
 from raft_metrics import (
     APPLY_PHASE_OPERATIONS, BOUNDS, CHECKPOINT_COUNTERS, CHECKPOINT_OPERATIONS, COMMAND_OPERATIONS,
-    COUNTERS, FIELDS, FIRST_GROUP_OPERATIONS, OPERATIONS, RETAINED_COUNTERS, SETTLEMENT_COUNTERS,
+    COUNTERS, FIELDS, FIRST_GROUP_OPERATIONS, OPERATIONS, RETAINED_COUNTERS, ROOT_SETTLE_COUNTERS,
+    ROOT_SETTLE_OPERATIONS, SETTLEMENT_COUNTERS,
     SETTLEMENT_OPERATIONS, delta, node_samples, periodic, phases, samples, snapshot, window_delta,
 )
 
@@ -245,11 +246,26 @@ class ReclamationVocabulary(unittest.TestCase):
                 snapshot(raw)
 
     def test_root_settlement_histograms_preserve_the_previous_schema(self):
-        before = observation(operations=APPLY_PHASE_OPERATIONS)
-        after = observation(stamp=2, operations=APPLY_PHASE_OPERATIONS)
+        before = observation(operations=APPLY_PHASE_OPERATIONS, counters=ROOT_SETTLE_COUNTERS)
+        after = observation(stamp=2, operations=APPLY_PHASE_OPERATIONS, counters=ROOT_SETTLE_COUNTERS)
         self.assertEqual(tuple(delta(before, after)['operations']), APPLY_PHASE_OPERATIONS)
         with self.assertRaisesRegex(ValueError, 'vocabulary changed'):
             delta(before, observation(stamp=2))
+        partial = observation(operations=ROOT_SETTLE_OPERATIONS[:-1], counters=ROOT_SETTLE_COUNTERS)
+        with self.assertRaisesRegex(ValueError, 'vocabulary differs'):
+            snapshot(partial)
+
+    def test_object_metrics_require_complete_matching_windows(self):
+        old = observation(operations=ROOT_SETTLE_OPERATIONS, counters=ROOT_SETTLE_COUNTERS)
+        self.assertNotIn('object_list', snapshot(old)['operations'])
+        with self.assertRaisesRegex(ValueError, 'vocabulary changed'):
+            delta(old, observation(stamp=2))
+        after = observation(stamp=2)
+        after['operations'][-2]['started'] = '4'
+        next(c for c in after['counters'] if c['name'] == 'object_list_entries')['value'] = '37'
+        changes = delta(observation(), after)
+        self.assertEqual(changes['operations']['object_list']['started'], 4)
+        self.assertEqual(changes['counters']['object_list_entries'], 37)
         partial = observation(operations=OPERATIONS[:-1])
         with self.assertRaisesRegex(ValueError, 'vocabulary differs'):
             snapshot(partial)

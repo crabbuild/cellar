@@ -28,11 +28,9 @@ impl Manager {
             let Some(entry) = entries.get_mut(&group) else {
                 return Eligibility::Remove;
             };
-            if !entry.dirty || entry.fatal || entry.stopping {
-                entry.queued = false;
+            if !entry.keep_queued(now) {
                 return Eligibility::Remove;
             }
-            settlement::prune(&mut entry.waiters, now);
             let quiet = entry
                 .latest_applied
                 .zip(entry.published_index)
@@ -162,16 +160,14 @@ impl Manager {
             for request in entry.waiters.drain(..) {
                 request.fail(error.clone());
             }
-        } else if !entry.waiters.is_empty() {
-            entry.dirty = true;
         }
-        if entry.dirty {
+        if entry.needs_turn() {
             entry.retry_at = now.saturating_add(interval);
             if entry.foreground_wake {
                 entry.retry_at = 0;
             }
         }
-        if !closing && !entry.stopping && !entry.fatal && entry.dirty && !entry.queued {
+        if !closing && !entry.stopping && !entry.fatal && entry.needs_turn() && !entry.queued {
             entry.queued = true;
             self.queue.enqueue(completed.group);
         }

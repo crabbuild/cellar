@@ -227,43 +227,88 @@ impl CellGroupArchiveUpload {
         bytes: Vec<u8>,
         limit: usize,
     ) -> Result<super::objects::Object> {
+        let kind =
+            Kind::parse(kind).ok_or(CellGroupArchiveError::Invalid("archive object kind"))?;
+        self.plan_put(kind, bytes, limit)?.confirm().await
+    }
+
+    // Fix the precise inherited or new generation before encoding a dependent
+    // object. The plan is private to this upload and grants no confirmation.
+    pub(super) fn plan_put(
+        &self,
+        kind: Kind,
+        bytes: Vec<u8>,
+        limit: usize,
+    ) -> Result<PlannedPut<'_>> {
         if bytes.is_empty() || bytes.len() > limit {
             return Err(CellGroupArchiveError::Limit);
         }
-        let kind =
-            Kind::parse(kind).ok_or(CellGroupArchiveError::Invalid("archive object kind"))?;
         let own =
             super::objects::Object::of(self.registry().id(), self.ticket().generation(), &bytes);
         let key = (kind, own.digest, own.length);
-        let confirmed = self
+        let prior = self
             .0
             .reuse
             .lock()
             .map_err(|_| CellGroupArchiveError::Invalid("upload object cache"))?
             .get(&key)
             .cloned();
-        if let Some(confirmed) = confirmed {
-            self.get(kind.name(), &confirmed, limit).await?;
-            return Ok(confirmed);
-        }
+        Ok(PlannedPut {
+            upload: self,
+            kind,
+            limit,
+            bytes: prior.is_none().then_some(bytes),
+            object: prior.unwrap_or(own),
+        })
+    }
+}
+
+pub(super) struct PlannedPut<'a> {
+    upload: &'a CellGroupArchiveUpload,
+    kind: Kind,
+    limit: usize,
+    bytes: Option<Vec<u8>>,
+    object: super::objects::Object,
+}
+
+impl PlannedPut<'_> {
+    pub(super) fn object(&self) -> &super::objects::Object {
+        &self.object
+    }
+
+    pub(super) async fn confirm(self) -> Result<super::objects::Object> {
+        let Some(bytes) = self.bytes else {
+            self.upload
+                .get(self.kind.name(), &self.object, self.limit)
+                .await?;
+            return Ok(self.object);
+        };
         let confirmed = self
+            .upload
             .put_generation(
-                self.registry().id(),
-                self.ticket().generation(),
-                kind.name(),
+                self.upload.registry().id(),
+                self.upload.ticket().generation(),
+                self.kind.name(),
                 bytes,
-                limit,
+                self.limit,
             )
             .await?;
+        if confirmed != self.object {
+            return Err(CellGroupArchiveError::Invalid(
+                "archive upload plan binding",
+            ));
+        }
+        let key = (self.kind, confirmed.digest, confirmed.length);
         // The upload pool already reserves a bounded content lookup map. Do
         // not grow it with every attempted cut of a long-lived ticket. A full
         // cache only loses this optimization; it grants no publication proof.
         let mut reuse = self
+            .upload
             .0
             .reuse
             .lock()
             .map_err(|_| CellGroupArchiveError::Invalid("upload object cache"))?;
-        if reuse.len() < self.max_objects() {
+        if reuse.len() < self.upload.max_objects() {
             reuse.insert(key, confirmed.clone());
         }
         Ok(confirmed)

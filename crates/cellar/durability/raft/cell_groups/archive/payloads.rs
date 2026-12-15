@@ -89,7 +89,9 @@ impl CellGroupArchive {
                 manifest
                     .images
                     .visit(&mut |_, leaf, pin, _, _| -> Result<()> {
-                        if matches!(pin, super::super::CellImagePin::Empty) {
+                        if matches!(pin, super::super::CellImagePin::Empty)
+                            || store.verified_sql(pin)
+                        {
                             return Ok(());
                         }
                         let database = receipt::open(
@@ -98,7 +100,7 @@ impl CellGroupArchive {
                             deadline,
                             Arc::new(AtomicBool::new(false)),
                         )?;
-                        raft_payloads::visit(
+                        let rows = raft_payloads::visit(
                             database.connection(),
                             &leaf.version.history,
                             &mut |dependency| {
@@ -130,6 +132,9 @@ impl CellGroupArchive {
                         .map_err(|error| {
                             CellGroupArchiveError::Replay(crate::raft::execution::storage(error))
                         })?;
+                        if rows == 0 {
+                            store.record_verified_sql(pin);
+                        }
                         Ok(())
                     })?;
                 Ok(dependencies.into_values().collect())

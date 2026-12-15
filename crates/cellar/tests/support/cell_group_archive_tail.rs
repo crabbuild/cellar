@@ -321,6 +321,28 @@ pub(super) async fn dependencies(rooted: bool) -> Result<()> {
     check_images(&cluster, recovered.manifest(), &expected).await?;
     assert_eq!(recovered.manifest().marker(), current.marker());
     drop(recovered);
+    // The unchanged beta image now has a complete SQL verification on this
+    // destination. Its remote bytes must still be independently authenticated.
+    let mut damaged = dependency_bytes.to_vec();
+    damaged[0] ^= 1;
+    store.inner.put(&dependency, damaged.into()).await?;
+    assert!(matches!(
+        archive
+            .verify_tail(
+                &cluster.domain,
+                &tails,
+                &reference,
+                receiver(&pool, &applier, &cluster)?
+            )
+            .await,
+        Err(CellGroupArchiveError::Invalid("object digest/length"))
+    ));
+    assert_eq!(tails.usage().operations, 0);
+    assert_eq!(pool.usage().sources, 0);
+    store
+        .inner
+        .put(&dependency, dependency_bytes.into())
+        .await?;
     for attack in 0..3 {
         let mut forged = encoded.clone();
         match attack {

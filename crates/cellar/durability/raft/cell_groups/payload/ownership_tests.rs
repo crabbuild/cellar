@@ -165,7 +165,7 @@ async fn command_handoff_pending_roots_and_late_puts_preserve_their_owners() -> 
                 incarnation: IncarnationId::new([4; 16])?,
             };
             let store = pool.bind(
-                crate::raft::object_metrics::wrap(remote.clone(), metrics.clone()),
+                crate::raft::object_metrics::wrap(remote.clone(), metrics.clone(), String::new()),
                 Path::from("namespace"),
                 history.cluster,
                 history.namespace,

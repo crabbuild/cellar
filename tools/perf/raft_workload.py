@@ -12,9 +12,12 @@ import itertools
 import json
 import math
 import os
+import queue
 import random
 import threading
 import time
+
+from raft_groups import BalancedSchedule
 
 
 class Ledger:
@@ -39,6 +42,8 @@ class BatchedLedger(Ledger):
     """Share a sync among concurrent callers while keeping append durable."""
 
     MAX_BATCH = 32
+    GATHER_SECONDS = 0
+    GATHER_RECORDS = 1
 
     def __init__(self, path):
         super().__init__(path)
@@ -52,34 +57,65 @@ class BatchedLedger(Ledger):
             super().close()
             raise
         self.ready = threading.Condition(self.lock)
+        # Enqueuing a record cannot advance the durable prefix. Wake sync
+        # waiters only after a flush, even when arrivals outpace the disk.
+        self.durable = threading.Condition(self.lock)
         self.pending = []
+        self.gather = False
         self.synced = 0
         self.flushing = False
         self.closed = False
         self.failure = None
 
+    def _enqueue(self, record):
+        if self.closed or self.failure is not None:
+            raise OSError('operation ledger unavailable') from self.failure
+        order = self.order + 1
+        self.pending.append(json.dumps({**record, 'order': order}, sort_keys=True) + '\n')
+        self.order = order
+        if self.GATHER_SECONDS and record.get('event') in ('invoke', 'complete'):
+            self.gather = True
+        self.ready.notify_all()
+        return order
+
+    def _sync_through(self, order):
+        while self.synced < order:
+            if self.failure is not None:
+                raise OSError('operation ledger sync failed') from self.failure
+            if self.flushing:
+                self.durable.wait()
+            else:
+                self._flush()
+
     def append(self, record):
         with self.ready:
-            if self.closed or self.failure is not None:
-                raise OSError('operation ledger unavailable') from self.failure
-            order = self.order + 1
-            self.pending.append(json.dumps({**record, 'order': order}, sort_keys=True) + '\n')
-            self.order = order
-            self.ready.notify_all()
-            while self.synced < order:
-                if self.failure is not None:
-                    raise OSError('operation ledger sync failed') from self.failure
-                if self.flushing:
-                    self.ready.wait()
-                else:
-                    self._flush()
+            order = self._enqueue(record)
+            self._sync_through(order)
             return order
+
+    def buffer_rejection(self, record):
+        """Only unsent arrivals can wait for the next batch or phase barrier."""
+        if record['event'] != 'reject':
+            raise ValueError('only generator rejections may be buffered')
+        with self.ready:
+            order = self._enqueue(record)
+            if len(self.pending) >= self.MAX_BATCH:
+                self._sync_through(order)
+
+    def sync(self):
+        with self.ready:
+            self._sync_through(self.order)
 
     def _flush(self):
         # Called with the condition held. Records accepted during I/O belong
         # to a later sync, so acknowledgement uses the detached batch size.
         self.flushing = True
         try:
+            # Healthy distributed load has many concurrent arrivals. Bound
+            # journal sync frequency without adding any wait to serial seeds.
+            if self.gather and len(self.pending) < self.GATHER_RECORDS:
+                self.ready.wait_for(lambda: len(self.pending) >= self.GATHER_RECORDS,
+                                    timeout=self.GATHER_SECONDS)
             batch = self.pending[:self.MAX_BATCH]
             del self.pending[:len(batch)]
             self.ready.release()
@@ -96,7 +132,7 @@ class BatchedLedger(Ledger):
             self.synced += len(batch)
         finally:
             self.flushing = False
-            self.ready.notify_all()
+            self.durable.notify_all()
 
     def close(self):
         with self.ready:
@@ -104,11 +140,19 @@ class BatchedLedger(Ledger):
             try:
                 while self.failure is None and self.synced < self.order:
                     if self.flushing:
-                        self.ready.wait()
+                        self.durable.wait()
                     else:
                         self._flush()
             finally:
                 self.stream.close()
+
+
+class DistributedLedger(BatchedLedger):
+    """Allow a short gather interval only in the balanced local profile."""
+
+    MAX_BATCH = 128
+    GATHER_SECONDS = .008
+    GATHER_RECORDS = 24
 
 
 class WorkloadViolation(ValueError):
@@ -163,11 +207,15 @@ def run_load(profile, phase, seconds, state, ledger, send, run_id, *, clock=time
     rate = arrival['rate_per_second']
     limit = arrival['max_inflight']
     rng = random.Random(f"{profile['seed']}:{phase}")
+    schedule = BalancedSchedule(profile) if profile.get('cell_schedule') == 'balanced' else None
     active = profile['cells']['active']
     hot = max(1, math.ceil(active * profile['skew']['hot_fraction']))
+    batch_rejections = schedule is not None and isinstance(ledger, BatchedLedger)
+    reject = ledger.buffer_rejection if batch_rejections else ledger.append
     lock = threading.Lock()
     busy, blocked = set(), {cell for cell, value in state.items() if value.get('blocked')}
     pending = set()
+    finished = queue.SimpleQueue()
     began = clock()
     offered = arrival_count(seconds, rate)
     counters = {key: 0 for key in ('offered', 'submitted', 'completed', 'rejected', 'ambiguous', 'failed', 'timed_out', 'generator_rejected')}
@@ -234,8 +282,11 @@ def run_load(profile, phase, seconds, state, ledger, send, run_id, *, clock=time
         for index in range(offered):
             scheduled = index / rate
             sleep(max(0, began + scheduled - clock()))
-            cell = rng.randrange(hot) if rng.random() < profile['skew']['hot_probability'] else rng.randrange(active)
-            operation = 'query' if rng.random() < profile['read_fraction'] else 'command'
+            if schedule is not None:
+                cell, operation = schedule.arrival(index)
+            else:
+                cell = rng.randrange(hot) if rng.random() < profile['skew']['hot_probability'] else rng.randrange(active)
+                operation = 'query' if rng.random() < profile['read_fraction'] else 'command'
             # Draw the full offered operation before admission. A busy cell or
             # slow response must not change later RNG draws and workload skew.
             change = None
@@ -258,7 +309,7 @@ def run_load(profile, phase, seconds, state, ledger, send, run_id, *, clock=time
                 else:
                     counters['generator_rejected'] += 1
             if reason:
-                ledger.append({**item, 'event': 'reject', 'reason': reason})
+                reject({**item, 'event': 'reject', 'reason': reason})
                 continue
             headers = {'retry_until_ms': int(time.time() * 1000) + profile['timing']['retry_window_ms'],
                        'command_id': f"{hashlib.sha256(f'{run_id}:{cell}'.encode()).hexdigest()[:32]}:{current['next_sequence']}"}
@@ -268,14 +319,23 @@ def run_load(profile, phase, seconds, state, ledger, send, run_id, *, clock=time
                 body = {'consistency': profile['read_consistency']}
             else:
                 body = {**change, 'expected_revision': current['state']['revision']}
-            pending.add(executor.submit(execute, item, headers, body))
-            done = {future for future in pending if future.done()}
-            for future in done:
-                future.result()
-            pending.difference_update(done)
+            future = executor.submit(execute, item, headers, body)
+            pending.add(future)
+            future.add_done_callback(finished.put)
+            # Drain completed work without taking every pending future's
+            # lock on every arrival. The scheduler is the only consumer.
+            while True:
+                try:
+                    done = finished.get_nowait()
+                except queue.Empty:
+                    break
+                pending.remove(done)
+                done.result()
         sleep(max(0, began + seconds - clock()))
         for future in pending:
             future.result()
+    if batch_rejections:
+        ledger.sync()
     return {**counters, 'offered_seconds': seconds, 'started_monotonic_seconds': began, 'elapsed_seconds': clock() - began,
             'blocked_cells': sorted(blocked)}
 

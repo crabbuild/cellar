@@ -77,7 +77,11 @@ impl Startup<'_> {
             .domain
             .run(async {
                 let performance = crate::raft::performance::Registry::new(self.domain.clone());
-                let store = crate::raft::object_metrics::wrap(services.store, performance.clone());
+                let store = crate::raft::object_metrics::wrap(
+                    services.store,
+                    performance.clone(),
+                    crate::replica_storage::normalize_prefix(&config.catalog.prefix)?,
+                );
                 let prepared = crate::raft::group_host::prepare(
                     &mut config,
                     services.application.as_ref(),

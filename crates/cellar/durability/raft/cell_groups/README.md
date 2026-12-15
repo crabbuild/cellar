@@ -415,16 +415,48 @@ item/byte budget. A source captures the exact engine-selected root, membership
 and configuration. It retains immutable dependencies while later writes proceed,
 and streams bounded chunks without aggregating the group images.
 
-S3 checkpoints pack these wire fragments into immutable objects of at most
-64 KiB. The index records each original part, offset, total length and fragment
-length; the receiver validates every span before downloading and verifies the
-complete original physical stream. Cell payloads remain in separate objects.
-The original fragment-count limit bounds metadata as well as object admission;
-packing does not increase the accepted checkpoint size. The archive pool charges
-a ten-chunk workspace for the two-object I/O windows, packing and unpacking.
-Create confirmations, independent recovery, live archive holds and publication
-fences remain required. This is a format-1 hard cutover: flat legacy chunk
-indexes are refused, with no compatibility reader.
+S3 checkpoints pack wire fragments of at most 64 KiB into immutable objects
+of at most 1 MiB. Cell images never share a payload object. For eight or more
+cells, the packer gathers the header, tree pages and extent manifests in one
+bounded metadata object. When it fills, subsequent metadata stays in stream
+order. The authenticated index records the original order of every fragment,
+including the position of each bundled fragment relative to payload objects.
+Seed and verification readers check the complete span of every container and
+restore that order before delivering fragments. Collection and inherited
+object lookup include the metadata object in the ordinary protected graph.
+
+Only confirmed objects from this upload or its protected parent are eligible
+for reuse. An exact GET still confirms each match. Independent recovery,
+publication fences and physical holds remain mandatory. A changed tree path
+can now reuse unchanged image containers even when a sibling's digest changed.
+The original fragment, index and checkpoint byte limits still apply.
+
+The ordered window holds two objects for small groups and up to eight for
+groups of at least eight cells. It reserves room for a maximum-sized next
+object and charges completed results until ordered delivery. Each window
+carries at most 2 MiB of object bodies. The archive pool reserves 14 MiB
+per operation for I/O and staging in addition to its index and descriptor
+charges. With default limits that totals 28 MiB per operation and 56 MiB
+for two concurrent operations. Explicit byte budgets remain enforced.
+
+During verification, the blocking receiver merges the validated metadata
+sections with the payload stream in wire order. Only remote payloads occupy
+download slots. The receiver reuses its admitted extent scratch buffer across
+seals. Each image still requires the full physical checks. Seed downloads
+continue to check the pending ticket before every delivered fragment.
+
+For a full checkpoint with an empty tail, the upload fixes the checkpoint
+index locator after confirming all chunks. It selects the protected parent
+generation on a content match, otherwise the pending generation. The index
+and tail can then be created and read back concurrently under one archive
+permit. A failed attempt can leave an unselected object in the pending
+generation. Both confirmations must finish and the ticket must still be
+pending before the caller gets the cut. Neither object selects a head.
+Independent recovery and the publication CAS still follow.
+
+This is a format-1 hard cutover. Readers refuse indexes lacking the
+`metadata_before` field. Use fresh test namespaces. Existing archives
+must stay on a compatible binary.
 
 Foreground S3 outputs and background publication can both extend a checkpoint
 protected by the journaled parent hold. The controller captures the exact

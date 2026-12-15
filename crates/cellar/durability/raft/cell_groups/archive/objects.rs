@@ -152,7 +152,11 @@ impl CellGroupArchive {
         if let Some(bytes) = reuse.and_then(|attempt| attempt.substitute(kind, object)) {
             return Ok(bytes);
         }
-        let bytes = bytes::Bytes::from(self.get(kind.name(), object, limit).await?);
+        let bytes = bytes::Bytes::from(
+            crate::raft::object_attribution::ReadPurpose::Verification
+                .during(self.get(kind.name(), object, limit))
+                .await?,
+        );
         if let Some(attempt) = reuse {
             attempt.record(kind, object, &bytes);
         }
@@ -208,7 +212,10 @@ impl CellGroupArchive {
             .await;
         // Lost/failed PUT responses are ambiguous. Only an exact GET confirms
         // publication, including a concurrent conditional-create winner.
-        match self.read(kind, &object, limit).await? {
+        match crate::raft::object_attribution::ReadPurpose::Confirmation
+            .during(self.read(kind, &object, limit))
+            .await?
+        {
             Some(bytes) => Ok(ConfirmedObject { object, bytes }),
             None => match put {
                 Err(error) => Err(error),

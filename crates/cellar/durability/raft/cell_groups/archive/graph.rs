@@ -43,7 +43,7 @@ impl Kind {
 
     pub fn limit(self, archive: &CellGroupArchive, limits: CellGroupArchiveTailLimits) -> usize {
         match self {
-            Self::Chunks => CHUNK_BYTES,
+            Self::Chunks => CONTAINER_BYTES,
             Self::Indexes | Self::Tails => archive.limits.max_index_bytes,
             Self::Entries => limits.max_tail_bytes,
             Self::Roots => 8192,
@@ -184,22 +184,5 @@ impl Graph {
             ));
         }
         Ok(graph)
-    }
-
-    pub async fn verify(
-        &self,
-        archive: &CellGroupArchive,
-        limits: CellGroupArchiveTailLimits,
-    ) -> Result<()> {
-        for key in &self.objects {
-            archive
-                .get(
-                    key.kind.name(),
-                    &key.object,
-                    key.kind.limit(archive, limits),
-                )
-                .await?;
-        }
-        Ok(())
     }
 }
