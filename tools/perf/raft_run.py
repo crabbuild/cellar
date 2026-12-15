@@ -19,7 +19,7 @@ import urllib.error
 import urllib.request
 
 from raft import captured_node_limits, port_base, wait_for_placement
-from raft_workload import BatchedLedger, Ledger, input_digest, model, run_load, reconcile, raft_position
+from raft_workload import DistributedLedger, Ledger, input_digest, model, run_load, reconcile, raft_position
 from raft_metrics import phases, samples
 from raft_faults import SlowFollower, fault_evidence, preflight_pause, validate_scenario
 from store_faults import StorePause, is_store_fault
@@ -437,8 +437,10 @@ def run(args, profile, build, docker, cpus, memory):
     def save():
         (root / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
     save()
-    ledger_class = BatchedLedger if profile.get('cell_schedule') == 'balanced' else Ledger
-    report['ledger_sync'] = {'max_records': getattr(ledger_class, 'MAX_BATCH', 1)}
+    ledger_class = DistributedLedger if profile.get('cell_schedule') == 'balanced' else Ledger
+    report['ledger_sync'] = {'max_records': getattr(ledger_class, 'MAX_BATCH', 1),
+                             'gather_seconds': getattr(ledger_class, 'GATHER_SECONDS', 0),
+                             'gather_records': getattr(ledger_class, 'GATHER_RECORDS', 1)}
     ledger = ledger_class(root / 'operations.jsonl')
     stop = threading.Event()
     sampler = None

@@ -87,8 +87,12 @@ On five nodes, each leads 10 groups, stores 30 and receives 200 arrivals per
 cycle. With three or four nodes the group counts differ by at most one.
 The generator offers 1,020 operations/s with 256 outstanding requests at most.
 It never replaces a busy or quarantined cell. Concurrent ledger writes share
-a sync in batches of up to 32 records. Invocation records still reach durable
+a sync in batches of up to 128 records. During traffic the journal waits
+up to 8 ms for 24 records before a sync. This wait counts toward latency.
+Serial seed commands have no gather delay. Invocation records still reach durable
 storage before dispatch and completion records before cell reuse.
+Only generator rejections can wait for a later sync. Flush those at the
+batch bound and before returning phase results.
 
 The analyzer checks every scheduled ordinal including generator rejections.
 It reports planned ingress by node and counts successful replies received

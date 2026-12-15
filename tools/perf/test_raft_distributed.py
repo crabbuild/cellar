@@ -5,13 +5,13 @@ from collections import Counter
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from raft_distributed import catalog
 from raft_groups import BalancedSchedule, profile_layout
 from raft_run import decode_json, traffic_objectives, validate_profile
 from raft_topology import verify_traffic
-from raft_workload import Ledger, run_load
+from raft_workload import DistributedLedger, run_load
 
 
 class Distributed(unittest.TestCase):
@@ -45,10 +45,13 @@ class Distributed(unittest.TestCase):
         send = Mock()
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'events'
-            ledger = Ledger(path)
+            ledger = DistributedLedger(path)
             try:
-                result = run_load(profile, 'measurement', 1, state, ledger, send, 'test',
-                                  clock=lambda: 0, sleep=lambda _: None)
+                with patch('raft_workload.os.fsync') as sync:
+                    result = run_load(profile, 'measurement', 1, state, ledger, send, 'test',
+                                      clock=lambda: 0, sleep=lambda _: None)
+                    self.assertEqual(sync.call_count, 8)
+                    self.assertEqual(ledger.synced, 1020)
             finally:
                 ledger.close()
             self.assertEqual(result['generator_rejected'], 1020)
@@ -96,6 +99,37 @@ class Distributed(unittest.TestCase):
         distribution = verify_traffic(events, profile)
         self.assertEqual(distribution['in_window_per_second'], 999)
         self.assertFalse(traffic_objectives(summary, profile, distribution))
+
+    def test_barrier_failure_and_invocations_cannot_bypass_sync(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = DistributedLedger(Path(directory) / 'events')
+            try:
+                for kind in ('invoke', 'complete', 'seed_invoke'):
+                    with self.assertRaisesRegex(ValueError, 'only generator rejections'):
+                        ledger.buffer_rejection({'event': kind})
+                ledger.buffer_rejection({'event': 'reject'})
+                self.assertEqual(ledger.synced, 0)
+                with patch('raft_workload.os.fsync', side_effect=OSError('disk error')):
+                    with self.assertRaisesRegex(OSError, 'disk error'):
+                        ledger.sync()
+                with self.assertRaisesRegex(OSError, 'unavailable'):
+                    ledger.append({'event': 'invoke'})
+            finally:
+                ledger.close()
+
+    def test_gather_wait_covers_traffic_and_keeps_the_sync_barrier(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = DistributedLedger(Path(directory) / 'events')
+            try:
+                with patch.object(ledger.ready, 'wait_for') as wait, patch('raft_workload.os.fsync') as sync:
+                    ledger.append({'event': 'seed_invoke'})
+                    wait.assert_not_called()
+                    ledger.append({'event': 'invoke'})
+                    self.assertEqual(wait.call_args.kwargs['timeout'], .008)
+                    self.assertEqual(sync.call_count, 2)
+                    self.assertEqual(ledger.synced, 2)
+            finally:
+                ledger.close()
 
     def test_uniform_preserves_the_original_random_schedule(self):
         profile = catalog(5, 'uniform', 15, 0)['profiles']['local-5-1k']
