@@ -319,9 +319,8 @@ can make progress independently. The turn ends before revalidating routing,
 authority, writer ownership and group capacity. The registry of weak turns
 is bounded by the pending-cell limit. Overflow competes directly for the
 same credits. RPC and binding paths still wait without preclaiming bytes.
-This change leaves the original byte ceilings and full-size reservations
-intact. Measuring credit occupancy and testing smaller reservations with
-enforceable growth limits remain open.
+The first sweep used full reservations. The follow-up below keeps the
+same byte ceilings and changes when ordinary commands acquire credit.
 
 ### Local sweep results on 2026-12-15
 
@@ -359,7 +358,7 @@ CPU throttling or an OOM kill. The host was swapping and all four
 containers wrote to the same guest device. The comparison cannot
 isolate a worker-count effect or establish an independent-host ceiling.
 
-Next, separate time waiting for node credit, fresh authority, writer
+The next experiment was to separate time waiting for node credit, fresh authority, writer
 ownership and private workspace opening. Track the original deadline and
 proposal state through every wait. Repeat 100 and 250 on isolated devices
 and reconcile every ambiguous command before increasing load. Keep the
@@ -370,6 +369,120 @@ rebasing onto the merge of PR #410. The executable SHA-256 is
 `41eaa7a126b4a3104c77a825d1904e709d377dad436ec9e85750dfaff99db447`.
 The build and ledgers remain local. Use the matching checkout to rerun
 the image because the manifest includes test files and runner docs.
+
+### P1 follow-up with separate guest disks
+
+For public single-stage commands, reserve the input, maximum result and
+4 KiB of overhead while waiting for private workspace preparation. Keep
+the physical workspace reservation separate. Before opening the executor,
+grow **both** node and group credit by four maximum payloads. If the group
+refuses, return the extra node credit. Either refusal prevents callback
+entry. RPC continuations and maintenance keep their full reservations.
+This reduces speculative occupancy only. Capture still needs its full
+bound, and growth can refuse a command after workspace I/O.
+
+Measure `sql_credit_wait` and `sql_writer_wait` per retry wait,
+`cell_command_authority` per authority lookup and `sql_private_open`
+across the private opening lane, including its queue and
+`sql_capture_growth`. These are nested or repeated intervals with
+different denominators. Never subtract their means to infer residual time.
+
+Leave time for the group's recent settlement bound when admitting speculative
+SQL. Keep the caller deadline unchanged. A joined pre-entry failure can
+clear only the uncertainty added by this attempt. A lost reply still
+quarantines the cell.
+
+Use `--isolated-storage --observe-log-reclamation --reconcile-ambiguous`
+with a short, healthy, balanced Quorum run. After ambiguity the runner
+stops traffic, journals two submissions per quarantined identity using the
+original input, ID and retry deadline, checks stable receipts, replays
+the history and verifies follower reads against the recovered versions.
+Use `python3 -B tools/perf/raft_analyze.py --recovery-only "$run"` for an
+independent audit. A retry may commit an originally uncommitted command.
+This proves its final outcome only. The traffic run still fails and
+recovery contributes zero scored successes. Never renew an expired ID.
+
+#### Split-disk sweep on 2026-12-15
+
+Keep three two-vCPU, 4 GiB voters, two SQL workers per voter, RF3,
+50 groups of 20 cells, a separate RustFS container and the original 50/50
+traffic schedule. Each run starts with fresh data. The guest uses three
+12 GiB ext4 disks. Cgroup write counters show SQLite on 253:32, Raft on
+253:48 and RustFS on 253:64. These disks share one physical external
+drive. The Mac used swap. There was no voter CPU throttling in the first
+two warmups. The first candidate startup with temporary SSH forwarding
+exceeded the initial 60-second archive deadline. After restarting the VM
+with automatic forwarding restored, it drained in 59.62 seconds.
+
+The following table reports 30-second warmups at 100 offers/s. Count only
+successful replies inside the window for rates and latency. Include drain
+for refusals and ambiguity. A refusal is a failed request.
+
+| Build | Reads/s | Writes/s | Write p99 ms | Server refusals | Ambiguous writes | Generator skips | Mean preparation ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Full reservation control `6243f8bfc` | 27.53 | 12.63 | 5,010 | 14 | 757 | 982 | 4,214 |
+| Two-stage credit `544ad438f` | 32.50 | 7.90 | 5,057 | 302 | 650 | 785 | 3,698 |
+
+The two-stage build recorded no SQL credit or writer waits. Across
+1,239 commands, authority lookup averaged 0.895 ms. The SQL worker queue
+averaged 1.51 ms across 4,192 operations. Of 1,006 private openings,
+505 failed. Mean opening time including the lane wait was 4,522 ms.
+All 501 capture growth attempts succeeded. Raft file sync averaged 24.72 ms.
+Voters averaged 0.11 CPU cores each. Removing credit waits exposed a
+queue ahead of the physical workspace. The lower mean command preparation
+time includes refusals and did not improve successful write throughput.
+
+All 650 uncertain identities passed a separate audit of 1,300 successful
+original-ID submissions and 650 follower reads. None can be credited
+to the timed window. Earlier control runs have no corresponding receipt
+evidence and their retry windows have expired.
+
+The original control recorded **60.32 seconds** for initial archive
+coverage. The runner previously accepted an over-budget scan if the last
+cell was covered. The runner and offline analyzer now check elapsed time
+even on successful scans. Treat the control as diagnostic.
+
+#### Bounded workspace experiment
+
+Build `394238834` limits speculative rooted openings to one active and
+one waiting per SQL worker. A full queue returns overload before entry.
+The bound changes admission for ordinary public commands, including in
+the production host. It is experimental and needs a matched availability
+comparison before rollout. The first attempt lost Colima port forwarding
+during store startup. Fresh runs with ordinary polling and with HTTP
+connection reuse for startup checks both exceeded the initial archive
+limit.
+
+For a separate diagnostic, delay each seed POST by 125 ms, then restore
+the original HTTP client before warmup. This change to initialization
+makes the run unsuitable for a direct speedup comparison. Initial archive
+coverage took 55.52 seconds. Warmup had 1,075 refused writes out of 1,500
+and no ambiguity. During the next 120 seconds all 12,000 planned requests
+were submitted across 1,000 cells.
+
+| Operation | Offered | In-window successes | Successes/s | p99 ms | Refusals | Ambiguous |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Read | 6,000 | 6,000 | 50.00 | 434 | 0 | 0 |
+| Mutation | 6,000 | 1,408 | 11.73 | 3,323 | 4,575 | 0 |
+
+Another 17 writes succeeded during drain. Ledger replay verified the
+recorded history of all 1,000 cells. The final archive missed its
+60-second deadline, so the run failed before replica verification.
+The three planned ingress shares were 2,408, 2,493 and 2,507 successful
+operations in the measurement window. No voter showed CPU throttling.
+All 4,575 refusals were counted at private opening. Mean private opening
+was 900 ms across 1,425 admitted commands. Authority lookup averaged
+0.97 ms, worker queue time 1.86 ms and Raft file sync 27.95 ms.
+There were no credit waits, growth failures or writer waits.
+
+**Qualification failed.** At 61.73 successful operations/s with 76.25%
+write refusals, stop before 250, 500, 750 and 1,020 offers/s and withhold
+the 30-minute trial. First separate lane wait from workspace allocation,
+executor open and cleanup. Measure the archive backlog by group through
+initialization and steady load. Compare matched runs with independent
+physical I/O before tuning the lane count or starting Raft batching.
+The startup pacing was a local diagnostic only. The subsequent archive
+deadline fix changes the image source manifest, so rebuild for new runs.
 
 ### P0 deliverables before independent-host qualification
 

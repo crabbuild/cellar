@@ -59,6 +59,11 @@ def read_json(path):
     return decode_json(Path(path).read_text())
 
 
+def check_archive_elapsed(profile, elapsed):
+    require(type(elapsed) in (int, float) and 0 <= elapsed <= profile['slo']['max_archive_lag_seconds'],
+            'archive drain exceeded declared SLO or lacks timing evidence')
+
+
 def validate_profile(profile):
     required = {'topology', 'cells', 'database_bytes', 'write_bytes', 'read_fraction', 'read_consistency',
                 'skew', 'arrival', 'timing', 'durability', 'resources', 'tick_ms', 'seed', 'slo', 'qualification'}
@@ -707,9 +712,12 @@ def run(args, profile, build, docker, cpus, memory):
             began = time.monotonic()
             while True:
                 observations = [request(bases[layout.members(cell, node_count)[0]-1], f'/admin/{cell}', token) for cell in state]
+                # Scanning every cell can itself consume the remaining budget.
+                # Check the successful scan as well as incomplete scans.
+                elapsed = time.monotonic() - began
+                check_archive_elapsed(profile, elapsed)
                 if all(code == 200 and item['archived'] is not None and item['archived'] >= state[cell]['index'] for cell, (code, item) in enumerate(observations)):
-                    return observations, time.monotonic() - began
-                require(time.monotonic() - began < profile['slo']['max_archive_lag_seconds'], 'archive drain exceeded declared SLO')
+                    return observations, elapsed
                 time.sleep(.5)
         report['seeding_finished_monotonic_seconds'] = time.monotonic()
         report['initial_archive'], report['initial_archive_seconds'] = wait_archive()

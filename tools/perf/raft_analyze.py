@@ -5,7 +5,7 @@
 import argparse
 import json
 from pathlib import Path
-from raft_run import decode_json, input_digest, read_json, require, summarize_ledger, traffic_objectives, validate_profile
+from raft_run import check_archive_elapsed, decode_json, input_digest, read_json, require, summarize_ledger, traffic_objectives, validate_profile
 from raft_workload import reconcile
 from raft_metrics import phases, periodic
 from raft_faults import fault_evidence, validate_scenario
@@ -46,6 +46,8 @@ def analyze(root):
     report = read_json(root / 'report.json')
     require(report.get('completed') is True and report.get('reconciled') is True, 'unfinished run')
     profile = validate_profile(report['profile'])
+    for field in ('initial_archive_seconds', 'final_archive_seconds'):
+        check_archive_elapsed(profile, report.get(field))
     validate_scenario(report['scenario'], report['fault_profile'], profile)
     require(report['profile_sha256'] == input_digest(profile), 'changed workload profile')
     node_count = profile['topology']['nodes']
