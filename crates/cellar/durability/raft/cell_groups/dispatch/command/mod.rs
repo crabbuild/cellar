@@ -11,7 +11,9 @@ use output::PendingOutput;
 use super::*;
 use crate::application::consensus::command_request_digest;
 use crate::application::consensus::CommandAdmission;
-use crate::raft::host_sql::cell_groups::{CellSqlReconciliationObservation, SqlCapacityWait};
+use crate::raft::host_sql::cell_groups::{
+    CellSqlReconciliationObservation, SqlCapacityWait, SqlStageCredit,
+};
 use crate::raft::{
     cell_groups::CellSqlStageMode,
     execution::{binding_seal, CommandAttempt, CommandRequest, ReservedBinding},
@@ -691,7 +693,7 @@ impl CellCommandInvocation {
             .sleep_until(attempt.deadline_ms())
             .map_err(|_| self.error(closed()))?;
         let result = crate::asyncrt::select! {
-            result = self.prepare_at(&attempt, runtime, sql, options) => result,
+            result = self.prepare_at(&attempt, runtime, sql, options, None) => result,
             _ = timer => Err(CellDispatchError::runtime(RuntimeError::DeadlineExceeded)),
         };
         self.checked(result, attempt.deadline_ms())
@@ -738,6 +740,7 @@ impl CellCommandInvocation {
         runtime: &CellGroupRuntime,
         sql: &CellGroupSqlPool,
         options: CellSqlOptions,
+        credit: Option<SqlStageCredit>,
     ) -> Result<CellCommandPreparation, CellDispatchError> {
         let authority = runtime
             .independent_cell_authority(attempt.route().history, self.cell.clone())
@@ -897,7 +900,7 @@ impl CellCommandInvocation {
                 command,
                 self.dispatcher.class.clone(),
                 self.request.input.clone(),
-                CellSqlStageMode::InvokeBefore(attempt.deadline_ms()),
+                CellSqlStageMode::InvokeBefore(attempt.deadline_ms()).entry(credit),
             )
             .await
         };

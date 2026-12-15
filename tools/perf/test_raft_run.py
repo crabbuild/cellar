@@ -583,12 +583,24 @@ class HistoryOracle(unittest.TestCase):
             {'event': 'invoke', 'cell': 0, 'phase': 'measurement', 'id': 'm:2', 'operation': 'query', 'min_version': 'v3', 'input': {'consistency': 'at-least'}, 'input_sha256': input_digest({'consistency': 'at-least'})},
             {'event': 'complete', 'cell': 0, 'phase': 'measurement', 'id': 'm:2', 'operation': 'query', 'status': 200, 'outcome': 'completed', 'response': {**scope, 'state': next_state, 'sequence': 3, 'index': 5, 'version_token': 'v3'}}]
 
-    def check(self, events):
+    def check(self, events, sustained=False):
         from raft_workload import reconcile
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'ledger'
             path.write_text(''.join(json.dumps({**event, 'order': index}) + '\n' for index, event in enumerate(events, 1)))
-            return reconcile(path)
+            try:
+                return reconcile(path, sustained=sustained)
+            finally:
+                self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_disk_history_preserves_scope_and_identity(self):
+        self.assertEqual(self.check(self.events()), self.check(self.events(), sustained=True))
+        events = self.events()
+        events[3]['response']['version_token'] = 'v2'
+        with self.assertRaisesRegex(ValueError, 'token reused'):
+            self.check(events, sustained=True)
+        with self.assertRaisesRegex(ValueError, 'duplicate offered'):
+            self.check(self.events() + self.events()[2:4], sustained=True)
 
     def test_independent_replay_checks_result_scope_sequence_and_prefix(self):
         self.assertEqual(self.check(self.events())['queries'], 1)

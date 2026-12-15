@@ -689,10 +689,20 @@ pub(super) async fn drive(
         .map_err(CellGroupArchiveError::from)?;
     tracing::debug!(target: "cellar::raft::group_archive", ?node, ?group, stage = "captured",
         index = source.marker().position().index.get());
-    // Both foreground and background publication can extend a protected
-    // checkpoint. The bounded suffix still seals the exact captured cut.
+    // Foreground cuts may extend the exact journal-owned checkpoint too.
+    // The immutable suffix still goes through independent physical replay
+    // and receipt verification. A same-index retry needs a complete cut.
+    let previous = record.head.as_ref().filter(|head| {
+        !demand.outputs || head.marker().position().index != source.marker().position().index
+    });
     let uploaded = upload
-        .upload_next_cut(execution, &registration.tails, record.head.as_ref(), source)
+        .upload_next_cut(
+            execution,
+            &registration.tails,
+            previous,
+            source,
+            demand.outputs,
+        )
         .await?;
     tracing::debug!(target: "cellar::raft::group_archive", ?node, ?group, stage = "uploaded");
     // A new cut is selected only after its publisher read every object, so a

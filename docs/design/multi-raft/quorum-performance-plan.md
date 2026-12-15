@@ -1,0 +1,380 @@
+<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+
+# Multi-Raft Quorum performance qualification
+
+Purpose: Define how to qualify Quorum throughput and latency using TiKV scheduling, persistence and replication techniques while preserving Cellar's SQLite and recovery guarantees.
+
+**Proposed profile v2 · MR-14 · Unqualified.** The first decision is whether
+three independent **4-vCPU hosts** can sustain **500 mutations and 500 reads per second**
+across 1,000 active cells for 30 minutes. The production goal is **5,000 combined
+operations/s for six hours**. These are engineering targets. Only measured,
+reconciled runs can establish capacity.
+
+[Multi-Raft index](README.md) · [Release gates](qualification.md) ·
+[TiKV investigation](tikv-performance.md) · [Local runner](../../../tools/perf/raft-performance.md)
+
+## Why start with SQL and storage
+
+The [distributed pilots](idle-state/object-store.md#admission-batching-and-committed-tails-on-25c42a520)
+used 50 three-voter groups on one Colima VM. All measured histories failed
+reconciliation. These counts cover 15 seconds of successful replies before
+drain. Unresolved counts include the final outcomes of submitted commands.
+
+| Quorum pilot | Reads/s | Mutations/s | Total/s | Unresolved |
+| --- | ---: | ---: | ---: | ---: |
+| Three nodes, 16 MiB envelope | 83.8 | 56.4 | 140.2 | 320 |
+| Three nodes, 1 MiB envelope | 355.0 | 47.1 | 402.1 | 31 |
+| Five nodes, 16 MiB envelope | 66.9 | 19.2 | 86.1 | 597 |
+
+At the default limit, three-node command preparation averaged 3,156 ms.
+Shrinking the envelope moved pressure to worker queues and reduced successful
+writes. Mean engine sync grew from 13.24 to 39.31 ms on five nodes sharing the
+disk. Establish an independent-host baseline before changing replication.
+Use `beb38a259` as the first control. It includes the controller slot handoff
+fix that postdates these measurements. Rebuild the control and record its
+full revision and executable digest.
+
+### What to borrow from TiKV
+
+TiKV's [Multi-Raft description](https://tikv.org/docs/deep-dive/scalability/multi-raft/)
+explains how a node schedules independent groups, batches log writes and
+shares connections. Cellar already has these mechanisms in part. The
+[source comparison](tikv-performance.md#mechanisms-in-the-inspected-tikv-source)
+records the inspected revisions and the differences in apply and recovery.
+
+The [TiKV 5.1 RawKV overview](https://tikv.org/docs/5.1/deploy/performance/overview/)
+reports 212,000 point reads/s in workload C and 43,200 updates/s in workload A
+on three nodes with 40 vCPUs, 64 GiB and NVMe. A [separate example](https://tikv.org/docs/5.1/deploy/performance/instructions/)
+shows about 18,865 reads/s and 18,877 updates/s with p99s of 11 and 53 ms.
+These runs exercise different operations, hardware and concurrency. Cellar
+also executes application SQL, captures changes, publishes per-cell images
+and retains receipts. Use TiKV to choose experiments. Derive Cellar capacity
+from end-to-end measurements on the declared hardware.
+
+## Recommended execution architecture
+
+The diagram follows a new mutation from ingress to acknowledgement in a
+stable RF3 group. Each host runs the same machinery for the groups it leads
+and follows. The dashed branch shows independent archive work. The read
+branch uses the benchmark's consistency contract.
+
+```mermaid
+flowchart TD
+    A["Distributed requests across 1,000 cells"] --> B["Resolve cell, group, leader and epoch"]
+    B -->|Mutation| C["Bounded command and SQL admission"]
+    B -->|AtLeast read| R["Admit on a voter and check the read token"]
+    R --> S["Read a sufficiently recent published image"]
+    S --> T["Read response"]
+    C --> D["Stage private SQLite changes in parallel across cells"]
+    D --> E1["Raft group 1"]
+    D --> E2["Raft group 2"]
+    D --> EN["Raft group N"]
+    E1 --> F["Shared Raft persistence batch on this host"]
+    E2 --> F
+    EN --> F
+    F --> G["Sync local log and settle each group's ticket"]
+    F -->|Eligible appends after admission| H["Pipeline replication to followers"]
+    H --> V["Followers persist before acknowledging"]
+    G --> I["Raft commit per group with a durable majority"]
+    V --> I
+    I --> J["Apply in order and publish the SQLite image"]
+    J --> K["Verify the receipt and issue a read token"]
+    K --> L["Quorum response"]
+    J -.-> M["Archive committed tails or a full checkpoint"]
+    M --> N["Publish to object storage and verify coverage"]
+    N --> O["Reclaim eligible history after retention checks"]
+```
+
+### What the runtime guarantees today
+
+1. **Route and stage.** Resolve the current owner and validate the cell
+   incarnation, authority and epoch. Bound pending commands and SQL bytes
+   per node and group. The [SQL pool](../../../crates/cellar/durability/raft/host_sql/cell_groups/mod.rs)
+   can prepare different cells concurrently. Serialize writers for a cell,
+   execute against private state and propose the captured change and
+   command outcome. Followers apply the replicated change without running
+   the application handler again. A staged image is invisible to readers.
+2. **Persist and replicate.** The [node worker](../../../crates/cellar/durability/raft/cell_groups/runtime/worker.rs)
+   batches ready writes from independent groups. Each group keeps its own
+   term, log indexes and completion ticket. The [group owner](../../../crates/cellar/durability/raft/cell_groups/owner.rs)
+   can send eligible append messages once persistence admits that ticket,
+   overlapping network I/O with local sync. Messages that require persistence
+   wait for completion. A shared flush creates no cross-group transaction.
+3. **Commit and reply.** For a current-term proposal under stable RF3,
+   the leader and one durable follower suffice. Raft determines commitment
+   under the active membership. Apply committed entries in group order and
+   publish the resulting state. The [response path](../../../crates/cellar/durability/raft/cell_groups/dispatch/command/output.rs)
+   binds the receipt to the command ID, operation, contract digest, request
+   digest and cell history. A timeout can leave a committed result. Reconcile
+   with the original identity before issuing another mutation for that cell.
+4. **Read.** Send the last acknowledged token with the next `AtLeast`
+   request. A designated follower must satisfy the token before serving.
+   Record lag, waiting and rerouting separately. Run linearizable reads
+   with their own [read barrier](../../../crates/cellar/durability/raft/cell_groups/runtime/reads.rs)
+   and score them separately.
+5. **Archive.** The [archive worker](../../../crates/cellar/durability/raft/cell_groups/controller/archive/job.rs)
+   can cover multiple committed changes in one background job. A Quorum
+   response can precede remote coverage. If either the request or the
+   stored receipt requires S3, wait for the remote proof before responding.
+   Keep uncovered history protected and apply backpressure when retention
+   fills. Verified coverage alone cannot release a snapshot or repair pin.
+
+The existing worker drains ready work without waiting for a batch to fill.
+P2 tests a bounded wait under load. P3 tests deeper pipelining only after
+measuring the overlap already available. Neither experiment changes when
+a command can be acknowledged.
+
+## Workload and acceptance thresholds
+
+Freeze the following profiles before collecting evidence. All rates are
+fleet-wide. Require both operation classes to meet their own floors in
+**every complete measurement minute**. The first target requires at least
+30,000 reads and 30,000 mutations in each of 30 consecutive minutes.
+Compute nearest-rank latency percentiles separately for each class over the
+entire window. Treat the table values as upper bounds and report the worst
+minute as well.
+
+| Proposed profile | First qualification | Production | Stretch |
+| --- | ---: | ---: | ---: |
+| Hosts × vCPUs × GiB per host | 3 × 4 × 16 | 3 × 16 × 64 | 5 × 32 × 64 |
+| Active cells / groups / cells per group | 1,000 / 50 / 20 | 10,000 / 100 / 100 | 100,000 / 500 / 200 |
+| Offered/s, half of each class | 1,020 | 5,100 | 15,300 |
+| **Minimum combined successes/s** | **1,000** | **5,000** | **15,000** |
+| Minimum successful reads/s | 500 | 2,500 | 7,500 |
+| Minimum successful mutations/s | 500 | 2,500 | 7,500 |
+| Read p50 / p99, ms | 10 / 50 | 5 / 20 | 3 / 15 |
+| Mutation p50 / p99, ms | 30 / 150 | 15 / 75 | 10 / 50 |
+| Continuous healthy measurement | 30 min | 6 h | 24 h |
+
+Repeat the 1,000-cell, 50-group profile unchanged on every hardware tier.
+For scaling, run three and five identical 16-vCPU hosts at the same load,
+then raise only the arrival rate. Measure the largest passing rate per host
+and per fleet. Separately vary occupancy at 10,000 cells using 50, 100 and
+200 groups. Verify capacity before selecting an occupancy. A larger
+population, more groups and more CPU in the same trial cannot isolate scaling.
+
+- Use RF3, balanced leaders, warm cells, 4 KiB seed padding, 64-byte and
+  1 KiB request payloads, the 16 MiB encoded delta ceiling and the reference
+  conditional mutations. Record actual changed pages, encoded delta sizes
+  and changed versus conditional no-op results. Report cold activation,
+  large state, hot keys, write-only and linearizable reads separately.
+- Schedule open-loop arrivals across all cells and groups. Route commands
+  to assigned leaders and `AtLeast` reads to designated followers with the
+  previous acknowledged token. Validate actual ingress, forwarding, serving
+  voter, leadership and completed cells. Every active cell must complete
+  both operations during the window. Keep one outstanding request per cell
+  for this serialized oracle. Never replace a busy cell with an easier one.
+- Preserve the five-second request deadline, 300-second retry window and
+  30-second warmup. Measure from scheduled arrival through response including
+  generator delay, invocation ledger sync, routing and server work. Report
+  p50/p95/p99/p99.9 and terminal latency by operation. Credit a measurement
+  request only in the minute its validated success arrives. Exclude warmup,
+  drain and recovery completions. Track late, busy, rejected, timed-out,
+  failed and ambiguous outcomes against all offers.
+- For healthy acceptance require zero ambiguous outcomes, zero server
+  refusals, zero incorrect results and at most 1% unsuccessful offers per
+  class including generator skips. Any missing interval, dropped evidence
+  or unverified replica fails the run. Keep at least 10% memory headroom
+  per host, no swap or OOM, bounded queues, and no sustained growth in
+  retained log or checkpoint debt. Measure oldest uncovered commit age per
+  group throughout traffic. Require at most 60 seconds and complete verified
+  coverage within 60 seconds after the last commit.
+
+### Starting with four vCPUs per host
+
+Start with three independent hosts, each with four sustained vCPUs, an
+assumed 16 GiB of RAM and local NVMe. Run the generator elsewhere. The
+memory assumption covers the small reference workload and must pass the
+capacity checks below before launch. Record CPU model, SMT, storage and
+throttling. Avoid relying on temporary CPU burst credits.
+
+| Per-host planning quantity | Derivation at the 1,000/s floor |
+| --- | --- |
+| Voters and leaders | All 50 groups have a voter on every host. Place 17, 17 and 16 leaders across the hosts. Each host holds 1,000 cell replicas. |
+| Foreground requests | With uniform traffic, each host leads 160–170 mutations/s and serves about 167 reads/s. |
+| Replicated work | Each host must keep up with all 500 mutations/s across its leader and follower groups. Measure actual log bytes, changed pages and apply work including no-ops. |
+| CPU budget | At a proposed 70% average CPU target, each host has 2.8 CPU-seconds/s. Across the fleet this allows 8.4 CPU-ms per successful operation at 1,000/s, including replication, reads, retries and archive work. |
+
+Use 70% as a sizing signal. Report the busiest host and CPU time per
+successful operation alongside wall-clock latency. A fleet average can
+hide a saturated worker. At 1,020 offers/s the 1% loss ceiling also requires
+at least 908,820 successes per class over 30 minutes with an exact 50/50
+split. Both that bound and the per-minute floors apply.
+
+1. Run the [rate sweep](#run-order-and-acceptance) with the reference
+   worker settings. Compare two and four SQL workers per host using
+   [`RAFT_SQL_WORKERS`](../../../tools/perf/raft_node.rs) at the same rate.
+   Keep queue limits, apply credit, log sync and archive policy fixed.
+   Measure runnable time, SQL queue wait, heartbeat delays and apply lag.
+   Worker counts control concurrency and do not reserve dedicated cores.
+2. If CPU is saturated, profile the busiest threads. If CPUs have spare
+   time, check SQL credit waits, log sync, peer RTT and follower apply
+   before changing host size. If only four-vCPU machines are available,
+   repeat on five identical hosts with 10 leaders and 30 voter replicas
+   per host, RF3 unchanged. Each host then handles about 300 replicated
+   mutations/s at the same fleet rate. Verify placement before timing.
+3. If the target fails, repeat the highest safe diagnostic step for 30
+   minutes and report the measured rate and limiting resource. Keep the
+   1,000/s gate open. When available, compare three 8-vCPU hosts at the
+   same memory, storage, topology and load to isolate the CPU effect.
+
+### Capacity checks that drive the design
+
+At 500 mutations/s on 50 groups each group must sustain 10 mutations/s.
+The 5,000 ops/s goal on that same layout needs 50 mutations/s/group, or
+one every 20 ms on average. This interval measures group throughput.
+Concurrent requests can have different end-to-end latencies. Compare
+committed entries per group per second with time
+spent waiting for a previous persistence or apply completion.
+
+The [reference limits](../../../tools/perf/raft_limits.rs) allow 512 MiB
+of SQL credit per node. Four maximum payloads plus overhead permit at most
+seven simultaneous full-size stages. With balanced leadership on three
+hosts and no other users, 21 slots at 500 or 2,500 mutations/s allow about 42 or
+8.4 ms of mean **full-credit occupancy** respectively. Measure acquisition
+to shrink or release separately from time waiting for a slot. Recompute
+from actual per-host shares and byte-time when reservations shrink.
+
+## Implementation order and decision rules
+
+Change one mechanism per comparison. Retain the last validated control
+whenever a candidate fails a safety check. A phase target is a decision
+point for further investigation, never evidence of a gain.
+
+| Step and owner | Work and measurements | Decision |
+| --- | --- | --- |
+| P0 · Harness and storage | Port the reference driver to independent hosts. Compare a shared device with separate Raft and SQLite devices on the same machines. Record device mapping, sync distributions, queue depth, CPU throttling, peer RTT and I/O pressure. | Reproduce the baseline, identify the first saturated resource and select a repeatable hardware profile. |
+| P1 · [SQL admission](../../../crates/cellar/durability/raft/host_sql/cell_groups/admission.rs) and [workers](../../../crates/cellar/durability/raft/host_sql/cell_groups/mod.rs) | Time each bank, writer gate, worker queue, private open, SQL execution, capture and publish. Compare fair deadline-aware admission with enforceable smaller initial reservations. Charge growth before allocation, bound waiters, preserve apply capacity and release credit on cancellation. | Reach 1,000/s with 500 writes/s. If workers saturate after bank pressure falls, reduce stage work before admitting more requests. |
+| P2 · [Runtime](../../../crates/cellar/durability/raft/cell_groups/runtime/worker.rs) and [log](../../../crates/cellar/durability/raft/storage.rs) | Compare existing ready-work draining with byte-, count- and time-bounded cross-group log batches. Sweep no wait, 0.25 ms and 1 ms under backlog. Flush sparse traffic immediately. Measure requests, entries and groups per sync, bytes, queue delay and sync time. | Test 2,500/s on production hardware. Investigate 8–32 records/sync under load. Reject extra delay without a repeatable end-to-end gain. The earlier drain change yielded 1.92 vs 1.93 groups/sync. |
+| P3 · Replication and apply | First overlap independent groups and reuse bounded peer connections. Separate control traffic from data backpressure. Profile follower apply and per-image barriers. Consider multiple outstanding Ready batches per group only if head-of-line blocking persists. | Test 5,000/s. Require ordered completion tickets, bounded bytes, failure of dependent work after persistence errors, and crash/replay tests before enabling deeper pipelines. |
+| P4 · [Archive](../../../crates/cellar/durability/raft/cell_groups/controller/archive/job.rs) and [checkpointing](../../../crates/cellar/durability/raft/cell_groups/controller/checkpoints.rs) | Isolate archive I/O and memory. Track verified cut age, reclaimable positions, checkpoint bytes, GET/PUT starts by family and cost per million successful mutations. Compare bounded committed tails against full cuts with independent replay. | Sustain 5,000/s for six hours with bounded lag, log reclamation and no foreground starvation. Measure S3-durable responses separately. |
+| P5 · Fleet | Balance leader and follower work across five hosts, measure per-node skew, move replicas under traffic, then remove two hosts after verified settlement. Repeat the original survivor load. | Qualify scale-out and scale-in before pursuing 15,000/s. Report movement time, learner catch-up, survivor p99 and spare capacity. |
+
+Keep quorum persistence, committed image publication and receipt checks on
+the acknowledgement path. A successful local disk flush alone cannot
+release a response. Preserve per-group ordering, activation and epoch checks,
+and the exact read contract. Never disable sync, turn off background archives
+or lower the accepted delta ceiling to pass a comparison.
+
+## Execution protocol
+
+### What works today
+
+Use a clean checkout with a fresh private lab directory on the workspace
+volume. The following commands generate and inspect the local profile without
+starting a fleet. Follow the [distributed runner instructions](../../../tools/perf/raft-performance.md#distributed-traffic-across-1000-active-cells)
+for a short run, image verification, evidence retention and cleanup.
+
+```sh
+lab=$(mktemp -d "$HOME/Workspace/CrabBuild/quorum-plan.XXXXXX")
+python3 -B tools/perf/raft_distributed.py --nodes 3 --seconds 15 --warmup 0 > "$lab/pilot.json"
+python3 -B tools/perf/raft_distributed.py --nodes 3 --sustained --seconds 1800 --warmup 30 > "$lab/long.json"
+python3 -B tools/perf/raft_run.py --profile "$lab/long.json" --profile-name local-3-1k --capacity-only
+```
+
+The runner pins each voter to one vCPU and 3 GiB in a single VM. Its
+`--isolated-storage` option verifies guest filesystems. Trace the mounts to
+their backing devices before claiming physical isolation. The existing
+30-minute profile checks 60,000 **combined** successes per minute, aggregate
+p99 and errors, and coverage of every cell. It cannot certify the stricter
+per-operation targets above. A synthetic ledger pass only tests the verifier.
+
+### P0 deliverables before independent-host qualification
+
+1. **Benchmark driver.** Reuse the [reference application](../../../tools/perf/raft_workload.rs)
+   and [schedule and ledger](../../../tools/perf/raft_workload.py) in an
+   independent-host adapter. Port placement, lifecycle and audit controls
+   from the [EC2 counter](../../../examples/ec2-counter/README.md). Its paired
+   increment and linearizable read workload has a different contract.
+   Validate three separate hosts with local NVMe in one low-latency zone first. Record
+   network latency, actual voter placement and separate device identities.
+   Repeat across three zones with one voter per zone before claiming zone
+   tolerance. Keep generators on separate machines and archive to a private
+   same-region test bucket with fresh prefixes. Use run-scoped ownership
+   tags, a budget and an expiry. Retain redacted evidence, then verify
+   teardown of owned compute, disks, network resources and test objects.
+2. **Scoring.** Extend [traffic accounting](../../../tools/perf/raft_topology.py)
+   and the [independent analyzer](../../../tools/perf/raft_analyze.py) with
+   per-minute counts by class and node, per-class error and latency gates,
+   per-cell operation coverage, resource gates and archive age. Require
+   exact interval coverage and return failure on any unmet objective.
+   Add negative cases for read-only success, late drain, a bad minute,
+   dropped identities, wrong replicas, missing telemetry and unresolved writes.
+3. **Capacity.** Keep the local 256 in-flight cap for the control. At 5,100
+   arrivals/s that cap allows only about 50 ms mean residence before saturation.
+   Calibrate generators with the real synced ledger at 1.5 times the offered
+   rate. For larger runs shard by stable cell ownership, verify nonoverlapping
+   ordinal ranges and merge using a coordinated start with recorded clock
+   uncertainty. Preserve per-cell order and measure scheduling misses.
+4. **Long histories.** Including 30 seconds of warmup, the three schedules
+   need 1,866,600, 110,313,000 and 1,322,379,000 arrivals respectively.
+   [Disk-backed indexes](../../../tools/perf/raft_history.py) cover the first.
+   For larger tiers, implement bounded per-shard replay, global duplicate
+   checks and external quantile sorting. Test rollover, truncation and
+   restart on synthetic full-size evidence before expanding any cap. Size
+   disk and inodes from a pilot including logs, indexes, retained receipts,
+   snapshots, compaction and repair. Abort before capacity exhaustion.
+5. **Observability.** Record arrival, enqueue, credit grant, SQL entry,
+   proposal, durable log, quorum commit, apply, receipt and reply times.
+   Join spans by operation and group. Report concurrent stages separately.
+   Collect per-device and per-node counters, queue depth and age, per-group
+   commit/apply/archive positions, leadership changes and retained bytes
+   at phase boundaries and throughout each minute.
+
+### Run order and acceptance
+
+- Verify placement, RF3 membership, seeded state and healthy archive
+  progress before timing. Keep setup failures in the report. Start each
+  comparison from fresh identical data. Pin the generator, build mode,
+  workload, placement, host type, archive policy and device layout.
+- Diagnose saturation with 120-second steps at 100, 250, 500, 750 and
+  1,020 offers/s. Stop escalation on ambiguity, unsafe backlog or a safety
+  failure. For higher tiers repeat at 25%, 50%, 75% and 100% of offered
+  rate. Always restore the full workload for acceptance.
+- Run matched control/candidate trials in both orders. Repeat each order
+  on fresh data. Compare the highest rate satisfying every gate, then p99
+  at identical passing loads. Require the claimed improvement in both orders
+  and no more than 10% p99 regression for either class. Report unsuccessful
+  windows and uncertainty. A failing control supplies diagnostic evidence
+  only. Qualify absolute targets in two independent continuous runs per tier.
+- Verify every acknowledgement against the serialized reference model and
+  all three pinned replicas per cell. Check receipt identity, result, version,
+  incarnation, read token and final verified archive coverage. Record every
+  arrival and its terminal outcome. On ambiguous response quarantine the
+  cell, retain the exact identity and input, and reconcile within the
+  original retry contract. Never count later recovery toward goodput.
+
+## Fault qualification and release decision
+
+Run a matched healthy control for each fault. Inject only on disposable
+test resources. Record fault start, detection, election, first verified
+business operation, catch-up and restored redundancy separately. Require
+business recovery within 30 seconds of a single voter loss or restoration
+of a majority. Set repair-time limits from the measured state size and
+reserved bandwidth before the drill. Missing limits block a repair claim.
+
+| Fault | Required evidence |
+| --- | --- |
+| Slow follower, isolated leader, lost voter disk | Majority progresses, stale owner cannot accept writes, acknowledged state and receipts survive, replacement catches up before promotion. |
+| Loss of majority and delayed replies | No successful writes or fresh linearizable reads without quorum. Original IDs reconcile after healing with no duplicate effects. |
+| Crash before or after shared sync, commit, image publication or response | Recover each group's exact durable prefix. Reject stale completion tickets and partial images. Verify shutdown joins, membership and epoch fencing. |
+| Object-store outage and checkpoint overlap | Measure lag growth and protected log retention. Quorum may throttle safely when bounded capacity runs out. S3 acknowledgement requires verified remote coverage. Confirm recovery and reclamation after restoration. |
+| Rebalance, scale-in and old-node return | Verify membership and leadership after each move, audit every surviving replica, fence removed owners and replay the pre-move workload after physical departure. |
+
+All-voter disk loss can lose an unarchived Quorum suffix. Measure and
+disclose that suffix. Qualify S3 disaster restore independently under the
+[recovery oracle](qualification.md#correctness-oracle).
+
+Publish a decision per profile with the source and image hashes, exact
+commands, anonymized topology, workload digest, raw ledger and telemetry
+locations, replay result, per-minute rates, tail latencies and every failed
+gate. Keep credentials and live fleet data outside the repository. Roll back
+a regression to the last compatible qualified binary with the original
+durable directories and authority intact. If none qualifies, keep the
+candidate experimental.
+
+This plan supplements [MR-14 and MR-15](qualification.md#measurements-and-gates).
+The [Q0 and Q1 release gates](scaling.md) still require the crash cases,
+six-process skewed 10,000-cell test, repair and 24-hour fault soak.
+The five-node healthy stretch run cannot satisfy those gates or establish
+Q2 physical scale.

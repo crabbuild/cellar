@@ -683,3 +683,67 @@ async fn joined_queries_release_only_unique_items_and_keep_retirement_pins() -> 
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn one_returned_node_item_grants_one_retry_and_is_redeemed_once() -> anyhow::Result<()> {
+    let f = Fixture::new(1, 1).await?;
+    let group = group(6)?;
+    let cell_a = cell(group, "a")?;
+    let cell_b = cell(group, "b")?;
+    let holder = f.admission.reserve(&cell_a, group, 32)?;
+    let first = refused(&f, &cell_b, group, 32).wait.expect("node wait");
+    let cell_c = cell(group, "c")?;
+    let second = refused(&f, &cell_c, group, 16).wait.expect("node wait");
+    {
+        let mut first = std::pin::pin!(first.retry(true));
+        let mut second = std::pin::pin!(second.retry(true));
+        assert!(first.as_mut().now_or_never().is_none());
+        assert!(second.as_mut().now_or_never().is_none());
+        drop(holder);
+        let credit = first.as_mut().now_or_never().flatten().expect("one credit");
+        assert!(second.as_mut().now_or_never().is_none());
+        assert_eq!(f.admission.usage()?, (0, 32, 1));
+        let admitted = f
+            .admission
+            .reserve_retry(&cell_b, group, 32, Some(credit))
+            .map_err(|failure| failure.error)?;
+        assert_eq!(f.admission.usage()?, (1, 32, 1));
+        assert!(second.as_mut().now_or_never().is_none());
+        drop(admitted);
+        let cancelled = second
+            .as_mut()
+            .now_or_never()
+            .flatten()
+            .expect("next credit");
+        assert_eq!(f.admission.usage()?, (0, 16, 1));
+        drop(cancelled);
+    }
+    f.close().await
+}
+
+#[tokio::test]
+async fn retry_credit_cannot_bypass_group_retirement_or_change_size() -> anyhow::Result<()> {
+    let f = Fixture::new(1, 1).await?;
+    let group = group(6)?;
+    let local = cell(group, "a")?;
+    for retired in [false, true] {
+        let holder = f.admission.reserve(&local, group, 32)?;
+        let wait = refused(&f, &cell(group, "b")?, group, 32)
+            .wait
+            .expect("node wait");
+        drop(holder);
+        let credit = wait.retry(true).await.expect("node credit");
+        if retired {
+            assert!(f.admission.retire(group)?);
+        }
+        let bytes = if retired { 32 } else { 33 };
+        let failure = f
+            .admission
+            .reserve_retry(&local, group, bytes, Some(credit))
+            .err()
+            .expect("refused");
+        assert!(failure.wait.is_none());
+        assert_eq!(f.admission.usage()?, (0, 0, 0));
+    }
+    f.close().await
+}

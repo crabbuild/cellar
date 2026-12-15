@@ -64,6 +64,7 @@ MR-01–MR-15 define first-release acceptance. The complete delivery goal remain
 | All-voter disk loss | [Full-quorum trial](full-quorum-recovery-qualification.md) | Frozen 10 GB RustFS trial |
 | Log reclamation | [RustFS experiment](log-reclamation-benchmark.md) | Correctness observations; contended timing |
 | Control scheduling | [Window experiment](control-window-performance.md) | Matched runs and remaining performance work |
+| Quorum performance | [Qualification plan](quorum-performance-plan.md) | Proposed per-operation targets, independent-host experiments and acceptance gates |
 | TiKV comparison | [Investigation record](tikv-performance.md) | Accepted and rejected candidates with retained failures |
 | Scale targets | [Scaling](scaling.md), [capacity profiles](capacity-profiles.json) | Illustrative arithmetic and required measurement tiers |
 

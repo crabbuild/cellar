@@ -16,9 +16,40 @@ type LogicalCell = (ClusterId, NamespaceId, CellId);
 pub(crate) struct SqlCapacityWait {
     bank: Weak<Budget>,
     bytes: usize,
+    node: bool,
+}
+
+/// Only the node bank can be claimed before renewing authority. Never
+/// pin a writer, group or physical workspace while waiting on another bank.
+pub(crate) struct SqlStageCredit {
+    bank: Weak<Budget>,
+    bytes: usize,
+    permit: Permit,
 }
 
 impl SqlCapacityWait {
+    /// Race for the actual returned credit before repeating route and SQL
+    /// admission. An advisory wake can otherwise fan out into many retries.
+    pub(crate) async fn retry(&self, claim_node: bool) -> Option<SqlStageCredit> {
+        if !claim_node || !self.node {
+            self.released().await;
+            return None;
+        }
+        let bank = self.bank.upgrade()?;
+        loop {
+            let mut changed = std::pin::pin!(bank.wake.notified());
+            changed.as_mut().enable();
+            if let Some(permit) = bank.acquire(self.bytes) {
+                return Some(SqlStageCredit {
+                    bank: self.bank.clone(),
+                    bytes: self.bytes,
+                    permit,
+                });
+            }
+            changed.await;
+        }
+    }
+
     pub(crate) async fn released(&self) {
         let Some(bank) = self.bank.upgrade() else {
             // The old bank has no owner or credit left. The next admission
@@ -55,7 +86,7 @@ impl Failure {
         Self { error, wait: None }
     }
 
-    fn capacity(bank: &Arc<Budget>, bytes: usize) -> Self {
+    fn capacity(bank: &Arc<Budget>, bytes: usize, node: bool) -> Self {
         let (max_bytes, max_items) = bank.capacity();
         Self {
             error: overloaded(),
@@ -63,6 +94,7 @@ impl Failure {
             wait: (bytes <= max_bytes && max_items != 0).then(|| SqlCapacityWait {
                 bank: Arc::downgrade(bank),
                 bytes,
+                node,
             }),
         }
     }
@@ -295,6 +327,16 @@ impl Admission {
         group: GroupHistory,
         bytes: usize,
     ) -> Result<(CellLease, Arc<Bytes>), Failure> {
+        self.reserve_retry(cell, group, bytes, None)
+    }
+
+    pub(super) fn reserve_retry(
+        self: &Arc<Self>,
+        cell: &CellHistory,
+        group: GroupHistory,
+        bytes: usize,
+        credit: Option<SqlStageCredit>,
+    ) -> Result<(CellLease, Arc<Bytes>), Failure> {
         let mut state = self
             .state
             .lock()
@@ -311,7 +353,7 @@ impl Admission {
                     tokio::sync::TryAcquireError::Closed => unavailable(),
                 })
             })?;
-        let bytes = self.reserve_bytes(&mut state, group, bytes)?;
+        let bytes = self.reserve_bytes(&mut state, group, bytes, credit)?;
         state.cells.insert(key.clone());
         Ok((
             CellLease {
@@ -356,7 +398,7 @@ impl Admission {
                 .state
                 .lock()
                 .map_err(|_| Failure::terminal(unavailable()))?;
-            let bytes = self.reserve_bytes(&mut state, group, bytes)?;
+            let bytes = self.reserve_bytes(&mut state, group, bytes, None)?;
             let key = (cell.cluster, cell.namespace, cell.cell.clone());
             let gate = Self::writer(&mut state, &key);
             (
@@ -393,7 +435,7 @@ impl Admission {
         bytes: usize,
     ) -> Result<Arc<Bytes>, ExecutionError> {
         let mut state = self.state.lock().map_err(|_| unavailable())?;
-        self.reserve_bytes(&mut state, group, bytes)
+        self.reserve_bytes(&mut state, group, bytes, None)
             .map_err(|failure| {
                 if matches!(
                     failure.error,
@@ -413,27 +455,37 @@ impl Admission {
         state: &mut State,
         group: GroupHistory,
         bytes: usize,
+        credit: Option<SqlStageCredit>,
     ) -> Result<Arc<Bytes>, Failure> {
         if state.closed || state.retired.contains(&group) {
             return Err(Failure::terminal(ExecutionError::Refused(
                 CommandFailure::Unavailable,
             )));
         }
-        let node = self.node.acquire(bytes).ok_or_else(|| {
-            self.performance.increment(
-                crate::raft::performance::Counter::SqlNodeAdmissionRefusals,
-                1,
-            );
-            tracing::debug!(
-                target: "cellar::raft::sql_admission",
-                bank = "node",
-                bytes,
-                usage = ?self.node.usage(),
-                capacity = ?self.node.capacity(),
-                "SQL reservation refused"
-            );
-            Failure::capacity(&self.node, bytes)
-        })?;
+        let node = if let Some(credit) = credit {
+            if credit.bytes != bytes || !credit.bank.ptr_eq(&Arc::downgrade(&self.node)) {
+                return Err(Failure::terminal(ExecutionError::Invalid(
+                    "SQL retry credit",
+                )));
+            }
+            credit.permit
+        } else {
+            self.node.acquire(bytes).ok_or_else(|| {
+                self.performance.increment(
+                    crate::raft::performance::Counter::SqlNodeAdmissionRefusals,
+                    1,
+                );
+                tracing::debug!(
+                    target: "cellar::raft::sql_admission",
+                    bank = "node",
+                    bytes,
+                    usage = ?self.node.usage(),
+                    capacity = ?self.node.capacity(),
+                    "SQL reservation refused"
+                );
+                Failure::capacity(&self.node, bytes, true)
+            })?
+        };
         // Reclaim metadata only, never authority or pending physical ownership.
         state.groups.retain(|_, budget| budget.strong_count() != 0);
         let group_budget = state
@@ -456,7 +508,7 @@ impl Admission {
                 capacity = ?group_budget.capacity(),
                 "SQL reservation refused"
             );
-            Failure::capacity(&group_budget, bytes)
+            Failure::capacity(&group_budget, bytes, false)
         })?;
         state.groups.insert(group, Arc::downgrade(&group_budget));
         Ok(Arc::new(Bytes {

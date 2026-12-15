@@ -18,6 +18,8 @@ flowchart LR
     B --> C["Correctness and performance decision"]
 ```
 
+For new experiments, follow the [Quorum performance qualification plan](quorum-performance-plan.md). It separates proposed performance targets from the historical results below.
+
 ## Reading map
 
 Start with these sections; subsequent entries retain their original source and evidence scope:

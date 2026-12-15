@@ -28,7 +28,9 @@ from raft_docker import BoundContainer, discover as discover_fault_engine
 from raft_kernel import capture as capture_kernel, analyze as analyze_kernel
 from raft_probe_http import ProbeHTTP
 import raft_log_files
-from raft_topology import local_placement, members, verify_topology, verify_resources, verify_populations, verify_traffic, vm_requirements
+import raft_storage
+from raft_history import indexes, record_offer
+from raft_topology import check_arrivals, local_placement, members, verify_topology, verify_resources, verify_populations, verify_traffic, vm_requirements
 from run import create_bucket
 from raft_groups import profile_layout, MAX_OCCUPANCY
 
@@ -60,7 +62,7 @@ def read_json(path):
 def validate_profile(profile):
     required = {'topology', 'cells', 'database_bytes', 'write_bytes', 'read_fraction', 'read_consistency',
                 'skew', 'arrival', 'timing', 'durability', 'resources', 'tick_ms', 'seed', 'slo', 'qualification'}
-    require(required <= set(profile) <= required | {'payload_pattern', 'image_mode', 'cell_schedule', 'max_payload_bytes'}, 'missing or unknown workload fields')
+    require(required <= set(profile) <= required | {'payload_pattern', 'image_mode', 'cell_schedule', 'max_payload_bytes', 'sustained'}, 'missing or unknown workload fields')
     require(profile.get('image_mode', 'extents') in ('extents', 'materialized'), 'invalid image mode')
     require(profile.get('payload_pattern', 'repeated') in ('repeated', 'random_ascii'), 'invalid payload pattern')
     def integer(value, minimum, maximum, name):
@@ -112,6 +114,8 @@ def validate_profile(profile):
     fields(profile['slo'], 'p99_ms max_error_fraction min_completed_per_second max_archive_lag_seconds max_recovery_seconds memory_headroom_fraction', 'SLO')
     for name, value in profile['slo'].items():
         number(value, 0, 1 if name.endswith('_fraction') else 86400000, name)
+    if 'sustained' in profile:
+        check_arrivals(profile)
     return profile
 
 
@@ -232,20 +236,19 @@ def request(base, path, token, *, method='GET', body=None, headers=None, timeout
         return error.code, raw
 
 
-def summarize_ledger(path, phase, seconds, *, cells=None, deadline_ms=None, scheduled_window=None):
+def summarize_ledger(path, phase, seconds, *, cells=None, deadline_ms=None, scheduled_window=None, sustained=False):
     require(seconds > 0 and (deadline_ms is None or deadline_ms > 0), 'invalid measurement window')
     if scheduled_window is not None:
         start, end = scheduled_window
         require(0 <= start < end <= seconds, 'invalid scheduled arrival interval')
         seconds = end - start
     invocations, samples, violations = {}, [], []
-    seen = set()
     by_operation = {'command': [], 'query': []}
     by_offered = {key: collections.Counter() for key in by_operation}
     terminal = {key: [] for key in by_operation}
     counts = collections.Counter()
     last_order = 0
-    with Path(path).open() as stream:
+    with indexes(path, sustained) as (seen, _, _), Path(path).open() as stream:
         for line in stream:
             event = json.loads(line)
             require(event['order'] == last_order + 1, 'ledger event order gap')
@@ -256,8 +259,7 @@ def summarize_ledger(path, phase, seconds, *, cells=None, deadline_ms=None, sche
                 continue
             key = event['id']
             if event['event'] in ('invoke', 'reject'):
-                require(key not in seen, 'duplicate offered identity')
-                seen.add(key)
+                record_offer(seen, key)
                 by_offered[event['operation']]['offered'] += 1
             offered = by_offered[event['operation']]
             if event['event'] == 'invoke':
@@ -317,6 +319,11 @@ def traffic_objectives(summary, profile, distribution):
     slo = profile['slo']
     if profile.get('cell_schedule') == 'balanced':
         require(distribution is not None, 'missing balanced traffic evidence')
+        if profile.get('sustained'):
+            minutes = distribution['completions_per_minute']
+            if (len(minutes) != 30 or min(minutes) < 60 * slo['min_completed_per_second']
+                    or summary['counts'].get('ambiguous', 0)):
+                return False
         if (distribution['completed_cells'] != profile['cells']['active']
                 or distribution['in_window_per_second'] < slo['min_completed_per_second']):
             return False
@@ -364,6 +371,7 @@ def main():
     parser.add_argument('--output', type=Path)
     parser.add_argument('--context', default='colima-cellar-multi-raft')
     parser.add_argument('--port-base', type=port_base, default=20000)
+    parser.add_argument('--isolated-storage', action='store_true', help='require three pre-mounted guest filesystems')
     parser.add_argument('--capacity-only', action='store_true')
     parser.add_argument('--observe-log-reclamation', action='store_true', help='retain engine file censuses and a ten-second quiet drain')
     args = parser.parse_args()
@@ -378,7 +386,8 @@ def main():
     local_placement(profile)
     require(args.port_base <= 65535 - profile['topology']['nodes'], 'port base cannot cover all nodes')
     check_capacity(profile)
-    require(sum(profile['timing'][key] for key in ('warmup_seconds', 'measurement_seconds')) * profile['arrival']['rate_per_second'] <= 1000000, 'local ledger analysis bound is one million arrivals')
+    check_arrivals(profile)
+    require(not profile.get('sustained') or args.scenario == 'healthy', 'sustained profile requires healthy scenario')
     require(profile['timing']['soak_seconds'] == 0, 'soak requires fault scheduling and bounded offline history checking')
     require(args.context.startswith('colima-cellar-multi-raft'), 'use the separate Cellar Colima profile')
     require(args.output is not None and not args.output.exists(), 'provide a new output directory')
@@ -430,7 +439,7 @@ def run(args, profile, build, docker, cpus, memory):
               'fault_profile': args.fault_config, 'fault_profile_sha256': input_digest(args.fault_config),
               'fault_capability': args.fault_capability,
               'fault_engine': args.fault_engine,
-              'runner_sha256': {name: hashlib.sha256((ROOT / 'tools/perf' / name).read_bytes()).hexdigest() for name in ('raft_run.py', 'raft_workload.py', 'raft_analyze.py', 'raft_metrics.py', 'raft_topology.py', 'raft_groups.py', 'raft_faults.py', 'raft_probe_http.py', 'store_faults.py', 'workload_recovery.py', 'raft_docker.py', 'raft_kernel.py', 'raft_log_files.py', 'raft.py', 'run.py')},
+              'runner_sha256': {name: hashlib.sha256((ROOT / 'tools/perf' / name).read_bytes()).hexdigest() for name in ('raft_run.py', 'raft_workload.py', 'raft_history.py', 'raft_storage.py', 'raft_analyze.py', 'raft_metrics.py', 'raft_topology.py', 'raft_groups.py', 'raft_faults.py', 'raft_probe_http.py', 'store_faults.py', 'workload_recovery.py', 'raft_docker.py', 'raft_kernel.py', 'raft_log_files.py', 'raft.py', 'run.py')},
               'capacity': plan, 'placement': planned, 'vm': {'cpus': cpus, 'memory_bytes': memory},
               'completed': False, 'reconciled': False, 'log_reclamation_observed': args.observe_log_reclamation,
               'limitations': ['One local VM and RustFS; no independent failure domains or Amazon S3 qualification.',
@@ -471,15 +480,22 @@ def run(args, profile, build, docker, cpus, memory):
         docker('cp', str(config) + '/.', helper + ':/config')
         disks = getattr(args, 'disks', None)
         runtime_bounds = getattr(args, 'runtime_bounds', [])
-        if disks is not None:
+        isolated = getattr(args, 'isolated_storage', False)
+        def storage(name):
+            return raft_storage.arguments(name, isolated)
+        if isolated:
+            require(disks is None, 'cannot replace managed disk bounds')
+            report['storage_devices'] = raft_storage.prepare(docker, args.image, owner, nodes, prefix + '-store')
+            save()
+        elif disks is not None:
             disks.prepare()
             disks.create(prefix + '-store')
         else:
             docker('volume', 'create', '--label', owner, prefix + '-store')
-        docker('run', '--rm', '--network', 'none', '--label', owner, '-v', prefix + '-store:/data', '--entrypoint', 'chown', args.image, '10001:10001', '/data')
+        docker('run', '--rm', '--network', 'none', '--label', owner, *storage(prefix + '-store'), '--entrypoint', 'chown', args.image, '10001:10001', '/data')
         docker('run', '-d', *getattr(args, 'store_runtime_bounds', runtime_bounds), '--name', prefix + '-store', '--label', owner, '--network', prefix, '--network-alias', 'rustfs',
                '--cpus', '2', '--cpuset-cpus', f'{node_count},{node_count+1}', '--memory', '4g', '--memory-swap', '4g',
-               '-p', f'127.0.0.1:{args.port_base}:9000', '-v', prefix + '-store:/data',
+               '-p', f'127.0.0.1:{args.port_base}:9000', *storage(prefix + '-store'),
                '-e', 'RUSTFS_ACCESS_KEY=' + access, '-e', 'RUSTFS_SECRET_KEY=' + secret,
                '-e', 'RUSTFS_CONSOLE_ENABLE=false', RUSTFS, '/data')
         deadline = time.monotonic() + 120
@@ -494,12 +510,12 @@ def run(args, profile, build, docker, cpus, memory):
         for node in nodes:
             if disks is not None:
                 disks.create(node)
-            else:
+            elif not isolated:
                 docker('volume', 'create', '--label', owner, node)
         delta_env = ['-e', 'RAFT_SMALL_DELTA=1'] if 'max_payload_bytes' in profile else []
         report['initialization'] = json.loads(docker('run', '--rm', *runtime_bounds, '--label', owner, '--network', prefix,
             '--cpus', '1', '--cpuset-cpus', '0', '--memory', '3g', '--memory-swap', '3g',
-            '-v', nodes[0] + ':/data', '-v', config_volume + ':/config:ro',
+            *storage(nodes[0]), '-v', config_volume + ':/config:ro',
             '-e', 'RAFT_INITIALIZE=1', '-e', 'RAFT_NODE=1', '-e', f'RAFT_NODES={node_count}',
             '-e', f"RAFT_CELLS={layout.total}", '-e', f"RAFT_CELLS_PER_GROUP={layout.occupancy}",
             *delta_env, '-e', 'RAFT_WORKLOAD=reference', '-e', f"RAFT_IMAGE_STORAGE={profile.get('image_mode', 'extents')}",
@@ -512,7 +528,7 @@ def run(args, profile, build, docker, cpus, memory):
             docker('run', '-d', *runtime_bounds, '--name', node, '--label', owner, '--network', prefix, '--ip', f'{network_prefix}.{10+index}',
                    '--cpus', '1', '--cpuset-cpus', str(index-1), '--memory', '3g', '--memory-swap', '3g',
                    '--ulimit', 'nofile=65536:65536', '-p', f'127.0.0.1:{args.port_base+index}:8082',
-                   '-v', node + ':/data', '-v', config_volume + ':/config:ro',
+                   *storage(node), '-v', config_volume + ':/config:ro',
                    '-e', f'RAFT_NODE={index}', '-e', f'RAFT_NODES={node_count}', '-e', f"RAFT_CELLS={profile['cells']['total']}",
                    '-e', f"RAFT_CELLS_PER_GROUP={layout.occupancy}",
                    '-e', f"RAFT_STARTUP_TIMEOUT_MS={profile['timing']['startup_seconds']*1000}",
@@ -532,6 +548,10 @@ def run(args, profile, build, docker, cpus, memory):
                 return state['ready'] and state['leader'] == layout.members(cell, node_count)[0]
             except (OSError, ValueError):
                 return False
+        if isolated:
+            report['storage_mounts'] = raft_storage.capture(docker, nodes + [prefix + '-store'])
+            raft_storage.verify(report, node_count)
+            save()
         def placement_progress(message):
             startup_processes(docker, nodes, run_id)
             print(message, flush=True)
@@ -716,9 +736,9 @@ def run(args, profile, build, docker, cpus, memory):
             log_files['settled'] = raft_log_files.capture(docker, nodes, run_id)
             (root / 'log-files.json').write_text(json.dumps(log_files) + '\n')
         capture_topology('after')
-        report['summary'] = summarize_ledger(root / 'operations.jsonl', 'measurement', profile['timing']['measurement_seconds'])
+        report['summary'] = summarize_ledger(root / 'operations.jsonl', 'measurement', profile['timing']['measurement_seconds'], sustained=profile.get('sustained', False))
         require(report['summary']['counts']['offered'] == report['measurement']['offered'], 'offered ledger mismatch')
-        report['history'] = reconcile(root / 'operations.jsonl', resolutions=resolutions)
+        report['history'] = reconcile(root / 'operations.jsonl', resolutions=resolutions, sustained=profile.get('sustained', False))
         with (root / 'operations.jsonl').open() as stream:
             distribution = verify_traffic((decode_json(line) for line in stream), profile)
         if distribution is not None:

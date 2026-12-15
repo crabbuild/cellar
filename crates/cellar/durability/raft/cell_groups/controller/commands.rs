@@ -292,7 +292,7 @@ pub(super) async fn drive(
     shared: Arc<Shared>,
     mut progress: watch::Receiver<()>,
     transport: RaftTransport,
-) -> Completed {
+) -> Option<Completed> {
     let Request {
         invocation,
         options,
@@ -309,11 +309,11 @@ pub(super) async fn drive(
                     result: Err(error.clone()),
                     _permit: permit.clone(),
                 });
-                return Completed {
+                return Some(Completed {
                     invocation: None,
                     error: Some(error),
                     _permit: permit,
-                };
+                });
             }
         },
     };
@@ -373,16 +373,30 @@ pub(super) async fn drive(
             ),
         }
     }
+    if result.is_ok() && !invocation.unresolved() {
+        // A reader may submit its next command as soon as send wakes it.
+        // Finish the physical owner first and transfer the sole remaining
+        // admission lease to the reply. Unpolled replies stay charged.
+        drop(invocation);
+        drop(_running);
+        let _ = reply.send(Delivery {
+            result,
+            _permit: permit,
+        });
+        return None;
+    }
+    // Keep unresolved work through quarantine and refused callbacks through
+    // discovery accounting, even if the caller already consumed the error.
     let error = result.as_ref().err().cloned();
     let _ = reply.send(Delivery {
         result,
         _permit: permit.clone(),
     });
-    Completed {
+    Some(Completed {
         invocation: Some(invocation),
         error,
         _permit: permit,
-    }
+    })
 }
 
 pub(super) fn budget(limits: CellGroupControllerLimits) -> Arc<Budget> {

@@ -1063,12 +1063,12 @@ pub(super) use sql::{
     s3_enrollment, s3_enrollment_deadline, s3_evicted_receipt_ignores_unarchived_sibling,
     s3_foreground_progresses_during_background_publication,
     s3_foreground_receipt_precedes_queued_background_archive,
-    s3_idle_observation_reuses_verification, s3_late_receipt_uses_completed_verification,
-    s3_missing_sibling, s3_namespace_minimum, s3_newer_receipt_bypasses_inflight_maintenance,
-    s3_receipt_deadline, s3_receipt_failures, s3_receipt_minimums, s3_receipt_observations,
-    s3_remote_deadlines, s3_remote_outputs, s3_remote_receipt_reconciliation,
-    s3_remote_slow_delivery, s3_replays_from_peer_archive, s3_response_precedes_hold_retirement,
-    s3_unrelated_publication_precedes_held_retirement,
+    s3_idle_observation_reuses_verification, s3_incremental_cut,
+    s3_late_receipt_uses_completed_verification, s3_missing_sibling, s3_namespace_minimum,
+    s3_newer_receipt_bypasses_inflight_maintenance, s3_receipt_deadline, s3_receipt_failures,
+    s3_receipt_minimums, s3_receipt_observations, s3_remote_deadlines, s3_remote_outputs,
+    s3_remote_receipt_reconciliation, s3_remote_slow_delivery, s3_replays_from_peer_archive,
+    s3_response_precedes_hold_retirement, s3_unrelated_publication_precedes_held_retirement,
 };
 pub(super) use sql::{
     authority_during_callback, background_admission, capacity_queue_refusal,

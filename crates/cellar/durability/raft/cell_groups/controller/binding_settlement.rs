@@ -277,7 +277,7 @@ impl Request {
             }))
         } else {
             reply.send(result);
-            requests::Completed::Query
+            requests::Completed::Settled
         }
     }
 }

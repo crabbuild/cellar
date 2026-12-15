@@ -518,6 +518,14 @@ async fn rustfs_s3_command_requires_the_sibling_archive_dependencies() -> Result
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn s3_response_extends_the_verified_checkpoint() -> Result<()> {
+    for rooted in [false, true] {
+        Box::pin(runtime_fixture::s3_incremental_cut(rooted)).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn s3_commands_require_exact_archived_results() -> Result<()> {
     for rooted in [false, true] {
         Box::pin(runtime_fixture::s3_commands(

@@ -445,6 +445,14 @@ download slots. The receiver reuses its admitted extent scratch buffer across
 seals. Each image still requires the full physical checks. Seed downloads
 continue to check the pending ticket before every delivered fragment.
 
+A waiting S3 command can extend a journal-held checkpoint with a contiguous
+committed suffix. Capture limits the new entries before copying log payloads.
+The entire replay suffix may contain at most two entries and 1 MiB of encoded
+data, subject also to the configured limits and group population. Compaction,
+an ineligible parent or excess replay work selects a full checkpoint. Invalid
+source authority or damaged dependencies fail publication. The publisher
+still verifies physical replay and the exact receipt before acknowledgement.
+
 For a full checkpoint with an empty tail, the upload fixes the checkpoint
 index locator after confirming all chunks. It selects the protected parent
 generation on a content match, otherwise the pending generation. The index
@@ -1067,12 +1075,28 @@ check below ends the wait; any other such refusal returns at once. Either way a
 first attempt receives a definite refusal, unless its wait reaches the response
 deadline. An error that a worker returns after enqueue may follow application
 entry and stays ambiguous.
-Prepared commands retain that lease through submission and shrink it to actual
+Public commands that need no cell RPC claim a returned node item and its
+exact bytes atomically before retrying admission. The next attempt rechecks
+authority, writer ownership, retirement and group limits. Cancellation or a
+failed recheck releases the credit. No SQL worker, writer or group is held
+while waiting for node capacity. Group, system and RPC waits remain advisory.
+
+For a successful, fully settled command, the controller releases its
+invocation and transfers admission to the response before waking the caller.
+A pending reply remains charged until it is consumed or dropped. Unresolved
+commands retain controller ownership for quarantine and physical shutdown.
+
+Prepared commands retain the SQL lease through submission and shrink it to actual
 encoded bytes. Raft owners reserve inbound appends and local proposals before
 mutation, including prospective election and automatic configuration entries.
 Existing completion and read-index work does not consume ordinary entry admission.
 Sealed pre-append rejection or authoritative receipt reconciliation retires an
 unused preparation independently of client clones.
+
+On each owner wake, including persistence completion, the runtime can dispatch
+queued work before the next Raft poll. It processes at most 64 requests per
+turn and never waits to fill a batch. Each mutation keeps its own validation,
+commit position and required durability proof.
 
 Before preparing a command, while it waits before SQL entry, and again before
 submitting it, its leader compares the remaining deadline with a per-group
