@@ -72,6 +72,16 @@ impl Owed {
     }
 }
 
+/// Individual physical syncs performed by this caller inside a shared
+/// barrier. A successful file or directory sync alone is not a settled root.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtentSync {
+    File,
+    Directory,
+    Complete,
+    Failed,
+}
+
 /// The owed syncs of one inventory at an observed generation. Settling covers
 /// every publication registered at or before it, including other groups'.
 #[derive(Clone)]
@@ -89,7 +99,13 @@ impl ExtentBarrier {
     /// failed sync quarantines the inventory: no reopened descriptor can
     /// re-establish bytes that may already be lost.
     pub fn settle(&self) -> Result<(), StoreError> {
-        settle_through(&self.inner, self.generation)
+        self.settle_observed(|_| {})
+    }
+
+    /// Report this owner's physical syncs, excluding other helpers' work.
+    /// Observers must not block or reenter the inventory.
+    pub fn settle_observed(&self, observe: impl FnMut(ExtentSync)) -> Result<(), StoreError> {
+        settle_through(&self.inner, self.generation, observe)
     }
 
     pub fn same_inventory(&self, store: &NodeExtentStore) -> bool {
@@ -127,7 +143,7 @@ impl NodeExtentStore {
 
     pub(super) fn settle_owed(&self) -> Result<(), StoreError> {
         let generation = self.inner.state()?.owed.generation;
-        settle_through(&self.inner, generation)
+        settle_through(&self.inner, generation, |_| {})
     }
 }
 
@@ -165,7 +181,11 @@ impl Drop for SyncGuard<'_> {
     }
 }
 
-fn settle_through(inner: &Inner, generation: u64) -> Result<(), StoreError> {
+fn settle_through(
+    inner: &Inner,
+    generation: u64,
+    mut observe: impl FnMut(ExtentSync),
+) -> Result<(), StoreError> {
     if inner.settled.load(Ordering::Acquire) >= generation {
         return Ok(());
     }
@@ -199,7 +219,14 @@ fn settle_through(inner: &Inner, generation: u64) -> Result<(), StoreError> {
                 *active += 1;
                 drop(turn);
                 let mut guard = SyncGuard(Some(inner));
-                file.sync_all()?;
+                observe(ExtentSync::File);
+                let result = file.sync_all();
+                observe(if result.is_ok() {
+                    ExtentSync::Complete
+                } else {
+                    ExtentSync::Failed
+                });
+                result?;
                 drop(file);
                 guard.0 = None;
                 turn = inner.settling.lock().map_err(|_| StoreError::Quarantined)?;
@@ -219,7 +246,14 @@ fn settle_through(inner: &Inner, generation: u64) -> Result<(), StoreError> {
                 *turn = Turn::Directory;
                 drop(turn);
                 let mut guard = SyncGuard(Some(inner));
-                inner.filesystem.sync_all(&inner.directory)?;
+                observe(ExtentSync::Directory);
+                let result = inner.filesystem.sync_all(&inner.directory);
+                observe(if result.is_ok() {
+                    ExtentSync::Complete
+                } else {
+                    ExtentSync::Failed
+                });
+                result?;
                 publish(inner, &files, through)?;
                 guard.0 = None;
                 turn = inner.settling.lock().map_err(|_| StoreError::Quarantined)?;

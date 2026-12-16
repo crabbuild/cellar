@@ -3,6 +3,18 @@
 use super::inventory::{object_name, root_name};
 use super::*;
 
+// An unwinding provider must also fail closed and wake waiting collectors.
+struct RemovalGuard<'a>(Option<&'a Inner>);
+
+impl Drop for RemovalGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(inner) = self.0 {
+            inner.quarantine();
+            inner.idle.notify_all();
+        }
+    }
+}
+
 impl NodeExtentStore {
     /// Metadata-only hint. A reader's last root pin can make progress possible
     /// without another write. Idle, already marked inventories need no file scan.
@@ -185,10 +197,7 @@ impl NodeExtentStore {
         if limit == 0 {
             return Err(StoreError::Limit);
         }
-        let operation = self.begin()?;
-        let result = self.reclaim_inner(limit, false);
-        operation.finish()?;
-        result
+        self.collect(limit, false)
     }
 
     /// Live collection only. Finish the observed generation without holding
@@ -202,13 +211,44 @@ impl NodeExtentStore {
             return Err(StoreError::Unreconciled);
         }
         self.barrier()?.settle()?;
-        let operation = self.begin()?;
-        let result = self.reclaim_inner(limit, true);
-        operation.finish()?;
+        self.collect(limit, true)
+    }
+
+    fn collect(&self, limit: usize, live: bool) -> Result<usize, StoreError> {
+        let mut operation = Some(self.start(false, true)?);
+        let result = self.reclaim_inner(limit, live, &mut operation);
+        if let Some(owner) = operation {
+            owner.finish()?;
+        }
         result
     }
 
-    fn reclaim_inner(&self, limit: usize, live_collection: bool) -> Result<usize, StoreError> {
+    // Once unlinked, names can be independently republished. A second
+    // collector must wait until the directory barrier completes so it
+    // cannot delete objects before their root deletion is durable.
+    fn sync_removals(
+        &self,
+        live: bool,
+        operation: &mut Option<Operation>,
+    ) -> Result<(), StoreError> {
+        let mut guard = RemovalGuard(Some(&self.inner));
+        if live {
+            operation.take().ok_or(StoreError::Layout)?.finish()?;
+        }
+        self.inner.filesystem.sync_all(&self.inner.directory)?;
+        if live {
+            *operation = Some(self.begin()?);
+        }
+        guard.0 = None;
+        Ok(())
+    }
+
+    fn reclaim_inner(
+        &self,
+        limit: usize,
+        live_collection: bool,
+        operation: &mut Option<Operation>,
+    ) -> Result<usize, StoreError> {
         if !self.inner.state()?.references_reconciled {
             return Err(StoreError::Unreconciled);
         }
@@ -236,25 +276,34 @@ impl NodeExtentStore {
                 .collect::<Vec<_>>()
         };
         if !roots.is_empty() {
-            let result = (|| {
+            let result = (|| -> io::Result<()> {
                 for root in &roots {
                     self.inner
                         .filesystem
                         .remove_file(&self.inner.directory.join(root_name(*root)))?;
                 }
-                self.inner.filesystem.sync_all(&self.inner.directory)
+                Ok(())
             })();
             if let Err(error) = result {
                 self.inner.quarantine();
                 return Err(error.into());
             }
+            let mut bytes = 0;
+            let mut slots = 0;
             let mut state = self.inner.state()?;
             for root in &roots {
                 let entry = state.roots.remove(root).ok_or(StoreError::Missing)?;
-                state.bytes -= entry.bytes;
-                state.root_extents -= entry.slots;
+                bytes += entry.bytes;
+                slots += entry.slots;
             }
             state.reclaim_scan_needed = true;
+            state.deleting_roots = roots.len();
+            drop(state);
+            self.sync_removals(live_collection, operation)?;
+            let mut state = self.inner.state()?;
+            state.deleting_roots = 0;
+            state.bytes -= bytes;
+            state.root_extents -= slots;
         }
         if roots.len() == limit {
             return Ok(roots.len());
@@ -303,30 +352,34 @@ impl NodeExtentStore {
                 .collect::<Vec<_>>();
             (objects, !state.owed.is_empty())
         };
+        // Do not clear a new publication's hint during the directory sync.
+        self.inner.state()?.reclaim_scan_needed = objects.len() == limit - roots.len() || pending;
         if !objects.is_empty() {
-            let result = (|| {
+            let result = (|| -> io::Result<()> {
                 for id in &objects {
                     self.inner
                         .filesystem
                         .remove_file(&self.inner.directory.join(object_name(*id)))?;
                 }
-                self.inner.filesystem.sync_all(&self.inner.directory)
+                Ok(())
             })();
             if let Err(error) = result {
                 self.inner.quarantine();
                 return Err(error.into());
             }
+            let mut bytes = 0;
             let mut state = self.inner.state()?;
             for id in &objects {
                 let entry = state.objects.remove(id).ok_or(StoreError::Missing)?;
-                state.bytes -= entry.bytes;
+                bytes += entry.bytes;
             }
+            state.deleting_objects = objects.len();
+            drop(state);
+            self.sync_removals(live_collection, operation)?;
+            let mut state = self.inner.state()?;
+            state.deleting_objects = 0;
+            state.bytes -= bytes;
         }
-        // A full deletion batch may leave more orphans. Other physical writes
-        // cannot interleave this operation. Pin release is checked separately by
-        // needs_reclaim, so clearing this hint cannot hide a retired reader root.
-        let mut state = self.inner.state()?;
-        state.reclaim_scan_needed = objects.len() == limit - roots.len() || pending;
         Ok(roots.len() + objects.len())
     }
 

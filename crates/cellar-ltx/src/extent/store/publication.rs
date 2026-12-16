@@ -218,7 +218,7 @@ impl NodeExtentStore {
                 .checked_add(u64::from(id.length()))
                 .ok_or(StoreError::Limit)?;
             if bytes > self.inner.limits.max_bytes
-                || state.objects.len() >= self.inner.limits.max_objects
+                || state.objects.len() + state.deleting_objects >= self.inner.limits.max_objects
             {
                 return Err(StoreError::Limit);
             }
@@ -667,7 +667,7 @@ impl NodeExtentStore {
                 .checked_add(slots)
                 .ok_or(StoreError::Limit)?;
             if charged > self.inner.limits.max_bytes
-                || state.roots.len() >= self.inner.limits.max_roots
+                || state.roots.len() + state.deleting_roots >= self.inner.limits.max_roots
                 || refs > self.inner.limits.max_root_extents
             {
                 return Err(StoreError::Limit);

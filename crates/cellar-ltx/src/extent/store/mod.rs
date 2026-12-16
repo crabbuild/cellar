@@ -13,7 +13,7 @@ mod reclaim;
 mod workspace;
 
 pub use image::{ImageRootUpdate, PreparedImageRoot, RootApplyWork, SealedImageRoot};
-pub use owed::ExtentBarrier;
+pub use owed::{ExtentBarrier, ExtentSync};
 pub use workspace::{NodeWorkspace, WorkspaceBounds, WorkspaceCleanup};
 
 use super::{
@@ -207,6 +207,10 @@ struct State {
     workspaces: BTreeMap<[u8; 32], u64>,
     bytes: u64,
     root_extents: usize,
+    // Unlinked names remain charged through the directory barrier. A new
+    // publication at the same name must acquire its own independent charge.
+    deleting_roots: usize,
+    deleting_objects: usize,
     busy: bool,
     quarantined: bool,
     references_reconciled: bool,
@@ -331,20 +335,22 @@ impl Drop for Operation {
 
 impl NodeExtentStore {
     fn begin(&self) -> Result<Operation, StoreError> {
-        self.start(false)
+        self.start(false, false)
     }
 
     fn begin_read(&self) -> Result<Operation, StoreError> {
-        self.start(true)
+        self.start(true, false)
     }
 
-    fn start(&self, allow_quarantine: bool) -> Result<Operation, StoreError> {
+    fn start(&self, allow_quarantine: bool, collector: bool) -> Result<Operation, StoreError> {
         let mut state = self.inner.state()?;
         loop {
             if state.quarantined && !allow_quarantine {
                 return Err(StoreError::Quarantined);
             }
-            if !state.busy {
+            if !state.busy
+                && (!collector || (state.deleting_roots == 0 && state.deleting_objects == 0))
+            {
                 break;
             }
             if !self.inner.serialized {
@@ -369,8 +375,8 @@ impl NodeExtentStore {
         let state = self.inner.state()?;
         Ok(NodeExtentUsage {
             bytes: state.bytes,
-            objects: state.objects.len(),
-            roots: state.roots.len(),
+            objects: state.objects.len() + state.deleting_objects,
+            roots: state.roots.len() + state.deleting_roots,
             root_extents: state.root_extents,
             workspace_bytes: state.workspaces.values().sum(),
             workspaces: state.workspaces.len(),

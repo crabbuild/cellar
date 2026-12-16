@@ -125,9 +125,11 @@ pub(crate) enum Operation {
     SqlCleanupSync,
     CellRootImageSync,
     CellRootPageSync,
+    CellRootImageFileSync,
+    CellRootImageDirectorySync,
 }
 
-const OPERATIONS: [Operation; 88] = [
+const OPERATIONS: [Operation; 90] = [
     Operation::EngineQueue,
     Operation::EngineFileSync,
     Operation::EngineDirectorySync,
@@ -216,6 +218,8 @@ const OPERATIONS: [Operation; 88] = [
     Operation::SqlCleanupSync,
     Operation::CellRootImageSync,
     Operation::CellRootPageSync,
+    Operation::CellRootImageFileSync,
+    Operation::CellRootImageDirectorySync,
 ];
 
 impl Operation {
@@ -308,6 +312,8 @@ impl Operation {
             Self::SqlCleanupSync => "sql_cleanup_sync",
             Self::CellRootImageSync => "cell_root_image_sync",
             Self::CellRootPageSync => "cell_root_page_sync",
+            Self::CellRootImageFileSync => "cell_root_image_file_sync",
+            Self::CellRootImageDirectorySync => "cell_root_image_directory_sync",
             Self::CellRootSettleAppendWait => "cell_root_settle_append_wait",
         }
     }

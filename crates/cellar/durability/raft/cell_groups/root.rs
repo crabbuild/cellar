@@ -673,7 +673,21 @@ impl RootBarriers {
         use crate::raft::performance::Operation;
         if let Some(images) = self.images.as_ref().filter(|b| !b.settled()) {
             let timer = performance.map(|p| p.timer(Operation::CellRootImageSync));
-            let result = images.settle();
+            use cellar_ltx::internal::ExtentSync;
+            let mut physical = None;
+            let result = images.settle_observed(|event| match event {
+                ExtentSync::File => {
+                    physical = performance.map(|p| p.timer(Operation::CellRootImageFileSync))
+                }
+                ExtentSync::Directory => {
+                    physical = performance.map(|p| p.timer(Operation::CellRootImageDirectorySync))
+                }
+                ExtentSync::Complete | ExtentSync::Failed => {
+                    if let Some(timer) = physical.take() {
+                        timer.finish(event == ExtentSync::Complete);
+                    }
+                }
+            });
             if let Some(timer) = timer {
                 timer.finish(result.is_ok());
             }

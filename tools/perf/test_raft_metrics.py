@@ -269,7 +269,8 @@ class ReclamationVocabulary(unittest.TestCase):
         for op in ('sql_credit_wait', 'sql_private_open', 'cell_command_authority',
                    'sql_writer_wait', 'sql_capture_growth', 'sql_workspace_lane',
                    'sql_workspace_capacity', 'sql_workspace_allocate', 'sql_executor_open',
-                   'sql_writer_cleanup', 'sql_workspace_reuse', 'sql_cleanup_queue', 'sql_cleanup_physical', 'sql_cleanup_preview_retire', 'sql_cleanup_log_release', 'sql_cleanup_remove', 'sql_cleanup_sync_wait', 'sql_cleanup_sync', 'cell_root_image_sync', 'cell_root_page_sync'):
+                   'sql_writer_cleanup', 'sql_workspace_reuse', 'sql_cleanup_queue', 'sql_cleanup_physical', 'sql_cleanup_preview_retire', 'sql_cleanup_log_release', 'sql_cleanup_remove', 'sql_cleanup_sync_wait', 'sql_cleanup_sync', 'cell_root_image_sync', 'cell_root_page_sync',
+                   'cell_root_image_file_sync', 'cell_root_image_directory_sync'):
             self.assertIn(op, snapshot(observation())['operations'])
             with self.assertRaisesRegex(ValueError, 'vocabulary differs'):
                 snapshot(observation(operations=tuple(x for x in OPERATIONS if x != op)))

@@ -50,7 +50,7 @@ pub mod internal {
         file::{ExtentDownload, ExtentFile},
         image::{open_extent_image, CacheLimits, CacheUsage, ExtentImage, ExtentSource},
         store::{
-            ExtentBarrier, ExtentRootReference, ImageRootUpdate, NodeExtentLimits,
+            ExtentBarrier, ExtentRootReference, ExtentSync, ImageRootUpdate, NodeExtentLimits,
             NodeExtentObserver, NodeExtentStore, NodeExtentUsage, NodeWorkspace, PreparedImageRoot,
             RootApplyWork, RootView, SealedImageRoot, SealedRoot, StoreError, WorkspaceBounds,
             WorkspaceCleanup,
