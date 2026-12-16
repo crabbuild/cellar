@@ -216,7 +216,8 @@ WORKSPACE_OPERATIONS = PREPARATION_OPERATIONS + (
     'sql_writer_cleanup',
 )
 CLEANUP_OPERATIONS = WORKSPACE_OPERATIONS + ('sql_cleanup_queue', 'sql_cleanup_physical')
-OPERATIONS = CLEANUP_OPERATIONS + ('sql_cleanup_preview_retire', 'sql_cleanup_log_release', 'sql_cleanup_remove', 'sql_cleanup_sync_wait', 'sql_cleanup_sync')
+PHYSICAL_CLEANUP_OPERATIONS = CLEANUP_OPERATIONS + ('sql_cleanup_preview_retire', 'sql_cleanup_log_release', 'sql_cleanup_remove', 'sql_cleanup_sync_wait', 'sql_cleanup_sync')
+OPERATIONS = PHYSICAL_CLEANUP_OPERATIONS + ('cell_root_image_sync', 'cell_root_page_sync')
 REQUEST_COUNTERS = ROOT_SETTLE_COUNTERS + (
     'object_head_requests', 'object_not_found', 'object_precondition_failures', 'object_list_entries',
 )
@@ -297,6 +298,7 @@ SCHEMAS = ((LEGACY_OPERATIONS, LEGACY_COUNTERS, LEGACY_BOUNDS),
            (PREPARATION_OPERATIONS, OBJECT_COUNTERS, BOUNDS),
            (WORKSPACE_OPERATIONS, COUNTERS, BOUNDS),
            (CLEANUP_OPERATIONS, COUNTERS, BOUNDS),
+           (PHYSICAL_CLEANUP_OPERATIONS, COUNTERS, BOUNDS),
            (OPERATIONS, COUNTERS, BOUNDS))
 FIELDS = ('started', 'succeeded', 'failed', 'abandoned', 'timing_unavailable', 'count', 'sum_us')
 

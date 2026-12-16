@@ -1381,24 +1381,40 @@ impl Worker {
         &mut self,
         history: GroupHistory,
         kind: SettleKind,
-        barriers: RootBarriers,
+        mut barriers: RootBarriers,
     ) -> Result<(), RuntimeError> {
         if !self.settling.insert(history) {
             return Err(RuntimeError::Protocol("duplicate root settlement".into()));
         }
-        let task = self
-            .domain
-            .blocking(move || barriers.settle())
-            .map_err(|_| RuntimeError::Closed)?;
+        // At most one extra blocking task per runtime worker. Concurrent
+        // groups already overlap their own barriers. Dispatch both before
+        // awaiting either, and always join admitted work even on failure.
+        let pages = if self.settling.len() == 1 {
+            barriers.split_pending_pages()
+        } else {
+            None
+        };
+        let launch = |part: RootBarriers| {
+            let performance = self.log.performance();
+            let task = self
+                .domain
+                .blocking(move || part.settle_observed(Some(&performance)));
+            async move {
+                let task = task.map_err(|_| RuntimeError::Closed)?;
+                task.await
+                    .map_err(|error| {
+                        RuntimeError::Invalid(format!("deferred apply sync: {error:?}"))
+                    })?
+                    .map_err(|error| RuntimeError::Invalid(format!("deferred apply sync: {error}")))
+            }
+        };
+        let primary = launch(barriers);
+        let secondary = pages.map(launch);
         self.settles.push(Box::pin(async move {
-            let result = match task.await {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(error)) => Err(RuntimeError::Invalid(format!(
-                    "deferred apply sync: {error}"
-                ))),
-                Err(error) => Err(RuntimeError::Invalid(format!(
-                    "deferred apply sync: {error:?}"
-                ))),
+            let result = primary.await;
+            let result = match secondary {
+                Some(pages) => result.and(pages.await),
+                None => result,
             };
             (history, kind, result)
         }));

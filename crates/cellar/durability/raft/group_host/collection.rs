@@ -114,7 +114,7 @@ fn physical(turn: Turn) -> Result<usize, StoreError> {
     // closure if an async observer disappears while a filesystem call is held.
     turn.owner.inventories[turn.inventory]
         .store()
-        .reclaim(FILES_PER_TURN)
+        .reclaim_live(FILES_PER_TURN)
 }
 
 fn failed(observer: &CollectionObserver, cause: CellGroupCollectionFailure) {
@@ -133,13 +133,21 @@ async fn run(
     working_bytes: usize,
     poll_ms: u64,
 ) {
+    // Each inventory keeps its own cadence. A verifier turn cannot
+    // indefinitely postpone serving GC or vice versa.
+    let mut next_scan = [0u64; 2];
     'service: loop {
-        let mut progress = false;
-        for inventory in 0..owner.inventories.len() {
+        let mut full_batch = false;
+        for (inventory, due) in next_scan
+            .iter_mut()
+            .enumerate()
+            .take(owner.inventories.len())
+        {
             if *stop.borrow() {
                 break 'service;
             }
-            match owner.inventories[inventory].needs_reclaim() {
+            let coalesce = domain.mono_ms().is_ok_and(|now| now < *due);
+            match owner.inventories[inventory].needs_reclaim(coalesce) {
                 Ok(false) => continue,
                 Ok(true) => (),
                 Err(error) => {
@@ -168,7 +176,12 @@ async fn run(
             // Stop signals never cancel admitted physical work or its memory.
             match entered.await {
                 Ok(Ok(files)) => {
-                    progress |= files != 0;
+                    full_batch |= files == FILES_PER_TURN;
+                    *due = if files < FILES_PER_TURN {
+                        domain.mono_ms().map_or(0, |now| now.saturating_add(500))
+                    } else {
+                        0
+                    };
                     observer.update(|s| {
                         s.files_reclaimed = s.files_reclaimed.saturating_add(files as u64)
                     });
@@ -190,11 +203,12 @@ async fn run(
         if *stop.borrow() {
             break;
         }
-        // Drain bounded deletion batches promptly, yielding between turns. An
-        // idle marked inventory is checked using metadata without file I/O.
+        // A partial turn exhausted the current candidates. Give new retirements
+        // a chance to share the next pair of directory syncs. Keep draining
+        // full batches promptly to protect bounded inventories.
         crate::asyncrt::select! {
             _ = stop.changed() => break,
-            _ = crate::asyncrt::sleep(Duration::from_millis(if progress { 1 } else { poll_ms })) => (),
+            _ = crate::asyncrt::sleep(Duration::from_millis(if full_batch { 1 } else { poll_ms })) => (),
         }
     }
     observer.update(|s| s.running = false);

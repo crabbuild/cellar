@@ -123,9 +123,11 @@ pub(crate) enum Operation {
     SqlCleanupRemove,
     SqlCleanupSyncWait,
     SqlCleanupSync,
+    CellRootImageSync,
+    CellRootPageSync,
 }
 
-const OPERATIONS: [Operation; 86] = [
+const OPERATIONS: [Operation; 88] = [
     Operation::EngineQueue,
     Operation::EngineFileSync,
     Operation::EngineDirectorySync,
@@ -212,6 +214,8 @@ const OPERATIONS: [Operation; 86] = [
     Operation::SqlCleanupRemove,
     Operation::SqlCleanupSyncWait,
     Operation::SqlCleanupSync,
+    Operation::CellRootImageSync,
+    Operation::CellRootPageSync,
 ];
 
 impl Operation {
@@ -302,6 +306,8 @@ impl Operation {
             Self::SqlCleanupRemove => "sql_cleanup_remove",
             Self::SqlCleanupSyncWait => "sql_cleanup_sync_wait",
             Self::SqlCleanupSync => "sql_cleanup_sync",
+            Self::CellRootImageSync => "cell_root_image_sync",
+            Self::CellRootPageSync => "cell_root_page_sync",
             Self::CellRootSettleAppendWait => "cell_root_settle_append_wait",
         }
     }

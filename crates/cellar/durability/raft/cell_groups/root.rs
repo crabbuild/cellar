@@ -645,16 +645,47 @@ impl RootBarriers {
                 .is_none_or(cellar_ltx::internal::ExtentBarrier::settled)
     }
 
+    /// The two stores own independent files and barriers. A live worker
+    /// can overlap the syncs, but must join both before selecting the root.
+    pub(super) fn split_pending_pages(&mut self) -> Option<Self> {
+        if self.images.as_ref().is_some_and(|b| !b.settled())
+            && self.pages.as_ref().is_some_and(|b| !b.settled())
+        {
+            Some(Self {
+                pages: self.pages.take(),
+                images: None,
+            })
+        } else {
+            None
+        }
+    }
+
     /// Sync on the caller's blocking owner. A failure leaves the failed store
     /// refusing, so the root stays unselectable.
     pub(crate) fn settle(&self) -> Result<(), ManifestError> {
-        if let Some(images) = &self.images {
-            images
-                .settle()
-                .map_err(|_| ManifestError::Invalid("deferred image sync failed"))?;
+        self.settle_observed(None)
+    }
+
+    pub(super) fn settle_observed(
+        &self,
+        performance: Option<&std::sync::Arc<crate::raft::performance::Registry>>,
+    ) -> Result<(), ManifestError> {
+        use crate::raft::performance::Operation;
+        if let Some(images) = self.images.as_ref().filter(|b| !b.settled()) {
+            let timer = performance.map(|p| p.timer(Operation::CellRootImageSync));
+            let result = images.settle();
+            if let Some(timer) = timer {
+                timer.finish(result.is_ok());
+            }
+            result.map_err(|_| ManifestError::Invalid("deferred image sync failed"))?;
         }
-        if let Some(pages) = &self.pages {
-            pages.settle()?;
+        if let Some(pages) = self.pages.as_ref().filter(|b| !b.settled()) {
+            let timer = performance.map(|p| p.timer(Operation::CellRootPageSync));
+            let result = pages.settle();
+            if let Some(timer) = timer {
+                timer.finish(result.is_ok());
+            }
+            result?;
         }
         Ok(())
     }

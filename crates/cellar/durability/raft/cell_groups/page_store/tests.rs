@@ -232,3 +232,40 @@ fn an_undeferred_batch_owes_no_barrier() {
     assert!(store.barrier().unwrap().settled());
     assert_eq!(persisted(&store), [true]);
 }
+
+#[test]
+fn split_root_still_requires_both_generations_in_either_order() {
+    use crate::raft::cell_groups::root::RootBarriers;
+    use cellar_ltx::internal::{ExtentId, NodeExtentStore};
+
+    for pages_first in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = open(temp.path());
+        store.defer_barriers(true);
+        store.put_batch(&pages()).unwrap();
+        let images = NodeExtentStore::open(
+            temp.path().join("images"),
+            Arc::new(DirectFileSystem),
+            Default::default(),
+        )
+        .unwrap();
+        let bytes = vec![1; 4096];
+        images
+            .put_deferred_extent_bytes(ExtentId::of(&bytes).unwrap(), &bytes)
+            .unwrap();
+        let root = RootBarriers::new(store.barrier().unwrap(), Some(images.barrier().unwrap()));
+        let mut image_part = root.clone();
+        let page_part = image_part.split_pending_pages().unwrap();
+        assert!(image_part.split_pending_pages().is_none());
+        let (first, second) = if pages_first {
+            (page_part, image_part)
+        } else {
+            (image_part, page_part)
+        };
+        first.settle().unwrap();
+        assert!(!root.settled());
+        assert!(root.clone().split_pending_pages().is_none());
+        second.settle().unwrap();
+        assert!(root.settled());
+    }
+}

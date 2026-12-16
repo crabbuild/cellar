@@ -233,3 +233,35 @@ fn deferred_private_preview_stays_pinned_through_apply_and_retirement() {
     assert!(store.reclaim(4096).unwrap() > 0);
     fixture.query(&base, 7);
 }
+
+#[test]
+fn live_collection_leaves_new_owed_names_for_a_later_turn() {
+    let (fixture, before) = Fixture::new(4096, 4096);
+    let after = fixture.mutate("UPDATE counter SET value=8");
+    let store = &fixture.store;
+    store.retain_only(&[]).unwrap();
+    store
+        .put_deferred_extent_bytes(ExtentId::of(&before).unwrap(), &before)
+        .unwrap();
+    let inventory = store.clone();
+    *fixture.files.metrics.before_dir_sync.lock().unwrap() = Some(Box::new(move || {
+        assert!(!inventory.usage().unwrap().busy);
+        inventory
+            .stage_deferred_transient_root(manifest(&after, 4096, 2, true))
+            .unwrap();
+        // An unreferenced object also needs protection independently of the root.
+        let bytes = vec![1u8; 4096];
+        inventory
+            .put_deferred_extent_bytes(ExtentId::of(&bytes).unwrap(), &bytes)
+            .unwrap();
+    }));
+    assert_eq!(store.reclaim_live(16).unwrap(), 1);
+    let usage = store.usage().unwrap();
+    assert_eq!((usage.roots, usage.objects), (1, 1));
+    assert!(store.needs_reclaim().unwrap());
+    let pending = store.barrier().unwrap();
+    assert!(!pending.settled());
+    assert_eq!(store.reclaim_live(16).unwrap(), 2);
+    assert!(pending.settled());
+    assert_eq!(store.usage().unwrap().bytes, 0);
+}

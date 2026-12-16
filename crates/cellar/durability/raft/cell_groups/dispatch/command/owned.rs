@@ -533,6 +533,7 @@ impl CellCommandInvocation {
     ) -> Result<CellCommandPreparation, CellDispatchError> {
         let group = attempt.route().history;
         let mut observed_cut = None;
+        let mut apply_cutoff = None;
         let mut writers = sql.writer_progress();
         let mut waited = false;
         let mut archive_waited = false;
@@ -546,7 +547,11 @@ impl CellCommandInvocation {
             // deadline, a later admission would most likely outlive it: refuse
             // now instead of waiting into the response deadline, whose expiry
             // reports the outcome as ambiguous.
-            if waited && self.settle_misses_deadline(runtime, &group)? {
+            let spent_apply_budget = match apply_cutoff {
+                Some(cutoff) => self.dispatcher.domain.mono_ms().map_err(|_| closed())? >= cutoff,
+                None => false,
+            };
+            if spent_apply_budget || (waited && self.settle_misses_deadline(runtime, &group)?) {
                 runtime.log().performance().increment(
                     crate::raft::performance::Counter::CellCommandDeadlineRefusals,
                     1,
@@ -671,14 +676,32 @@ impl CellCommandInvocation {
                         committed = ?status.committed,
                         "command waits for committed apply before SQL"
                     );
+                    // Apply progress is node-wide. Unrelated wakes must not
+                    // renew the wait for this cut or consume the entire caller
+                    // budget before SQL. Only fresh public Quorum commands
+                    // can shed here. Entered work retains its original owner.
+                    let mut wake = self.session.deadline_ms();
+                    if !self.ambiguous
+                        && matches!(self.admission_kind, CommandAdmission::Public)
+                        && self.request.durability == Durability::Quorum
+                        && !self
+                            .dispatcher
+                            .class
+                            .is_cell_rpc(&self.request.contract.operation)
+                    {
+                        let now = self.dispatcher.domain.mono_ms().map_err(|_| closed())?;
+                        let cutoff = apply_cutoff
+                            .get_or_insert_with(|| now + wake.saturating_sub(now).div_ceil(2));
+                        wake = (*cutoff).min(self.estimate_wake(runtime, &group));
+                    }
                     let timer = self
                         .dispatcher
                         .domain
-                        .sleep_until(self.session.deadline_ms())
+                        .sleep_until(wake)
                         .map_err(|_| closed())?;
                     crate::asyncrt::select! {
                         result = progress.changed() => result.map_err(|_| closed())?,
-                        _ = timer => return Err(CellDispatchError::runtime(RuntimeError::DeadlineExceeded)),
+                        _ = timer => (),
                     }
                     waited = true;
                 }

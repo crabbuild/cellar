@@ -186,25 +186,45 @@ impl NodeExtentStore {
             return Err(StoreError::Limit);
         }
         let operation = self.begin()?;
-        let result = self.reclaim_inner(limit);
+        let result = self.reclaim_inner(limit, false);
         operation.finish()?;
         result
     }
 
-    fn reclaim_inner(&self, limit: usize) -> Result<usize, StoreError> {
+    /// Live collection only. Finish the observed generation without holding
+    /// the publication lane. Later registrations remain charged and are
+    /// excluded from deletion until their own barrier completes.
+    pub fn reclaim_live(&self, limit: usize) -> Result<usize, StoreError> {
+        if limit == 0 {
+            return Err(StoreError::Limit);
+        }
+        if !self.inner.state()?.references_reconciled {
+            return Err(StoreError::Unreconciled);
+        }
+        self.barrier()?.settle()?;
+        let operation = self.begin()?;
+        let result = self.reclaim_inner(limit, true);
+        operation.finish()?;
+        result
+    }
+
+    fn reclaim_inner(&self, limit: usize, live_collection: bool) -> Result<usize, StoreError> {
         if !self.inner.state()?.references_reconciled {
             return Err(StoreError::Unreconciled);
         }
         // An owed sync releases its file by name; no name it holds may be
         // deleted and recreated before it settles.
-        self.settle_owed()?;
+        if !live_collection {
+            self.settle_owed()?;
+        }
         let roots = {
             let state = self.inner.state()?;
             state
                 .roots
                 .iter()
                 .filter(|(root, entry)| {
-                    !entry.retained
+                    !state.owed.owes_root(root)
+                        && !entry.retained
                         && Arc::strong_count(&entry.token) == 1
                         && !state
                             .references
@@ -272,15 +292,17 @@ impl NodeExtentStore {
                 return Err(StoreError::Limit);
             }
         }
-        let objects = self
-            .inner
-            .state()?
-            .objects
-            .keys()
-            .filter(|id| !live.contains(id))
-            .copied()
-            .take(limit - roots.len())
-            .collect::<Vec<_>>();
+        let (objects, pending) = {
+            let state = self.inner.state()?;
+            let objects = state
+                .objects
+                .keys()
+                .filter(|id| !live.contains(id) && !state.owed.owes_object(id))
+                .copied()
+                .take(limit - roots.len())
+                .collect::<Vec<_>>();
+            (objects, !state.owed.is_empty())
+        };
         if !objects.is_empty() {
             let result = (|| {
                 for id in &objects {
@@ -303,7 +325,8 @@ impl NodeExtentStore {
         // A full deletion batch may leave more orphans. Other physical writes
         // cannot interleave this operation. Pin release is checked separately by
         // needs_reclaim, so clearing this hint cannot hide a retired reader root.
-        self.inner.state()?.reclaim_scan_needed = objects.len() == limit - roots.len();
+        let mut state = self.inner.state()?;
+        state.reclaim_scan_needed = objects.len() == limit - roots.len() || pending;
         Ok(roots.len() + objects.len())
     }
 

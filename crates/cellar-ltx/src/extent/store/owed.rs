@@ -37,6 +37,10 @@ fn release<K: Ord>(names: &mut BTreeMap<K, usize>, name: &K) {
 }
 
 impl Owed {
+    pub(super) fn is_empty(&self) -> bool {
+        self.objects.is_empty() && self.roots.is_empty()
+    }
+
     pub(super) fn owes_object(&self, id: &ExtentId) -> bool {
         self.objects.contains_key(id)
     }
