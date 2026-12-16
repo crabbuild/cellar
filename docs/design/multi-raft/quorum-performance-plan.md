@@ -920,6 +920,115 @@ qualification. Correlate individual command deadlines with outstanding
 image barriers, apply progress and admission waits on an idle host.
 Aggregate counters cannot distinguish these causes for a given command.
 
+### Live collection and SQL admission on 2026-12-16
+
+Live collection unlinks files under exclusive publication ownership, then
+releases that ownership during the directory sync. Unlinked names still
+consume item, byte and extent credit. A replacement at the same name
+takes a separate charge. Other collectors must wait until deletion is
+durable. The object scan runs after root sync and sees newly published
+roots. Sync failure retains the charges and quarantines the inventory.
+
+Previously a SQL opening could use the predicted latest entry time as
+its hard deadline. In the prior measured window the 77 storage deadline
+rejections spent 28 to 2,500 ms on the wire, below the five-second command
+budget. The SQL worker now refreshes the estimate when dispatching and
+during workspace admission. A drained estimate permits progress. If live
+pressure still predicts a miss, the opening can refuse overload before
+SQL. The actual invocation deadline and receipt protocol are unchanged.
+Compare total refusals as well as the individual error classes.
+
+The first candidate at `62db8e2c1` retained four sync owners. With
+1,000 cells on the same 50 RF3 groups, 30 seconds of warmup at 100
+offers/s yielded 618 in-window commands and 1,494 reads. The server
+refused 864 commands for overload. Four ambiguous deadlines occurred
+within a two-second interval. All four had matching recovery receipts
+and follower reads. The runner stopped before measurement. During the
+stall one set of three node samples showed 109 outstanding image
+barriers and 12 active file syncs. Those samples span separate request
+intervals. They cannot establish individual command causality.
+
+Across that warmup, 1,819 image barrier calls averaged 1,223 ms.
+The new per-caller measurements counted 3,716 physical file syncs
+averaging 63 ms and 119 directory syncs averaging 177 ms. Only work
+done by the instrumented root callers appears in these subcounts.
+Shared generations overlap, and the enclosing timer includes waiting
+for other owners. Host swap traffic resumed during seeding.
+
+The follow-up at `5b9ed8795` lets up to 16 already admitted blocking
+callers sync original file descriptors in parallel. It creates no new
+threads or descriptors. One directory sync follows successful completion
+of all file syncs in a generation. Each caller must still wait for its
+own generation.
+
+A fresh launch stopped before seeding because the disposable object
+store missed its startup deadline. A second launch seeded all cells
+but stopped in warmup. It had 365 in-window commands, 1,495 reads,
+1,116 overload rejections and three ambiguous commands. All three
+reconciled with follower reads. No host swap-outs were observed during
+this trial, although other compiler jobs were active. File sync rose
+to 226 ms on average and command p99 rose from 3,213 to 4,130 ms across
+the two warmups. We reverted the increased concurrency.
+
+The repeats at `895ce61c2` used the same source tree and verified
+binary as `62db8e2c1`. The lab switched to its other dedicated SQL
+disk for free space. Limits remained two vCPUs and 4 GiB per voter,
+two SQL workers, four single-slot workspaces, isolated scratch,
+a five-second command deadline and 250 ms pinned reads. Host builds
+and swap activity varied. These are diagnostic comparisons.
+
+The first repeat completed the 120-second window. All 12,000 offers
+were submitted. There were 3,782 commands and 5,992 reads inside
+the window, plus 19 late completions. The only rejections were 2,207
+overloads. No command was ambiguous and no storage deadline rejection
+occurred. Commands completed in-window across 996 cells and reads
+across all 1,000. State changed 2,791 times. The serialized model
+and archive coverage checks passed for all cells in the retained
+ledger. Final archive verification took 45.18 seconds. The pinned
+replica audit verified 1,055 reads before cell 351 on voter 3
+returned HTTP 503 after 253 ms.
+
+| Metric | Prior isolated run at `b0bac3b89` | First repeat |
+| --- | ---: | ---: |
+| Successful reads/s | 49.36 | 49.93 |
+| Successful commands/s | 12.72 | 31.52 |
+| Command p99 ms | 4,305 | 1,638 |
+| Mean image preparation ms | 125.55 | 56.08 |
+| Mean command settlement ms | 680.37 | 270.28 |
+| Mean image barrier ms | 1,394.73 | 591.88 |
+| Mean workspace capacity wait ms | 349.16 | 131.36 |
+| Overload rejections | 4,319 | 2,207 |
+| Storage deadline rejections | 77 | 0 |
+| Ambiguous commands | 16 | 0 |
+
+The first repeat recorded 2,199 full opening queues. Capacity waits
+occurred 1,845 times. Physical file and directory syncs averaged
+39.49 and 115.74 ms respectively. These counts and timings describe
+internal stages that can overlap.
+
+The second repeat also submitted 12,000 offers over 120 seconds. It
+completed 3,410 commands and 5,988 reads in-window, with 29 late
+completions. The respective rates were 28.42 and 49.90/s. Commands
+covered 991 cells in-window and changed state 2,543 times. Read coverage
+was 1,000 cells. Command p99 was 2,071 ms. Image preparation averaged
+67.05 ms, command settlement 316.94 ms and the image barrier 589.32 ms.
+The server rejected 2,573 commands for overload. There were 2,553
+full opening queues, zero storage deadline rejections and zero
+ambiguous commands. Model and archive checks passed across all 1,000
+cells. Final archive verification took 47.11 seconds. The audit
+verified 719 pinned reads before voter 1 returned a deadline error
+on cell 239 after 253 ms.
+
+Both repeats failed the replica gate. The last available sample on
+each affected voter showed an occupied serving inventory and ongoing
+object reads. Neither sample showed an active image barrier. Samples
+several seconds apart cannot identify the wait for a specific read.
+Next, correlate pinned query admission, version checks, SQL queue
+and physical read times for each failed audit request. For mutations,
+target the full opening queues and workspace lifetime through settlement.
+Keep the higher rates, 30-minute run and Raft batching on hold. Two
+clean command windows do not rule out deadline failures under pressure.
+
 ### P0 deliverables before independent-host qualification
 
 1. **Benchmark driver.** Reuse the [reference application](../../../tools/perf/raft_workload.rs)
