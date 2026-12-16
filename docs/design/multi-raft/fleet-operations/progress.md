@@ -137,7 +137,8 @@ Start with these sections; subsequent entries retain their original source and e
   profile and workload balancing live in `crates/cellar-logic/tests/`. The
   crate sets `[lib] test = false`, so sibling unit-test modules never compile;
   the integration targets run with `cargo test -p cellar-logic --test <name>`.
-  No CI step runs them yet.
+  They are assigned to a native test shard, so a qualification dispatch of
+  `native-sdk.yml` runs them; pull-request CI does not.
 - **Unverified.** Written without a permitted build; only `rustfmt` ran.
 - Open: persisting the contract with the scale-in operation record and
   rechecking it before each evacuation.
