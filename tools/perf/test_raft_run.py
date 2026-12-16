@@ -14,7 +14,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from raft_run import (capacity, check_capacity, main, matched_comparison, parse_manifest, read_json, reference_read_headers,
+from raft_run import (check_replica, drain_archive, verify_workspace_settings, capacity, check_capacity, main, matched_comparison, parse_manifest, read_json, reference_read_headers,
                       summarize_ledger, validate_profile, verify_image)
 from raft_groups import Layout, group_members, profile_layout
 from raft_topology import verify_traffic
@@ -24,6 +24,59 @@ from raft_workload import BatchedLedger, Ledger, WorkloadViolation, input_digest
 class Profiles(unittest.TestCase):
     def profile(self):
         return read_json(Path(__file__).with_name('raft_profiles.json'))['profiles']['local-q0']
+
+    def test_replica_gate_identifies_the_failed_check_without_exposing_payloads(self):
+        expected = {'index': 20, 'state': 8}
+        valid = dict(expected, served_by=3)
+        check_replica(3, 3, expected, 200, valid)
+        for code, reply, reason in [(503, {'error': 'private'}, 'HTTP 503'),
+                                    (503, {'error': 'Deadline private'}, 'HTTP 503 .*Deadline'),
+                                    (200, dict(valid, served_by=2), 'wrong serving voter'),
+                                    (200, dict(valid, state='private'), 'state mismatch'),
+                                    (200, dict(valid, index=19), 'behind required index 20')]:
+            with self.assertRaisesRegex(ValueError, 'cell=3 voter=3 ' + reason) as error:
+                check_replica(3, 3, expected, code, reply)
+            self.assertNotIn('private', str(error.exception))
+
+    def test_archive_poll_uses_highest_index_and_audits_every_cell(self):
+        layout = Layout(6, 3, 'Workload')
+        state = {i: {'index': 12 - i} for i in range(6)}
+        probes, log = [], io.StringIO()
+
+        def probe(cell):
+            probes.append(cell)
+            group = layout.group(cell)
+            return 200, {'cell': cell, 'group': group['group'], 'group_incarnation': group['incarnation'],
+                         'archived': 0 if len(probes) == 1 else 12}
+
+        with patch('raft_run.time.sleep'):
+            rows, _ = drain_archive(self.profile(), 'final', layout, state, probe, log)
+        expected = [layout.assignment.index(i) for i in range(2)]
+        self.assertEqual(probes, expected * 2 + list(range(6)))
+        self.assertEqual([item['cell'] for _, item in rows], list(range(6)))
+        self.assertFalse(json.loads(log.getvalue().splitlines()[0])['groups'][0]['covered'])
+        with patch('raft_run.time.monotonic', side_effect=[0, 1, 9999]):
+            with self.assertRaisesRegex(ValueError, 'archive drain'):
+                drain_archive(self.profile(), 'final', layout, state, probe, log)
+
+    def test_live_sql_workspace_policy_must_match_the_declared_budget(self):
+        config = {'workspace_slots': 8, 'reuse_cell_writers': True}
+        rows = [{'sample': {'resources': dict(config)}}]
+        verify_workspace_settings(rows, config)
+        for key, value in [('workspace_slots', 1), ('reuse_cell_writers', False), ('reuse_cell_writers', 1)]:
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, 'workspace'):
+                verify_workspace_settings(rows, {**config, key: value})
+
+    def test_workspace_limit_uses_live_serving_inventory(self):
+        config = {'workspace_slots': 1, 'reuse_cell_writers': False, 'workspace_limit': 4}
+        resources = dict(config)
+        rows = [{'sample': {'resources': resources}}]
+        for actual in (None, True, 256, 4.0, '4'):
+            resources['serving_images'] = {'extents': {'max_workspaces': actual}}
+            with self.subTest(actual=actual), self.assertRaisesRegex(ValueError, 'workspace concurrency'):
+                verify_workspace_settings(rows, config)
+        resources['serving_images']['extents']['max_workspaces'] = 4
+        verify_workspace_settings(rows, config)
 
     def test_only_at_least_reads_send_a_minimum_version(self):
         for consistency in ('linearizable', 'stale', 'owner'):
@@ -679,6 +732,7 @@ class IndependentReport(unittest.TestCase):
             'run_id': 'owned',
             'scenario': 'healthy', 'fault_profile': None, 'fault_profile_sha256': input_digest(None), 'fault_result': None,
             'profile_sha256': input_digest(profile), 'summary': summarize_ledger(path, 'measurement', 2),
+            'initial_archive_seconds': profile['slo']['max_archive_lag_seconds'], 'final_archive_seconds': 1,
             'traffic_objectives_met': False, 'measurement': {'offered': 2 * total}, 'final_archive': [[200, {'cell': cell, 'archived': 5}] for cell in range(total)],
             'cgroups': [{'node': f'fixture-node{n}', 'cpu_max': '100000 100000', 'memory_max': 3 * 1024**3, 'swap_max': 0} for n in range(1, node_count + 1)],
             'placement': planned, 'vm': vm_requirements(node_count),
@@ -787,6 +841,9 @@ class IndependentReport(unittest.TestCase):
             'wrong_scope': lambda report, replicas: replicas[0]['response'].update(incarnation='other'),
             'false_pass': lambda report, replicas: report.update(traffic_objectives_met=True),
             'inflated_tps': lambda report, replicas: report['summary'].update(completed_per_second=1000),
+            'late_initial_scan': lambda report, replicas: report.update(initial_archive_seconds=report['profile']['slo']['max_archive_lag_seconds'] + 0.01),
+            'late_final_scan': lambda report, replicas: report.update(final_archive_seconds=report['profile']['slo']['max_archive_lag_seconds'] + 0.01),
+            'no_archive_timing': lambda report, replicas: report.pop('initial_archive_seconds'),
             'wrong_archive': lambda report, replicas: report['final_archive'][0][1].update(archived=2),
             'uncapped_cpu': lambda report, replicas: report['cgroups'][0].update(cpu_max='max 100000'),
             'inflated_fsync': lambda report, replicas: report['performance']['measurement'][0]['counters'].update(engine_persist_groups=100),

@@ -14,6 +14,8 @@ use std::{path::PathBuf, sync::Mutex};
 mod tests;
 
 impl Target for CellGroupArchiveStore {
+    const DEFER_IMAGES: bool = true;
+
     fn storage(&self) -> &Arc<Mutex<super::super::apply::Storage>> {
         &self.storage
     }

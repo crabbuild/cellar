@@ -278,7 +278,7 @@ async fn run(
                     .collect(),
                 peers: peers.clone(),
                 query_origins: vec![],
-                command_origins: vec![],
+                command_origins: workload_command_origins(&layout, &peers, &peers[ordinal])?,
                 shared,
                 host: host.clone(),
             };
@@ -387,7 +387,7 @@ async fn run(
                 "physical index was replaced by logical sequence"
             );
             let duplicate = handle
-                .command(&increment, input, options)
+                .command(&increment, input.clone(), options.clone())
                 .await
                 .with_context(|| format!("duplicate cell {cell}"))?;
             ensure!(
@@ -396,6 +396,19 @@ async fn run(
                     && duplicate.witness == reply.witness,
                 "duplicate advanced the logical cell"
             );
+            if cell == 0 {
+                let forwarded = services[(origin + 1) % services.len()]
+                    .cell(history.clone())?
+                    .command(&increment, input, options)
+                    .await
+                    .context("replay through a different voter")?;
+                ensure!(
+                    forwarded.result == reply.result
+                        && forwarded.version == reply.version
+                        && forwarded.witness == reply.witness,
+                    "forwarded duplicate lost the original receipt"
+                );
+            }
             for (ordinal, service) in services.iter().enumerate() {
                 let mut id = [42; 16];
                 id[..8].copy_from_slice(&(cell as u64 + 1).to_be_bytes());

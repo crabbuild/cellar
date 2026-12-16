@@ -598,6 +598,12 @@ fn transient_images_keep_live_readers_and_preserve_existing_retention() {
         .prepare_transient_image_root(Some(&base), &update, &ApplyLimits::default(), &mut buffer)
         .unwrap()
         .image;
+    let (other, _) = Fixture::new(4096, 4096);
+    assert!(matches!(
+        other.store.retire_preview(&transient),
+        Err(StoreError::Integrity)
+    ));
+    fixture.store.retire_preview(&transient).unwrap();
     let selected = transient.reference();
     assert_eq!(
         fixture.store.reclaim(4096).unwrap(),

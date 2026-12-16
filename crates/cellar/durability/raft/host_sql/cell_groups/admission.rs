@@ -16,7 +16,7 @@ type LogicalCell = (ClusterId, NamespaceId, CellId);
 pub(crate) struct SqlCapacityWait {
     bank: Weak<Budget>,
     bytes: usize,
-    node: bool,
+    node_turn: Option<Arc<tokio::sync::Mutex<()>>>,
 }
 
 /// Only the node bank can be claimed before renewing authority. Never
@@ -28,13 +28,15 @@ pub(crate) struct SqlStageCredit {
 }
 
 impl SqlCapacityWait {
-    /// Race for the actual returned credit before repeating route and SQL
-    /// admission. An advisory wake can otherwise fan out into many retries.
+    /// Only the first equal-size node claimant observes budget releases. A
+    /// cancelled turn wakes the next claimant, which checks the bank before
+    /// sleeping. Different sizes must still make independent progress.
     pub(crate) async fn retry(&self, claim_node: bool) -> Option<SqlStageCredit> {
-        if !claim_node || !self.node {
+        let Some(turn) = self.node_turn.as_ref().filter(|_| claim_node) else {
             self.released().await;
             return None;
-        }
+        };
+        let _turn = turn.lock().await;
         let bank = self.bank.upgrade()?;
         loop {
             let mut changed = std::pin::pin!(bank.wake.notified());
@@ -86,7 +88,11 @@ impl Failure {
         Self { error, wait: None }
     }
 
-    fn capacity(bank: &Arc<Budget>, bytes: usize, node: bool) -> Self {
+    fn capacity(
+        bank: &Arc<Budget>,
+        bytes: usize,
+        node_turn: Option<Arc<tokio::sync::Mutex<()>>>,
+    ) -> Self {
         let (max_bytes, max_items) = bank.capacity();
         Self {
             error: overloaded(),
@@ -94,7 +100,7 @@ impl Failure {
             wait: (bytes <= max_bytes && max_items != 0).then(|| SqlCapacityWait {
                 bank: Arc::downgrade(bank),
                 bytes,
-                node,
+                node_turn,
             }),
         }
     }
@@ -113,6 +119,7 @@ pub(super) struct Admission {
 #[derive(Default)]
 struct State {
     closed: bool,
+    retry_turns: BTreeMap<usize, Weak<tokio::sync::Mutex<()>>>,
     cells: BTreeSet<LogicalCell>,
     writers: BTreeMap<LogicalCell, Weak<WriterGate>>,
     groups: BTreeMap<GroupHistory, Weak<Budget>>,
@@ -138,7 +145,33 @@ pub(super) struct Bytes {
     _group: Permit,
 }
 
+/// Queue and physical workspace preparation hold only the request and
+/// result allowance. The full capture must fit before the executor opens.
+#[derive(Clone, Copy)]
+pub(super) struct CaptureCharge {
+    pub queued: usize,
+    pub full: usize,
+}
+
 impl Bytes {
+    pub(super) fn grow_capture(
+        bytes: &mut Arc<Self>,
+        charge: CaptureCharge,
+    ) -> Result<(), ExecutionError> {
+        let unique =
+            Arc::get_mut(bytes).ok_or(ExecutionError::Invalid("shared capture admission"))?;
+        if !unique._node.grow_to(charge.full) {
+            return Err(overloaded());
+        }
+        if !unique._group.grow_to(charge.full) {
+            if !unique._node.shrink_to(charge.queued) {
+                return Err(ExecutionError::Invalid("SQL capture rollback"));
+            }
+            return Err(overloaded());
+        }
+        Ok(())
+    }
+
     /// Only a joined, uniquely owned immutable result may refund operation
     /// items. Shared physical owners keep both banks active; all bytes and the
     /// SQL pool lease remain charged in the original allocation until drop.
@@ -327,7 +360,7 @@ impl Admission {
         group: GroupHistory,
         bytes: usize,
     ) -> Result<(CellLease, Arc<Bytes>), Failure> {
-        self.reserve_retry(cell, group, bytes, None)
+        self.reserve_retry(cell, group, bytes, bytes, None)
     }
 
     pub(super) fn reserve_retry(
@@ -335,6 +368,7 @@ impl Admission {
         cell: &CellHistory,
         group: GroupHistory,
         bytes: usize,
+        full: usize,
         credit: Option<SqlStageCredit>,
     ) -> Result<(CellLease, Arc<Bytes>), Failure> {
         let mut state = self
@@ -353,6 +387,23 @@ impl Admission {
                     tokio::sync::TryAcquireError::Closed => unavailable(),
                 })
             })?;
+        // A queued reservation can fit even when another cell is already
+        // using the capture headroom in this group. Wait for that credit
+        // before dispatch instead of doing physical work and then failing
+        // growth. Reserve only the queued bytes below. The eventual growth
+        // still checks both banks atomically before entering SQLite.
+        if full > bytes && !state.closed && !state.retired.contains(&group) {
+            if let Some(bank) = state.groups.get(&group).and_then(Weak::upgrade) {
+                let (used, _) = bank.usage();
+                if full > bank.capacity().0.saturating_sub(used) {
+                    self.performance.increment(
+                        crate::raft::performance::Counter::SqlGroupAdmissionRefusals,
+                        1,
+                    );
+                    return Err(Failure::capacity(&bank, full, None));
+                }
+            }
+        }
         let bytes = self.reserve_bytes(&mut state, group, bytes, credit)?;
         state.cells.insert(key.clone());
         Ok((
@@ -450,6 +501,22 @@ impl Admission {
             })
     }
 
+    // Bound metadata even when every caller asks for a different size.
+    // Overflow still competes directly for credit under the existing limits.
+    fn retry_turn(&self, state: &mut State, bytes: usize) -> Arc<tokio::sync::Mutex<()>> {
+        if let Some(turn) = state.retry_turns.get(&bytes).and_then(Weak::upgrade) {
+            return turn;
+        }
+        let turn = Arc::new(tokio::sync::Mutex::new(()));
+        if state.retry_turns.len() >= self.limits.max_pending_cells {
+            state.retry_turns.retain(|_, weak| weak.strong_count() != 0);
+        }
+        if state.retry_turns.len() < self.limits.max_pending_cells {
+            state.retry_turns.insert(bytes, Arc::downgrade(&turn));
+        }
+        turn
+    }
+
     fn reserve_bytes(
         &self,
         state: &mut State,
@@ -483,7 +550,7 @@ impl Admission {
                     capacity = ?self.node.capacity(),
                     "SQL reservation refused"
                 );
-                Failure::capacity(&self.node, bytes, true)
+                Failure::capacity(&self.node, bytes, Some(self.retry_turn(state, bytes)))
             })?
         };
         // Reclaim metadata only, never authority or pending physical ownership.
@@ -508,7 +575,7 @@ impl Admission {
                 capacity = ?group_budget.capacity(),
                 "SQL reservation refused"
             );
-            Failure::capacity(&group_budget, bytes, false)
+            Failure::capacity(&group_budget, bytes, None)
         })?;
         state.groups.insert(group, Arc::downgrade(&group_budget));
         Ok(Arc::new(Bytes {

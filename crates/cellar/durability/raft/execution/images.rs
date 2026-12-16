@@ -625,9 +625,7 @@ impl Images {
     pub fn retire(&self, preview: &Preview) -> anyhow::Result<()> {
         match (self, preview) {
             (Self::Materialized(store), Preview::Materialized(pin)) => Ok(store.retire(pin.id())?),
-            (Self::Extents { store, .. }, Preview::Rooted(root)) => {
-                Ok(store.retire_root(root.reference())?)
-            }
+            (Self::Extents { store, .. }, Preview::Rooted(root)) => Ok(store.retire_preview(root)?),
             _ => anyhow::bail!("preview storage kind differs"),
         }
     }
@@ -760,7 +758,11 @@ impl Images {
                     })
                     .collect::<anyhow::Result<Vec<_>>>()?;
                 let prepare = if deferred {
-                    NodeExtentStore::prepare_deferred_image_root
+                    // The private preparation and then PendingCell own a live
+                    // pin until exact settlement. A new preview needs no
+                    // independent retention entry. Committed apply rechecks
+                    // the image, holds its own pin and binds its sync barrier.
+                    NodeExtentStore::prepare_deferred_transient_image_root
                 } else {
                     NodeExtentStore::prepare_image_root
                 };

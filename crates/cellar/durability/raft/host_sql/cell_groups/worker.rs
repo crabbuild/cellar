@@ -31,6 +31,8 @@ pub(super) enum Callback {
 }
 
 pub(super) struct Stage {
+    pub forecast: Option<SettlementForecast>,
+    pub growth: Option<admission::CaptureCharge>,
     pub options: CellSqlOptions,
     pub authority: CellExecutionAuthority,
     pub attempt: CommandAttempt,
@@ -160,8 +162,16 @@ impl Producer {
     }
 }
 
+// A worker prepares one rooted workspace at a time. Keep one successor
+// ready to feed that lane, without using all pending-cell slots to queue
+// speculative work whose deadline can expire behind physical cleanup.
+const MAX_SPECULATIVE_OPENINGS: usize = 2;
+
 pub(in crate::raft::host_sql) struct Cells {
     opening: VecDeque<opening::Opening>,
+    reuse_cell_writers: bool,
+    warm: Option<Box<crate::raft::execution::WarmCellWriter>>,
+    evicting: Option<super::cleanup_task::CleanupTask>,
     workspace_lane: Arc<tokio::sync::Semaphore>,
     pending: BTreeMap<CellHistory, Pending>,
     suspended: VecDeque<rpc::Suspended>,
@@ -178,10 +188,14 @@ impl Cells {
         activations: Arc<RpcCache>,
         wake: Arc<crate::raft::host_sql::WorkerWake>,
         performance: Arc<crate::raft::performance::Registry>,
+        reuse_cell_writers: bool,
         root_apply_limits: Option<cellar_ltx::apply::ApplyLimits>,
     ) -> Self {
         Self {
             opening: VecDeque::new(),
+            reuse_cell_writers,
+            warm: None,
+            evicting: None,
             workspace_lane: Arc::new(tokio::sync::Semaphore::new(1)),
             pending: BTreeMap::new(),
             suspended: VecDeque::new(),
@@ -204,7 +218,7 @@ impl Cells {
     ) {
         let Request {
             cell,
-            action,
+            mut action,
             reply,
             _slot,
             queued,
@@ -235,10 +249,47 @@ impl Cells {
         let result = match domain.mono_ms() {
             Ok(now) if !stopped.load(Ordering::Acquire) => {
                 queued.finish(true);
+                if let Action::Stage(stage) = &mut action {
+                    if let (
+                        CellSqlStageMode::InvokeWithSettlement { latest, deadline },
+                        Some(forecast),
+                    ) = (&mut stage.mode, &stage.forecast)
+                    {
+                        *latest = forecast.latest_entry(now, *deadline);
+                    }
+                }
                 match action {
-                    // The public waiter can expire while unrelated physical
-                    // work holds this worker. Keep the original admission
-                    // fence through dequeue, before opening a private writer.
+                    // Only incremental public commands can be shed here. RPC
+                    // continuations, enrollment and apply keep their own bounds.
+                    Action::Stage(stage)
+                        if stage.growth.is_some()
+                            && (stage.mode.expired(now)
+                                || (matches!(&stage.options, CellSqlOptions::Extents(_))
+                                    && (self.opening.len() >= MAX_SPECULATIVE_OPENINGS
+                                        || self
+                                            .opening
+                                            .iter()
+                                            .any(opening::Opening::waiting_for_capacity)))) =>
+                    {
+                        performance.increment(
+                            if stage.mode.expired(now) {
+                                crate::raft::performance::Counter::SqlOpeningExpired
+                            } else {
+                                crate::raft::performance::Counter::SqlOpeningFull
+                            },
+                            1,
+                        );
+                        performance.increment(
+                            crate::raft::performance::Counter::SqlPrivateOpenRefusals,
+                            1,
+                        );
+                        timer.finish(false);
+                        // No callback or proposal entered. Preserve uncertainty
+                        // from attempts preceding this invocation.
+                        let _ =
+                            reply.send(Ok(CellSqlOutcome::FailedBeforeCheckpoint(overloaded())));
+                        return;
+                    }
                     Action::Stage(stage) if stage.mode.expired(now) => Err(
                         crate::raft::execution::authority_failure(RuntimeError::DeadlineExceeded),
                     ),
@@ -531,6 +582,15 @@ impl Cells {
                     result = Err(error);
                 }
             }
+        }
+        if let Some(mut cleanup) = self.evicting.take() {
+            let waker = std::task::Waker::from(Arc::new(crate::raft::host_sql::ApplyWake(
+                self.wake.clone(),
+            )));
+            result = result.and(cleanup.join(&waker));
+        }
+        if let Some(writer) = self.warm.take() {
+            result = result.and(writer.close());
         }
         let cached = self.activations.close();
         result.and(cached)

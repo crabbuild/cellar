@@ -6,6 +6,7 @@
 use super::cleanup_task::CleanupTask;
 use super::*;
 use crate::raft::execution::CellPrivateCleanup;
+use crate::raft::performance::{Operation, Registry, Timer};
 use futures_util::future::BoxFuture;
 use std::future::Future;
 use std::pin::Pin;
@@ -27,9 +28,16 @@ pub(super) struct SqlOpening {
     entered: Arc<AtomicBool>,
     prepared: Option<RootPrivateOptions>,
     capacity_deadline: Option<u64>,
-    capacity_retry: Option<crate::asyncrt::Sleep>,
+    refund_until: Option<u64>,
+    forecast: Option<SettlementForecast>,
+    growing: bool,
+    releases: Option<tokio::sync::watch::Receiver<()>>,
+    capacity_retry: Option<BoxFuture<'static, ()>>,
     cleanup: Option<CleanupTask>,
     denied: Option<ExecutionError>,
+    performance: Option<Arc<Registry>>,
+    lane_time: Option<Timer>,
+    capacity_time: Option<Timer>,
     finished: bool,
 }
 
@@ -53,11 +61,28 @@ impl SqlOpening {
             entered: Arc::new(AtomicBool::new(false)),
             prepared: None,
             capacity_deadline: None,
+            refund_until: None,
+            forecast: None,
+            growing: false,
+            releases: None,
             capacity_retry: None,
             cleanup: None,
             denied: None,
+            performance: None,
+            lane_time: None,
+            capacity_time: None,
             finished: false,
         }
+    }
+
+    pub(super) fn observed(mut self, performance: Arc<Registry>) -> Self {
+        self.performance = Some(performance);
+        self
+    }
+
+    pub(super) fn growing_wal(mut self, growing: bool) -> Self {
+        self.growing = growing;
+        self
     }
 
     /// Only allocation can wait here, before the supplied SQL closure enters.
@@ -67,37 +92,91 @@ impl SqlOpening {
         self
     }
 
+    /// A speculative writer must leave time for capture and durable
+    /// settlement. Bound only a contended inventory wait, once per opening.
+    /// Neither an uncontended allocation nor an entered callback loses time.
+    pub(super) fn reserve_completion_time(mut self, now: u64, deadline: u64) -> Self {
+        if self.growing {
+            self.refund_until = Some(now + deadline.saturating_sub(now).div_ceil(2));
+        }
+        self
+    }
+
+    pub(super) fn with_forecast(mut self, forecast: Option<SettlementForecast>) -> Self {
+        self.forecast = forecast;
+        self
+    }
+
+    // An old prediction can expire while the write that caused it drains.
+    // Re-evaluate on release and timer wake. Never extend the hard deadline.
+    fn latest_entry(&self, now: u64, deadline: u64) -> u64 {
+        self.forecast
+            .as_ref()
+            .map_or(deadline, |forecast| forecast.latest_entry(now, deadline))
+    }
+
     fn check_capacity_deadline(&self) -> Result<(), ExecutionError> {
         if let Some(deadline) = self.capacity_deadline {
-            if self.domain.mono_ms().map_err(|_| unavailable())? >= deadline {
+            let now = self.domain.mono_ms().map_err(|_| unavailable())?;
+            if now >= deadline {
                 return Err(crate::raft::execution::authority_failure(
                     RuntimeError::DeadlineExceeded,
                 ));
+            }
+            if now >= self.latest_entry(now, deadline) {
+                return Err(overloaded());
+            }
+            // A release can reach the SQL worker after the wait budget.
+            if self.capacity_retry.is_some() && self.refund_until.is_some_and(|at| now >= at) {
+                return Err(overloaded());
             }
         }
         Ok(())
     }
 
-    fn retry_capacity(&mut self, error: &ExecutionError) -> Result<bool, ExecutionError> {
+    /// This opening owns the worker's lane and is waiting for a refund.
+    /// Another speculative open cannot progress on that lane.
+    pub(super) fn waiting_for_capacity(&self) -> bool {
+        self.capacity_retry.is_some()
+    }
+
+    fn wait_for_refund(
+        &mut self,
+        refusal: Option<&ExecutionError>,
+    ) -> Result<bool, ExecutionError> {
         let Some(deadline) = self.capacity_deadline else {
             return Ok(false);
         };
-        if !matches!(error, ExecutionError::Refused(CommandFailure::Overloaded))
-            || self.prepared.is_some()
+        if self.prepared.is_some()
+            || !matches!(
+                refusal,
+                None | Some(ExecutionError::Refused(CommandFailure::Overloaded))
+            )
         {
             return Ok(false);
         }
         let CellSqlOptions::Extents(options) = &self.options else {
             return Ok(false);
         };
-        let charge = RootPrivateOptions::workspace_bounds(options.limits)?
-            .reservation()
-            .map_err(crate::raft::execution::storage)?;
         let Some((usage, limits)) = options.images.observer().capture() else {
             return Ok(false);
         };
+        // The subscription predates this snapshot. A full item bank can
+        // only become available through a workspace release. Byte pressure
+        // alone may clear when an unrelated extent is reclaimed, so let the
+        // real allocator decide that case before waiting.
+        if refusal.is_none() && usage.workspaces < limits.max_workspaces {
+            return Ok(false);
+        }
+        let bounds = RootPrivateOptions::workspace_bounds(options.limits)?;
+        let charge = if self.growing {
+            bounds.initial_reservation()
+        } else {
+            bounds.reservation()
+        }
+        .map_err(crate::raft::execution::storage)?;
         // This is a discardable scheduling hint. Allocation still acquires the
-        // complete reservation from the unchanged store. Do not wait for a
+        // required reservation from the live store. Do not wait for a
         // workspace that cannot fit even after live workspace owners release.
         if usage.quarantined
             || limits.max_workspaces == 0
@@ -115,13 +194,28 @@ impl SqlOpening {
                 RuntimeError::DeadlineExceeded,
             ));
         }
+        let deadline = self.latest_entry(now, deadline);
+        let deadline = self.refund_until.map_or(deadline, |at| deadline.min(at));
+        if now >= deadline {
+            return Err(overloaded());
+        }
         // At most one entered creation per existing SQL worker retains this
         // lane. Neither SQL nor another blocking owner waits for disk credit.
-        self.capacity_retry = Some(
-            self.domain
-                .sleep_until(now.saturating_add(5).min(deadline))
-                .map_err(|_| unavailable())?,
-        );
+        self.capacity_time = self
+            .performance
+            .as_ref()
+            .map(|p| p.timer(Operation::SqlWorkspaceCapacity));
+        let mut releases = self.releases.take().ok_or_else(unavailable)?;
+        let limit = self
+            .domain
+            .sleep_until(deadline)
+            .map_err(|_| unavailable())?;
+        self.capacity_retry = Some(Box::pin(async move {
+            crate::asyncrt::select_biased! { "an expired opening cannot claim newly released capacity";
+                _ = limit => (),
+                _ = releases.changed() => (),
+            }
+        }));
         Ok(true)
     }
 
@@ -171,7 +265,7 @@ impl SqlOpening {
                 {
                     if self.entered.load(Ordering::Acquire) {
                         if self.denied.is_none() {
-                            match self.retry_capacity(&error) {
+                            match self.wait_for_refund(Some(&error)) {
                                 Ok(true) => continue,
                                 Ok(false) => (),
                                 Err(error) => {
@@ -216,10 +310,21 @@ impl SqlOpening {
                     if retry.as_mut().poll(cx).is_pending() {
                         return Poll::Pending;
                     }
+                    if let Err(error) = self.check_capacity_deadline() {
+                        self.denied = Some(error);
+                        continue;
+                    }
                     self.capacity_retry = None;
+                    if let Some(timer) = self.capacity_time.take() {
+                        timer.finish(true);
+                    }
                 }
                 if self.permit.is_none() {
                     if self.waiting.is_none() {
+                        self.lane_time = self
+                            .performance
+                            .as_ref()
+                            .map(|p| p.timer(Operation::SqlWorkspaceLane));
                         let lane = self.lane.clone();
                         self.waiting = Some(Box::pin(async move { lane.acquire_owned().await }));
                     }
@@ -238,19 +343,64 @@ impl SqlOpening {
                         }
                     };
                     self.waiting = None;
+                    if let Some(timer) = self.lane_time.take() {
+                        timer.finish(true);
+                    }
                     self.permit = Some(permit);
                 }
                 let CellSqlOptions::Extents(options) = &self.options else {
                     return Poll::Ready(Err(ExecutionError::Invalid("workspace preparation kind")));
                 };
+                // Subscribe before crossing the blocking boundary. A last-pin
+                // refund between refusal and this owner's next poll is visible.
+                self.releases = self
+                    .capacity_deadline
+                    .map(|_| options.images.workspace_releases());
+                let growing = self.growing;
                 let options = options.clone();
+                if growing {
+                    match self.wait_for_refund(None) {
+                        Ok(true) => continue,
+                        Ok(false) => (),
+                        Err(error) => {
+                            self.denied = Some(error);
+                            continue;
+                        }
+                    }
+                }
                 let cell = self.cell.clone();
                 let returned = self.returned.clone();
                 self.entered.store(false, Ordering::Release);
                 let entered = self.entered.clone();
+                let performance = self.performance.clone();
                 match self.domain.blocking(move || {
                     entered.store(true, Ordering::Release);
-                    let root = options.prepare(&cell)?;
+                    let timer = performance
+                        .as_ref()
+                        .map(|p| p.timer(Operation::SqlWorkspaceAllocate));
+                    let root = options.prepare_workspace(&cell, growing);
+                    if let Some(timer) = timer {
+                        timer.finish(root.is_ok());
+                    }
+                    let mut root = root?;
+                    if let Some(performance) = performance {
+                        let mut active: Option<Timer> = None;
+                        root.workspace
+                            .observe_cleanup(move |event| {
+                                use cellar_ltx::internal::WorkspaceCleanup::*;
+                                if let Some(timer) = active.take() {
+                                    timer.finish(event != Failed);
+                                }
+                                let operation = match event {
+                                    Removing => Operation::SqlCleanupRemove,
+                                    WaitingForSync => Operation::SqlCleanupSyncWait,
+                                    Syncing => Operation::SqlCleanupSync,
+                                    Complete | Failed => return,
+                                };
+                                active = Some(performance.timer(operation));
+                            })
+                            .map_err(crate::raft::execution::storage)?;
+                    }
                     *returned.lock().unwrap() = Some(root);
                     Ok(())
                 }) {
@@ -262,8 +412,15 @@ impl SqlOpening {
                 }
                 continue;
             }
+            let timer = self
+                .performance
+                .as_ref()
+                .map(|p| p.timer(Operation::SqlExecutorOpen));
             let result =
                 open.take().expect("one SQL open per preparation")(self.prepared.as_ref().cloned());
+            if let Some(timer) = timer {
+                timer.finish(result.is_ok());
+            }
             match result {
                 Ok(opened) => {
                     // The returned SQL owner now pins this same workspace.

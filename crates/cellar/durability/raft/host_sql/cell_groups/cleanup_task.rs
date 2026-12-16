@@ -10,10 +10,17 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll, Wake, Waker};
 
-pub(super) trait CleanupWork: Send + 'static {
+pub(super) trait CleanupWork: Sized + Send + 'static {
     type Output: Send + 'static;
 
     fn finish(self) -> Result<Self::Output, ExecutionError>;
+
+    fn finish_observed(
+        self,
+        _performance: Option<&std::sync::Arc<crate::raft::performance::Registry>>,
+    ) -> Result<Self::Output, ExecutionError> {
+        self.finish()
+    }
 }
 
 impl CleanupWork for CellPrivateCleanup {
@@ -48,6 +55,26 @@ pub(super) struct CleanupTask<T: CleanupWork = CellPrivateCleanup> {
 
 impl<T: CleanupWork> CleanupTask<T> {
     pub(super) fn new(input: T, domain: &crate::asyncrt::DomainToken) -> Self {
+        Self::start(input, domain, None)
+    }
+
+    pub(super) fn observed(
+        input: T,
+        domain: &crate::asyncrt::DomainToken,
+        performance: Arc<crate::raft::performance::Registry>,
+    ) -> Self {
+        Self::start(input, domain, Some(performance))
+    }
+
+    fn start(
+        input: T,
+        domain: &crate::asyncrt::DomainToken,
+        performance: Option<Arc<crate::raft::performance::Registry>>,
+    ) -> Self {
+        use crate::raft::performance::Operation;
+        let queue = performance
+            .as_ref()
+            .map(|p| p.timer(Operation::SqlCleanupQueue));
         // The owner exists before spawning. A rejected/unentered closure owns
         // only a clone of this slot, never its last physical workspace pin.
         let mut owner = Self {
@@ -58,8 +85,18 @@ impl<T: CleanupWork> CleanupTask<T> {
         let input = owner.input.clone();
         owner.task = domain
             .blocking(move || {
+                if let Some(timer) = queue {
+                    timer.finish(true);
+                }
                 let input = input.lock().unwrap().take().ok_or_else(unavailable)?;
-                input.finish()
+                let physical = performance
+                    .as_ref()
+                    .map(|p| p.timer(Operation::SqlCleanupPhysical));
+                let result = input.finish_observed(performance.as_ref());
+                if let Some(timer) = physical {
+                    timer.finish(result.is_ok());
+                }
+                result
             })
             .ok();
         owner

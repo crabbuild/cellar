@@ -131,6 +131,23 @@ pub struct CellGroupRuntime {
     inner: Arc<Handle>,
 }
 
+/// A live scheduling hint. An opening retains no runtime owner, authority
+/// or SQL resources through this handle.
+pub(in crate::raft) struct SettlementForecast {
+    estimates: Arc<settle::Estimates>,
+    group: GroupHistory,
+}
+
+impl SettlementForecast {
+    pub(in crate::raft) fn latest_entry(&self, now: u64, deadline: u64) -> u64 {
+        deadline.saturating_sub(
+            self.estimates
+                .bound_ms(&self.group, now)
+                .unwrap_or_default(),
+        )
+    }
+}
+
 struct Handle {
     log: ReplicaLog,
     domain: crate::asyncrt::DomainToken,
@@ -1292,13 +1309,24 @@ impl CellGroupRuntime {
         self.inner.settles.start(history, now_ms)
     }
 
-    /// Predicted upper bound on a new write's settle time in `history`, or None
-    /// while no other submitted write from this node is settling there.
+    pub(in crate::raft::cell_groups) fn settlement_forecast(
+        &self,
+        group: GroupHistory,
+    ) -> SettlementForecast {
+        SettlementForecast {
+            estimates: self.inner.settles.clone(),
+            group,
+        }
+    }
+
+    /// Predicted settle time under group or shared node contention.
     pub(in crate::raft::cell_groups) fn settle_bound_ms(
         &self,
         history: &GroupHistory,
     ) -> Option<u64> {
-        self.inner.settles.bound_ms(history)
+        self.inner
+            .settles
+            .bound_ms(history, self.inner.domain.mono_ms().ok()?)
     }
 
     pub async fn complete_apply(

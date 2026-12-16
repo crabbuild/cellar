@@ -151,6 +151,7 @@ mod retention;
 mod root;
 mod runtime;
 
+pub(in crate::raft) use runtime::SettlementForecast;
 pub use runtime::{
     CellGroupAdmissionUsage, CellGroupRuntime, CellGroupRuntimeEvent, CellGroupRuntimeEvents,
     CellGroupRuntimeUsage,

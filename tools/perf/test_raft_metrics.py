@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import unittest
 from raft_metrics import (
-    APPLY_PHASE_OPERATIONS, BOUNDS, CHECKPOINT_COUNTERS, CHECKPOINT_OPERATIONS, COMMAND_OPERATIONS,
+    APPLY_PHASE_OPERATIONS, WORKSPACE_OPERATIONS, OBJECT_COUNTERS, PREPARATION_OPERATIONS, OBJECT_OPERATIONS, BOUNDS, CHECKPOINT_COUNTERS, CHECKPOINT_OPERATIONS, COMMAND_OPERATIONS,
     COUNTERS, FIELDS, FIRST_GROUP_OPERATIONS, OPERATIONS, RETAINED_COUNTERS, ROOT_SETTLE_COUNTERS,
     ROOT_SETTLE_OPERATIONS, SETTLEMENT_COUNTERS,
     SETTLEMENT_OPERATIONS, delta, node_samples, periodic, phases, samples, snapshot, window_delta,
@@ -255,13 +255,39 @@ class ReclamationVocabulary(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'vocabulary differs'):
             snapshot(partial)
 
+    def test_preparation_timers_require_complete_matching_windows(self):
+        prior = observation(operations=OBJECT_OPERATIONS, counters=OBJECT_COUNTERS)
+        previous = observation(operations=PREPARATION_OPERATIONS, counters=OBJECT_COUNTERS)
+        self.assertIn('sql_credit_wait', snapshot(previous)['operations'])
+        self.assertNotIn('sql_workspace_lane', snapshot(previous)['operations'])
+        for counter in ('sql_opening_full', 'sql_opening_expired'):
+            with self.assertRaisesRegex(ValueError, 'vocabulary differs'):
+                snapshot(observation(counters=tuple(x for x in COUNTERS if x != counter)))
+        self.assertNotIn('sql_credit_wait', snapshot(prior)['operations'])
+        with self.assertRaisesRegex(ValueError, 'vocabulary changed'):
+            delta(prior, observation(stamp=2))
+        for op in ('sql_credit_wait', 'sql_private_open', 'cell_command_authority',
+                   'sql_writer_wait', 'sql_capture_growth', 'sql_workspace_lane',
+                   'sql_workspace_capacity', 'sql_workspace_allocate', 'sql_executor_open',
+                   'sql_writer_cleanup', 'sql_workspace_reuse', 'sql_cleanup_queue', 'sql_cleanup_physical', 'sql_cleanup_preview_retire', 'sql_cleanup_log_release', 'sql_cleanup_remove', 'sql_cleanup_sync_wait', 'sql_cleanup_sync', 'cell_root_image_sync', 'cell_root_page_sync',
+                   'cell_root_image_file_sync', 'cell_root_image_directory_sync'):
+            self.assertIn(op, snapshot(observation())['operations'])
+            with self.assertRaisesRegex(ValueError, 'vocabulary differs'):
+                snapshot(observation(operations=tuple(x for x in OPERATIONS if x != op)))
+
+    def test_prior_workspace_window_cannot_mix_cleanup_timings(self):
+        old = observation(operations=WORKSPACE_OPERATIONS)
+        self.assertNotIn('sql_cleanup_queue', snapshot(old)['operations'])
+        with self.assertRaisesRegex(ValueError, 'vocabulary changed'):
+            delta(old, observation(stamp=2))
+
     def test_object_metrics_require_complete_matching_windows(self):
         old = observation(operations=ROOT_SETTLE_OPERATIONS, counters=ROOT_SETTLE_COUNTERS)
         self.assertNotIn('object_list', snapshot(old)['operations'])
         with self.assertRaisesRegex(ValueError, 'vocabulary changed'):
             delta(old, observation(stamp=2))
         after = observation(stamp=2)
-        after['operations'][-2]['started'] = '4'
+        next(o for o in after['operations'] if o['name'] == 'object_list')['started'] = '4'
         next(c for c in after['counters'] if c['name'] == 'object_list_entries')['value'] = '37'
         changes = delta(observation(), after)
         self.assertEqual(changes['operations']['object_list']['started'], 4)

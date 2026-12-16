@@ -344,8 +344,8 @@ impl CellGroupArchiveUpload {
         let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
         let limits = self.limits;
         let cells = index.marker.root().cells();
-        let producer = domain
-            .blocking(move || -> Result<Vec<usize>> {
+        let producer = self
+            .physical(domain, move || -> Result<Vec<usize>> {
                 let _retained = retained;
                 let mut packer =
                     packing::Packer::new(limits.max_chunks, limits.max_checkpoint_bytes, cells);
@@ -366,6 +366,7 @@ impl CellGroupArchiveUpload {
                 produced?;
                 Ok(packer.finish(&mut emit)?)
             })
+            .await
             .map_err(|_| CellGroupArchiveError::Stopped)?;
         let upload: Result<()> = async {
             enum UploadEvent {
@@ -442,8 +443,8 @@ impl CellGroupArchiveUpload {
         index.metadata_before = produced?;
         let archive = self.clone();
         let retained = permit.clone();
-        let bytes = domain
-            .blocking(move || {
+        let bytes = self
+            .physical(domain, move || {
                 let _retained = retained;
                 index.validate(&archive)?;
                 let mut output = Bounded {
@@ -454,6 +455,7 @@ impl CellGroupArchiveUpload {
                     .map_err(|_| CellGroupArchiveError::Limit)?;
                 Ok::<_, CellGroupArchiveError>(output.bytes)
             })
+            .await
             .map_err(|_| CellGroupArchiveError::Stopped)?
             .await
             .map_err(CellGroupArchiveError::Worker)??;
@@ -543,17 +545,17 @@ impl CellGroupArchive {
             )
             .await?;
         let archive = self.clone();
-        domain
-            .blocking(move || {
-                let _permit = permit;
-                let index: Index = serde_json::from_slice(&bytes)
-                    .map_err(|_| CellGroupArchiveError::Invalid("checkpoint index"))?;
-                index.validate(&archive)?;
-                Ok::<_, CellGroupArchiveError>(index)
-            })
-            .map_err(|_| CellGroupArchiveError::Stopped)?
-            .await
-            .map_err(CellGroupArchiveError::Worker)?
+        self.physical(domain, move || {
+            let _permit = permit;
+            let index: Index = serde_json::from_slice(&bytes)
+                .map_err(|_| CellGroupArchiveError::Invalid("checkpoint index"))?;
+            index.validate(&archive)?;
+            Ok::<_, CellGroupArchiveError>(index)
+        })
+        .await
+        .map_err(|_| CellGroupArchiveError::Stopped)?
+        .await
+        .map_err(CellGroupArchiveError::Worker)?
     }
 
     pub(super) async fn verify_admitted(
@@ -596,8 +598,8 @@ impl CellGroupArchive {
         let mut remaining = data.into_iter();
         let (sender, mut incoming) = tokio::sync::mpsc::channel::<packing::Fragments>(1);
         let retained = permit.clone();
-        let consumer = domain
-            .blocking(move || {
+        let consumer = self
+            .physical(domain, move || {
                 let _retained = retained;
                 // Only remote payloads cross the channel. Merge the authenticated
                 // metadata here, so local sections consume neither download
@@ -613,6 +615,7 @@ impl CellGroupArchive {
                 }
                 receiver.finish()
             })
+            .await
             .map_err(|_| CellGroupArchiveError::Stopped)?;
         let download: Result<()> = async {
             let mut window = Window::new(packing::bundle_metadata(marker.root().cells()));

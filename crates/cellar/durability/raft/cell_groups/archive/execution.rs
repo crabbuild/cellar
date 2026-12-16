@@ -9,6 +9,32 @@ use std::sync::{
 };
 use tokio::sync::Notify;
 
+impl super::CellGroupArchive {
+    // Acquire before submitting so an archive backlog never parks the
+    // domain's blocking workers. The physical closure owns its slot through
+    // cancellation, including cleanup of the source and destination files.
+    pub(super) async fn physical<T, F>(
+        &self,
+        domain: &impl CellGroupArchiveExecution,
+        work: F,
+    ) -> Result<TaskHandle<T>, DomainClosed>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let slot = self
+            .jobs
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| DomainClosed)?;
+        domain.blocking(move || {
+            let _slot = slot;
+            work()
+        })
+    }
+}
+
 mod sealed {
     pub trait Sealed {}
 

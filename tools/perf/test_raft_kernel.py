@@ -30,7 +30,7 @@ def rows(report, stamp):
 
 
 def fixture():
-    report = {'run_id': 'owned', 'prefix': 'fixture', 'profile': {'topology': {'nodes': 3}, 'timing': {'warmup_seconds': 1}, 'slo': {'memory_headroom_fraction': .1}}}
+    report = {'run_id': 'owned', 'prefix': 'fixture', 'profile': {'resources': {'node_cpus': 1, 'node_memory_bytes': 3 * 1024**3}, 'topology': {'nodes': 3}, 'timing': {'warmup_seconds': 1}, 'slo': {'memory_headroom_fraction': .1}}}
     report.update(warmup={'started_monotonic_seconds': 1.1, 'elapsed_seconds': .7}, measurement={'started_monotonic_seconds': 3.1, 'elapsed_seconds': .7})
     raw = {'warmup': {'before': rows(report, 1), 'after': rows(report, 2)},
            'measurement': {'before': rows(report, 3), 'after': rows(report, 4)}}

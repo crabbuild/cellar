@@ -94,12 +94,10 @@ impl RootWorking {
             cache_directory: cache_directory.clone(),
             scratch: cache_pool.clone(),
             cache: *cache,
-            retention: Some(admission.retention()),
+            retention: None,
         };
-        let workspace = match base {
-            Some(image) => ExtentWorkspace::new(image, workspace_options)?,
-            None => ExtentWorkspace::empty(empty, workspace_options)?,
-        };
+        let workspace =
+            ExtentWorkspace::admitted(base, empty, workspace_options, admission.clone())?;
         let mut capture =
             Db::open_disposable_with_host(&path, options.host.clone(), Some(workspace.vfs_name()))?;
         // Recycle a quiescent writer at a bounded WAL high-water mark. Do not
@@ -142,7 +140,15 @@ impl RootWorking {
         options: &Options,
         base: &crate::raft::rooted::RootPublishedImage,
     ) -> bool {
-        self.frozen == Some(RootState::of(&base.image()))
+        self.matches_pin(options, &base.image())
+    }
+
+    pub(super) fn matches_pin(
+        &self,
+        options: &Options,
+        base: &cellar_ltx::internal::SealedImageRoot,
+    ) -> bool {
+        self.frozen == Some(RootState::of(base))
             && options
                 .host
                 .metadata(&self.capture.wal_path())

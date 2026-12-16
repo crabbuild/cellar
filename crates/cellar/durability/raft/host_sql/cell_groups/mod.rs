@@ -28,7 +28,7 @@ use super::{Budget, Envelope, Permit, Pool, ResourceObserver, Worker, WorkerRese
 use crate::application::consensus::CommandAdmission;
 use crate::raft::cell_groups::{
     cell_image_history_digest, CellEnrollmentAuthority, CellEnrollmentState,
-    CellExecutionAuthority, CellReconciliationAuthority, EnrollmentRecord,
+    CellExecutionAuthority, CellReconciliationAuthority, EnrollmentRecord, SettlementForecast,
 };
 use crate::raft::completion::RuntimeError;
 use crate::raft::execution::{
@@ -151,7 +151,16 @@ impl CellSqlOptions {
 }
 
 impl CellSqlRootOptions {
+    #[cfg(test)]
     fn prepare(self, cell: &CellHistory) -> Result<RootPrivateOptions, ExecutionError> {
+        self.prepare_workspace(cell, false)
+    }
+
+    fn prepare_workspace(
+        self,
+        cell: &CellHistory,
+        growing: bool,
+    ) -> Result<RootPrivateOptions, ExecutionError> {
         use cellar_ltx::internal::StoreError;
         use sha2::{Digest, Sha256};
         let history = cell_image_history_digest(cell);
@@ -167,7 +176,12 @@ impl CellSqlRootOptions {
                 hash.update((slot as u64).to_le_bytes());
                 hash.finalize().into()
             };
-            match self.images.create_disposable_workspace(id, bounds) {
+            let created = if growing {
+                self.images.create_growing_workspace(id, bounds)
+            } else {
+                self.images.create_disposable_workspace(id, bounds)
+            };
+            match created {
                 Ok(workspace) => {
                     acquired = Some(workspace);
                     break;
@@ -363,8 +377,8 @@ pub(crate) struct CellSqlStageFailure {
     pub before_enqueue: bool,
     /// The SQL worker proved this RPC was refused before application entry.
     pub refused_before_rpc_entry: bool,
-    /// The SQL worker proved this RPC's callback failed before it staged any
-    /// root checkpoint, so the attempt's private writes all rolled back.
+    /// The worker proved private opening failed before application entry or
+    /// the callback rolled back before staging any root checkpoint.
     pub failed_before_checkpoint: bool,
     /// The writer lease refused before enqueue or application callback entry.
     pub writer_busy: bool,
@@ -401,7 +415,7 @@ pub enum CellSqlOutcome {
     Receipt(Box<CellSqlReceipt>),
     /// A received overload before starting the application RPC.
     OverloadedBeforeRpcEntry,
-    /// A received callback failure before any staged root checkpoint.
+    /// A received pre-entry refusal or rollback before any staged root checkpoint.
     FailedBeforeCheckpoint(ExecutionError),
     Submitted,
     Reconciled(CellSqlReconciliation),
@@ -459,16 +473,34 @@ pub(crate) enum CellSqlStageMode {
     Lookup,
     Verification,
     InvokeBefore(u64),
+    /// Reserve settlement time only until the callback starts. A captured
+    /// invocation must still be prepared and sealed under its real deadline.
+    InvokeWithSettlement {
+        latest: u64,
+        deadline: u64,
+    },
 }
 
 pub(crate) struct StageEntry {
     mode: CellSqlStageMode,
     credit: Option<SqlStageCredit>,
+    forecast: Option<SettlementForecast>,
+}
+
+impl StageEntry {
+    pub(in crate::raft) fn with_forecast(mut self, forecast: SettlementForecast) -> Self {
+        self.forecast = Some(forecast);
+        self
+    }
 }
 
 impl CellSqlStageMode {
     pub(crate) fn entry(self, credit: Option<SqlStageCredit>) -> StageEntry {
-        StageEntry { mode: self, credit }
+        StageEntry {
+            mode: self,
+            credit,
+            forecast: None,
+        }
     }
 
     fn verification(allow_new: bool) -> Self {
@@ -484,7 +516,14 @@ impl CellSqlStageMode {
     }
 
     fn expired(self, now: u64) -> bool {
-        matches!(self, Self::InvokeBefore(deadline) if now >= deadline)
+        matches!(self, Self::InvokeBefore(at) | Self::InvokeWithSettlement { latest: at, .. } if now >= at)
+    }
+
+    fn entered(self) -> Self {
+        match self {
+            Self::InvokeWithSettlement { deadline, .. } => Self::InvokeBefore(deadline),
+            mode => mode,
+        }
     }
 }
 
@@ -566,12 +605,13 @@ impl CellGroupSqlPool {
     }
 
     pub fn start(log: &ReplicaLog, limits: CellSqlLimits) -> Result<Self, ExecutionError> {
-        Self::start_with_apply_limits(log, limits, None)
+        Self::start_with_apply_limits(log, limits, false, None)
     }
 
     pub(crate) fn start_with_apply_limits(
         log: &ReplicaLog,
         limits: CellSqlLimits,
+        reuse_cell_writers: bool,
         root_apply_limits: Option<cellar_ltx::apply::ApplyLimits>,
     ) -> Result<Self, ExecutionError> {
         limits.validate()?;
@@ -591,6 +631,7 @@ impl CellGroupSqlPool {
             limits.queue_per_worker,
             limits.max_pending_cells,
             log.performance(),
+            reuse_cell_writers,
             root_apply_limits,
         )?;
         let workers = (0..limits.workers)
@@ -1158,7 +1199,11 @@ impl CellGroupSqlPool {
         entry: StageEntry,
         callback: worker::Callback,
     ) -> Result<(CellHistory, worker::Action), CellSqlStageFailure> {
-        let StageEntry { mode, credit } = entry;
+        let StageEntry {
+            mode,
+            credit,
+            forecast,
+        } = entry;
         self.admit()
             .map_err(|error| self.stage_failure(error, true))?;
         if !authority.belongs_to_engine(&self.inner.engine_owner) {
@@ -1175,17 +1220,29 @@ impl CellGroupSqlPool {
             worker::Callback::Verification(_) | worker::Callback::ReceiptSettlement(_) => 0,
             worker::Callback::Registered { input, .. } => input.len(),
         };
-        // Bound simultaneous encoded capture, entry, preview verification and
-        // result buffers before queueing or opening SQLite. Disk/workspace
-        // reservation is separately enforced by the chosen image owner.
-        let bytes = limits
+        let queued = input_bytes
+            .checked_add(limits.max_result_bytes)
+            .and_then(|n| n.checked_add(4096))
+            .ok_or_else(|| self.stage_failure(overloaded(), true))?;
+        let full = limits
             .envelope
             .max_payload_bytes
             .checked_mul(4)
-            .and_then(|n| n.checked_add(input_bytes))
-            .and_then(|n| n.checked_add(limits.max_result_bytes))
-            .and_then(|n| n.checked_add(4096))
+            .and_then(|n| n.checked_add(queued))
             .ok_or_else(|| self.stage_failure(overloaded(), true))?;
+        // Only a public, single-stage invocation can defer capture credit.
+        // RPC continuations and maintenance keep their joined reservations.
+        let incremental = matches!(
+            mode,
+            CellSqlStageMode::InvokeBefore(_) | CellSqlStageMode::InvokeWithSettlement { .. }
+        ) && matches!(&callback, worker::Callback::Registered {
+                admission: CommandAdmission::Public, commits: None, class, ..
+            } if !class.is_cell_rpc(&attempt.request.operation));
+        if full > self.inner.admission.limits().group_bytes {
+            return Err(self.stage_failure(overloaded(), true));
+        }
+        let growth = incremental.then_some(admission::CaptureCharge { queued, full });
+        let bytes = if incremental { queued } else { full };
         let cell = authority.cell().version.history.clone();
         let group = authority.route().history;
         let (lease, bytes) = if let (
@@ -1255,12 +1312,14 @@ impl CellGroupSqlPool {
         } else {
             self.inner
                 .admission
-                .reserve_retry(&cell, group, bytes, credit)
+                .reserve_retry(&cell, group, bytes, full, credit)
                 .map_err(|failure| self.stage_reservation_failure(failure))?
         };
         Ok((
             cell,
             worker::Action::Stage(Box::new(worker::Stage {
+                forecast,
+                growth,
                 options,
                 authority,
                 attempt,

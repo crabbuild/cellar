@@ -261,6 +261,7 @@ pub struct CellGroupArchive {
     workspace: usize,
     payloads: Option<Arc<super::CellGroupPayloadPool>>,
     reuse: object_reuse::ReuseBank,
+    jobs: Arc<tokio::sync::Semaphore>,
 }
 
 /// Node-wide archive admission, shared by every group binding and both transfer
@@ -272,6 +273,7 @@ pub struct CellGroupArchivePool {
     workspace: usize,
     payloads: Option<Arc<super::CellGroupPayloadPool>>,
     reuse: object_reuse::ReuseBank,
+    jobs: Arc<tokio::sync::Semaphore>,
 }
 
 impl CellGroupArchivePool {
@@ -286,7 +288,17 @@ impl CellGroupArchivePool {
             workspace,
             payloads: None,
             reuse: object_reuse::ReuseBank::new(&limits),
+            jobs: Arc::new(tokio::sync::Semaphore::new(limits.max_operations)),
         })
+    }
+
+    /// Set once during host construction, before binding any group.
+    pub(crate) fn with_blocking_limit(mut self, jobs: usize) -> Result<Self> {
+        if !(1..=4).contains(&jobs) {
+            return Err(CellGroupArchiveError::Limit);
+        }
+        self.jobs = Arc::new(tokio::sync::Semaphore::new(jobs));
+        Ok(self)
     }
 
     /// Bytes of verified objects currently retained or staged for reuse.
@@ -354,6 +366,7 @@ impl CellGroupArchivePool {
             workspace: self.workspace,
             payloads: self.payloads.clone(),
             reuse: self.reuse.clone(),
+            jobs: self.jobs.clone(),
         })
     }
 
@@ -389,6 +402,51 @@ mod tests {
     use super::*;
     use cellar_logic::consensus::{ClusterId, GroupId, IncarnationId, NamespaceId};
     use futures_util::FutureExt as _;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::disallowed_methods)]
+    async fn physical_archive_limit_is_shared_until_the_worker_exits() {
+        let domain = crate::asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+        let pool = CellGroupArchivePool::new(Default::default())
+            .unwrap()
+            .with_blocking_limit(1)
+            .unwrap();
+        let bind = |n| {
+            pool.for_group(
+                Arc::new(object_store::memory::InMemory::new()),
+                Path::from("jobs"),
+                GroupHistory {
+                    cluster: ClusterId::new([1; 16]).unwrap(),
+                    namespace: NamespaceId::new([2; 16]).unwrap(),
+                    group: GroupId::new([n; 16]).unwrap(),
+                    incarnation: IncarnationId::new([4; 16]).unwrap(),
+                },
+            )
+            .unwrap()
+        };
+        let a = bind(3);
+        let b = bind(5);
+        let (send, wait) = std::sync::mpsc::sync_channel(1);
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let job = a
+            .physical(&domain, move || {
+                entered.send(()).unwrap();
+                wait.recv_timeout(std::time::Duration::from_secs(10))
+                    .unwrap();
+            })
+            .await
+            .unwrap();
+        started.await.unwrap();
+        drop(job);
+        let next = b.physical(&domain, || 17);
+        tokio::pin!(next);
+        assert!(next.as_mut().now_or_never().is_none());
+        // A waiting archive job has not occupied another blocking thread.
+        assert_eq!(domain.blocking(|| 9).unwrap().await.unwrap(), 9);
+        send.send(()).unwrap();
+        assert_eq!(next.await.unwrap().await.unwrap(), 17);
+        domain.shutdown().await;
+    }
 
     #[test]
     fn released_operation_credit_wakes_an_enabled_waiter() {

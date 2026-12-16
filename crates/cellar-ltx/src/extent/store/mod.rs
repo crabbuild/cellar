@@ -13,8 +13,8 @@ mod reclaim;
 mod workspace;
 
 pub use image::{ImageRootUpdate, PreparedImageRoot, RootApplyWork, SealedImageRoot};
-pub use owed::ExtentBarrier;
-pub use workspace::{NodeWorkspace, WorkspaceBounds};
+pub use owed::{ExtentBarrier, ExtentSync};
+pub use workspace::{NodeWorkspace, WorkspaceBounds, WorkspaceCleanup};
 
 use super::{
     file::{ExtentDownload, VerifiedBlocks},
@@ -207,6 +207,10 @@ struct State {
     workspaces: BTreeMap<[u8; 32], u64>,
     bytes: u64,
     root_extents: usize,
+    // Unlinked names remain charged through the directory barrier. A new
+    // publication at the same name must acquire its own independent charge.
+    deleting_roots: usize,
+    deleting_objects: usize,
     busy: bool,
     quarantined: bool,
     references_reconciled: bool,
@@ -220,11 +224,16 @@ struct Inner {
     limits: NodeExtentLimits,
     state: Mutex<State>,
     idle: Condvar,
+    deletions: workspace::Deletions,
+    disposable: Option<workspace::Disposable>,
+    workspace_released: tokio::sync::watch::Sender<()>,
     serialized: bool,
     // The newest owed generation whose syncs and directory barrier completed.
     settled: std::sync::atomic::AtomicU64,
-    // Serializes settles; taken before the state lock, never inside it.
-    settling: Mutex<()>,
+    // Coordinates one generation at a time. Taken before the inventory
+    // state lock, never inside it or across file I/O.
+    settling: Mutex<owed::Turn>,
+    sync_progress: Condvar,
     _lock: HostFileLock,
 }
 
@@ -238,6 +247,7 @@ impl Inner {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .quarantined = true;
+        self.workspace_released.send_replace(());
     }
 
     fn checked_file(&self, path: &Path, length: u64) -> Result<HostFile, StoreError> {
@@ -318,26 +328,29 @@ impl Drop for Operation {
             state.busy = false;
             drop(state);
             self.inner.idle.notify_all();
+            self.inner.workspace_released.send_replace(());
         }
     }
 }
 
 impl NodeExtentStore {
     fn begin(&self) -> Result<Operation, StoreError> {
-        self.start(false)
+        self.start(false, false)
     }
 
     fn begin_read(&self) -> Result<Operation, StoreError> {
-        self.start(true)
+        self.start(true, false)
     }
 
-    fn start(&self, allow_quarantine: bool) -> Result<Operation, StoreError> {
+    fn start(&self, allow_quarantine: bool, collector: bool) -> Result<Operation, StoreError> {
         let mut state = self.inner.state()?;
         loop {
             if state.quarantined && !allow_quarantine {
                 return Err(StoreError::Quarantined);
             }
-            if !state.busy {
+            if !state.busy
+                && (!collector || (state.deleting_roots == 0 && state.deleting_objects == 0))
+            {
                 break;
             }
             if !self.inner.serialized {
@@ -362,8 +375,8 @@ impl NodeExtentStore {
         let state = self.inner.state()?;
         Ok(NodeExtentUsage {
             bytes: state.bytes,
-            objects: state.objects.len(),
-            roots: state.roots.len(),
+            objects: state.objects.len() + state.deleting_objects,
+            roots: state.roots.len() + state.deleting_roots,
             root_extents: state.root_extents,
             workspace_bytes: state.workspaces.values().sum(),
             workspaces: state.workspaces.len(),

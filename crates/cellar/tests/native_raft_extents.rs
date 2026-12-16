@@ -433,15 +433,20 @@ async fn extent_activation_requires_physical_admission_before_catalog_mutation()
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn node_extent_gc_preserves_closed_groups_and_releases_the_shared_inventory_on_shutdown(
 ) -> Result<()> {
-    exercise(12).await
+    exercise(12, false).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn extent_gc_retries_preserve_exact_committed_callbacks_under_root_pressure() -> Result<()> {
-    exercise(8).await
+    exercise(8, false).await
 }
 
-async fn exercise(max_roots: usize) -> Result<()> {
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn warm_writers_reuse_exact_commits_and_close_before_recovery() -> Result<()> {
+    exercise(32, true).await
+}
+
+async fn exercise(max_roots: usize, reuse: bool) -> Result<()> {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("cellar=debug")
         .with_test_writer()
@@ -462,17 +467,14 @@ async fn exercise(max_roots: usize) -> Result<()> {
         group.provision(root.path(), store.clone(), &domain).await?;
     }
     domain.shutdown().await;
+    let mut options = host(max_roots);
+    options
+        .extents
+        .as_mut()
+        .context("extent options")?
+        .reuse_cell_writers = reuse;
     let node = public_node::node_named(root.path(), app.clone(), "extent-native").await?;
-    let service = start(
-        &node,
-        app.clone(),
-        store.clone(),
-        &groups,
-        2,
-        1,
-        host(max_roots),
-    )
-    .await?;
+    let service = start(&node, app.clone(), store.clone(), &groups, 2, 1, options).await?;
     let result = async {
         let a = groups[0].ready(&service).await?;
         let b = groups[1].ready(&service).await?;
@@ -498,6 +500,16 @@ async fn exercise(max_roots: usize) -> Result<()> {
             ensure!(right.result == (3 * i64::try_from(sequence)?).to_be_bytes());
             retained = Some(right);
         }
+        let metrics = RaftCellsOperator::new(&service).performance();
+        let hits = metrics
+            .operations
+            .iter()
+            .find(|op| op.name == "sql_workspace_reuse")
+            .context("workspace reuse observation")?;
+        ensure!(
+            hits.failed == 0 && (hits.succeeded > 0) == reuse,
+            "unexpected reuse count: {hits:?}"
+        );
         let usage = RaftCellsOperator::new(&service)
             .resource_usage()
             .serving_images

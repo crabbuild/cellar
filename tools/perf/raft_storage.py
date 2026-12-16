@@ -7,6 +7,31 @@ import re
 ROOTS = {'sql': '/mnt/cellar-sql', 'raft': '/mnt/cellar-raft', 'store': '/mnt/cellar-store'}
 
 
+# The extent owner puts only private, disposable command work here. All
+# committed data remains on the inspected disk mounts. The size is a ceiling,
+# charged on use to the existing node memory cgroup, with no extra swap.
+SCRATCH = '/data/node/raft-cells/extent-inventory/disposable'
+SCRATCH_MIB = 1408
+
+
+SCRATCH_OPTIONS = f'rw,nosuid,nodev,noexec,mode=0700,size={SCRATCH_MIB}m'
+
+
+def scratch_arguments():
+    return ['--tmpfs', f'{SCRATCH}:{SCRATCH_OPTIONS}']
+
+
+def capture_scratch(docker, nodes):
+    result = {}
+    for node in nodes:
+        # Check the lock file on the live filesystem, not just the requested
+        # mount. A missing or unused scratch root is a failed experiment.
+        kind, blocks, size = docker('exec', node, 'stat', '-f', '-c', '%T %b %S',
+                                    SCRATCH + '/extents.lock').split()
+        result[node] = {'type': kind, 'bytes': int(blocks) * int(size)}
+    return result
+
+
 def mounts(name):
     if not re.fullmatch(r'cellar-mr14-[a-f0-9]{24}-(?:node[1-5]|store)', name):
         raise ValueError('invalid storage owner')
@@ -61,6 +86,13 @@ def capture(docker, names):
 
 
 def verify(report, nodes):
+    if 'workspace_tmpfs' in report or 'scratch_filesystems' in report:
+        prefix = 'cellar-mr14-' + report['run_id']
+        expected = {f'{prefix}-node{i+1}': {'type': 'tmpfs', 'bytes': SCRATCH_MIB * 1024**2}
+                    for i in range(nodes)}
+        if (report.get('workspace_tmpfs') is not True or 'storage_devices' not in report
+                or report.get('scratch_filesystems') != expected):
+            raise ValueError('disposable workspace filesystems differ from plan')
     if 'storage_devices' not in report and 'storage_mounts' not in report:
         return
     check_devices(report['storage_devices'])

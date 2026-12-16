@@ -28,6 +28,7 @@ pub struct Metrics {
     pub scratch_sync_calls: AtomicUsize,
     pub reject_scratch_sync: AtomicBool,
     pub dir_sync_calls: AtomicUsize,
+    pub before_file_sync: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub before_dir_sync: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub active_handles: AtomicUsize,
     pub fail_append: AtomicBool,
@@ -211,6 +212,10 @@ impl HostFileIo for File {
         if !self.scratch {
             let kind = if self.root_metadata { 'r' } else { 'e' };
             self.metrics.sync_log.lock().unwrap().push(kind);
+        }
+        let hook = self.metrics.before_file_sync.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
         }
         let countdown = self.metrics.fail_file_sync_countdown.fetch_update(
             Ordering::AcqRel,

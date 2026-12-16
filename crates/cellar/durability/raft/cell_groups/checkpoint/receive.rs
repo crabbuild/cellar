@@ -28,6 +28,10 @@ const PAGE_BATCH_ADMISSION: usize = PAGE_BATCH_BYTES
     + super::super::page_store::DIRECTORY_BATCH_BYTES;
 
 pub(super) trait Target {
+    // Archive verification owns a private closure until finish. Installation
+    // into a live engine retains its immediate staging contract.
+    const DEFER_IMAGES: bool = false;
+
     fn storage(&self) -> &Arc<std::sync::Mutex<super::super::apply::Storage>>;
 
     fn route(&self) -> &cellar_logic::cell_group::GroupRoute;
@@ -605,7 +609,11 @@ impl<T: Target> State<T> {
                 else {
                     return Err(invalid("receiver image representation"));
                 };
-                pending.view = Some(images.stage_transient_root(manifest)?);
+                pending.view = Some(if T::DEFER_IMAGES {
+                    images.stage_deferred_transient_root(manifest)?
+                } else {
+                    images.stage_transient_root(manifest)?
+                });
             }
             (Kind::Extent(_, _, id), Data::Bytes(bytes)) => {
                 let pin = {
@@ -621,15 +629,22 @@ impl<T: Target> State<T> {
                     else {
                         return Err(invalid("receiver image representation"));
                     };
-                    images.put_extent_bytes(id, &bytes)?;
+                    if T::DEFER_IMAGES {
+                        images.put_deferred_extent_bytes(id, &bytes)?;
+                    } else {
+                        images.put_extent_bytes(id, &bytes)?;
+                    }
                     drop(bytes);
                     pending.next_extent += 1;
                     if pending.next_extent == view.manifest().geometry().extent_count() {
                         self.seal_buffer.resize(EXTENT_BYTES as usize, 0);
-                        Some(CellImagePin::Extents(Arc::new(images.seal_image_root(
-                            view.manifest().clone(),
-                            &mut self.seal_buffer,
-                        )?)))
+                        let manifest = view.manifest().clone();
+                        let sealed = if T::DEFER_IMAGES {
+                            images.recheck_image_root(manifest, &mut self.seal_buffer)?
+                        } else {
+                            images.seal_image_root(manifest, &mut self.seal_buffer)?
+                        };
+                        Some(CellImagePin::Extents(Arc::new(sealed)))
                     } else {
                         None
                     }
@@ -733,6 +748,12 @@ impl<T: Target> State<T> {
                 .storage()
                 .lock()
                 .map_err(|_| invalid("receiver storage"))?;
+            if T::DEFER_IMAGES {
+                if let super::super::CellGroupApplyImages::Extents { images, .. } = &storage.images
+                {
+                    images.barrier()?.settle()?;
+                }
+            }
             let tree = ManifestTree::new(
                 header.root.route().clone(),
                 ManifestLimits {

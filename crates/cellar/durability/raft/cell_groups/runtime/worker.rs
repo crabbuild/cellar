@@ -811,6 +811,30 @@ impl Worker {
                 return;
             };
             request.inbound = Some(permit);
+            // AtLeast reads need only a verified applied version. Register
+            // them with the bounded read owner without waiting for unrelated
+            // Ready I/O. Selection still checks the exact version, history,
+            // application fences and deadline on every turn. Keep ordered
+            // work, park transitions and quorum reads on their normal path.
+            if group.deferred.is_empty()
+                && group.park_write.is_none()
+                && !group.owner.park_fenced()
+                && matches!(&request.command, Command::Read(read)
+                    if matches!(&read.kind, reads::ReadKind::Cell(_, CellReadConsistency::AtLeast(_))))
+            {
+                let now = match self.domain.mono_ms() {
+                    Ok(now) => now,
+                    Err(_) => {
+                        reply(request, Err(RuntimeError::Closed));
+                        return;
+                    }
+                };
+                if let Command::Read(read) = request.command {
+                    self.cell_reads
+                        .start(history, &mut group.owner, *read, request.reply, now);
+                    return;
+                }
+            }
             group.push_deferred(request, &self.log);
         }
         group.wake(history, &mut self.order);
@@ -1357,24 +1381,40 @@ impl Worker {
         &mut self,
         history: GroupHistory,
         kind: SettleKind,
-        barriers: RootBarriers,
+        mut barriers: RootBarriers,
     ) -> Result<(), RuntimeError> {
         if !self.settling.insert(history) {
             return Err(RuntimeError::Protocol("duplicate root settlement".into()));
         }
-        let task = self
-            .domain
-            .blocking(move || barriers.settle())
-            .map_err(|_| RuntimeError::Closed)?;
+        // At most one extra blocking task per runtime worker. Concurrent
+        // groups already overlap their own barriers. Dispatch both before
+        // awaiting either, and always join admitted work even on failure.
+        let pages = if self.settling.len() == 1 {
+            barriers.split_pending_pages()
+        } else {
+            None
+        };
+        let launch = |part: RootBarriers| {
+            let performance = self.log.performance();
+            let task = self
+                .domain
+                .blocking(move || part.settle_observed(Some(&performance)));
+            async move {
+                let task = task.map_err(|_| RuntimeError::Closed)?;
+                task.await
+                    .map_err(|error| {
+                        RuntimeError::Invalid(format!("deferred apply sync: {error:?}"))
+                    })?
+                    .map_err(|error| RuntimeError::Invalid(format!("deferred apply sync: {error}")))
+            }
+        };
+        let primary = launch(barriers);
+        let secondary = pages.map(launch);
         self.settles.push(Box::pin(async move {
-            let result = match task.await {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(error)) => Err(RuntimeError::Invalid(format!(
-                    "deferred apply sync: {error}"
-                ))),
-                Err(error) => Err(RuntimeError::Invalid(format!(
-                    "deferred apply sync: {error:?}"
-                ))),
+            let result = primary.await;
+            let result = match secondary {
+                Some(pages) => result.and(pages.await),
+                None => result,
             };
             (history, kind, result)
         }));

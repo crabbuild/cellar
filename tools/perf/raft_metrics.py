@@ -199,16 +199,36 @@ ROOT_SETTLE_COUNTERS = RETAINED_COUNTERS[:WRITER_COUNTER_OFFSET] + (
     'sql_invocation_writer_parks',
     'sql_invocation_writer_resumes',
 ) + RETAINED_COUNTERS[WRITER_COUNTER_OFFSET:]
-OPERATIONS = ROOT_SETTLE_OPERATIONS + ('object_list', 'object_delete')
+OBJECT_OPERATIONS = ROOT_SETTLE_OPERATIONS + ('object_list', 'object_delete')
+PREPARATION_OPERATIONS = OBJECT_OPERATIONS + (
+    'sql_credit_wait',
+    'cell_command_authority',
+    'sql_private_open',
+    'sql_writer_wait',
+    'sql_capture_growth',
+)
+WORKSPACE_OPERATIONS = PREPARATION_OPERATIONS + (
+    'sql_workspace_lane',
+    'sql_workspace_capacity',
+    'sql_workspace_allocate',
+    'sql_executor_open',
+    'sql_workspace_reuse',
+    'sql_writer_cleanup',
+)
+CLEANUP_OPERATIONS = WORKSPACE_OPERATIONS + ('sql_cleanup_queue', 'sql_cleanup_physical')
+PHYSICAL_CLEANUP_OPERATIONS = CLEANUP_OPERATIONS + ('sql_cleanup_preview_retire', 'sql_cleanup_log_release', 'sql_cleanup_remove', 'sql_cleanup_sync_wait', 'sql_cleanup_sync')
+ROOT_SYNC_OPERATIONS = PHYSICAL_CLEANUP_OPERATIONS + ('cell_root_image_sync', 'cell_root_page_sync')
+OPERATIONS = ROOT_SYNC_OPERATIONS + ('cell_root_image_file_sync', 'cell_root_image_directory_sync')
 REQUEST_COUNTERS = ROOT_SETTLE_COUNTERS + (
     'object_head_requests', 'object_not_found', 'object_precondition_failures', 'object_list_entries',
 )
 OBJECT_FAMILIES = ('catalog', 'directory', 'registry', 'checkpoint', 'tail', 'payload', 'other')
 OBJECT_SUBSETS = ('object_confirmation_reads', 'object_verification_reads', 'object_collection_reads',
                   'object_restore_reads', 'object_background_starts', 'object_foreground_starts')
-COUNTERS = REQUEST_COUNTERS + tuple(
+OBJECT_COUNTERS = REQUEST_COUNTERS + tuple(
     f'object_{family}_{verb}' for family in OBJECT_FAMILIES for verb in ('reads', 'writes')
 ) + OBJECT_SUBSETS
+COUNTERS = OBJECT_COUNTERS + ('sql_opening_full', 'sql_opening_expired')
 RECOVERY_COUNTERS = COUNTERS[:COUNTERS.index('cell_command_rpc_attempts')]
 # The main-line archive used these routing counters before the recovery block.
 MAIN_ROUTING_COUNTERS = (
@@ -274,7 +294,13 @@ SCHEMAS = ((LEGACY_OPERATIONS, LEGACY_COUNTERS, LEGACY_BOUNDS),
            (APPLY_PHASE_OPERATIONS, RETAINED_COUNTERS, BOUNDS),
            (APPLY_PHASE_OPERATIONS, ROOT_SETTLE_COUNTERS, BOUNDS),
            (ROOT_SETTLE_OPERATIONS, ROOT_SETTLE_COUNTERS, BOUNDS),
-           (OPERATIONS, REQUEST_COUNTERS, BOUNDS),
+           (OBJECT_OPERATIONS, REQUEST_COUNTERS, BOUNDS),
+           (OBJECT_OPERATIONS, OBJECT_COUNTERS, BOUNDS),
+           (PREPARATION_OPERATIONS, OBJECT_COUNTERS, BOUNDS),
+           (WORKSPACE_OPERATIONS, COUNTERS, BOUNDS),
+           (CLEANUP_OPERATIONS, COUNTERS, BOUNDS),
+           (PHYSICAL_CLEANUP_OPERATIONS, COUNTERS, BOUNDS),
+           (ROOT_SYNC_OPERATIONS, COUNTERS, BOUNDS),
            (OPERATIONS, COUNTERS, BOUNDS))
 FIELDS = ('started', 'succeeded', 'failed', 'abandoned', 'timing_unavailable', 'count', 'sum_us')
 

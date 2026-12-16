@@ -7,6 +7,8 @@ use super::*;
 use std::task::{Context, Poll, Waker};
 
 struct CommandStart {
+    forecast: Option<SettlementForecast>,
+    growth: Option<admission::CaptureCharge>,
     stage: Capture,
     authority: Option<CellExecutionAuthority>,
     activation: Option<RpcActivation>,
@@ -33,7 +35,9 @@ impl Starting {
         }
         match self {
             Self::Command(command) => {
-                if command.stage.mode.expired(now) {
+                // The opening rechecks live pressure. Only the actual caller
+                // deadline is a storage deadline during a capacity wait.
+                if command.stage.mode.entered().expired(now) {
                     return Err(crate::raft::execution::authority_failure(
                         RuntimeError::DeadlineExceeded,
                     ));
@@ -92,14 +96,20 @@ pub(super) struct Opening {
     starting: Starting,
     reply: oneshot::Sender<SqlReply>,
     timer: crate::raft::performance::Timer,
+    opening_timer: crate::raft::performance::Timer,
     waker: Waker,
     _slot: super::cleanup::Reservation,
 }
 
 impl Opening {
+    pub(super) fn waiting_for_capacity(&self) -> bool {
+        self.task.waiting_for_capacity()
+    }
+
     pub(super) fn close(mut self, closure: rpc::Closure) -> Result<(), ExecutionError> {
         let joined = self.task.close(&self.waker);
         let retired = self.starting.close_activation();
+        self.opening_timer.finish(false);
         self.timer.finish(false);
         closure.complete(self.reply);
         joined.and(retired)
@@ -164,6 +174,8 @@ impl Cells {
                         None
                     };
                     let Stage {
+                        forecast,
+                        growth,
                         options,
                         authority,
                         attempt,
@@ -183,6 +195,8 @@ impl Cells {
                     Ok(Start::Opening(Box::new((
                         options,
                         Starting::Command(Box::new(CommandStart {
+                            forecast,
+                            growth,
                             stage: capture,
                             authority: Some(authority),
                             activation,
@@ -231,18 +245,80 @@ impl Cells {
         })();
         match start {
             Ok(Start::Opening(starting)) => {
-                let (options, starting) = *starting;
-                let task = SqlOpening::new(&options, &cell, domain, self.workspace_lane.clone());
-                let task = match &starting {
+                let (options, mut starting) = *starting;
+                if let (Starting::Command(command), CellSqlOptions::Extents(root)) =
+                    (&starting, &options)
+                {
+                    if command.growth.is_some()
+                        && self.warm.as_ref().is_some_and(|writer| {
+                            command.authority.as_ref().is_some_and(|authority| {
+                                writer.matches(
+                                    authority,
+                                    &root.images,
+                                    root.application_digest,
+                                    &root.sqlite_vfs,
+                                )
+                            })
+                        })
+                    {
+                        let Starting::Command(command) = starting else {
+                            unreachable!()
+                        };
+                        let mut command = *command;
+                        let reuse = self
+                            .performance
+                            .timer(crate::raft::performance::Operation::SqlWorkspaceReuse);
+                        let opened = (|| {
+                            let charge = command.growth.take().ok_or_else(unavailable)?;
+                            let growth = self
+                                .performance
+                                .timer(crate::raft::performance::Operation::SqlCaptureGrowth);
+                            let result = Bytes::grow_capture(&mut command.stage.bytes, charge);
+                            growth.finish(result.is_ok());
+                            result?;
+                            let authority = command.authority.take().ok_or_else(unavailable)?;
+                            self.warm.take().ok_or_else(unavailable)?.resume(authority)
+                        })();
+                        reuse.finish(opened.is_ok());
+                        let success = match opened {
+                            Ok(executor) => self.capture_stage(
+                                cell,
+                                command.stage,
+                                reply,
+                                executor,
+                                domain,
+                                now,
+                            ),
+                            Err(error) => {
+                                let _ =
+                                    reply.send(Ok(CellSqlOutcome::FailedBeforeCheckpoint(error)));
+                                false
+                            }
+                        };
+                        timer.finish(success);
+                        return;
+                    }
+                }
+                let task = SqlOpening::new(&options, &cell, domain, self.workspace_lane.clone())
+                    .observed(self.performance.clone());
+                let task = match &mut starting {
                     Starting::Command(command) => match command.stage.mode {
-                        CellSqlStageMode::InvokeBefore(deadline) => {
-                            task.wait_for_capacity_before(deadline)
-                        }
+                        CellSqlStageMode::InvokeWithSettlement { deadline, .. } => task
+                            .growing_wal(command.growth.is_some())
+                            .with_forecast(command.forecast.take())
+                            .wait_for_capacity_before(deadline)
+                            .reserve_completion_time(now, deadline),
+                        CellSqlStageMode::InvokeBefore(deadline) => task
+                            .growing_wal(command.growth.is_some())
+                            .wait_for_capacity_before(deadline),
                         _ => task,
                     },
                     Starting::Enrollment(_) => task,
                 };
                 self.opening.push_back(Opening {
+                    opening_timer: self
+                        .performance
+                        .timer(crate::raft::performance::Operation::SqlPrivateOpen),
                     task,
                     cell,
                     starting,
@@ -333,17 +409,36 @@ impl Cells {
                 frame
                     .task
                     .poll_with(&mut cx, admission, |root| match &mut frame.starting {
-                        Starting::Command(command) => command
-                            .stage
-                            .options
-                            .clone()
-                            .open(
-                                root,
-                                command.authority.take().ok_or_else(unavailable)?,
-                                self.root_apply_limits,
-                            )
-                            .map(Box::new)
-                            .map(Opened::Command),
+                        Starting::Command(command) => {
+                            // The physical lane has prepared its separately charged
+                            // workspace. Refuse without entering application code
+                            // if either byte bank cannot fund the entire capture.
+                            let reusable = command.growth.is_some() && self.reuse_cell_writers;
+                            if let Some(charge) = command.growth.take() {
+                                let timer = self
+                                    .performance
+                                    .timer(crate::raft::performance::Operation::SqlCaptureGrowth);
+                                let result = Bytes::grow_capture(&mut command.stage.bytes, charge);
+                                timer.finish(result.is_ok());
+                                result?;
+                            }
+                            command
+                                .stage
+                                .options
+                                .clone()
+                                .open(
+                                    root,
+                                    command.authority.take().ok_or_else(unavailable)?,
+                                    self.root_apply_limits,
+                                )
+                                .map(|mut executor| {
+                                    if reusable {
+                                        executor.allow_reuse();
+                                    }
+                                    Box::new(executor)
+                                })
+                                .map(Opened::Command)
+                        }
                         Starting::Enrollment(enrollment) => enrollment
                             .options
                             .clone()
@@ -366,6 +461,7 @@ impl Cells {
                 }
                 Poll::Ready(result) => result,
             };
+            frame.opening_timer.finish(opened.is_ok());
             if matches!(frame.starting, Starting::Command(_))
                 && matches!(
                     opened,
@@ -377,8 +473,18 @@ impl Cells {
             }
             let success = match opened {
                 Err(error) => {
+                    let command = matches!(&frame.starting, Starting::Command(command)
+                        if command.activation.is_none() && matches!(&command.stage.callback,
+                            Callback::Registered { admission: CommandAdmission::Public, commits: None, .. }));
                     let retired = frame.starting.close_activation();
-                    let _ = frame.reply.send(retired.and(Err(error)));
+                    // The worker joined workspace cleanup, and no callback or
+                    // proposal entered. A lost delivery still remains uncertain.
+                    let result = if command {
+                        Ok(CellSqlOutcome::FailedBeforeCheckpoint(error))
+                    } else {
+                        Err(error)
+                    };
+                    let _ = frame.reply.send(retired.and(result));
                     false
                 }
                 Ok(Opened::Command(executor)) => {

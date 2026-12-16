@@ -227,7 +227,9 @@ pub(super) fn replay(
             None
         };
         root = owner
-            .prepare_entry(&root, entry, Some((&conf, &membership)), true)
+            .replay_entry(|storage| {
+                storage.prepare_entry(&root, entry, Some((&conf, &membership)), true)
+            })
             .map_err(CellGroupArchiveError::Replay)?;
         if root.pinned_images() > limits.max_cells as usize {
             return Err(CellGroupArchiveError::Limit);
@@ -253,6 +255,10 @@ pub(super) fn replay(
         // admission instead of traversing/sealing the same closure again.
         root
     } else {
+        // No replayed root can escape before the entire prefix is durable.
+        root.barriers
+            .settle()
+            .map_err(CellGroupCheckpointError::from)?;
         // Recheck every final physical image and page after replay, including
         // cached results. Replayed bytes need their own complete preparation.
         let Storage {

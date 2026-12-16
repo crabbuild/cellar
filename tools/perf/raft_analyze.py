@@ -5,14 +5,40 @@
 import argparse
 import json
 from pathlib import Path
-from raft_run import decode_json, input_digest, read_json, require, summarize_ledger, traffic_objectives, validate_profile
+from raft_run import verify_workspace_settings, check_archive_elapsed, decode_json, input_digest, read_json, require, summarize_ledger, traffic_objectives, validate_profile
 from raft_workload import reconcile
 from raft_metrics import phases, periodic
 from raft_faults import fault_evidence, validate_scenario
 from workload_recovery import recovery_evidence
 from raft_kernel import analyze as analyze_kernel
-from raft_topology import local_placement, members, verify_topology, verify_resources, verify_populations, verify_traffic, verify_reply
+from raft_topology import local_placement, members, verify_topology, verify_resources, verify_populations, verify_traffic, verify_reply, cgroup_matches
 from raft_groups import profile_layout
+
+
+def audit_recovery(root):
+    """Check the post-failure evidence independently of the qualification verdict."""
+    root = Path(root)
+    report = read_json(root / 'report.json')
+    profile = validate_profile(report['profile'])
+    require(report['profile_sha256'] == input_digest(profile) and report.get('reconciliation_phase')
+            and report['completed'] is False and report['traffic_objectives_met'] is False,
+            'expected a failed diagnostic run')
+    layout = profile_layout(profile)
+    recovery, resolutions = recovery_evidence(root, report)
+    require(recovery == report.get('recovery') and resolutions, 'diagnostic receipts differ')
+    history = reconcile(root / 'operations.jsonl', resolutions=resolutions)
+    reads = read_json(root / 'recovery-reads.json')
+    require(len(resolutions) == report['replayed_commands'] == history['recovered_commands']
+            == len(reads) == report['recovery_reads'], 'incomplete receipt audit')
+    for result, read in zip(resolutions, reads):
+        cell, expected, reply = result['cell'], result['response'], read['response']
+        verify_reply(reply, cell, layout)
+        require(cell == read['cell'] and reply['served_by'] == layout.members(cell, profile['topology']['nodes'])[1]
+                and reply['state'] == expected['state'] and reply['index'] >= expected['index']
+                and all(reply[k] == expected[k] for k in ('cell', 'group', 'group_incarnation', 'incarnation')),
+                'post-recovery read differs from receipt')
+    return {'traffic_objectives_met': False, 'confirmed_receipts': len(resolutions),
+            'verified_follower_reads': len(reads)}
 
 
 def analyze(root):
@@ -20,6 +46,8 @@ def analyze(root):
     report = read_json(root / 'report.json')
     require(report.get('completed') is True and report.get('reconciled') is True, 'unfinished run')
     profile = validate_profile(report['profile'])
+    for field in ('initial_archive_seconds', 'final_archive_seconds'):
+        check_archive_elapsed(profile, report.get(field))
     validate_scenario(report['scenario'], report['fault_profile'], profile)
     require(report['profile_sha256'] == input_digest(profile), 'changed workload profile')
     node_count = profile['topology']['nodes']
@@ -34,11 +62,13 @@ def analyze(root):
     performance = phases(raw_phases, bool(profile['timing']['warmup_seconds']), node_count)
     for phase in raw_phases.values():
         for rows in phase.values():
+            verify_workspace_settings(rows, report)
             verify_populations(rows, planned, profile)
     require(performance == report.get('performance'), 'performance differs from raw owner samples')
     def observations(stream):
         for line in stream:
             rows = decode_json(line)
+            verify_workspace_settings(rows, report)
             verify_populations(rows, planned, profile)
             yield rows
     with (root / 'node-samples.jsonl').open() as stream:
@@ -76,7 +106,7 @@ def analyze(root):
         require(code == 200 and archive['cell'] == cell and archive['archived'] >= history['final'][cell]['index'], 'archive does not cover last acknowledgement')
     require(len(report['cgroups']) == node_count and {row['node'] for row in report['cgroups']} == {f"{report['prefix']}-node{n}" for n in range(1, node_count + 1)}, 'missing physical resource evidence')
     for row in report['cgroups']:
-        require(row['cpu_max'] == '100000 100000' and row['memory_max'] == 3 * 1024**3 and row['swap_max'] == 0, 'physical cgroup differs')
+        require(cgroup_matches(row, profile['resources']), 'physical cgroup differs')
     fault = fault_evidence(root, report, summarize_ledger, decode_json)
     require(fault == report['fault_result'], 'fault result differs from raw observations')
     if report.get('log_reclamation_observed'):
@@ -97,4 +127,6 @@ def analyze(root):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('run_directory', type=Path)
-    print(json.dumps(analyze(parser.parse_args().run_directory), indent=2))
+    parser.add_argument('--recovery-only', action='store_true', help='verify a failed diagnostic receipt audit')
+    args = parser.parse_args()
+    print(json.dumps((audit_recovery if args.recovery_only else analyze)(args.run_directory), indent=2))

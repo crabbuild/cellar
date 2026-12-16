@@ -705,7 +705,7 @@ async fn one_returned_node_item_grants_one_retry_and_is_redeemed_once() -> anyho
         assert_eq!(f.admission.usage()?, (0, 32, 1));
         let admitted = f
             .admission
-            .reserve_retry(&cell_b, group, 32, Some(credit))
+            .reserve_retry(&cell_b, group, 32, 32, Some(credit))
             .map_err(|failure| failure.error)?;
         assert_eq!(f.admission.usage()?, (1, 32, 1));
         assert!(second.as_mut().now_or_never().is_none());
@@ -739,11 +739,122 @@ async fn retry_credit_cannot_bypass_group_retirement_or_change_size() -> anyhow:
         let bytes = if retired { 32 } else { 33 };
         let failure = f
             .admission
-            .reserve_retry(&local, group, bytes, Some(credit))
+            .reserve_retry(&local, group, bytes, bytes, Some(credit))
             .err()
             .expect("refused");
         assert!(failure.wait.is_none());
         assert_eq!(f.admission.usage()?, (0, 0, 0));
     }
+    f.close().await
+}
+
+#[tokio::test]
+async fn equal_size_claims_queue_in_order_and_cancel_without_losing_credit() -> anyhow::Result<()> {
+    let f = Fixture::new(1, 1).await?;
+    let group = group(6)?;
+    for cancel in [false, true] {
+        let holder = f.admission.reserve(&cell(group, "a")?, group, 32)?;
+        let first = refused(&f, &cell(group, "b")?, group, 32)
+            .wait
+            .expect("node wait");
+        let next = refused(&f, &cell(group, "c")?, group, 32)
+            .wait
+            .expect("node wait");
+        let mut first = Box::pin(first.retry(true));
+        let mut next = Box::pin(next.retry(true));
+        assert!(first.as_mut().now_or_never().is_none());
+        assert!(next.as_mut().now_or_never().is_none());
+        drop(holder);
+        assert!(next.as_mut().now_or_never().is_none());
+        if !cancel {
+            let credit = first.as_mut().now_or_never().flatten().expect("first turn");
+            assert!(next.as_mut().now_or_never().is_none());
+            drop(credit);
+        }
+        drop(first);
+        let credit = next.as_mut().now_or_never().flatten().expect("next turn");
+        assert_eq!(f.admission.usage()?, (0, 32, 1));
+        drop(credit);
+    }
+    f.close().await
+}
+
+#[tokio::test]
+async fn known_group_pressure_waits_for_capture_headroom_before_queueing() -> anyhow::Result<()> {
+    use futures_util::FutureExt;
+    let f = Fixture::new(4, 3).await?;
+    let group = group(6)?;
+    let local = cell(group, "a")?;
+    let held = f.admission.reserve_read(group, 16)?;
+    let failure = f
+        .admission
+        .reserve_retry(&local, group, 8, 56, None)
+        .err()
+        .expect("capture pressure");
+    let wait = failure.wait.expect("can fit after release");
+    assert!(wait.released().now_or_never().is_none());
+    assert_eq!(f.admission.usage()?, (0, 16, 1));
+    drop(held);
+    assert!(wait.released().now_or_never().is_some());
+    let staged = f
+        .admission
+        .reserve_retry(&local, group, 8, 56, None)
+        .map_err(|failure| failure.error)?;
+    assert_eq!(f.admission.usage()?, (1, 8, 1));
+    drop(staged);
+    f.close().await
+}
+
+#[tokio::test]
+async fn capture_growth_charges_both_banks_or_refunds_the_node() -> anyhow::Result<()> {
+    let f = Fixture::new(4, 3).await?;
+    let group = group(6)?;
+    let charge = CaptureCharge {
+        queued: 8,
+        full: 56,
+    };
+    let (lease, mut bytes) = f
+        .admission
+        .reserve(&cell(group, "a")?, group, charge.queued)?;
+    let held = f.admission.reserve_read(group, 16)?;
+    assert!(matches!(
+        Bytes::grow_capture(&mut bytes, charge),
+        Err(ExecutionError::Refused(CommandFailure::Overloaded))
+    ));
+    assert_eq!(f.admission.usage()?, (1, 24, 2));
+    drop(held);
+    let shared = bytes.clone();
+    assert!(matches!(
+        Bytes::grow_capture(&mut bytes, charge),
+        Err(ExecutionError::Invalid(_))
+    ));
+    drop(shared);
+    Bytes::grow_capture(&mut bytes, charge)?;
+    assert_eq!(f.admission.usage()?, (1, 56, 1));
+    assert!(f.admission.reserve_read(group, 9).is_err());
+    Bytes::shrink(&mut bytes, 4)?;
+    assert_eq!(f.admission.usage()?, (1, 4, 1));
+    drop((lease, bytes));
+    f.close().await
+}
+
+#[tokio::test]
+async fn capture_growth_cannot_overdraw_the_node_or_leak_on_cancellation() -> anyhow::Result<()> {
+    let f = Fixture::new(4, 3).await?;
+    let local = group(6)?;
+    let held = f.admission.reserve_read(group(7)?, 64)?;
+    let other = f.admission.reserve_read(group(8)?, 16)?;
+    let (lease, mut bytes) = f.admission.reserve(&cell(local, "a")?, local, 8)?;
+    let charge = CaptureCharge {
+        queued: 8,
+        full: 56,
+    };
+    assert!(matches!(
+        Bytes::grow_capture(&mut bytes, charge),
+        Err(ExecutionError::Refused(CommandFailure::Overloaded))
+    ));
+    assert_eq!(f.admission.usage()?, (1, 88, 3));
+    drop((lease, bytes, held, other));
+    assert_eq!(f.admission.usage()?, (0, 0, 0));
     f.close().await
 }

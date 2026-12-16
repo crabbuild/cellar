@@ -3,13 +3,15 @@
 import unittest
 from decimal import Decimal
 
-from raft_metrics import COUNTERS, REQUEST_COUNTERS, delta
+from raft_metrics import COUNTERS, OBJECT_OPERATIONS, OPERATIONS, REQUEST_COUNTERS, delta
 from raft_object_cost import requests
 from test_raft_metrics import observation
 
 
 def window(counters=COUNTERS):
-    before, after = observation(counters=counters), observation(counters=counters, stamp=1_000_001)
+    operations = OBJECT_OPERATIONS if counters == REQUEST_COUNTERS else OPERATIONS
+    before = observation(operations=operations, counters=counters)
+    after = observation(operations=operations, counters=counters, stamp=1_000_001)
     for row in after['operations']:
         row['started'] = str({'object_get': 10, 'object_put_update': 2, 'object_list': 1,
                              'object_delete': 5}.get(row['name'], 0))

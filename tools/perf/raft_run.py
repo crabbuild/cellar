@@ -30,7 +30,7 @@ from raft_probe_http import ProbeHTTP
 import raft_log_files
 import raft_storage
 from raft_history import indexes, record_offer
-from raft_topology import check_arrivals, local_placement, members, verify_topology, verify_resources, verify_populations, verify_traffic, vm_requirements
+from raft_topology import check_arrivals, local_placement, members, verify_topology, verify_resources, verify_populations, verify_traffic, vm_requirements, node_flags, cgroup_matches
 from run import create_bucket
 from raft_groups import profile_layout, MAX_OCCUPANCY
 
@@ -59,10 +59,84 @@ def read_json(path):
     return decode_json(Path(path).read_text())
 
 
+def verify_workspace_settings(rows, report):
+    if not any(key in report for key in ('workspace_slots', 'reuse_cell_writers', 'workspace_limit')):
+        return
+    slots, reuse = report.get('workspace_slots'), report.get('reuse_cell_writers')
+    require(type(slots) is int and 1 <= slots <= 16 and type(reuse) is bool, 'invalid workspace settings')
+    for row in rows:
+        resource = row['sample']['resources']
+        if 'workspace_limit' in report:
+            actual = (resource.get('serving_images', {}).get('extents') or {}).get('max_workspaces')
+            limit = report['workspace_limit']
+            require(type(limit) is int and 1 <= limit <= 256 and type(actual) is int and actual == limit,
+                    'workspace concurrency differs from serving inventory')
+        require(type(resource.get('workspace_slots')) is int and resource['workspace_slots'] == slots
+                and resource.get('reuse_cell_writers') is reuse, 'workspace settings differ from node')
+
+
+def check_replica(cell, node, expected, code, reply):
+    # Never include tokens, user state or untrusted error text in a report.
+    scope = f'replica cell={cell} voter={node}'
+    if code != 200:
+        message = str(reply.get('error', '')) if isinstance(reply, dict) else ''
+        kind = next((key for key in ('Deadline', 'Timeout', 'Overloaded', 'Unavailable', 'NotReady', 'Closed')
+                     if key in message), 'unclassified')
+        raise ValueError(f'{scope} HTTP {code} ({kind})')
+    require(reply.get('served_by') == node, f'{scope} wrong serving voter')
+    require(reply.get('state') == expected['state'], f'{scope} state mismatch')
+    index = reply.get('index')
+    require(type(index) is int and index >= expected['index'], f'{scope} behind required index {expected["index"]}')
+
+
+def drain_archive(profile, phase, layout, state, probe, progress):
+    """Poll the largest acknowledgement in each group, then audit every cell."""
+    began = time.monotonic()
+    require(len(state) == layout.total, 'incomplete archive targets')
+    targets = {}
+    for cell in range(layout.total):
+        ordinal = layout.group(cell)['ordinal']
+        targets[ordinal] = max(targets.get(ordinal, (-1, -1)), (state[cell]['index'], cell))
+
+    def covered(cell, response):
+        code, item = response
+        expected = layout.group(cell)
+        return (code == 200 and item.get('cell') == cell and item.get('group') == expected['group']
+                and item.get('group_incarnation') == expected['incarnation']
+                and type(item.get('archived')) is int and item['archived'] >= state[cell]['index'])
+
+    while True:
+        groups = []
+        for ordinal, (target, cell) in sorted(targets.items()):
+            code, item = response = probe(cell)
+            row = {'ordinal': ordinal, 'cell': cell, 'target': target, 'code': code, 'covered': covered(cell, response)}
+            if code == 200:
+                row.update({key: item.get(key) for key in ('committed', 'applied', 'archived', 'role')})
+                archive = item.get('archive') or {}
+                row.update(attempts=archive.get('attempts'), stopped=archive.get('stopped'),
+                           failed=archive.get('error') is not None)
+            groups.append(row)
+        elapsed = time.monotonic() - began
+        print(json.dumps({'phase': phase, 'seconds': elapsed, 'groups': groups}), file=progress, flush=True)
+        check_archive_elapsed(profile, elapsed)
+        if all(row['covered'] for row in groups):
+            observations = [probe(cell) for cell in range(layout.total)]
+            elapsed = time.monotonic() - began
+            check_archive_elapsed(profile, elapsed)
+            if all(covered(cell, response) for cell, response in enumerate(observations)):
+                return observations, elapsed
+        time.sleep(.5)
+
+
+def check_archive_elapsed(profile, elapsed):
+    require(type(elapsed) in (int, float) and 0 <= elapsed <= profile['slo']['max_archive_lag_seconds'],
+            'archive drain exceeded declared SLO or lacks timing evidence')
+
+
 def validate_profile(profile):
     required = {'topology', 'cells', 'database_bytes', 'write_bytes', 'read_fraction', 'read_consistency',
                 'skew', 'arrival', 'timing', 'durability', 'resources', 'tick_ms', 'seed', 'slo', 'qualification'}
-    require(required <= set(profile) <= required | {'payload_pattern', 'image_mode', 'cell_schedule', 'max_payload_bytes', 'sustained'}, 'missing or unknown workload fields')
+    require(required <= set(profile) <= required | {'payload_pattern', 'image_mode', 'cell_schedule', 'max_payload_bytes', 'sustained', 'sql_workers'}, 'missing or unknown workload fields')
     require(profile.get('image_mode', 'extents') in ('extents', 'materialized'), 'invalid image mode')
     require(profile.get('payload_pattern', 'repeated') in ('repeated', 'random_ascii'), 'invalid payload pattern')
     def integer(value, minimum, maximum, name):
@@ -107,8 +181,13 @@ def validate_profile(profile):
     require(profile['timing']['request_timeout_ms'] == 5000, 'native workload timeout is 5000ms')
     require(profile['timing']['retry_window_ms'] > profile['timing']['request_timeout_ms'], 'retry deadline must cover request timeout')
     fields(profile['resources'], 'node_cpus node_memory_bytes node_swap_bytes store_cpus store_memory_bytes', 'resources')
-    require(profile['resources'] == {'node_cpus': 1, 'node_memory_bytes': 3 * 1024**3, 'node_swap_bytes': 0,
-                                    'store_cpus': 2, 'store_memory_bytes': 4 * 1024**3}, 'unsupported local resource profile')
+    resources = profile['resources']
+    require(all(type(v) is int for v in resources.values())
+            and (resources['node_cpus'], resources['node_memory_bytes']) in ((1, 3 * 1024**3), (2, 4 * 1024**3))
+            and resources['store_cpus'] == 2 and resources['store_memory_bytes'] == 4 * 1024**3
+            and resources['node_swap_bytes'] == 0, 'unsupported local resource profile')
+    if 'sql_workers' in profile:
+        integer(profile['sql_workers'], 1, 16, 'SQL workers')
     integer(profile['tick_ms'], 1, 60000, 'tick interval')
     integer(profile['seed'], 0, 2**32-1, 'seed')
     fields(profile['slo'], 'p99_ms max_error_fraction min_completed_per_second max_archive_lag_seconds max_recovery_seconds memory_headroom_fraction', 'SLO')
@@ -322,8 +401,17 @@ def traffic_objectives(summary, profile, distribution):
         if profile.get('sustained'):
             minutes = distribution['completions_per_minute']
             if (len(minutes) != 30 or min(minutes) < 60 * slo['min_completed_per_second']
-                    or summary['counts'].get('ambiguous', 0)):
+                    or any(summary['counts'].get(key, 0) for key in ('ambiguous', 'rejected', 'failed', 'timed_out'))):
                 return False
+            for op, p50, p99 in [('query', 10, 50), ('command', 30, 150)]:
+                stats = distribution['by_operation'][op]
+                buckets = stats['per_minute_by_planned_node']
+                if (len(buckets) != 30 or any(len(row) != profile['topology']['nodes'] or sum(row) < 30000 for row in buckets)
+                        or sum(map(sum, buckets)) != stats['in_window']
+                        or stats['completed_cells'] != profile['cells']['active']
+                        or stats['in_window'] * 100 < stats['offered'] * 99
+                        or stats['latency_ms']['p50'] > p50 or stats['latency_ms']['p99'] > p99):
+                    return False
         if (distribution['completed_cells'] != profile['cells']['active']
                 or distribution['in_window_per_second'] < slo['min_completed_per_second']):
             return False
@@ -371,7 +459,14 @@ def main():
     parser.add_argument('--output', type=Path)
     parser.add_argument('--context', default='colima-cellar-multi-raft')
     parser.add_argument('--port-base', type=port_base, default=20000)
+    parser.add_argument('--workspace-tmpfs', action='store_true', help='mount only disposable command scratch in bounded node memory')
+    parser.add_argument('--workspace-limit', type=int, help='cap concurrent physical workspaces per voter independently of bytes')
+    parser.add_argument('--workspace-slots', type=int, default=1, choices=range(1,17))
+    parser.add_argument('--reuse-cell-writers', action='store_true')
+    parser.add_argument('--seed-delay-ms', type=int, default=0)
     parser.add_argument('--isolated-storage', action='store_true', help='require three pre-mounted guest filesystems')
+    parser.add_argument('--reconcile-ambiguous', action='store_true',
+                        help='audit original IDs after a failed short Quorum phase, preserving the failure')
     parser.add_argument('--capacity-only', action='store_true')
     parser.add_argument('--observe-log-reclamation', action='store_true', help='retain engine file censuses and a ten-second quiet drain')
     args = parser.parse_args()
@@ -387,6 +482,27 @@ def main():
     require(args.port_base <= 65535 - profile['topology']['nodes'], 'port base cannot cover all nodes')
     check_capacity(profile)
     check_arrivals(profile)
+    require(0 <= args.seed_delay_ms <= 1000, 'invalid seed pacing')
+    if args.workspace_tmpfs:
+        require(args.isolated_storage and profile.get('image_mode', 'extents') == 'extents'
+                and profile['resources']['node_memory_bytes'] >= 4 * 1024**3
+                and args.workspace_slots == 1 and args.scenario == 'healthy',
+                'workspace tmpfs requires isolated healthy extent voters with at least 4 GiB')
+    if args.workspace_limit is not None:
+        require(1 <= args.workspace_limit <= 256 and not profile.get('sustained')
+                and (not args.reuse_cell_writers or args.workspace_limit >= 2*profile.get('sql_workers', 1)),
+                'invalid diagnostic workspace limit')
+    if args.workspace_slots != 1 or args.reuse_cell_writers or args.workspace_limit is not None:
+        require(args.isolated_storage and profile.get('image_mode','extents') == 'extents'
+                and 'sql_workers' in profile and (not args.reuse_cell_writers or args.workspace_slots >= 2*profile['sql_workers']),
+                'workspace experiment requires isolated storage, explicit workers and sufficient slots')
+    if args.reconcile_ambiguous:
+        require(args.scenario == 'healthy' and not profile.get('sustained')
+                and profile.get('cell_schedule') == 'balanced' and profile['durability'] == 'quorum'
+                and profile['read_consistency'] == 'at-least'
+                and sum(math.ceil(profile['arrival']['rate_per_second'] * profile['timing'][key])
+                        for key in ('measurement_seconds', 'warmup_seconds')) <= 160000,
+                'diagnostic recovery requires a short balanced healthy Quorum profile')
     require(not profile.get('sustained') or args.scenario == 'healthy', 'sustained profile requires healthy scenario')
     require(profile['timing']['soak_seconds'] == 0, 'soak requires fault scheduling and bounded offline history checking')
     require(args.context.startswith('colima-cellar-multi-raft'), 'use the separate Cellar Colima profile')
@@ -403,7 +519,7 @@ def main():
     build['working_tree_dirty'] = bool(subprocess.check_output(['git', '-C', str(ROOT), 'status', '--porcelain'], text=True).strip())
     cpus = int(docker('info', '--format', '{{.NCPU}}'))
     memory = int(docker('info', '--format', '{{.MemTotal}}'))
-    minimum = vm_requirements(profile['topology']['nodes'])
+    minimum = vm_requirements(profile['topology']['nodes'], profile['resources'])
     require(cpus >= minimum['cpus'] and memory >= minimum['memory_bytes'], 'insufficient dedicated VM resources')
     require(not docker('ps', '-q', '--filter', f'label={LABEL}'), 'stop the previous owned experiment before starting another')
     args.fault_engine = discover_fault_engine(docker, args.context) if args.fault_config is not None else None
@@ -482,7 +598,10 @@ def run(args, profile, build, docker, cpus, memory):
         runtime_bounds = getattr(args, 'runtime_bounds', [])
         isolated = getattr(args, 'isolated_storage', False)
         def storage(name):
-            return raft_storage.arguments(name, isolated)
+            flags = raft_storage.arguments(name, isolated)
+            if getattr(args, 'workspace_tmpfs', False) and name in nodes:
+                flags.extend(raft_storage.scratch_arguments())
+            return flags
         if isolated:
             require(disks is None, 'cannot replace managed disk bounds')
             report['storage_devices'] = raft_storage.prepare(docker, args.image, owner, nodes, prefix + '-store')
@@ -493,8 +612,10 @@ def run(args, profile, build, docker, cpus, memory):
         else:
             docker('volume', 'create', '--label', owner, prefix + '-store')
         docker('run', '--rm', '--network', 'none', '--label', owner, *storage(prefix + '-store'), '--entrypoint', 'chown', args.image, '10001:10001', '/data')
+        resources = profile['resources']
+        store_cpu = node_count * resources['node_cpus']
         docker('run', '-d', *getattr(args, 'store_runtime_bounds', runtime_bounds), '--name', prefix + '-store', '--label', owner, '--network', prefix, '--network-alias', 'rustfs',
-               '--cpus', '2', '--cpuset-cpus', f'{node_count},{node_count+1}', '--memory', '4g', '--memory-swap', '4g',
+               '--cpus', '2', '--cpuset-cpus', f'{store_cpu},{store_cpu+1}', '--memory', '4g', '--memory-swap', '4g',
                '-p', f'127.0.0.1:{args.port_base}:9000', *storage(prefix + '-store'),
                '-e', 'RUSTFS_ACCESS_KEY=' + access, '-e', 'RUSTFS_SECRET_KEY=' + secret,
                '-e', 'RUSTFS_CONSOLE_ENABLE=false', RUSTFS, '/data')
@@ -512,13 +633,33 @@ def run(args, profile, build, docker, cpus, memory):
                 disks.create(node)
             elif not isolated:
                 docker('volume', 'create', '--label', owner, node)
-        delta_env = ['-e', 'RAFT_SMALL_DELTA=1'] if 'max_payload_bytes' in profile else []
+        execution_env = ['-e', 'RAFT_SMALL_DELTA=1'] if 'max_payload_bytes' in profile else []
+        if 'sql_workers' in profile:
+            execution_env.extend(['-e', f"RAFT_SQL_WORKERS={profile['sql_workers']}"])
+        slots = getattr(args, 'workspace_slots', 1)
+        reuse = getattr(args, 'reuse_cell_writers', False)
+        report.update(workspace_slots=slots, reuse_cell_writers=reuse, seed_delay_ms=getattr(args,'seed_delay_ms',0))
+        if slots != 1:
+            # Hold room for the full 16 MiB envelope, regardless of actual
+            # scratch occupancy. The three voters may share one guest disk.
+            free = docker('run', '--rm', '--network', 'none', '--label', owner,
+                          '--mount', 'type=bind,src=/mnt/cellar-sql,dst=/sql,readonly',
+                          '--entrypoint', 'df', args.image, '-Pk', '/sql')
+            require(int(free.splitlines()[-1].split()[3]) >= node_count * (640 * slots + 768) * 1024,
+                    'SQL device cannot cover requested workspace reservations')
+        if getattr(args, 'workspace_limit', None) is not None:
+            report['workspace_limit'] = args.workspace_limit
+            execution_env.extend(['-e', f'RAFT_WORKSPACE_LIMIT={args.workspace_limit}'])
+        if slots != 1:
+            execution_env.extend(['-e', f'RAFT_WORKSPACE_SLOTS={slots}'])
+        if reuse:
+            execution_env.extend(['-e','RAFT_REUSE_CELL_WRITERS=1'])
         report['initialization'] = json.loads(docker('run', '--rm', *runtime_bounds, '--label', owner, '--network', prefix,
-            '--cpus', '1', '--cpuset-cpus', '0', '--memory', '3g', '--memory-swap', '3g',
+            *node_flags(0, resources),
             *storage(nodes[0]), '-v', config_volume + ':/config:ro',
             '-e', 'RAFT_INITIALIZE=1', '-e', 'RAFT_NODE=1', '-e', f'RAFT_NODES={node_count}',
             '-e', f"RAFT_CELLS={layout.total}", '-e', f"RAFT_CELLS_PER_GROUP={layout.occupancy}",
-            *delta_env, '-e', 'RAFT_WORKLOAD=reference', '-e', f"RAFT_IMAGE_STORAGE={profile.get('image_mode', 'extents')}",
+            *execution_env, '-e', 'RAFT_WORKLOAD=reference', '-e', f"RAFT_IMAGE_STORAGE={profile.get('image_mode', 'extents')}",
             '-e', f'RAFT_NETWORK_PREFIX={network_prefix}',
             '-e', 'AWS_ACCESS_KEY_ID=' + access, '-e', 'AWS_SECRET_ACCESS_KEY=' + secret, args.image))
         require(report['initialization'] == {'initialized_groups':len(layout.groups), 'cells':layout.total,
@@ -526,14 +667,14 @@ def run(args, profile, build, docker, cpus, memory):
         save()
         for index, node in enumerate(nodes, 1):
             docker('run', '-d', *runtime_bounds, '--name', node, '--label', owner, '--network', prefix, '--ip', f'{network_prefix}.{10+index}',
-                   '--cpus', '1', '--cpuset-cpus', str(index-1), '--memory', '3g', '--memory-swap', '3g',
+                   *node_flags(index-1, resources),
                    '--ulimit', 'nofile=65536:65536', '-p', f'127.0.0.1:{args.port_base+index}:8082',
                    *storage(node), '-v', config_volume + ':/config:ro',
                    '-e', f'RAFT_NODE={index}', '-e', f'RAFT_NODES={node_count}', '-e', f"RAFT_CELLS={profile['cells']['total']}",
                    '-e', f"RAFT_CELLS_PER_GROUP={layout.occupancy}",
                    '-e', f"RAFT_STARTUP_TIMEOUT_MS={profile['timing']['startup_seconds']*1000}",
                    '-e', f"RAFT_TICK_MS={profile['tick_ms']}", '-e', 'RAFT_QUEUE_ITEMS=4096',
-                   *delta_env, '-e', 'RAFT_WORKLOAD=reference', '-e', f"RAFT_DURABILITY={profile['durability']}",
+                   *execution_env, '-e', 'RAFT_WORKLOAD=reference', '-e', f"RAFT_DURABILITY={profile['durability']}",
                    '-e', f"RAFT_IMAGE_STORAGE={profile.get('image_mode', 'extents')}",
                    '-e', f'RAFT_NETWORK_PREFIX={network_prefix}',
                    '-e', 'AWS_ACCESS_KEY_ID=' + access, '-e', 'AWS_SECRET_ACCESS_KEY=' + secret, args.image)
@@ -556,6 +697,11 @@ def run(args, profile, build, docker, cpus, memory):
             startup_processes(docker, nodes, run_id)
             print(message, flush=True)
         wait_for_placement(profile['cells']['total'], balance, time.monotonic() + profile['timing']['startup_seconds'], placement_progress)
+        if getattr(args, 'workspace_tmpfs', False):
+            report['workspace_tmpfs'] = True
+            report['scratch_filesystems'] = raft_storage.capture_scratch(docker, nodes)
+            raft_storage.verify(report, node_count)
+            save()
         topology = {}
         def capture_topology(edge):
             rows = []
@@ -615,6 +761,7 @@ def run(args, profile, build, docker, cpus, memory):
             measurements.setdefault(phase, {})[edge] = capture()
             (root / 'measurements.json').write_text(json.dumps(measurements) + '\n')
             samples(measurements[phase][edge], node_count)
+            verify_workspace_settings(measurements[phase][edge], report)
             verify_populations(measurements[phase][edge], planned, profile)
 
         def sample():
@@ -638,6 +785,7 @@ def run(args, profile, build, docker, cpus, memory):
                         internal.write(json.dumps(observations) + '\n')
                         internal.flush()
                         samples(observations, node_count)
+                        verify_workspace_settings(observations, report)
                         verify_populations(observations, planned, profile)
                         # Diagnostic-only: incomplete/failed reads remain explicit
                         # and cannot establish a fault witness or qualify a run.
@@ -660,6 +808,8 @@ def run(args, profile, build, docker, cpus, memory):
         report['seeding_started_monotonic_seconds'] = time.monotonic()
         state = {}
         for cell in range(profile['cells']['total']):
+            if report['seed_delay_ms']:
+                time.sleep(report['seed_delay_ms'] / 1000)
             change = {'kind': 'initialize', 'database_bytes': profile['database_bytes'][cell % len(profile['database_bytes'])]}
             command_id = hashlib.sha256(f'{run_id}:{cell}'.encode()).hexdigest()[:32] + ':1'
             headers = {'command_id': command_id, 'retry_until_ms': int(time.time()*1000) + profile['timing']['retry_window_ms']}
@@ -676,16 +826,13 @@ def run(args, profile, build, docker, cpus, memory):
                 report['seed_failure_observations'] = observe_failed_seed(cell, bases, token, docker, nodes + [prefix + '-store'], run_id, layout)
             require(valid, 'seed failed; retain original command identity and ledger')
             state[cell] = {'state': expected, 'next_sequence': 2, 'version_token': reply['version_token'], 'index': reply['index']}
-        def wait_archive():
-            began = time.monotonic()
-            while True:
-                observations = [request(bases[layout.members(cell, node_count)[0]-1], f'/admin/{cell}', token) for cell in state]
-                if all(code == 200 and item['archived'] is not None and item['archived'] >= state[cell]['index'] for cell, (code, item) in enumerate(observations)):
-                    return observations, time.monotonic() - began
-                require(time.monotonic() - began < profile['slo']['max_archive_lag_seconds'], 'archive drain exceeded declared SLO')
-                time.sleep(.5)
+        def wait_archive(phase):
+            def probe(cell):
+                return request(bases[layout.members(cell, node_count)[0]-1], f'/admin/{cell}', token)
+            with (root / 'archive-progress.jsonl').open('a') as progress:
+                return drain_archive(profile, phase, layout, state, probe, progress)
         report['seeding_finished_monotonic_seconds'] = time.monotonic()
-        report['initial_archive'], report['initial_archive_seconds'] = wait_archive()
+        report['initial_archive'], report['initial_archive_seconds'] = wait_archive('initial')
         if args.fault_config is not None:
             if is_store_fault(args.fault_config):
                 control = BoundContainer(**args.fault_engine, node=prefix + '-store', owner=run_id)
@@ -707,6 +854,31 @@ def run(args, profile, build, docker, cpus, memory):
                 if fault and phase == 'measurement':
                     fault.finish()
                 boundary(phase, 'after')
+                if getattr(args, 'reconcile_ambiguous', False) and report[phase]['ambiguous']:
+                    # Stop issuing traffic. Audit exact duplicate commands in a
+                    # separate journal, and never resume or credit this phase.
+                    report['traffic_objectives_met'] = False
+                    report['reconciliation_phase'] = phase
+                    save()
+                    report['recovery'], resolutions = recover_commands(root, report, send)
+                    history = reconcile(root / 'operations.jsonl', resolutions=resolutions)
+                    report['replayed_commands'] = history['recovered_commands']
+                    save()
+                    confirmations = []
+                    for result in resolutions:
+                        cell = result['cell']
+                        expected = result['response']
+                        code, reply = send(cell, 'query', {'consistency': 'at-least'},
+                                           {'min_version': expected['version_token']})
+                        require(code == 200 and reply['state'] == expected['state']
+                                and reply['served_by'] == layout.members(cell, node_count)[1]
+                                and reply['index'] >= expected['index']
+                                and all(reply[k] == expected[k] for k in ('cell', 'group', 'group_incarnation', 'incarnation')),
+                                'recovered receipt differs from follower')
+                        confirmations.append({'cell': cell, 'response': reply})
+                    (root / 'recovery-reads.json').write_text(json.dumps(confirmations) + '\n')
+                    report['recovery_reads'] = len(confirmations)
+                    raise ValueError('ambiguous traffic failed despite subsequent receipt reconciliation')
                 if not (args.scenario == 's3-recovery' and phase == 'measurement'):
                     require(not report[phase]['ambiguous'] and not report[phase]['blocked_cells'], 'ambiguous history requires reconciliation before continuing')
         resolutions = []
@@ -717,16 +889,38 @@ def run(args, profile, build, docker, cpus, memory):
         report['performance'] = phases(measurements, bool(profile['timing']['warmup_seconds']), node_count)
         report['kernel'] = analyze_kernel(kernel, report)
         report['memory_objectives_met'] = all(row['memory_objective_met'] for row in report['kernel']['measurement'])
+        # The full replica audit issues three extra reads per cell. On
+        # balanced healthy runs start the archive clock before those reads,
+        # so the archive gets no unmeasured head start and both drains are
+        # observable independently. Keep fault recovery ordering unchanged.
+        archive_first = args.scenario == 'healthy' and profile.get('cell_schedule') == 'balanced'
+        report['archive_before_replica_audit'] = archive_first
+        archive_failure = None
+        if archive_first:
+            try:
+                report['final_archive'], report['final_archive_seconds'] = wait_archive('final')
+            except ValueError as error:
+                archive_failure = error
+                report['final_archive_failure'] = str(error)
         replicas = []
         for cell, expected in state.items():
             for ordinal in members(cell, node_count, layout):
                 member = ordinal - 1
+                started = time.monotonic()
                 code, reply = send(cell, 'query', {'consistency': 'at-least'}, {'min_version': expected['version_token']}, member=member)
-                require(code == 200 and reply['state'] == expected['state'] and reply['index'] >= expected['index'] and reply['served_by'] == member+1, 'replica state or version mismatch')
+                try:
+                    check_replica(cell, member+1, expected, code, reply)
+                except ValueError:
+                    report['replica_failure'] = {'cell': cell, 'node': member+1, 'code': code,
+                                                 'verified': len(replicas), 'seconds': time.monotonic() - started}
+                    raise
                 replicas.append({'cell': cell, 'node': member+1, 'response': reply})
         (root / 'replicas.json').write_text(json.dumps(replicas) + '\n')
         report['replicas_verified_monotonic_seconds'] = time.monotonic()
-        report['final_archive'], report['final_archive_seconds'] = wait_archive()
+        if archive_failure is not None:
+            raise archive_failure
+        if not archive_first:
+            report['final_archive'], report['final_archive_seconds'] = wait_archive('final')
         if getattr(args, 'archive_observer', None) is not None:
             args.archive_observer.capture(lambda cell: request(bases[layout.members(cell, node_count)[0]-1], f'/admin/{cell}', token))
         report['store_recovery_verified_monotonic_seconds'] = time.monotonic()
@@ -750,7 +944,7 @@ def run(args, profile, build, docker, cpus, memory):
             'memory_peak': int(docker('exec', node, 'cat', '/sys/fs/cgroup/memory.peak')),
             'cpu_stat': docker('exec', node, 'cat', '/sys/fs/cgroup/cpu.stat'),
             'memory_events': docker('exec', node, 'cat', '/sys/fs/cgroup/memory.events')} for node in nodes]
-        require(all(row['cpu_max'] == '100000 100000' and row['memory_max'] == 3 * 1024**3 and row['swap_max'] == 0 for row in report['cgroups']), 'actual cgroup mismatch')
+        require(all(cgroup_matches(row, profile['resources']) for row in report['cgroups']), 'actual cgroup mismatch')
         report['reconciled'] = True
         report['traffic_objectives_met'] = traffic_objectives(report['summary'], profile, distribution)
         report['completed'] = True

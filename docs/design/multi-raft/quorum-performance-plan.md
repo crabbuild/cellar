@@ -272,12 +272,762 @@ python3 -B tools/perf/raft_distributed.py --nodes 3 --sustained --seconds 1800 -
 python3 -B tools/perf/raft_run.py --profile "$lab/long.json" --profile-name local-3-1k --capacity-only
 ```
 
-The runner pins each voter to one vCPU and 3 GiB in a single VM. Its
+### Local two-vCPU sweep
+
+The default Colima profile pins one vCPU and 3 GiB per Cellar container.
+Use `--dual-cpu` for three 2-vCPU, 4-GiB voters with swap disabled. Assign
+CPUs 0–1, 2–3 and 4–5 respectively, then CPUs 6–7 and 4 GiB to RustFS.
+The guest must expose at least nine CPUs and 17 GiB. Keep the generator
+on the host and record host swap and competing work. This experiment
+measures contention on a shared machine. It cannot establish the capacity
+of independent four-vCPU hosts.
+
+Generate a separate catalog for each diagnostic rate. The example also
+generates the full-rate qualification catalog. The commands only prepare
+profiles. Run each with an immutable matching image and a fresh directory
+using the [MR-14 runner](../../../tools/perf/raft-performance.md). Stop
+and verify the containers for one run before starting the next.
+
+```sh
+for rate in 100 250 500 750 1020
+do
+  python3 -B tools/perf/raft_distributed.py --nodes 3 --dual-cpu --sql-workers 2 \
+    --rate "$rate" --warmup 30 --seconds 120 > "$lab/rate-$rate.json"
+done
+python3 -B tools/perf/raft_distributed.py --nodes 3 --dual-cpu --sql-workers 2 \
+  --rate 1020 --warmup 30 --seconds 1800 --sustained > "$lab/dual-long.json"
+```
+
+Keep the 1,000/s gate fixed even for the lower rates. For each step report
+the two operation rates, per-class latency, refusals, busy cells, ambiguous
+results, resource peaks and verification status. Compare `--sql-workers 4`
+at the same load. The worker count is recorded in the node samples.
+Stop escalation if a mutation becomes ambiguous or retention is unsafe.
+Retain the invocation ledger and report incomplete windows explicitly.
+
+The local sustained checker now reconstructs successes in each minute by
+operation and planned node, excludes drain, checks both operations for
+every cell and enforces separate success, latency and loss thresholds.
+The independent analyzer recomputes these values from the ledger. A traffic
+pass still needs the resource, archive, topology and history checks. The
 `--isolated-storage` option verifies guest filesystems. Trace the mounts to
-their backing devices before claiming physical isolation. The existing
-30-minute profile checks 60,000 **combined** successes per minute, aggregate
-p99 and errors, and coverage of every cell. It cannot certify the stricter
-per-operation targets above. A synthetic ledger pass only tests the verifier.
+their backing devices before claiming physical isolation.
+
+For P1, equal-size public SQL retries share a FIFO turn to claim returned
+node credit. Only the current claimant waits on the bank. Different sizes
+can make progress independently. The turn ends before revalidating routing,
+authority, writer ownership and group capacity. The registry of weak turns
+is bounded by the pending-cell limit. Overflow competes directly for the
+same credits. RPC and binding paths still wait without preclaiming bytes.
+The first sweep used full reservations. The follow-up below keeps the
+same byte ceilings and changes when ordinary commands acquire credit.
+
+### Local sweep results on 2026-12-15
+
+**Qualification failed at the warmup gate.** Two SQL workers reached a
+complete 120-second measurement at 100 offers/s, with 11,983 successes
+inside the window. The other 17 replies arrived during drain. Replay
+verified all 12,000 operations, all 3,000 replicas and final archive coverage
+for all 1,000 cells. Both latency targets failed. Every other trial stopped
+on ambiguous mutations during warmup. None of the warmups below counts
+as a sustained measurement.
+
+| Offers/s | SQL workers per node | Phase scored | Reads/s | Mutations/s | Read p99 ms | Mutation p99 ms | Ambiguous mutations | Server refusals |
+| ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | 2 | 120 s measurement | 49.96 | 49.90 | 53.15 | 1,254.35 | 0 | 0 |
+| 250 | 2 | 30 s warmup | 54.63 | 44.83 | 71.87 | 4,975.15 | 514 | 16 |
+| 250 | 4 | 30 s warmup | 61.03 | 50.47 | 37.82 | 4,996.73 | 405 | 12 |
+| 100 | 4 | 30 s warmup | 49.93 | 48.93 | 108.56 | 4,399.19 | 4 | 1 |
+
+Rows are in run order. Every run used fresh data, the 16 MiB envelope,
+a 50/50 schedule and a 256-request cap. Rates and percentiles count only
+successful responses within the displayed window. Errors include drain.
+At 250 offers/s, the generator skipped 3,773 and 3,513 of 7,500 arrivals
+respectively. The servers returned HTTP 503 deadline errors for the
+ambiguous writes and explicit overload for the refusals. Their ledgers
+cannot establish whether the ambiguous commands committed. Never replay
+them as new mutations. The 500, 750 and 1,020 steps and 30-minute trial
+were withheld under the stop rule.
+
+At 250 offers/s, mean command preparation took 3,478 and 3,459 ms for
+two and four workers. Mean SQL worker queue waits were 0.21 and 0.18 ms.
+The node SQL bank recorded 2,073 and 2,151 internal refusals including
+retries. SQL staging averaged 361 and 335 ms and Raft file sync averaged
+13.83 and 12.57 ms. These intervals can overlap. No container showed
+CPU throttling or an OOM kill. The host was swapping and all four
+containers wrote to the same guest device. The comparison cannot
+isolate a worker-count effect or establish an independent-host ceiling.
+
+The next experiment was to separate time waiting for node credit, fresh authority, writer
+ownership and private workspace opening. Track the original deadline and
+proposal state through every wait. Repeat 100 and 250 on isolated devices
+and reconcile every ambiguous command before increasing load. Keep the
+default worker policy unchanged pending matched successful trials.
+
+The Linux lab build matches the source inputs at `6243f8bfc` after
+rebasing onto the merge of PR #410. The executable SHA-256 is
+`41eaa7a126b4a3104c77a825d1904e709d377dad436ec9e85750dfaff99db447`.
+The build and ledgers remain local. Use the matching checkout to rerun
+the image because the manifest includes test files and runner docs.
+
+### P1 follow-up with separate guest disks
+
+For public single-stage commands, reserve the input, maximum result and
+4 KiB of overhead while waiting for private workspace preparation. Keep
+the physical workspace reservation separate. Before opening the executor,
+grow **both** node and group credit by four maximum payloads. If the group
+refuses, return the extra node credit. Either refusal prevents callback
+entry. RPC continuations and maintenance keep their full reservations.
+This reduces speculative occupancy only. Capture still needs its full
+bound, and growth can refuse a command after workspace I/O.
+
+Measure `sql_credit_wait` and `sql_writer_wait` per retry wait,
+`cell_command_authority` per authority lookup and `sql_private_open`
+across the private opening lane, including its queue and
+`sql_capture_growth`. These are nested or repeated intervals with
+different denominators. Never subtract their means to infer residual time.
+
+Leave time for the group's recent settlement bound when admitting speculative
+SQL. Keep the caller deadline unchanged. A joined pre-entry failure can
+clear only the uncertainty added by this attempt. A lost reply still
+quarantines the cell.
+
+Use `--isolated-storage --observe-log-reclamation --reconcile-ambiguous`
+with a short, healthy, balanced Quorum run. After ambiguity the runner
+stops traffic, journals two submissions per quarantined identity using the
+original input, ID and retry deadline, checks stable receipts, replays
+the history and verifies follower reads against the recovered versions.
+Use `python3 -B tools/perf/raft_analyze.py --recovery-only "$run"` for an
+independent audit. A retry may commit an originally uncommitted command.
+This proves its final outcome only. The traffic run still fails and
+recovery contributes zero scored successes. Never renew an expired ID.
+
+#### Split-disk sweep on 2026-12-15
+
+Keep three two-vCPU, 4 GiB voters, two SQL workers per voter, RF3,
+50 groups of 20 cells, a separate RustFS container and the original 50/50
+traffic schedule. Each run starts with fresh data. The guest uses three
+12 GiB ext4 disks. Cgroup write counters show SQLite on 253:32, Raft on
+253:48 and RustFS on 253:64. These disks share one physical external
+drive. The Mac used swap. There was no voter CPU throttling in the first
+two warmups. The first candidate startup with temporary SSH forwarding
+exceeded the initial 60-second archive deadline. After restarting the VM
+with automatic forwarding restored, it drained in 59.62 seconds.
+
+The following table reports 30-second warmups at 100 offers/s. Count only
+successful replies inside the window for rates and latency. Include drain
+for refusals and ambiguity. A refusal is a failed request.
+
+| Build | Reads/s | Writes/s | Write p99 ms | Server refusals | Ambiguous writes | Generator skips | Mean preparation ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Full reservation control `6243f8bfc` | 27.53 | 12.63 | 5,010 | 14 | 757 | 982 | 4,214 |
+| Two-stage credit `544ad438f` | 32.50 | 7.90 | 5,057 | 302 | 650 | 785 | 3,698 |
+
+The two-stage build recorded no SQL credit or writer waits. Across
+1,239 commands, authority lookup averaged 0.895 ms. The SQL worker queue
+averaged 1.51 ms across 4,192 operations. Of 1,006 private openings,
+505 failed. Mean opening time including the lane wait was 4,522 ms.
+All 501 capture growth attempts succeeded. Raft file sync averaged 24.72 ms.
+Voters averaged 0.11 CPU cores each. Removing credit waits exposed a
+queue ahead of the physical workspace. The lower mean command preparation
+time includes refusals and did not improve successful write throughput.
+
+All 650 uncertain identities passed a separate audit of 1,300 successful
+original-ID submissions and 650 follower reads. None can be credited
+to the timed window. Earlier control runs have no corresponding receipt
+evidence and their retry windows have expired.
+
+The original control recorded **60.32 seconds** for initial archive
+coverage. The runner previously accepted an over-budget scan if the last
+cell was covered. The runner and offline analyzer now check elapsed time
+even on successful scans. Treat the control as diagnostic.
+
+#### Bounded workspace experiment
+
+Build `394238834` limits speculative rooted openings to one active and
+one waiting per SQL worker. A full queue returns overload before entry.
+The bound changes admission for ordinary public commands, including in
+the production host. It is experimental and needs a matched availability
+comparison before rollout. The first attempt lost Colima port forwarding
+during store startup. Fresh runs with ordinary polling and with HTTP
+connection reuse for startup checks both exceeded the initial archive
+limit.
+
+For a separate diagnostic, delay each seed POST by 125 ms, then restore
+the original HTTP client before warmup. This change to initialization
+makes the run unsuitable for a direct speedup comparison. Initial archive
+coverage took 55.52 seconds. Warmup had 1,075 refused writes out of 1,500
+and no ambiguity. During the next 120 seconds all 12,000 planned requests
+were submitted across 1,000 cells.
+
+| Operation | Offered | In-window successes | Successes/s | p99 ms | Refusals | Ambiguous |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Read | 6,000 | 6,000 | 50.00 | 434 | 0 | 0 |
+| Mutation | 6,000 | 1,408 | 11.73 | 3,323 | 4,575 | 0 |
+
+Another 17 writes succeeded during drain. Ledger replay verified the
+recorded history of all 1,000 cells. All 3,000 replica reads matched the
+recorded state, scope, member and minimum index. The final archive missed
+its 60-second deadline after that verification. Only 1,158 of 1,408
+in-window commands changed application state (9.65/s).
+The three planned ingress shares were 2,408, 2,493 and 2,507 successful
+operations in the measurement window. No voter showed CPU throttling.
+All 4,575 refusals were counted at private opening. Mean private opening
+was 900 ms across 1,425 admitted commands. Authority lookup averaged
+0.97 ms, worker queue time 1.86 ms and Raft file sync 27.95 ms.
+There were no credit waits, growth failures or writer waits.
+
+**Qualification failed.** At 61.73 successful operations/s with 76.25%
+write refusals, stop before 250, 500, 750 and 1,020 offers/s and withhold
+the 30-minute trial. First separate lane wait from workspace allocation,
+executor open and cleanup. Measure the archive backlog by group through
+initialization and steady load. Compare matched runs with independent
+physical I/O before tuning the lane count or starting Raft batching.
+The startup pacing was a local diagnostic only. The subsequent archive
+deadline fix changes the image source manifest, so rebuild for new runs.
+
+### P1.1–P1.5 workspace experiment
+
+Use the same balanced RF3 schedule with a 300 ms delay before each seed
+write. No delay is added to warmup, measured arrivals or receipt recovery.
+Keep the foreground durability contract, SQLite capture ceilings and
+60-second archive deadline fixed. A full slot reserves 64 MiB of image,
+512 MiB of WAL, 48 MiB of capture and 16 MiB of housekeeping. The original
+inventory budget of 1,408 MiB could fit at most two such workspaces before
+other bytes consumed the remainder. The local experiment budgets eight
+slots plus 768 MiB of image allowance, or 5,888 MiB per voter. The runner
+checks the available SQL disk before enrollment and verifies each node's
+configuration again at sample boundaries.
+
+Use the rate catalogs above with `--isolated-storage`,
+`--observe-log-reclamation`, `--reconcile-ambiguous` and
+`--seed-delay-ms 300`. Leave the original budget at `--workspace-slots 1`.
+Compare `--workspace-slots 8` with and without `--reuse-cell-writers` on
+the same image. The diagnostic recovery flag is only for short runs.
+
+| Step | Change | Interpretation |
+| --- | --- | --- |
+| P1.1 | Measure workspace lane wait, capacity backoff, allocation, executor opening, warm checkout and settlement cleanup separately. Count queue saturation and expiry separately. | Allocation counts physical attempts. A single command can retry. The lane timer includes uncontended acquisition. |
+| P1.2 | Keep one fully charged settled writer per SQL worker when explicitly enabled. | A cold start, leader change or different committed image cannot use a stale handle. Compare actual reuse counts before attributing gains. |
+| P1.3 | Reserve disposable directory identity and bytes under the extent inventory mutex, then allocate outside the shared image I/O queue. | Durable creation and image publication retain their barriers. Failed creation still quarantines the inventory. |
+| P1.4 | Keep the warm SQLite connection, capture handle and working lock on the owning SQL worker. Release the retired preview and log reservation on the joined cleanup task. | A candidate becomes reusable only after exact settlement and successful cleanup. Shutdown closes retained connections. |
+| P1.5 | Check a live, already unretained preview under the metadata mutex. Serialize real retention changes as before. | This avoids a redundant wait behind other image work. Archive and publication I/O can still share the physical disk. |
+
+Writer reuse defaults to off. For eligible public commands, the cache
+retains a weak activation fence, never execution authority. Admission
+checks the exact group, owner, term, route, cell version, schema, local
+inventory and frozen image. It checks WAL size, quiescence and fresh
+authority before continuing capture. A reconciled receipt must match the
+exact prepared final version under the original, still-current leader
+fence. RPCs and binding maintenance keep their existing paths. The cache
+holds one candidate or idle writer per worker with a 30-second idle limit.
+Uniform traffic across 1,000 cells offers little locality for such a small
+cache. The restart test exercises repeated writes to hot cells separately.
+
+#### Matched local measurements on 2026-12-15
+
+Source `ac800c164ae3c5a315ef3a28ad486f19c473aef8` used image
+`sha256:063d2527e8e90758ba4d50e6795594d8bf7b1bb4f9647acd5d44e67d80f23cc9`.
+Three 2-vCPU, 4-GiB voters used two SQL workers each and separate
+guest disks for Raft, SQLite and RustFS on one physical drive. Each
+trial started from fresh data. The first control at 125 ms seed spacing
+missed initial archive coverage after all 1,000 seeds and has no traffic
+result. At 300 ms spacing the eight-slot trials cleared initial coverage
+in 37.67 s and 38.32 s. The original budget cleared it in 34.46 s.
+All three used the same 30 s warmup and 120 s window
+at 100 offers/s, with 6,000 reads and 6,000 commands. Other work shared
+the Mac. Sampled host swap-out counts stayed flat near the end of these
+runs. These are single diagnostics on a shared machine.
+
+| Budget and reuse | Goodput/s | Reads/s | Commands/s | Changes/s | Read p99 ms | Command p50 / p95 / p99 ms | Command refusals | Ambiguous | Generator skips |
+| --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: |
+| 1,408 MiB, off | 64.43 | 49.99 | 14.43 | 11.63 | 375 | 1,048 / 2,139 / 2,624 | 4,251 | 0 | 0 |
+| 5,888 MiB, off | 73.88 | 49.80 | 24.08 | 18.06 | 471 | 1,231 / 2,790 / 3,555 | 3,052 | 8 | 43 |
+| 5,888 MiB, on | 72.06 | 49.98 | 22.08 | 16.52 | 412 | 1,230 / 2,500 / 3,350 | 3,321 | 2 | 3 |
+
+All three read all 1,000 cells. In table order, in-window commands
+succeeded on 795, 977 and 947 distinct cells. Of the 1,732, 2,889 and
+2,649 successful commands, 1,395, 2,167 and 1,982 changed state. Late
+completions and diagnostic retries contribute zero to goodput. Latency
+percentiles describe in-window successes only. Rejections and timeouts
+must be read alongside them.
+
+| Measurement | Original budget | Larger budget, off | Larger budget, on |
+| --- | ---: | ---: | ---: |
+| Warm checkouts in the window | 0 | 0 | 8 |
+| Private opening mean, ms | 706.9 | 303.4 | 371.5 |
+| Lane acquisition mean, ms | 309.0 | 127.4 | 157.8 |
+| Capacity backoffs | 103,028 | 71,868 | 79,563 |
+| Total backoff time divided by private openings, ms | 387.5 | 162.2 | 198.4 |
+| Executor open mean, ms | 2.5 | 3.0 | 3.8 |
+| Cleanup mean, ms | 130.2 | 244.1 | 245.8 |
+| Settlement mean, ms | 304.6 | 819.1 | 675.1 |
+| Full opening queue events | 4,251 | 3,005 | 3,318 |
+| Voter samples at maximum observed workspace count | 113/114 (two) | 93/114 (nine) | 101/114 (nine) |
+
+Timers overlap and have different denominators. The eight-slot setting
+adds bytes to a shared inventory. Its 768 MiB allowance can also fund
+a ninth 640 MiB workspace when image usage is small. Idle writers retain
+their full reservation. Only eight warm checkouts occurred alongside
+2,671 private opens. With reuse, command throughput fell 8.3% and
+successful command p99 fell 5.8%. The lower p99 coincided with more
+refusals. These samples cannot establish a general tail improvement.
+Keep reuse off by default. Mean voter CPU usage stayed near 0.14 cores.
+
+At the original budget, private opening averaged 707 ms against 900 ms
+previously. Successful command throughput rose 23% and p99 fell 21%.
+The seed spacing and host conditions changed, so this comparison cannot
+isolate the code changes. On the same new image with reuse disabled, the
+larger budget increased command throughput by 67% and raised p99 by 36%.
+
+**Qualification failed.** The original budget passed history replay and
+all 3,000 replica checks, then missed the 60 s final archive deadline.
+Both larger-budget trials stopped after measurement. All ten
+ambiguous identities passed the subsequent exact-ID receipt and follower
+read audit. The audit cannot determine whether the initial attempt
+committed before its deadline. Neither larger-budget trial reached final full replica
+verification or the final archive gate. The 250, 500, 750 and 1,020
+offers/s steps and 30-minute test remain blocked.
+
+Next, wake capacity waiters when bytes are released, evict idle writers
+under pressure and separate the time that cleanup spends queued from
+the time spent retiring previews. Preserve the single-writer fence and
+the charge through physical release. Require a passing low-rate run
+including final replica and archive checks before increasing load.
+
+### P1 release notifications and WAL growth
+
+The next experiment keeps the same SQL worker count, 16 MiB payload
+ceiling, Raft persistence and receipt checks. It changes workspace
+admission and archive scheduling without changing Raft batching.
+
+- Subscribe to inventory releases before starting disposable allocation.
+  A refund or quarantine wakes waiting openings. A wake reserves no
+  capacity. Each attempt still checks admission and the original deadline.
+  Cancellation joins entered allocation and cleanup. A release between a
+  failed allocation and its join remains observable.
+- For public single-stage commands with deferred capture credit, reserve
+  64 MiB for the image, 48 MiB for capture, 16 MiB for housekeeping and
+  the first 1 MiB of WAL. Before a WAL write or extension, charge the new
+  high-water mark in 1 MiB steps under the same inventory lock. Deny
+  growth beyond available credit or the 512 MiB WAL ceiling before file
+  I/O. Shrinking the file does not refund credit. The last physical pin
+  releases the accumulated charge after deletion and the parent sync.
+  Failed deletion or sync quarantines the store. Other command paths,
+  enrollment and maintenance retain full admission.
+- Keep writer reuse opt-in. Avoid parking, or retire an idle writer, when
+  the inventory lacks another workspace ID or a full writer's byte budget.
+  Close SQLite on its owner and join the directory cleanup separately.
+  Count queue time and physical cleanup time independently. The latter
+  includes retirement, deletion and sync.
+- Share the host's archive blocking-job limit across group bindings.
+  Acquire the slot before scheduling checkpoint, tail or dependency work
+  on the execution domain. The job retains its slot until physical exit,
+  even if the waiter disappears. This bounds archive concurrency on the
+  shared executor. It provides no physical bandwidth guarantee.
+
+#### Three-voter contention diagnostics on 2026-12-15
+
+The corrected source `bc7de69b54e1b7d37a077fe206d39613ee3f00d1` used image
+`sha256:996502dfacf1c835b5a366118d22c7692a3cc43e0b75c90f150ccc4b63714366`.
+Use the three-voter, two-worker profile above at 100 offers/s. Each
+2-vCPU, 4-GiB voter has a 1,408 MiB shared inventory. RustFS uses separate
+guest CPUs. Keep `--isolated-storage --observe-log-reclamation`,
+`--reconcile-ambiguous --workspace-slots 1` and leave reuse off. Compare
+the default workspace count against `--workspace-limit 4`, a short-run
+diagnostic that checks each serving inventory at the phase boundaries.
+The limit caps the number of physical directories independently of the
+byte budget. It does not change the number of SQL workers.
+
+The first image at `3a8cefabc` stopped during warmup with two ambiguous
+commands, both subsequently confirmed. The corrected image gives the
+deadline priority on a simultaneous wake. At 300 ms seed spacing with
+the four-directory limit, seed 300 returned an ambiguous deadline. All
+three voters reported committed index 33 and applied index 32. The ledger
+was retained without replay, and the outcome remains unresolved. A fresh
+retry completed seeding but missed initial archive coverage. At 500 ms
+spacing another four-directory attempt missed initial coverage. These
+failures precede warmup and supply no traffic latency or throughput.
+
+The two runs below used 500 ms between initialization writes, with fresh
+catalogs, 1,000 active cells, 50 RF3 groups and a 50/50 split. No delay
+applied to traffic. Only 30 s warmup windows can be compared on this
+image. The default run stopped when six mutations returned ambiguous
+outcomes. Exact-ID retries and follower reads later confirmed all six.
+They add no goodput and cannot establish the original commit time.
+
+| Workspace limit | Initial archive s | Warmup commands/s | Command p99 ms | Refused / 1,500 | Ambiguous | Mean Raft file sync ms | Mean settlement ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Default, 256 subject to inventory bytes | 49.15 | 20.70 | 3,520 | 832 | 6 | 43.1 | 1,013 |
+| Four per voter | 21.83 | 22.33 | 2,012 | 810 | 0 | 26.3 | 382 |
+
+Only the four-workspace run completed 120 s at 100 offers/s. Compare
+against the earlier 1,408 MiB result with reuse off, also over 120 s.
+Both runs used two SQL workers per voter. Seed spacing, concurrency,
+implementation and shared-host load differed. The observations cannot
+establish each change's causal effect. The two warmups also saw different
+file sync latencies. Do not select a production limit from these runs.
+
+| Measurement | Earlier full reservation | Incremental WAL, four workspaces |
+| --- | ---: | ---: |
+| Successful operations/s | 64.43 | 70.72 |
+| Reads/s | 49.99 | 49.99 |
+| Commands/s | 14.43 | 20.73 |
+| State changes/s | 11.63 | 15.96 |
+| Read p99 ms | 375 | 377 |
+| Successful command p50 / p95 / p99 ms | 1,048 / 2,139 / 2,624 | 932 / 2,009 / 2,539 |
+| Refused commands / 6,000 | 4,251 | 3,490 |
+| Ambiguous commands | 0 | 0 |
+| Timed capacity waits | 103,028 | 2,249 |
+| Mean private opening ms | 707 | 430 |
+| Mean writer cleanup ms | 130 | 181 |
+| Mean command settlement ms | 305 | 414 |
+
+The generator skipped no offers. In-window successes include 5,999 reads
+across 1,000 cells and 2,487 commands across 932 cells, with 1,915 state
+changes. Another 23 commands and one read completed during drain. The
+full opening queue accounted for all 3,490 refusals. The successful
+command rate increased 43.6%, while p99 decreased 3.2%. Fewer timed waits
+reflect release notifications replacing repeated polls. Aggregate capacity
+wait per private opening fell from 388 to 237 ms. Lane acquisition averaged
+183 ms and SQLite executor open averaged 4.2 ms. Timers overlap.
+
+In 105 of 114 voter samples the inventory held four workspaces with a
+combined 516 MiB charge. Cleanup spent 0.13 ms queued and 180.43 ms
+on physical work on average. Voters averaged 0.116–0.121 CPU cores.
+Separate guest disks still shared one external drive. Competing builds
+affected several startup attempts. The host sampler saw no Rust compiler
+activity in the final measurement window.
+
+**Qualification failed.** Offline ledger replay and all 3,000 replica
+reads passed in the four-workspace run. The final archive missed the
+60-second deadline. No higher rates or 30-minute run followed. Keep Raft
+batching on hold. Next isolate preview retirement, log reservation release,
+directory removal and parent sync within cleanup. Capture per-group
+archive progress through the final drain and repeat on isolated storage.
+
+### Workspace cleanup and archive drain on 2026-12-15
+
+**Archive coverage recovered in five measured drains. Throughput and
+availability qualification failed.** The same three-voter Colima profile
+used two vCPUs, 4 GiB without swap, two SQL workers and four physical
+workspaces per voter. The 1,408 MiB inventory, single workspace slot,
+disabled writer reuse, separate guest disks and RustFS container were
+unchanged.
+All disks still shared one external drive. Fresh runs used 1,000 active
+cells in 50 RF3 groups, 20 cells each. Seed spacing was 500 ms. A balanced
+50/50 workload ran for 30 s of warmup and 120 s of measurement.
+
+- [Workspace release](../../../crates/cellar-ltx/src/extent/store/workspace.rs)
+  assigns a ticket after removal. A parent sync covers the tickets observed
+  before it starts. A failed sync preserves the affected charges and
+  quarantines the store. No inventory lock spans the sync.
+- [Command previews](../../../crates/cellar/durability/raft/execution/images.rs)
+  use transient roots. Private preparation and pending settlement retain
+  pins. Committed apply still rechecks the image and binds its barrier.
+- [Archive receive](../../../crates/cellar/durability/raft/cell_groups/checkpoint/receive.rs)
+  transfers verified files into the bounded sync set. It settles before
+  returning a complete checkpoint. [Replay](../../../crates/cellar/durability/raft/cell_groups/archive/replay.rs)
+  settles the prefix before rechecking the final closure. Live snapshot
+  installation keeps immediate staging.
+- The [runner](../../../tools/perf/raft_run.py) polls the highest required
+  index in each group and records progress in `archive-progress.jsonl`.
+  All 1,000 individual observations still have to match scope and cover
+  the acknowledged history within 60 s, including scan time. Balanced
+  healthy runs now start this clock before the 3,000 pinned replica reads.
+  Fault runs preserve their original verification order.
+
+Two preliminary 100/s runs finished measurement but stopped during the
+replica audit before final archive verification. At `f3e18e07f` physical
+cleanup averaged 164.20 ms, including 38.97 ms retiring previews. The
+audit reported only a combined failure. At `a24ca9c4b` transient previews
+reduced observed retirement to 0.001 ms and cleanup to 120.00 ms. Voter
+2 returned HTTP 503 for cell 652. Neither run established a state mismatch.
+
+The sweep below used `5a3b83845`. Each row is a fresh run. Rates and p99
+include successful in-window completions only. Refusals count server
+command rejections. Skips count busy-cell arrivals of either class.
+A verified row passed offline history replay, all 3,000 replica checks
+and final archive coverage. No row met the traffic objectives.
+
+| Offered/s | Goodput/s | Reads/s | Commands/s | Changes/s | Command p99 ms | Read p99 ms | Refusals | Skips | Cleanup mean ms | Archive s | Audit |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 100 | 75.73 | 50.00 | 25.73 | 19.18 | 2,531 | 429 | 2,892 | 0 | 120.57 | 29.42 | Replica deadline |
+| 100 | 73.27 | 49.98 | 23.29 | 17.67 | 2,568 | 595 | 3,184 | 0 | 131.64 | 26.98 | Verified |
+| 250 | 147.57 | 124.78 | 22.78 | 16.98 | 2,340 | 375 | 12,242 | 0 | 120.65 | 26.68 | Verified |
+| 500 | 267.32 | 243.82 | 23.50 | 17.81 | 2,376 | 368 | 26,535 | 1,362 | 119.08 | 27.26 | Replica deadline |
+| 500 | 264.51 | 241.63 | 22.88 | 17.30 | 2,592 | 485 | 26,340 | 1,889 | 124.86 | 28.81 | Verified |
+| 750 | 360.73 | 339.15 | 21.58 | 16.58 | 3,024 | 622 | 38,638 | 8,019 | 129.90 | — | Ambiguous command |
+
+Each measured drain began with 48 groups behind on archive coverage.
+The probed voters had already applied the required indexes. All five
+drains reached zero lag, including both runs that later hit a pinned
+read deadline. Those reads returned HTTP 503 after 252 ms on voter 2
+at 100/s and 254 ms on voter 3 at 500/s. Fresh repeats passed unchanged
+250 ms attempts. The cause of the intermittent delay remains open.
+
+Against the previous 100/s observation, the verified repeat reduced
+mean physical cleanup from 180.43 to 131.64 ms and private opening from
+430 to 349 ms. Command goodput increased from 20.73 to 23.29/s. Command
+p99 rose from 2,539 to 2,568 ms and read p99 from 377 to 595 ms. Shared
+host variation, the changed audit order and the missing reverse comparison
+limit attribution. In that repeat 2,816 removals required 1,929 parent
+syncs. Each removal averaged 4.30 ms of deletion and 73.34 ms waiting.
+Actual syncs averaged 78.79 ms each. Preview retirement and log release
+each averaged about 0.001 ms. Timings overlap.
+
+At 750/s one command returned an ambiguous deadline after 5,045 ms.
+The independent recovery audit confirmed one receipt and one follower
+read using the original identity. A retry can itself commit the change.
+No recovery result counts toward goodput. The run stopped before the final
+archive and replica audits. The 1,020/s step and sustained test did
+not run.
+
+Keep Raft batching on hold. Trace pinned reads and mutation deadlines
+against inventory and device waits, and reduce waiting for parent sync
+without early refunds. At 750/s a full opening queue accounted for
+38,416 command refusals. Voters averaged only 0.24 CPU cores each.
+
+### Isolating disposable workspaces and limiting admission stalls
+
+The optional `--workspace-tmpfs` experiment gives each voter a separate
+parent directory for disposable SQLite workspaces. The mount has a
+1,408 MiB ceiling charged inside the existing 4 GiB voter limit. The
+shared inventory still enforces byte and item limits. The voter locks
+both directories, checks leftover workspace names on restart and waits
+for successful deletion and parent sync before refunding credit. Durable
+images, durable workspaces, Raft logs and archives stay on disk. The
+runner checks the mount through the live inventory lock file.
+
+At `94f4425c1`, eligible minimum-version reads register with the bounded
+read owner without queuing behind unrelated Raft persistence. They
+retain version, authority, ordering and park checks. Command admission
+checks group capacity for capture before opening a workspace and
+revalidates credit before SQL. Sampled groups use a node-wide settlement
+estimate during overlapping writes. The forecast gates entry. Once a
+callback runs, preparation and sealing use the original deadline.
+
+The three-voter profile above ran on fresh data at 100 offers/s with
+the same image, resource limits and deadlines. The 250 ms replica and
+five-second command limits remained in force. Rates count only successful
+in-window completions. Refusals and ambiguous outcomes count commands
+during measurement.
+
+| Workspace | Reads/s | Commands/s | Changes/s | Command p99 ms | Refusals | Ambiguous | Cleanup mean ms | Sync wait mean ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Disk | 49.58 | 12.17 | 10.52 | 3,681 | 4,476 | 20 | 204.424 | 112.747 |
+| Isolated | 49.77 | 10.23 | 8.63 | 3,936 | 4,724 | 29 | 0.356 | <0.001 |
+
+Both measured runs failed. Recovery confirmed 49 receipts and 49 follower
+reads across the two runs. A fresh isolated trial stopped on a seed
+deadline at cell 190. The read-only diagnostics showed group commit
+index 28 on every voter and applied indexes 27, 28 and 28. The seed
+outcome remains unresolved. Another fresh trial stopped during warmup
+with 22 ambiguous commands. Recovery confirmed 22 receipts and follower
+reads. Recovery can commit a retry, so these checks do not establish
+the original completion time. None of these attempts reached the final
+archive and 3,000 pinned replica checks. The stop rule withheld higher
+rates and the sustained test.
+
+Host builds and swapping overlapped the trials. The isolated run reduced
+physical cleanup time, but it did not demonstrate higher throughput.
+It still spent 375 ms per workspace capacity wait and 807 ms per
+settlement on average. The counters recorded 1,513 private opens,
+1,059 capacity waits, 3,242 refusals at the opening queue and
+1,396 deadline forecast refusals. These are internal events and can
+overlap request outcomes.
+
+The subsequent implementation has separate validation status. It
+subscribes to workspace releases before checking a full item pool,
+avoiding a blocking allocation attempt when all slots are occupied.
+After a release the store must still grant the reservation. Public
+incremental commands can wait for inventory refunds for at most half
+the remaining invocation time at opening, subject to the earlier
+settlement cutoff. A contended command can return overload before
+entry. The shared forecast also tracks the age of the oldest live
+settlement to account for recent stalls. The next comparison includes
+these changes.
+
+### Image settlement and forwarding on 2026-12-16
+
+Live collection settles an observed image generation before taking the
+publication lock and skips names with newer outstanding syncs. A partial
+collection can wait up to 500 ms to combine retirements while inventory
+has headroom. Full batches and inventory pressure still drain promptly.
+
+Up to four admitted blocking callers share file syncs on the original
+descriptors. One caller syncs the directory after all files succeed.
+Each caller checks its own generation before returning. The runtime can
+overlap image and manifest page syncs with one additional blocking task
+per worker. Both must finish successfully before the root becomes
+selectable. The new timing counters measure each barrier separately.
+Their intervals can overlap each other and other groups' commands.
+
+While waiting for apply before SQL, admission now wakes to recheck the
+live settlement estimate even without a progress signal. The original
+command deadline, cancellation proof and receipt checks still apply.
+
+The three-voter reruns used the isolated workspace configuration above,
+1,000 cells across 50 RF3 groups, two SQL workers per node, a 30-second
+warmup and 120 seconds at 100 offers/s, split evenly between reads and
+commands. Rates exclude recovery and late replies. Stage times are means
+across the respective operations.
+
+| Revision | Reads/s | Commands/s | Changes/s | Command p99 ms | Image prep ms | Command settle ms | Refusals | Ambiguous |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Prior isolated `94f4425c1` | 49.77 | 10.23 | 8.63 | 3,936 | 250.75 | 807.05 | 4,724 | 29 |
+| Shared sync `f9c52d968` | 49.03 | 12.70 | 10.33 | 4,009 | 125.52 | 667.81 | 4,325 | 46 |
+| Local forwarding `b0bac3b89` | 49.36 | 12.72 | 10.23 | 4,305 | 125.55 | 680.37 | 4,396 | 16 |
+
+The shared sync run had 26 runtime deadlines and 20 command origin
+refusals in one group. Recovery stopped after 20 matching result pairs
+when another attempt hit the origin check. The local reference driver
+pins ingress to a voter that can lose leadership. The fixture now
+declares exact remote command origins for its single namespace. Managed
+and disaster setups keep their existing policies. A public node test
+replays the original command through a second voter and checks result,
+version and witness.
+
+The final run had no forwarding refusals. Of 12,000 offers, 96 were
+skipped by the generator, 4,319 received overload refusals, 77 received
+storage deadline rejections and 16 returned ambiguous runtime deadlines.
+Of 7,492 successful replies, 7,449 arrived within the window. Reads
+covered all 1,000 cells and successful in-window commands covered 797.
+Command p50 and p95 were 610 and 2,777 ms. Read p99 was 1,009 ms.
+Each ambiguous request spent at least five seconds on the wire.
+Recovery verified 16 matching receipt pairs and 16 follower reads.
+Retries can commit, so the original commit times remain unknown.
+
+Image sync averaged 1,395 ms and page sync 259 ms. The workspace
+capacity wait averaged 349 ms across 1,192 waits. Internal counters
+recorded 3,297 full opening queues and 1,009 deadline forecast refusals.
+Concurrent host builds and swapping affected the comparison. Lower
+mean preparation and settlement times coincided with worse command
+p99. All three windows failed qualification.
+
+Earlier fresh attempts also failed. One stopped during warmup with one
+reconciled deadline. A discarded prototype saw a seed leadership failure
+and then quarantined replicas during a separate startup. A regression
+test reproduced a helper returning after an older generation completed.
+The fix requires every helper to recheck its own generation. The corrected
+build had one unresolved seed deadline at cell 410 in one attempt and
+five reconciled warmup deadlines in another. Replica indexes alone
+cannot resolve the seed command.
+
+Keep Raft batching on hold. Ambiguity stopped escalation before the
+final archive and 3,000 pinned replica checks, higher rates and sustained
+qualification. Correlate individual command deadlines with outstanding
+image barriers, apply progress and admission waits on an idle host.
+Aggregate counters cannot distinguish these causes for a given command.
+
+### Live collection and SQL admission on 2026-12-16
+
+Live collection unlinks files under exclusive publication ownership, then
+releases that ownership during the directory sync. Unlinked names still
+consume item, byte and extent credit. A replacement at the same name
+takes a separate charge. Other collectors must wait until deletion is
+durable. The object scan runs after root sync and sees newly published
+roots. Sync failure retains the charges and quarantines the inventory.
+
+Previously a SQL opening could use the predicted latest entry time as
+its hard deadline. In the prior measured window the 77 storage deadline
+rejections spent 28 to 2,500 ms on the wire, below the five-second command
+budget. The SQL worker now refreshes the estimate when dispatching and
+during workspace admission. A drained estimate permits progress. If live
+pressure still predicts a miss, the opening can refuse overload before
+SQL. The actual invocation deadline and receipt protocol are unchanged.
+Compare total refusals as well as the individual error classes.
+
+The first candidate at `62db8e2c1` retained four sync owners. With
+1,000 cells on the same 50 RF3 groups, 30 seconds of warmup at 100
+offers/s yielded 618 in-window commands and 1,494 reads. The server
+refused 864 commands for overload. Four ambiguous deadlines occurred
+within a two-second interval. All four had matching recovery receipts
+and follower reads. The runner stopped before measurement. During the
+stall one set of three node samples showed 109 outstanding image
+barriers and 12 active file syncs. Those samples span separate request
+intervals. They cannot establish individual command causality.
+
+Across that warmup, 1,819 image barrier calls averaged 1,223 ms.
+The new per-caller measurements counted 3,716 physical file syncs
+averaging 63 ms and 119 directory syncs averaging 177 ms. Only work
+done by the instrumented root callers appears in these subcounts.
+Shared generations overlap, and the enclosing timer includes waiting
+for other owners. Host swap traffic resumed during seeding.
+
+The follow-up at `5b9ed8795` lets up to 16 already admitted blocking
+callers sync original file descriptors in parallel. It creates no new
+threads or descriptors. One directory sync follows successful completion
+of all file syncs in a generation. Each caller must still wait for its
+own generation.
+
+A fresh launch stopped before seeding because the disposable object
+store missed its startup deadline. A second launch seeded all cells
+but stopped in warmup. It had 365 in-window commands, 1,495 reads,
+1,116 overload rejections and three ambiguous commands. All three
+reconciled with follower reads. No host swap-outs were observed during
+this trial, although other compiler jobs were active. File sync rose
+to 226 ms on average and command p99 rose from 3,213 to 4,130 ms across
+the two warmups. We reverted the increased concurrency.
+
+The repeats at `895ce61c2` used the same source tree and verified
+binary as `62db8e2c1`. The lab switched to its other dedicated SQL
+disk for free space. Limits remained two vCPUs and 4 GiB per voter,
+two SQL workers, four single-slot workspaces, isolated scratch,
+a five-second command deadline and 250 ms pinned reads. Host builds
+and swap activity varied. These are diagnostic comparisons.
+
+The first repeat completed the 120-second window. All 12,000 offers
+were submitted. There were 3,782 commands and 5,992 reads inside
+the window, plus 19 late completions. The only rejections were 2,207
+overloads. No command was ambiguous and no storage deadline rejection
+occurred. Commands completed in-window across 996 cells and reads
+across all 1,000. State changed 2,791 times. The serialized model
+and archive coverage checks passed for all cells in the retained
+ledger. Final archive verification took 45.18 seconds. The pinned
+replica audit verified 1,055 reads before cell 351 on voter 3
+returned HTTP 503 after 253 ms.
+
+| Metric | Prior isolated run at `b0bac3b89` | First repeat |
+| --- | ---: | ---: |
+| Successful reads/s | 49.36 | 49.93 |
+| Successful commands/s | 12.72 | 31.52 |
+| Command p99 ms | 4,305 | 1,638 |
+| Mean image preparation ms | 125.55 | 56.08 |
+| Mean command settlement ms | 680.37 | 270.28 |
+| Mean image barrier ms | 1,394.73 | 591.88 |
+| Mean workspace capacity wait ms | 349.16 | 131.36 |
+| Overload rejections | 4,319 | 2,207 |
+| Storage deadline rejections | 77 | 0 |
+| Ambiguous commands | 16 | 0 |
+
+The first repeat recorded 2,199 full opening queues. Capacity waits
+occurred 1,845 times. Physical file and directory syncs averaged
+39.49 and 115.74 ms respectively. These counts and timings describe
+internal stages that can overlap.
+
+The second repeat also submitted 12,000 offers over 120 seconds. It
+completed 3,410 commands and 5,988 reads in-window, with 29 late
+completions. The respective rates were 28.42 and 49.90/s. Commands
+covered 991 cells in-window and changed state 2,543 times. Read coverage
+was 1,000 cells. Command p99 was 2,071 ms. Image preparation averaged
+67.05 ms, command settlement 316.94 ms and the image barrier 589.32 ms.
+The server rejected 2,573 commands for overload. There were 2,553
+full opening queues, zero storage deadline rejections and zero
+ambiguous commands. Model and archive checks passed across all 1,000
+cells. Final archive verification took 47.11 seconds. The audit
+verified 719 pinned reads before voter 1 returned a deadline error
+on cell 239 after 253 ms.
+
+Both repeats failed the replica gate. The last available sample on
+each affected voter showed an occupied serving inventory and ongoing
+object reads. Neither sample showed an active image barrier. Samples
+several seconds apart cannot identify the wait for a specific read.
+Next, correlate pinned query admission, version checks, SQL queue
+and physical read times for each failed audit request. For mutations,
+target the full opening queues and workspace lifetime through settlement.
+Keep the higher rates, 30-minute run and Raft batching on hold. Two
+clean command windows do not rule out deadline failures under pressure.
 
 ### P0 deliverables before independent-host qualification
 
@@ -293,10 +1043,10 @@ per-operation targets above. A synthetic ledger pass only tests the verifier.
    same-region test bucket with fresh prefixes. Use run-scoped ownership
    tags, a budget and an expiry. Retain redacted evidence, then verify
    teardown of owned compute, disks, network resources and test objects.
-2. **Scoring.** Extend [traffic accounting](../../../tools/perf/raft_topology.py)
-   and the [independent analyzer](../../../tools/perf/raft_analyze.py) with
-   per-minute counts by class and node, per-class error and latency gates,
-   per-cell operation coverage, resource gates and archive age. Require
+2. **Scoring.** Port the local [traffic accounting](../../../tools/perf/raft_topology.py)
+   and the [independent analyzer](../../../tools/perf/raft_analyze.py) to
+   independent hosts. Add actual serving-node counters, resource gates and
+   continuous archive age to the existing per-class checks. Require
    exact interval coverage and return failure on any unmet objective.
    Add negative cases for read-only success, late drain, a bad minute,
    dropped identities, wrong replicas, missing telemetry and unresolved writes.

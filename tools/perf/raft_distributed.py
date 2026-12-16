@@ -10,7 +10,7 @@ from raft_run import check_capacity, read_json, validate_profile
 from raft_topology import check_arrivals, local_placement
 
 
-def catalog(nodes, schedule, seconds, warmup, small_delta=False, sustained=False):
+def catalog(nodes, schedule, seconds, warmup, small_delta=False, sustained=False, rate=1020, dual_cpu=False, sql_workers=None):
     templates = read_json(Path(__file__).with_name('raft_profiles.json'))['profiles']
     profiles = {}
     for suffix in ('', '-s3'):
@@ -26,7 +26,11 @@ def catalog(nodes, schedule, seconds, warmup, small_delta=False, sustained=False
             profile['sustained'] = True
         if small_delta:
             profile['max_payload_bytes'] = 1024 * 1024
-        profile['arrival'] = dict(rate_per_second=1020, max_inflight=256, max_lateness_ms=100)
+        if dual_cpu:
+            profile['resources'].update(node_cpus=2, node_memory_bytes=4 * 1024**3)
+        if sql_workers is not None:
+            profile['sql_workers'] = sql_workers
+        profile['arrival'] = dict(rate_per_second=rate, max_inflight=256, max_lateness_ms=100)
         profile['timing'].update(warmup_seconds=warmup, measurement_seconds=seconds)
         profile['slo']['min_completed_per_second'] = 1000
         profile['qualification'] = 'Distributed RF3 pilot in a single Colima VM with RustFS. Production capacity remains unqualified.'
@@ -41,6 +45,10 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--nodes', type=int, choices=(3, 4, 5), required=True)
     parser.add_argument('--schedule', choices=('uniform', 'balanced'), default='balanced')
+    parser.add_argument('--rate', type=int, choices=(100, 250, 500, 750, 1020), default=1020,
+                        help='diagnostic offered rate, leaves the 1,000/s acceptance floor unchanged')
+    parser.add_argument('--dual-cpu', action='store_true', help='pin two vCPUs and 4 GiB per Cellar container')
+    parser.add_argument('--sql-workers', type=int, choices=range(1, 17))
     parser.add_argument('--small-delta', action='store_true', help='enforce a 1 MiB encoded delta ceiling')
     parser.add_argument('--sustained', action='store_true', help='allow a balanced 1800-second run with disk-backed replay')
     parser.add_argument('--seconds', type=int, default=120)

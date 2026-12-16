@@ -15,7 +15,7 @@ pub(crate) use cell::{
     CellCheckpointRetirement, CellPrivateCleanup, CellPrivatePreparation, CellPrivatePrepared,
     CellPrivateRetirement, CellReceiptSettlement, CellRpcDispatch, CellRpcEnvironment,
     CellRpcStart, CellRpcTurn, CellStageCapture, ReceiptSettlement, ReceiptSettlementCapture,
-    ReceiptSettlementReconciliation, ReceiptSettlementWork, ReservedBinding,
+    ReceiptSettlementReconciliation, ReceiptSettlementWork, ReservedBinding, WarmCellWriter,
 };
 pub(crate) use prepared_image::CellPreparedImage;
 pub use submission::{CellPreparedCommand, CellProposalRejection, CellSubmissionOutcome};

@@ -37,6 +37,19 @@ fn release<K: Ord>(names: &mut BTreeMap<K, usize>, name: &K) {
 }
 
 impl Owed {
+    fn begin_turn(&mut self) -> Turn {
+        Turn::Files {
+            through: self.generation,
+            files: std::mem::take(&mut self.files),
+            next: 0,
+            active: 0,
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.objects.is_empty() && self.roots.is_empty()
+    }
+
     pub(super) fn owes_object(&self, id: &ExtentId) -> bool {
         self.objects.contains_key(id)
     }
@@ -59,6 +72,16 @@ impl Owed {
     }
 }
 
+/// Individual physical syncs performed by this caller inside a shared
+/// barrier. A successful file or directory sync alone is not a settled root.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtentSync {
+    File,
+    Directory,
+    Complete,
+    Failed,
+}
+
 /// The owed syncs of one inventory at an observed generation. Settling covers
 /// every publication registered at or before it, including other groups'.
 #[derive(Clone)]
@@ -76,7 +99,13 @@ impl ExtentBarrier {
     /// failed sync quarantines the inventory: no reopened descriptor can
     /// re-establish bytes that may already be lost.
     pub fn settle(&self) -> Result<(), StoreError> {
-        settle_through(&self.inner, self.generation)
+        self.settle_observed(|_| {})
+    }
+
+    /// Report this owner's physical syncs, excluding other helpers' work.
+    /// Observers must not block or reenter the inventory.
+    pub fn settle_observed(&self, observe: impl FnMut(ExtentSync)) -> Result<(), StoreError> {
+        settle_through(&self.inner, self.generation, observe)
     }
 
     pub fn same_inventory(&self, store: &NodeExtentStore) -> bool {
@@ -114,42 +143,139 @@ impl NodeExtentStore {
 
     pub(super) fn settle_owed(&self) -> Result<(), StoreError> {
         let generation = self.inner.state()?.owed.generation;
-        settle_through(&self.inner, generation)
+        settle_through(&self.inner, generation, |_| {})
     }
 }
 
-fn settle_through(inner: &Inner, generation: u64) -> Result<(), StoreError> {
+// Already admitted blocking owners can share a generation. Neither new
+// threads nor extra descriptors are required. An owner may be the only
+// participant and must always be able to finish the entire turn by itself.
+const MAX_SYNC_OWNERS: usize = 4;
+
+pub(super) enum Turn {
+    Idle,
+    Files {
+        through: u64,
+        files: Vec<OwedFile>,
+        next: usize,
+        active: usize,
+    },
+    Directory,
+    Failed,
+}
+
+// A failed or unwinding filesystem callback must release every waiter. The
+// inventory keeps its charges and cannot certify any part of this generation.
+struct SyncGuard<'a>(Option<&'a Inner>);
+
+impl Drop for SyncGuard<'_> {
+    fn drop(&mut self) {
+        let Some(inner) = self.0 else { return };
+        inner.quarantine();
+        let pending = {
+            let mut turn = inner.settling.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *turn, Turn::Failed)
+        };
+        inner.sync_progress.notify_all();
+        drop(pending);
+    }
+}
+
+fn settle_through(
+    inner: &Inner,
+    generation: u64,
+    mut observe: impl FnMut(ExtentSync),
+) -> Result<(), StoreError> {
     if inner.settled.load(Ordering::Acquire) >= generation {
         return Ok(());
     }
-    let _turn = inner.settling.lock().map_err(|_| StoreError::Quarantined)?;
-    if inner.settled.load(Ordering::Acquire) >= generation {
-        return Ok(());
-    }
-    let (mut files, through) = {
-        let mut state = inner.state()?;
-        if state.quarantined {
-            return Err(StoreError::Quarantined);
+    let mut turn = inner.settling.lock().map_err(|_| StoreError::Quarantined)?;
+    loop {
+        if inner.settled.load(Ordering::Acquire) >= generation {
+            return Ok(());
         }
-        (std::mem::take(&mut state.owed.files), state.owed.generation)
-    };
-    let synced = (|| {
-        for file in &mut files {
-            if let OwedFile::Object(_, Some(file)) | OwedFile::Root(_, Some(file)) = file {
-                file.sync_all()?;
+        match &mut *turn {
+            Turn::Failed => return Err(StoreError::Quarantined),
+            Turn::Idle => {
+                let mut state = inner.state()?;
+                if state.quarantined {
+                    return Err(StoreError::Quarantined);
+                }
+                *turn = state.owed.begin_turn();
+            }
+            Turn::Files {
+                files,
+                next,
+                active,
+                ..
+            } if *next < files.len() && *active < MAX_SYNC_OWNERS => {
+                // Retain the name until the directory barrier, even when
+                // another participant owns its only original descriptor.
+                let file = match &mut files[*next] {
+                    OwedFile::Object(_, file) | OwedFile::Root(_, file) => file.take(),
+                };
+                *next += 1;
+                let Some(mut file) = file else { continue };
+                *active += 1;
+                drop(turn);
+                let mut guard = SyncGuard(Some(inner));
+                observe(ExtentSync::File);
+                let result = file.sync_all();
+                observe(if result.is_ok() {
+                    ExtentSync::Complete
+                } else {
+                    ExtentSync::Failed
+                });
+                result?;
+                drop(file);
+                guard.0 = None;
+                turn = inner.settling.lock().map_err(|_| StoreError::Quarantined)?;
+                let Turn::Files { active, .. } = &mut *turn else {
+                    return Err(StoreError::Quarantined);
+                };
+                *active -= 1;
+            }
+            Turn::Files {
+                through,
+                files,
+                active: 0,
+                ..
+            } => {
+                let through = *through;
+                let files = std::mem::take(files);
+                *turn = Turn::Directory;
+                drop(turn);
+                let mut guard = SyncGuard(Some(inner));
+                observe(ExtentSync::Directory);
+                let result = inner.filesystem.sync_all(&inner.directory);
+                observe(if result.is_ok() {
+                    ExtentSync::Complete
+                } else {
+                    ExtentSync::Failed
+                });
+                result?;
+                publish(inner, &files, through)?;
+                guard.0 = None;
+                turn = inner.settling.lock().map_err(|_| StoreError::Quarantined)?;
+                *turn = Turn::Idle;
+                inner.sync_progress.notify_all();
+                // The last helper may own a newer barrier. Only the
+                // generation check at the top can release this caller.
+                continue;
+            }
+            Turn::Directory | Turn::Files { .. } => {
+                turn = inner
+                    .sync_progress
+                    .wait(turn)
+                    .map_err(|_| StoreError::Quarantined)?;
             }
         }
-        if !files.is_empty() {
-            inner.filesystem.sync_all(&inner.directory)?;
-        }
-        Ok::<_, io::Error>(())
-    })();
-    if let Err(error) = synced {
-        inner.quarantine();
-        return Err(error.into());
     }
+}
+
+fn publish(inner: &Inner, files: &[OwedFile], through: u64) -> Result<(), StoreError> {
     let mut state = inner.state()?;
-    for file in &files {
+    for file in files {
         match file {
             OwedFile::Object(id, _) => {
                 release(&mut state.owed.objects, id);
@@ -181,4 +307,35 @@ fn settle_through(inner: &Inner, generation: u64) -> Result<(), StoreError> {
     drop(state);
     inner.settled.fetch_max(through, Ordering::AcqRel);
     Ok(())
+}
+
+#[test]
+fn helping_an_earlier_turn_does_not_complete_a_newer_barrier() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = NodeExtentStore::open_serialized(
+        dir.path().join("store"),
+        Arc::new(crate::DirectFileSystem),
+        NodeExtentLimits::default(),
+    )
+    .unwrap();
+    let register = |byte| {
+        let bytes = vec![byte; 4096];
+        store
+            .put_deferred_extent_bytes(ExtentId::of(&bytes).unwrap(), &bytes)
+            .unwrap();
+        store.barrier().unwrap()
+    };
+    let first = register(1);
+    // Freeze the first participant immediately after it detached the
+    // registered descriptors. Force the later waiter to finish both turns.
+    {
+        let mut turn = store.inner.settling.lock().unwrap();
+        *turn = store.inner.state().unwrap().owed.begin_turn();
+    }
+    let second = register(2);
+    assert!(!first.settled() && !second.settled());
+    second.settle().unwrap();
+    assert!(first.settled());
+    assert!(second.settled());
+    assert!(store.inner.state().unwrap().owed.is_empty());
 }

@@ -16,6 +16,10 @@ use crate::raft::receipts::{
 };
 use cellar_logic::cell_group::{CellVersion, MutationSequence};
 
+#[path = "warm_writer.rs"]
+mod warm_writer;
+pub(crate) use warm_writer::WarmCellWriter;
+
 #[path = "cell_preparation.rs"]
 mod preparation;
 pub(crate) use preparation::{CellPrivatePreparation, CellPrivatePrepared, CellStageCapture};
@@ -200,6 +204,7 @@ pub struct CellPrivateExecutor {
     pending: Option<PendingCell>,
     preparing: Option<PreparationOwner>,
     poisoned: bool,
+    reusable: bool,
     receipt_cursor: Option<ClientId>,
     _lock: PrivateLock,
 }
@@ -223,13 +228,30 @@ pub(crate) struct CellPrivateRetirement {
 
 impl CellPrivateRetirement {
     pub(crate) fn finish(self) -> Result<(), ExecutionError> {
-        self.images
-            .retire(&self.pending._preview)
-            .map_err(storage)?;
-        self.pending
+        self.finish_observed(None)
+    }
+
+    pub(crate) fn finish_observed(
+        self,
+        performance: Option<&std::sync::Arc<crate::raft::performance::Registry>>,
+    ) -> Result<(), ExecutionError> {
+        use crate::raft::performance::Operation;
+        let timer = performance.map(|p| p.timer(Operation::SqlCleanupPreviewRetire));
+        let retired = self.images.retire(&self.pending._preview).map_err(storage);
+        if let Some(timer) = timer {
+            timer.finish(retired.is_ok());
+        }
+        retired?;
+        let timer = performance.map(|p| p.timer(Operation::SqlCleanupLogRelease));
+        let released = self
+            .pending
             .prepared
             .release_log_reservation()
-            .map_err(authority_failure)
+            .map_err(authority_failure);
+        if let Some(timer) = timer {
+            timer.finish(released.is_ok());
+        }
+        released
     }
 }
 
@@ -270,6 +292,13 @@ impl CellPrivateCleanup {
     }
 
     pub(crate) fn finish(self) -> Result<(), ExecutionError> {
+        self.finish_observed(None)
+    }
+
+    pub(crate) fn finish_observed(
+        self,
+        performance: Option<&std::sync::Arc<crate::raft::performance::Registry>>,
+    ) -> Result<(), ExecutionError> {
         let Self {
             options,
             lock,
@@ -280,7 +309,7 @@ impl CellPrivateCleanup {
         let store = options.images.root_store().cloned();
         // Inventory serialization can wait on another cell's physical I/O.
         // This work shares the joined cleanup task, never the SQL callback lane.
-        let retired = retirement.map_or(Ok(()), CellPrivateRetirement::finish);
+        let retired = retirement.map_or(Ok(()), |work| work.finish_observed(performance));
         let discarded = if discard {
             options.discard_cell_scratch().map_err(storage)
         } else {
@@ -402,6 +431,7 @@ impl CellPrivateExecutor {
             pending: None,
             preparing: None,
             poisoned: false,
+            reusable: false,
             receipt_cursor: None,
             _lock: lock,
         })

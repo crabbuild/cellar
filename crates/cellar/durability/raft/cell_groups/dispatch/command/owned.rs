@@ -68,8 +68,7 @@ impl CellCommandInvocation {
     }
 
     /// Whether this group's recent settle times predict that a write submitted
-    /// now would outlive the command's deadline. None of this node's writes
-    /// settling there means no prediction, so an idle group always admits.
+    /// now would outlive the command's deadline, including shared I/O.
     fn settle_misses_deadline(
         &self,
         runtime: &CellGroupRuntime,
@@ -351,8 +350,8 @@ impl CellCommandInvocation {
         // Once submitted, a write that outlives its deadline has an ambiguous
         // outcome. Refuse while it is still definite when this group's recent
         // settle times predict a miss. Only an exact cancellation proof refuses;
-        // an uncancellable preparation continues as before. An idle group has
-        // no estimate, so a drained backlog always admits and samples again.
+        // an uncancellable preparation continues as before. A drained node
+        // always admits and samples again.
         let group = attempt.route().history;
         if self.settle_misses_deadline(runtime, &group)?
             && self.cancel_unsubmitted(progress).await?
@@ -604,8 +603,13 @@ impl CellCommandInvocation {
                         .map_err(CellDispatchError::execution)?;
                     let wake = self.estimate_wake(runtime, &group);
                     if let Some(wait) = &self.capacity_wait {
-                        credit = self
-                            .wait_for_capacity(wait, attempt, roster, progress, &mut writers, wake)
+                        credit = runtime
+                            .log()
+                            .performance()
+                            .measure(
+                                crate::raft::performance::Operation::SqlCreditWait,
+                                self.wait_for_capacity(wait, attempt, roster, progress, wake),
+                            )
                             .await?;
                     } else {
                         let timer = self
@@ -613,11 +617,16 @@ impl CellCommandInvocation {
                             .domain
                             .sleep_until(wake)
                             .map_err(|_| closed())?;
+                        let waiting = runtime
+                            .log()
+                            .performance()
+                            .timer(crate::raft::performance::Operation::SqlWriterWait);
                         crate::asyncrt::select! {
                             result = progress.changed() => result.map_err(|_| closed())?,
                             result = writers.changed() => result.map_err(|_| closed())?,
                             _ = timer => (),
                         }
+                        waiting.finish(true);
                     }
                     waited = true;
                 }
@@ -662,14 +671,18 @@ impl CellCommandInvocation {
                         committed = ?status.committed,
                         "command waits for committed apply before SQL"
                     );
+                    // Recheck a live settlement forecast even if this group
+                    // makes no apply progress. With no competing writes the
+                    // original readiness deadline remains the only wake limit.
+                    let wake = self.estimate_wake(runtime, &group);
                     let timer = self
                         .dispatcher
                         .domain
-                        .sleep_until(self.session.deadline_ms())
+                        .sleep_until(wake)
                         .map_err(|_| closed())?;
                     crate::asyncrt::select! {
                         result = progress.changed() => result.map_err(|_| closed())?,
-                        _ = timer => return Err(CellDispatchError::runtime(RuntimeError::DeadlineExceeded)),
+                        _ = timer => (),
                     }
                     waited = true;
                 }
@@ -684,7 +697,6 @@ impl CellCommandInvocation {
         attempt: &CellRouteAttempt,
         roster: &crate::raft::cell_groups::controller::GroupRoster,
         progress: &mut watch::Receiver<()>,
-        writers: &mut watch::Receiver<()>,
         wake: u64,
     ) -> Result<Option<SqlStageCredit>, CellDispatchError> {
         // RPC and binding paths can wait on dependent work. They must not
@@ -714,7 +726,6 @@ impl CellCommandInvocation {
             crate::asyncrt::select! {
                 credit = &mut released => return Ok(credit),
                 result = progress.changed() => result.map_err(|_| closed())?,
-                result = writers.changed() => result.map_err(|_| closed())?,
                 _ = &mut timer => return Ok(None),
             }
         }

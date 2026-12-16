@@ -88,6 +88,10 @@ class Distributed(unittest.TestCase):
         distribution = verify_traffic(events, profile)
         self.assertTrue(traffic_objectives(summary, profile, distribution))
         self.assertEqual(distribution['in_window_per_second'], 1020)
+        for op in ('query', 'command'):
+            stats = distribution['by_operation'][op]
+            self.assertEqual(stats['offered'], stats['in_window'])
+            self.assertAlmostEqual(stats['latency_ms']['p99'], 1000/1020)
         events[101]['complete_seconds'] = 1.01
         distribution = verify_traffic(events, profile)
         self.assertEqual(distribution['in_window_per_second'], 1019)
@@ -171,13 +175,60 @@ class Distributed(unittest.TestCase):
         profile = catalog(3, 'balanced', 1800, 0, sustained=True)['profiles']['local-3-1k']
         summary = dict(latency_ms={'p99': 5}, error_fraction=0, counts={}, completed_per_second=1010)
         minutes = [60600] * 30
-        distribution = dict(completed_cells=1000, in_window_per_second=1010, completions_per_minute=minutes)
+        classes = {op: dict(offered=918000, in_window=909000, completed_cells=1000,
+                            per_minute_by_planned_node=[[10100]*3 for _ in range(30)],
+                            latency_ms={'p50': 5, 'p99': 20}) for op in ('query', 'command')}
+        distribution = dict(completed_cells=1000, in_window_per_second=1010, completions_per_minute=minutes, by_operation=classes)
         self.assertTrue(traffic_objectives(summary, profile, distribution))
         minutes[2] = 59999
         self.assertFalse(traffic_objectives(summary, profile, distribution))
         minutes[2] = 60600
+        for op in classes:
+            stats = classes[op]
+            stats['per_minute_by_planned_node'][0][0] -= 301
+            stats['per_minute_by_planned_node'][1][0] += 301
+            self.assertFalse(traffic_objectives(summary, profile, distribution))
+            stats['per_minute_by_planned_node'][0][0] += 301
+            stats['per_minute_by_planned_node'][1][0] -= 301
+            for key, bad in [('completed_cells', 999), ('latency_ms', {'p50': 5, 'p99': 151}), ('offered', 919000)]:
+                previous, stats[key] = stats[key], bad
+                self.assertFalse(traffic_objectives(summary, profile, distribution))
+                stats[key] = previous
+        self.assertTrue(traffic_objectives(summary, profile, distribution))
         summary['counts']['ambiguous'] = 1
         self.assertFalse(traffic_objectives(summary, profile, distribution))
+
+    def test_dual_cpu_sweep_uses_distinct_cores_and_exact_memory(self):
+        from raft_topology import vm_requirements, node_flags, cgroup_matches
+        for rate in (100, 250, 500, 750, 1020):
+            profile = catalog(3, 'balanced', 120, 30, dual_cpu=True, rate=rate, sql_workers=2)['profiles']['local-3-1k']
+            limits = profile['resources']
+            self.assertEqual(profile['arrival']['rate_per_second'], rate)
+            self.assertEqual(profile['slo']['min_completed_per_second'], 1000)
+            self.assertEqual(vm_requirements(3, limits), dict(cpus=9, memory_bytes=17 * 1024**3))
+            self.assertEqual([node_flags(i, limits)[3] for i in range(3)], ['0,1', '2,3', '4,5'])
+            row = dict(cpu_max='200000 100000', memory_max=4 * 1024**3, swap_max=0)
+            self.assertTrue(cgroup_matches(row, limits))
+            self.assertFalse(cgroup_matches({**row, 'cpu_max': '100000 100000'}, limits))
+            with self.assertRaises(ValueError):
+                validate_profile({**profile, 'resources': {**limits, 'node_memory_bytes': 3 * 1024**3}})
+        with self.assertRaises(ValueError):
+            catalog(3, 'balanced', 1800, 30, dual_cpu=True, rate=750, sustained=True)
+
+    def test_sql_workers_must_match_each_node_observation(self):
+        profile = catalog(3, 'balanced', 15, 0, dual_cpu=True, sql_workers=2)['profiles']['local-3-1k']
+        planned = profile_layout(profile).placement(3)
+        rows = [{'node': node, 'sample': {'resources': {
+            'physical_counts': dict(durable_groups=50, attached_groups=50, unattached_groups=0,
+                                    dormant_groups=0, pending_groups=0),
+            'execution_max_payload_bytes': 16*1024**2, 'sql_workers': 2}}} for node in (1, 2, 3)]
+        verify_populations(rows, planned, profile)
+        rows[1]['sample']['resources']['sql_workers'] = 4
+        with self.assertRaisesRegex(ValueError, 'worker count'):
+            verify_populations(rows, planned, profile)
+        del rows[1]['sample']['resources']['sql_workers']
+        with self.assertRaisesRegex(ValueError, 'worker count'):
+            verify_populations(rows, planned, profile)
 
     def test_invalid_profiles_are_refused(self):
         profile = catalog(5, 'balanced', 15, 0)['profiles']['local-5-1k']

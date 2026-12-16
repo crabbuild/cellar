@@ -89,6 +89,7 @@ impl Cells {
                         .activations
                         .hold_for_maintenance(&cell, &executor.rpc_activation_fence());
                 }
+                let mode = mode.entered();
                 self.preparing.push_back(Preparing {
                     task: Preparation::new(*input, domain.clone(), mode),
                     executor,

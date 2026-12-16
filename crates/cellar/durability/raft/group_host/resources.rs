@@ -56,11 +56,14 @@ impl CollectibleExtents {
         &self.store
     }
 
-    pub(super) fn needs_reclaim(&self) -> Result<bool, cellar_ltx::internal::StoreError> {
+    pub(super) fn needs_reclaim(
+        &self,
+        coalesce: bool,
+    ) -> Result<bool, cellar_ltx::internal::StoreError> {
         if !self.store.needs_reclaim()? {
             return Ok(false);
         }
-        if !self.warm_cache {
+        if !self.warm_cache && !coalesce {
             return Ok(true);
         }
         // Keep eligible verifier files as a charged cache below a quarter of
@@ -72,6 +75,14 @@ impl CollectibleExtents {
             .observer()
             .capture()
             .ok_or(cellar_ltx::internal::StoreError::Quarantined)?;
+        if !self.warm_cache {
+            // Only coalesce when the serving inventory has headroom in
+            // every dimension. Tiny or nearly full inventories drain eagerly.
+            return Ok(limits.max_roots.saturating_sub(usage.roots) < 32
+                || limits.max_objects.saturating_sub(usage.objects) < 32
+                || limits.max_root_extents.saturating_sub(usage.root_extents) < 32
+                || limits.max_bytes.saturating_sub(usage.bytes) < limits.max_bytes / 4);
+        }
         Ok(usage.roots == 0
             || usage.roots >= (limits.max_roots / 4).max(1)
             || usage.objects >= (limits.max_objects / 4).max(1)
