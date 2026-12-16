@@ -14,11 +14,44 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from raft_run import (audit_replicas, check_replica, drain_archive, verify_workspace_settings, capacity, check_capacity, main, matched_comparison, parse_manifest, read_json, reference_read_headers,
+from raft_run import (LoadHTTP, request, audit_replicas, check_replica, drain_archive, verify_workspace_settings, capacity, check_capacity, main, matched_comparison, parse_manifest, read_json, reference_read_headers,
                       summarize_ledger, validate_profile, verify_image)
 from raft_groups import Layout, group_members, profile_layout
 from raft_topology import verify_traffic
 from raft_workload import BatchedLedger, Ledger, WorkloadViolation, input_digest, model, run_load
+
+
+class LoadConnections(unittest.TestCase):
+    @patch('raft_run.http.client.HTTPConnection')
+    def test_exclusive_reuse_and_lost_reply_never_resends(self, dial):
+        base = 'http://127.0.0.1:1234'
+        client = LoadHTTP([base], 1)
+        connection = dial.return_value
+        response = connection.getresponse.return_value.__enter__.return_value
+        response.status, response.will_close = 200, False
+        response.read.return_value = b'{"ok":true}'
+        self.assertEqual(request(base, '/cells/1', 'token', load_http=client), (200, {'ok': True}))
+        connection.getresponse.side_effect = TimeoutError()
+        with self.assertRaises(TimeoutError):
+            request(base, '/cells/2', 'token', method='POST', body={'v': 1}, load_http=client)
+        self.assertEqual(dial.call_count, 1)
+        self.assertEqual(connection.request.call_count, 2)
+        connection.close.assert_called_once()
+        self.assertEqual(client.close(), {'opened': 1, 'reused': 1})
+
+    @patch('raft_run.http.client.HTTPConnection')
+    def test_overload_and_joined_connection_close(self, dial):
+        base = 'http://127.0.0.1:1234'
+        client = LoadHTTP([base], 1)
+        connection = dial.return_value
+        response = connection.getresponse.return_value.__enter__.return_value
+        response.status, response.will_close = 503, False
+        response.read.return_value = b'{"ambiguous":false}'
+        self.assertEqual(request(base, '/cells/1', 'token', method='POST', body={}, load_http=client),
+                         (503, {'ambiguous': False}))
+        connection.close.assert_not_called()
+        client.close()
+        connection.close.assert_called_once()
 
 
 class Profiles(unittest.TestCase):
@@ -369,6 +402,8 @@ class Comparison(unittest.TestCase):
             changed[key] = None
             with self.subTest(key=key), self.assertRaises(ValueError):
                 matched_comparison(left, changed)
+        with self.assertRaisesRegex(ValueError, 'connection reuse'):
+            matched_comparison(left, dict(right, reuse_load_http=True))
         right['durability_contract']['s3_before_ack'] = True
         with self.assertRaisesRegex(ValueError, 'durability_contract'):
             matched_comparison(left, right)
