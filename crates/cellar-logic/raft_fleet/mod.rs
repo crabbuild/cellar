@@ -14,8 +14,8 @@ pub mod scale_in;
 mod topology;
 
 pub use headroom::{
-    assess_headroom, FailureHeadroom, HeadroomError, HeadroomNode, HeadroomReport, HeadroomView,
-    MAX_HEADROOM_GROUPS, MAX_HEADROOM_NODES,
+    assess_headroom, scale_in_headroom, FailureHeadroom, HeadroomError, HeadroomNode,
+    HeadroomReport, HeadroomView, MAX_HEADROOM_GROUPS, MAX_HEADROOM_NODES,
 };
 pub use health::{HealthObservation, HealthPolicy, HealthTracker, NodeHealth};
 pub use ledger::{
