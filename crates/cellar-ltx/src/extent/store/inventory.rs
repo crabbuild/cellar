@@ -234,7 +234,8 @@ impl NodeExtentStore {
                 workspace_released: tokio::sync::watch::channel(()).0,
                 serialized,
                 settled: std::sync::atomic::AtomicU64::new(0),
-                settling: Mutex::new(()),
+                settling: Mutex::new(owed::Turn::Idle),
+                sync_progress: Condvar::new(),
                 _lock: lock,
             }),
         })

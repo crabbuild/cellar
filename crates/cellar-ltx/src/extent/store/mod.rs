@@ -226,8 +226,10 @@ struct Inner {
     serialized: bool,
     // The newest owed generation whose syncs and directory barrier completed.
     settled: std::sync::atomic::AtomicU64,
-    // Serializes settles; taken before the state lock, never inside it.
-    settling: Mutex<()>,
+    // Coordinates one generation at a time. Taken before the inventory
+    // state lock, never inside it or across file I/O.
+    settling: Mutex<owed::Turn>,
+    sync_progress: Condvar,
     _lock: HostFileLock,
 }
 

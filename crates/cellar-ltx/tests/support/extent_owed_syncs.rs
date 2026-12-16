@@ -265,3 +265,65 @@ fn live_collection_leaves_new_owed_names_for_a_later_turn() {
     assert!(pending.settled());
     assert_eq!(store.usage().unwrap().bytes, 0);
 }
+
+#[test]
+fn concurrent_barriers_share_file_work_and_wait_for_all_original_descriptors() {
+    use std::{sync::mpsc, thread, time::Duration};
+    for fail in [false, true] {
+        let (fixture, _) = Fixture::new(4096, 4096);
+        let store = &fixture.store;
+        let metrics = &fixture.files.metrics;
+        metrics.writeback_mode.store(1, Ordering::Release);
+        let before = metrics.dir_sync_calls.load(Ordering::Acquire);
+        let file_calls = metrics.file_sync_calls.load(Ordering::Acquire);
+        for byte in 1..=2 {
+            let bytes = vec![byte; 4096];
+            store
+                .put_deferred_extent_bytes(ExtentId::of(&bytes).unwrap(), &bytes)
+                .unwrap();
+        }
+        let barrier = store.barrier().unwrap();
+        let (entered, started) = mpsc::sync_channel(1);
+        let (release, held) = mpsc::sync_channel(1);
+        *metrics.before_file_sync.lock().unwrap() = Some(Box::new(move || {
+            entered.send(()).unwrap();
+            held.recv_timeout(Duration::from_secs(10)).unwrap();
+        }));
+        thread::scope(|scope| {
+            let first = scope.spawn(|| barrier.settle());
+            started.recv_timeout(Duration::from_secs(5)).unwrap();
+            let (second_entered, second_started) = mpsc::sync_channel(1);
+            *metrics.before_file_sync.lock().unwrap() = Some(Box::new(move || {
+                second_entered.send(()).unwrap();
+            }));
+            metrics.fail_sync.store(fail, Ordering::Release);
+            let second = scope.spawn(|| barrier.settle());
+            second_started.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(
+                metrics.file_sync_calls.load(Ordering::Acquire),
+                file_calls + 2
+            );
+            assert_eq!(metrics.dir_sync_calls.load(Ordering::Acquire), before);
+            assert!(!barrier.settled());
+            if fail {
+                assert!(second.join().unwrap().is_err());
+                release.send(()).unwrap();
+                assert!(first.join().unwrap().is_err());
+            } else {
+                release.send(()).unwrap();
+                first.join().unwrap().unwrap();
+                second.join().unwrap().unwrap();
+            }
+        });
+        assert_eq!(barrier.settled(), !fail);
+        assert_eq!(store.usage().unwrap().quarantined, fail);
+        assert_eq!(
+            metrics.dir_sync_calls.load(Ordering::Acquire),
+            before + usize::from(!fail)
+        );
+        assert_eq!(
+            metrics.file_sync_calls.load(Ordering::Acquire),
+            file_calls + 2
+        );
+    }
+}
