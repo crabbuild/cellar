@@ -178,7 +178,8 @@ closes. Any other root is verified.
 `RootView::image` caches read-only handles to its pinned local extents. Full
 independent verification derives bounded block hashes that the inventory retains
 across descriptor eviction. Each later read checks the opened file's length and
-rechecks the requested 64 KiB blocks against those hashes before exposing bytes.
+rechecks every block covering the request before exposing bytes. Extents up to
+256 KiB use 4 KiB verification blocks. Larger extents use 64 KiB blocks.
 This avoids scanning a complete 4 MiB extent again for every cold query handle.
 Proofs use at most 2 KiB of hash data per object, bounded by `max_objects`
 (32 MiB at the default 16,384 objects), plus proofs retained by admitted reader
