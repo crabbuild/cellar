@@ -150,10 +150,7 @@ impl NodeExtentStore {
 // Already admitted blocking owners can share a generation. Neither new
 // threads nor extra descriptors are required. An owner may be the only
 // participant and must always be able to finish the entire turn by itself.
-// A busy node can have dozens of groups waiting behind one generation.
-// Let up to sixteen of their existing blocking owners drain that generation
-// in parallel. Single-group traffic still uses only its own admitted owner.
-const MAX_SYNC_OWNERS: usize = 16;
+const MAX_SYNC_OWNERS: usize = 4;
 
 pub(super) enum Turn {
     Idle,
