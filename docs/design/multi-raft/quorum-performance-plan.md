@@ -845,9 +845,80 @@ incremental commands can wait for inventory refunds for at most half
 the remaining invocation time at opening, subject to the earlier
 settlement cutoff. A contended command can return overload before
 entry. The shared forecast also tracks the age of the oldest live
-settlement to account for recent stalls. These changes need a fresh
-Colima comparison. Keep Raft batching on hold until the deadline and
-replica checks pass.
+settlement to account for recent stalls. The next comparison includes
+these changes.
+
+### Image settlement and forwarding on 2026-12-16
+
+Live collection settles an observed image generation before taking the
+publication lock and skips names with newer outstanding syncs. A partial
+collection can wait up to 500 ms to combine retirements while inventory
+has headroom. Full batches and inventory pressure still drain promptly.
+
+Up to four admitted blocking callers share file syncs on the original
+descriptors. One caller syncs the directory after all files succeed.
+Each caller checks its own generation before returning. The runtime can
+overlap image and manifest page syncs with one additional blocking task
+per worker. Both must finish successfully before the root becomes
+selectable. The new timing counters measure each barrier separately.
+Their intervals can overlap each other and other groups' commands.
+
+While waiting for apply before SQL, admission now wakes to recheck the
+live settlement estimate even without a progress signal. The original
+command deadline, cancellation proof and receipt checks still apply.
+
+The three-voter reruns used the isolated workspace configuration above,
+1,000 cells across 50 RF3 groups, two SQL workers per node, a 30-second
+warmup and 120 seconds at 100 offers/s, split evenly between reads and
+commands. Rates exclude recovery and late replies. Stage times are means
+across the respective operations.
+
+| Revision | Reads/s | Commands/s | Changes/s | Command p99 ms | Image prep ms | Command settle ms | Refusals | Ambiguous |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Prior isolated `94f4425c1` | 49.77 | 10.23 | 8.63 | 3,936 | 250.75 | 807.05 | 4,724 | 29 |
+| Shared sync `f9c52d968` | 49.03 | 12.70 | 10.33 | 4,009 | 125.52 | 667.81 | 4,325 | 46 |
+| Local forwarding `b0bac3b89` | 49.36 | 12.72 | 10.23 | 4,305 | 125.55 | 680.37 | 4,396 | 16 |
+
+The shared sync run had 26 runtime deadlines and 20 command origin
+refusals in one group. Recovery stopped after 20 matching result pairs
+when another attempt hit the origin check. The local reference driver
+pins ingress to a voter that can lose leadership. The fixture now
+declares exact remote command origins for its single namespace. Managed
+and disaster setups keep their existing policies. A public node test
+replays the original command through a second voter and checks result,
+version and witness.
+
+The final run had no forwarding refusals. Of 12,000 offers, 96 were
+skipped by the generator, 4,319 received overload refusals, 77 received
+storage deadline rejections and 16 returned ambiguous runtime deadlines.
+Of 7,492 successful replies, 7,449 arrived within the window. Reads
+covered all 1,000 cells and successful in-window commands covered 797.
+Command p50 and p95 were 610 and 2,777 ms. Read p99 was 1,009 ms.
+Each ambiguous request spent at least five seconds on the wire.
+Recovery verified 16 matching receipt pairs and 16 follower reads.
+Retries can commit, so the original commit times remain unknown.
+
+Image sync averaged 1,395 ms and page sync 259 ms. The workspace
+capacity wait averaged 349 ms across 1,192 waits. Internal counters
+recorded 3,297 full opening queues and 1,009 deadline forecast refusals.
+Concurrent host builds and swapping affected the comparison. Lower
+mean preparation and settlement times coincided with worse command
+p99. All three windows failed qualification.
+
+Earlier fresh attempts also failed. One stopped during warmup with one
+reconciled deadline. A discarded prototype saw a seed leadership failure
+and then quarantined replicas during a separate startup. A regression
+test reproduced a helper returning after an older generation completed.
+The fix requires every helper to recheck its own generation. The corrected
+build had one unresolved seed deadline at cell 410 in one attempt and
+five reconciled warmup deadlines in another. Replica indexes alone
+cannot resolve the seed command.
+
+Keep Raft batching on hold. Ambiguity stopped escalation before the
+final archive and 3,000 pinned replica checks, higher rates and sustained
+qualification. Correlate individual command deadlines with outstanding
+image barriers, apply progress and admission waits on an idle host.
+Aggregate counters cannot distinguish these causes for a given command.
 
 ### P0 deliverables before independent-host qualification
 
