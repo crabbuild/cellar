@@ -1281,7 +1281,7 @@ impl CellGroupSqlPool {
         } else {
             self.inner
                 .admission
-                .reserve_retry(&cell, group, bytes, credit)
+                .reserve_retry(&cell, group, bytes, full, credit)
                 .map_err(|failure| self.stage_reservation_failure(failure))?
         };
         Ok((

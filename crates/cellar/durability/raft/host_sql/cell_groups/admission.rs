@@ -360,7 +360,7 @@ impl Admission {
         group: GroupHistory,
         bytes: usize,
     ) -> Result<(CellLease, Arc<Bytes>), Failure> {
-        self.reserve_retry(cell, group, bytes, None)
+        self.reserve_retry(cell, group, bytes, bytes, None)
     }
 
     pub(super) fn reserve_retry(
@@ -368,6 +368,7 @@ impl Admission {
         cell: &CellHistory,
         group: GroupHistory,
         bytes: usize,
+        full: usize,
         credit: Option<SqlStageCredit>,
     ) -> Result<(CellLease, Arc<Bytes>), Failure> {
         let mut state = self
@@ -386,6 +387,23 @@ impl Admission {
                     tokio::sync::TryAcquireError::Closed => unavailable(),
                 })
             })?;
+        // A queued reservation can fit even when another cell is already
+        // using the capture headroom in this group. Wait for that credit
+        // before dispatch instead of doing physical work and then failing
+        // growth. Reserve only the queued bytes below. The eventual growth
+        // still checks both banks atomically before entering SQLite.
+        if full > bytes && !state.closed && !state.retired.contains(&group) {
+            if let Some(bank) = state.groups.get(&group).and_then(Weak::upgrade) {
+                let (used, _) = bank.usage();
+                if full > bank.capacity().0.saturating_sub(used) {
+                    self.performance.increment(
+                        crate::raft::performance::Counter::SqlGroupAdmissionRefusals,
+                        1,
+                    );
+                    return Err(Failure::capacity(&bank, full, None));
+                }
+            }
+        }
         let bytes = self.reserve_bytes(&mut state, group, bytes, credit)?;
         state.cells.insert(key.clone());
         Ok((
