@@ -4,6 +4,18 @@
 
 use super::*;
 
+#[test]
+fn settlement_cutoff_only_limits_entry() {
+    let mode = CellSqlStageMode::InvokeWithSettlement {
+        latest: 75,
+        deadline: 100,
+    };
+    assert!(!mode.expired(74));
+    assert!(mode.expired(75));
+    assert!(!mode.entered().expired(75));
+    assert!(mode.entered().expired(100));
+}
+
 fn occupy(
     fixture: &Fixture,
     token: &crate::asyncrt::DomainToken,

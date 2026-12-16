@@ -913,7 +913,11 @@ impl CellCommandInvocation {
                 command,
                 self.dispatcher.class.clone(),
                 self.request.input.clone(),
-                CellSqlStageMode::InvokeBefore(latest).entry(credit),
+                CellSqlStageMode::InvokeWithSettlement {
+                    latest,
+                    deadline: attempt.deadline_ms(),
+                }
+                .entry(credit),
             )
             .await
         };

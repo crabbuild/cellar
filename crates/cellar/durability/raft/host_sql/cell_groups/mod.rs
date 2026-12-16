@@ -473,6 +473,12 @@ pub(crate) enum CellSqlStageMode {
     Lookup,
     Verification,
     InvokeBefore(u64),
+    /// Reserve settlement time only until the callback starts. A captured
+    /// invocation must still be prepared and sealed under its real deadline.
+    InvokeWithSettlement {
+        latest: u64,
+        deadline: u64,
+    },
 }
 
 pub(crate) struct StageEntry {
@@ -498,7 +504,14 @@ impl CellSqlStageMode {
     }
 
     fn expired(self, now: u64) -> bool {
-        matches!(self, Self::InvokeBefore(deadline) if now >= deadline)
+        matches!(self, Self::InvokeBefore(at) | Self::InvokeWithSettlement { latest: at, .. } if now >= at)
+    }
+
+    fn entered(self) -> Self {
+        match self {
+            Self::InvokeWithSettlement { deadline, .. } => Self::InvokeBefore(deadline),
+            mode => mode,
+        }
     }
 }
 
@@ -1203,8 +1216,10 @@ impl CellGroupSqlPool {
             .ok_or_else(|| self.stage_failure(overloaded(), true))?;
         // Only a public, single-stage invocation can defer capture credit.
         // RPC continuations and maintenance keep their joined reservations.
-        let incremental = matches!(mode, CellSqlStageMode::InvokeBefore(_))
-            && matches!(&callback, worker::Callback::Registered {
+        let incremental = matches!(
+            mode,
+            CellSqlStageMode::InvokeBefore(_) | CellSqlStageMode::InvokeWithSettlement { .. }
+        ) && matches!(&callback, worker::Callback::Registered {
                 admission: CommandAdmission::Public, commits: None, class, ..
             } if !class.is_cell_rpc(&attempt.request.operation));
         if full > self.inner.admission.limits().group_bytes {
