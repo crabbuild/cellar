@@ -64,8 +64,10 @@ SHARDS = (
     --test=generation_receive --test=host_activity --test=host_parity --test=host_windows
     --test=hosted_providers --test=json --test=lifecycle --test=named_allocations
     --test=node_lease_readback --test=openapi --test=pattern --test=primitives --test=private_clone
-    --test=providers --test=raft_command --test=raft_fleet_ledger --test=raft_fleet_repair
-    --test=raft_fleet_scale_in --test=raft_fleet_topology --test=replacement --test=routing_cache
+    --test=providers --test=raft_command --test=raft_fleet_headroom --test=raft_fleet_ledger
+    --test=raft_fleet_profile --test=raft_fleet_repair --test=raft_fleet_retirement
+    --test=raft_fleet_scale_in --test=raft_fleet_topology --test=raft_leader_load
+    --test=replacement --test=routing_cache
     --test=rpc_control_allocation
     --test=rpc_response_ownership --test=sandbox_fleet --test=sdk_events --test=service --test=sql
     --test=startup_confirmation --test=stream_snapshot --test=stream_snapshot_cache --test=streaming
