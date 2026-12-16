@@ -255,7 +255,11 @@ impl Cells {
                         if stage.growth.is_some()
                             && (stage.mode.expired(now)
                                 || (matches!(&stage.options, CellSqlOptions::Extents(_))
-                                    && self.opening.len() >= MAX_SPECULATIVE_OPENINGS)) =>
+                                    && (self.opening.len() >= MAX_SPECULATIVE_OPENINGS
+                                        || self
+                                            .opening
+                                            .iter()
+                                            .any(opening::Opening::waiting_for_capacity)))) =>
                     {
                         performance.increment(
                             if stage.mode.expired(now) {

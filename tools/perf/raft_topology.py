@@ -118,9 +118,12 @@ def verify_resources(report, nodes):
             require(raw['ReadonlyRootfs'] is True and raw['Tmpfs'] == expected
                     and raw['LogConfig'] == {'Type': 'json-file', 'Config': {'max-size': '5m', 'max-file': '2'}},
                     'readonly root, scratch or log bounds differ')
+    voter_tmpfs = dict(tmpfs)
+    if report.get('workspace_tmpfs'):
+        voter_tmpfs[raft_storage.SCRATCH] = raft_storage.SCRATCH_OPTIONS
     for index, limits in enumerate(report['limits']):
         require(limits == {'NanoCpus': width * 10**9, 'CpusetCpus': node_cpuset(index, width), 'Memory': memory,
-                           'MemorySwap': memory, 'Tmpfs': tmpfs}, 'node resource limits differ')
+                           'MemorySwap': memory, 'Tmpfs': voter_tmpfs}, 'node resource limits differ')
     store_tmpfs = {**tmpfs, '/logs': 'rw,nosuid,nodev,size=33554432,uid=10001,gid=10001'} if tmpfs else {}
     require(report['store_limits'] == {'NanoCpus': 2 * 10**9, 'CpusetCpus': f'{nodes*width},{nodes*width+1}',
                                       'Memory': 4 * 1024**3, 'MemorySwap': 4 * 1024**3, 'Tmpfs': store_tmpfs},

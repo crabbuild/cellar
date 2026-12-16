@@ -68,8 +68,7 @@ impl CellCommandInvocation {
     }
 
     /// Whether this group's recent settle times predict that a write submitted
-    /// now would outlive the command's deadline. None of this node's writes
-    /// settling there means no prediction, so an idle group always admits.
+    /// now would outlive the command's deadline, including shared I/O.
     fn settle_misses_deadline(
         &self,
         runtime: &CellGroupRuntime,
@@ -351,8 +350,8 @@ impl CellCommandInvocation {
         // Once submitted, a write that outlives its deadline has an ambiguous
         // outcome. Refuse while it is still definite when this group's recent
         // settle times predict a miss. Only an exact cancellation proof refuses;
-        // an uncancellable preparation continues as before. An idle group has
-        // no estimate, so a drained backlog always admits and samples again.
+        // an uncancellable preparation continues as before. A drained node
+        // always admits and samples again.
         let group = attempt.route().history;
         if self.settle_misses_deadline(runtime, &group)?
             && self.cancel_unsubmitted(progress).await?

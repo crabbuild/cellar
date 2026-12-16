@@ -23,14 +23,14 @@ struct Window {
     /// retransmission timer (RFC 6298).
     smoothed_ms: u64,
     deviation_ms: u64,
-    sampled: bool,
+    samples: u8,
     /// Submitted writes on this node that have not settled yet.
     in_flight: usize,
 }
 
 impl Window {
     fn record(&mut self, elapsed_ms: u64) {
-        if self.sampled {
+        if self.samples > 0 {
             let difference = self.smoothed_ms.abs_diff(elapsed_ms);
             self.deviation_ms = self
                 .deviation_ms
@@ -45,8 +45,8 @@ impl Window {
         } else {
             self.smoothed_ms = elapsed_ms;
             self.deviation_ms = elapsed_ms / 2;
-            self.sampled = true;
         }
+        self.samples = self.samples.saturating_add(1);
     }
 
     fn bound_ms(&self) -> u64 {
@@ -70,30 +70,40 @@ pub(in crate::raft::cell_groups) enum Settled {
 
 #[derive(Default)]
 pub(in crate::raft::cell_groups) struct Estimates {
-    groups: Mutex<BTreeMap<GroupHistory, Window>>,
+    windows: Mutex<Windows>,
+}
+
+#[derive(Default)]
+struct Windows {
+    groups: BTreeMap<GroupHistory, Window>,
+    node: Window,
 }
 
 impl Estimates {
-    /// Predicted upper bound on a new write's settle time in this group, or
-    /// None when no other submitted write is settling here. An idle group's
-    /// stale estimate never refuses, so a drained backlog admits again and
-    /// the next write samples the current settle time.
+    /// An idle group's stale history never refuses. A sampled group can
+    /// still compete for shared storage with other groups. Use the node
+    /// estimate only after a full smoothing window and overlapping writes.
+    /// Draining the node immediately removes this additional constraint.
     pub fn bound_ms(&self, group: &GroupHistory) -> Option<u64> {
-        let groups = self.groups.lock().ok()?;
-        groups
-            .get(group)
-            .filter(|window| window.sampled && window.in_flight > 0)
-            .map(Window::bound_ms)
+        let windows = self.windows.lock().ok()?;
+        let local = windows.groups.get(group).filter(|w| w.samples > 0)?;
+        let node = &windows.node;
+        let own = (local.in_flight > 0).then(|| local.bound_ms());
+        let shared = (node.samples >= 8 && node.in_flight >= 2 && node.in_flight > local.in_flight)
+            .then(|| node.bound_ms());
+        own.max(shared)
     }
 
     /// Track one submitted write until it settles. Dropping the guard without
     /// [`Settling::finish`] records no sample.
     pub fn start(self: &Arc<Self>, group: GroupHistory, now_ms: u64) -> Settling {
-        if let Ok(mut groups) = self.groups.lock() {
+        if let Ok(mut windows) = self.windows.lock() {
+            let Windows { groups, node } = &mut *windows;
             if !groups.contains_key(&group) && groups.len() >= MAX_GROUPS {
                 groups.retain(|_, window| window.in_flight > 0);
             }
             if groups.contains_key(&group) || groups.len() < MAX_GROUPS {
+                node.in_flight = node.in_flight.saturating_add(1);
                 let window = groups.entry(group).or_default();
                 window.in_flight = window.in_flight.saturating_add(1);
                 return Settling {
@@ -111,13 +121,16 @@ impl Estimates {
     }
 
     fn settle(&self, group: &GroupHistory, sample: Option<u64>) {
-        let Ok(mut groups) = self.groups.lock() else {
+        let Ok(mut windows) = self.windows.lock() else {
             return;
         };
+        let Windows { groups, node } = &mut *windows;
         if let Some(window) = groups.get_mut(group) {
-            window.in_flight = window.in_flight.saturating_sub(1);
-            if let Some(elapsed_ms) = sample {
-                window.record(elapsed_ms);
+            for active in [node, window] {
+                active.in_flight = active.in_flight.saturating_sub(1);
+                if let Some(elapsed_ms) = sample {
+                    active.record(elapsed_ms);
+                }
             }
         }
     }
@@ -186,6 +199,27 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_groups_reserve_time_for_shared_storage_only_while_busy() {
+        let estimates = Arc::new(Estimates::default());
+        let (a, b, c) = (group(1), group(2), group(3));
+        for _ in 0..7 {
+            estimates.start(a, 0).finish(Settled::Completed, 200);
+        }
+        let left = estimates.start(b, 0);
+        let right = estimates.start(c, 0);
+        assert_eq!(estimates.bound_ms(&a), None);
+        estimates
+            .start(b, 0)
+            .finish(Settled::DeadlineExceeded, 1200);
+        assert!(estimates.bound_ms(&a).unwrap() > 1200);
+        assert_eq!(estimates.bound_ms(&c), None);
+        drop(right);
+        assert_eq!(estimates.bound_ms(&a), None);
+        left.finish(Settled::Other, 5000);
+        assert_eq!(estimates.windows.lock().unwrap().node.in_flight, 0);
+    }
+
+    #[test]
     fn samples_follow_rfc6298_smoothing() {
         let estimates = Arc::new(Estimates::default());
         let a = group(1);
@@ -211,14 +245,14 @@ mod tests {
         assert!(estimates.bound_ms(&a).unwrap() > 1_000);
         drop(held);
         // Every guard released its in-flight count.
-        assert_eq!(estimates.groups.lock().unwrap()[&a].in_flight, 0);
+        assert_eq!(estimates.windows.lock().unwrap().groups[&a].in_flight, 0);
     }
 
     #[test]
     fn forgotten_idle_groups_admit_and_capacity_stays_bounded() {
         let estimates = Arc::new(Estimates::default());
         {
-            let mut groups = estimates.groups.lock().unwrap();
+            let groups = &mut estimates.windows.lock().unwrap().groups;
             for index in 0..MAX_GROUPS {
                 let mut bytes = [0; 16];
                 bytes[..8].copy_from_slice(&(index as u64 + 1).to_le_bytes());
@@ -232,8 +266,13 @@ mod tests {
         // A new group prunes idle entries instead of growing without bound.
         let fresh = group(0xee);
         let held = estimates.start(fresh, 0);
-        assert!(estimates.groups.lock().unwrap().len() <= MAX_GROUPS);
-        assert!(estimates.groups.lock().unwrap().contains_key(&fresh));
+        assert!(estimates.windows.lock().unwrap().groups.len() <= MAX_GROUPS);
+        assert!(estimates
+            .windows
+            .lock()
+            .unwrap()
+            .groups
+            .contains_key(&fresh));
         drop(held);
     }
 }

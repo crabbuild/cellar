@@ -40,10 +40,14 @@ fn waits_for_release(byte_limit: bool) -> anyhow::Result<()> {
         .wait_for_capacity_before(token.mono_ms()? + 10_000);
     let opened = AtomicUsize::new(0);
     let mut poll = |cx: &mut Context<'_>| {
-        opening.poll_with(cx, Ok(()), |root| {
+        let result = opening.poll_with(cx, Ok(()), |root| {
             opened.fetch_add(1, Ordering::Relaxed);
             root.ok_or_else(unavailable)
-        })
+        });
+        if result.is_ready() {
+            assert!(!opening.waiting_for_capacity());
+        }
+        result
     };
     let waker = waker();
     let mut cx = Context::from_waker(&waker);
@@ -120,8 +124,10 @@ fn capacity_wait_keeps_original_deadline() -> anyhow::Result<()> {
     let waker = waker();
     let mut cx = Context::from_waker(&waker);
     assert!(poll_root(&mut opening, &mut cx).is_pending());
+    assert!(!opening.waiting_for_capacity());
     runtime.block_on(token.blocking(|| ())?)?;
     assert!(poll_root(&mut opening, &mut cx).is_pending());
+    assert!(opening.waiting_for_capacity());
     let opened = AtomicUsize::new(0);
     let result = runtime.block_on(std::future::poll_fn(|cx| {
         opening.poll_with::<RootPrivateOptions>(

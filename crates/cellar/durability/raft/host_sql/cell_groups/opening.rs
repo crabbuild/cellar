@@ -99,6 +99,10 @@ pub(super) struct Opening {
 }
 
 impl Opening {
+    pub(super) fn waiting_for_capacity(&self) -> bool {
+        self.task.waiting_for_capacity()
+    }
+
     pub(super) fn close(mut self, closure: rpc::Closure) -> Result<(), ExecutionError> {
         let joined = self.task.close(&self.waker);
         let retired = self.starting.close_activation();

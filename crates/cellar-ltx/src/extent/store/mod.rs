@@ -221,6 +221,7 @@ struct Inner {
     state: Mutex<State>,
     idle: Condvar,
     deletions: workspace::Deletions,
+    disposable: Option<workspace::Disposable>,
     workspace_released: tokio::sync::watch::Sender<()>,
     serialized: bool,
     // The newest owed generation whose syncs and directory barrier completed.

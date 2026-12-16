@@ -31,6 +31,41 @@ fn digest(text: &str) -> Result<[u8; 32], StoreError> {
     Ok(bytes)
 }
 
+fn lock_directory(
+    filesystem: &dyn FileSystem,
+    directory: &Path,
+) -> Result<HostFileLock, StoreError> {
+    let lock_path = directory.join("extents.lock");
+    match filesystem.symlink_metadata(&lock_path) {
+        Ok(m) if !m.is_file || m.len != 0 => return Err(StoreError::Layout),
+        Ok(_) => (),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error.into()),
+    }
+    let lock = filesystem.lock_file(&lock_path)?;
+    filesystem.sync_all(&lock_path)?;
+    filesystem.sync_all(directory)?;
+    Ok(lock)
+}
+
+fn collect_workspace(
+    paths: &mut Vec<PathBuf>,
+    parent: &Path,
+    name: &str,
+    is_dir: bool,
+    limit: usize,
+) -> Result<(), StoreError> {
+    let id = digest(name.strip_prefix("w-").ok_or(StoreError::Layout)?)?;
+    if workspace::name(&id) != name || !is_dir {
+        return Err(StoreError::Layout);
+    }
+    if paths.len() >= limit {
+        return Err(StoreError::Limit);
+    }
+    paths.push(parent.join(name));
+    Ok(())
+}
+
 impl NodeExtentStore {
     /// Inventory names and lengths only. No data extent is scanned at startup,
     /// and no filename chooses an authoritative root. Partial known files stay
@@ -47,6 +82,10 @@ impl NodeExtentStore {
     /// node inventory. Disposable workspace directories have independent IDs
     /// and share the byte ledger without taking the image I/O lane. Waiting operations retain their caller's admission and
     /// must be joined at shutdown. Never call this mode on an async executor.
+    ///
+    /// An optional pre-provisioned `disposable` child is exclusively locked
+    /// and used only for disposable or growing workspaces. It may be volatile.
+    /// Durable creation and every published file stay on the main filesystem.
     pub fn open_serialized(
         directory: PathBuf,
         filesystem: Arc<dyn FileSystem>,
@@ -63,16 +102,8 @@ impl NodeExtentStore {
     ) -> Result<Self, StoreError> {
         limits.validate()?;
         create_dir_all_durable(filesystem.as_ref(), &directory)?;
-        let lock_path = directory.join("extents.lock");
-        match filesystem.symlink_metadata(&lock_path) {
-            Ok(m) if !m.is_file || m.len != 0 => return Err(StoreError::Layout),
-            Ok(_) => (),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-            Err(error) => return Err(error.into()),
-        }
-        let lock = filesystem.lock_file(&lock_path)?;
-        filesystem.sync_all(&lock_path)?;
-        filesystem.sync_all(&directory)?;
+        let lock = lock_directory(filesystem.as_ref(), &directory)?;
+        let mut disposable = None;
         let mut state = State::default();
         let mut workspaces = Vec::new();
         for entry in filesystem.read_dir_iter(&directory)? {
@@ -86,14 +117,38 @@ impl NodeExtentStore {
             }
             let metadata = filesystem.symlink_metadata(&directory.join(name))?;
             if name.len() == 66 && name.starts_with("w-") {
-                let id = digest(&name[2..])?;
-                if workspace::name(&id) != name || !entry.is_dir || !metadata.is_dir {
-                    return Err(StoreError::Layout);
+                collect_workspace(
+                    &mut workspaces,
+                    &directory,
+                    name,
+                    entry.is_dir && metadata.is_dir,
+                    limits.max_workspaces,
+                )?;
+                continue;
+            }
+            if serialized && name == "disposable" && entry.is_dir && metadata.is_dir {
+                let path = directory.join(name);
+                let scratch_lock = lock_directory(filesystem.as_ref(), &path)?;
+                for child in filesystem.read_dir_iter(&path)? {
+                    let child = child?;
+                    if child.file_name == "extents.lock" {
+                        continue;
+                    }
+                    let name = child.file_name.to_str().ok_or(StoreError::Layout)?;
+                    let metadata = filesystem.symlink_metadata(&path.join(name))?;
+                    collect_workspace(
+                        &mut workspaces,
+                        &path,
+                        name,
+                        child.is_dir && metadata.is_dir,
+                        limits.max_workspaces,
+                    )?;
                 }
-                if workspaces.len() >= limits.max_workspaces {
-                    return Err(StoreError::Limit);
-                }
-                workspaces.push(directory.join(name));
+                disposable = Some(workspace::Disposable {
+                    directory: path,
+                    _lock: scratch_lock,
+                    deletions: Default::default(),
+                });
                 continue;
             }
             if entry.is_dir || !metadata.is_file {
@@ -162,6 +217,9 @@ impl NodeExtentStore {
             workspace::discard(filesystem.as_ref(), path)?;
         }
         if !workspaces.is_empty() {
+            if let Some(scratch) = &disposable {
+                filesystem.sync_all(&scratch.directory)?;
+            }
             filesystem.sync_all(&directory)?;
         }
         Ok(Self {
@@ -172,6 +230,7 @@ impl NodeExtentStore {
                 state: Mutex::new(state),
                 idle: Condvar::new(),
                 deletions: Default::default(),
+                disposable,
                 workspace_released: tokio::sync::watch::channel(()).0,
                 serialized,
                 settled: std::sync::atomic::AtomicU64::new(0),

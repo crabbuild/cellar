@@ -61,6 +61,14 @@ pub enum WorkspaceCleanup {
     Failed,
 }
 
+// Mounted scratch has a separate lock and durability domain. A sync on
+// this directory must never satisfy a deletion from the durable inventory.
+pub(super) struct Disposable {
+    pub(super) directory: PathBuf,
+    pub(super) _lock: HostFileLock,
+    pub(super) deletions: Deletions,
+}
+
 pub(super) struct Deletions {
     removed: AtomicU64,
     // Independent of inventory and publication. A failed or panicking sync
@@ -110,6 +118,7 @@ struct Directory {
     path: PathBuf,
     bounds: WorkspaceBounds,
     charge: AtomicU64,
+    separate: bool,
     observe: Option<Box<dyn FnMut(WorkspaceCleanup) + Send + Sync>>,
 }
 
@@ -145,9 +154,13 @@ impl Drop for Directory {
                 observe(WorkspaceCleanup::Failed);
                 return Err(error);
             }
-            let result = self.inner.deletions.settle(&mut observe, || {
-                self.inner.filesystem.sync_all(&self.inner.directory)
-            });
+            let (parent, deletions) = if self.separate {
+                let scratch = self.inner.disposable.as_ref().ok_or(StoreError::Layout)?;
+                (&scratch.directory, &scratch.deletions)
+            } else {
+                (&self.inner.directory, &self.inner.deletions)
+            };
+            let result = deletions.settle(&mut observe, || self.inner.filesystem.sync_all(parent));
             observe(if result.is_ok() {
                 WorkspaceCleanup::Complete
             } else {
@@ -350,7 +363,13 @@ impl NodeExtentStore {
             } else {
                 Some(self.begin()?)
             };
-        let path = self.inner.directory.join(name(&id));
+        let scratch = self
+            .inner
+            .disposable
+            .as_ref()
+            .filter(|_| !matches!(durability, CreationDurability::Durable));
+        let parent = scratch.map_or(&self.inner.directory, |root| &root.directory);
+        let path = parent.join(name(&id));
         let result = (|| {
             {
                 let mut state = self.inner.state()?;
@@ -400,6 +419,7 @@ impl NodeExtentStore {
                 path: path.clone(),
                 bounds,
                 charge: AtomicU64::new(charge),
+                separate: scratch.is_some(),
                 observe: None,
             }));
             guard.complete = true;

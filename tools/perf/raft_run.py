@@ -459,6 +459,7 @@ def main():
     parser.add_argument('--output', type=Path)
     parser.add_argument('--context', default='colima-cellar-multi-raft')
     parser.add_argument('--port-base', type=port_base, default=20000)
+    parser.add_argument('--workspace-tmpfs', action='store_true', help='mount only disposable command scratch in bounded node memory')
     parser.add_argument('--workspace-limit', type=int, help='cap concurrent physical workspaces per voter independently of bytes')
     parser.add_argument('--workspace-slots', type=int, default=1, choices=range(1,17))
     parser.add_argument('--reuse-cell-writers', action='store_true')
@@ -482,6 +483,11 @@ def main():
     check_capacity(profile)
     check_arrivals(profile)
     require(0 <= args.seed_delay_ms <= 1000, 'invalid seed pacing')
+    if args.workspace_tmpfs:
+        require(args.isolated_storage and profile.get('image_mode', 'extents') == 'extents'
+                and profile['resources']['node_memory_bytes'] >= 4 * 1024**3
+                and args.workspace_slots == 1 and args.scenario == 'healthy',
+                'workspace tmpfs requires isolated healthy extent voters with at least 4 GiB')
     if args.workspace_limit is not None:
         require(1 <= args.workspace_limit <= 256 and not profile.get('sustained')
                 and (not args.reuse_cell_writers or args.workspace_limit >= 2*profile.get('sql_workers', 1)),
@@ -592,7 +598,10 @@ def run(args, profile, build, docker, cpus, memory):
         runtime_bounds = getattr(args, 'runtime_bounds', [])
         isolated = getattr(args, 'isolated_storage', False)
         def storage(name):
-            return raft_storage.arguments(name, isolated)
+            flags = raft_storage.arguments(name, isolated)
+            if getattr(args, 'workspace_tmpfs', False) and name in nodes:
+                flags.extend(raft_storage.scratch_arguments())
+            return flags
         if isolated:
             require(disks is None, 'cannot replace managed disk bounds')
             report['storage_devices'] = raft_storage.prepare(docker, args.image, owner, nodes, prefix + '-store')
@@ -688,6 +697,11 @@ def run(args, profile, build, docker, cpus, memory):
             startup_processes(docker, nodes, run_id)
             print(message, flush=True)
         wait_for_placement(profile['cells']['total'], balance, time.monotonic() + profile['timing']['startup_seconds'], placement_progress)
+        if getattr(args, 'workspace_tmpfs', False):
+            report['workspace_tmpfs'] = True
+            report['scratch_filesystems'] = raft_storage.capture_scratch(docker, nodes)
+            raft_storage.verify(report, node_count)
+            save()
         topology = {}
         def capture_topology(edge):
             rows = []

@@ -99,6 +99,12 @@ impl SqlOpening {
         Ok(())
     }
 
+    /// This opening already owns the worker's lane but the inventory has
+    /// refused it. Another speculative open cannot progress until a refund.
+    pub(super) fn waiting_for_capacity(&self) -> bool {
+        self.capacity_retry.is_some()
+    }
+
     fn retry_capacity(&mut self, error: &ExecutionError) -> Result<bool, ExecutionError> {
         let Some(deadline) = self.capacity_deadline else {
             return Ok(false);

@@ -1292,8 +1292,7 @@ impl CellGroupRuntime {
         self.inner.settles.start(history, now_ms)
     }
 
-    /// Predicted upper bound on a new write's settle time in `history`, or None
-    /// while no other submitted write from this node is settling there.
+    /// Predicted settle time under group or shared node contention.
     pub(in crate::raft::cell_groups) fn settle_bound_ms(
         &self,
         history: &GroupHistory,

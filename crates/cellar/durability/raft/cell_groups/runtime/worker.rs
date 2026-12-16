@@ -811,6 +811,30 @@ impl Worker {
                 return;
             };
             request.inbound = Some(permit);
+            // AtLeast reads need only a verified applied version. Register
+            // them with the bounded read owner without waiting for unrelated
+            // Ready I/O. Selection still checks the exact version, history,
+            // application fences and deadline on every turn. Keep ordered
+            // work, park transitions and quorum reads on their normal path.
+            if group.deferred.is_empty()
+                && group.park_write.is_none()
+                && !group.owner.park_fenced()
+                && matches!(&request.command, Command::Read(read)
+                    if matches!(&read.kind, reads::ReadKind::Cell(_, CellReadConsistency::AtLeast(_))))
+            {
+                let now = match self.domain.mono_ms() {
+                    Ok(now) => now,
+                    Err(_) => {
+                        reply(request, Err(RuntimeError::Closed));
+                        return;
+                    }
+                };
+                if let Command::Read(read) = request.command {
+                    self.cell_reads
+                        .start(history, &mut group.owner, *read, request.reply, now);
+                    return;
+                }
+            }
             group.push_deferred(request, &self.log);
         }
         group.wake(history, &mut self.order);

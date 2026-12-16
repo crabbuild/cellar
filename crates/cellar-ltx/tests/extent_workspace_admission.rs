@@ -139,6 +139,80 @@ fn workspace_creation_reuses_only_the_open_inventory_ancestor_barriers() {
 }
 
 #[test]
+fn disposable_mount_is_exclusive_charged_and_distinct_from_durable_storage() {
+    let directory = retained_directory();
+    let path = directory.path().join("store");
+    let scratch = path.join("disposable");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let files = files(directory.path());
+    let open = || {
+        NodeExtentStore::open_serialized(
+            path.clone(),
+            files.clone(),
+            NodeExtentLimits {
+                max_workspaces: 2,
+                ..Default::default()
+            },
+        )
+    };
+    let store = open().unwrap();
+    let private = store.create_growing_workspace([1; 32], bounds()).unwrap();
+    let durable = store.create_workspace([2; 32], bounds()).unwrap();
+    assert_eq!(private.directory().parent(), Some(scratch.as_path()));
+    assert_eq!(durable.directory().parent(), Some(path.as_path()));
+    assert_eq!(
+        store.usage().unwrap().workspace_bytes,
+        bounds().initial_reservation().unwrap() + bounds().reservation().unwrap()
+    );
+    assert!(matches!(
+        store.create_disposable_workspace([1; 32], bounds()),
+        Err(StoreError::Busy)
+    ));
+    assert!(matches!(
+        store.create_disposable_workspace([3; 32], bounds()),
+        Err(StoreError::Limit)
+    ));
+    assert!(NodeExtentStore::open(scratch.clone(), files.clone(), Default::default()).is_err());
+    let stale = private.directory().to_owned();
+    drop(durable);
+    files.metrics.fail_dir_sync.store(true, Ordering::Release);
+    drop(private);
+    assert!(store.usage().unwrap().quarantined);
+    assert_eq!(
+        store.usage().unwrap().workspace_bytes,
+        bounds().initial_reservation().unwrap()
+    );
+    drop(store);
+    files.metrics.fail_dir_sync.store(false, Ordering::Release);
+    std::fs::create_dir(&stale).unwrap();
+    std::fs::write(stale.join("working.sqlite"), b"torn").unwrap();
+    let unknown = scratch.join("unexpected");
+    std::fs::write(&unknown, b"unowned").unwrap();
+    assert!(matches!(open(), Err(StoreError::Layout)));
+    assert!(stale.exists());
+    std::fs::remove_file(unknown).unwrap();
+    let reopened = open().unwrap();
+    assert!(!stale.exists());
+    assert_eq!(reopened.usage().unwrap().workspace_bytes, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn disposable_mount_rejects_symlinks_before_cleanup() {
+    let directory = retained_directory();
+    let path = directory.path().join("store");
+    let target = directory.path().join("outside");
+    std::fs::create_dir(&path).unwrap();
+    std::fs::create_dir(&target).unwrap();
+    std::os::unix::fs::symlink(&target, path.join("disposable")).unwrap();
+    assert!(matches!(
+        NodeExtentStore::open_serialized(path, Arc::new(DirectFileSystem), Default::default()),
+        Err(StoreError::Layout)
+    ));
+    assert!(!target.join("extents.lock").exists());
+}
+
+#[test]
 fn deletion_sync_covers_only_removals_registered_before_it_started() {
     use cellar_ltx::internal::WorkspaceCleanup;
     let directory = retained_directory();
