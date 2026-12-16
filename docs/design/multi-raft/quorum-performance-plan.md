@@ -706,6 +706,88 @@ batching on hold. Next isolate preview retirement, log reservation release,
 directory removal and parent sync within cleanup. Capture per-group
 archive progress through the final drain and repeat on isolated storage.
 
+### Workspace cleanup and archive drain on 2026-12-15
+
+**Archive coverage recovered in five measured drains. Throughput and
+availability qualification failed.** The same three-voter Colima profile
+used two vCPUs, 4 GiB without swap, two SQL workers and four physical
+workspaces per voter. The 1,408 MiB inventory, single workspace slot,
+disabled writer reuse, separate guest disks and RustFS container were
+unchanged.
+All disks still shared one external drive. Fresh runs used 1,000 active
+cells in 50 RF3 groups, 20 cells each. Seed spacing was 500 ms. A balanced
+50/50 workload ran for 30 s of warmup and 120 s of measurement.
+
+- [Workspace release](../../../crates/cellar-ltx/src/extent/store/workspace.rs)
+  assigns a ticket after removal. A parent sync covers the tickets observed
+  before it starts. A failed sync preserves the affected charges and
+  quarantines the store. No inventory lock spans the sync.
+- [Command previews](../../../crates/cellar/durability/raft/execution/images.rs)
+  use transient roots. Private preparation and pending settlement retain
+  pins. Committed apply still rechecks the image and binds its barrier.
+- [Archive receive](../../../crates/cellar/durability/raft/cell_groups/checkpoint/receive.rs)
+  transfers verified files into the bounded sync set. It settles before
+  returning a complete checkpoint. [Replay](../../../crates/cellar/durability/raft/cell_groups/archive/replay.rs)
+  settles the prefix before rechecking the final closure. Live snapshot
+  installation keeps immediate staging.
+- The [runner](../../../tools/perf/raft_run.py) polls the highest required
+  index in each group and records progress in `archive-progress.jsonl`.
+  All 1,000 individual observations still have to match scope and cover
+  the acknowledged history within 60 s, including scan time. Balanced
+  healthy runs now start this clock before the 3,000 pinned replica reads.
+  Fault runs preserve their original verification order.
+
+Two preliminary 100/s runs finished measurement but stopped during the
+replica audit before final archive verification. At `f3e18e07f` physical
+cleanup averaged 164.20 ms, including 38.97 ms retiring previews. The
+audit reported only a combined failure. At `a24ca9c4b` transient previews
+reduced observed retirement to 0.001 ms and cleanup to 120.00 ms. Voter
+2 returned HTTP 503 for cell 652. Neither run established a state mismatch.
+
+The sweep below used `5a3b83845`. Each row is a fresh run. Rates and p99
+include successful in-window completions only. Refusals count server
+command rejections. Skips count busy-cell arrivals of either class.
+A verified row passed offline history replay, all 3,000 replica checks
+and final archive coverage. No row met the traffic objectives.
+
+| Offered/s | Goodput/s | Reads/s | Commands/s | Changes/s | Command p99 ms | Read p99 ms | Refusals | Skips | Cleanup mean ms | Archive s | Audit |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 100 | 75.73 | 50.00 | 25.73 | 19.18 | 2,531 | 429 | 2,892 | 0 | 120.57 | 29.42 | Replica deadline |
+| 100 | 73.27 | 49.98 | 23.29 | 17.67 | 2,568 | 595 | 3,184 | 0 | 131.64 | 26.98 | Verified |
+| 250 | 147.57 | 124.78 | 22.78 | 16.98 | 2,340 | 375 | 12,242 | 0 | 120.65 | 26.68 | Verified |
+| 500 | 267.32 | 243.82 | 23.50 | 17.81 | 2,376 | 368 | 26,535 | 1,362 | 119.08 | 27.26 | Replica deadline |
+| 500 | 264.51 | 241.63 | 22.88 | 17.30 | 2,592 | 485 | 26,340 | 1,889 | 124.86 | 28.81 | Verified |
+| 750 | 360.73 | 339.15 | 21.58 | 16.58 | 3,024 | 622 | 38,638 | 8,019 | 129.90 | — | Ambiguous command |
+
+Each measured drain began with 48 groups behind on archive coverage.
+The probed voters had already applied the required indexes. All five
+drains reached zero lag, including both runs that later hit a pinned
+read deadline. Those reads returned HTTP 503 after 252 ms on voter 2
+at 100/s and 254 ms on voter 3 at 500/s. Fresh repeats passed unchanged
+250 ms attempts. The cause of the intermittent delay remains open.
+
+Against the previous 100/s observation, the verified repeat reduced
+mean physical cleanup from 180.43 to 131.64 ms and private opening from
+430 to 349 ms. Command goodput increased from 20.73 to 23.29/s. Command
+p99 rose from 2,539 to 2,568 ms and read p99 from 377 to 595 ms. Shared
+host variation, the changed audit order and the missing reverse comparison
+limit attribution. In that repeat 2,816 removals required 1,929 parent
+syncs. Each removal averaged 4.30 ms of deletion and 73.34 ms waiting.
+Actual syncs averaged 78.79 ms each. Preview retirement and log release
+each averaged about 0.001 ms. Timings overlap.
+
+At 750/s one command returned an ambiguous deadline after 5,045 ms.
+The independent recovery audit confirmed one receipt and one follower
+read using the original identity. A retry can itself commit the change.
+No recovery result counts toward goodput. The run stopped before the final
+archive and replica audits. The 1,020/s step and sustained test did
+not run.
+
+Keep Raft batching on hold. Trace pinned reads and mutation deadlines
+against inventory and device waits, and reduce waiting for parent sync
+without early refunds. At 750/s a full opening queue accounted for
+38,416 command refusals. Voters averaged only 0.24 CPU cores each.
+
 ### P0 deliverables before independent-host qualification
 
 1. **Benchmark driver.** Reuse the [reference application](../../../tools/perf/raft_workload.rs)
