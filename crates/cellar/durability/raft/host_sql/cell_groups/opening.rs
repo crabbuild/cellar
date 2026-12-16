@@ -298,10 +298,11 @@ impl Cells {
                     .observed(self.performance.clone());
                 let task = match &starting {
                     Starting::Command(command) => match command.stage.mode {
-                        CellSqlStageMode::InvokeBefore(deadline)
-                        | CellSqlStageMode::InvokeWithSettlement {
-                            latest: deadline, ..
-                        } => task
+                        CellSqlStageMode::InvokeWithSettlement { latest, deadline } => task
+                            .growing_wal(command.growth.is_some())
+                            .wait_for_capacity_before(latest)
+                            .reserve_completion_time(now, deadline),
+                        CellSqlStageMode::InvokeBefore(deadline) => task
                             .growing_wal(command.growth.is_some())
                             .wait_for_capacity_before(deadline),
                         _ => task,

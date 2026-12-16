@@ -242,11 +242,82 @@ fn permanently_oversized_workspace_refuses() -> anyhow::Result<()> {
 }
 
 #[test]
-fn release_between_allocation_and_join_is_observed_without_polling() -> anyhow::Result<()> {
+fn spent_refund_budget_refuses_only_a_contended_opening() -> anyhow::Result<()> {
     let runtime = runtime()?;
     let domain = crate::asyncrt::ExecutionDomain::new(runtime.handle().clone());
     let token = domain.services().domain_token().unwrap();
     let fixture = Fixture::new()?;
+    let mut roots = occupy(&fixture, &token)?;
+    let open = || -> anyhow::Result<_> {
+        Ok(fixture
+            .opening(&token, "Counter:budget")?
+            .growing_wal(true)
+            .wait_for_capacity_before(token.mono_ms()? + 10_000)
+            .reserve_completion_time(0, 0))
+    };
+    let mut blocked = open()?;
+    assert!(matches!(
+        poll_root(&mut blocked, &mut Context::from_waker(&waker())),
+        Poll::Ready(Err(ExecutionError::Refused(CommandFailure::Overloaded)))
+    ));
+    drop(blocked);
+    assert_eq!(fixture.lane.available_permits(), 1);
+    drop(roots.pop());
+    let mut ready = open()?;
+    let opened = runtime.block_on(async {
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            std::future::poll_fn(|cx| poll_root(&mut ready, cx)),
+        )
+        .await
+    })??;
+    drop(opened);
+    drop(ready);
+    drop(roots);
+    fixture.empty()?;
+    runtime.block_on(domain.shutdown());
+    Ok(())
+}
+
+#[test]
+fn full_item_bank_parks_growing_open_before_blocking_dispatch() -> anyhow::Result<()> {
+    let runtime = runtime()?;
+    let domain = crate::asyncrt::ExecutionDomain::new(runtime.handle().clone());
+    let token = domain.services().domain_token().unwrap();
+    let fixture = Fixture::new()?;
+    let mut roots = occupy(&fixture, &token)?;
+    let mut opening = fixture
+        .opening(&token, "Counter:preflight")?
+        .growing_wal(true)
+        .wait_for_capacity_before(token.mono_ms()? + 10_000);
+    assert!(poll_root(&mut opening, &mut Context::from_waker(&waker())).is_pending());
+    // The first poll already owns the release subscription, without
+    // needing a failed blocking task and an extra SQL worker turn.
+    assert!(opening.waiting_for_capacity());
+    drop(roots.pop());
+    let opened = runtime.block_on(async {
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            std::future::poll_fn(|cx| poll_root(&mut opening, cx)),
+        )
+        .await
+    })??;
+    assert_eq!(fixture.images.usage()?.workspaces, 2);
+    drop(opened);
+    drop(opening);
+    drop(roots);
+    fixture.empty()?;
+    runtime.block_on(domain.shutdown());
+    Ok(())
+}
+
+#[test]
+fn release_between_allocation_and_join_is_observed_without_polling() -> anyhow::Result<()> {
+    let runtime = runtime()?;
+    let domain = crate::asyncrt::ExecutionDomain::new(runtime.handle().clone());
+    let token = domain.services().domain_token().unwrap();
+    // Leave an item slot so the real allocator encounters the byte limit.
+    let fixture = Fixture::with_capacity(3, |charge| 2 * charge)?;
     let mut roots = occupy(&fixture, &token)?;
     assert!(!roots[0].workspace.has_headroom());
     let mut opening = fixture

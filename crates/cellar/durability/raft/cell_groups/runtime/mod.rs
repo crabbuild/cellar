@@ -1297,7 +1297,9 @@ impl CellGroupRuntime {
         &self,
         history: &GroupHistory,
     ) -> Option<u64> {
-        self.inner.settles.bound_ms(history)
+        self.inner
+            .settles
+            .bound_ms(history, self.inner.domain.mono_ms().ok()?)
     }
 
     pub async fn complete_apply(

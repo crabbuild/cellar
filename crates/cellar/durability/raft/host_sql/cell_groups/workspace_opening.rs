@@ -28,6 +28,7 @@ pub(super) struct SqlOpening {
     entered: Arc<AtomicBool>,
     prepared: Option<RootPrivateOptions>,
     capacity_deadline: Option<u64>,
+    refund_until: Option<u64>,
     growing: bool,
     releases: Option<tokio::sync::watch::Receiver<()>>,
     capacity_retry: Option<BoxFuture<'static, ()>>,
@@ -59,6 +60,7 @@ impl SqlOpening {
             entered: Arc::new(AtomicBool::new(false)),
             prepared: None,
             capacity_deadline: None,
+            refund_until: None,
             growing: false,
             releases: None,
             capacity_retry: None,
@@ -88,35 +90,66 @@ impl SqlOpening {
         self
     }
 
+    /// A speculative writer must leave time for capture and durable
+    /// settlement. Bound only a contended inventory wait, once per opening.
+    /// Neither an uncontended allocation nor an entered callback loses time.
+    pub(super) fn reserve_completion_time(mut self, now: u64, deadline: u64) -> Self {
+        if self.growing {
+            self.refund_until = Some(now + deadline.saturating_sub(now).div_ceil(2));
+        }
+        self
+    }
+
     fn check_capacity_deadline(&self) -> Result<(), ExecutionError> {
         if let Some(deadline) = self.capacity_deadline {
-            if self.domain.mono_ms().map_err(|_| unavailable())? >= deadline {
+            let now = self.domain.mono_ms().map_err(|_| unavailable())?;
+            if now >= deadline {
                 return Err(crate::raft::execution::authority_failure(
                     RuntimeError::DeadlineExceeded,
                 ));
+            }
+            // A release can reach the SQL worker after the wait budget.
+            if self.capacity_retry.is_some() && self.refund_until.is_some_and(|at| now >= at) {
+                return Err(overloaded());
             }
         }
         Ok(())
     }
 
-    /// This opening already owns the worker's lane but the inventory has
-    /// refused it. Another speculative open cannot progress until a refund.
+    /// This opening owns the worker's lane and is waiting for a refund.
+    /// Another speculative open cannot progress on that lane.
     pub(super) fn waiting_for_capacity(&self) -> bool {
         self.capacity_retry.is_some()
     }
 
-    fn retry_capacity(&mut self, error: &ExecutionError) -> Result<bool, ExecutionError> {
+    fn wait_for_refund(
+        &mut self,
+        refusal: Option<&ExecutionError>,
+    ) -> Result<bool, ExecutionError> {
         let Some(deadline) = self.capacity_deadline else {
             return Ok(false);
         };
-        if !matches!(error, ExecutionError::Refused(CommandFailure::Overloaded))
-            || self.prepared.is_some()
+        if self.prepared.is_some()
+            || !matches!(
+                refusal,
+                None | Some(ExecutionError::Refused(CommandFailure::Overloaded))
+            )
         {
             return Ok(false);
         }
         let CellSqlOptions::Extents(options) = &self.options else {
             return Ok(false);
         };
+        let Some((usage, limits)) = options.images.observer().capture() else {
+            return Ok(false);
+        };
+        // The subscription predates this snapshot. A full item bank can
+        // only become available through a workspace release. Byte pressure
+        // alone may clear when an unrelated extent is reclaimed, so let the
+        // real allocator decide that case before waiting.
+        if refusal.is_none() && usage.workspaces < limits.max_workspaces {
+            return Ok(false);
+        }
         let bounds = RootPrivateOptions::workspace_bounds(options.limits)?;
         let charge = if self.growing {
             bounds.initial_reservation()
@@ -124,9 +157,6 @@ impl SqlOpening {
             bounds.reservation()
         }
         .map_err(crate::raft::execution::storage)?;
-        let Some((usage, limits)) = options.images.observer().capture() else {
-            return Ok(false);
-        };
         // This is a discardable scheduling hint. Allocation still acquires the
         // required reservation from the live store. Do not wait for a
         // workspace that cannot fit even after live workspace owners release.
@@ -145,6 +175,10 @@ impl SqlOpening {
             return Err(crate::raft::execution::authority_failure(
                 RuntimeError::DeadlineExceeded,
             ));
+        }
+        let deadline = self.refund_until.map_or(deadline, |at| deadline.min(at));
+        if now >= deadline {
+            return Err(overloaded());
         }
         // At most one entered creation per existing SQL worker retains this
         // lane. Neither SQL nor another blocking owner waits for disk credit.
@@ -212,7 +246,7 @@ impl SqlOpening {
                 {
                     if self.entered.load(Ordering::Acquire) {
                         if self.denied.is_none() {
-                            match self.retry_capacity(&error) {
+                            match self.wait_for_refund(Some(&error)) {
                                 Ok(true) => continue,
                                 Ok(false) => (),
                                 Err(error) => {
@@ -257,11 +291,11 @@ impl SqlOpening {
                     if retry.as_mut().poll(cx).is_pending() {
                         return Poll::Pending;
                     }
-                    self.capacity_retry = None;
                     if let Err(error) = self.check_capacity_deadline() {
                         self.denied = Some(error);
                         continue;
                     }
+                    self.capacity_retry = None;
                     if let Some(timer) = self.capacity_time.take() {
                         timer.finish(true);
                     }
@@ -305,6 +339,16 @@ impl SqlOpening {
                     .map(|_| options.images.workspace_releases());
                 let growing = self.growing;
                 let options = options.clone();
+                if growing {
+                    match self.wait_for_refund(None) {
+                        Ok(true) => continue,
+                        Ok(false) => (),
+                        Err(error) => {
+                            self.denied = Some(error);
+                            continue;
+                        }
+                    }
+                }
                 let cell = self.cell.clone();
                 let returned = self.returned.clone();
                 self.entered.store(false, Ordering::Release);
