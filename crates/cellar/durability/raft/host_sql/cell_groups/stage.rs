@@ -5,6 +5,10 @@
 use super::*;
 use crate::raft::execution::{CellStageCapture, ReceiptSettlementCapture};
 
+// Bound immutable work per worker even when disposable scratch is free.
+// Shared admission still charges the cell, command and pending proposal.
+const MAX_CAPTURED_WITHOUT_WORKSPACE: usize = 3;
+
 impl Cells {
     pub(super) fn capture_stage(
         &mut self,
@@ -32,8 +36,6 @@ impl Cells {
         ) && crate::raft::execution::binding_seal::maintains_bindings(
             &attempt.request.operation,
         );
-        // Keep at most two extra immutable producers per worker. Existing
-        // per-cell, byte and pending admission still covers their full lifetime.
         let disposable = matches!(mode, CellSqlStageMode::InvokeWithSettlement { .. })
             && matches!(
                 &callback,
@@ -43,7 +45,7 @@ impl Cells {
                     class, ..
                 } if !class.is_cell_rpc(&attempt.request.operation)
             )
-            && self.pending.len() + self.preparing.len() < 2;
+            && self.pending.len() + self.preparing.len() < MAX_CAPTURED_WITHOUT_WORKSPACE;
         let captured = match callback {
             Callback::Verification(callback) => {
                 executor.capture(attempt, mode.allows_new(), callback)

@@ -150,6 +150,10 @@ impl FileSystem for RootedFileSystem {
         self.inner.open(path)
     }
 
+    fn open_immutable_extent(&self, path: &Path) -> io::Result<HostFile> {
+        self.inner.open_immutable_extent(path)
+    }
+
     fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
         self.inner.write(path, bytes)
     }

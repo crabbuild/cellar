@@ -337,6 +337,12 @@ pub trait FileSystem: Send + Sync {
 
     fn open(&self, path: &Path) -> io::Result<HostFile>;
 
+    /// Open an immutable inventory file for reading. Its access time has no
+    /// retention meaning. Providers may suppress access-time updates.
+    fn open_immutable_extent(&self, path: &Path) -> io::Result<HostFile> {
+        self.open(path)
+    }
+
     fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()>;
 
     fn sync_all(&self, path: &Path) -> io::Result<()>;
@@ -762,6 +768,30 @@ impl FileSystem for DirectFileSystem {
         }))
     }
 
+    fn open_immutable_extent(&self, path: &Path) -> io::Result<HostFile> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            // A first page read can otherwise wait for an unrelated journal
+            // commit just to dirty atime. Preserve ordinary access for a
+            // readable file owned by another uid or an unsupported filesystem.
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOATIME)
+                .open(path)
+            {
+                Ok(file) => return Ok(HostFile::from_io(DirectFile { file })),
+                Err(error)
+                    if matches!(
+                        error.raw_os_error(),
+                        Some(libc::EPERM | libc::EINVAL | libc::EOPNOTSUPP)
+                    ) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        self.open(path)
+    }
+
     fn create_new(&self, path: &Path) -> io::Result<HostFile> {
         Ok(HostFile::from_io(DirectFile {
             file: std::fs::OpenOptions::new()
@@ -1040,6 +1070,22 @@ impl Default for LtxHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn immutable_extent_reads_preserve_access_time_on_owned_local_files() {
+        use std::time::SystemTime;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("extent");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(4096).unwrap();
+        file.set_times(std::fs::FileTimes::new().set_accessed(SystemTime::UNIX_EPOCH))
+            .unwrap();
+        let before = file.metadata().unwrap().accessed().unwrap();
+        let mut reader = DirectFileSystem.open_immutable_extent(&path).unwrap();
+        assert_eq!(reader.read_exact_at(0, 4096).unwrap(), vec![0; 4096]);
+        assert_eq!(file.metadata().unwrap().accessed().unwrap(), before);
+    }
 
     #[test]
     fn cloned_hosts_select_filesystems_without_changing_their_peers() {
