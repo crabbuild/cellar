@@ -917,7 +917,8 @@ impl CellCommandInvocation {
                     latest,
                     deadline: attempt.deadline_ms(),
                 }
-                .entry(credit),
+                .entry(credit)
+                .with_forecast(runtime.settlement_forecast(attempt.route().history)),
             )
             .await
         };

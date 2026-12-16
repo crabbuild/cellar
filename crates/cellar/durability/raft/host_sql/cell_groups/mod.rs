@@ -28,7 +28,7 @@ use super::{Budget, Envelope, Permit, Pool, ResourceObserver, Worker, WorkerRese
 use crate::application::consensus::CommandAdmission;
 use crate::raft::cell_groups::{
     cell_image_history_digest, CellEnrollmentAuthority, CellEnrollmentState,
-    CellExecutionAuthority, CellReconciliationAuthority, EnrollmentRecord,
+    CellExecutionAuthority, CellReconciliationAuthority, EnrollmentRecord, SettlementForecast,
 };
 use crate::raft::completion::RuntimeError;
 use crate::raft::execution::{
@@ -484,11 +484,23 @@ pub(crate) enum CellSqlStageMode {
 pub(crate) struct StageEntry {
     mode: CellSqlStageMode,
     credit: Option<SqlStageCredit>,
+    forecast: Option<SettlementForecast>,
+}
+
+impl StageEntry {
+    pub(in crate::raft) fn with_forecast(mut self, forecast: SettlementForecast) -> Self {
+        self.forecast = Some(forecast);
+        self
+    }
 }
 
 impl CellSqlStageMode {
     pub(crate) fn entry(self, credit: Option<SqlStageCredit>) -> StageEntry {
-        StageEntry { mode: self, credit }
+        StageEntry {
+            mode: self,
+            credit,
+            forecast: None,
+        }
     }
 
     fn verification(allow_new: bool) -> Self {
@@ -1187,7 +1199,11 @@ impl CellGroupSqlPool {
         entry: StageEntry,
         callback: worker::Callback,
     ) -> Result<(CellHistory, worker::Action), CellSqlStageFailure> {
-        let StageEntry { mode, credit } = entry;
+        let StageEntry {
+            mode,
+            credit,
+            forecast,
+        } = entry;
         self.admit()
             .map_err(|error| self.stage_failure(error, true))?;
         if !authority.belongs_to_engine(&self.inner.engine_owner) {
@@ -1302,6 +1318,7 @@ impl CellGroupSqlPool {
         Ok((
             cell,
             worker::Action::Stage(Box::new(worker::Stage {
+                forecast,
                 growth,
                 options,
                 authority,

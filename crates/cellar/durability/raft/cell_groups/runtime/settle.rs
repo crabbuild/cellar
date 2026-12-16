@@ -272,6 +272,24 @@ mod tests {
     }
 
     #[test]
+    fn queued_opening_rechecks_drain_and_renewed_pressure_before_entry() {
+        let estimates = Arc::new(Estimates::default());
+        let group = group(1);
+        estimates.start(group, 0).finish(Settled::Completed, 100);
+        let forecast = super::super::SettlementForecast {
+            estimates: estimates.clone(),
+            group,
+        };
+        let active = estimates.start(group, 100);
+        let wake = forecast.latest_entry(100, 500);
+        assert_eq!(wake, 200);
+        drop(active);
+        assert_eq!(forecast.latest_entry(wake, 500), 500);
+        let _busy = estimates.start(group, 220);
+        assert!(forecast.latest_entry(230, 500) <= 230);
+    }
+
+    #[test]
     fn samples_follow_rfc6298_smoothing() {
         let estimates = Arc::new(Estimates::default());
         let a = group(1);

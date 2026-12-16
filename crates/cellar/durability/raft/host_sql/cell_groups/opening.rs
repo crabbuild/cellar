@@ -7,6 +7,7 @@ use super::*;
 use std::task::{Context, Poll, Waker};
 
 struct CommandStart {
+    forecast: Option<SettlementForecast>,
     growth: Option<admission::CaptureCharge>,
     stage: Capture,
     authority: Option<CellExecutionAuthority>,
@@ -34,7 +35,9 @@ impl Starting {
         }
         match self {
             Self::Command(command) => {
-                if command.stage.mode.expired(now) {
+                // The opening rechecks live pressure. Only the actual caller
+                // deadline is a storage deadline during a capacity wait.
+                if command.stage.mode.entered().expired(now) {
                     return Err(crate::raft::execution::authority_failure(
                         RuntimeError::DeadlineExceeded,
                     ));
@@ -171,6 +174,7 @@ impl Cells {
                         None
                     };
                     let Stage {
+                        forecast,
                         growth,
                         options,
                         authority,
@@ -191,6 +195,7 @@ impl Cells {
                     Ok(Start::Opening(Box::new((
                         options,
                         Starting::Command(Box::new(CommandStart {
+                            forecast,
                             growth,
                             stage: capture,
                             authority: Some(authority),
@@ -240,7 +245,7 @@ impl Cells {
         })();
         match start {
             Ok(Start::Opening(starting)) => {
-                let (options, starting) = *starting;
+                let (options, mut starting) = *starting;
                 if let (Starting::Command(command), CellSqlOptions::Extents(root)) =
                     (&starting, &options)
                 {
@@ -296,11 +301,12 @@ impl Cells {
                 }
                 let task = SqlOpening::new(&options, &cell, domain, self.workspace_lane.clone())
                     .observed(self.performance.clone());
-                let task = match &starting {
+                let task = match &mut starting {
                     Starting::Command(command) => match command.stage.mode {
-                        CellSqlStageMode::InvokeWithSettlement { latest, deadline } => task
+                        CellSqlStageMode::InvokeWithSettlement { deadline, .. } => task
                             .growing_wal(command.growth.is_some())
-                            .wait_for_capacity_before(latest)
+                            .with_forecast(command.forecast.take())
+                            .wait_for_capacity_before(deadline)
                             .reserve_completion_time(now, deadline),
                         CellSqlStageMode::InvokeBefore(deadline) => task
                             .growing_wal(command.growth.is_some())

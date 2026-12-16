@@ -31,6 +31,7 @@ pub(super) enum Callback {
 }
 
 pub(super) struct Stage {
+    pub forecast: Option<SettlementForecast>,
     pub growth: Option<admission::CaptureCharge>,
     pub options: CellSqlOptions,
     pub authority: CellExecutionAuthority,
@@ -217,7 +218,7 @@ impl Cells {
     ) {
         let Request {
             cell,
-            action,
+            mut action,
             reply,
             _slot,
             queued,
@@ -248,6 +249,15 @@ impl Cells {
         let result = match domain.mono_ms() {
             Ok(now) if !stopped.load(Ordering::Acquire) => {
                 queued.finish(true);
+                if let Action::Stage(stage) = &mut action {
+                    if let (
+                        CellSqlStageMode::InvokeWithSettlement { latest, deadline },
+                        Some(forecast),
+                    ) = (&mut stage.mode, &stage.forecast)
+                    {
+                        *latest = forecast.latest_entry(now, *deadline);
+                    }
+                }
                 match action {
                     // Only incremental public commands can be shed here. RPC
                     // continuations, enrollment and apply keep their own bounds.

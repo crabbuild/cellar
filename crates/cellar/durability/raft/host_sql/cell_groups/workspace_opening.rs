@@ -29,6 +29,7 @@ pub(super) struct SqlOpening {
     prepared: Option<RootPrivateOptions>,
     capacity_deadline: Option<u64>,
     refund_until: Option<u64>,
+    forecast: Option<SettlementForecast>,
     growing: bool,
     releases: Option<tokio::sync::watch::Receiver<()>>,
     capacity_retry: Option<BoxFuture<'static, ()>>,
@@ -61,6 +62,7 @@ impl SqlOpening {
             prepared: None,
             capacity_deadline: None,
             refund_until: None,
+            forecast: None,
             growing: false,
             releases: None,
             capacity_retry: None,
@@ -100,6 +102,19 @@ impl SqlOpening {
         self
     }
 
+    pub(super) fn with_forecast(mut self, forecast: Option<SettlementForecast>) -> Self {
+        self.forecast = forecast;
+        self
+    }
+
+    // An old prediction can expire while the write that caused it drains.
+    // Re-evaluate on release and timer wake. Never extend the hard deadline.
+    fn latest_entry(&self, now: u64, deadline: u64) -> u64 {
+        self.forecast
+            .as_ref()
+            .map_or(deadline, |forecast| forecast.latest_entry(now, deadline))
+    }
+
     fn check_capacity_deadline(&self) -> Result<(), ExecutionError> {
         if let Some(deadline) = self.capacity_deadline {
             let now = self.domain.mono_ms().map_err(|_| unavailable())?;
@@ -107,6 +122,9 @@ impl SqlOpening {
                 return Err(crate::raft::execution::authority_failure(
                     RuntimeError::DeadlineExceeded,
                 ));
+            }
+            if now >= self.latest_entry(now, deadline) {
+                return Err(overloaded());
             }
             // A release can reach the SQL worker after the wait budget.
             if self.capacity_retry.is_some() && self.refund_until.is_some_and(|at| now >= at) {
@@ -176,6 +194,7 @@ impl SqlOpening {
                 RuntimeError::DeadlineExceeded,
             ));
         }
+        let deadline = self.latest_entry(now, deadline);
         let deadline = self.refund_until.map_or(deadline, |at| deadline.min(at));
         if now >= deadline {
             return Err(overloaded());
