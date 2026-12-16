@@ -109,10 +109,29 @@ pub(crate) struct VerifiedBlocks {
 }
 
 impl VerifiedBlocks {
+    // Keep at most 64 SHA-256 digests per object. On small SQLite images,
+    // authenticate a single page without rereading up to 16 unrelated pages.
+    // Both widths divide the streaming verification buffer exactly.
+    pub(crate) fn width(id: ExtentId) -> usize {
+        if id.length() <= 64 * 4096 {
+            4096
+        } else {
+            BUFFER_BYTES
+        }
+    }
+
+    pub(crate) fn record(id: ExtentId, hashes: &mut Vec<[u8; 32]>, bytes: &[u8]) {
+        hashes.extend(
+            bytes
+                .chunks(Self::width(id))
+                .map(|block| <[u8; 32]>::from(Sha256::digest(block))),
+        );
+    }
+
     /// The caller must have independently checked the complete extent identity
     /// over the same bytes from which these block hashes were derived.
     pub(crate) fn from_verified(id: ExtentId, hashes: Vec<[u8; 32]>) -> Result<Arc<Self>, Error> {
-        if hashes.len() != (id.length() as usize).div_ceil(BUFFER_BYTES) {
+        if hashes.len() != (id.length() as usize).div_ceil(Self::width(id)) {
             return Err(Error::Invalid("extent block proof coverage"));
         }
         Ok(Arc::new(Self {
@@ -171,7 +190,7 @@ impl ExtentFile {
         self.id
     }
 
-    /// Recheck the containing 64 KiB blocks before exposing any requested byte.
+    /// Recheck all containing blocks before exposing any requested byte.
     /// An unaligned request needs at most two bounded reads; no extent rescan.
     pub fn chunk(&self, offset: u64, length: usize) -> Result<Vec<u8>, Error> {
         if length == 0
@@ -192,22 +211,26 @@ impl ExtentFile {
             .lock()
             .map_err(|_| Error::Invalid("poisoned extent owner"))?;
         let end = offset + length as u64;
-        let mut position = offset / BUFFER_BYTES as u64 * BUFFER_BYTES as u64;
+        let width = VerifiedBlocks::width(self.id) as u64;
+        let mut position = offset / width * width;
+        let aligned_end = (end.div_ceil(width) * width).min(u64::from(self.id.length()));
         let mut output = Vec::with_capacity(length);
         while position < end {
-            let count = (u64::from(self.id.length()) - position).min(BUFFER_BYTES as u64) as usize;
+            let count = (aligned_end - position).min(BUFFER_BYTES as u64) as usize;
             let bytes = file.read_exact_at(position, count)?;
             if bytes.len() != count {
                 return Err(std::io::ErrorKind::UnexpectedEof.into());
             }
-            let expected = self
-                .storage
-                .blocks
-                .hashes
-                .get((position / BUFFER_BYTES as u64) as usize)
-                .ok_or(Error::Invalid("extent read proof coverage"))?;
-            if <[u8; 32]>::from(Sha256::digest(&bytes)) != *expected {
-                return Err(Error::Integrity);
+            for (index, block) in bytes.chunks(width as usize).enumerate() {
+                let expected = self
+                    .storage
+                    .blocks
+                    .hashes
+                    .get((position / width) as usize + index)
+                    .ok_or(Error::Invalid("extent read proof coverage"))?;
+                if <[u8; 32]>::from(Sha256::digest(block)) != *expected {
+                    return Err(Error::Integrity);
+                }
             }
             let first = offset.saturating_sub(position) as usize;
             let last = (end - position).min(count as u64) as usize;
@@ -248,7 +271,7 @@ pub(crate) fn verify_file(file: &mut HostFile, id: ExtentId) -> Result<Arc<Verif
         return Err(Error::Integrity);
     }
     let mut hash = id.stream_hasher();
-    let mut blocks = Vec::with_capacity((id.length() as usize).div_ceil(BUFFER_BYTES));
+    let mut blocks = Vec::with_capacity((id.length() as usize).div_ceil(VerifiedBlocks::width(id)));
     let mut offset = 0;
     while offset < u64::from(id.length()) {
         let length = (u64::from(id.length()) - offset).min(BUFFER_BYTES as u64) as usize;
@@ -257,7 +280,7 @@ pub(crate) fn verify_file(file: &mut HostFile, id: ExtentId) -> Result<Arc<Verif
             return Err(std::io::ErrorKind::UnexpectedEof.into());
         }
         hash.update(&bytes);
-        blocks.push(Sha256::digest(&bytes).into());
+        VerifiedBlocks::record(id, &mut blocks, &bytes);
         offset += length as u64;
     }
     if <[u8; 32]>::from(hash.finalize()) != id.bytes() {

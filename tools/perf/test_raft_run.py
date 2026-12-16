@@ -14,7 +14,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from raft_run import (check_replica, drain_archive, verify_workspace_settings, capacity, check_capacity, main, matched_comparison, parse_manifest, read_json, reference_read_headers,
+from raft_run import (audit_replicas, check_replica, drain_archive, verify_workspace_settings, capacity, check_capacity, main, matched_comparison, parse_manifest, read_json, reference_read_headers,
                       summarize_ledger, validate_profile, verify_image)
 from raft_groups import Layout, group_members, profile_layout
 from raft_topology import verify_traffic
@@ -22,6 +22,23 @@ from raft_workload import BatchedLedger, Ledger, WorkloadViolation, input_digest
 
 
 class Profiles(unittest.TestCase):
+    def test_pinned_read_failure_keeps_only_timing_evidence_and_stops(self):
+        state = {4: {'state': 'private', 'version_token': 'secret', 'index': 7}}
+        send = Mock(side_effect=[(200, dict(state[4], served_by=3)), (503, {'error': 'Deadline secret'})])
+        report = {}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with self.assertRaisesRegex(ValueError, 'voter=1 HTTP 503'):
+                audit_replicas(root, state, lambda cell: [3, 1, 2], send, report)
+            raw = (root / 'replica-timings.jsonl').read_text()
+            self.assertNotIn('private', raw)
+            self.assertNotIn('secret', raw)
+            rows = [json.loads(line) for line in raw.splitlines()]
+        self.assertEqual([(r['node'], r['verified']) for r in rows], [(3, True), (1, False)])
+        self.assertEqual([c.kwargs['member'] for c in send.call_args_list], [2, 0])
+        self.assertEqual(report['replica_failure']['verified'], 1)
+        self.assertGreaterEqual(rows[1]['seconds'], 0)
+
     def profile(self):
         return read_json(Path(__file__).with_name('raft_profiles.json'))['profiles']['local-q0']
 

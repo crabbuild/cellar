@@ -89,6 +89,30 @@ def check_replica(cell, node, expected, code, reply):
     require(type(index) is int and index >= expected['index'], f'{scope} behind required index {expected["index"]}')
 
 
+def audit_replicas(root, state, voters, send, report):
+    """Keep a timing-only prefix even when a pinned read fails. Never retry."""
+    replicas = []
+    with (root / 'replica-timings.jsonl').open('x') as journal:
+        for cell, expected in state.items():
+            for node in voters(cell):
+                started = time.monotonic()
+                code = None
+                verified = False
+                try:
+                    code, reply = send(cell, 'query', {'consistency': 'at-least'},
+                                       {'min_version': expected['version_token']}, member=node - 1)
+                    check_replica(cell, node, expected, code, reply)
+                    verified = True
+                finally:
+                    timing = {'cell': cell, 'node': node, 'code': code, 'started': started,
+                              'seconds': time.monotonic() - started}
+                    if not verified:
+                        report['replica_failure'] = dict(timing, verified=len(replicas))
+                    journal.write(json.dumps(dict(timing, verified=verified)) + '\n')
+                replicas.append({'cell': cell, 'node': node, 'response': reply})
+    return replicas
+
+
 def drain_archive(profile, phase, layout, state, probe, progress):
     """Poll the largest acknowledgement in each group, then audit every cell."""
     began = time.monotonic()
@@ -902,19 +926,7 @@ def run(args, profile, build, docker, cpus, memory):
             except ValueError as error:
                 archive_failure = error
                 report['final_archive_failure'] = str(error)
-        replicas = []
-        for cell, expected in state.items():
-            for ordinal in members(cell, node_count, layout):
-                member = ordinal - 1
-                started = time.monotonic()
-                code, reply = send(cell, 'query', {'consistency': 'at-least'}, {'min_version': expected['version_token']}, member=member)
-                try:
-                    check_replica(cell, member+1, expected, code, reply)
-                except ValueError:
-                    report['replica_failure'] = {'cell': cell, 'node': member+1, 'code': code,
-                                                 'verified': len(replicas), 'seconds': time.monotonic() - started}
-                    raise
-                replicas.append({'cell': cell, 'node': member+1, 'response': reply})
+        replicas = audit_replicas(root, state, lambda cell: members(cell, node_count, layout), send, report)
         (root / 'replicas.json').write_text(json.dumps(replicas) + '\n')
         report['replicas_verified_monotonic_seconds'] = time.monotonic()
         if archive_failure is not None:

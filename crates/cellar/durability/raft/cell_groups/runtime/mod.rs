@@ -604,7 +604,13 @@ impl CellGroupRuntime {
         deadline: u64,
     ) -> Result<CellReadAuthority, RuntimeError> {
         match self
-            .select_authority(history, reads::ReadKind::Cell(cell, consistency), deadline)
+            .inner
+            .log
+            .performance()
+            .measure(
+                crate::raft::performance::Operation::CellReadAuthority,
+                self.select_authority(history, reads::ReadKind::Cell(cell, consistency), deadline),
+            )
             .await?
         {
             Response::Read(authority) => {

@@ -9,7 +9,13 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll, Wake, Waker};
 
+type CapturedCleanup = (
+    super::cleanup_task::CleanupTask,
+    crate::raft::performance::Timer,
+);
+
 pub(super) struct Preparation {
+    cleanup: Option<CapturedCleanup>,
     task: Option<crate::asyncrt::TaskHandle<Result<CellPrivatePrepared, ExecutionError>>>,
     input: Option<Arc<CellPrivatePreparation>>,
     retry: Option<crate::asyncrt::Sleep>,
@@ -36,6 +42,7 @@ impl Preparation {
         mode: CellSqlStageMode,
     ) -> Self {
         Self {
+            cleanup: None,
             task: None,
             input: Some(Arc::new(input)),
             retry: None,
@@ -47,11 +54,28 @@ impl Preparation {
         }
     }
 
+    pub(super) fn with_cleanup(mut self, cleanup: Option<CapturedCleanup>) -> Self {
+        self.cleanup = cleanup;
+        self
+    }
+
+    fn poll_cleanup(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), ExecutionError>> {
+        if let Some((cleanup, _)) = &mut self.cleanup {
+            let result = std::task::ready!(cleanup.poll(cx));
+            if let Some((_, timer)) = self.cleanup.take() {
+                timer.finish(result.is_ok());
+            }
+            return Poll::Ready(result);
+        }
+        Poll::Ready(Ok(()))
+    }
+
     pub fn poll(
         &mut self,
         cx: &mut Context<'_>,
         stopped: bool,
     ) -> Poll<Result<CellPrivatePrepared, ExecutionError>> {
+        std::task::ready!(self.poll_cleanup(cx))?;
         loop {
             if let Some(task) = &mut self.task {
                 let joined = match Pin::new(task).poll(cx) {
@@ -116,6 +140,7 @@ impl Preparation {
     }
 
     pub(super) fn poll_join(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), ExecutionError>> {
+        std::task::ready!(self.poll_cleanup(cx))?;
         self.retry = None;
         self.input.take();
         if let Some(task) = &mut self.task {

@@ -501,6 +501,15 @@ async fn exercise(max_roots: usize, reuse: bool) -> Result<()> {
             retained = Some(right);
         }
         let metrics = RaftCellsOperator::new(&service).performance();
+        let released = metrics
+            .operations
+            .iter()
+            .find(|op| op.name == "sql_captured_cleanup")
+            .context("captured workspace cleanup observation")?;
+        ensure!(
+            released.failed == 0 && (released.succeeded > 0) != reuse,
+            "unexpected captured workspace cleanup: {released:?}"
+        );
         let hits = metrics
             .operations
             .iter()

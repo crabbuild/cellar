@@ -663,6 +663,7 @@ pub(super) fn run(
     domain: &crate::asyncrt::DomainToken,
     binding_ready: bool,
     writer_idle: bool,
+    performance: &Arc<crate::raft::performance::Registry>,
 ) -> Result<CellSqlOutcome, ExecutionError> {
     let check = |query: &Query| {
         if query.cancelled.load(Ordering::Acquire) || query.closing.load(Ordering::Acquire) {
@@ -690,6 +691,7 @@ pub(super) fn run(
             *admission,
         )?;
     }
+    let opening = performance.timer(crate::raft::performance::Operation::SqlQueryOpen);
     let database = match (&query.options, query.authority.image()) {
         (CellSqlOptions::Materialized(options), CellImagePin::Materialized(pin)) => {
             crate::storage::open_immutable_generation(
@@ -719,7 +721,9 @@ pub(super) fn run(
         }
         _ => return Err(ExecutionError::Invalid("cell query image storage")),
     }
-    .map_err(crate::raft::execution::storage)?;
+    .map_err(crate::raft::execution::storage);
+    opening.finish(database.is_ok());
+    let database = database?;
     let clock = QueryClock(AssertUnwindSafe(domain.clone()));
     let deadline = query.authority.deadline();
     let cancelled = query.cancelled.clone();
