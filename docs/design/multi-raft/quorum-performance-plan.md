@@ -788,6 +788,67 @@ against inventory and device waits, and reduce waiting for parent sync
 without early refunds. At 750/s a full opening queue accounted for
 38,416 command refusals. Voters averaged only 0.24 CPU cores each.
 
+### Isolating disposable workspaces and limiting admission stalls
+
+The optional `--workspace-tmpfs` experiment gives each voter a separate
+parent directory for disposable SQLite workspaces. The mount has a
+1,408 MiB ceiling charged inside the existing 4 GiB voter limit. The
+shared inventory still enforces byte and item limits. The voter locks
+both directories, checks leftover workspace names on restart and waits
+for successful deletion and parent sync before refunding credit. Durable
+images, durable workspaces, Raft logs and archives stay on disk. The
+runner checks the mount through the live inventory lock file.
+
+At `94f4425c1`, eligible minimum-version reads register with the bounded
+read owner without queuing behind unrelated Raft persistence. They
+retain version, authority, ordering and park checks. Command admission
+checks group capacity for capture before opening a workspace and
+revalidates credit before SQL. Sampled groups use a node-wide settlement
+estimate during overlapping writes. The forecast gates entry. Once a
+callback runs, preparation and sealing use the original deadline.
+
+The three-voter profile above ran on fresh data at 100 offers/s with
+the same image, resource limits and deadlines. The 250 ms replica and
+five-second command limits remained in force. Rates count only successful
+in-window completions. Refusals and ambiguous outcomes count commands
+during measurement.
+
+| Workspace | Reads/s | Commands/s | Changes/s | Command p99 ms | Refusals | Ambiguous | Cleanup mean ms | Sync wait mean ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Disk | 49.58 | 12.17 | 10.52 | 3,681 | 4,476 | 20 | 204.424 | 112.747 |
+| Isolated | 49.77 | 10.23 | 8.63 | 3,936 | 4,724 | 29 | 0.356 | <0.001 |
+
+Both measured runs failed. Recovery confirmed 49 receipts and 49 follower
+reads across the two runs. A fresh isolated trial stopped on a seed
+deadline at cell 190. The read-only diagnostics showed group commit
+index 28 on every voter and applied indexes 27, 28 and 28. The seed
+outcome remains unresolved. Another fresh trial stopped during warmup
+with 22 ambiguous commands. Recovery confirmed 22 receipts and follower
+reads. Recovery can commit a retry, so these checks do not establish
+the original completion time. None of these attempts reached the final
+archive and 3,000 pinned replica checks. The stop rule withheld higher
+rates and the sustained test.
+
+Host builds and swapping overlapped the trials. The isolated run reduced
+physical cleanup time, but it did not demonstrate higher throughput.
+It still spent 375 ms per workspace capacity wait and 807 ms per
+settlement on average. The counters recorded 1,513 private opens,
+1,059 capacity waits, 3,242 refusals at the opening queue and
+1,396 deadline forecast refusals. These are internal events and can
+overlap request outcomes.
+
+The subsequent implementation has separate validation status. It
+subscribes to workspace releases before checking a full item pool,
+avoiding a blocking allocation attempt when all slots are occupied.
+After a release the store must still grant the reservation. Public
+incremental commands can wait for inventory refunds for at most half
+the remaining invocation time at opening, subject to the earlier
+settlement cutoff. A contended command can return overload before
+entry. The shared forecast also tracks the age of the oldest live
+settlement to account for recent stalls. These changes need a fresh
+Colima comparison. Keep Raft batching on hold until the deadline and
+replica checks pass.
+
 ### P0 deliverables before independent-host qualification
 
 1. **Benchmark driver.** Reuse the [reference application](../../../tools/perf/raft_workload.rs)
