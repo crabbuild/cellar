@@ -4,8 +4,8 @@
 //! existing bindings only. Unknown initialization never allocates another nonce.
 use super::*;
 use cellar::raft::hosting::{
-    CatalogOptions, CellGroupNodeLimits, InitialMember, RaftCellsOperator, RaftNamespaceConfig,
-    RuntimeError,
+    CatalogOptions, CellGroupNodeLimits, InitialMember, NamespaceCommandOrigin, RaftCellsOperator,
+    RaftNamespaceConfig, RuntimeError,
 };
 use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use cellar::raft::verification::{
@@ -23,6 +23,30 @@ pub fn catalog_options() -> CatalogOptions {
         prefix: "perf/multi-raft".into(),
         ..Default::default()
     }
+}
+
+// The local reference driver pins ingress to a voter even across elections.
+// Declare the fixture's exact remote identities for this namespace only.
+pub(super) fn workload_command_origins(
+    layout: &raft_groups::Layout,
+    peers: &[RaftPeerNode],
+    local: &RaftPeerNode,
+) -> Result<Vec<NamespaceCommandOrigin>> {
+    let scope = layout
+        .groups
+        .first()
+        .context("missing workload group")?
+        .history;
+    Ok(peers
+        .iter()
+        .filter(|peer| peer.node != local.node)
+        .map(|peer| NamespaceCommandOrigin {
+            cluster: scope.cluster,
+            namespace: scope.namespace,
+            revision: 1,
+            peer: peer.clone(),
+        })
+        .collect())
 }
 
 #[cfg(test)]

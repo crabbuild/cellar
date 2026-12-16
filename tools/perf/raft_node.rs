@@ -619,7 +619,13 @@ async fn main() -> Result<()> {
     let peer = peers[peer_index].clone();
     let mut raft_config = RaftCellsConfig {
         query_origins: vec![],
-        command_origins: vec![],
+        command_origins: if workload && managed.is_none() && generation == 0
+            && std::env::var_os("RAFT_DISASTER_ACTION").is_none()
+        {
+            raft_setup::workload_command_origins(&layout, &peers, &peer)?
+        } else {
+            vec![]
+        },
         shared: raft_limits::shared(&host, group_count, occupancy)?,
         infrastructure: NodeRaftConfig {
             log: ReplicaLogOptions::new(log_dir, peer.node, peer.disk, peer.process, mode),
