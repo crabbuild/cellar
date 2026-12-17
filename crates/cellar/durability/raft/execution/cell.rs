@@ -206,7 +206,7 @@ pub struct CellPrivateExecutor {
     poisoned: bool,
     reusable: bool,
     receipt_cursor: Option<ClientId>,
-    _lock: PrivateLock,
+    lock: Option<PrivateLock>,
 }
 
 /// Disposable physical custody before SQL opens or after SQLite and capture
@@ -433,7 +433,7 @@ impl CellPrivateExecutor {
             poisoned: false,
             reusable: false,
             receipt_cursor: None,
-            _lock: lock,
+            lock: Some(lock),
         })
     }
 
@@ -721,6 +721,11 @@ impl CellPrivateExecutor {
                 "binding settlement is not a command receipt",
             ));
         }
+        if self.working.is_none() {
+            // Scratch was released after capture. Read the exact proven image,
+            // including a fresh authority check after the receipt lookup.
+            return self.read_receipt(committed, &pending.request);
+        }
         // No application work can run between capture and exact settlement.
         // The frozen writer produced the image proven by the committed entry.
         let connection = self.frozen_connection()?;
@@ -989,6 +994,7 @@ impl CellPrivateExecutor {
                 Err(ExecutionError::Uncertain)
             }
         } else if pending.submitted
+            && self.working.is_some()
             && authority.cell().version == pending.result
             && authority
                 .retains_committed_entry(pending.prepared.bytes())
@@ -1143,7 +1149,7 @@ impl CellPrivateExecutor {
             working.close_cell(&self.options).map_err(storage)?;
         }
         drop(self.options);
-        drop(self._lock);
+        drop(self.lock);
         if let Some(store) = store {
             if store.usage().map_err(storage)?.quarantined {
                 return Err(storage(cellar_ltx::internal::StoreError::Quarantined));
@@ -1168,7 +1174,7 @@ impl CellPrivateExecutor {
         });
         Ok(CellPrivateCleanup {
             options: self.options,
-            lock: Some(self._lock),
+            lock: self.lock,
             closed,
             discard,
             retirement: Some(retirement),

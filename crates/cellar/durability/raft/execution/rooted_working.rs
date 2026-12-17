@@ -47,7 +47,7 @@ impl RootWorking {
         history: [u8; 32],
     ) -> Result<Self> {
         let Images::Extents {
-            workspace: admission,
+            workspace: Some(admission),
             cache_directory,
             cache_pool,
             cache,

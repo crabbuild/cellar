@@ -13,7 +13,10 @@ use crate::raft::hosting::CellGroupCollectionFailure;
 use cellar_ltx::internal::StoreError;
 use std::{sync::Arc, time::Duration};
 
-const FILES_PER_TURN: usize = 16;
+// A live turn joins the current image barrier, then up to two directory
+// barriers. Amortize these waits across a bounded backlog of retired roots
+// and their objects. Admission below includes the entire deletion list.
+const FILES_PER_TURN: usize = 128;
 const METADATA_BYTES: usize = 4096;
 
 pub(super) struct Collection {

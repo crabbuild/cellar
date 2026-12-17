@@ -71,6 +71,14 @@ diagnostic profiles with `--rate 100`, `250`, `500`, `750` or `1020`.
 The success threshold stays at 1,000/s. Stop escalation on ambiguous
 writes or unsafe backlog.
 
+For short healthy runs only, `--reuse-load-http` isolates connection churn
+in a local forwarding layer. Warmup and measurement each start with an empty
+pool bounded by the in-flight limit per origin. The report records opens
+and reuse counts. A broken connection fails its request without replay.
+Seeding, recovery and the separate pinned audit still use fresh connections.
+Keep this flag identical across matched trials. A passing diagnostic cannot
+resolve an earlier ambiguous invocation.
+
 For a 15-second diagnostic, add `--seconds 15 --warmup 0`. The default
 measurement lasts 120 seconds after a 30-second warmup.
 

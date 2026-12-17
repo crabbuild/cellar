@@ -69,7 +69,7 @@ pub(super) enum Images {
     Materialized(GenerationStore),
     Extents {
         store: NodeExtentStore,
-        workspace: NodeWorkspace,
+        workspace: Option<NodeWorkspace>,
         cache_directory: PathBuf,
         cache_pool: ScratchPool,
         cache: CacheLimits,
@@ -99,7 +99,7 @@ impl From<RootPrivateOptions> for Options {
             sqlite_vfs: options.sqlite_vfs,
             images: Images::Extents {
                 store: options.images,
-                workspace: options.workspace,
+                workspace: Some(options.workspace),
                 cache_directory: options.cache_directory,
                 cache_pool: options.cache_pool,
                 cache: options.cache,
@@ -585,7 +585,14 @@ impl Images {
     pub fn workspace(&self) -> Option<&NodeWorkspace> {
         match self {
             Self::Materialized(_) => None,
-            Self::Extents { workspace, .. } => Some(workspace),
+            Self::Extents { workspace, .. } => workspace.as_ref(),
+        }
+    }
+
+    /// Immutable preview and receipt reads need the store, never SQL scratch.
+    pub(super) fn detach_workspace(&mut self) {
+        if let Self::Extents { workspace, .. } = self {
+            workspace.take();
         }
     }
 
@@ -601,6 +608,7 @@ impl Images {
             store, workspace, ..
         } = self
         {
+            let workspace = workspace.as_ref().ok_or(ExecutionError::RebuildRequired)?;
             if !store.owns_workspace(workspace)
                 || workspace.bounds() != RootPrivateOptions::workspace_bounds(limits)?
             {

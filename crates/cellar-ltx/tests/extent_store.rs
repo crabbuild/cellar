@@ -408,6 +408,20 @@ fn reopen_uses_metadata_only_inventory_then_verifies_sqlite_extents_on_demand() 
 }
 
 #[test]
+fn small_pinned_sql_reads_authenticate_pages_without_scanning_the_whole_extent() {
+    let f = Fixture::new(128 * 1024);
+    let store = f.store();
+    f.fill(&store);
+    let sealed = store.seal_root(f.manifest.clone()).unwrap();
+    f.files.metrics.read_bytes.store(0, Ordering::Release);
+    f.files.metrics.max_read.store(0, Ordering::Release);
+    assert_eq!(f.query(sealed.view()), 7);
+    assert_eq!(f.files.metrics.max_read.load(Ordering::Acquire), 4096);
+    let bytes = f.files.metrics.read_bytes.load(Ordering::Acquire);
+    assert!((8192..=6 * 4096).contains(&bytes), "read {bytes} bytes");
+}
+
+#[test]
 fn verified_local_queries_reuse_block_proofs_after_descriptor_eviction() {
     let f = Fixture::new(9 * 1024 * 1024);
     let store = f.store();

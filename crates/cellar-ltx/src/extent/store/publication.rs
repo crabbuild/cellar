@@ -32,7 +32,8 @@ pub(super) fn read_object_with_sync(
             u64::from(id.length()),
         )?;
         let mut hash = id.stream_hasher();
-        let mut blocks = Vec::with_capacity((id.length() as usize).div_ceil(65536));
+        let mut blocks =
+            Vec::with_capacity((id.length() as usize).div_ceil(VerifiedBlocks::width(id)));
         let mut offset = 0;
         while offset < u64::from(id.length()) {
             let count = (u64::from(id.length()) - offset).min(65536) as usize;
@@ -42,7 +43,7 @@ pub(super) fn read_object_with_sync(
             }
             hash.update(&bytes);
             if previous_proof.is_none() {
-                blocks.push(sha2::Sha256::digest(&bytes).into());
+                VerifiedBlocks::record(id, &mut blocks, &bytes);
             }
             consume(offset, &bytes)?;
             offset += count as u64;

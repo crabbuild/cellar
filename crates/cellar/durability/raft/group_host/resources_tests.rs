@@ -94,8 +94,12 @@ async fn collection_close_joins_held_deletion_and_retains_admission() -> anyhow:
     let orphan = store.clone();
     node.domain
         .blocking(move || -> anyhow::Result<_> {
-            let bytes = vec![8; 4096];
-            orphan.put_extent_bytes(ExtentId::of(&bytes)?, &bytes)?;
+            // A backlog larger than the old 16-file turn must fit behind a
+            // single deletion barrier, with all charges retained until join.
+            for value in 0..64 {
+                let bytes = vec![value; 4096];
+                orphan.put_extent_bytes(ExtentId::of(&bytes)?, &bytes)?;
+            }
             Ok(())
         })?
         .await??;
@@ -110,7 +114,7 @@ async fn collection_close_joins_held_deletion_and_retains_admission() -> anyhow:
     tokio::time::timeout(Duration::from_secs(5), entered).await?;
     let charged = store.usage()?;
     assert_eq!(
-        charged.objects, 1,
+        charged.objects, 64,
         "deletion refunded before its physical call returned"
     );
     let budget = public.control_budget().clone();
@@ -160,7 +164,8 @@ async fn collection_close_joins_held_deletion_and_retains_admission() -> anyhow:
     let finished = observer
         .capture()
         .ok_or_else(|| anyhow::anyhow!("collection observation"))?;
-    assert!(!finished.running && finished.files_reclaimed == 1 && finished.failures == 0);
+    assert_eq!(finished.turns, 1);
+    assert!(!finished.running && finished.files_reclaimed == 64 && finished.failures == 0);
     assert!(matches!(
         node.log.storage_instance(),
         Err(crate::raft::storage::LogError::Closed)

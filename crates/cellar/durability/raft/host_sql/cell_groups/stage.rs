@@ -5,6 +5,10 @@
 use super::*;
 use crate::raft::execution::{CellStageCapture, ReceiptSettlementCapture};
 
+// Bound immutable work per worker even when disposable scratch is free.
+// Shared admission still charges the cell, command and pending proposal.
+const MAX_CAPTURED_WITHOUT_WORKSPACE: usize = 3;
+
 impl Cells {
     pub(super) fn capture_stage(
         &mut self,
@@ -32,6 +36,16 @@ impl Cells {
         ) && crate::raft::execution::binding_seal::maintains_bindings(
             &attempt.request.operation,
         );
+        let disposable = matches!(mode, CellSqlStageMode::InvokeWithSettlement { .. })
+            && matches!(
+                &callback,
+                Callback::Registered {
+                    admission: CommandAdmission::Public,
+                    commits: None,
+                    class, ..
+                } if !class.is_cell_rpc(&attempt.request.operation)
+            )
+            && self.pending.len() + self.preparing.len() < MAX_CAPTURED_WITHOUT_WORKSPACE;
         let captured = match callback {
             Callback::Verification(callback) => {
                 executor.capture(attempt, mode.allows_new(), callback)
@@ -81,7 +95,24 @@ impl Cells {
             max_result,
         };
         let result = match captured {
-            Ok(CellStageCapture::Captured(input)) => {
+            Ok(CellStageCapture::Captured(mut input)) => {
+                let cleanup = if disposable {
+                    executor.release_captured_workspace(&mut input).map(|work| {
+                        let timer = self
+                            .performance
+                            .timer(crate::raft::performance::Operation::SqlCapturedCleanup);
+                        (
+                            super::cleanup_task::CleanupTask::observed(
+                                work,
+                                domain,
+                                self.performance.clone(),
+                            ),
+                            timer,
+                        )
+                    })
+                } else {
+                    None
+                };
                 if maintenance {
                     // Without the hold, a parked invocation only loses its
                     // instance and resumes as Unavailable.
@@ -91,7 +122,7 @@ impl Cells {
                 }
                 let mode = mode.entered();
                 self.preparing.push_back(Preparing {
-                    task: Preparation::new(*input, domain.clone(), mode),
+                    task: Preparation::new(*input, domain.clone(), mode).with_cleanup(cleanup),
                     executor,
                     cell,
                     mode,

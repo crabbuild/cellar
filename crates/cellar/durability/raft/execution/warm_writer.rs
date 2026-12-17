@@ -46,7 +46,7 @@ impl CellPrivateExecutor {
         Ok(Box::new(WarmCellWriter {
             working,
             options: self.options,
-            lock: self._lock,
+            lock: self.lock.ok_or(ExecutionError::RebuildRequired)?,
             fence,
             at,
         }))
@@ -124,7 +124,7 @@ impl WarmCellWriter {
             poisoned: false,
             reusable: true,
             receipt_cursor: None,
-            _lock: self.lock,
+            lock: Some(self.lock),
         })
     }
 

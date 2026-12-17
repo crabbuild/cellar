@@ -255,7 +255,7 @@ impl Inner {
         if !metadata.is_file || metadata.len != length {
             return Err(StoreError::Integrity);
         }
-        let mut file = self.filesystem.open(path)?;
+        let mut file = self.filesystem.open_immutable_extent(path)?;
         if file.file_len()? != length {
             return Err(StoreError::Integrity);
         }

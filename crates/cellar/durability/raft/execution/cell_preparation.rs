@@ -82,7 +82,7 @@ impl CellPrivatePreparation {
     }
 
     /// No SQLite connection, mutable transaction or reusable Raft authority
-    /// crosses this boundary. The original owner retains its writer and bytes.
+    /// crosses this boundary. The SQL owner retains the cell lease and captured bytes.
     pub(crate) fn prepare(self: Arc<Self>) -> Result<CellPrivatePrepared, ExecutionError> {
         let preview = self
             .options
@@ -239,6 +239,36 @@ impl CellPrivateExecutor {
             rpc_step: None,
             rpc_prior_steps: 0,
             receipt_settlement: None,
+        })
+    }
+
+    /// After an ordinary command captures owned LTX, SQLite has no more work.
+    /// Transfer both scratch pins and the directory lock to joined cleanup.
+    /// The base pin, proposal bytes, log reservation and producer stay live.
+    pub(crate) fn release_captured_workspace(
+        &mut self,
+        input: &mut CellPrivatePreparation,
+    ) -> Option<CellPrivateCleanup> {
+        if self.reusable
+            || self.pending.is_some()
+            || input.rpc_step.is_some()
+            || input.receipt_settlement.is_some()
+            || !matches!(&self.preparing, Some(PreparationOwner::Local(stamp))
+                if Arc::ptr_eq(stamp, &input.stamp))
+        {
+            return None;
+        }
+        self.options.images.workspace()?;
+        let working = self.working.take()?;
+        let options = self.options.clone();
+        self.options.images.detach_workspace();
+        input.options.images.detach_workspace();
+        Some(CellPrivateCleanup {
+            options,
+            lock: self.lock.take(),
+            closed: working.close_cell_writer().map_err(storage),
+            discard: true,
+            retirement: None,
         })
     }
 

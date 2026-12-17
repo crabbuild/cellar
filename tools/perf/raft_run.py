@@ -5,6 +5,7 @@
 import argparse
 import collections
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -87,6 +88,30 @@ def check_replica(cell, node, expected, code, reply):
     require(reply.get('state') == expected['state'], f'{scope} state mismatch')
     index = reply.get('index')
     require(type(index) is int and index >= expected['index'], f'{scope} behind required index {expected["index"]}')
+
+
+def audit_replicas(root, state, voters, send, report):
+    """Keep a timing-only prefix even when a pinned read fails. Never retry."""
+    replicas = []
+    with (root / 'replica-timings.jsonl').open('x') as journal:
+        for cell, expected in state.items():
+            for node in voters(cell):
+                started = time.monotonic()
+                code = None
+                verified = False
+                try:
+                    code, reply = send(cell, 'query', {'consistency': 'at-least'},
+                                       {'min_version': expected['version_token']}, member=node - 1)
+                    check_replica(cell, node, expected, code, reply)
+                    verified = True
+                finally:
+                    timing = {'cell': cell, 'node': node, 'code': code, 'started': started,
+                              'seconds': time.monotonic() - started}
+                    if not verified:
+                        report['replica_failure'] = dict(timing, verified=len(replicas))
+                    journal.write(json.dumps(dict(timing, verified=verified)) + '\n')
+                replicas.append({'cell': cell, 'node': node, 'response': reply})
+    return replicas
 
 
 def drain_archive(profile, phase, layout, state, probe, progress):
@@ -279,6 +304,8 @@ def verify_image(image, docker, expected=None, *, binary_name='cellar-perf-raft'
 
 
 def matched_comparison(left, right):
+    require(left.get('reuse_load_http', False) == right.get('reuse_load_http', False),
+            'unmatched benchmark HTTP connection reuse')
     for key in ('durability_contract', 'hardware', 'workload_contract', 'build_profile'):
         require(key in left and key in right and left[key] == right[key], f'unmatched benchmark {key}')
     require(left.get('reconciled') is True and right.get('reconciled') is True, 'unreconciled benchmark')
@@ -294,10 +321,62 @@ def reference_read_headers(consistency, minimum=None):
     return headers
 
 
-def request(base, path, token, *, method='GET', body=None, headers=None, timeout=6, http_trace=None, http_client=None):
+class LoadHTTP:
+    """Exclusive connections for one joined load phase. Never replay a send."""
+
+    def __init__(self, bases, limit):
+        self.lock = threading.Lock()
+        self.idle = {base: [] for base in bases}
+        self.limit = limit
+        self.opened = self.reused = 0
+
+    def exchange(self, base, path, req, timeout):
+        with self.lock:
+            pool = self.idle[base]
+            if pool:
+                connection = pool.pop()
+                self.reused += 1
+            else:
+                connection = http.client.HTTPConnection(req.host, timeout=timeout)
+                self.opened += 1
+        try:
+            connection.request(req.get_method(), path, req.data, dict(req.header_items()))
+            with connection.getresponse() as response:
+                raw = response.read()
+                status = response.status
+                require(status == 200 or status >= 400, 'unexpected workload HTTP status')
+                keep = not response.will_close and connection.sock is not None
+            try:
+                reply = json.loads(raw.decode())
+            except ValueError:
+                if status < 400:
+                    raise
+                reply = {'error': raw.decode(), 'ambiguous': req.get_method() == 'POST'}
+            if keep:
+                with self.lock:
+                    if len(pool) < self.limit:
+                        pool.append(connection)
+                        connection = None
+            return status, reply
+        finally:
+            if connection is not None:
+                connection.close()
+
+    def close(self):
+        # run_load joins all workers, even after an exception.
+        for pool in self.idle.values():
+            while pool:
+                pool.pop().close()
+        return {'opened': self.opened, 'reused': self.reused}
+
+
+def request(base, path, token, *, method='GET', body=None, headers=None, timeout=6, http_trace=None, http_client=None, load_http=None):
     wire = None if body is None else json.dumps(body, sort_keys=True, separators=(',', ':')).encode()
     req = urllib.request.Request(base + path, data=wire, method=method,
         headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json', **(headers or {})})
+    if load_http is not None:
+        require(http_trace is None and http_client is None, 'load HTTP cannot serve timed probes')
+        return load_http.exchange(base, path, req, timeout)
     require(http_trace is None or http_client is not None, 'missing probe HTTP client')
     def read(response):
         return response.read() if http_trace is None else http_trace.read(response)
@@ -465,6 +544,8 @@ def main():
     parser.add_argument('--reuse-cell-writers', action='store_true')
     parser.add_argument('--seed-delay-ms', type=int, default=0)
     parser.add_argument('--isolated-storage', action='store_true', help='require three pre-mounted guest filesystems')
+    parser.add_argument('--reuse-load-http', action='store_true',
+                        help='reuse loopback HTTP connections only during short healthy traffic phases')
     parser.add_argument('--reconcile-ambiguous', action='store_true',
                         help='audit original IDs after a failed short Quorum phase, preserving the failure')
     parser.add_argument('--capacity-only', action='store_true')
@@ -478,6 +559,9 @@ def main():
         return
     args.fault_config = read_json(args.fault_profile) if args.fault_profile else None
     validate_scenario(args.scenario, args.fault_config, profile)
+    if args.reuse_load_http:
+        require(args.scenario == 'healthy' and not profile.get('sustained'),
+                'load HTTP reuse requires a diagnostic healthy run')
     local_placement(profile)
     require(args.port_base <= 65535 - profile['topology']['nodes'], 'port base cannot cover all nodes')
     check_capacity(profile)
@@ -726,6 +810,8 @@ def run(args, profile, build, docker, cpus, memory):
         # Resource quotas, bounded scratch and log caps are checked together above.
         for node in nodes:
             require(docker('exec', node, 'sha256sum', '/proc/1/exe').split()[0] == build['binary_sha256'], 'deployed executable differs from verified image')
+        load_http = None
+        report['reuse_load_http'] = getattr(args, 'reuse_load_http', False)
         def send(cell, operation, body, headers, member=None):
             node = layout.members(cell, node_count)[0 if operation == 'command' else 1] - 1
             if member is not None:
@@ -737,7 +823,7 @@ def run(args, profile, build, docker, cpus, memory):
                 if member is not None:
                     extra['x-query-members'] = str(member + 1)
             began = time.monotonic_ns()
-            code, reply = request(bases[node], f'/cells/{cell}', token, method='POST' if operation == 'command' else 'GET', body=body if operation == 'command' else None, headers=extra)
+            code, reply = request(bases[node], f'/cells/{cell}', token, method='POST' if operation == 'command' else 'GET', body=body if operation == 'command' else None, headers=extra, load_http=load_http)
             observer = getattr(args, 'archive_observer', None)
             if observer is not None and operation == 'command' and code == 200:
                 observer.acknowledge(cell, reply, began)
@@ -849,12 +935,27 @@ def run(args, profile, build, docker, cpus, memory):
                 boundary(phase, 'before')
                 if getattr(args, 'archive_observer', None) is not None:
                     args.archive_observer.phase = phase
-                report[phase] = run_load(profile, phase, seconds, state, ledger, send, run_id,
-                                        on_start=fault.start if fault and phase == 'measurement' else None)
+                if report['reuse_load_http']:
+                    load_http = LoadHTTP(bases, profile['arrival']['max_inflight'])
+                try:
+                    report[phase] = run_load(profile, phase, seconds, state, ledger, send, run_id,
+                                             on_start=fault.start if fault and phase == 'measurement' else None)
+                finally:
+                    if load_http is not None:
+                        report.setdefault('load_http', {})[phase] = load_http.close()
+                        load_http = None
                 if fault and phase == 'measurement':
                     fault.finish()
-                boundary(phase, 'after')
-                if getattr(args, 'reconcile_ambiguous', False) and report[phase]['ambiguous']:
+                recover = getattr(args, 'reconcile_ambiguous', False) and report[phase]['ambiguous']
+                try:
+                    boundary(phase, 'after')
+                except (OSError, ValueError) as error:
+                    if not recover:
+                        raise
+                    # A failed metrics request cannot make the phase pass or
+                    # take precedence over recovery of the original identities.
+                    report['boundary_failure'] = {'phase': phase, 'type': type(error).__name__}
+                if recover:
                     # Stop issuing traffic. Audit exact duplicate commands in a
                     # separate journal, and never resume or credit this phase.
                     report['traffic_objectives_met'] = False
@@ -902,19 +1003,7 @@ def run(args, profile, build, docker, cpus, memory):
             except ValueError as error:
                 archive_failure = error
                 report['final_archive_failure'] = str(error)
-        replicas = []
-        for cell, expected in state.items():
-            for ordinal in members(cell, node_count, layout):
-                member = ordinal - 1
-                started = time.monotonic()
-                code, reply = send(cell, 'query', {'consistency': 'at-least'}, {'min_version': expected['version_token']}, member=member)
-                try:
-                    check_replica(cell, member+1, expected, code, reply)
-                except ValueError:
-                    report['replica_failure'] = {'cell': cell, 'node': member+1, 'code': code,
-                                                 'verified': len(replicas), 'seconds': time.monotonic() - started}
-                    raise
-                replicas.append({'cell': cell, 'node': member+1, 'response': reply})
+        replicas = audit_replicas(root, state, lambda cell: members(cell, node_count, layout), send, report)
         (root / 'replicas.json').write_text(json.dumps(replicas) + '\n')
         report['replicas_verified_monotonic_seconds'] = time.monotonic()
         if archive_failure is not None:
