@@ -652,7 +652,7 @@
     {
       "path": "design/fleet-durability/fd-04.md",
       "title": "FD-04 · Independent follower placement",
-      "summary": "Record the experimental placement changes and the cases still blocking qualification.",
+      "summary": "Record the experimental placement changes and the local qualification boundary.",
       "roles": [
         "builder",
         "platform",

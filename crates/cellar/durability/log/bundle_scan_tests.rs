@@ -299,11 +299,12 @@ async fn profile(mode: Profile, test: &str) -> anyhow::Result<()> {
                             len: *length as u64,
                         })
                         .collect();
-                    manager
-                        .bundle_index
-                        .lock()
-                        .unwrap()
-                        .insert(format!("log/{}/bundle/{txid:020}", manager.session), rows);
+                    let reservation = manager.index_budget.reserve(2048).unwrap();
+                    manager.bundle_index.lock().unwrap().insert(
+                        format!("log/{}/bundle/{txid:020}", manager.session),
+                        rows,
+                        reservation,
+                    );
                 }
             }
             let owner = DurabilityOwner::new(manager.clone(), false);

@@ -103,9 +103,13 @@ def exercise(lab, case, relay):
                 pending = pool.submit(write, 0)
                 try:
                     require(relay.blocked.wait(5), "second follower did not reach relay")
+                    # A background peer probe can hit the relay before the application append.
+                    # Require positive evidence of the protected round before testing its wait.
+                    wait("append at delayed follower", lambda: sample("inflight")["in_flight_rounds"] > 0, 5)
                     time.sleep(.05)
                     require(not pending.done() and sample("slow")["in_flight_rounds"] > 0
-                            and accepted("slow", "fleet") == 0, "early credit with a late follower")
+                            and accepted("slow", "fleet") == accepted("slow", "bucket") == 0,
+                            "write settled before the delayed follower replied")
                 finally:
                     relay.delay.clear()
                     relay.resume.set()
