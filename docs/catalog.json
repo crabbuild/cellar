@@ -686,6 +686,18 @@
       "category": "Design and evidence"
     },
     {
+      "path": "design/fleet-durability/fd-07-10.md",
+      "title": "Fleet receiver placement, disk retirement and cold recovery",
+      "summary": "Describe the FD-07 through FD-10 implementation, operator workflow and acceptance evidence.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
       "path": "design/fleet-durability/implementation.md",
       "title": "Fleet durability implementation plan",
       "summary": "Deliver stronger ordinary Fleet durability in dependency order, from reproducible failure traces through controlled deployment and safe disk retirement.",

@@ -107,7 +107,7 @@
       "id": "FD-07",
       "title": "Balance incoming follower load",
       "owner": "Fleet placement",
-      "status": "TODO",
+      "status": "IN_PROGRESS",
       "depends_on": [
         "FD-04",
         "FD-05",
@@ -117,13 +117,15 @@
         "F05",
         "F09"
       ],
-      "evidence": []
+      "evidence": [
+        "fd-07-10.md"
+      ]
     },
     {
       "id": "FD-08",
       "title": "Protect incoming assignments against concurrent freeze",
       "owner": "Logic, lease writer and log manager",
-      "status": "TODO",
+      "status": "IN_PROGRESS",
       "depends_on": [
         "FD-04",
         "FD-06"
@@ -133,13 +135,15 @@
         "F04",
         "F10"
       ],
-      "evidence": []
+      "evidence": [
+        "fd-07-10.md"
+      ]
     },
     {
       "id": "FD-09",
       "title": "Retire nodes with resumable evidence and exclusion",
       "owner": "Lifecycle, management and infrastructure",
-      "status": "TODO",
+      "status": "BLOCKED",
       "depends_on": [
         "FD-07",
         "FD-08"
@@ -149,13 +153,15 @@
         "F10",
         "F11"
       ],
-      "evidence": []
+      "evidence": [
+        "fd-07-10.md"
+      ]
     },
     {
       "id": "FD-10",
       "title": "Reduce recovery work while preserving the takeover barrier",
       "owner": "Log recovery",
-      "status": "TODO",
+      "status": "IN_PROGRESS",
       "depends_on": [
         "FD-02",
         "FD-05",
@@ -165,7 +171,9 @@
         "F02",
         "F12"
       ],
-      "evidence": []
+      "evidence": [
+        "fd-07-10.md"
+      ]
     },
     {
       "id": "FD-11",

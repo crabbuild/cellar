@@ -11,7 +11,8 @@ Purpose: Deliver stronger ordinary Fleet durability in dependency order, from re
 [FD-06](fd-06.md) passed local acceptance. The
 [native checks](fd-05.md#native-acceptance) and
 [process matrix](fd-06.md#protected-process-matrix) record scope and
-failed availability attempts. FD-07, FD-08 and FD-10 are ready. Keep the protected profile
+failed availability attempts. The [placement, retirement and recovery
+report](fd-07-10.md) tracks FD-07 through FD-10. Keep the protected profile
 opt-in on disposable deployments. Independent-host qualification and
 the [deployment campaign](qualification.md#deployment-campaign) remain open.
 FD-01 through FD-15 form
