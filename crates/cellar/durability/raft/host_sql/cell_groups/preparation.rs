@@ -16,6 +16,9 @@ type CapturedCleanup = (
 
 pub(super) struct Preparation {
     cleanup: Option<CapturedCleanup>,
+    // The original verified image waits for late scratch cleanup. Never
+    // prepare it a second time or publish before the cleanup has joined.
+    verified: Option<CellPrivatePrepared>,
     task: Option<crate::asyncrt::TaskHandle<Result<CellPrivatePrepared, ExecutionError>>>,
     input: Option<Arc<CellPrivatePreparation>>,
     retry: Option<crate::asyncrt::Sleep>,
@@ -43,6 +46,7 @@ impl Preparation {
     ) -> Self {
         Self {
             cleanup: None,
+            verified: None,
             task: None,
             input: Some(Arc::new(input)),
             retry: None,
@@ -57,6 +61,26 @@ impl Preparation {
     pub(super) fn with_cleanup(mut self, cleanup: Option<CapturedCleanup>) -> Self {
         self.cleanup = cleanup;
         self
+    }
+
+    pub(super) fn clean_before_publish(
+        &mut self,
+        image: CellPrivatePrepared,
+        work: crate::raft::execution::CellPrivateCleanup,
+        performance: Arc<crate::raft::performance::Registry>,
+    ) {
+        debug_assert!(
+            self.task.is_none()
+                && self.input.is_none()
+                && self.cleanup.is_none()
+                && self.verified.is_none()
+        );
+        let timer = performance.timer(crate::raft::performance::Operation::SqlCapturedCleanup);
+        self.verified = Some(image);
+        self.cleanup = Some((
+            super::cleanup_task::CleanupTask::observed(work, &self.domain, performance),
+            timer,
+        ));
     }
 
     fn poll_cleanup(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), ExecutionError>> {
@@ -76,6 +100,9 @@ impl Preparation {
         stopped: bool,
     ) -> Poll<Result<CellPrivatePrepared, ExecutionError>> {
         std::task::ready!(self.poll_cleanup(cx))?;
+        if let Some(image) = self.verified.take() {
+            return Poll::Ready(Ok(image));
+        }
         loop {
             if let Some(task) = &mut self.task {
                 let joined = match Pin::new(task).poll(cx) {
@@ -142,6 +169,9 @@ impl Preparation {
     pub(super) fn poll_join(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), ExecutionError>> {
         std::task::ready!(self.poll_cleanup(cx))?;
         self.retry = None;
+        if let Some(image) = self.verified.take() {
+            return Poll::Ready(image.discard());
+        }
         self.input.take();
         if let Some(task) = &mut self.task {
             let joined = match Pin::new(task).poll(cx) {

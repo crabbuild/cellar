@@ -645,12 +645,14 @@ impl RootBarriers {
                 .is_none_or(cellar_ltx::internal::ExtentBarrier::settled)
     }
 
+    pub(super) fn pages_pending(&self) -> bool {
+        self.pages.as_ref().is_some_and(|b| !b.settled())
+    }
+
     /// The two stores own independent files and barriers. A live worker
     /// can overlap the syncs, but must join both before selecting the root.
     pub(super) fn split_pending_pages(&mut self) -> Option<Self> {
-        if self.images.as_ref().is_some_and(|b| !b.settled())
-            && self.pages.as_ref().is_some_and(|b| !b.settled())
-        {
+        if self.images.as_ref().is_some_and(|b| !b.settled()) && self.pages_pending() {
             Some(Self {
                 pages: self.pages.take(),
                 images: None,

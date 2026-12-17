@@ -604,6 +604,29 @@ impl Cells {
                     self.preparing.push_front(preparation);
                     return Err(error);
                 }
+                // A disposable command can miss a release slot at capture.
+                // Recheck after immutable preparation joins, before publication.
+                Poll::Ready(Ok(mut image)) if !stopped.load(Ordering::Acquire) => {
+                    let cleanup = preparation
+                        .retention
+                        .captured
+                        .as_mut()
+                        .and_then(|captured| {
+                            captured.try_release(&self.detached, &self.performance, || {
+                                preparation.executor.release_prepared_workspace(&mut image)
+                            })
+                        });
+                    if let Some(cleanup) = cleanup {
+                        preparation.task.clean_before_publish(
+                            image,
+                            cleanup,
+                            self.performance.clone(),
+                        );
+                        self.preparing.push_back(preparation);
+                        return Ok(true);
+                    }
+                    Ok(image)
+                }
                 Poll::Ready(result) => result,
             };
             let staged = image.and_then(|image| {

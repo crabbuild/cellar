@@ -14,6 +14,19 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 const PARK_WAKE_BATCH: usize = 32;
 const GROUP_REQUEST_BATCH: usize = 32;
 
+fn next_tick(now: u64, deadline: u64, interval: u64) -> Option<u64> {
+    (now >= deadline).then(|| now.saturating_add(interval))
+}
+
+#[test]
+fn delayed_turn_coalesces_ticks_without_advancing_election_time_in_a_burst() {
+    assert_eq!(next_tick(99, 100, 100), None);
+    assert_eq!(next_tick(100, 100, 100), Some(200));
+    let due = next_tick(3520, 200, 100).unwrap();
+    assert_eq!(due, 3620);
+    assert_eq!(next_tick(3520, due, 100), None);
+}
+
 fn wakes_parked_peer(message: &::raft::prelude::Message, term: u64) -> bool {
     use ::raft::prelude::MessageType::*;
     message.term > term
@@ -357,6 +370,10 @@ pub(super) struct Worker {
     // applied root can settle without owning its group's log write slot.
     settles: FuturesUnordered<BoxFuture<'static, SettlementOutcome>>,
     settling: BTreeSet<GroupHistory>,
+    // Match the physical extent owner bound and the serialized page
+    // generation. Other groups wait asynchronously, outside the blocking
+    // pool and the dedicated ReplicaLog worker.
+    image_helpers: Arc<tokio::sync::Semaphore>,
     page_helper: Arc<tokio::sync::Semaphore>,
     replication_admissions: Vec<GroupHistory>,
     sequence: u64,
@@ -394,6 +411,7 @@ impl Worker {
             inflight_bytes: 0,
             settles: FuturesUnordered::new(),
             settling: BTreeSet::new(),
+            image_helpers: Arc::new(tokio::sync::Semaphore::new(4)),
             page_helper: Arc::new(tokio::sync::Semaphore::new(1)),
             replication_admissions: Vec::new(),
             sequence: 0,
@@ -1462,23 +1480,31 @@ impl Worker {
         if !self.settling.insert(history) {
             return Err(RuntimeError::Protocol("duplicate root settlement".into()));
         }
-        // One extra blocking task per worker. Release the slot as soon as
-        // the page I/O finishes, even while other groups still owe image
-        // syncs. A busy helper leaves both proofs with the primary task.
-        let pages = self
-            .page_helper
-            .clone()
-            .try_acquire_owned()
-            .ok()
-            .and_then(|slot| barriers.split_pending_pages().map(|pages| (pages, slot)));
-        let launch = |part: RootBarriers, slot: Option<tokio::sync::OwnedSemaphorePermit>| {
+        // Split before admission. A slow image turn must not reserve a
+        // page lane or prevent a log-only group from driving its Ready.
+        let pages = barriers.split_pending_pages();
+        let launch = |part: RootBarriers, lane: Arc<tokio::sync::Semaphore>| {
             let performance = self.log.performance();
-            let task = self.domain.blocking(move || {
-                let _slot = slot;
-                part.settle_observed(Some(&performance))
-            });
+            let domain = self.domain.clone();
             async move {
-                let task = task.map_err(|_| RuntimeError::Closed)?;
+                if part.settled() {
+                    return Ok(());
+                }
+                let slot = lane
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| RuntimeError::Closed)?;
+                // Another owner may have covered our generation while we
+                // waited. Only the published frontier can discharge the debt.
+                if part.settled() {
+                    return Ok(());
+                }
+                let task = domain
+                    .blocking(move || {
+                        let _slot = slot;
+                        part.settle_observed(Some(&performance))
+                    })
+                    .map_err(|_| RuntimeError::Closed)?;
                 task.await
                     .map_err(|error| {
                         RuntimeError::Invalid(format!("deferred apply sync: {error:?}"))
@@ -1486,13 +1512,21 @@ impl Worker {
                     .map_err(|error| RuntimeError::Invalid(format!("deferred apply sync: {error}")))
             }
         };
-        let primary = launch(barriers, None);
-        let secondary = pages.map(|(pages, slot)| launch(pages, Some(slot)));
+        let lane = if barriers.pages_pending() {
+            &self.page_helper
+        } else {
+            &self.image_helpers
+        };
+        let primary = launch(barriers, lane.clone());
+        let secondary = pages.map(|pages| launch(pages, self.page_helper.clone()));
         self.settles.push(Box::pin(async move {
-            let result = primary.await;
             let result = match secondary {
-                Some(pages) => result.and(pages.await),
-                None => result,
+                // Join both owners on every outcome, including shutdown.
+                Some(pages) => {
+                    let (image, page) = futures_util::future::join(primary, pages).await;
+                    image.and(page)
+                }
+                None => primary.await,
             };
             (history, kind, result)
         }));
@@ -1739,6 +1773,16 @@ impl Worker {
             if closing.load(Ordering::Acquire) {
                 return Ok(());
             }
+            // An always-ready mailbox or disk completion must not starve
+            // heartbeats. Check the clock once per bounded turn, coalescing
+            // missed intervals instead of replaying a burst of stale ticks.
+            if let Some(interval) = self.options.tick_interval_ms {
+                let now = self.domain.mono_ms().map_err(|_| RuntimeError::Closed)?;
+                if let Some(next) = next_tick(now, tick_at, interval) {
+                    self.tick();
+                    tick_at = next;
+                }
+            }
             let wake_at = self.schedule_park_wakes()?;
             self.wake_admitted_replication()?;
             let mut made = self.progress()?;
@@ -1917,7 +1961,11 @@ impl Worker {
                 _ = stop.notified() => return Ok(()),
                 result = io => self.finish_batch(result)?,
                 Some(outcome) = self.settles.next(), if !self.settles.is_empty() => self.finish_settle(outcome),
-                _ = timer => { let now=self.domain.mono_ms().map_err(|_| RuntimeError::Closed)?; if now>=tick_at { if self.options.tick_interval_ms.is_some() { self.tick(); } tick_at=now.saturating_add(self.options.tick_interval_ms.unwrap_or(1000)); } }
+                _ = timer => {
+                    if self.options.tick_interval_ms.is_none() {
+                        tick_at = self.domain.mono_ms().map_err(|_| RuntimeError::Closed)?.saturating_add(1000);
+                    }
+                }
                 _ = events.closed() => return Ok(()),
                 capacity = events.reserve(), if !self.outbox.is_empty() => { if capacity.is_err() { return Ok(()); } }
                 _ = output.wake.notified() => (),

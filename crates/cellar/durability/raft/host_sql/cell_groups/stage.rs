@@ -121,7 +121,7 @@ impl Cells {
                                 Operation::SqlCapturedRetention
                             };
                             retention.captured = Some(CapturedWorkspace {
-                                _slot: slot,
+                                slot,
                                 elapsed: self.performance.timer(operation),
                             });
                         }
@@ -184,6 +184,57 @@ fn try_detach<T>(
 ) -> Option<(tokio::sync::OwnedSemaphorePermit, T)> {
     let slot = slots.clone().try_acquire_owned().ok()?;
     Some((slot, release()?))
+}
+
+impl CapturedWorkspace {
+    pub(super) fn try_release<T>(
+        &mut self,
+        slots: &Arc<tokio::sync::Semaphore>,
+        performance: &Arc<crate::raft::performance::Registry>,
+        release: impl FnOnce() -> Option<T>,
+    ) -> Option<T> {
+        if self.slot.is_some() {
+            return None;
+        }
+        let (slot, cleanup) = try_detach(slots, release)?;
+        self.slot = Some(slot);
+        let detached = performance.timer(crate::raft::performance::Operation::SqlCapturedDetached);
+        std::mem::replace(&mut self.elapsed, detached).finish(true);
+        Some(cleanup)
+    }
+}
+
+#[tokio::test]
+async fn joined_capture_transfers_scratch_once_when_a_slot_returns() {
+    use crate::raft::performance::{Operation, Registry};
+    let domain = crate::asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let performance = Registry::new(domain.services().domain_token().unwrap());
+    let slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let busy = slots.try_acquire().unwrap();
+    let mut captured = CapturedWorkspace {
+        slot: None,
+        elapsed: performance.timer(Operation::SqlCapturedRetention),
+    };
+    assert!(captured
+        .try_release::<()>(&slots, &performance, || panic!("no capacity"))
+        .is_none());
+    drop(busy);
+    assert!(captured
+        .try_release::<()>(&slots, &performance, || None)
+        .is_none());
+    assert_eq!(slots.available_permits(), 1);
+    assert_eq!(
+        captured.try_release(&slots, &performance, || Some(42)),
+        Some(42)
+    );
+    assert_eq!(slots.available_permits(), 0);
+    slots.add_permits(1);
+    assert!(captured
+        .try_release::<()>(&slots, &performance, || panic!("already detached"))
+        .is_none());
+    drop(captured);
+    assert_eq!(slots.available_permits(), 2);
+    domain.shutdown().await;
 }
 
 #[test]

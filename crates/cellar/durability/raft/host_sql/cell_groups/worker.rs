@@ -114,7 +114,7 @@ impl Request {
 const DETACHED_PER_WORKER: usize = 3;
 
 struct CapturedWorkspace {
-    _slot: Option<tokio::sync::OwnedSemaphorePermit>,
+    slot: Option<tokio::sync::OwnedSemaphorePermit>,
     elapsed: crate::raft::performance::Timer,
 }
 

@@ -275,6 +275,16 @@ impl CellPrivateExecutor {
         })
     }
 
+    /// A credit may have been returned while verification ran. Only a joined
+    /// image with exclusive input ownership can transfer its last scratch pin.
+    pub(crate) fn release_prepared_workspace(
+        &mut self,
+        prepared: &mut CellPrivatePrepared,
+    ) -> Option<CellPrivateCleanup> {
+        let input = Arc::get_mut(prepared.input.as_mut()?)?;
+        self.release_captured_workspace(input)
+    }
+
     /// Only the original live SQL producer may adopt the independently verified
     /// result. Deadline/response cancellation is checked by its owning worker.
     pub(crate) fn complete_preparation(
