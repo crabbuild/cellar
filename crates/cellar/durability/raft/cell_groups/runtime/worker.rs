@@ -62,6 +62,47 @@ fn admits_during_root_settlement(command: &Command) -> bool {
     )
 }
 
+// When Ready persistence stalls, a heartbeat already in the FIFO can
+// race the deferred election tick. Give one peer contact at the head of
+// the queue a turn first. Never skip the tick, overtake another request,
+// or treat admission itself as evidence of a live leader.
+fn tick_first(yielded: &mut bool, front: Option<&Command>) -> bool {
+    use ::raft::prelude::MessageType::*;
+    if !*yielded
+        && matches!(front, Some(Command::Step(message))
+        if matches!(message.get_msg_type(), MsgHeartbeat | MsgAppend | MsgHeartbeatResponse | MsgAppendResponse))
+    {
+        *yielded = true;
+        return false;
+    }
+    true
+}
+
+#[test]
+fn queued_contact_gets_one_turn_before_a_delayed_tick() {
+    use ::raft::prelude::MessageType::*;
+    for kind in [
+        MsgHeartbeat,
+        MsgAppend,
+        MsgHeartbeatResponse,
+        MsgAppendResponse,
+    ] {
+        let mut message = Message::default();
+        message.set_msg_type(kind);
+        let peer = Command::Step(message);
+        let mut yielded = false;
+        assert!(!tick_first(&mut yielded, Some(&peer)));
+        assert!(tick_first(&mut yielded, Some(&peer)));
+    }
+    let mut yielded = false;
+    assert!(tick_first(&mut yielded, None));
+    assert!(tick_first(&mut yielded, Some(&Command::Status)));
+    let mut vote = Message::default();
+    vote.set_msg_type(MsgRequestVote);
+    assert!(tick_first(&mut yielded, Some(&Command::Step(vote))));
+    assert!(!yielded);
+}
+
 struct RootSettlement {
     settle: Timer,
     append_wait: Option<Timer>,
@@ -85,6 +126,7 @@ struct Group {
     snapshot_hints: BTreeMap<u64, (bool, Permit)>,
     inbound: Arc<Budget>,
     tick: bool,
+    tick_yielded: bool,
     // Active read retries share one heartbeat per physical group/interval.
     read_heartbeat_at: u64,
     wake_due: bool,
@@ -315,6 +357,7 @@ pub(super) struct Worker {
     // applied root can settle without owning its group's log write slot.
     settles: FuturesUnordered<BoxFuture<'static, SettlementOutcome>>,
     settling: BTreeSet<GroupHistory>,
+    page_helper: Arc<tokio::sync::Semaphore>,
     replication_admissions: Vec<GroupHistory>,
     sequence: u64,
     retry_at: u64,
@@ -351,6 +394,7 @@ impl Worker {
             inflight_bytes: 0,
             settles: FuturesUnordered::new(),
             settling: BTreeSet::new(),
+            page_helper: Arc::new(tokio::sync::Semaphore::new(1)),
             replication_admissions: Vec::new(),
             sequence: 0,
             retry_at: 0,
@@ -455,6 +499,7 @@ impl Worker {
                     (self.options.max_requests / 8).clamp(1, GROUP_REQUEST_BATCH),
                 ),
                 tick: false,
+                tick_yielded: false,
                 read_heartbeat_at: 0,
                 wake_due: false,
                 write: None,
@@ -917,6 +962,8 @@ impl Worker {
                 performance.increment(Counter::CellGroupTicksRequested, 1);
                 if group.tick {
                     performance.increment(Counter::CellGroupTicksCoalesced, 1);
+                } else {
+                    group.tick_yielded = false;
                 }
                 group.tick = true;
                 group.wake(*history, &mut self.order);
@@ -1052,7 +1099,12 @@ impl Worker {
                 }
                 if collect && group.owner.idle() && group.pending.is_none() {
                     let collecting_reads = group.read_collection_remaining != 0;
-                    if group.tick {
+                    if group.tick
+                        && tick_first(
+                            &mut group.tick_yielded,
+                            group.deferred.front().map(|request| &request.command),
+                        )
+                    {
                         match group.owner.tick() {
                             Ok(()) => {
                                 group.tick = false;
@@ -1410,19 +1462,21 @@ impl Worker {
         if !self.settling.insert(history) {
             return Err(RuntimeError::Protocol("duplicate root settlement".into()));
         }
-        // At most one extra blocking task per runtime worker. Concurrent
-        // groups already overlap their own barriers. Dispatch both before
-        // awaiting either, and always join admitted work even on failure.
-        let pages = if self.settling.len() == 1 {
-            barriers.split_pending_pages()
-        } else {
-            None
-        };
-        let launch = |part: RootBarriers| {
+        // One extra blocking task per worker. Release the slot as soon as
+        // the page I/O finishes, even while other groups still owe image
+        // syncs. A busy helper leaves both proofs with the primary task.
+        let pages = self
+            .page_helper
+            .clone()
+            .try_acquire_owned()
+            .ok()
+            .and_then(|slot| barriers.split_pending_pages().map(|pages| (pages, slot)));
+        let launch = |part: RootBarriers, slot: Option<tokio::sync::OwnedSemaphorePermit>| {
             let performance = self.log.performance();
-            let task = self
-                .domain
-                .blocking(move || part.settle_observed(Some(&performance)));
+            let task = self.domain.blocking(move || {
+                let _slot = slot;
+                part.settle_observed(Some(&performance))
+            });
             async move {
                 let task = task.map_err(|_| RuntimeError::Closed)?;
                 task.await
@@ -1432,8 +1486,8 @@ impl Worker {
                     .map_err(|error| RuntimeError::Invalid(format!("deferred apply sync: {error}")))
             }
         };
-        let primary = launch(barriers);
-        let secondary = pages.map(launch);
+        let primary = launch(barriers, None);
+        let secondary = pages.map(|(pages, slot)| launch(pages, Some(slot)));
         self.settles.push(Box::pin(async move {
             let result = primary.await;
             let result = match secondary {
