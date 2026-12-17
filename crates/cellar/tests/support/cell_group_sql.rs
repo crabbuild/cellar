@@ -602,8 +602,8 @@ mod reads;
 
 pub(crate) use reads::{
     authority_during_callback, change_reads, coherent as coherent_reads, cohort_invalidated,
-    cohort_reads, follower_linearizable, leader_read_retry, lifecycle as query_lifecycle,
-    recent_source_reads,
+    cohort_reads, follower_linearizable, leader_read_retry, lease_reads,
+    lifecycle as query_lifecycle, recent_source_reads,
 };
 
 #[path = "cell_group_sql_apply.rs"]
@@ -655,6 +655,10 @@ pub(crate) use registered::disposable_directory;
 #[path = "cell_group_sql_registered_queries.rs"]
 mod registered_queries;
 pub(crate) use registered_queries::queries as registered_queries;
+
+#[path = "cell_group_sql_warm_readers.rs"]
+mod warm_readers;
+pub(crate) use warm_readers::reuse as warm_reader_reuse;
 
 #[path = "cell_group_sql_read_capacity.rs"]
 mod read_capacity;

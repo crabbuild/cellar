@@ -119,6 +119,14 @@ struct Fixture {
 
 impl Fixture {
     async fn new(queue_capacity: usize, batch_bytes: usize) -> anyhow::Result<Self> {
+        Self::with_options(|options| {
+            options.queue_capacity = queue_capacity;
+            options.max_batch_bytes = batch_bytes;
+        })
+        .await
+    }
+
+    async fn with_options(configure: impl FnOnce(&mut ReplicaLogOptions)) -> anyhow::Result<Self> {
         let mut root = tempfile::tempdir()?;
         root.disable_cleanup(true);
         let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
@@ -135,9 +143,8 @@ impl Fixture {
             ProcessGeneration::new([3; 16])?,
             LogOpenMode::Create,
         );
-        options.queue_capacity = queue_capacity;
-        options.max_batch_bytes = batch_bytes;
         options.purge_interval_ms = None;
+        configure(&mut options);
         let log = domain.run(ReplicaLog::open(options, filesystem)).await??;
         let mut groups = Vec::new();
         for id in 5..=7 {
@@ -495,5 +502,161 @@ async fn uncertain_coalesced_sync_never_retries_or_publishes_cache() -> anyhow::
     }
     assert_eq!(f.log.inner.pending.load(Ordering::Acquire), 0);
     assert_eq!(f.log.inner.pending_items.load(Ordering::Acquire), 0);
+    Ok(())
+}
+
+fn linger_options(linger_us: u64) -> ReplicaLogOptions {
+    let mut options = ReplicaLogOptions::new(
+        std::path::PathBuf::from("log"),
+        NodeId::new([1; 16]).unwrap(),
+        DiskLineage::new([2; 16]).unwrap(),
+        ProcessGeneration::new([3; 16]).unwrap(),
+        LogOpenMode::Create,
+    );
+    options.group_commit_linger_us = linger_us;
+    options
+}
+
+#[test]
+fn group_commit_lingers_only_for_enough_recent_writers() {
+    let mut options = linger_options(1_000);
+    let mut commit = GroupCommit::default();
+    assert_eq!(commit.linger(&options, 10), None, "no observed sync yet");
+    commit.record(&BTreeSet::from([1, 2]), 10, 6_000);
+    assert_eq!(commit.linger(&options, 20), None, "two writers are too few");
+    commit.record(&BTreeSet::from([3]), 30, 6_000);
+    assert_eq!(commit.linger(&options, 40), Some((1_040, 3)));
+    // Never longer than half the observed persistence time.
+    options.group_commit_linger_us = 50_000;
+    assert_eq!(commit.linger(&options, 40), Some((3_040, 3)));
+    options.group_commit_linger_us = 0;
+    assert_eq!(commit.linger(&options, 40), None, "disabled");
+    // Writers that have not persisted within four syncs or lingers expire.
+    options.group_commit_linger_us = 1_000;
+    assert_eq!(commit.linger(&options, 30 + 24_000), Some((25_030, 3)));
+    assert_eq!(commit.linger(&options, 30 + 24_001), None);
+    assert!(commit.recent.is_empty());
+}
+
+#[test]
+fn group_commit_window_and_average_stay_bounded() {
+    let mut commit = GroupCommit::default();
+    commit.record(&BTreeSet::from([1]), 0, 0);
+    assert_eq!(commit.persist_us, 1);
+    assert_eq!(commit.window_us(0), 1_000);
+    commit.record(&BTreeSet::from([1]), 0, 8_000_001);
+    assert_eq!(commit.persist_us, 1_000_001);
+    assert_eq!(commit.window_us(0), 1_000_000);
+    assert_eq!(commit.recent.len(), 1);
+}
+
+fn counter(log: &ReplicaLog, name: &str) -> u64 {
+    log.performance_snapshot()
+        .counters
+        .iter()
+        .find(|counter| counter.name == name)
+        .map(|counter| counter.value)
+        .unwrap_or_else(|| panic!("{name} counter"))
+}
+
+/// A slow sync of every group makes them recently active writers and sets the
+/// observed persistence time above the linger.
+async fn prime_writers(f: &Fixture) -> anyhow::Result<()> {
+    let release = f.gate.arm(fault::HOLD_SYNC);
+    let mut prime = Box::pin(f.log.persist_cells(
+        OperationId::new(2),
+        (0..f.groups.len()).map(|group| f.write(group, 2)).collect(),
+    ));
+    assert!(futures_util::poll!(prime.as_mut()).is_pending());
+    f.domain
+        .run(crate::asyncrt::timeout(
+            Duration::from_secs(5),
+            f.gate.entered.notified(),
+        ))
+        .await??;
+    f.domain
+        .run(crate::asyncrt::sleep(Duration::from_millis(300)))
+        .await?;
+    drop(release);
+    prime.await?;
+    f.barriers.reset();
+    Ok(())
+}
+
+/// Wait until the storage worker has started to linger for `first`.
+async fn lingering(f: &Fixture, lingers: u64) -> anyhow::Result<()> {
+    f.domain
+        .run(crate::asyncrt::timeout(Duration::from_secs(5), async {
+            while counter(&f.log, "engine_group_commit_lingers") < lingers {
+                crate::asyncrt::sleep(Duration::from_millis(1)).await;
+            }
+        }))
+        .await??;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn group_commit_linger_joins_recently_active_groups() -> anyhow::Result<()> {
+    let f = Fixture::with_options(|options| options.group_commit_linger_us = 100_000).await?;
+    prime_writers(&f).await?;
+    let mut first = Box::pin(
+        f.log
+            .persist_cells(OperationId::new(3), vec![f.write(0, 3)]),
+    );
+    assert!(futures_util::poll!(first.as_mut()).is_pending());
+    // These writes arrive only after the worker took the first and waited.
+    lingering(&f, 1).await?;
+    let mut later = [1, 2].map(|group| {
+        Box::pin(
+            f.log
+                .persist_cells(OperationId::new(4 + group as u64), vec![f.write(group, 3)]),
+        )
+    });
+    for request in &mut later {
+        assert!(futures_util::poll!(request.as_mut()).is_pending());
+    }
+    let mut receipts = vec![first.await?];
+    for receipt in futures_util::future::join_all(later).await {
+        receipts.push(receipt?);
+    }
+    assert!(receipts
+        .iter()
+        .all(|receipt| receipt.sequence == receipts[0].sequence));
+    assert_eq!(
+        f.barriers.counts(),
+        (1, 0),
+        "lingering writes share one sync"
+    );
+    assert_eq!(f.terms(), vec![3, 3, 3]);
+    assert_eq!(counter(&f.log, "engine_group_commit_linger_joins"), 2);
+    f.log.close().await?;
+    f.domain.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn group_commit_linger_never_skips_a_same_group_write() -> anyhow::Result<()> {
+    let f = Fixture::with_options(|options| options.group_commit_linger_us = 100_000).await?;
+    prime_writers(&f).await?;
+    let mut first = Box::pin(
+        f.log
+            .persist_cells(OperationId::new(3), vec![f.write(0, 3)]),
+    );
+    assert!(futures_util::poll!(first.as_mut()).is_pending());
+    lingering(&f, 1).await?;
+    // The same group's next write ends the linger and follows in order.
+    let mut next = Box::pin(
+        f.log
+            .persist_cells(OperationId::new(4), vec![f.write(0, 4)]),
+    );
+    assert!(futures_util::poll!(next.as_mut()).is_pending());
+    let first = first.await?;
+    let next = next.await?;
+    assert!(next.sequence > first.sequence);
+    assert_eq!(f.barriers.counts(), (2, 0));
+    assert_eq!(f.terms(), vec![4, 2, 2]);
+    assert_eq!(counter(&f.log, "engine_group_commit_linger_joins"), 0);
+    f.log.close().await?;
+    f.domain.shutdown().await;
     Ok(())
 }

@@ -1236,6 +1236,7 @@ struct Worker {
     lifecycle_cache: Arc<Mutex<LifecycleRecord>>,
     purge_pending: bool,
     segment_purge_number: u64,
+    group_commit: batch::GroupCommit,
 }
 
 struct StorageFiles {
@@ -1397,6 +1398,7 @@ impl Worker {
             // A previous process may have synced compaction without purging.
             purge_pending: true,
             segment_purge_number: 0,
+            group_commit: Default::default(),
         };
         worker.recover()?;
         Ok(worker)
@@ -2817,6 +2819,7 @@ impl Worker {
                             permit: request._permit,
                         },
                         &receiver,
+                        domain,
                     );
                     deferred = outcome.deferred;
                     outcome.fatal

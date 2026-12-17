@@ -1653,6 +1653,11 @@ async fn leader_read_barrier_recovers_lost_heartbeats_without_clock_ticks() -> R
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn leader_lease_reads_skip_heartbeats_until_leadership_changes() -> Result<()> {
+    Box::pin(runtime_fixture::lease_reads()).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn linearizable_read_cohorts_keep_fresh_barriers() -> Result<()> {
     Box::pin(runtime_fixture::cohort_reads(false)).await
 }
@@ -1795,6 +1800,11 @@ async fn registered_queries_keep_cell_observation_and_ownership() -> Result<()> 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn rooted_registered_queries_keep_cell_observation_and_ownership() -> Result<()> {
     Box::pin(runtime_fixture::registered_queries(true)).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn rooted_warm_readers_reuse_only_the_same_cell_and_root() -> Result<()> {
+    Box::pin(runtime_fixture::warm_reader_reuse()).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]

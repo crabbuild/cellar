@@ -44,6 +44,16 @@ pub struct ReplicaLogOptions {
     /// Shared anonymous snapshot source/index/receive disk and file admission.
     /// Immutable images, private SQLite/WAL and retained logs are separate.
     pub snapshot_scratch: cellar_ltx::stream_snapshot::ScratchLimits,
+    /// Longest group-commit linger, in microseconds. After draining queued
+    /// disjoint cell-group writes, the storage worker may wait this long for
+    /// writes from other recently active groups so one engine sync covers
+    /// them. It lingers only while `group_commit_min_writers` groups persisted
+    /// recently, for at most half the recent persistence time, and stops once
+    /// every recently active group has joined. Every reply still follows the
+    /// sync that contains its write. Zero disables lingering.
+    pub group_commit_linger_us: u64,
+    /// Recently active groups required before a group commit may linger.
+    pub group_commit_min_writers: usize,
 }
 
 impl ReplicaLogOptions {
@@ -72,6 +82,8 @@ impl ReplicaLogOptions {
             purge_threshold_bytes: 64 * 1024 * 1024,
             purge_interval_ms: Some(1000),
             snapshot_scratch: Default::default(),
+            group_commit_linger_us: 0,
+            group_commit_min_writers: 3,
         }
     }
 
@@ -101,6 +113,8 @@ impl ReplicaLogOptions {
             || self
                 .purge_interval_ms
                 .is_some_and(|ms| !(1..=60_000).contains(&ms))
+            || self.group_commit_linger_us > 100_000
+            || !(2..=32_768).contains(&self.group_commit_min_writers)
         {
             return Err(LogError::Invalid("invalid Raft log options".into()));
         }
@@ -148,6 +162,12 @@ pub struct RaftRuntimeOptions {
     /// enrollments. A lower limit does not prevent existing cells from serving.
     /// max_requests also bounds leader-local pending cell acceptance records.
     pub max_cells_per_group: u32,
+    /// Serve linearizable cell reads from a time-bounded leader lease after a
+    /// quorum heartbeat, instead of one quorum heartbeat per read cohort. It
+    /// needs automatic ticks, and every member must use the same setting and
+    /// tick interval: after opening a group, a member refuses other votes and
+    /// explicit campaigns for one election timeout. Manual ticks are refused.
+    pub lease_reads: bool,
 }
 
 impl Default for RaftRuntimeOptions {
@@ -170,6 +190,7 @@ impl Default for RaftRuntimeOptions {
             max_pending_reads: 256,
             max_read_pin_bytes: 64 * 1024 * 1024,
             max_cells_per_group: 1_000_000,
+            lease_reads: false,
         }
     }
 }
@@ -211,6 +232,7 @@ impl RaftRuntimeOptions {
                     * self.max_pending_reads as u128
             || self.max_cells_per_group == 0
             || self.max_cells_per_group > 1_000_000
+            || self.lease_reads && self.tick_interval_ms.is_none()
         {
             return Err(super::completion::RuntimeError::Invalid(
                 "invalid runtime bounds".into(),

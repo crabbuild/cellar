@@ -276,8 +276,23 @@ class ReclamationVocabulary(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'vocabulary differs'):
                 snapshot(observation(operations=tuple(x for x in OPERATIONS if x != op)))
 
+    def test_quorum_roadmap_counters_require_complete_matching_windows(self):
+        from raft_metrics import OPENING_COUNTERS
+        prior = observation(counters=OPENING_COUNTERS)
+        self.assertNotIn('cell_linearizable_read_lease_hits', snapshot(prior)['counters'])
+        current = snapshot(observation())['counters']
+        for counter in ('cell_linearizable_read_lease_hits', 'cell_linearizable_read_lease_probes',
+                        'engine_group_commit_lingers', 'engine_group_commit_linger_joins',
+                        'sql_query_warm_hits'):
+            self.assertIn(counter, current)
+            with self.assertRaisesRegex(ValueError, 'vocabulary differs'):
+                snapshot(observation(counters=tuple(x for x in COUNTERS if x != counter)))
+        with self.assertRaisesRegex(ValueError, 'vocabulary changed'):
+            delta(prior, observation(stamp=2))
+
     def test_prior_workspace_window_cannot_mix_cleanup_timings(self):
-        old = observation(operations=WORKSPACE_OPERATIONS)
+        from raft_metrics import OPENING_COUNTERS
+        old = observation(operations=WORKSPACE_OPERATIONS, counters=OPENING_COUNTERS)
         self.assertNotIn('sql_cleanup_queue', snapshot(old)['operations'])
         with self.assertRaisesRegex(ValueError, 'vocabulary changed'):
             delta(old, observation(stamp=2))

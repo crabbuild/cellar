@@ -647,6 +647,82 @@ fn read_authority_failure(error: RuntimeError) -> ExecutionError {
     }
 }
 
+/// A read-only connection parked between application queries of one cell.
+/// Field order is drop order: the connection closes before the image handle
+/// it reads through and before the root pin.
+pub(super) struct ParkedReader {
+    database: crate::storage::ImmutableQuery,
+    image: cellar_ltx::internal::ExtentImage,
+    source: ReaderSource,
+    _root: Arc<cellar_ltx::internal::SealedImageRoot>,
+}
+
+/// What a parked connection was opened with besides its root. Reuse requires
+/// the same clock and randomness services, cache directory, scratch pool and
+/// cache bounds.
+struct ReaderSource {
+    services: cellar_ltx::generation::ReadServices,
+    cache_directory: std::path::PathBuf,
+    cache_pool: cellar_ltx::stream_snapshot::ScratchPool,
+    cache: cellar_ltx::internal::CacheLimits,
+}
+
+impl ReaderSource {
+    fn new(options: &CellSqlRootOptions) -> Self {
+        Self {
+            services: options.query_services.clone(),
+            cache_directory: options.cache_directory.clone(),
+            cache_pool: options.cache_pool.clone(),
+            cache: options.cache,
+        }
+    }
+
+    fn serves(&self, options: &CellSqlRootOptions) -> bool {
+        Arc::ptr_eq(
+            &self.services.now_unix_millis,
+            &options.query_services.now_unix_millis,
+        ) && Arc::ptr_eq(
+            &self.services.fill_random,
+            &options.query_services.fill_random,
+        ) && self.cache_directory == options.cache_directory
+            && self.cache_pool.same_pool(&options.cache_pool)
+            && self.cache.max_cached_bytes == options.cache.max_cached_bytes
+            && self.cache.max_cached_extents == options.cache.max_cached_extents
+    }
+}
+
+/// The exact cell, group and extent root a parked reader serves.
+struct ReaderKey {
+    cell: CellHistory,
+    group: GroupHistory,
+    root: cellar_ltx::internal::ExtentRootReference,
+}
+
+/// Park a connection after a successful application query. Its policy is
+/// restored first, and its page cache and its image's cached extents are
+/// released, so a parked reader holds no scratch that apply, writers and
+/// active reads share. A connection that cannot be restored closes instead.
+fn park_reader(
+    readers: &mut warm_readers::WarmReaders<ParkedReader>,
+    key: ReaderKey,
+    mut database: crate::storage::ImmutableQuery,
+    image: cellar_ltx::internal::ExtentImage,
+    options: &CellSqlRootOptions,
+    root: Arc<cellar_ltx::internal::SealedImageRoot>,
+    now: u64,
+) {
+    if database.prepare_reuse().is_err() || image.evict_all().is_err() {
+        return;
+    }
+    let parked = ParkedReader {
+        database,
+        image,
+        source: ReaderSource::new(options),
+        _root: root,
+    };
+    readers.put(key.cell, key.group, key.root, parked, now);
+}
+
 // The SQLite wrapper catches progress-hook panics. This wrapper allows the
 // domain clock to be captured without claiming that arbitrary clock backends
 // themselves implement unwind-safety; a clock failure interrupts the query.
@@ -664,6 +740,7 @@ pub(super) fn run(
     binding_ready: bool,
     writer_idle: bool,
     performance: &Arc<crate::raft::performance::Registry>,
+    readers: &mut warm_readers::WarmReaders<ParkedReader>,
 ) -> Result<CellSqlOutcome, ExecutionError> {
     let check = |query: &Query| {
         if query.cancelled.load(Ordering::Acquire) || query.closing.load(Ordering::Acquire) {
@@ -691,39 +768,72 @@ pub(super) fn run(
             *admission,
         )?;
     }
-    let opening = performance.timer(crate::raft::performance::Operation::SqlQueryOpen);
-    let database = match (&query.options, query.authority.image()) {
-        (CellSqlOptions::Materialized(options), CellImagePin::Materialized(pin)) => {
-            crate::storage::open_immutable_generation(
-                pin.clone(),
-                crate::storage::ImmutableQueryOptions {
-                    services: options.query_services.clone(),
-                    sqlite_vec: false,
-                },
-            )
+    // Only application queries over an extent root use parked readers. Other
+    // callbacks read framework state through their own fresh connection.
+    let reuse = match (&query.options, query.authority.image(), &query.callback) {
+        (CellSqlOptions::Extents(_), CellImagePin::Extents(pin), Callback::Registered { .. })
+            if readers.enabled() =>
+        {
+            Some(ReaderKey {
+                cell: query.authority.cell().version.history.clone(),
+                group: query.authority.route().history,
+                root: pin.reference(),
+            })
         }
-        (CellSqlOptions::Extents(options), CellImagePin::Extents(pin)) => {
-            let image = pin
-                .view()
-                .image(
-                    options.cache_directory.clone(),
-                    options.cache_pool.clone(),
-                    options.cache,
+        _ => None,
+    };
+    let parked = match (&reuse, &query.options) {
+        (Some(key), CellSqlOptions::Extents(options)) => readers
+            .take(&key.cell, key.group, key.root)
+            .filter(|parked| parked.source.serves(options)),
+        _ => None,
+    };
+    let (database, image) = if let Some(parked) = parked {
+        performance.increment(crate::raft::performance::Counter::SqlQueryWarmHits, 1);
+        // The authority pins the same root for this query.
+        let ParkedReader {
+            database, image, ..
+        } = parked;
+        (database, Some(image))
+    } else {
+        let opening = performance.timer(crate::raft::performance::Operation::SqlQueryOpen);
+        let mut retained = None;
+        let database = match (&query.options, query.authority.image()) {
+            (CellSqlOptions::Materialized(options), CellImagePin::Materialized(pin)) => {
+                crate::storage::open_immutable_generation(
+                    pin.clone(),
+                    crate::storage::ImmutableQueryOptions {
+                        services: options.query_services.clone(),
+                        sqlite_vec: false,
+                    },
                 )
-                .map_err(crate::raft::execution::storage)?;
-            crate::storage::open_immutable_extent_image(
-                image,
-                crate::storage::ImmutableQueryOptions {
-                    services: options.query_services.clone(),
-                    sqlite_vec: false,
-                },
-            )
+            }
+            (CellSqlOptions::Extents(options), CellImagePin::Extents(pin)) => {
+                let image = pin
+                    .view()
+                    .image(
+                        options.cache_directory.clone(),
+                        options.cache_pool.clone(),
+                        options.cache,
+                    )
+                    .map_err(crate::raft::execution::storage)?;
+                if reuse.is_some() {
+                    retained = Some(image.clone());
+                }
+                crate::storage::open_immutable_extent_image(
+                    image,
+                    crate::storage::ImmutableQueryOptions {
+                        services: options.query_services.clone(),
+                        sqlite_vec: false,
+                    },
+                )
+            }
+            _ => return Err(ExecutionError::Invalid("cell query image storage")),
         }
-        _ => return Err(ExecutionError::Invalid("cell query image storage")),
-    }
-    .map_err(crate::raft::execution::storage);
-    opening.finish(database.is_ok());
-    let database = database?;
+        .map_err(crate::raft::execution::storage);
+        opening.finish(database.is_ok());
+        (database?, retained)
+    };
     let clock = QueryClock(AssertUnwindSafe(domain.clone()));
     let deadline = query.authority.deadline();
     let cancelled = query.cancelled.clone();
@@ -741,6 +851,9 @@ pub(super) fn run(
         .map_err(crate::raft::execution::storage)?;
     check(&query)?;
     let observation = query.authority.cell().observation();
+    // Set only when an application callback returned normally and its frame
+    // released the connection. A panic or an early return closes it.
+    let mut returned = None;
     let result = std::panic::catch_unwind(AssertUnwindSafe(|| match query.callback {
         Callback::Effects {
             class,
@@ -853,16 +966,19 @@ pub(super) fn run(
             contract,
             input,
             admission,
-        } => class
-            .invoke_cell_query(
+        } => {
+            let (result, database) = class.invoke_cell_query_returning(
                 &contract,
                 &observation,
                 database.with_result_limit(query.options.limits().max_result_bytes),
                 &input,
                 admission,
-            )
-            .map(Output::Query)
-            .map_err(crate::raft::execution::storage),
+            );
+            returned = database;
+            result
+                .map(Output::Query)
+                .map_err(crate::raft::execution::storage)
+        }
         Callback::Receipt {
             class,
             request,
@@ -903,6 +1019,23 @@ pub(super) fn run(
         .map_err(read_authority_failure)?;
     if result.retained_bytes() > query.options.limits().max_result_bytes {
         return Err(overloaded());
+    }
+    if let (
+        Some(key),
+        Some(database),
+        Some(image),
+        CellSqlOptions::Extents(options),
+        CellImagePin::Extents(root),
+    ) = (
+        reuse,
+        returned,
+        image,
+        &query.options,
+        query.authority.image(),
+    ) {
+        if let Ok(now) = domain.mono_ms() {
+            park_reader(readers, key, database, image, options, root.clone(), now);
+        }
     }
     let replica = query.authority.replica().clone();
     drop(query.authority);

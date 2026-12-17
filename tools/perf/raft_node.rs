@@ -271,6 +271,26 @@ async fn main() -> Result<()> {
             && warm_writers <= 1024,
         "invalid SQL worker configuration"
     );
+    // Quorum roadmap mechanisms stay off unless a run enables them.
+    let lease_reads = match std::env::var("RAFT_LEASE_READS").as_deref() {
+        Ok("1") => true,
+        Ok("0") | Err(_) => false,
+        _ => anyhow::bail!("invalid lease read setting"),
+    };
+    let group_commit_linger_us: u64 = std::env::var("RAFT_GROUP_COMMIT_LINGER_US")
+        .unwrap_or_else(|_| "0".into())
+        .parse()?;
+    let group_commit_min_writers: usize = std::env::var("RAFT_GROUP_COMMIT_MIN_WRITERS")
+        .unwrap_or_else(|_| "3".into())
+        .parse()?;
+    ensure!(
+        group_commit_linger_us <= 100_000 && (2..=32_768).contains(&group_commit_min_writers),
+        "invalid group commit configuration"
+    );
+    let warm_readers: usize = std::env::var("RAFT_WARM_READERS")
+        .unwrap_or_else(|_| "0".into())
+        .parse()?;
+    ensure!(warm_readers <= 1024, "invalid warm reader configuration");
     let workload = match std::env::var("RAFT_WORKLOAD").as_deref() {
         Ok("reference") => true,
         Ok("counter") | Err(_) => false,
@@ -387,6 +407,7 @@ async fn main() -> Result<()> {
         blocking_workers: sql_workers,
         worker_queue: sql_worker_queue,
         warm_writers,
+        warm_readers,
         ..Default::default()
     };
     if let Some(value) = std::env::var_os("RAFT_SMALL_DELTA") {
@@ -638,11 +659,16 @@ async fn main() -> Result<()> {
         },
         shared: raft_limits::shared(&host, group_count, occupancy)?,
         infrastructure: NodeRaftConfig {
-            log: ReplicaLogOptions::new(log_dir, peer.node, peer.disk, peer.process, mode),
+            log: ReplicaLogOptions {
+                group_commit_linger_us,
+                group_commit_min_writers,
+                ..ReplicaLogOptions::new(log_dir, peer.node, peer.disk, peer.process, mode)
+            },
             consensus: RaftRuntimeOptions {
                 tick_interval_ms: Some(tick_ms),
                 max_requests: queue_items,
                 max_events: queue_items,
+                lease_reads,
                 ..Default::default()
             },
             transport: TransportOptions {
@@ -893,7 +919,7 @@ async fn main() -> Result<()> {
         }));
     let listener = tokio::net::TcpListener::bind("0.0.0.0:8082").await?;
     cellar::note!(
-        "raft_perf_ready node={} groups={} tick_ms={} queue_items={} archive_producers={} archive_blocking_jobs={} sql_workers={} sql_worker_queue={} durability={:?} archive={}",
+        "raft_perf_ready node={} groups={} tick_ms={} queue_items={} archive_producers={} archive_blocking_jobs={} sql_workers={} sql_worker_queue={} lease_reads={} group_commit_linger_us={} group_commit_min_writers={} warm_readers={} durability={:?} archive={}",
         i,
         if is_managed { 0 } else { local_count },
         tick_ms,
@@ -902,6 +928,10 @@ async fn main() -> Result<()> {
         archive_blocking_jobs,
         sql_workers,
         sql_worker_queue,
+        lease_reads,
+        group_commit_linger_us,
+        group_commit_min_writers,
+        warm_readers,
         durability,
         if managed.as_ref().is_some_and(|m| m.config.ec2.is_some()) { "s3" } else { "rustfs" }
     );

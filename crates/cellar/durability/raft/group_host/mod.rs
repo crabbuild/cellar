@@ -268,6 +268,7 @@ pub(crate) async fn start(
             limits.sql,
             Some(options.images.apply),
             warm_writers,
+            options.warm_readers,
         )?;
         startup.sql = Some(sql.clone());
         let checkpoint = limits

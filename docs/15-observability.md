@@ -46,6 +46,18 @@ owner observations, not command receipts or physical-device I/O accounting.
 
 `cell_linearizable_read_barriers` counts cell ReadIndex submissions to the
 local Raft owner, including forwarded retries.
+`cell_linearizable_read_lease_hits` counts linearizable cell reads a leader
+answered from its lease without a quorum heartbeat when
+`RaftRuntimeOptions::lease_reads` is enabled.
+`cell_linearizable_read_lease_probes` counts the leader's background ReadIndex
+probes that renew a lease while reads are active.
+`engine_group_commit_lingers` counts coalesced log persistence cohorts that
+waited for other recently active groups when
+`ReplicaLogOptions::group_commit_linger_us` is set, and
+`engine_group_commit_linger_joins` counts requests that joined while waiting.
+`sql_query_warm_hits` counts application queries served by a parked read-only
+connection when `RaftHostOptions::warm_readers` is set. Those queries record no
+`sql_query_open` timing.
 `cell_linearizable_read_cohorts_started` counts the first submission for each
 cohort. `cell_linearizable_read_cohort_joins` counts reads added before that
 first submission. Each read retains its own deadline and image pin. A local

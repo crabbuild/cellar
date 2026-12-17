@@ -229,7 +229,10 @@ OBJECT_SUBSETS = ('object_confirmation_reads', 'object_verification_reads', 'obj
 OBJECT_COUNTERS = REQUEST_COUNTERS + tuple(
     f'object_{family}_{verb}' for family in OBJECT_FAMILIES for verb in ('reads', 'writes')
 ) + OBJECT_SUBSETS
-COUNTERS = OBJECT_COUNTERS + ('sql_opening_full', 'sql_opening_expired')
+OPENING_COUNTERS = OBJECT_COUNTERS + ('sql_opening_full', 'sql_opening_expired')
+COUNTERS = OPENING_COUNTERS + ('cell_linearizable_read_lease_hits', 'cell_linearizable_read_lease_probes',
+                               'engine_group_commit_lingers', 'engine_group_commit_linger_joins',
+                               'sql_query_warm_hits')
 RECOVERY_COUNTERS = COUNTERS[:COUNTERS.index('cell_command_rpc_attempts')]
 # The main-line archive used these routing counters before the recovery block.
 MAIN_ROUTING_COUNTERS = (
@@ -298,11 +301,12 @@ SCHEMAS = ((LEGACY_OPERATIONS, LEGACY_COUNTERS, LEGACY_BOUNDS),
            (OBJECT_OPERATIONS, REQUEST_COUNTERS, BOUNDS),
            (OBJECT_OPERATIONS, OBJECT_COUNTERS, BOUNDS),
            (PREPARATION_OPERATIONS, OBJECT_COUNTERS, BOUNDS),
-           (WORKSPACE_OPERATIONS, COUNTERS, BOUNDS),
-           (CLEANUP_OPERATIONS, COUNTERS, BOUNDS),
-           (PHYSICAL_CLEANUP_OPERATIONS, COUNTERS, BOUNDS),
-           (ROOT_SYNC_OPERATIONS, COUNTERS, BOUNDS),
-           (BARRIER_OPERATIONS, COUNTERS, BOUNDS),
+           (WORKSPACE_OPERATIONS, OPENING_COUNTERS, BOUNDS),
+           (CLEANUP_OPERATIONS, OPENING_COUNTERS, BOUNDS),
+           (PHYSICAL_CLEANUP_OPERATIONS, OPENING_COUNTERS, BOUNDS),
+           (ROOT_SYNC_OPERATIONS, OPENING_COUNTERS, BOUNDS),
+           (BARRIER_OPERATIONS, OPENING_COUNTERS, BOUNDS),
+           (OPERATIONS, OPENING_COUNTERS, BOUNDS),
            (OPERATIONS, COUNTERS, BOUNDS))
 FIELDS = ('started', 'succeeded', 'failed', 'abandoned', 'timing_unavailable', 'count', 'sum_us')
 

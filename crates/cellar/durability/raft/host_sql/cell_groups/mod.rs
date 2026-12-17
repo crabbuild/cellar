@@ -14,6 +14,7 @@ mod apply_cache;
 mod checkpoint_task;
 mod cleanup_task;
 mod preparation;
+mod warm_readers;
 mod warm_writers;
 pub(in crate::raft::host_sql) use warm_writers::WarmWriterTracker;
 mod workspace_opening;
@@ -642,7 +643,16 @@ impl CellGroupSqlPool {
         limits: CellSqlLimits,
         warm_writers: usize,
     ) -> Result<Self, ExecutionError> {
-        Self::start_with_options(log, limits, None, warm_writers)
+        Self::start_with_options(log, limits, None, warm_writers, 0)
+    }
+
+    /// Start with a node-wide bound on parked read-only connections.
+    pub fn start_with_warm_readers(
+        log: &ReplicaLog,
+        limits: CellSqlLimits,
+        warm_readers: usize,
+    ) -> Result<Self, ExecutionError> {
+        Self::start_with_options(log, limits, None, 0, warm_readers)
     }
 
     pub(crate) fn start_with_apply_limits(
@@ -650,7 +660,7 @@ impl CellGroupSqlPool {
         limits: CellSqlLimits,
         root_apply_limits: Option<cellar_ltx::apply::ApplyLimits>,
     ) -> Result<Self, ExecutionError> {
-        Self::start_with_options(log, limits, root_apply_limits, 0)
+        Self::start_with_options(log, limits, root_apply_limits, 0, 0)
     }
 
     pub(crate) fn start_with_options(
@@ -658,10 +668,14 @@ impl CellGroupSqlPool {
         limits: CellSqlLimits,
         root_apply_limits: Option<cellar_ltx::apply::ApplyLimits>,
         warm_writers: usize,
+        warm_readers: usize,
     ) -> Result<Self, ExecutionError> {
         limits.validate()?;
         if warm_writers > 1024 {
             return Err(ExecutionError::Invalid("SQL warm writer limit"));
+        }
+        if warm_readers > 1024 {
+            return Err(ExecutionError::Invalid("SQL warm reader limit"));
         }
         if let Some(profile) = root_apply_limits {
             profile
@@ -682,6 +696,7 @@ impl CellGroupSqlPool {
             log.performance(),
             root_apply_limits,
             warm_tracker.clone(),
+            warm_readers,
         )?;
         let workers = (0..limits.workers)
             .map(|n| pool.worker(n))

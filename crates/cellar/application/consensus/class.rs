@@ -2696,15 +2696,34 @@ impl RaftClass {
         input: &[u8],
         admission: QueryAdmission,
     ) -> anyhow::Result<Vec<u8>> {
+        self.invoke_cell_query_returning(contract, observation, database, input, admission)
+            .0
+    }
+
+    /// Invoke as [`Self::invoke_cell_query`] does, and return the connection
+    /// unless the callback unwound or a frame reference outlived it.
+    pub(crate) fn invoke_cell_query_returning(
+        &self,
+        contract: &OperationContract,
+        observation: &CellVersionObservation,
+        database: ImmutableQuery,
+        input: &[u8],
+        admission: QueryAdmission,
+    ) -> (anyhow::Result<Vec<u8>>, Option<ImmutableQuery>) {
         let identity = &observation.version.history;
-        self.validate_query_admission(contract, admission)?;
-        anyhow::ensure!(
-            contract.kind == OperationKind::Query,
-            RegistrationError::KindMismatch
-        );
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Err(error) = self.validate_query_admission(contract, admission) {
+            return (Err(error.into()), Some(database));
+        }
+        if contract.kind != OperationKind::Query {
+            return (
+                Err(anyhow::anyhow!(RegistrationError::KindMismatch)),
+                Some(database),
+            );
+        }
+        let mut returned = None;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = CallbackGuard::enter()?;
-            QueryFrame::run(database, |frame| {
+            let (result, database) = QueryFrame::run_returning(database, |frame| {
                 if self.has_local_storage_policy() {
                     self.configure_local_storage(&frame.storage(), identity, true);
                 }
@@ -2740,9 +2759,12 @@ impl RaftClass {
                         anyhow::bail!(super::CommandFailure::UnsupportedCapability)
                     }
                 }
-            })
+            });
+            returned = database;
+            result
         }))
-        .unwrap_or_else(|panic| Err(crate::native_worker::panic_error(panic)))
+        .unwrap_or_else(|panic| Err(crate::native_worker::panic_error(panic)));
+        (result, returned)
     }
 
     pub(crate) fn has_native_ingress(&self) -> bool {
