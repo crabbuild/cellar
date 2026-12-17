@@ -3018,8 +3018,9 @@ async fn protected_fleet_pins_authority_including_bucket_only_and_rejects_replac
     let bucket = Bucket::open_dev(&root.path().join("fleet.sqlite"))?;
     let core = Executor::new("fleet-pin")?;
     let policy = protected_policy();
-    policy.provision(&bucket).await?;
-    policy.provision(&bucket).await?;
+    let management = ExecutionDomain::new(tokio::runtime::Handle::current());
+    management.run(policy.provision(&bucket)).await??;
+    management.run(policy.provision(&bucket)).await??;
     let dir = root.path().join("east");
     std::fs::create_dir_all(&dir)?;
     std::fs::write(dir.join("fleet-disk"), &policy.nodes["east"].disk)?;
@@ -3033,8 +3034,12 @@ async fn protected_fleet_pins_authority_including_bucket_only_and_rejects_replac
     )
     .await?;
     ready(&node).await?;
-    let lease: serde_json::Value =
-        serde_json::from_slice(&bucket.get("nodes/east.json").await?.unwrap().0)?;
+    let (bytes, _) = management
+        .run(bucket.get("nodes/east.json"))
+        .await??
+        .context("protected node lease")?;
+    management.shutdown().await;
+    let lease: serde_json::Value = serde_json::from_slice(&bytes)?;
     assert_eq!(lease["profile"], policy.digest()?);
     assert_eq!(lease["lineage"], policy.nodes["east"].disk);
     stopped(node).await?;
