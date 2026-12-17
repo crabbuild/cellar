@@ -221,7 +221,10 @@ async fn background_event(
     Ok(())
 }
 
-struct AlarmBackground(Arc<BackgroundSignals>);
+struct AlarmBackground {
+    signals: Arc<BackgroundSignals>,
+    background: bool,
+}
 
 impl Cell for AlarmBackground {
     fn invoke(self: Arc<Self>, context: Context, event: Invocation) -> HandlerFuture<Output> {
@@ -237,14 +240,19 @@ impl Cell for AlarmBackground {
                     }
                 }
                 Invocation::Alarm { .. } => {
-                    let signals = self.0.clone();
-                    context.wait_until(async move {
+                    let signals = self.signals.clone();
+                    let write = async move {
                         signals.events.send("entered")?;
                         signals.first.acquire().await?.forget();
                         storage.put_json("count", &serde_json::json!(1))?;
                         signals.events.send("written")?;
                         Ok(())
-                    })?;
+                    };
+                    if self.background {
+                        context.wait_until(write)?;
+                    } else {
+                        write.await?;
+                    }
                     Ok(Output::Done)
                 }
                 _ => Ok(Output::Done),
@@ -253,7 +261,10 @@ impl Cell for AlarmBackground {
     }
 }
 
-fn alarm_background_applications(signals: Arc<BackgroundSignals>) -> Result<CompiledApplications> {
+fn alarm_applications(
+    signals: Arc<BackgroundSignals>,
+    background: bool,
+) -> Result<CompiledApplications> {
     CompiledApplications::default().register("embedded-node", "test", move || {
         let signals = signals.clone();
         Ok(Arc::new(
@@ -269,10 +280,167 @@ fn alarm_background_applications(signals: Arc<BackgroundSignals>) -> Result<Comp
                 })
             })
             .cell("Account", move |_, _| {
-                Ok(Arc::new(AlarmBackground(signals.clone())))
+                Ok(Arc::new(AlarmBackground {
+                    signals: signals.clone(),
+                    background,
+                }))
             })?,
         ))
     })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn missing_owner_refuses_fresh_activation_until_the_record_is_restored() -> Result<()> {
+    let observer = ExecutionDomain::new(tokio::runtime::Handle::current());
+    let result = observer
+        .run(async {
+            let directory = tempfile::tempdir()?;
+            let core = Executor::new("lost-owner-core")?;
+            let bucket = durable_bucket::open(directory.path(), &["original", "replacement"])?;
+            let client = client()?;
+            let first = start(
+                "original",
+                "old",
+                &directory.path().join("old"),
+                &core,
+                Some(bucket.clone()),
+                None,
+                0,
+            )
+            .await?;
+            ready(&first).await?;
+            ensure!(call(&client, &first, reqwest::Method::POST, "/write").await? == "old:1");
+            stopped(first).await?;
+
+            // Simulate an incomplete backup on a quiescent fleet. Keep the exact
+            // released record for repair and require actual LTX from the write.
+            let id = cellar_native::cell_id::for_name(
+                "cells:v1:13:embedded-node:Account",
+                "same-business-id",
+            );
+            let root = format!("cells/Account:{}", cellar_native::cell_id::encode_hex(&id));
+            let key = format!("{root}/own.json");
+            let (record, _) = bucket
+                .get(&key)
+                .await?
+                .context("missing original ownership record")?;
+            let history = format!("{root}/ltx");
+            let before = bucket.list(&history).await?;
+            ensure!(before
+                .iter()
+                .any(|entry| entry.location.as_ref().ends_with(".ltx")));
+            bucket.delete(&key).await?;
+
+            let next = start(
+                "replacement",
+                "new",
+                &directory.path().join("new"),
+                &core,
+                Some(bucket.clone()),
+                None,
+                0,
+            )
+            .await?;
+            let exercise = async {
+                ready(&next).await?;
+                for method in [reqwest::Method::GET, reqwest::Method::POST] {
+                    let response = client
+                        .request(
+                            method,
+                            format!("http://{}/read", next.info().public_address),
+                        )
+                        .send()
+                        .await?;
+                    ensure!(
+                        response.status().is_server_error(),
+                        "missing owner returned {}",
+                        response.status()
+                    );
+                    ensure!(
+                        bucket.get(&key).await?.is_none(),
+                        "recreated a lost ownership record"
+                    );
+                    ensure!(
+                        bucket.list(&history).await? == before,
+                        "changed retained LTX"
+                    );
+                }
+                ensure!(bucket.put_cas(&key, record, None).await?.is_some());
+                ensure!(call(&client, &next, reqwest::Method::GET, "/read").await? == "new:1");
+                ensure!(call(&client, &next, reqwest::Method::POST, "/write").await? == "new:2");
+                Ok::<_, anyhow::Error>(())
+            }
+            .await;
+            let stop = stopped(next).await;
+            exercise?;
+            stop
+        })
+        .await;
+    observer.shutdown().await;
+    result?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slow_alarm_outlives_operation_deadlines_and_survives_handoff() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let core = Executor::new("slow-alarm-core")?;
+    let bucket = Bucket::open_dev(&directory.path().join("fleet.sqlite"))?;
+    let (events, mut received) = mpsc::unbounded_channel();
+    let signals = Arc::new(BackgroundSignals {
+        events,
+        first: Semaphore::new(0),
+        nested: Semaphore::new(0),
+    });
+    let (mut config, services) = inputs(
+        "slow-alarm",
+        &directory.path().join("first"),
+        &core,
+        Some(bucket.clone()),
+        0,
+    )
+    .await?;
+    config.actor.core.operation_deadline_ms = Some(500);
+    config.runtime.handler_budget = Duration::from_secs(6);
+    let node = Node::start(
+        config,
+        services,
+        graph(),
+        alarm_applications(signals.clone(), false)?,
+    )
+    .await?;
+    ready(&node).await?;
+    let client = client()?;
+    ensure!(call(&client, &node, reqwest::Method::POST, "/arm").await? == "armed");
+    background_event(&mut received, "entered").await?;
+    // Cross two operation deadlines and the former 500 ms retry interval
+    // while the original handler is still inside its own execution budget.
+    let duplicate = tokio::time::timeout(Duration::from_millis(1_500), received.recv()).await;
+    signals.first.add_permits(1);
+    ensure!(
+        duplicate.is_err(),
+        "unexpected second alarm event: {duplicate:?}"
+    );
+    background_event(&mut received, "written").await?;
+    stopped(node).await?;
+
+    let next = start(
+        "after-alarm",
+        "next",
+        &directory.path().join("next"),
+        &core,
+        Some(bucket),
+        None,
+        0,
+    )
+    .await?;
+    ready(&next).await?;
+    let recovered = call(&client, &next, reqwest::Method::GET, "/read").await;
+    stopped(next).await?;
+    ensure!(
+        recovered? == "next:1",
+        "late alarm write did not survive handoff"
+    );
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -293,7 +461,7 @@ async fn public_node_shutdown_drains_alarm_background_before_the_durability_cut(
             config,
             services,
             graph(),
-            alarm_background_applications(signals.clone())?,
+            alarm_applications(signals.clone(), true)?,
         )
         .await?;
         ready(&node).await?;

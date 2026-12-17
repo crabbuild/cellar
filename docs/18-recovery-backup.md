@@ -25,6 +25,17 @@ required follower/local evidence at that moment may violate the deployment's
 loss assumptions. A bucket-only snapshot cannot simply be assumed to contain
 every fleet-acknowledged write.
 
+For bucket ownership, keep each `cells/<cell>/own.json` record with its
+`cells/<cell>/ltx/` history, including released records and retirement markers.
+When the owner is absent, Cellar checks that prefix at lookup and again
+before first creation. If history exists, Cellar looks for a concurrent
+owner and refuses a fresh claim if the record is still absent. A failed
+listing also blocks creation. Stop writers and restore a coherent recovery
+set before retrying. Never clear the history to force a fresh claim.
+These checks cannot detect missing ownership when the only remaining evidence
+is in a follower log. They also cannot make an external deletion atomic with
+the claim.
+
 Background cleanup for older log generations backs off to ten minutes when
 a complete sweep finds nothing safe to reclaim. A two-second pass reserves
 the final half second for deleting objects already proven safe, even if a
