@@ -119,6 +119,9 @@ struct CapturedWorkspace {
 }
 
 struct Pending {
+    // Physical scratch can finish independently of a submitted proposal.
+    // Join it before dropping the producer, lease or admission.
+    scratch: Option<super::cleanup_task::CleanupTask>,
     captured: Option<CapturedWorkspace>,
     producer: Producer,
     prepared: CellSqlPrepared,
@@ -550,10 +553,12 @@ impl Cells {
                     .ok_or(ExecutionError::Uncertain)?;
                 // The proof permanently seals every submission clone. Close
                 // physical SQL ownership before dropping logical-name admission.
-                pending.producer.close()?;
-                if let Some(activation) = pending.activation {
-                    activation.close()?;
-                }
+                let scratch = pending
+                    .scratch
+                    .map_or(Ok(()), super::cleanup_task::CleanupTask::join_current);
+                let closed = pending.producer.close();
+                let retired = pending.activation.map_or(Ok(()), RpcActivation::close);
+                scratch.and(closed).and(retired)?;
                 Ok(CellSqlOutcome::Rejected)
             }
             Action::Submit(proposal) => {
@@ -637,6 +642,7 @@ impl Cells {
                 self.pending.insert(
                     cell,
                     Pending {
+                        scratch: None,
                         captured,
                         producer: Producer::Command(Box::new(executor)),
                         prepared: prepared.clone(),
@@ -702,6 +708,11 @@ impl Cells {
             }
         }
         for (_, pending) in std::mem::take(&mut self.pending) {
+            if let Some(scratch) = pending.scratch {
+                if let Err(error) = scratch.join_current() {
+                    result = Err(error);
+                }
+            }
             if let Err(error) = pending.producer.close() {
                 result = Err(error);
             }

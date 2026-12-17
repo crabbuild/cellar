@@ -370,9 +370,9 @@ pub(super) struct Worker {
     // applied root can settle without owning its group's log write slot.
     settles: FuturesUnordered<BoxFuture<'static, SettlementOutcome>>,
     settling: BTreeSet<GroupHistory>,
-    // Image syncs share four extent owners. Page packs are per group,
-    // so allow four independent stores to make progress too. Each store
-    // still serializes its generations. Excess work waits off the pool.
+    // Image syncs share four extent owners. Page stores are per group,
+    // so allow more independent packs to make progress. Each store still
+    // serializes its generations. Excess work waits off the blocking pool.
     image_helpers: Arc<tokio::sync::Semaphore>,
     page_helpers: Arc<tokio::sync::Semaphore>,
     replication_admissions: Vec<GroupHistory>,
@@ -412,7 +412,7 @@ impl Worker {
             settles: FuturesUnordered::new(),
             settling: BTreeSet::new(),
             image_helpers: Arc::new(tokio::sync::Semaphore::new(4)),
-            page_helpers: Arc::new(tokio::sync::Semaphore::new(4)),
+            page_helpers: Arc::new(tokio::sync::Semaphore::new(16)),
             replication_admissions: Vec::new(),
             sequence: 0,
             retry_at: 0,

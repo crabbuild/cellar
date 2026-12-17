@@ -2,7 +2,7 @@
 
 //! Keep resolved producer custody on SQL while physical cleanup progresses.
 
-use super::super::cleanup_task::CleanupTask;
+use super::super::cleanup_task::{CleanupTask, WriterCleanup};
 use super::*;
 use crate::raft::cell_groups::CellActivationFence;
 use crate::raft::execution::{CellPrivateRetirement, ReceiptSettlementReconciliation};
@@ -161,7 +161,7 @@ impl From<WorkerReservation> for Reservation {
 
 pub(super) struct Retiring {
     // Join also on unwinding, before activation, lease, bytes or lane drop.
-    task: CleanupTask,
+    task: WriterCleanup,
     cleanup_timer: crate::raft::performance::Timer,
     pub(super) cell: CellHistory,
     prepared: CellSqlPrepared,
@@ -364,6 +364,35 @@ impl Cells {
         ))))
     }
 
+    // One returned slot can unblock an opening even if the remaining
+    // producers have already submitted. Never transfer a lease or a
+    // receipt, and never detach RPC, maintenance or reusable writers.
+    fn release_waiting_scratch(&mut self, domain: &crate::asyncrt::DomainToken) {
+        if self.opening.is_empty() || self.detached.available_permits() == 0 {
+            return;
+        }
+        for pending in self.pending.values_mut() {
+            if !pending.submitted || pending.scratch.is_some() {
+                continue;
+            }
+            let (Some(captured), Producer::Command(executor)) =
+                (&mut pending.captured, &mut pending.producer)
+            else {
+                continue;
+            };
+            if let Some(work) = captured.try_release(&self.detached, &self.performance, || {
+                executor.release_submitted_workspace(pending.prepared.proposal())
+            }) {
+                pending.scratch = Some(CleanupTask::observed(
+                    work,
+                    domain,
+                    self.performance.clone(),
+                ));
+                return;
+            }
+        }
+    }
+
     pub(super) fn start_settlement(
         &mut self,
         cell: CellHistory,
@@ -383,6 +412,7 @@ impl Cells {
             Ok(Prepared::Cleanup(work)) => {
                 let (pending, settlement, retirement, park_group) = *work;
                 let Pending {
+                    scratch,
                     captured,
                     producer,
                     prepared,
@@ -394,6 +424,10 @@ impl Cells {
                 // separate queue and I/O timers.
                 if let Some(workspace) = captured {
                     workspace.elapsed.finish(true);
+                    if workspace.slot.is_some() {
+                        drop(workspace.slot);
+                        self.release_waiting_scratch(domain);
+                    }
                 }
                 let cleanup_timer = self
                     .performance
@@ -435,7 +469,10 @@ impl Cells {
                     Ok(cleanup) => {
                         self.retiring.push_back(Retiring {
                             cleanup_timer,
-                            task: CleanupTask::observed(cleanup, domain, self.performance.clone()),
+                            task: WriterCleanup::new(
+                                scratch,
+                                CleanupTask::observed(cleanup, domain, self.performance.clone()),
+                            ),
                             cell,
                             prepared,
                             activation,
@@ -452,6 +489,11 @@ impl Cells {
                         return;
                     }
                     Err(error) => {
+                        if let Some(scratch) = scratch {
+                            if let Err(failure) = scratch.join_current() {
+                                tracing::error!(%failure, "scratch release failed during writer closure");
+                            }
+                        }
                         cleanup_timer.finish(false);
                         if let Some(activation) = activation {
                             if let Err(close) = activation.close() {
