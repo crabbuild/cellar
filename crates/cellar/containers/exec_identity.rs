@@ -10,8 +10,26 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 const PREFIX: &[u8] = b"cellar-exec-pid:";
 const MAX_HEADER: usize = 64;
+const IDENTITY: &str = "printf 'cellar-exec-pid:%s\\n' \"$$\"; ";
+/// gVisor's runsc ignores the size a terminal exec requests, so its terminal
+/// has none until the resize that follows the start. With `stty` in the image,
+/// a terminal command waits up to about a second for a size; without it, the
+/// command starts at once.
+const TERMINAL_SIZE_WAIT: &str = "if command -v stty >/dev/null 2>&1; then n=0; \
+    while [ \"$n\" -lt 100 ]; do case \"$(stty size 2>/dev/null)\" in \
+    ''|'0 '*|*' 0') n=$((n + 1)); sleep 0.01;; *) break;; esac; done; fi; ";
 
 pub fn command(argv: &[String]) -> Result<Vec<String>> {
+    wrap(argv, "")
+}
+
+/// The same handshake for a terminal, whose command starts once the terminal
+/// has a size.
+pub fn terminal_command(argv: &[String]) -> Result<Vec<String>> {
+    wrap(argv, TERMINAL_SIZE_WAIT)
+}
+
+fn wrap(argv: &[String], before_exec: &str) -> Result<Vec<String>> {
     ensure!(
         argv.first()
             .is_some_and(|value| !value.is_empty() && !value.starts_with('-'))
@@ -21,7 +39,7 @@ pub fn command(argv: &[String]) -> Result<Vec<String>> {
     let mut command = vec![
         "/bin/sh".into(),
         "-c".into(),
-        "printf 'cellar-exec-pid:%s\\n' \"$$\"; exec \"$@\"".into(),
+        format!("{IDENTITY}{before_exec}exec \"$@\""),
         "cellar-exec".into(),
     ];
     // Application values remain individual argv entries, never shell source.
@@ -207,16 +225,28 @@ mod tests {
     #[test]
     fn argv_is_not_interpolated_into_shell_source() {
         let argv = vec!["tool".into(), "$(touch /bad); 'quoted'\n".into()];
-        let wrapped = command(&argv).unwrap();
-        assert_eq!(&wrapped[4..], argv);
-        assert!(!wrapped[2].contains("/bad"));
-        for argv in [
-            vec![],
-            vec!["".into()],
-            vec!["-tool".into()],
-            vec!["a\0b".into()],
-        ] {
-            assert!(command(&argv).is_err());
+        for wrapper in [command, terminal_command] {
+            let wrapped = wrapper(&argv).unwrap();
+            assert_eq!(&wrapped[4..], argv);
+            assert!(!wrapped[2].contains("/bad"));
+            for argv in [
+                vec![],
+                vec!["".into()],
+                vec!["-tool".into()],
+                vec!["a\0b".into()],
+            ] {
+                assert!(wrapper(&argv).is_err());
+            }
         }
+    }
+
+    #[test]
+    fn a_terminal_waits_for_its_size_after_the_identity() {
+        let argv = vec!["tool".to_string()];
+        let plain = &command(&argv).unwrap()[2];
+        let terminal = &terminal_command(&argv).unwrap()[2];
+        assert_eq!(plain, "printf 'cellar-exec-pid:%s\\n' \"$$\"; exec \"$@\"");
+        assert!(terminal.starts_with(IDENTITY) && terminal.ends_with("exec \"$@\""));
+        assert!(terminal.contains("stty size") && !plain.contains("stty"));
     }
 }

@@ -167,6 +167,22 @@ impl Cell for Root {
                     let output = process.output(&context, 1024).await?;
                     json!({"is_pty":info.is_pty,"pid":info.pid,"code":output.exit_code,"stdout":output.stdout,"stderr":output.stderr})
                 }
+                "/terminal-unsized" => {
+                    let process = container
+                        .exec(
+                            &context,
+                            ExecOptions {
+                                cmd: vec!["echo-stdin".into()],
+                                pty: Some(TerminalSize::new(80, 24)?),
+                                ..Default::default()
+                            },
+                        )
+                        .await?;
+                    process.write(&context, [0, 255, 42]).await?;
+                    process.close_stdin(&context).await?;
+                    let output = process.output(&context, 1024).await?;
+                    json!({"code":output.exit_code,"stdout":output.stdout})
+                }
                 "/exec" => {
                     let process = container
                         .exec(
@@ -591,6 +607,14 @@ async fn run() -> Result<()> {
             "the requested size follows the start and precedes a later resize"
         );
     }
+    // A refused initial size cannot fail a command that is already running.
+    peer.refuse_resize.store(true, Ordering::SeqCst);
+    let refused = call(&host, "Sandbox:test", "/terminal-unsized").await;
+    peer.refuse_resize.store(false, Ordering::SeqCst);
+    assert_eq!(
+        refused?,
+        json!({"code":7,"stdout":[0,255,42,115,116,100,101,114,114]})
+    );
     assert_eq!(call(&host, "Sandbox:test", "/limit").await?, true);
     assert_eq!(
         call(&host, "Sandbox:test", "/http").await?,

@@ -2349,29 +2349,35 @@ impl ContainerEngine {
     }
 
     /// Size a started terminal again: gVisor's runsc ignores ConsoleSize and
-    /// leaves a new terminal at 0x0 until its first resize. The command is
-    /// already running, so a refusal cannot fail the exec, and a command that
-    /// has already exited leaves no terminal to size.
+    /// leaves a new terminal at 0x0 until its first resize. Docker's CLI also
+    /// resizes after the start. The command is already running, so a refusal
+    /// cannot fail the exec; it only warns while the command still runs.
     async fn size_terminal(&self, exec_id: &str, size: TerminalSize) {
         let path = format!("/exec/{exec_id}/resize?h={}&w={}", size.rows(), size.cols());
-        match self.docker.call("POST", &path, None).await {
-            Ok(reply) if reply.status.is_success() => {}
-            Ok(reply) if matches!(reply.status.as_u16(), 404 | 409) => tracing::debug!(
+        let refusal = match self.docker.call("POST", &path, None).await {
+            Ok(reply) if reply.status.is_success() => return,
+            Ok(reply) => format!("[{}] {}", reply.status.as_u16(), reply.message()),
+            Err(error) => format!("{error:#}"),
+        };
+        let inspect = format!("/exec/{exec_id}/json");
+        let running = match self.docker.call("GET", &inspect, None).await {
+            Ok(reply) if reply.status.is_success() => {
+                reply.json().ok().and_then(|info| info["Running"].as_bool())
+            }
+            _ => None,
+        };
+        if running == Some(false) {
+            tracing::debug!(
                 exec = exec_id,
-                error = %reply.message(),
-                "the exec ended before its terminal was sized"
-            ),
-            Ok(reply) => tracing::warn!(
+                error = %refusal,
+                "the command ended before its terminal was sized"
+            );
+        } else {
+            tracing::warn!(
                 exec = exec_id,
-                status = reply.status.as_u16(),
-                error = %reply.message(),
-                "the engine refused a new exec terminal's size"
-            ),
-            Err(error) => tracing::warn!(
-                exec = exec_id,
-                error = %format!("{error:#}"),
-                "size a new exec terminal"
-            ),
+                error = %refusal,
+                "the engine refused a new terminal's size"
+            );
         }
     }
 
@@ -2410,10 +2416,10 @@ impl ContainerEngine {
             );
             false
         };
-        let command = if tracked {
-            exec_identity::command(&params.cmd)?
-        } else {
-            params.cmd
+        let command = match (tracked, params.pty) {
+            (true, Some(_)) => exec_identity::terminal_command(&params.cmd)?,
+            (true, None) => exec_identity::command(&params.cmd)?,
+            (false, _) => params.cmd,
         };
         let mut body = json!({
             "AttachStdin": true,

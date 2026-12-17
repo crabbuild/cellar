@@ -41,6 +41,8 @@ pub struct Engine {
     pub lost_responses: AtomicUsize,
     pub exit_on_sigterm: AtomicBool,
     pub refuse_remove: AtomicBool,
+    /// Refuse terminal resizes the way containerd refuses a finished process.
+    pub refuse_resize: AtomicBool,
     pub defer_remove: AtomicBool,
     pub app_image_loaded: AtomicBool,
     pub containers: Mutex<HashMap<String, watch::Sender<Option<i64>>>>,
@@ -420,8 +422,13 @@ impl Engine {
                 self.terminal_execs.lock().unwrap().contains(id),
                 "resize requires a terminal exec"
             );
-            status = 201;
-            json!({})
+            if self.refuse_resize.load(Ordering::SeqCst) {
+                status = 500;
+                json!({"message":"cannot resize a stopped container: unknown"})
+            } else {
+                status = 201;
+                json!({})
+            }
         } else if path.starts_with("/exec/") && path.ends_with("/json") {
             let id = path.trim_start_matches("/exec/").trim_end_matches("/json");
             let ended = self

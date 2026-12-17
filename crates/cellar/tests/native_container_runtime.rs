@@ -666,23 +666,25 @@ async fn exercise(config: &Config, host: &RuntimeManager, report: &mut Report) -
             report.failed("terminal_resize", error);
         }
     }
-    // A command that reads its size as its first action races the size Cellar
-    // sends after the start; count what it saw.
-    report.facts.insert(
-        "terminal_first_read".into(),
-        match call(host, MAIN, "/terminal-first", &[]).await {
-            Ok(outputs) => {
-                let mut seen = serde_json::Map::new();
-                for output in outputs.as_array().into_iter().flatten() {
-                    let key = output.as_str().unwrap_or_default().trim().to_owned();
-                    let count = seen.get(&key).and_then(Value::as_u64).unwrap_or(0);
-                    seen.insert(key, json!(count + 1));
-                }
-                json!({"requested": "24 80", "seen": seen})
+    // A command that reads its size as its first action needs the size before
+    // it starts, even where the size arrives after the start.
+    match call(host, MAIN, "/terminal-first", &[]).await {
+        Ok(outputs) => {
+            let mut seen = serde_json::Map::new();
+            for output in outputs.as_array().into_iter().flatten() {
+                let key = output.as_str().unwrap_or_default().trim().to_owned();
+                let count = seen.get(&key).and_then(Value::as_u64).unwrap_or(0);
+                seen.insert(key, json!(count + 1));
             }
-            Err(error) => json!({"error": format!("{error:#}")}),
-        },
-    );
+            let sized = seen.get("24 80").and_then(Value::as_u64).unwrap_or(0);
+            report.check(
+                "terminal_size_before_command",
+                sized == TERMINAL_SAMPLES as u64,
+                json!({"requested": "24 80", "samples": TERMINAL_SAMPLES, "seen": seen}),
+            );
+        }
+        Err(error) => report.failed("terminal_size_before_command", error),
+    }
 
     let privileges = "grep -E '^(CapEff|CapBnd|NoNewPrivs|Seccomp):' /proc/self/status; \
         id -u; if [ -e /var/run/docker.sock ] || [ -e /run/docker.sock ]; \

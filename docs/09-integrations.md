@@ -185,7 +185,9 @@ shell's builtin delivers subsequent signals. In these images, executable lookup
 failures report a nonzero process exit status. Commands must name a nonempty
 executable without a leading hyphen (use an explicit path for such filenames).
 Images without `/bin/sh` retain direct exec, but process signalling refuses an
-unverified PID. Docker's daemon PID is never used inside the container.
+unverified PID. Docker's daemon PID is never used inside the container. For a
+terminal, when the image also has `stty`, the prelude waits up to about a second
+for the terminal's size.
 
 HTTP forwarding rewrites the destination to the cell-owned port, preserving
 path/query, method, headers and buffered body. Redirects are returned to the
@@ -248,16 +250,16 @@ nftables, so it runs under `runc` when the engine's default runtime is neither
 `runsc`; the daemon must have it configured.
 
 Under gVisor's `runsc`, Cellar sets a terminal's size again just after the
-command starts, because gVisor ignores the size requested at creation. A
-command that reads its size as its very first action can still see 0×0. Under
-any gVisor file setting, `/tmp` is a private tmpfs that Cellar's file calls do
-not reach, and a command that exhausts the container's memory ends the whole
-container. With gVisor's default root overlay, files the command writes stay
-inside the sandbox, and it keeps reading the old content of a file the host
-replaces; a runtime installed with `--file-access=shared --overlay2=none`
-shares both directions. gVisor's own host threads count against the process
-limit, and a refused fork reports `ENOMEM`. The
-[runtime qualification](../.github/workflows/container-runtime.yml) checks
+command starts, because gVisor ignores the size requested at creation. In an
+image without `/bin/sh` and `stty`, a command that reads its size as its very
+first action can still see 0×0. Under any gVisor file setting, `/tmp` is a
+private tmpfs that Cellar's file calls do not reach, and a command that exhausts
+the container's memory ends the whole container. With gVisor's default root
+overlay, files the command writes stay inside the sandbox, and it keeps reading
+the old content of a file the host replaces; a runtime installed with
+`--file-access=shared --overlay2=none` shares both directions. gVisor's own host
+threads count against the process limit, and a refused fork reports `ENOMEM`.
+The [runtime qualification](../.github/workflows/container-runtime.yml) checks
 these differences on a disposable Linux runner.
 
 Linux hosts reach container ports through their bridge addresses. On macOS,
