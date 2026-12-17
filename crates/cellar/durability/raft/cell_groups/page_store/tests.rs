@@ -225,6 +225,26 @@ fn a_deferred_pack_stays_unpersisted_until_its_barrier_settles() {
 }
 
 #[test]
+fn equal_page_generations_in_separate_groups_require_independent_proofs() {
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    let mut first = open(a.path());
+    let mut second = open(b.path());
+    for store in [&mut first, &mut second] {
+        store.defer_barriers(true);
+        store.put_batch(&pages()).unwrap();
+    }
+    let first_barrier = first.barrier().unwrap();
+    let second_barrier = second.barrier().unwrap();
+    second_barrier.settle().unwrap();
+    assert!(second_barrier.settled());
+    assert!(!first_barrier.settled());
+    assert_eq!(persisted(&first), [false]);
+    first_barrier.settle().unwrap();
+    assert_eq!(persisted(&first), [true]);
+}
+
+#[test]
 fn an_undeferred_batch_owes_no_barrier() {
     let temp = tempfile::tempdir().unwrap();
     let mut store = open(temp.path());

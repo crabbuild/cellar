@@ -63,20 +63,23 @@ impl Preparation {
         self
     }
 
-    pub(super) fn clean_before_publish(
+    // Between inventory attempts the blocking owner has joined and
+    // only this task can still own the captured input. Never race preview.
+    pub(super) fn retry_input(&mut self) -> Option<&mut CellPrivatePreparation> {
+        self.retry.as_ref()?;
+        Arc::get_mut(self.input.as_mut()?)
+    }
+
+    pub(super) fn clean_before_resume(
         &mut self,
-        image: CellPrivatePrepared,
+        image: Option<CellPrivatePrepared>,
         work: crate::raft::execution::CellPrivateCleanup,
         performance: Arc<crate::raft::performance::Registry>,
     ) {
-        debug_assert!(
-            self.task.is_none()
-                && self.input.is_none()
-                && self.cleanup.is_none()
-                && self.verified.is_none()
-        );
+        debug_assert!(self.task.is_none() && self.cleanup.is_none() && self.verified.is_none());
+        debug_assert_eq!(self.input.is_none(), image.is_some());
         let timer = performance.timer(crate::raft::performance::Operation::SqlCapturedCleanup);
-        self.verified = Some(image);
+        self.verified = image;
         self.cleanup = Some((
             super::cleanup_task::CleanupTask::observed(work, &self.domain, performance),
             timer,

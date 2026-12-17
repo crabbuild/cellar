@@ -675,12 +675,7 @@ impl RootBarriers {
         use crate::raft::performance::Operation;
         let settle_pages = || -> Result<(), ManifestError> {
             if let Some(pages) = self.pages.as_ref().filter(|b| !b.settled()) {
-                let timer = performance.map(|p| p.timer(Operation::CellRootPageSync));
-                let result = pages.settle();
-                if let Some(timer) = timer {
-                    timer.finish(result.is_ok());
-                }
-                result?;
+                pages.settle()?;
             }
             Ok(())
         };
@@ -696,7 +691,6 @@ impl RootBarriers {
             settle_pages()?;
         }
         if let Some(images) = self.images.as_ref().filter(|b| !b.settled()) {
-            let timer = performance.map(|p| p.timer(Operation::CellRootImageSync));
             use cellar_ltx::internal::ExtentSync;
             let mut physical = None;
             let result = images.settle_observed(|event| match event {
@@ -712,9 +706,6 @@ impl RootBarriers {
                     }
                 }
             });
-            if let Some(timer) = timer {
-                timer.finish(result.is_ok());
-            }
             result.map_err(|_| ManifestError::Invalid("deferred image sync failed"))?;
         }
         if !pages_first {

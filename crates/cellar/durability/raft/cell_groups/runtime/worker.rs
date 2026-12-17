@@ -370,11 +370,11 @@ pub(super) struct Worker {
     // applied root can settle without owning its group's log write slot.
     settles: FuturesUnordered<BoxFuture<'static, SettlementOutcome>>,
     settling: BTreeSet<GroupHistory>,
-    // Match the physical extent owner bound and the serialized page
-    // generation. Other groups wait asynchronously, outside the blocking
-    // pool and the dedicated ReplicaLog worker.
+    // Image syncs share four extent owners. Page packs are per group,
+    // so allow four independent stores to make progress too. Each store
+    // still serializes its generations. Excess work waits off the pool.
     image_helpers: Arc<tokio::sync::Semaphore>,
-    page_helper: Arc<tokio::sync::Semaphore>,
+    page_helpers: Arc<tokio::sync::Semaphore>,
     replication_admissions: Vec<GroupHistory>,
     sequence: u64,
     retry_at: u64,
@@ -412,7 +412,7 @@ impl Worker {
             settles: FuturesUnordered::new(),
             settling: BTreeSet::new(),
             image_helpers: Arc::new(tokio::sync::Semaphore::new(4)),
-            page_helper: Arc::new(tokio::sync::Semaphore::new(1)),
+            page_helpers: Arc::new(tokio::sync::Semaphore::new(4)),
             replication_admissions: Vec::new(),
             sequence: 0,
             retry_at: 0,
@@ -1483,13 +1483,21 @@ impl Worker {
         // Split before admission. A slow image turn must not reserve a
         // page lane or prevent a log-only group from driving its Ready.
         let pages = barriers.split_pending_pages();
-        let launch = |part: RootBarriers, lane: Arc<tokio::sync::Semaphore>| {
+        let launch = |part: RootBarriers| {
+            let (lane, operation) = if part.pages_pending() {
+                (self.page_helpers.clone(), Operation::CellRootPageSync)
+            } else {
+                (self.image_helpers.clone(), Operation::CellRootImageSync)
+            };
             let performance = self.log.performance();
             let domain = self.domain.clone();
             async move {
                 if part.settled() {
                     return Ok(());
                 }
+                // Measure from admission through joined completion. A
+                // generation covered while queued still paid the wait.
+                let timer = performance.timer(operation);
                 let slot = lane
                     .acquire_owned()
                     .await
@@ -1497,6 +1505,7 @@ impl Worker {
                 // Another owner may have covered our generation while we
                 // waited. Only the published frontier can discharge the debt.
                 if part.settled() {
+                    timer.finish(true);
                     return Ok(());
                 }
                 let task = domain
@@ -1505,20 +1514,20 @@ impl Worker {
                         part.settle_observed(Some(&performance))
                     })
                     .map_err(|_| RuntimeError::Closed)?;
-                task.await
+                let result = task
+                    .await
                     .map_err(|error| {
                         RuntimeError::Invalid(format!("deferred apply sync: {error:?}"))
                     })?
-                    .map_err(|error| RuntimeError::Invalid(format!("deferred apply sync: {error}")))
+                    .map_err(|error| {
+                        RuntimeError::Invalid(format!("deferred apply sync: {error}"))
+                    });
+                timer.finish(result.is_ok());
+                result
             }
         };
-        let lane = if barriers.pages_pending() {
-            &self.page_helper
-        } else {
-            &self.image_helpers
-        };
-        let primary = launch(barriers, lane.clone());
-        let secondary = pages.map(|pages| launch(pages, self.page_helper.clone()));
+        let primary = launch(barriers);
+        let secondary = pages.map(launch);
         self.settles.push(Box::pin(async move {
             let result = match secondary {
                 // Join both owners on every outcome, including shutdown.

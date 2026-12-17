@@ -595,6 +595,28 @@ impl Cells {
                 .poll(&mut cx, stopped.load(Ordering::Acquire))
             {
                 Poll::Pending => {
+                    if !stopped.load(Ordering::Acquire) {
+                        if let Some((captured, input)) = preparation
+                            .retention
+                            .captured
+                            .as_mut()
+                            .zip(preparation.task.retry_input())
+                        {
+                            if let Some(cleanup) =
+                                captured.try_release(&self.detached, &self.performance, || {
+                                    preparation.executor.release_captured_workspace(input)
+                                })
+                            {
+                                preparation.task.clean_before_resume(
+                                    None,
+                                    cleanup,
+                                    self.performance.clone(),
+                                );
+                                self.preparing.push_back(preparation);
+                                return Ok(true);
+                            }
+                        }
+                    }
                     self.preparing.push_back(preparation);
                     continue;
                 }
@@ -617,8 +639,8 @@ impl Cells {
                             })
                         });
                     if let Some(cleanup) = cleanup {
-                        preparation.task.clean_before_publish(
-                            image,
+                        preparation.task.clean_before_resume(
+                            Some(image),
                             cleanup,
                             self.performance.clone(),
                         );
