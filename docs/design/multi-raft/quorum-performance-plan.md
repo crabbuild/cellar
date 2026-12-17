@@ -1355,6 +1355,75 @@ Next, correlate per-group missed heartbeats with the time spent waiting
 for a log write, a root barrier or transport delivery. Rerun on isolated
 storage with no competing builds before assessing Raft batching.
 
+### Workspace retention and Raft persistence on 2026-12-17
+
+**Candidate `c33b88fc6`.** An eligible disposable public command can take
+a returned cleanup slot between joined inventory attempts or after its
+image is verified. When an opening is waiting, a resolving command can
+also free a slot for a frozen submitted writer on its SQL worker. The
+original proposal, preview, cell lease, bytes and receipt checks remain.
+Retirement joins any outstanding scratch cleanup before replying. A
+producer can now contribute a retained interval followed by a detached
+interval. Do not add the two timer counts to count commands.
+
+The worker checks the clock on each bounded turn and coalesces overdue
+ticks. No change to the election timeout, heartbeat interval, persistence
+proofs or Raft batching. The existing log worker remains separate. Up to
+four image and sixteen page sync tasks per runtime can enter blocking
+work. Other groups wait asynchronously. Each group's page store orders
+its own generations. Both required barriers must finish before the root
+can be selected. Image and page timers include lane waits and overlap.
+
+**Diagnostic sweep.** Three Colima voters with two CPUs and 4 GiB each,
+RF3, 1,000 cells in 50 groups, equal reads and mutations, two SQL workers,
+four single-slot workspaces and six shared early releases per voter.
+Each run used fresh data and a restarted guest. The three guest storage
+volumes share an external drive. Other host builds and variable swapping
+prevent attributing differences to the code alone.
+
+| Offered/s | Window | Reads/s | Commands/s | Command p99 ms | Rejected | Generator skips | Ambiguous | Election timeouts |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | 120 s measurement | 49.96 | 35.28 | 2,459 | 1,725 | 0 | 0 | 0 |
+| 250 | 30 s warmup | 124.33 | 24.07 | 3,122 | 2,980 | 22 | 4 | 0 |
+| 250 repeat | 30 s warmup | 120.63 | 20.23 | 4,377 | 3,054 | 145 | 3 | 4 |
+
+Only in-window successes contribute to rates and p99. At 100/s the
+runner confirmed the model, placement, all 3,000 pinned replica reads
+(11.73 ms p99, 81.32 ms maximum) and archive coverage in 26.12 s. All
+6,000 reads used their assigned voter. Of 6,000 commands, 4,275 succeeded
+including 41 late completions. There were 1,593 full-opening events and
+107 command deadline refusals. No sampled store was quarantined.
+
+| 100/s observation | Preceding storage pressure run | Current |
+| --- | ---: | ---: |
+| Mean retained interval | 705 ms | 454 ms |
+| Mean workspace capacity wait | 166 ms | 139 ms |
+| Mean occupied workspaces per voter | 3.45 | 2.72 |
+| Samples with all four occupied | 82/108 | 50/105 |
+| Mean command settlement | 498 ms | 538 ms |
+| Command p99 | 2,449 ms | 2,459 ms |
+| Server rejections | 1,838 | 1,725 |
+
+Both 250/s attempts failed before measurement. All seven ambiguous
+identities subsequently passed receipt and follower verification. The
+repeat returned higher terms in groups 13, 30 and 32. The first attempt
+had ambiguous writes in four groups despite no observed term change.
+Mean engine sync was 86 and 94 ms. Mean image sync including queueing
+was 1,324 and 1,532 ms, nearly the entire root settlement interval in
+each trial. This identifies a storage delay but does not prove which
+heartbeat was delayed. Separate image queue and device time and correlate
+per-group Ready persistence with peer delivery before retrying. Hold
+500/s and above, sustained qualification and Raft batching.
+
+**Intermediate results.** One page slot per voter in `1f56e832c`
+serialized unrelated stores. The 100/s warmup saw 1,654 ms mean root
+settlement, two ambiguous mutations and one election timeout. Four page
+slots in `0e5835006` yielded 38 ambiguous mutations and one election
+timeout in the 100/s measurement. All 40 identities across these two
+runs reconciled. A fresh repeat of the four-slot candidate verified
+3,000 replicas without ambiguity but rejected 2,153 commands. Mean page
+sync including queueing reached 1,278 ms versus 353 ms in the final run.
+
 ### P0 deliverables before independent-host qualification
 
 1. **Benchmark driver.** Reuse the [reference application](../../../tools/perf/raft_workload.rs)
