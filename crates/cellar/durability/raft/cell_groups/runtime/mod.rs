@@ -107,6 +107,50 @@ impl CellGroupRuntimeEvent {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ApplyProgress {
+    pub(super) term: Term,
+    pub(super) leader: u64,
+    pub(super) applied: cellar_logic::consensus::LogIndex,
+}
+
+impl ApplyProgress {
+    fn publish(self, tx: &tokio::sync::watch::Sender<Self>) {
+        tx.send_if_modified(|previous| {
+            let changed = *previous != self;
+            *previous = self;
+            changed
+        });
+    }
+}
+
+#[test]
+fn apply_watch_only_wakes_for_the_observed_groups_position_or_leadership() {
+    use cellar_logic::consensus::LogIndex;
+    let mut status = ApplyProgress {
+        term: Term::new(2),
+        leader: 1,
+        applied: LogIndex::new(7),
+    };
+    let (sender, mut first) = tokio::sync::watch::channel(status);
+    let mut second = sender.subscribe();
+    status.publish(&sender);
+    assert!(!first.has_changed().unwrap());
+    status.applied = LogIndex::new(8);
+    status.publish(&sender);
+    assert_eq!(*first.borrow_and_update(), status);
+    assert_eq!(*second.borrow_and_update(), status);
+    status.leader = 0;
+    status.publish(&sender);
+    assert!(first.has_changed().unwrap());
+    assert_eq!(*first.borrow_and_update(), status);
+    status.term = Term::new(3);
+    status.publish(&sender);
+    assert!(first.has_changed().unwrap());
+    drop(sender);
+    assert!(second.has_changed().is_err());
+}
+
 pub struct CellGroupRuntimeEvents {
     receiver: mpsc::Receiver<CellGroupRuntimeEvent>,
     owner: std::sync::Weak<Handle>,
@@ -220,6 +264,7 @@ enum Command {
     Apply(CellGroupTicket, Box<PreparedGroupManifest>),
     CaptureCheckpoint(CellGroupCheckpointPool),
     Status,
+    WatchApply,
     RoutingStatus {
         advice: bool,
         activity: bool,
@@ -254,6 +299,7 @@ enum Response {
     EnrollmentState(Box<CellEnrollmentState>),
     Reconciliation(Box<CellReconciliationAuthority>),
     Status(CellGroupStatus),
+    ApplyProgress(tokio::sync::watch::Receiver<ApplyProgress>),
     RoutingStatus(crate::raft::leader_advice::RoutingObservation),
     PendingTransferQuorum(Box<TransferChildQuorum>),
     Observation(Box<CellGroupObservation>),
@@ -1349,6 +1395,16 @@ impl CellGroupRuntime {
         )
         .await
         .map(|_| ())
+    }
+
+    pub(super) async fn watch_apply(
+        &self,
+        history: GroupHistory,
+    ) -> Result<tokio::sync::watch::Receiver<ApplyProgress>, RuntimeError> {
+        match self.call(Some(history), Command::WatchApply, 4096).await? {
+            Response::ApplyProgress(progress) => Ok(progress),
+            _ => Err(RuntimeError::Protocol("apply progress reply".into())),
+        }
     }
 
     pub async fn status(&self, history: GroupHistory) -> Result<CellGroupStatus, RuntimeError> {

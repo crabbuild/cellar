@@ -392,7 +392,9 @@ impl Pool {
             running: running.clone(),
             per_worker_capacity: queue,
         };
+        let detached = cell_groups::Cells::detached_budget(count)?;
         for worker_index in 0..count {
+            let detached = detached.clone();
             let capacity = queue
                 .checked_add(1)
                 .ok_or(ExecutionError::Invalid("SQL queue capacity"))?;
@@ -425,6 +427,7 @@ impl Pool {
                         root_apply_limits,
                         worker_warm_capacity,
                         worker_warm_tracker,
+                        detached,
                     );
                     // Drop apply owners before cells/connections on unwinding.
                     let mut applying = cell_groups::ApplyTasks::new(apply_waker, max_cells);

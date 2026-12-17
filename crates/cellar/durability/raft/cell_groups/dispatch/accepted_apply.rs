@@ -17,23 +17,23 @@ pub(super) async fn wait(
         return Ok(());
     };
     let member = group.identity().member.get();
+    let Ok(mut applied) = runtime.watch_apply(accepted.group).await else {
+        return Ok(());
+    };
     loop {
-        // Subscribe before sampling: apply or a term change can finish while the
-        // status reply is in flight. Controller ticks also wake this owner.
-        progress.borrow_and_update();
-        let Ok(status) = runtime.status(accepted.group).await else {
-            return Ok(());
-        };
+        let status = *applied.borrow_and_update();
         if status.term != accepted.position.term
-            || status.leader != Some(member)
-            || status.applied.index >= accepted.position.index
+            || status.leader != member
+            || status.applied >= accepted.position.index
         {
             return Ok(());
         }
-        // This is only a scheduling hint. It neither acknowledges a command nor
-        // retires its producer, including after its public response expires.
-        // The caller still obtains fresh authority and verifies the exact SQL
-        // receipt (or newer-term absence) after this wait.
-        progress.changed().await.map_err(|_| closed())?;
+        // Keep observing controller shutdown. Unrelated groups, ticks and
+        // archive events no longer enqueue another status RPC. Losing the
+        // group subscription falls back to normal receipt reconciliation.
+        crate::asyncrt::select! {
+            result = progress.changed() => result.map_err(|_| closed())?,
+            result = applied.changed() => if result.is_err() { return Ok(()); },
+        }
     }
 }

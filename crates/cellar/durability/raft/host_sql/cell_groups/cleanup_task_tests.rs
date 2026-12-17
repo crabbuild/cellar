@@ -388,3 +388,38 @@ fn failed_parent_sync_keeps_full_charge_and_quarantine() -> anyhow::Result<()> {
 fn panicking_cleanup_joins_without_replaying_physical_work() -> anyhow::Result<()> {
     failed_cleanup(PANIC_SYNC)
 }
+
+#[test]
+fn submitted_scratch_failure_still_joins_the_settled_writer() -> anyhow::Result<()> {
+    let runtime = runtime()?;
+    let domain = crate::asyncrt::ExecutionDomain::new(runtime.handle().clone());
+    let token = domain.services().domain_token().unwrap();
+    let mut scratch = Fixture::new()?;
+    let mut writer = Fixture::new()?;
+    scratch
+        .files
+        .gate
+        .outcome
+        .store(FAIL_SYNC, Ordering::Release);
+    scratch.files.gate.release();
+    let mut cleanup = WriterCleanup::new(
+        Some(CleanupTask::new(scratch.input.take().unwrap(), &token)),
+        CleanupTask::new(writer.input.take().unwrap(), &token),
+    );
+    let _release = Release(writer.files.gate.clone());
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), writer.files.gate.entered.notified()).await
+    })?;
+    let wake = waker();
+    assert!(cleanup.poll(&mut Context::from_waker(&wake)).is_pending());
+    scratch.settled(true)?;
+    writer.held()?;
+    writer.files.gate.release();
+    assert!(matches!(
+        cleanup.join(&wake),
+        Err(ExecutionError::Storage(_))
+    ));
+    writer.settled(false)?;
+    runtime.block_on(domain.shutdown());
+    Ok(())
+}

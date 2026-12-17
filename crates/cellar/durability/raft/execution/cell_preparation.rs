@@ -261,11 +261,36 @@ impl CellPrivateExecutor {
         {
             return None;
         }
+        let cleanup = self.take_disposable_workspace()?;
+        input.options.images.detach_workspace();
+        Some(cleanup)
+    }
+
+    /// Only the owning SQL worker may retire a frozen, disposable writer.
+    /// Submission and its proposal stay live until exact receipt resolution.
+    pub(crate) fn release_submitted_workspace(
+        &mut self,
+        proposal: ProposalId,
+    ) -> Option<CellPrivateCleanup> {
+        let pending = self.pending.as_ref()?;
+        if !pending.submitted
+            || pending.prepared.proposal() != proposal
+            || pending.rpc_step.is_some()
+            || pending.rpc_prior_steps != 0
+            || pending.receipt_settlement.is_some()
+            || self.pending_binding_maintenance()
+            || self.preparing.is_some()
+        {
+            return None;
+        }
+        self.take_disposable_workspace()
+    }
+
+    fn take_disposable_workspace(&mut self) -> Option<CellPrivateCleanup> {
         self.options.images.workspace()?;
         let working = self.working.take()?;
         let options = self.options.clone();
         self.options.images.detach_workspace();
-        input.options.images.detach_workspace();
         Some(CellPrivateCleanup {
             options: Some(options),
             lock: self.lock.take(),
@@ -273,6 +298,16 @@ impl CellPrivateExecutor {
             discard: true,
             retirement: None,
         })
+    }
+
+    /// A credit may have been returned while verification ran. Only a joined
+    /// image with exclusive input ownership can transfer its last scratch pin.
+    pub(crate) fn release_prepared_workspace(
+        &mut self,
+        prepared: &mut CellPrivatePrepared,
+    ) -> Option<CellPrivateCleanup> {
+        let input = Arc::get_mut(prepared.input.as_mut()?)?;
+        self.release_captured_workspace(input)
     }
 
     /// Only the original live SQL producer may adopt the independently verified
