@@ -92,6 +92,7 @@ pub enum Operation {
     Destroy,
     Signal,
     SetInactivityTimeout,
+    Snapshot,
     InterceptOutboundHttp,
     InterceptOutboundHttps,
     Exec,
@@ -136,6 +137,7 @@ impl Operation {
         Self::Destroy,
         Self::Signal,
         Self::SetInactivityTimeout,
+        Self::Snapshot,
         Self::InterceptOutboundHttp,
         Self::InterceptOutboundHttps,
         Self::Exec,
@@ -180,6 +182,7 @@ impl Operation {
             "container.destroy" => Ok(Self::Destroy),
             "container.signal" => Ok(Self::Signal),
             "container.set_inactivity_timeout" => Ok(Self::SetInactivityTimeout),
+            "container.snapshot" => Ok(Self::Snapshot),
             "container.intercept_outbound_http" => Ok(Self::InterceptOutboundHttp),
             "container.intercept_outbound_https" => Ok(Self::InterceptOutboundHttps),
             "container.exec" => Ok(Self::Exec),
@@ -226,6 +229,7 @@ impl Operation {
             Self::Destroy => "container.destroy",
             Self::Signal => "container.signal",
             Self::SetInactivityTimeout => "container.set_inactivity_timeout",
+            Self::Snapshot => "container.snapshot",
             Self::InterceptOutboundHttp => "container.intercept_outbound_http",
             Self::InterceptOutboundHttps => "container.intercept_outbound_https",
             Self::Exec => "container.exec",
@@ -531,6 +535,21 @@ impl ProviderSession for native::Resources {
     }
 }
 
+/// Restoring a start from a snapshot requires a provider that takes snapshots.
+fn restore_supported(provider: &dyn Provider, operation: Operation, input: &Value) -> Result<()> {
+    if operation == Operation::Start
+        && input["options"]
+            .get("snapshot")
+            .is_some_and(|value| !value.is_null())
+    {
+        ensure!(
+            provider.operations().contains(&Operation::Snapshot),
+            "provider does not support snapshot restore"
+        );
+    }
+    Ok(())
+}
+
 /// Reusable provider configuration; create a fresh session for every invocation.
 #[derive(Clone)]
 pub struct Adapter(Arc<dyn Provider>);
@@ -648,6 +667,7 @@ impl Session {
             values::check_depth(&input)?;
             ensure!(input.is_object(), "container input must be an object");
             native::validate(operation.name(), &input, limits)?;
+            restore_supported(self.provider.as_ref(), operation, &input)?;
             queued::validate(operation, &input)
         })()
         .context(Validation)?;
@@ -731,6 +751,7 @@ impl Session {
                     "provider does not support terminal exec"
                 );
             }
+            restore_supported(self.provider.as_ref(), operation, &input)?;
             Ok(())
         })()
         .context(Validation)?;
@@ -826,6 +847,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn operation_names_are_unique_and_round_trip() {
@@ -841,9 +863,25 @@ mod tests {
                 native.provider().operations().contains(operation),
                 !matches!(
                     operation,
-                    Operation::InterceptOutboundHttp | Operation::InterceptOutboundHttps
+                    Operation::InterceptOutboundHttp
+                        | Operation::InterceptOutboundHttps
+                        | Operation::Snapshot
                 )
             );
+        }
+    }
+
+    #[test]
+    fn snapshot_restore_requires_a_snapshot_provider() {
+        let native = Adapter::default();
+        let restore = json!({"options":{"snapshot":"9016def7"}});
+        assert!(restore_supported(native.provider(), Operation::Start, &restore).is_err());
+        for (operation, input) in [
+            (Operation::Start, json!({"options":{}})),
+            (Operation::Start, json!({"options":{"snapshot":null}})),
+            (Operation::Exec, restore.clone()),
+        ] {
+            restore_supported(native.provider(), operation, &input).unwrap();
         }
     }
 }

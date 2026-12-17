@@ -39,7 +39,7 @@ impl Gateway<'_> {
         headers
     }
 
-    async fn call(
+    pub(crate) async fn call(
         &self,
         context: &Context,
         method: &str,
@@ -189,11 +189,17 @@ impl Gateway<'_> {
         match operation {
             Operation::ExecOutput => {
                 let options = &input["options"];
-                self.exec(context, json!({
+                let mut command = json!({
                     "cmd":options["cmd"], "cwd":options["cwd"], "user":options["user"],
                     "env":crate::named_remote::environment(&options["env"])?,
                     "combined":options["combined"] == true, "max_bytes":maximum, "timeout_ms":timeout
-                }), maximum).await
+                });
+                // Only terminal-capable gateways receive this key; the session
+                // refuses a terminal for providers that do not advertise one.
+                if !options["pty"].is_null() {
+                    command["pty"] = options["pty"].clone();
+                }
+                self.exec(context, command, maximum).await
             }
             Operation::ReadFile => {
                 let output = self.exec(context, json!({
@@ -240,7 +246,7 @@ const BODY_BYTES: usize = 1024 * 1024;
 
 pub(crate) fn validate(operation: Operation, input: &Value) -> Result<()> {
     match operation {
-        Operation::ExecOutput => {
+        Operation::ExecOutput | Operation::Exec => {
             let options = &input["options"];
             named_remote::environment(&options["env"])?;
             ensure!(
@@ -254,10 +260,24 @@ pub(crate) fn validate(operation: Operation, input: &Value) -> Result<()> {
                 "gateway exec options exceed limit"
             );
         }
-        Operation::WriteFile => {
+        Operation::WriteFile | Operation::WriteStdin => {
             ensure!(
                 STANDARD.decode(input["data"].as_str().unwrap())?.len() <= BODY_BYTES,
-                "gateway file write exceeds 1 MiB"
+                "gateway write exceeds 1 MiB"
+            );
+        }
+        Operation::Fetch | Operation::FetchStream => {
+            let request = &input["request"];
+            ensure!(
+                STANDARD.decode(request["body"].as_str().unwrap())?.len() <= BODY_BYTES,
+                "gateway request body exceeds 1 MiB"
+            );
+            ensure!(
+                request["method"].as_str().is_some_and(|method| {
+                    (1..=16).contains(&method.len())
+                        && method.bytes().all(|b| b.is_ascii_alphabetic())
+                }),
+                "unsupported gateway request method"
             );
         }
         _ => {}

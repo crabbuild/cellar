@@ -1,6 +1,6 @@
 # Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-"""Exercise the real gateway and container against a local Wrangler instance."""
+"""Exercise the real gateway and container against Wrangler or a deployed Worker."""
 import argparse
 import base64
 import json
@@ -12,13 +12,15 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 
-def client(port, token, profile):
-    url = f"http://localhost:{port}/v1/sandboxes/cellar-{token_hex(16)}"
+def client(base, token, profile):
+    url = f"{base}/v1/sandboxes/cellar-{token_hex(16)}"
     headers = {
         'Authorization': f"Bearer {token}",
         'X-Cellar-Profile': profile,
         'X-Cellar-Proof': token_hex(32),
         'Content-Type': 'application/json',
+        # Cloudflare bot filtering refuses urllib's default user agent.
+        'User-Agent': 'cellar-gateway-smoke/1',
     }
 
     def call(method='GET', body=None, command=False, **override):
@@ -34,7 +36,7 @@ def client(port, token, profile):
     return call
 
 
-def until(call, state, timeout=20):
+def until(call, state, timeout=60):
     end = time.monotonic() + timeout
     while time.monotonic() < end:
         attempt = call()
@@ -48,11 +50,13 @@ def until(call, state, timeout=20):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8787)
+    parser.add_argument("--url", help="deployed Worker URL; defaults to local Wrangler")
     parser.add_argument("--profile", default="cellar-python-v1")
     args = parser.parse_args()
     token = os.environ["CELLAR_GATEWAY_TOKEN"]
+    base = (args.url or f"http://localhost:{args.port}").rstrip('/')
     options = {'lifetime_ms': 60_000, 'env': {}, 'labels': {}, 'entrypoint': None, 'internet': False}
-    call = client(args.port, token, args.profile)
+    call = client(base, token, args.profile)
     try:
         assert call(Authorization='Bearer wrong')[0] == 401
         assert call('POST', {**options, 'internet': True}) == (400, {'error': 'invalid_input'})
@@ -81,14 +85,14 @@ def main():
     finally:
         call('DELETE')
 
-    expiry = client(args.port, token, args.profile)
+    expiry = client(base, token, args.profile)
     try:
         assert expiry('POST', {**options, 'lifetime_ms': 2000})[0] == 201
         until(expiry, 'destroyed', timeout=25)
     finally:
         expiry('DELETE')
 
-    print('Cloudflare local Worker/Durable Object + Docker smoke passed')
+    print(f'Cloudflare gateway smoke passed against {base}')
 
 
 if __name__ == "__main__":

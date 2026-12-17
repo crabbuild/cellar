@@ -14,7 +14,9 @@ pub(super) fn base_operations() -> &'static [Operation] {
             .filter(|operation| {
                 !matches!(
                     operation,
-                    Operation::InterceptOutboundHttp | Operation::InterceptOutboundHttps
+                    Operation::InterceptOutboundHttp
+                        | Operation::InterceptOutboundHttps
+                        | Operation::Snapshot
                 )
             })
             .collect()
@@ -55,16 +57,22 @@ impl Provider for HttpInterception {
     }
 
     fn operations(&self) -> &[Operation] {
-        if self.https {
-            return Operation::ALL;
-        }
-
+        // Native containers do not take snapshots in either profile.
+        static HTTPS: OnceLock<Vec<Operation>> = OnceLock::new();
         static HTTP: OnceLock<Vec<Operation>> = OnceLock::new();
-        HTTP.get_or_init(|| {
+        let (operations, https) = if self.https {
+            (&HTTPS, true)
+        } else {
+            (&HTTP, false)
+        };
+        operations.get_or_init(|| {
             Operation::ALL
                 .iter()
                 .copied()
-                .filter(|operation| *operation != Operation::InterceptOutboundHttps)
+                .filter(|operation| {
+                    *operation != Operation::Snapshot
+                        && (https || *operation != Operation::InterceptOutboundHttps)
+                })
                 .collect()
         })
     }

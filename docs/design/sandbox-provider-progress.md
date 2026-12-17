@@ -35,7 +35,7 @@ Objective: deliver the full [sandbox provider and compatibility plan](sandbox-pr
 | SP-06 | Experimental native E2B/Vercel providers implement bounded exec/files with durable binding reconciliation; protocol/restart/failure peers and CPython/Node/V8 fixtures pass; native fleet cleanup preserves the original generation without creation replay; operation and fencing gaps are declared | Live account/image, expiry, takeover and orphan qualification deferred until user configurations; broader framework/provider faults remain open |
 | SP-07 | Separate 1.0.3 SDK/helper/base-image inputs; Node native exec and automatic byte-source stdin, callback-independent process observations and actual published Files operations execute against the matching helper, including cross-event binary files, explicit handle retirement and typed errors; native PTY/PID/resize now have matching-image kernel evidence; an optional native host profile owns helper-first startup, warm reconnect, failure retirement and paired cleanup; run-owned HTTP routes use fresh epoch gates, and the actual 1.0.3 DirectoryBackup/shim completes backup/restore/delete, fresh-process recovery, allocation/first-chunk cancellation and selected archive/control-acknowledgement failure paths through native HTTP and Blob storage; known-length part staging uses anonymous files and host byte/file limits, with incompressible matching-image input; an explicit native HTTPS profile has per-run CA injection and matching-image retained TLS routing | S3 mounts, wider TLS client/fault behavior, remaining extended container/helper APIs, broader crash/larger-transfer/verified-swap/transport faults, remote orphan expiry, full persistence/versioned acceptance and live/remote profiles |
 | SP-08 | Experimental Daytona, Modal and Runloop adapters cover lifecycle and bounded execution/files | Live account, image, policy and cleanup qualification, plus expanded operation coverage |
-| SP-09 | Experimental hosted Cloudflare adapter and authenticated Worker gateway for Durable Object Containers | Live gateway/account, outbound policy and cleanup qualification, plus Dynamic Worker isolate loader and isolation |
+| SP-09 | Experimental hosted Cloudflare adapter and authenticated Worker gateway for Durable Object Containers; interactive processes, terminals, ports, response streams and filesystem snapshots pass against a deployed account | Outbound policy, expiry/takeover and cleanup faults, Durable Object eviction and fleet scale, plus Dynamic Worker isolate loader and isolation |
 | SP-10 | Initial input manifest explicitly reports `conformance: not_run` | Publish operation/version compatibility results only after actual four-language, lifecycle, fault, resource, fencing and shutdown qualification |
 
 ## Delivery order
@@ -2489,3 +2489,41 @@ The original listing regression failed before paging because a late corrupt meta
 | Static checks | Strict all-target Clippy for `cellar`, `cellar-container` and `cellar-logic`; repository formatting/layout and native-only dependency checks |
 
 The measurements above refer to source `ee2156e3`. The later formatter-only change to evidence output does not change runtime behavior or its assertions. Full cross-platform CI is separate from these local checks.
+
+## Hosted Cloudflare sessions, ports and snapshots — 2026-12-17
+
+The hosted Cloudflare provider now carries interactive processes, terminals,
+container ports, incremental responses and filesystem snapshots. The evidence
+below comes from the gateway deployed to a real Cloudflare account with
+Wrangler 4.170.0, compatibility date 2026-12-02 and the bundled
+`python:3.13-slim` image.
+
+| Boundary | Delivered behavior |
+| --- | --- |
+| Interactive processes | Gateway handles live in the generation's Durable Object; guests hold invocation-local IDs. Reads and waits are long polls of up to 10 seconds that keep a pending read between polls, so no bytes are lost |
+| Terminals | `pty` on exec and exec_output, and resize; stderr merges into stdout |
+| Ports | Readiness reads `/proc/net/tcp*` for a non-loopback listener; buffered and streamed HTTP; redirects are returned |
+| Snapshots | `container.snapshot`, and `snapshot` in start options; providers without snapshots refuse a restore before any effect |
+| Handle capacity | 32 per invocation; 64 per generation, where a new handle evicts finished and then least recently used idle handles; two-minute idle reaping |
+
+| Live finding | Correction |
+| --- | --- |
+| `getTcpPort().connect()` succeeds before anything listens | Readiness reads the container's socket table |
+| Async iteration of a port response body failed in the Durable Object | Buffered reads use an explicit reader loop |
+| A restored container reports an empty image in `inspect()` | Generation probes check only the proof label |
+| Cloudflare bot filtering refuses urllib's default user agent | Smoke and probe clients send their own; the Rust client is accepted |
+| Guests rarely release handles, so one command per invocation would exhaust 64 handles in about a minute | Capacity eviction, finished handles first |
+| Cloudflare applies a requested terminal size after the process starts: 6 of 20 terminal starts saw `0 0`, and an end-to-end run waited forever for `24 80` | Terminal commands start through `/bin/sh`, which waits up to about a second for the size and then execs the command; 60 of 60 starts then saw `24 80` |
+
+| Live evidence | Result |
+| --- | --- |
+| Original gateway smoke | Binary stdin and stdout, output limit, command timeout, teardown, tombstone and alarm expiry pass against the deployed Worker |
+| Gateway probes | Start in 0.7–2.6 s; terminal size and resize (`24 80`, then `40 120`); kill exits 137; non-terminal resize returns 409; readiness false before and true after the server binds; a 41,626-byte stream; 502 at the response limit; 301 returned unfollowed |
+| Snapshot and restore | A 976,381-byte snapshot in 2.7 s while the source keeps running; restore into a new Durable Object and proof in 3.0 s with the marker file intact |
+| Handle eviction | With 64 live handles, a new handle evicts the finished one, then the least recently used, and the other 62 remain |
+| Cellar end to end | `tests/cloudflare_live.rs` drives a real Cellar node through the Rust provider. Three consecutive runs pass in 18–21 s: lifecycle, buffered and terminal exec, binary files, interactive `cat`, terminal resize, kill, a refused cross-invocation handle, ports, a 41,626-byte streamed response, a 1,052,501-byte snapshot, restore into generation 2, and recovery of that generation by a replacement Cellar host |
+
+Not covered: native Docker hardening and gVisor need Linux Docker; Cloudflare
+offers no GPUs; Dynamic Worker isolates need the Worker Loader binding. Network
+isolation and egress policy, expiry and takeover faults, handle loss when
+Cloudflare restarts a Durable Object, and fleet-scale load remain open.

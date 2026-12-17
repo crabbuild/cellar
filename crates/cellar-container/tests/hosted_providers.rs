@@ -365,7 +365,7 @@ impl Cell for Root {
                 "refuse" => {
                     for (op, input) in [
                         (Operation::Start, json!({"options":{"enable_internet":true}})),
-                        (Operation::Exec, json!({"options":{"cmd":["unused"]}})),
+                        (Operation::Connect, json!({"port":8080})),
                     ] {
                         ensure!(run(op, input).await.unwrap_err().is::<Validation>());
                     }
@@ -475,10 +475,25 @@ async fn exercise(vendor: Vendor) -> Result<()> {
     let caps = adapter.capabilities(&Limits {
         max_body_bytes: 65_536,
     });
-    ensure!(caps.fencing == cellar_container::Fencing::LocalChecksAndExpiry && !caps.exec_pty);
+    // Only the Cloudflare gateway carries interactive processes, terminals,
+    // ports and snapshots; the other hosted backends keep the bounded set.
+    let interactive = vendor == Vendor::Cloudflare;
+    ensure!(caps.fencing == cellar_container::Fencing::LocalChecksAndExpiry);
+    ensure!(caps.exec_pty == interactive);
+    ensure!(caps.max_resources == Some(if interactive { 32 } else { 0 }));
     ensure!(caps
         .operations
         .contains(&"container.exec_output".to_string()));
+    for operation in [
+        "container.exec",
+        "container.port.fetch_stream",
+        "container.snapshot",
+    ] {
+        ensure!(caps.operations.contains(&operation.to_string()) == interactive);
+    }
+    ensure!(!caps
+        .operations
+        .contains(&"container.port.connect".to_string()));
     let root = Arc::new(Root {
         adapter,
         path: files.path().join("a'é ?.bin"),
