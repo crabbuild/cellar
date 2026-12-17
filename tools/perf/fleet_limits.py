@@ -14,12 +14,12 @@ from fleet_witness import Lab, Ledger, request, require, save, sha, validate_sna
 from run import shutdown_proof, validate_shutdown
 
 
-def exercise(lab, trigger):
+def exercise(lab, trigger, fence):
     # Three logical labels on one host test selection only.
     nodes = {name: dict(disk=secrets.token_hex(16), host=name, region="lab", zone=name)
              for name in ("node1", "node2", "node3")}
     policy = dict(revision=1, nodes=nodes, minimum_followers=2, target_followers=2,
-                  distinct_zones=True, observation_ms=30000, max_bytes=256 << 20,
+                  distinct_zones=True, observation_ms=30000, max_bytes=900 if trigger == "Bytes" else 256 << 20,
                   max_rows=1 if trigger == "Rows" else 100000,
                   max_age_ms=1000 if trigger == "Age" else 30000)
     save(lab.root / "policy.json", policy)
@@ -82,11 +82,34 @@ def exercise(lab, trigger):
         ledger.save()
         ledger.close()
         save(lab.root / "samples.json", samples)
+    if fence:
+        wait("drain before authority outage", lambda: lab.state()["durability"]["owner"]["outstanding_rows"] == 0)
+        cut = len(lab.proxy.events)
+        lab.proxy.blackout = True
+        for name, process in lab.nodes.items():
+            code = process.wait(timeout=60)
+            proof = shutdown_proof((lab.root / (name + ".log")).read_text())
+            save(lab.root / (name + "-fence.json"), dict(code=code, proof=proof))
+            require(code == 1 and proof["outcome"] == "fenced" and proof["fence_code"] == 3
+                    and proof["reason"] == "node_lease_expired" and proof["caller_executors_alive"],
+                    "expected an expired authority fence")
+        require(any(e["denied"] and e["key"] == "nodes/node1.json" and e["method"] == "PUT"
+                    for e in lab.proxy.events[cut:]), "missing renewal refusal")
+        lab.proxy.blackout = False
+        for name in ("node2", "node3", "node1"):
+            (lab.root / (name + ".log")).rename(lab.root / (name + "-fenced.log"))
+            lab.launch(name, policy=policy)
+            lab.ready(name)
+        require(lab.state()["durability"]["generation"] != samples["final"]["generation"],
+                "owner process generation did not change")
+        recovered = json.loads(wait("receipt recovery", lambda: request(lab.url(), timeout=10)))
+        validate_snapshot(ledger.operations, recovered, final=True)
+        save(lab.root / "pre-replay.json", recovered)
     for name in ("node1", "node2", "node3"):
         request("http://" + lab.ports[name][1] + "/shutdown?handoff=preserve", method="POST")
         code = lab.nodes[name].wait(timeout=45)
         validate_shutdown(shutdown_proof((lab.root / (name + ".log")).read_text()), code, "preserve")
-    return dict(result, trigger=trigger, transport=lab.transport, binary_sha256=sha(lab.binary))
+    return dict(result, trigger=trigger, fence=fence, transport=lab.transport, binary_sha256=sha(lab.binary))
 
 
 def main():
@@ -94,11 +117,12 @@ def main():
     parser.add_argument("root", type=Path)
     parser.add_argument("--binary", type=Path, default=Path("target/debug/cellar-perf-fault-cells"))
     parser.add_argument("--transport", choices=("http", "stream"), required=True)
-    parser.add_argument("--trigger", choices=("Rows", "Age"), required=True)
+    parser.add_argument("--trigger", choices=("Rows", "Bytes", "Age"), required=True)
+    parser.add_argument("--fence", action="store_true", help="isolate the store after drainage and restart")
     args = parser.parse_args()
     lab = Lab(args.root.resolve(), args.binary.resolve(), "fleet", args.transport)
     try:
-        result = exercise(lab, args.trigger)
+        result = exercise(lab, args.trigger, args.fence)
         save(lab.root / "result.json", result)
         print(json.dumps(result))
     finally:

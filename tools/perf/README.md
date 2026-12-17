@@ -372,8 +372,27 @@ ticket needs a bucket decision and a new write must get a peer decision
 without restart. Samples, original receipts and store requests stay local.
 
 ```sh
-python3 tools/perf/fleet_limits.py "$root/rows" --transport http --trigger Rows
-python3 tools/perf/fleet_limits.py "$root/age" --transport stream --trigger Age
+for transport in http stream; do
+  python3 tools/perf/fleet_limits.py "$root/rows-$transport" --transport "$transport" --trigger Rows
+  python3 tools/perf/fleet_limits.py "$root/age-$transport" --transport "$transport" --trigger Age
+  python3 tools/perf/fleet_limits.py "$root/bytes-$transport" --transport "$transport" --trigger Bytes --fence
+done
+```
+
+The byte case uses a 900-byte limit for the fixed receipt workload.
+`--fence` waits for drainage, denies all storage requests including
+renewals, checks the expired-lease outcome of every node, and restarts
+the same three disks to verify the receipts before replay.
+
+For a live same-width replacement, run the
+[placement driver](fleet_placement.py). It loses one follower after
+coverage, offers a replacement sharing the owner host and another
+sharing its zone, then starts an independent replacement. The owner
+must use bucket proof while short and activate a later log epoch
+before resuming peer proof. The host and zone labels are synthetic.
+
+```sh
+python3 tools/perf/fleet_placement.py "$root/placement" --transport http
 ```
 
 ## Requested-size HTTP capacity lab

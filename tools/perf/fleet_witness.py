@@ -84,6 +84,8 @@ class StoreProxy(http.server.BaseHTTPRequestHandler):
                 deny = True
                 # Make the direct path available only after the marker is refused.
                 self.server.hold = False
+        if self.server.blackout:
+            deny = True
         if deny:
             status, headers, body = 403, [], b""
         else:
@@ -123,6 +125,7 @@ class Lab:
         self.endpoint = "http://" + self.backend
         self.proxy = http.server.ThreadingHTTPServer(("127.0.0.1", 0), StoreProxy)
         self.proxy.backend, self.proxy.events, self.proxy.hold = self.backend, [], False
+        self.proxy.blackout = False
         self.proxy.cells_only = False
         self.proxy.refuse_marker = False
         self.thread = threading.Thread(target=self.proxy.serve_forever)
@@ -165,8 +168,12 @@ class Lab:
                    AWS_ACCESS_KEY_ID=self.access, AWS_SECRET_ACCESS_KEY=self.secret)
         if policy is not None:
             path = Path(env["CELLAR_PERF_DATA_DIR"])
-            path.mkdir()
-            (path / "fleet-disk").write_text(policy["nodes"][node]["disk"])
+            token = path / "fleet-disk"
+            if path.exists():
+                require(token.read_text() == policy["nodes"][node]["disk"], "reused disk identity changed")
+            else:
+                path.mkdir()
+                token.write_text(policy["nodes"][node]["disk"])
             env["CELLAR_PERF_FLEET_POLICY"] = json.dumps(policy)
         with (self.root / (node + ".log")).open("ab") as log:
             self.nodes[node] = subprocess.Popen(
