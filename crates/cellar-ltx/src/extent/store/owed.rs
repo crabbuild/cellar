@@ -95,6 +95,30 @@ impl ExtentBarrier {
         self.inner.settled.load(Ordering::Acquire) >= self.generation
     }
 
+    /// Scheduling hint for callers that also owe independent I/O. A busy
+    /// generation can change immediately. Always settle this barrier even
+    /// when another owner currently holds all remaining work.
+    pub fn would_wait(&self) -> bool {
+        let Ok(turn) = self.inner.settling.try_lock() else {
+            return false;
+        };
+        if self.settled() {
+            return false;
+        }
+        match &*turn {
+            Turn::Files {
+                active,
+                next,
+                files,
+                ..
+            } => *active >= MAX_SYNC_OWNERS || (*active != 0 && *next == files.len()),
+            Turn::Directory {
+                through, active, ..
+            } => self.generation <= *through || *active >= MAX_SYNC_OWNERS - 1,
+            Turn::Idle | Turn::Failed => false,
+        }
+    }
+
     /// Sync the owed files and the directory on the caller's blocking owner. A
     /// failed sync quarantines the inventory: no reopened descriptor can
     /// re-establish bytes that may already be lost.

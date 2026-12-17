@@ -68,6 +68,7 @@ fn directory_can_finish_while_the_next_generation_syncs_a_file() {
     let (file, syncing) = channel();
     let (release, blocked) = channel();
     std::thread::scope(|scope| {
+        let current = first.clone();
         let earlier = scope.spawn(move || {
             first
                 .settle_observed(|event| {
@@ -80,6 +81,8 @@ fn directory_can_finish_while_the_next_generation_syncs_a_file() {
             assert!(first.settled());
         });
         started.recv_timeout(LIMIT).unwrap();
+        assert!(current.would_wait());
+        assert!(!second.would_wait());
         let later = second.clone();
         let helper = scope.spawn(move || {
             let mut events = Vec::new();
@@ -95,6 +98,8 @@ fn directory_can_finish_while_the_next_generation_syncs_a_file() {
             events
         });
         earlier.join().unwrap();
+        assert!(!current.would_wait());
+        assert!(second.would_wait());
         assert!(!second.settled());
         assert!(!store.inner.state().unwrap().owed.is_empty());
         release.send(()).unwrap();
@@ -104,6 +109,7 @@ fn directory_can_finish_while_the_next_generation_syncs_a_file() {
             [File, Complete, Directory, Complete]
         );
     });
+    assert!(!second.would_wait());
     assert!(second.settled());
     assert!(store.inner.state().unwrap().owed.is_empty());
 }
