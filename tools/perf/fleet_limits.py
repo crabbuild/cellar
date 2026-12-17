@@ -14,7 +14,7 @@ from fleet_witness import Lab, Ledger, request, require, save, sha, validate_sna
 from run import shutdown_proof, validate_shutdown
 
 
-def exercise(lab, trigger, fence):
+def exercise(lab, trigger, fence, uncovered=False):
     # Three logical labels on one host test selection only.
     nodes = {name: dict(disk=secrets.token_hex(16), host=name, region="lab", zone=name)
              for name in ("node1", "node2", "node3")}
@@ -73,19 +73,28 @@ def exercise(lab, trigger, fence):
         observe("final")
         require(decisions("final", "fleet") == 2, "missing resumed peer proof")
         require(len({s["generation"] for s in samples.values()}) == 1, "owner restarted")
-        lab.proxy.hold = False
+        if uncovered:
+            require(samples["final"]["owner"]["outstanding_rows"] > 0,
+                    "authority cut requires uncovered peer evidence")
+        else:
+            lab.proxy.hold = False
         snapshot = json.loads(request(lab.url()))
         result = validate_snapshot(ledger.operations, snapshot, final=True)
         save(lab.root / "receipts.json", snapshot)
+        if uncovered:
+            require(observe("cut")["outstanding_rows"] > 0, "last peer write already drained")
+            cut = len(lab.proxy.events)
+            lab.proxy.blackout = True
     finally:
         lab.proxy.hold = False
         ledger.save()
         ledger.close()
         save(lab.root / "samples.json", samples)
     if fence:
-        wait("drain before authority outage", lambda: lab.state()["durability"]["owner"]["outstanding_rows"] == 0)
-        cut = len(lab.proxy.events)
-        lab.proxy.blackout = True
+        if not uncovered:
+            wait("drain before authority outage", lambda: lab.state()["durability"]["owner"]["outstanding_rows"] == 0)
+            cut = len(lab.proxy.events)
+            lab.proxy.blackout = True
         for name, process in lab.nodes.items():
             code = process.wait(timeout=60)
             proof = shutdown_proof((lab.root / (name + ".log")).read_text())
@@ -96,7 +105,8 @@ def exercise(lab, trigger, fence):
         require(any(e["denied"] and e["key"] == "nodes/node1.json" and e["method"] == "PUT"
                     for e in lab.proxy.events[cut:]), "missing renewal refusal")
         lab.proxy.blackout = False
-        for name in ("node2", "node3", "node1"):
+        order = ("node3", "node2", "node1") if uncovered else ("node2", "node3", "node1")
+        for name in order:
             (lab.root / (name + ".log")).rename(lab.root / (name + "-fenced.log"))
             lab.launch(name, policy=policy)
             lab.ready(name)
@@ -109,7 +119,7 @@ def exercise(lab, trigger, fence):
         request("http://" + lab.ports[name][1] + "/shutdown?handoff=preserve", method="POST")
         code = lab.nodes[name].wait(timeout=45)
         validate_shutdown(shutdown_proof((lab.root / (name + ".log")).read_text()), code, "preserve")
-    return dict(result, trigger=trigger, fence=fence, transport=lab.transport, binary_sha256=sha(lab.binary))
+    return dict(result, trigger=trigger, fence=fence, uncovered=uncovered, transport=lab.transport, binary_sha256=sha(lab.binary))
 
 
 def main():
@@ -118,11 +128,13 @@ def main():
     parser.add_argument("--binary", type=Path, default=Path("target/debug/cellar-perf-fault-cells"))
     parser.add_argument("--transport", choices=("http", "stream"), required=True)
     parser.add_argument("--trigger", choices=("Rows", "Bytes", "Age"), required=True)
-    parser.add_argument("--fence", action="store_true", help="isolate the store after drainage and restart")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--uncovered", action="store_true", help="isolate before the last peer write drains")
+    mode.add_argument("--fence", action="store_true", help="isolate the store after drainage and restart")
     args = parser.parse_args()
     lab = Lab(args.root.resolve(), args.binary.resolve(), "fleet", args.transport)
     try:
-        result = exercise(lab, args.trigger, args.fence)
+        result = exercise(lab, args.trigger, args.fence or args.uncovered, args.uncovered)
         save(lab.root / "result.json", result)
         print(json.dumps(result))
     finally:

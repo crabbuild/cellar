@@ -404,6 +404,31 @@ cargo build --locked -p cellar-main --all-features --bin cellar-native-counter
 python3 tools/perf/fleet_daemon.py "$root/daemon"
 ```
 
+### Protected Fleet fault cuts
+
+Use a new directory for each case. The relay delays one follower response,
+then drops peer connections while storage remains available. The stale
+case returns an expired load sample on lease reads while preserving the
+stored lease. The marker case refuses the activating lease write. The
+stall case blocks a real bundle request, checks the charged buffers and
+renewal, kills the owner and discards the interrupted request. It verifies
+the original receipts after a restart on the same disk. The uncovered
+limit case isolates the whole store before the last peer proof has drained.
+
+```sh
+for transport in http stream; do
+  for fault in peer stale marker stall; do
+    python3 tools/perf/fleet_faults.py "$root/$fault-$transport" --transport "$transport" --case "$fault"
+  done
+  python3 tools/perf/fleet_limits.py "$root/uncovered-$transport" --trigger Rows --transport "$transport" --uncovered
+done
+```
+
+Inspect `samples.json`, `pre-replay.json`, `store-requests.json` and
+`result.json` together. A timed-out operation remains ambiguous until
+the receipt inspection. Retain failed runs separately from successful
+repetitions. Keep node roots and raw logs private.
+
 ## Requested-size HTTP capacity lab
 
 FleetCare's `--profile capacity --node-resources capacity` selects 3,000 roots

@@ -84,6 +84,11 @@ class StoreProxy(http.server.BaseHTTPRequestHandler):
                 deny = True
                 # Make the direct path available only after the marker is refused.
                 self.server.hold = False
+        if self.command == "PUT" and "/bundle/" in key and self.server.pause_bundle:
+            self.server.bundle_entered.set()
+            if not self.server.release_bundle.wait(60):
+                deny = True
+            deny |= self.server.discard_bundle
         if self.server.blackout:
             deny = True
         if deny:
@@ -96,15 +101,28 @@ class StoreProxy(http.server.BaseHTTPRequestHandler):
                 status, headers, body = result.status, result.getheaders(), result.read()
             finally:
                 conn.close()
+        if self.command == "GET" and key == self.server.stale_sample and status == 200:
+            # Alter only the sampled timestamp in the returned observation.
+            # Do not mutate the signed PUT, lease expiry, disk or log epoch.
+            wire = json.loads(body)
+            wire["load"]["sampled_ms"] = 1
+            body = json.dumps(wire, separators=(",", ":")).encode()
+            headers = [(name, value) for name, value in headers
+                       if not name.lower().startswith(("x-amz-checksum", "content-md5"))]
+            self.server.stale_reads += 1
         self.server.events.append(dict(method=self.command, key=key, denied=deny, status=status))
         self.send_response_only(status)
         for name, value in headers:
             if name.lower() not in ("connection", "transfer-encoding", "content-length"):
                 self.send_header(name, value)
         self.send_header("Content-Length", result.getheader("Content-Length", "0")
-                         if self.command == "HEAD" else str(len(body)))
+                         if self.command == "HEAD" and not deny else str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            # An intentionally killed node cannot consume a late response.
+            self.close_connection = True
 
     do_GET = do_HEAD = do_PUT = do_DELETE = do_POST = forward
 
@@ -125,6 +143,10 @@ class Lab:
         self.endpoint = "http://" + self.backend
         self.proxy = http.server.ThreadingHTTPServer(("127.0.0.1", 0), StoreProxy)
         self.proxy.backend, self.proxy.events, self.proxy.hold = self.backend, [], False
+        self.proxy.pause_bundle = self.proxy.discard_bundle = False
+        self.proxy.bundle_entered = threading.Event()
+        self.proxy.release_bundle = threading.Event()
+        self.proxy.stale_sample, self.proxy.stale_reads = None, 0
         self.proxy.blackout = False
         self.proxy.cells_only = False
         self.proxy.refuse_marker = False
@@ -157,7 +179,7 @@ class Lab:
     def lease(self, node="node1"):
         return json.loads(self.get(f"nodes/{node}.json"))
 
-    def launch(self, node, fresh=False, policy=None):
+    def launch(self, node, fresh=False, policy=None, advertise=None):
         if node not in self.ports:
             self.ports[node] = address(), address()
         public, internal = self.ports[node]
@@ -178,7 +200,7 @@ class Lab:
         with (self.root / (node + ".log")).open("ab") as log:
             self.nodes[node] = subprocess.Popen(
                 [self.binary, "--bucket", self.bucket, "--endpoint", f"http://127.0.0.1:{self.proxy.server_port}",
-                 "--region", "us-east-1", "--listen", public, "--internal-listen", internal, "--advertise", internal],
+                 "--region", "us-east-1", "--listen", public, "--internal-listen", internal, "--advertise", advertise or internal],
                 env=env, cwd=self.root, stdout=log, stderr=subprocess.STDOUT)
 
     def ready(self, node):
@@ -193,6 +215,7 @@ class Lab:
         require(proc.wait(timeout=10) == -9, f"{node} did not die at the fault cut")
 
     def close(self):
+        self.proxy.release_bundle.set()
         for proc in [*self.nodes.values(), self.store]:
             if proc is not None:
                 proc.kill()
