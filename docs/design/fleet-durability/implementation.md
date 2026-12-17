@@ -6,11 +6,15 @@ Purpose: Deliver stronger ordinary Fleet durability in dependency order, from re
 
 [Technical design](README.md) · [Task inventory](tasks.json) · [Acceptance cases](qualification.md) · [Design library](../README.md)
 
-**Delivery status.** [FD-01](fd-01.md) and [FD-02](fd-02.md) passed
-their local acceptance cases. [FD-03](fd-03.md) and [FD-05](fd-05.md)
-are in progress. The [FD-04 placement](fd-04.md) and [FD-06 limits](fd-06.md)
-are experimental and await prerequisite qualification. Use only disposable
-lab deployments for the opt-in profile. FD-01 through FD-15 form
+**Delivery status.** [FD-01](fd-01.md), [FD-02](fd-02.md),
+[FD-03](fd-03.md), [FD-04](fd-04.md), [FD-05](fd-05.md) and
+[FD-06](fd-06.md) passed local acceptance. The
+[native checks](fd-05.md#native-acceptance) and
+[process matrix](fd-06.md#protected-process-matrix) record scope and
+failed availability attempts. FD-07, FD-08 and FD-10 are ready. Keep the protected profile
+opt-in on disposable deployments. Independent-host qualification and
+the [deployment campaign](qualification.md#deployment-campaign) remain open.
+FD-01 through FD-15 form
 the protected Fleet release. FD-16 and FD-17 are separate decisions that
 can finish with a documented rejection.
 

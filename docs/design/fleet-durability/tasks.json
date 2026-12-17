@@ -34,7 +34,7 @@
       "id": "FD-03",
       "title": "Validate the deployment policy and enforce minimum width",
       "owner": "Logic and node startup",
-      "status": "IN_PROGRESS",
+      "status": "DONE",
       "depends_on": [
         "FD-01"
       ],
@@ -43,14 +43,16 @@
         "F05"
       ],
       "evidence": [
-        "fd-03.md"
+        "fd-03.md",
+        "fd-05.md",
+        "fd-06.md"
       ]
     },
     {
       "id": "FD-04",
       "title": "Require independent failure domains",
       "owner": "Fleet ownership and log manager",
-      "status": "BLOCKED",
+      "status": "DONE",
       "depends_on": [
         "FD-03"
       ],
@@ -59,14 +61,16 @@
         "F05"
       ],
       "evidence": [
-        "fd-04.md"
+        "fd-04.md",
+        "fd-05.md",
+        "fd-06.md"
       ]
     },
     {
       "id": "FD-05",
       "title": "Bound capture, transport, bundle and disk work",
       "owner": "Replication and LTX",
-      "status": "IN_PROGRESS",
+      "status": "DONE",
       "depends_on": [
         "FD-01"
       ],
@@ -74,14 +78,15 @@
         "F06"
       ],
       "evidence": [
-        "fd-05.md"
+        "fd-05.md",
+        "fd-06.md"
       ]
     },
     {
       "id": "FD-06",
       "title": "Enforce outstanding history and age limits",
       "owner": "Logic, actor and replication",
-      "status": "BLOCKED",
+      "status": "DONE",
       "depends_on": [
         "FD-02",
         "FD-03",
@@ -94,7 +99,8 @@
         "F08"
       ],
       "evidence": [
-        "fd-06.md"
+        "fd-06.md",
+        "fd-05.md"
       ]
     },
     {
