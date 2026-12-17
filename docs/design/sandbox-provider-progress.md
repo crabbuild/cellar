@@ -2527,3 +2527,44 @@ Not covered: native Docker hardening and gVisor need Linux Docker; Cloudflare
 offers no GPUs; Dynamic Worker isolates need the Worker Loader binding. Network
 isolation and egress policy, expiry and takeover faults, handle loss when
 Cloudflare restarts a Durable Object, and fleet-scale load remain open.
+
+## Native containers under gVisor — 2026-12-17
+
+The [container runtime workflow](../../.github/workflows/container-runtime.yml)
+runs native per-cell containers through a real Docker Engine on a disposable
+GitHub runner: ubuntu-24.04 with 4 vCPUs, 15.7 GiB of memory, kernel
+7.0.0-1018-aws, cgroup v2 and Docker 28.0.4, with gVisor release-20261214.0
+from its signed package repository. Each scenario starts a `compute-2` job
+container (2 vCPUs, 4 GiB) and a peer from `python:3.13-alpine`. It checks exec
+streams, terminals, files, DNS, Internet access, the network fence, ports,
+the process and memory limits and teardown. `runsc-shared` is runsc installed
+with `--file-access=shared --overlay2=none`; `runsc-default` makes runsc
+Docker's default runtime.
+
+| Live finding | Correction |
+| --- | --- |
+| gVisor ignores the terminal size an exec requests: `stty size` found no size (0×0) under both gVisor settings, while a later resize worked | Native exec sends the requested size through the resize call right after the start, as Docker's CLI does; an interactive shell then reports `24 80` under every runtime |
+| With the resize alone, a command that reads its size as its very first action still found none in 5, 9 and 10 of 20 starts under runsc, runsc-shared and runsc as the default, and in none under runc | With `/bin/sh` and `stty` in the image, the terminal prelude waits up to about a second for the size before it starts the command; 20 of 20 first reads then saw `24 80` under every runtime |
+| With runsc as Docker's default runtime, the fence container inherited it, and `nft` failed with `Unable to initialize Netlink socket: Protocol not supported`; a failed fence blocks every start | The fence runs under runc unless the engine's default runtime is runc or crun; with runsc as the default, every start and fence check then passes |
+
+| Known gVisor difference | runc | runsc | runsc-shared |
+| --- | --- | --- | --- |
+| Files the job writes under `/root`, read by Cellar | Visible | Absent: the root overlay keeps them in the sandbox | Visible |
+| A file Cellar replaces after the job read it | New content | Old content | New content |
+| `/tmp` | The image's directory | A private tmpfs that Cellar's file calls do not reach | As runsc |
+| A job that exhausts 4 GiB | Its process is killed (137); the container keeps running | The container exits; Docker reports `OOMKilled` and 137, and the exec ends with `containerManager.WaitPID failed: EOF` | As runsc |
+| Processes under the 1,024 limit | 1,019, then `EAGAIN` | 493, then `ENOMEM`; 34 tasks while idle, against 2 | As runsc |
+
+All runtimes applied the same cgroup limits (`pids.max` 1024, `memory.max`
+4 GiB, no swap and `cpu.max` of two CPUs), exposed no capabilities or Engine
+socket, and passed the DNS, Internet, fence, port and teardown checks.
+
+Evidence: the [run before the fixes](https://github.com/crabbuild/cellar/actions/runs/50163316571),
+the [run with the resize and fence fixes](https://github.com/crabbuild/cellar/actions/runs/50173036883)
+and the [run with the terminal wait](https://github.com/crabbuild/cellar/actions/runs/50177298229).
+In the last two, all four scenarios held, each gVisor scenario failing exactly
+its listed differences.
+
+Not covered: the Docker sandbox controller in `cellar-container`, which starts
+terminals the same way; Podman; arm64; gVisor's KVM platform; GPUs; long soaks
+and fleet load.
