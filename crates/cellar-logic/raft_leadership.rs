@@ -124,17 +124,13 @@ impl From<&LeaderSample> for HandoffCandidate {
     }
 }
 
-/// Select one current voter with fresh compatible applied/caught-up state.
-/// Normal balancing must strictly reduce peak leader utilization after the
-/// move, without reversing the relative load of the two nodes. Draining may
-/// bypass the load threshold, but never target eligibility or the cooldown.
-pub fn select_leader(
+/// Check a group view and its voter samples before any balancing decision.
+/// Count-based and workload-based balancing share these refusals.
+pub(crate) fn validate_observations(
     view: &LeaderView,
     samples: &[LeaderSample],
-    policy: LeaderPolicy,
     now_ms: u64,
-) -> Result<Option<LeaderMove>, LeaderError> {
-    policy.validate()?;
+) -> Result<(), LeaderError> {
     if view.scope.validate().is_err()
         || view.term.get() == 0
         || view.term.get() >= u64::MAX - 2
@@ -169,20 +165,59 @@ pub fn select_leader(
     {
         return Err(LeaderError::InvalidSample);
     }
+    Ok(())
+}
+
+/// Whether a voter observation is no older than `max_sample_age_ms` and
+/// reports a healthy node.
+pub(crate) fn fresh(sample: &LeaderSample, max_sample_age_ms: u64, now_ms: u64) -> bool {
+    now_ms
+        .checked_sub(sample.sampled_ms)
+        .is_some_and(|age| age <= max_sample_age_ms)
+        && sample.health == NodeHealth::Healthy
+}
+
+/// Whether `target` may receive leadership of `view`: a fresh, compatible,
+/// non-draining voter other than the current leader, with spare leader
+/// capacity, that has matched and applied the view's committed index. A
+/// merely reachable follower never qualifies.
+pub(crate) fn eligible_target(
+    view: &LeaderView,
+    target: &LeaderSample,
+    max_sample_age_ms: u64,
+    now_ms: u64,
+) -> bool {
+    target.binding.member != view.current
+        && fresh(target, max_sample_age_ms, now_ms)
+        && target.compatible
+        && !target.draining
+        && target.leaders < target.leader_capacity
+        && target.matched >= view.committed
+        && target.applied >= view.committed
+}
+
+/// Select one current voter with fresh compatible applied/caught-up state.
+/// Normal balancing must strictly reduce peak leader utilization after the
+/// move, without reversing the relative load of the two nodes. Draining may
+/// bypass the load threshold, but never target eligibility or the cooldown.
+pub fn select_leader(
+    view: &LeaderView,
+    samples: &[LeaderSample],
+    policy: LeaderPolicy,
+    now_ms: u64,
+) -> Result<Option<LeaderMove>, LeaderError> {
+    policy.validate()?;
+    validate_observations(view, samples, now_ms)?;
     if view.joint
         || view.repairing
         || now_ms - view.last_transfer_ms < policy.min_transfer_interval_ms
     {
         return Ok(None);
     }
-    let fresh = |sample: &LeaderSample| {
-        now_ms - sample.sampled_ms <= policy.max_sample_age_ms
-            && sample.health == NodeHealth::Healthy
-    };
     let Some(current) = samples.iter().find(|s| s.binding.member == view.current) else {
         return Ok(None);
     };
-    if !fresh(current) || current.leaders == 0 {
+    if !fresh(current, policy.max_sample_age_ms, now_ms) || current.leaders == 0 {
         return Ok(None);
     }
     let c = u128::from(current.leaders);
@@ -191,14 +226,7 @@ pub fn select_leader(
     let candidate = samples
         .iter()
         .filter(|target| {
-            if target.binding.member == view.current
-                || !fresh(target)
-                || !target.compatible
-                || target.draining
-                || target.leaders >= target.leader_capacity
-                || target.matched < view.committed
-                || target.applied < view.committed
-            {
+            if !eligible_target(view, target, policy.max_sample_age_ms, now_ms) {
                 return false;
             }
             if current.draining {

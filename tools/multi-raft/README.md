@@ -2188,3 +2188,15 @@ any failed configuration keeps the campaign failed.
 The normal suite leaves verbose publication tracing disabled. The separate
 ignored `rustfs_trace_extent_binding_recovery` test enables it for diagnosis;
 run that test in its own isolated backend prefix, separately from qualification.
+
+## Leader balancing model
+
+`leader_load_model.py` ports the FO-05 workload leader balancing rules to
+Python. It estimates their benefit on the five-node, 500-cell reference fleet
+under synthetic skewed load; it measures no real fleet. Results and their
+limits are in the [fleet operations progress record](../../docs/design/multi-raft/fleet-operations/progress.md#modelled-leader-balancing-benefit).
+
+```sh
+python3 tools/multi-raft/leader_load_model.py --seeds 20
+python3 -m unittest discover -s tools/multi-raft -p test_leader_load_model.py
+```

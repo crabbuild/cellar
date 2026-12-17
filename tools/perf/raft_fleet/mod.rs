@@ -571,7 +571,7 @@ impl Api {
         match command {
             Command::StartRecovery => {
                 ensure!(
-                    m.config.nodes != 6
+                    !m.config.staged()
                         && !self.topology_running()?
                         && self.retirement.get().is_none(),
                     "a managed lab uses the topology controller"

@@ -13,7 +13,7 @@ import json
 from pathlib import Path
 import time
 
-from raft_fleet import apply, engine, initial_nodes, save_new, sync_existing
+from raft_fleet import apply, engine, initial_nodes, save_new, staged_node, sync_existing
 from raft_fleet_storage import GIB, MOUNTS, Storage, loop_binding, validate_storage
 from raft_run import read_json, request, require
 from raft_groups import Layout, group_members
@@ -23,9 +23,9 @@ def node_id(node):
     return bytes([node] * 16).hex()
 
 
-def scale_in_keep(keep):
+def scale_in_keep(keep, nodes=6):
     keep = sorted(keep)
-    require(4 <= len(keep) <= 5 and keep[0] == 1 and keep[-1] <= 6 and len(set(keep)) == len(keep),
+    require(4 <= len(keep) <= 5 and keep[0] == 1 and keep[-1] <= nodes and len(set(keep)) == len(keep),
             'keep must contain four or five distinct lab nodes including node one')
     return keep
 
@@ -201,9 +201,10 @@ class Run:
             initial = initial_nodes(self.policy)
         require(all(self.status(n)['state'] == 'Active' for n in range(1, initial + 1)),
                 'all intended initial voters must have Active capacity')
-        if self.policy['nodes'] == 6:
-            require(self.status(6)['state'] in ('Registered', 'Ready'),
-                    'the sixth node must remain ineligible during the initial seed')
+        staged = staged_node(self.policy)
+        if staged is not None:
+            require(self.status(staged)['state'] in ('Registered', 'Ready'),
+                    'the staged node must remain ineligible during the initial seed')
             self.install_origins(list(range(1, initial + 1)))
         layout = Layout(self.policy['cells'], self.policy['cells_per_group'],
                         'Workload' if self.report.get('workload_profile') else 'Counter')
@@ -401,39 +402,41 @@ class Run:
                 'memberships': memberships, 'foreground_reads': reads}
 
     def scale_out(self, interrupt_controller=False):
-        require(self.policy['nodes'] == 6, 'scale-out requires the six-node policy')
+        staged = staged_node(self.policy)
+        require(staged is not None, 'scale-out requires a policy with a staged node')
         deadline = time.monotonic() + 600
         intent = self.root / 'scale-out.json'
         activation = self.root / 'scale-out-activation.json'
         if not intent.exists():
             self.command(1, 'scale-out-start', lambda: {'action': 'StartTopology'})
-            initial = self.placement(deadline, keep=list(range(1, 6)))
-            sixth = self.status(6)
-            require(sixth['state'] == 'Registered' and sixth['groups'] == 0
-                    and sixth['registered_histories'] == 0, 'the sixth node was not staged empty')
-            require(len(self.report['layout']['groups']) >= 2, 'not enough groups to use six nodes')
-            save_new(intent, {'previous': initial['operation_id'], 'boot': sixth['boot'],
+            initial = self.placement(deadline, keep=list(range(1, staged)))
+            joining = self.status(staged)
+            require(joining['state'] == 'Registered' and joining['groups'] == 0
+                    and joining['registered_histories'] == 0, 'the staged node was not empty')
+            require(len(self.report['layout']['groups']) * 3 >= staged,
+                    'not enough groups to place a replica on every node')
+            save_new(intent, {'previous': initial['operation_id'], 'boot': joining['boot'],
                               'interrupt_controller': interrupt_controller, 'observed_ns': time.time_ns()})
         scenario = read_json(intent)
         sync_existing(intent)
         require(scenario['interrupt_controller'] == interrupt_controller,
                 'scale-out retry changed controller interruption policy')
-        sixth = self.status(6, deadline)
-        require(sixth['boot'] == scenario['boot'], 'the sixth node boot changed')
-        if sixth['state'] != 'Active':
+        joining = self.status(staged, deadline)
+        require(joining['boot'] == scenario['boot'], 'the staged node boot changed')
+        if joining['state'] != 'Active':
             # Qualification changes the catalog. Hold the controller while
             # recording both capacity receipts before it chooses a new keep set.
             self.command(1, 'scale-out-qualify-pause', lambda: {'action': 'StopTopology'})
-        self.admit([6])
-        active_boot = self.status(6, deadline)
+        self.admit([staged])
+        active_boot = self.status(staged, deadline)
         require(active_boot['state'] == 'Active' and active_boot['boot'] == scenario['boot'],
-                'sixth node activation changed the staged boot')
+                'staged node activation changed its boot')
         if not activation.exists():
             save_new(activation, {'boot': active_boot['boot'], 'revision': active_boot['revision'],
                                   'observed_ns': time.time_ns()})
         activation_record = read_json(activation)
         require(activation_record['boot'] == scenario['boot'], 'retained activation names another boot')
-        keep = list(range(1, 7))
+        keep = list(range(1, staged + 1))
         pause = self.root / 'scale-out-paused.json'
         if not (self.root / 'scale-out-origins-installed.json').exists():
             self.install_origins(keep)
@@ -457,8 +460,9 @@ class Run:
             self.command(1, 'scale-out-resume', lambda: {'action': 'StartTopology'})
         done = self.placement(deadline, keep=keep, operation=original, previous=scenario['previous'])
         completion_ns = time.time_ns()
-        windows = self.verify_placement(done, keep, deadline, required_boots={6: scenario['boot']})
-        result = {'operation': done, 'sixth_boot': scenario['boot'], 'activation': activation_record,
+        windows = self.verify_placement(done, keep, deadline, required_boots={staged: scenario['boot']})
+        result = {'operation': done, 'staged_node': staged, 'staged_boot': scenario['boot'],
+                  'activation': activation_record,
                   'placement_observed_ns': completion_ns, 'verified_ns': time.time_ns(), 'windows': windows}
         report = self.root / f'scale-out-placement-{time.time_ns()}.json'
         save_new(report, result)
@@ -466,8 +470,8 @@ class Run:
         return result
 
     def scale_in(self, keep):
-        require(self.policy['nodes'] == 6, 'scale-in requires the six-node policy')
-        keep = scale_in_keep(keep)
+        require(staged_node(self.policy) is not None, 'scale-in requires a policy with a staged node')
+        keep = scale_in_keep(keep, self.policy['nodes'])
         deadline = time.monotonic() + 600
         key = 'scale-in-' + '-'.join(map(str, keep))
         intent = self.root / f'{key}.json'
@@ -517,7 +521,8 @@ def main():
     run = Run(args.run)
     if args.mode == 'online-scale-in':
         from raft_fleet_scale_in import execute
-        execute(run, scale_in_keep(args.keep), require_leader=args.require_departing_leader)
+        execute(run, scale_in_keep(args.keep, run.policy['nodes']),
+                require_leader=args.require_departing_leader)
     elif args.mode == 'scale-in':
         run.scale_in(args.keep)
     elif args.mode == 'scale-out':

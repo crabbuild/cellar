@@ -1,6 +1,6 @@
 {
   "format": 1,
-  "baseline_revision": "35008a81307c9be5d47a6adf4456b87c0f83e586",
+  "baseline_revision": "4f28bd6ea79a59fa7122032cd8ea06d99e7688f7",
   "invariants": {
     "F01": "Quorum authority",
     "F02": "Stable identities",
@@ -3091,7 +3091,7 @@
     {
       "id": "FO-05",
       "title": "Balance leadership using fresh workload observations",
-      "status": "TODO",
+      "status": "IN_PROGRESS",
       "depends_on": [
         "FO-04"
       ],
@@ -3104,6 +3104,7 @@
         "crates/cellar/application/consensus/resources.rs"
       ],
       "creates": [
+        "crates/cellar-logic/raft_leader_load.rs",
         "crates/cellar/tests/native_raft_fleet_load.rs"
       ],
       "steps": [
@@ -6372,7 +6373,7 @@
     {
       "id": "FO-09",
       "title": "Account for cell lifecycle and safe desired capacity",
-      "status": "TODO",
+      "status": "IN_PROGRESS",
       "depends_on": [
         "FO-08"
       ],
@@ -6390,6 +6391,9 @@
         "crates/cellar/application/consensus/resources.rs"
       ],
       "creates": [
+        "crates/cellar-logic/raft_fleet/profile.rs",
+        "crates/cellar-logic/raft_fleet/headroom.rs",
+        "crates/cellar-logic/raft_fleet/retirement.rs",
         "crates/cellar/tests/native_raft_fleet_capacity.rs"
       ],
       "steps": [

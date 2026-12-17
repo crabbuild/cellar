@@ -166,6 +166,7 @@ Account for these dimensions independently:
 - An operator-authorized `quorum_only` policy can permit a three-node final fleet, checking steady-state fit and immediate quorum survival but reporting that RF3 restoration needs added capacity.
 - It does not pass the default repair-headroom gate.
 - A scale request cannot silently change that policy or describe those two availability contracts as equivalent.
+- [`raft_fleet/headroom.rs`](../../../../crates/cellar-logic/raft_fleet/headroom.rs) decides both contracts over counts and failure domains; the topology previews still prove resource fit.
 
 - Count failure domains too.
 - A five-node topology with zones distributed 2/2/1 cannot rebuild RF3 across three distinct zones after losing the sole node in the third zone.

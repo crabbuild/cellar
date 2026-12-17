@@ -8,9 +8,33 @@ import unittest
 from unittest.mock import patch
 
 import raft_fleet
+from raft_groups import Layout
 
 
 class ManagedOperatorTests(unittest.TestCase):
+    def test_four_plus_one_example_policy_serves_a_quarter_of_leaders(self):
+        policy = json.loads((Path(__file__).parent / 'raft_fleet_four_plus_one.json').read_text())
+        raft_fleet.validate_policy(policy)
+        self.assertEqual((raft_fleet.initial_nodes(policy), raft_fleet.staged_node(policy)), (4, 5))
+        layout = Layout(policy['cells'], policy['cells_per_group'], 'Counter')
+        rows = layout.placement(raft_fleet.initial_nodes(policy))
+        self.assertEqual({(row['leader_cells'], row['replica_cells']) for row in rows}, {(250, 750)})
+        # One loss leaves every survivor with every group.
+        self.assertGreaterEqual(policy['group_capacity'], len(layout.groups))
+
+    def test_initial_and_staged_nodes(self):
+        for policy, initial, staged in [({'nodes': 4}, 4, None), ({'nodes': 5}, 5, None),
+                                        ({'nodes': 6}, 5, 6),
+                                        ({'nodes': 5, 'initial_active': 4}, 4, 5),
+                                        ({'nodes': 6, 'initial_active': 5}, 5, 6)]:
+            with self.subTest(policy=policy):
+                self.assertEqual(raft_fleet.initial_nodes(policy), initial)
+                self.assertEqual(raft_fleet.staged_node(policy), staged)
+        for nodes, active in [(5, 3), (5, 5), (6, 4), (4, 3)]:
+            with self.subTest(nodes=nodes, active=active), self.assertRaisesRegex(
+                    ValueError, 'initial_active must stage exactly one node'):
+                raft_fleet.validate_policy({'nodes': nodes, 'initial_active': active})
+
     def test_unknown_response_retry_preserves_original_request(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

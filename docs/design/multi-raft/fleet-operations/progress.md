@@ -22,12 +22,204 @@ flowchart LR
 
 Start with these sections; subsequent entries retain their original source and evidence scope:
 
+- [Modelled leader balancing benefit](#modelled-leader-balancing-benefit)
+- [Committed retirement inventory state](#committed-retirement-inventory-state)
+- [Scale-in failure headroom contract](#scale-in-failure-headroom-contract)
+- [Intact resize profile state](#intact-resize-profile-state)
+- [Workload leader balancing decision core](#workload-leader-balancing-decision-core)
 - [Fleet integration with archive recovery and log reclamation](#fleet-integration-with-archive-recovery-and-log-reclamation)
 - [Deployed single-node recovery restores RF3 under writes](#deployed-single-node-recovery-restores-rf3-under-writes)
 - [Deliver failed connection observations before outer cancellation](#deliver-failed-connection-observations-before-outer-cancellation)
 - [Recreated fleet: writes survive a crash; automatic detection remains open](#recreated-fleet-writes-survive-a-crash-automatic-detection-remains-open)
 - [Measured admission and shared writer capacity](#measured-admission-and-shared-writer-capacity)
 - [Bounded deployment storage](#bounded-deployment-storage)
+
+## Modelled leader balancing benefit
+
+- [`tools/multi-raft/leader_load_model.py`](../../../../tools/multi-raft/leader_load_model.py)
+  ports the FO-05 decision rules to Python and runs them on the five-node,
+  500-cell reference fleet with one vCPU per node, 60% mean utilization and
+  5% per-window noise. Every node has exactly 300 copies and 100 leaders, so a
+  count-only balancer makes no move. Cell popularity follows a shuffled Zipf
+  law; a leader costs twice the follower apply work unless stated.
+- **This is a model, not a measurement.** No Rust, fleet or workload ran. The
+  pause gate is not modelled, and role costs are synthetic.
+- Results are medians, with ranges, over 20 seeds and 60 simulated minutes.
+  Peak is the busiest node's CPU pressure, averaged over the first three
+  windows and the last five minutes. "Offline" is noiseless `(P, E)` descent
+  without hysteresis, margins or rate limits:
+
+| Workload | Peak before | Peak after | Offline | Peak reduction | Share of offline gain | Transfers | Offline transfers |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Zipf 0.8 | 68.5% | 62.5% | 60.0% | 9.0% (2.7–18.8) | 66% | 4 | 15 |
+| Zipf 1.0 | 75.7% | 66.5% | 60.0% | 13.1% (−0.1–27.2) | 63% | 6 | 47.5 |
+| Zipf 1.2 | 85.4% | 74.5% | 68.0% | 13.8% (−1.3–26.5) | 63% | 8 | 113.5 |
+| Zipf 1.0, leader 1× | 73.0% | 65.8% | 60.0% | 9.0% (−0.6–20.7) | 62% | 6 | 76.5 |
+| Zipf 1.0, leader 4× | 79.0% | 67.2% | 60.0% | 16.7% (0.1–31.3) | 70% | 8 | 30.5 |
+
+- With Zipf 1.0, the initial policy removes about 9 points of peak pressure
+  with six transfers, against 47.5 for the offline descent. In the median run
+  no group moved twice and at most one transfer was unsupported; the worst
+  seed had five unsupported transfers. The few negative reductions are seeds with too little skew to
+  trigger, where the result is window noise.
+- The one-point uncertainty margin limits the result, not the trigger gap or
+  the noise. At Zipf 1.0 only about the hottest 16 cells carry more than 1% of
+  a vCPU of leader work:
+
+| Zipf 1.0 variant | Peak after | Share of offline gain | Transfers | Unsupported |
+| --- | --- | --- | --- | --- |
+| Initial policy | 66.5% | 63% | 6 | 0.5 |
+| No noise | 67.0% | 61% | 6 | 0 |
+| 10% noise | 66.3% | 59% | 7.5 | 1.5 |
+| Two-point trigger gap | 66.5% | 60% | 11.5 | 1.5 |
+| Half-point margin | 64.5% | 73% | 10 | 3 |
+| Quarter-point margin | 63.1% | 84% | 17.5 | 5.5 |
+| No margin | 61.9% | 88% | 25.5 | 9 |
+
+- A smaller margin trades more transfers and unsupported moves for a lower
+  peak. The margin must cover measured role-cost uncertainty, so this record
+  changes no policy. Choose it from deployed FO-10 measurements.
+- One planning call evaluates each offered group's two other voters: 1,000
+  projections over five nodes for this fleet. Every call is bounded by
+  `MAX_CANDIDATES` groups and `MAX_NODES` nodes.
+- Reproduce with `python3 tools/multi-raft/leader_load_model.py --seeds 20`
+  (about 30 seconds). `test_leader_load_model.py` checks the fixture, the
+  projection rule and determinism.
+
+## Committed retirement inventory state
+
+- [`raft_fleet/retirement.rs`](../../../../crates/cellar-logic/raft_fleet/retirement.rs)
+  adds the pure record for a committed terminal retirement, following the
+  retirement rules in [design](design.md). A record exists only for a
+  committed marker; an idle cell never creates one.
+- The history stays in the live inventory until membership is stable, every
+  admitted lifecycle action is terminal, all three current voters have
+  durably applied the marker and a verified archive covers it. Each unmet
+  condition is a typed hold. A voter that replaced an evacuated one must be
+  observed itself; an absent observation is unknown, not applied.
+- Release stops counting serving replicas but keeps each voter's physical
+  reservation. A copy is released only by a reclamation bound to the exact
+  marker and node. Retirement alone releases no bytes.
+- `tests/raft_fleet_retirement.rs` covers `fleet_capacity_retirement_race` at the
+  decision boundary, plus reclamation and input validation.
+- **Unverified.** Written without a permitted build; only `rustfmt` ran.
+- Open: the guarded group retirement command and its snapshot and archive
+  marker, recognizing the marker at restart before admission, rooting the
+  receipt and tombstone in the catalog, and charging retained copies in the
+  resource ledger.
+
+## Scale-in failure headroom contract
+
+- [`raft_fleet/headroom.rs`](../../../../crates/cellar-logic/raft_fleet/headroom.rs)
+  adds the explicit availability contract from
+  [capacity and scaling](capacity-and-scaling.md). A scale request must name
+  `RebuildOneNode` (the default) or `QuorumOnly`; neither substitutes for the
+  other.
+- `RebuildOneNode` needs at least four nodes. Every final RF3 group must keep
+  quorum after any single host fails, and a legal replacement node must remain
+  in the final keep set. Otherwise it returns `InsufficientDomains` for the
+  first such host, even when free capacity would suffice. Examples are the
+  2/2/1 zone layout and four nodes on three hosts.
+- `QuorumOnly` permits three nodes. It still refuses a quorum loss and reports
+  each host whose loss cannot be repaired to RF3 without new capacity. Fewer
+  than three nodes is refused under both contracts.
+- The gate checks counts and failure domains only. Resource fit and the legal
+  execution path still come from the topology previews, and passing grants no
+  placement or membership authority. Inputs are bounded to 64 nodes and
+  10,000 groups, and an incomplete view is refused.
+- `tests/raft_fleet_headroom.rs` covers `fleet_capacity_minimum_nodes` at the decision
+  boundary, plus the missing-zone, shared-host and input-bound cases.
+- `scale_in_headroom` applies the gate to a topology view and its proposed
+  assignments. Departing nodes are neither voters nor candidates, and a kept
+  node that cannot receive replicas is not a repair spare.
+  `tests/raft_fleet_topology.rs` covers it for five-to-four and four-to-three.
+- The decision-core cases for this section, the retirement state, the resize
+  profile and workload balancing live in `crates/cellar-logic/tests/`. The
+  crate sets `[lib] test = false`, so sibling unit-test modules never compile;
+  the integration targets run with `cargo test -p cellar-logic --test <name>`.
+  They are assigned to a native test shard, so a qualification dispatch of
+  `native-sdk.yml` runs them; pull-request CI does not.
+- **Unverified.** Written without a permitted build; only `rustfmt` ran.
+- Open: persisting the contract with the scale-in operation record and
+  rechecking it before each evacuation.
+
+## Intact resize profile state
+
+- FO-09 moves to `IN_PROGRESS` with the pure resize state in
+  [`raft_fleet/profile.rs`](../../../../crates/cellar-logic/raft_fleet/profile.rs).
+  Scale-in feasibility, the final keep-set and staged peaks already exist in
+  the topology planner. FO-08 remains in progress, so FO-09 cannot complete
+  until it does.
+- A target profile is a request. While a resize is pending the node takes no
+  new work, and its ceiling is the componentwise minimum of the accepted and
+  target limits. A reduction therefore applies before new work arrives, and an
+  increase grants nothing yet.
+- A reduction must fit the retained physical high water plus reserves at
+  admission, and again after the owned stop joins the old process's work.
+  Otherwise it returns `RetainedStateCapacity` and keeps the original limits.
+- Every transition advances the node-operation epoch. Fit assessments and
+  work admissions bind to an epoch, so a stale one cannot bypass a newer
+  ceiling.
+- After the stop, only an observed boot ends the resize. The target becomes
+  effective only when the same engine boots at a newer generation with the
+  target digest, observed limits and CPU covering the target, passed host
+  validation and persistent fit. A boot under the original profile reverts.
+  Any other boot stays excluded and counts as failed. More CPU or larger
+  observed limits never raise capacity above the accepted declaration.
+- `tests/raft_fleet_profile.rs` covers `fleet_capacity_profile_before_observation`,
+  `fleet_capacity_vertical_reduction_retained`,
+  `fleet_capacity_resize_failed_boot` and
+  `fleet_capacity_heterogeneous_profile` at the decision boundary.
+- **Unverified.** Written without a permitted build; only `rustfmt` ran.
+- Open: persisting the record in the fleet catalog node table, the resize
+  operation in `fleet_operation.rs`, exposure through the management API,
+  the scale-in oracles and the
+  `native_raft_fleet_capacity` target. The host already refuses delayed births
+  with `BirthCancelled` (see `fleet_enrollment_cancelled_birth`); FO-09 has not
+  yet reviewed its interaction with history-index reservations.
+
+## Workload leader balancing decision core
+
+- FO-05 moves to `IN_PROGRESS` with its pure planner in
+  [`raft_leader_load.rs`](../../../../crates/cellar-logic/raft_leader_load.rs),
+  on top of `main` at `caeb17b`. FO-04 remains in progress, so FO-05 cannot
+  complete until it does.
+- Node windows carry fixed, follower-equivalent, incremental leader and
+  background work in CPU microseconds, with capacity, history counts, profile
+  revision, archive backlog, throttling and explicit `Idle` or measured traffic.
+  A window missing a node or a required history, with the wrong length or past
+  its age limit is incomplete: it clears the trigger streak and resume progress.
+- A transfer moves only incremental leader work. Follower apply cost stays on
+  both nodes. Optional moves need a five-point source-target gap in three
+  contiguous complete windows. The `(P, E)` potential must fall without raising
+  `P`, and the predicted relief must exceed the uncertainty margin. All
+  comparisons use exact integer cross-multiplication.
+- Targets pass the same eligibility check as `select_leader`, now shared from
+  `raft_leadership.rs`: fresh, healthy, compatible, not draining, with spare
+  leader capacity and matched and applied through the committed index.
+- Each admitted attempt consumes a five-second interval on both its source and
+  target node. A failed attempt consumes it too. The group cooldown counts
+  from the view's last attempt. One optional action is outstanding at a time.
+  An ambiguous outcome stays outstanding until it is reconciled.
+- Optional movement pauses above the p99 ceiling, under throttling, or after
+  three windows of growing archive backlog. It resumes only after three
+  measured windows below 80% of the ceiling. Idle windows neither advance nor
+  reset that count.
+- The first complete window that starts after settlement compares observed
+  source relief with the prediction. Rejected traffic or relief below half of
+  the prediction suppresses the group for ten minutes.
+- `tests/raft_leader_load.rs` covers six of the seven named oracles at the
+  decision boundary: `fleet_load_hot_leader`, `fleet_load_lagging_target`,
+  `fleet_load_partial_sample`, `fleet_load_attempt_budget`,
+  `fleet_load_follower_cost` and `fleet_load_hysteresis_recovery`. It also
+  covers the input bounds of `fleet_load_telemetry_bounds`.
+- **Unverified.** This change was written in a session without a permitted
+  build. Only `rustfmt` parsing ran. Before merge, run `cargo check`, Clippy and
+  `cargo test --locked -p cellar-logic --lib -- --test-threads=1 raft_lead`.
+- Open: bounded per-node and per-cell window collection in `inspection.rs`,
+  `host_inspection.rs` and `performance.rs`, joined at shutdown; the owned,
+  default-off controller loop; the `native_raft_fleet_load` target; and the
+  FO-10 skew-gain gate. Load balancing stays optional until that gate passes.
 
 ## Fleet integration with archive recovery and log reclamation
 

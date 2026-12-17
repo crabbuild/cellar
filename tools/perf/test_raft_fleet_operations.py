@@ -66,6 +66,68 @@ class OperationsTests(unittest.TestCase):
             self.assertEqual(run.placement.call_args.kwargs['operation'], 'new')
             self.assertEqual(read_json(run.root / 'scale-out-paused.json')['operation'], 'new')
 
+    def four_plus_one_run(self, root):
+        run = self.scale_run(root)
+        run.policy.update(nodes=5, initial_active=4)
+        run.report['layout'] = Layout(8, 4, 'Counter').json(4)
+        return run
+
+    def test_four_plus_one_seed_places_every_group_on_four_nodes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            run = self.four_plus_one_run(folder)
+            run.status = lambda node: {'state': 'Active' if node <= 4 else 'Registered',
+                                       'revision': 10}
+            run.enrollment_leader = lambda cell, voters, group: voters[0]
+            run.install_origins = Mock()
+            commands = []
+            run.command = lambda node, key, make: commands.append((node, make()))
+            run.seed()
+            run.install_origins.assert_called_once_with([1, 2, 3, 4])
+            self.assertTrue(all(node <= 4 for node, _ in commands))
+            reserved = [list(body['voters']) for _, body in commands if body['action'] == 'Reserve']
+            self.assertEqual(reserved, [[1, 2, 3], [2, 3, 4]])
+
+    def test_four_plus_one_seed_refuses_an_eligible_staged_node(self):
+        with tempfile.TemporaryDirectory() as folder:
+            run = self.four_plus_one_run(folder)
+            run.status = lambda node: {'state': 'Active', 'revision': 10}
+            with self.assertRaisesRegex(ValueError, 'staged node must remain ineligible'):
+                run.seed()
+
+    def test_four_plus_one_scale_out_activates_only_node_five(self):
+        with tempfile.TemporaryDirectory() as folder:
+            run = self.four_plus_one_run(folder)
+            old = {'operation_id': 'old'}
+            run.placement = Mock(side_effect=[old, {'operation_id': 'new'}])
+            staged = {'state': 'Registered', 'groups': 0, 'registered_histories': 0, 'boot': {'node': 5}}
+            run.status = lambda node, deadline=None: (staged.copy()
+                                       if node == 5 else {'revision': 77, 'topology_running': True})
+            run.admit = Mock(side_effect=lambda nodes: staged.update(state='Active', revision=70))
+            run.install_origins = Mock()
+            run.verify_placement = Mock(return_value=[])
+            run.command = lambda node, key, make: make()
+            result = run.scale_out()
+            run.admit.assert_called_once_with([5])
+            run.install_origins.assert_called_once_with([1, 2, 3, 4, 5])
+            self.assertEqual(run.placement.call_args_list[0].kwargs['keep'], [1, 2, 3, 4])
+            self.assertEqual(run.placement.call_args_list[1].kwargs['keep'], [1, 2, 3, 4, 5])
+            self.assertEqual(run.verify_placement.call_args.kwargs['required_boots'], {5: {'node': 5}})
+            self.assertEqual((result['staged_node'], result['staged_boot']), (5, {'node': 5}))
+
+    def test_scale_out_and_scale_in_require_a_staged_node(self):
+        with tempfile.TemporaryDirectory() as folder:
+            run = self.scale_run(folder)
+            run.policy['nodes'] = 5
+            with self.assertRaisesRegex(ValueError, 'staged node'):
+                run.scale_out()
+            with self.assertRaisesRegex(ValueError, 'staged node'):
+                run.scale_in([1, 2, 3, 4])
+
+    def test_scale_in_keep_is_bounded_by_the_policy(self):
+        self.assertEqual(operations.scale_in_keep([4, 3, 2, 1], 5), [1, 2, 3, 4])
+        with self.assertRaisesRegex(ValueError, 'four or five distinct'):
+            operations.scale_in_keep([1, 2, 3, 6], 5)
+
     def test_scale_in_reconciles_exact_keep_set_after_lost_admission(self):
         with tempfile.TemporaryDirectory() as folder:
             run = self.scale_run(folder)
@@ -266,7 +328,7 @@ class OperationsTests(unittest.TestCase):
             run.docker = Mock(return_value='candidate /proc/1/exe')
             run.command = Mock()
             run.placement = Mock(return_value={'operation_id': 'five'})
-            run.scale_out = Mock(return_value={'operation': {'operation_id': 'six'}, 'sixth_boot': 'boot-6'})
+            run.scale_out = Mock(return_value={'operation': {'operation_id': 'six'}, 'staged_node': 6, 'staged_boot': 'boot-6'})
             run.scale_in = Mock(return_value={'operation': {'operation_id': 'four'}})
             sample = {'successful_samples': 1000, 'deadline_miss_fraction': 0, 'goodput_per_second': 50}
             summary = {'by_operation': {'query': sample, 'command': sample},
