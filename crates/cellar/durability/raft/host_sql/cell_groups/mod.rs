@@ -14,6 +14,8 @@ mod apply_cache;
 mod checkpoint_task;
 mod cleanup_task;
 mod preparation;
+mod warm_writers;
+pub(in crate::raft::host_sql) use warm_writers::WarmWriterTracker;
 mod workspace_opening;
 pub use apply::CellGroupPreparedApply;
 pub(in crate::raft::host_sql) use apply::{ApplyRequest, ApplyTasks};
@@ -572,6 +574,7 @@ struct Handle {
     admission: Arc<Admission>,
     apply_admission: Arc<Budget>,
     apply_cache: Arc<apply_cache::ApplyCache>,
+    warm_tracker: Arc<WarmWriterTracker>,
     activations: Arc<RpcCache>,
     closing: Arc<AtomicBool>,
     retire_parked: Arc<AtomicBool>,
@@ -591,6 +594,32 @@ fn unavailable() -> ExecutionError {
     ExecutionError::Refused(CommandFailure::Unavailable)
 }
 
+/// Initial per-command SQL byte reservation before actual capture size is known.
+/// Incremental growth charges additional bytes as SQLite/LTX output grows.
+const INITIAL_STAGE_OVERHEAD_BYTES: usize = 256 * 1024;
+
+pub(super) fn initial_stage_bytes(limits: ExecutionLimits, input_bytes: usize) -> Option<usize> {
+    let worst_case = limits
+        .envelope
+        .max_payload_bytes
+        .checked_mul(4)?
+        .checked_add(input_bytes)?
+        .checked_add(limits.max_result_bytes)?
+        .checked_add(4096)?;
+    let initial = input_bytes
+        .checked_add(INITIAL_STAGE_OVERHEAD_BYTES)?
+        .checked_add(limits.max_result_bytes)?
+        .checked_add(4096)?;
+    Some(initial.min(worst_case))
+}
+
+pub(super) fn capture_growth_bytes(encoded_bytes: usize, max_result: usize) -> Option<usize> {
+    encoded_bytes
+        .checked_mul(4)?
+        .checked_add(max_result)?
+        .checked_add(4096)
+}
+
 fn overloaded() -> ExecutionError {
     ExecutionError::Refused(CommandFailure::Overloaded)
 }
@@ -605,16 +634,35 @@ impl CellGroupSqlPool {
     }
 
     pub fn start(log: &ReplicaLog, limits: CellSqlLimits) -> Result<Self, ExecutionError> {
-        Self::start_with_apply_limits(log, limits, false, None)
+        Self::start_with_apply_limits(log, limits, None)
+    }
+
+    pub fn start_with_warm_writers(
+        log: &ReplicaLog,
+        limits: CellSqlLimits,
+        warm_writers: usize,
+    ) -> Result<Self, ExecutionError> {
+        Self::start_with_options(log, limits, None, warm_writers)
     }
 
     pub(crate) fn start_with_apply_limits(
         log: &ReplicaLog,
         limits: CellSqlLimits,
-        reuse_cell_writers: bool,
         root_apply_limits: Option<cellar_ltx::apply::ApplyLimits>,
     ) -> Result<Self, ExecutionError> {
+        Self::start_with_options(log, limits, root_apply_limits, 0)
+    }
+
+    pub(crate) fn start_with_options(
+        log: &ReplicaLog,
+        limits: CellSqlLimits,
+        root_apply_limits: Option<cellar_ltx::apply::ApplyLimits>,
+        warm_writers: usize,
+    ) -> Result<Self, ExecutionError> {
         limits.validate()?;
+        if warm_writers > 1024 {
+            return Err(ExecutionError::Invalid("SQL warm writer limit"));
+        }
         if let Some(profile) = root_apply_limits {
             profile
                 .validate()
@@ -625,14 +673,15 @@ impl CellGroupSqlPool {
             .claim_sql_pool()
             .map_err(crate::raft::execution::storage)?;
         let domain = log.domain();
+        let warm_tracker = WarmWriterTracker::new(warm_writers, limits.workers);
         let mut pool = Pool::start(
             domain.clone(),
             limits.workers,
             limits.queue_per_worker,
             limits.max_pending_cells,
             log.performance(),
-            reuse_cell_writers,
             root_apply_limits,
+            warm_tracker.clone(),
         )?;
         let workers = (0..limits.workers)
             .map(|n| pool.worker(n))
@@ -664,6 +713,7 @@ impl CellGroupSqlPool {
                     .ok_or(ExecutionError::Invalid("apply admission items"))?,
             ),
             apply_cache: Arc::new(apply_cache::ApplyCache::default()),
+            warm_tracker,
             activations,
             closing: closing.clone(),
             retire_parked,
@@ -696,8 +746,12 @@ impl CellGroupSqlPool {
 
     pub(crate) fn retire_group(&self, history: GroupHistory) -> Result<bool, ExecutionError> {
         let drained = self.inner.admission.retire(history)?;
+        self.inner.warm_tracker.mark_retired(history);
+        for worker in &self.inner.workers {
+            worker.sender.wake.wake();
+        }
         drop(self.inner.apply_cache.take(history)?);
-        Ok(drained)
+        Ok(drained && self.inner.warm_tracker.is_drained(history))
     }
 
     pub(crate) fn resume_reclaimed_member(
@@ -716,10 +770,13 @@ impl CellGroupSqlPool {
                 log.cell_group(&history),
                 Err(crate::raft::storage::LogError::NotFound)
             )
+            || !self.inner.warm_tracker.is_drained(history)
         {
             return Err(ExecutionError::Busy);
         }
-        self.inner.admission.release_reclaimed_group(history)
+        self.inner.admission.release_reclaimed_group(history)?;
+        self.inner.warm_tracker.release_reclaimed(history);
+        Ok(())
     }
 
     pub(crate) fn release_reclaimed_source(
@@ -730,7 +787,12 @@ impl CellGroupSqlPool {
         let history = proof
             .reclaimed_history(log)
             .map_err(crate::raft::execution::storage)?;
-        self.inner.admission.release_reclaimed_group(history)
+        if !self.inner.warm_tracker.is_drained(history) {
+            return Err(ExecutionError::Busy);
+        }
+        self.inner.admission.release_reclaimed_group(history)?;
+        self.inner.warm_tracker.release_reclaimed(history);
+        Ok(())
     }
 
     pub(crate) fn writer_progress(&self) -> tokio::sync::watch::Receiver<()> {
@@ -1220,17 +1282,12 @@ impl CellGroupSqlPool {
             worker::Callback::Verification(_) | worker::Callback::ReceiptSettlement(_) => 0,
             worker::Callback::Registered { input, .. } => input.len(),
         };
-        let queued = input_bytes
-            .checked_add(limits.max_result_bytes)
-            .and_then(|n| n.checked_add(4096))
+        // Admit with a small initial byte reservation and grow incrementally
+        // once actual SQLite/LTX capture size is known. Disk/workspace
+        // reservation is separately enforced by the chosen image owner.
+        let bytes = initial_stage_bytes(limits, input_bytes)
             .ok_or_else(|| self.stage_failure(overloaded(), true))?;
-        let full = limits
-            .envelope
-            .max_payload_bytes
-            .checked_mul(4)
-            .and_then(|n| n.checked_add(queued))
-            .ok_or_else(|| self.stage_failure(overloaded(), true))?;
-        // Only a public, single-stage invocation can defer capture credit.
+        // Only a public, single-stage invocation can be shed before opening.
         // RPC continuations and maintenance keep their joined reservations.
         let incremental = matches!(
             mode,
@@ -1238,11 +1295,6 @@ impl CellGroupSqlPool {
         ) && matches!(&callback, worker::Callback::Registered {
                 admission: CommandAdmission::Public, commits: None, class, ..
             } if !class.is_cell_rpc(&attempt.request.operation));
-        if full > self.inner.admission.limits().group_bytes {
-            return Err(self.stage_failure(overloaded(), true));
-        }
-        let growth = incremental.then_some(admission::CaptureCharge { queued, full });
-        let bytes = if incremental { queued } else { full };
         let cell = authority.cell().version.history.clone();
         let group = authority.route().history;
         let (lease, bytes) = if let (
@@ -1312,14 +1364,14 @@ impl CellGroupSqlPool {
         } else {
             self.inner
                 .admission
-                .reserve_retry(&cell, group, bytes, full, credit)
+                .reserve_retry(&cell, group, bytes, credit)
                 .map_err(|failure| self.stage_reservation_failure(failure))?
         };
         Ok((
             cell,
             worker::Action::Stage(Box::new(worker::Stage {
                 forecast,
-                growth,
+                incremental,
                 options,
                 authority,
                 attempt,
@@ -1397,12 +1449,7 @@ impl CellGroupSqlPool {
         let bytes = if authority.state().record().is_some() {
             4096
         } else {
-            limits
-                .envelope
-                .max_payload_bytes
-                .checked_mul(4)
-                .and_then(|n| n.checked_add(4096))
-                .ok_or_else(overloaded)?
+            initial_stage_bytes(limits, 0).ok_or_else(overloaded)?
         };
         let cell = authority.state().cell().clone();
         let (lease, bytes) =

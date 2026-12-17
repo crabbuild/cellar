@@ -123,6 +123,7 @@ impl NodeExtentStore {
     /// set. Validate every selected root before changing any retention flags.
     pub fn retain_only(&self, references: &[ExtentRootReference]) -> Result<(), StoreError> {
         let operation = self.begin()?;
+        self.inner.state()?.reconciling = true;
         let result = (|| {
             if references.len() > self.inner.limits.max_roots {
                 return Err(StoreError::Limit);
@@ -140,6 +141,9 @@ impl NodeExtentStore {
             state.reclaim_scan_needed = true;
             Ok(())
         })();
+        if let Ok(mut state) = self.inner.state() {
+            state.reconciling = false;
+        }
         operation.finish()?;
         result
     }
@@ -147,25 +151,45 @@ impl NodeExtentStore {
     /// A live preview pin proves this root cannot be reclaimed. A transient
     /// root with no retained reference already satisfies retirement. Observe
     /// that fact under the metadata lock without queuing behind archive I/O.
-    /// A real retention change still joins the normal inventory operation.
+    /// On serialized stores, a live pin also cannot be reclaimed concurrently,
+    /// so clearing its `retained` flag waits only for reconciliation or
+    /// same-root staging rather than blocking behind GC.
     pub fn retire_preview(&self, image: &SealedImageRoot) -> Result<(), StoreError> {
         if !self.owns_image(image) {
             return Err(StoreError::Integrity);
         }
         let reference = image.reference();
         {
-            let state = self.inner.state()?;
+            let mut state = self.inner.state()?;
+            if self.inner.serialized {
+                while state.reconciling || state.inflight_roots.contains(&reference.root) {
+                    if state.quarantined {
+                        return Err(StoreError::Quarantined);
+                    }
+                    state = self
+                        .inner
+                        .idle
+                        .wait(state)
+                        .map_err(|_| StoreError::Quarantined)?;
+                }
+            }
             if state.quarantined {
                 return Err(StoreError::Quarantined);
             }
             let entry = state
                 .roots
-                .get(&reference.root)
+                .get_mut(&reference.root)
                 .ok_or(StoreError::Missing)?;
-            if entry.bytes != u64::from(reference.length) {
+            if entry.bytes != u64::from(reference.length)
+                || !Arc::ptr_eq(&entry.token, &image.view()._token)
+            {
                 return Err(StoreError::Integrity);
             }
             if !entry.retained {
+                return Ok(());
+            }
+            if self.inner.serialized {
+                entry.retained = false;
                 return Ok(());
             }
         }
@@ -173,9 +197,19 @@ impl NodeExtentStore {
     }
 
     pub fn retire_root(&self, reference: ExtentRootReference) -> Result<(), StoreError> {
-        let operation = self.begin()?;
+        let operation = self.begin_publication()?;
         let result = (|| {
             let mut state = self.inner.state()?;
+            while state.inflight_roots.contains(&reference.root) {
+                if state.quarantined {
+                    return Err(StoreError::Quarantined);
+                }
+                state = self
+                    .inner
+                    .idle
+                    .wait(state)
+                    .map_err(|_| StoreError::Quarantined)?;
+            }
             let entry = state
                 .roots
                 .get_mut(&reference.root)
@@ -308,24 +342,32 @@ impl NodeExtentStore {
         if roots.len() == limit {
             return Ok(roots.len());
         }
-        let references = {
-            let state = self.inner.state()?;
-            let mut references = Vec::with_capacity(state.roots.len());
-            for (root, entry) in &state.roots {
-                let reference = ExtentRootReference::new(*root, entry.bytes as u32)?;
-                references.push((reference, entry.data.clone()));
-            }
-            references
-        };
         let mut live = BTreeSet::new();
-        for (reference, cached) in references {
+        let cold = {
+            let state = self.inner.state()?;
+            let mut cold = Vec::new();
+            for (root, entry) in &state.roots {
+                match &entry.data {
+                    Some(data) => {
+                        for id in &data.objects {
+                            if state.objects.contains_key(id) {
+                                live.insert(*id);
+                            }
+                        }
+                        if live.len() > self.inner.limits.max_root_extents {
+                            return Err(StoreError::Limit);
+                        }
+                    }
+                    None => cold.push(ExtentRootReference::new(*root, entry.bytes as u32)?),
+                }
+            }
+            cold
+        };
+        for reference in cold {
             // The exact immutable root authenticates its dependency set. A
             // mark only prevents deletion and never grants a persistence seal.
             // Read cold manifests one at a time without populating the cache.
-            let data = match cached {
-                Some(data) => data,
-                None => self.read_root_file(reference)?,
-            };
+            let data = self.read_root_file(reference)?;
             // The physical operation excludes imports/publication throughout
             // this scan. Missing receive dependencies cannot be deleted here;
             // filter them before allocating marks, rather than charging the sum

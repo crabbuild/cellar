@@ -98,11 +98,7 @@ impl PackBarriers {
             (std::mem::take(&mut owed.packs), owed.generation)
         };
         let synced = (|| {
-            for (_, file) in &mut packs {
-                if let Some(file) = file {
-                    file.sync_all()?;
-                }
-            }
+            sync_owed_packs(&mut packs)?;
             if !packs.is_empty() {
                 self.filesystem.sync_all(&self.directory)?;
             }
@@ -119,6 +115,58 @@ impl PackBarriers {
         self.settled.fetch_max(through, Ordering::AcqRel);
         Ok(())
     }
+}
+
+const MAX_PARALLEL_SYNC_WORKERS: usize = 16;
+
+fn sync_owed_packs(packs: &mut [(Arc<Pack>, Option<HostFile>)]) -> std::io::Result<()> {
+    let mut handles: Vec<&mut HostFile> = packs
+        .iter_mut()
+        .filter_map(|(_, file)| file.as_mut())
+        .collect();
+    if handles.len() < 2 {
+        for file in handles {
+            file.sync_all()?;
+        }
+        return Ok(());
+    }
+    let workers = handles.len().min(MAX_PARALLEL_SYNC_WORKERS);
+    let chunk_size = handles.len().div_ceil(workers);
+    let failed = AtomicBool::new(false);
+    let first_error: Mutex<Option<std::io::Error>> = Mutex::new(None);
+    let run_chunk = |chunk: &mut [&mut HostFile]| {
+        for file in chunk {
+            if failed.load(Ordering::Acquire) {
+                break;
+            }
+            if let Err(error) = file.sync_all() {
+                failed.store(true, Ordering::Release);
+                if let Ok(mut slot) = first_error.lock() {
+                    if slot.is_none() {
+                        *slot = Some(error);
+                    }
+                }
+                break;
+            }
+        }
+    };
+    let mut chunks = handles.chunks_mut(chunk_size);
+    let first = chunks.next();
+    std::thread::scope(|scope| {
+        for chunk in chunks {
+            scope.spawn(move || run_chunk(chunk));
+        }
+        if let Some(chunk) = first {
+            run_chunk(chunk);
+        }
+    });
+    if let Some(error) = first_error
+        .into_inner()
+        .unwrap_or_else(|error| error.into_inner())
+    {
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// The owed pack syncs of one page store at an observed generation.

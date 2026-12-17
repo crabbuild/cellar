@@ -230,10 +230,14 @@ impl CellGroupApplier {
                 ExecutionError::Invalid("poisoned group applier")
             }
         })?;
+        let image_bound =
+            owner
+                .images
+                .entry_memory_bound(&work.entry, work.base.marker().route(), owner.limits);
         work.base
             .reserved_bytes()
             .checked_add(work.entry.data.len())
-            .and_then(|n| n.checked_add(owner.images.memory_bound()))
+            .and_then(|n| n.checked_add(image_bound))
             .and_then(|n| n.checked_add(super::page_store::DIRECTORY_BATCH_BYTES))
             .and_then(|n| {
                 n.checked_add(if owner.collect_pages {

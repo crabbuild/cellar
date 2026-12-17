@@ -239,6 +239,9 @@ impl Suspended {
         ))?;
         let executor = self.executor.as_mut().ok_or_else(unavailable)?;
         let (captured, grant) = executor.stage_rpc_checkpoint(&mut self.turn)?;
+        let needed = capture_growth_bytes(captured.encoded_bytes_len(), self.retention.max_result)
+            .ok_or_else(overloaded)?;
+        Bytes::grow_at_least(&mut self.retention.bytes, needed)?;
         let fence = executor.rpc_activation_fence();
         tracing::debug!(target: "cellar::raft::checkpoint", phase = "captured",
             history = ?self.cell, at_ms = ?domain.mono_ms().ok());
@@ -820,17 +823,36 @@ impl Cells {
                 };
                 match staged {
                     Ok(captured) => {
-                        self.preparing.push_back(Preparing {
-                            task: Preparation::new(captured, domain.clone(), rpc.mode),
-                            executor,
-                            cell: rpc.cell,
-                            mode: rpc.mode,
-                            reply: rpc.reply.take().expect("owned RPC reply"),
-                            retention: rpc.retention,
-                            activation: rpc.activation,
-                            waker: Waker::from(rpc.ready),
-                        });
-                        return true;
+                        let needed = capture_growth_bytes(
+                            captured.encoded_bytes_len(),
+                            rpc.retention.max_result,
+                        )
+                        .ok_or_else(overloaded);
+                        if let Err(error) =
+                            needed.and_then(|n| Bytes::grow_at_least(&mut rpc.retention.bytes, n))
+                        {
+                            rolled_back = !checkpointed;
+                            self.publish_stage(
+                                rpc.cell,
+                                executor,
+                                Err(error),
+                                rpc.retention,
+                                rpc.activation,
+                                now,
+                            )
+                        } else {
+                            self.preparing.push_back(Preparing {
+                                task: Preparation::new(captured, domain.clone(), rpc.mode),
+                                executor,
+                                cell: rpc.cell,
+                                mode: rpc.mode,
+                                reply: rpc.reply.take().expect("owned RPC reply"),
+                                retention: rpc.retention,
+                                activation: rpc.activation,
+                                waker: Waker::from(rpc.ready),
+                            });
+                            return true;
+                        }
                     }
                     Err(error) => {
                         rolled_back = !checkpointed;
@@ -893,29 +915,6 @@ impl Cells {
         let Ok(now) = domain.mono_ms() else {
             return Ok(false);
         };
-        if let Some(cleanup) = &mut self.evicting {
-            let waker = Waker::from(Arc::new(crate::raft::host_sql::ApplyWake(
-                self.wake.clone(),
-            )));
-            if let Poll::Ready(done) = cleanup.poll(&mut Context::from_waker(&waker)) {
-                self.evicting = None;
-                done?;
-            }
-        }
-        if self.evicting.is_none()
-            && self
-                .warm
-                .as_ref()
-                .is_some_and(|writer| writer.expired(now) || retire_parked.load(Ordering::Acquire))
-        {
-            if let Some(writer) = self.warm.take() {
-                self.evicting = Some(CleanupTask::observed(
-                    writer.release(),
-                    domain,
-                    performance.clone(),
-                ));
-            }
-        }
         // A newly opened callback cannot monopolize continuation progress.
         // Finish the bounded existing pass as well before serving queued work.
         let opened = self.poll_opening(domain, stopped, now)?;
@@ -923,6 +922,9 @@ impl Cells {
             return Ok(true);
         }
         let _ = self.activations.prune(now);
+        if self.poll_warm_writers(domain, retire_parked, now)? {
+            return Ok(true);
+        }
         for _ in 0..self.suspended.len() {
             let Some(mut rpc) = self.suspended.pop_front() else {
                 break;

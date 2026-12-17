@@ -92,61 +92,75 @@ impl Cells {
         };
         let result = match captured {
             Ok(CellStageCapture::Captured(mut input)) => {
-                let cleanup = if disposable {
-                    use crate::raft::performance::Operation;
-                    let (slot, cleanup) = try_detach(&self.detached, || {
-                        executor.release_captured_workspace(&mut input)
-                    })
-                    .unzip();
-                    if slot.is_some()
-                        || (matches!(options, CellSqlOptions::Extents(_))
-                            && !self.reuse_cell_writers)
-                    {
-                        let operation = if slot.is_some() {
-                            Operation::SqlCapturedDetached
-                        } else {
-                            Operation::SqlCapturedRetention
-                        };
-                        retention.captured = Some(CapturedWorkspace {
-                            _slot: slot,
-                            elapsed: self.performance.timer(operation),
-                        });
-                    }
-                    cleanup.map(|work| {
-                        let timer = self.performance.timer(Operation::SqlCapturedCleanup);
-                        (
-                            super::cleanup_task::CleanupTask::observed(
-                                work,
-                                domain,
-                                self.performance.clone(),
-                            ),
-                            timer,
-                        )
-                    })
+                // Charge the observed capture before preparation allocates
+                // preview or proposal buffers. A refusal returns before entry.
+                let growth_timer = self
+                    .performance
+                    .timer(crate::raft::performance::Operation::SqlCaptureGrowth);
+                let grown = capture_growth_bytes(input.encoded_bytes_len(), max_result)
+                    .ok_or_else(overloaded)
+                    .and_then(|n| Bytes::grow_at_least(&mut retention.bytes, n));
+                growth_timer.finish(grown.is_ok());
+                if let Err(error) = grown {
+                    self.publish_stage(cell, executor, Err(error), retention, None, now)
                 } else {
-                    None
-                };
-                if maintenance {
-                    // Without the hold, a parked invocation only loses its
-                    // instance and resumes as Unavailable.
-                    let _ = self
-                        .activations
-                        .hold_for_maintenance(&cell, &executor.rpc_activation_fence());
+                    // A writer that settlement can park keeps its workspace
+                    // for warm reuse. Otherwise release the scratch early.
+                    let release =
+                        disposable && !(self.warm_writers.enabled() && executor.may_park_warm());
+                    let cleanup = if release {
+                        use crate::raft::performance::Operation;
+                        let (slot, cleanup) = try_detach(&self.detached, || {
+                            executor.release_captured_workspace(&mut input)
+                        })
+                        .unzip();
+                        if slot.is_some() || matches!(options, CellSqlOptions::Extents(_)) {
+                            let operation = if slot.is_some() {
+                                Operation::SqlCapturedDetached
+                            } else {
+                                Operation::SqlCapturedRetention
+                            };
+                            retention.captured = Some(CapturedWorkspace {
+                                _slot: slot,
+                                elapsed: self.performance.timer(operation),
+                            });
+                        }
+                        cleanup.map(|work| {
+                            let timer = self.performance.timer(Operation::SqlCapturedCleanup);
+                            (
+                                super::cleanup_task::CleanupTask::observed(
+                                    work,
+                                    domain,
+                                    self.performance.clone(),
+                                ),
+                                timer,
+                            )
+                        })
+                    } else {
+                        None
+                    };
+                    if maintenance {
+                        // Without the hold, a parked invocation only loses its
+                        // instance and resumes as Unavailable.
+                        let _ = self
+                            .activations
+                            .hold_for_maintenance(&cell, &executor.rpc_activation_fence());
+                    }
+                    let mode = mode.entered();
+                    self.preparing.push_back(Preparing {
+                        task: Preparation::new(*input, domain.clone(), mode).with_cleanup(cleanup),
+                        executor,
+                        cell,
+                        mode,
+                        reply,
+                        retention,
+                        activation: None,
+                        waker: std::task::Waker::from(Arc::new(crate::raft::host_sql::ApplyWake(
+                            self.wake.clone(),
+                        ))),
+                    });
+                    return true;
                 }
-                let mode = mode.entered();
-                self.preparing.push_back(Preparing {
-                    task: Preparation::new(*input, domain.clone(), mode).with_cleanup(cleanup),
-                    executor,
-                    cell,
-                    mode,
-                    reply,
-                    retention,
-                    activation: None,
-                    waker: std::task::Waker::from(Arc::new(crate::raft::host_sql::ApplyWake(
-                        self.wake.clone(),
-                    ))),
-                });
-                return true;
             }
             captured => {
                 let outcome = captured.map(|capture| match capture {

@@ -272,15 +272,14 @@ pub(crate) fn verify_file(file: &mut HostFile, id: ExtentId) -> Result<Arc<Verif
     }
     let mut hash = id.stream_hasher();
     let mut blocks = Vec::with_capacity((id.length() as usize).div_ceil(VerifiedBlocks::width(id)));
+    let mut scratch = [0u8; BUFFER_BYTES];
     let mut offset = 0;
     while offset < u64::from(id.length()) {
         let length = (u64::from(id.length()) - offset).min(BUFFER_BYTES as u64) as usize;
-        let bytes = file.read_exact_at(offset, length)?;
-        if bytes.len() != length {
-            return Err(std::io::ErrorKind::UnexpectedEof.into());
-        }
-        hash.update(&bytes);
-        VerifiedBlocks::record(id, &mut blocks, &bytes);
+        let bytes = &mut scratch[..length];
+        file.read_exact_into_at(offset, bytes)?;
+        hash.update(&*bytes);
+        VerifiedBlocks::record(id, &mut blocks, bytes);
         offset += length as u64;
     }
     if <[u8; 32]>::from(hash.finalize()) != id.bytes() {

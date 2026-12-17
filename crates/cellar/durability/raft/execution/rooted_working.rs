@@ -19,8 +19,9 @@ use cellar_ltx::{
 };
 use std::sync::Arc;
 
-pub(super) const WAL_BYTES: u64 = 512 * 1024 * 1024;
+pub(super) const WAL_BYTES: u64 = 128 * 1024 * 1024;
 const RECYCLE_WAL_BYTES: u64 = WAL_BYTES / 2;
+const MAX_WARM_REUSES: u32 = 256;
 
 pub(super) struct RootWorking {
     pub database: CommandDatabase,
@@ -30,6 +31,7 @@ pub(super) struct RootWorking {
     initial: RootState,
     frozen: Option<RootState>,
     history: [u8; 32],
+    reuses: u32,
 }
 
 impl RootWorking {
@@ -132,6 +134,7 @@ impl RootWorking {
             initial,
             frozen: None,
             history,
+            reuses: 0,
         })
     }
 
@@ -143,12 +146,23 @@ impl RootWorking {
         self.matches_pin(options, &base.image())
     }
 
-    pub(super) fn matches_pin(
+    pub fn matches_pin(
         &self,
         options: &Options,
         base: &cellar_ltx::internal::SealedImageRoot,
     ) -> bool {
         self.frozen == Some(RootState::of(base))
+            && self.reuses < MAX_WARM_REUSES
+            && options
+                .host
+                .metadata(&self.capture.wal_path())
+                .is_ok_and(|metadata| metadata.len <= RECYCLE_WAL_BYTES)
+    }
+
+    pub fn is_reusable(&self, options: &Options) -> bool {
+        self.frozen.is_some()
+            && self.reuses < MAX_WARM_REUSES
+            && self.database.quiescent().is_some()
             && options
                 .host
                 .metadata(&self.capture.wal_path())
@@ -245,6 +259,7 @@ impl RootWorking {
             geometry: observed.manifest().geometry(),
         });
         self.observation = Some(observed);
+        self.reuses = self.reuses.saturating_add(1);
         Ok(crate::raft::working::CapturedUpdate {
             base: before.image,
             result,

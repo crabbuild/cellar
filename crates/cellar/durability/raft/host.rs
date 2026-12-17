@@ -124,6 +124,9 @@ pub struct RaftHostOptions {
     pub max_groups: usize,
     pub blocking_workers: usize,
     pub worker_queue: usize,
+    /// Bounded node-wide LRU pool of warm, quiescent per-cell SQLite writers
+    /// retained across committed mutations (0 disables warm writer reuse).
+    pub warm_writers: usize,
     /// Node-wide physical SDK query-reader reservations (1..=16). Each remains
     /// owned until its callback and immutable connection exit, even if cancelled.
     pub max_query_pins: usize,
@@ -166,6 +169,7 @@ impl Default for RaftHostOptions {
             max_groups: 128,
             blocking_workers: 2,
             worker_queue: 32,
+            warm_writers: 64,
             max_query_pins: 16,
             max_requests: 128,
             max_control_requests: 16,
@@ -323,6 +327,7 @@ impl RaftHostOptions {
                 && self.max_groups <= 4096
                 && (1..=16).contains(&self.blocking_workers)
                 && (1..=256).contains(&self.worker_queue)
+                && self.warm_writers <= 1024
                 && (1..=16).contains(&self.max_query_pins)
                 && (1..=4096).contains(&self.max_requests)
                 && (1..=256).contains(&self.max_control_requests)

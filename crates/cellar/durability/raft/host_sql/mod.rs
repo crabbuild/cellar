@@ -367,14 +367,14 @@ pub(crate) struct Worker {
 }
 
 impl Pool {
-    pub fn start(
+    pub(in crate::raft::host_sql) fn start(
         domain: crate::asyncrt::DomainToken,
         count: usize,
         queue: usize,
         max_cells: usize,
         performance: Arc<Performance>,
-        reuse_cell_writers: bool,
         root_apply_limits: Option<cellar_ltx::apply::ApplyLimits>,
+        warm_tracker: Arc<cell_groups::WarmWriterTracker>,
     ) -> Result<Self, ExecutionError> {
         let stopped = Arc::new(AtomicBool::new(false));
         let retire_parked = Arc::new(AtomicBool::new(false));
@@ -392,7 +392,7 @@ impl Pool {
             running: running.clone(),
             per_worker_capacity: queue,
         };
-        for _ in 0..count {
+        for worker_index in 0..count {
             let capacity = queue
                 .checked_add(1)
                 .ok_or(ExecutionError::Invalid("SQL queue capacity"))?;
@@ -403,6 +403,8 @@ impl Pool {
             let retire_parked = retire_parked.clone();
             let running = running.clone();
             let activations = pool.activations.clone();
+            let worker_warm_capacity = warm_tracker.worker_capacity(worker_index);
+            let worker_warm_tracker = warm_tracker.clone();
             let wake = Arc::new(WorkerWake(OnceLock::new()));
             let worker_wake = wake.clone();
             let task = domain
@@ -420,8 +422,9 @@ impl Pool {
                         activations,
                         worker_wake,
                         performance.clone(),
-                        reuse_cell_writers,
                         root_apply_limits,
+                        worker_warm_capacity,
+                        worker_warm_tracker,
                     );
                     // Drop apply owners before cells/connections on unwinding.
                     let mut applying = cell_groups::ApplyTasks::new(apply_waker, max_cells);

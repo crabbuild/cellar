@@ -120,6 +120,42 @@ impl CellGroupApplyImages {
         limits.max_total_decoded_bytes as usize + EXTENT_BYTES as usize
     }
 
+    /// Charge the apply decode workspace from the entry's declared LTX decoded
+    /// bytes rather than the 64 MiB worst-case ceiling. LTX application still
+    /// verifies every segment's actual decoded size against `ApplyLimits`.
+    pub(crate) fn entry_memory_bound(
+        &self,
+        entry: &raft::prelude::Entry,
+        route: &cellar_logic::cell_group::GroupRoute,
+        entry_limits: crate::application::consensus::group_protocol::GroupEntryLimits,
+    ) -> usize {
+        use crate::application::consensus::group_protocol::{CellGroupEntry, GroupCommand};
+        if entry.get_entry_type() != raft::prelude::EntryType::EntryNormal || entry.data.is_empty()
+        {
+            return 0;
+        }
+        let max_bound = self.memory_bound();
+        let Ok(decoded) = CellGroupEntry::decode(&entry.data, route, entry_limits) else {
+            return max_bound;
+        };
+        let files = match &decoded.command {
+            GroupCommand::Mutation(mutation) => mutation.files.as_slice(),
+            GroupCommand::Enroll { files, .. } if !files.is_empty() => files.as_slice(),
+            _ => return 0,
+        };
+        let decoded_bytes = files
+            .iter()
+            .try_fold(0u64, |acc, file| acc.checked_add(file.decoded_bytes))
+            .and_then(|bytes| usize::try_from(bytes).ok());
+        match decoded_bytes {
+            Some(bytes) => bytes
+                .max(1024 * 1024)
+                .saturating_add(EXTENT_BYTES as usize)
+                .min(max_bound),
+            None => max_bound,
+        }
+    }
+
     pub(crate) fn validate(&self) -> Result<(), ExecutionError> {
         match self {
             Self::Materialized { images, .. } => images.apply_limits().validate().map_err(storage),
@@ -334,21 +370,29 @@ impl CellGroupApplyImages {
                             // inventory. The original input proof supplies the exact
                             // delta relation, never current serving/commit authority.
                             let manifest = pin.manifest().clone();
-                            let buffer = &mut vec![0; EXTENT_BYTES as usize];
+                            let mut buffer = images.acquire_buffer();
                             if deferred {
-                                images.recheck_image_root(manifest, buffer)
+                                images.recheck_image_root(manifest, &mut buffer)
                             } else {
-                                images.seal_image_root(manifest, buffer)
+                                images.seal_image_root(manifest, &mut buffer)
                             }
                             .map_err(storage)?
                         } else {
-                            let buffer = &mut vec![0; EXTENT_BYTES as usize];
+                            let mut buffer = images.acquire_buffer();
                             if deferred {
                                 images.prepare_deferred_transient_image_root(
-                                    base, &update, limits, buffer,
+                                    base,
+                                    &update,
+                                    limits,
+                                    &mut buffer,
                                 )
                             } else {
-                                images.prepare_transient_image_root(base, &update, limits, buffer)
+                                images.prepare_transient_image_root(
+                                    base,
+                                    &update,
+                                    limits,
+                                    &mut buffer,
+                                )
                             }
                             .map_err(storage)?
                             .image

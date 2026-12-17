@@ -2386,3 +2386,8 @@ async fn locally_durable_uncommitted_successor_is_not_prefetched() -> Result<()>
 async fn rooted_locally_durable_uncommitted_successor_is_not_prefetched() -> Result<()> {
     Box::pin(runtime_fixture::uncommitted_prefetch(true)).await
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn rooted_warm_writer_reuses_workspace_and_drains_on_retirement() -> Result<()> {
+    Box::pin(runtime_fixture::warm_writer_reuse()).await
+}

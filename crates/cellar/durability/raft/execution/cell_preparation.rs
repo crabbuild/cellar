@@ -113,6 +113,10 @@ impl CellPrivatePreparation {
         })
     }
 
+    pub(crate) fn encoded_bytes_len(&self) -> usize {
+        self.bytes.len()
+    }
+
     pub(super) fn stamp(&self) -> &Arc<()> {
         &self.stamp
     }
@@ -249,8 +253,7 @@ impl CellPrivateExecutor {
         &mut self,
         input: &mut CellPrivatePreparation,
     ) -> Option<CellPrivateCleanup> {
-        if self.reusable
-            || self.pending.is_some()
+        if self.pending.is_some()
             || input.rpc_step.is_some()
             || input.receipt_settlement.is_some()
             || !matches!(&self.preparing, Some(PreparationOwner::Local(stamp))
@@ -264,7 +267,7 @@ impl CellPrivateExecutor {
         self.options.images.detach_workspace();
         input.options.images.detach_workspace();
         Some(CellPrivateCleanup {
-            options,
+            options: Some(options),
             lock: self.lock.take(),
             closed: working.close_cell_writer().map_err(storage),
             discard: true,

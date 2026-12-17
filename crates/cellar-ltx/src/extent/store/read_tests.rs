@@ -66,6 +66,7 @@ fn a_cached_descriptor_pins_its_root_after_every_source_view_is_gone() {
 }
 
 #[test]
+#[allow(clippy::disallowed_methods)] // The test corrupts the stored object directly.
 fn unaligned_read_checks_every_page_including_the_partial_tail() {
     use std::io::{Seek, SeekFrom, Write};
 

@@ -26,29 +26,6 @@ enum Settlement {
 }
 
 impl Settlement {
-    // Dispatch normally settles by observing a reconciled receipt. A later
-    // receipt may prove completion but cannot validate this frozen writer.
-    fn writer_fence(&self, executor: &CellPrivateExecutor) -> Option<CellActivationFence> {
-        let fence = match self {
-            Self::Finished {
-                receipt,
-                fence,
-                maintenance: false,
-                ..
-            } if executor.can_park(&receipt.version) => (**fence).clone(),
-            Self::Reconciled {
-                resolution: CellReconciliation::Committed(receipt),
-                expected: Some(expected),
-                started,
-                maintenance: false,
-            } if expected == &receipt.version && executor.can_park(expected) => {
-                started.advanced(expected)?
-            }
-            _ => return None,
-        };
-        fence.current().then_some(fence)
-    }
-
     fn action(&self) -> &'static str {
         match self {
             Self::Finished { .. } => "finish",
@@ -182,35 +159,9 @@ impl From<WorkerReservation> for Reservation {
     }
 }
 
-enum Release {
-    Close(Box<crate::raft::execution::CellPrivateCleanup>),
-    Retire(Box<CellPrivateRetirement>),
-}
-
-impl super::super::cleanup_task::CleanupWork for Release {
-    type Output = ();
-
-    fn finish(self) -> Result<(), ExecutionError> {
-        self.finish_observed(None)
-    }
-
-    fn finish_observed(
-        self,
-        performance: Option<&std::sync::Arc<crate::raft::performance::Registry>>,
-    ) -> Result<(), ExecutionError> {
-        match self {
-            Self::Close(work) => work.finish_observed(performance),
-            Self::Retire(work) => work.finish_observed(performance),
-        }
-    }
-}
-
-type IdleWriter = Option<Box<crate::raft::execution::WarmCellWriter>>;
-
 pub(super) struct Retiring {
     // Join also on unwinding, before activation, lease, bytes or lane drop.
-    task: CleanupTask<Release>,
-    candidate: IdleWriter,
+    task: CleanupTask,
     cleanup_timer: crate::raft::performance::Timer,
     pub(super) cell: CellHistory,
     prepared: CellSqlPrepared,
@@ -229,12 +180,11 @@ impl Retiring {
         mut self,
         cache: &RpcCache,
         cleaned: Result<(), ExecutionError>,
-        idle: Option<&mut IdleWriter>,
         closure: rpc::Closure,
     ) -> Result<(), ExecutionError> {
         let action = self.settlement.action();
         self.cleanup_timer.finish(cleaned.is_ok());
-        let mut result = match cleaned {
+        let result = match cleaned {
             Ok(()) => self.settlement.complete(
                 self.cell,
                 self.prepared,
@@ -251,15 +201,6 @@ impl Retiring {
                 Err(error)
             }
         };
-        if let Some(candidate) = self.candidate {
-            if let Some(slot) =
-                idle.filter(|slot| slot.is_none() && result.is_ok() && !self.reply.is_closed())
-            {
-                *slot = Some(candidate);
-            } else if let Err(error) = candidate.close() {
-                result = Err(error);
-            }
-        }
         if let Err(error) = &result {
             tracing::trace!(target: "cellar::raft::sql_publish", action, ?error,
                 "private publication cleanup failed");
@@ -289,14 +230,21 @@ impl Retiring {
         closure: rpc::Closure,
     ) -> Result<(), ExecutionError> {
         let result = self.task.join(&self.waker);
-        self.finish(cache, result, None, closure)
+        self.finish(cache, result, closure)
     }
 }
 
 enum Prepared {
     Pending,
     Retained,
-    Cleanup(Box<(Pending, Settlement, CellPrivateRetirement)>),
+    Cleanup(
+        Box<(
+            Pending,
+            Settlement,
+            CellPrivateRetirement,
+            Option<GroupHistory>,
+        )>,
+    ),
 }
 
 pub(super) struct Completion {
@@ -319,12 +267,14 @@ impl Cells {
             .pending
             .get_mut(cell)
             .ok_or(ExecutionError::Uncertain)?;
-        let (settlement, retirement) = match action {
+        let (settlement, retirement, park_group) = match action {
             Action::Finish(authority) => {
+                let group = authority.route().history;
                 let fence = Box::new(authority.activation_fence());
                 let executor = pending.producer.command()?;
                 let started = Box::new(executor.rpc_activation_fence());
                 let maintenance = executor.pending_binding_maintenance();
+                let park = (!maintenance && fence.current()).then_some(group);
                 let (receipt, retirement) = executor.finish_for_cleanup(*authority)?;
                 (
                     Settlement::Finished {
@@ -334,6 +284,7 @@ impl Cells {
                         maintenance,
                     },
                     retirement,
+                    park,
                 )
             }
             Action::FinishReceiptSettlement(authority) => {
@@ -344,6 +295,7 @@ impl Cells {
                 (
                     Settlement::Binding(ReceiptSettlementReconciliation::Observed(Box::new(proof))),
                     retirement,
+                    None,
                 )
             }
             Action::ReconcileReceiptSettlement(proposal, authority) => {
@@ -359,9 +311,10 @@ impl Cells {
                     }
                     Err(error) => return Err(error),
                 };
-                (Settlement::Binding(resolution), retirement)
+                (Settlement::Binding(resolution), retirement, None)
             }
             Action::Reconcile(proposal, authority) => {
+                let group = authority.route().history;
                 let expected = pending.producer.command()?.prepared_final_version();
                 let started = Box::new(pending.producer.command()?.rpc_activation_fence());
                 let maintenance = pending.producer.command()?.pending_binding_maintenance();
@@ -377,6 +330,18 @@ impl Cells {
                     }
                     Err(error) => return Err(error),
                 };
+                let park = match &resolution {
+                    CellReconciliation::Committed(receipt)
+                        if !maintenance
+                            && expected.as_ref() == Some(&receipt.version)
+                            && started
+                                .advanced(&receipt.version)
+                                .is_some_and(|fence| fence.current()) =>
+                    {
+                        Some(group)
+                    }
+                    _ => None,
+                };
                 (
                     Settlement::Reconciled {
                         resolution,
@@ -385,6 +350,7 @@ impl Cells {
                         maintenance,
                     },
                     retirement,
+                    park,
                 )
             }
             _ => return Err(ExecutionError::Invalid("private cleanup dispatch")),
@@ -394,7 +360,7 @@ impl Cells {
             .remove(cell)
             .ok_or(ExecutionError::Invalid("cell producer changed"))?;
         Ok(Prepared::Cleanup(Box::new((
-            pending, settlement, retirement,
+            pending, settlement, retirement, park_group,
         ))))
     }
 
@@ -415,14 +381,14 @@ impl Cells {
             Ok(Prepared::Pending) => Ok(CellSqlOutcome::ReconciliationPending),
             Ok(Prepared::Retained) => Ok(CellSqlOutcome::ReconciliationRetained),
             Ok(Prepared::Cleanup(work)) => {
-                let (pending, settlement, retirement) = *work;
+                let (pending, settlement, retirement, park_group) = *work;
                 let Pending {
                     captured,
                     producer,
                     prepared,
+                    submitted,
                     _lease,
                     activation,
-                    submitted,
                 } = pending;
                 // Receipt/proposal resolution is complete. Physical cleanup has
                 // separate queue and I/O timers.
@@ -434,30 +400,31 @@ impl Cells {
                     .timer(crate::raft::performance::Operation::SqlWriterCleanup);
                 // The SQL owner keeps the connection. Only the retirement proof
                 // and physical reservation travel to the blocking task.
-                let mut candidate = None;
                 let cleanup = match producer {
                     Producer::Command(executor) => {
-                        let fence = if self.reuse_cell_writers
-                            && submitted
-                            && activation.is_none()
-                            && self.warm.is_none()
-                            && self.evicting.is_none()
-                            && !self.retiring.iter().any(|task| task.candidate.is_some())
-                        {
-                            settlement.writer_fence(&executor)
+                        if let Some(group) = park_group.filter(|_| {
+                            self.warm_writers.enabled() && submitted && activation.is_none()
+                        }) {
+                            match (*executor).try_park_warm(retirement) {
+                                Ok(crate::raft::execution::WarmPark::Parked(
+                                    warm,
+                                    retirement_cleanup,
+                                )) => {
+                                    if let Some(displaced) =
+                                        self.warm_writers.put(cell.clone(), group, *warm, at)
+                                    {
+                                        let (writer, pin) = displaced.into_parts();
+                                        self.evict_warm_writer(writer, pin, domain);
+                                    }
+                                    Ok(retirement_cleanup)
+                                }
+                                Ok(crate::raft::execution::WarmPark::Closed(cleanup)) => {
+                                    Ok(cleanup)
+                                }
+                                Err(error) => Err(error),
+                            }
                         } else {
-                            None
-                        };
-                        if let Some(fence) = fence {
-                            (*executor).park(fence, at).map(|writer| {
-                                candidate = Some(writer);
-                                Release::Retire(Box::new(retirement))
-                            })
-                        } else {
-                            (*executor)
-                                .close_writer(retirement)
-                                .map(Box::new)
-                                .map(Release::Close)
+                            (*executor).close_writer(retirement)
                         }
                     }
                     Producer::Enrollment(executor) => (*executor)
@@ -467,7 +434,6 @@ impl Cells {
                 match cleanup {
                     Ok(cleanup) => {
                         self.retiring.push_back(Retiring {
-                            candidate,
                             cleanup_timer,
                             task: CleanupTask::observed(cleanup, domain, self.performance.clone()),
                             cell,
@@ -525,12 +491,7 @@ impl Cells {
                 }
                 Poll::Ready(result) => result,
             };
-            let _ = frame.finish(
-                &self.activations,
-                result,
-                Some(&mut self.warm),
-                rpc::Closure::Graceful,
-            );
+            let _ = frame.finish(&self.activations, result, rpc::Closure::Graceful);
             return Ok(true);
         }
         Ok(false)
