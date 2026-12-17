@@ -718,6 +718,27 @@ impl Db {
         ltx_file_path(&self.meta_path.to_string_lossy(), level, min_txid, max_txid)
     }
 
+    /// Measure one staged L0 on the handle used for the read. The caller
+    /// must reserve the exact length before any payload is allocated.
+    pub fn read_l0_if(
+        &self,
+        txid: TXID,
+        reserve: impl FnOnce(u64) -> bool,
+    ) -> Result<Option<Vec<u8>>> {
+        let path = self.ltx_path(0, txid, txid);
+        let mut file = self.host.open(Path::new(&path))?;
+        let len = file.file_len()?;
+        if !reserve(len) {
+            return Ok(None);
+        }
+        let size = usize::try_from(len).map_err(|_| std::io::Error::other("L0 too large"))?;
+        let bytes = file.read_exact_at(0, size)?;
+        if bytes.len() != size || file.file_len()? != len {
+            return Err(std::io::Error::other("staged L0 changed during read").into());
+        }
+        Ok(Some(bytes))
+    }
+
     /// Reads one local LTX file through the host filesystem.
     pub fn read_ltx_file(&self, level: u32, min_txid: TXID, max_txid: TXID) -> Result<Vec<u8>> {
         let path = self.ltx_path(level, min_txid, max_txid);

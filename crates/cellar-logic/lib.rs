@@ -22,6 +22,8 @@ pub mod drain;
 pub mod durability;
 pub mod epoch_gc;
 pub mod event_stream;
+pub mod exposure;
+pub mod fleet_placement;
 pub mod format;
 pub mod gate;
 pub mod http;
