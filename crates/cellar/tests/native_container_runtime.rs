@@ -33,6 +33,8 @@ use tokio::sync::mpsc;
 
 /// Bytes the host writes for the job; the NUL and 0xff catch text-mode loss.
 const HOST_BYTES: &[u8] = b"cellar-in\x00\xff*";
+/// A longer replacement, so a stale size shows as well as stale content.
+const HOST_BYTES_2: &[u8] = b"cellar-in-2\x00\xfe*";
 const JOB_TEXT: &str = "cellar-out";
 const OUTPUT_LIMIT: usize = 1 << 20;
 const INSTANCE_TYPE: &str = "compute-2";
@@ -680,6 +682,23 @@ async fn exercise(config: &Config, host: &RuntimeManager, report: &mut Report) -
         }
     }
 
+    // gVisor's FAQ warns that, by default, the sandbox may not see files
+    // copied in: replace one the job has already read.
+    let path = format!("{WORK_DIR}/cellar-in.bin");
+    match async {
+        call(host, MAIN, "/write", &[("path", &path), ("version", "2")]).await?;
+        sh(host, MAIN, &format!("od -An -tx1 -v {path} | tr -d ' \\n'")).await
+    }
+    .await
+    {
+        Ok(read) => report.check(
+            "files_host_overwrite_to_job",
+            read.stdout == hex(HOST_BYTES_2),
+            json!({"path": path, "expected": hex(HOST_BYTES_2), "read": read.detail()}),
+        ),
+        Err(error) => report.failed("files_host_overwrite_to_job", error),
+    }
+
     let round_trip = format!("{WORK_DIR}/cellar-round-trip.bin");
     match async {
         call(host, MAIN, "/write", &[("path", &round_trip)]).await?;
@@ -814,6 +833,9 @@ async fn exercise(config: &Config, host: &RuntimeManager, report: &mut Report) -
             "Error": state["Error"],
         })
     }));
+    // A kill that ends the container removes its cgroup with it; the
+    // Engine's state then records the kill instead.
+    let killed = killed || state["OOMKilled"] == true;
     match exhausted {
         Ok(shell) => report.check(
             "memory_ceiling",
@@ -1000,8 +1022,12 @@ async fn route(context: &Context, path: &str, query: &HashMap<String, String>) -
         }
         "/write" => {
             let path = FilePath::new(param(query, "path")?)?;
+            let bytes = match query.get("version").map(String::as_str) {
+                Some("2") => HOST_BYTES_2,
+                _ => HOST_BYTES,
+            };
             container
-                .write_file(context, path, HOST_BYTES.to_vec(), 0o644)
+                .write_file(context, path, bytes.to_vec(), 0o644)
                 .await?;
             json!(true)
         }
