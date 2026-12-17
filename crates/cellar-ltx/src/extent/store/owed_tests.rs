@@ -1,6 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 use super::*;
+use crate::extent::store::inventory::object_name;
 use std::sync::mpsc::channel;
 use std::time::Duration;
 
