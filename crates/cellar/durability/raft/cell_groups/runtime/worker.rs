@@ -67,24 +67,6 @@ struct RootSettlement {
     append_wait: Option<Timer>,
 }
 
-#[derive(Clone, Copy)]
-enum Tick {
-    Immediate,
-    Contended(u64),
-}
-
-impl Tick {
-    fn automatic(now: u64, interval: u64, settling: bool) -> Self {
-        // Keep slower clocks on their existing first-idle-tick schedule.
-        // The default 100 ms clock checks the window at least ten times.
-        if settling && interval <= 100 {
-            Self::Contended(now)
-        } else {
-            Self::Immediate
-        }
-    }
-}
-
 struct Group {
     owner: Box<CellGroupOwner>,
     queued: bool,
@@ -100,7 +82,7 @@ struct Group {
     // One status per current peer, retaining node-wide hint item/byte admission.
     snapshot_hints: BTreeMap<u64, (bool, Permit)>,
     inbound: Arc<Budget>,
-    tick: Option<Tick>,
+    tick: bool,
     // Active read retries share one heartbeat per physical group/interval.
     read_heartbeat_at: u64,
     wake_due: bool,
@@ -240,7 +222,7 @@ impl Group {
         self.write = None;
         self.write_bytes = 0;
         self.root_settlement = None;
-        self.tick = None;
+        self.tick = false;
         self.wake_due = false;
         self.snapshot_hints.clear();
         self.read_collection_remaining = 0;
@@ -405,7 +387,7 @@ impl Worker {
 
     fn dispatch(&mut self, mut request: Request) {
         if matches!(request.command, Command::Tick) {
-            self.tick(Tick::Immediate);
+            self.tick();
             reply(request, Ok(Response::Unit));
             return;
         }
@@ -462,7 +444,7 @@ impl Worker {
                     (self.options.max_request_bytes / 4).max(self.options.max_message_bytes + 4096),
                     (self.options.max_requests / 8).clamp(1, GROUP_REQUEST_BATCH),
                 ),
-                tick: None,
+                tick: false,
                 read_heartbeat_at: 0,
                 wake_due: false,
                 write: None,
@@ -568,7 +550,7 @@ impl Worker {
         ) {
             // A metadata write can share the physical batch, but must never
             // overtake an already admitted Raft turn or application completion.
-            if group.tick.is_some()
+            if group.tick
                 || !group.deferred.is_empty()
                 || group.completion.is_some()
                 || !group.snapshot_hints.is_empty()
@@ -867,7 +849,7 @@ impl Worker {
         }
         group.retiring = true;
         group.owner.revoke_execution();
-        group.tick = None;
+        group.tick = false;
         group.wake_due = false;
         group.snapshot_hints.clear();
         self.ticking.remove(&history);
@@ -902,20 +884,17 @@ impl Worker {
         Ok(())
     }
 
-    fn tick(&mut self, tick: Tick) {
+    fn tick(&mut self) {
         use crate::raft::performance::Counter;
         let performance = self.log.performance();
         performance.increment(Counter::CellGroupTickRounds, 1);
         for history in &self.ticking {
             if let Some(group) = self.groups.get_mut(history) {
                 performance.increment(Counter::CellGroupTicksRequested, 1);
-                if group.tick.is_some() {
+                if group.tick {
                     performance.increment(Counter::CellGroupTicksCoalesced, 1);
                 }
-                // Do not turn a manual or uncontended tick into a delayed one.
-                if !matches!(group.tick, Some(Tick::Immediate)) {
-                    group.tick = Some(tick);
-                }
+                group.tick = true;
                 group.wake(*history, &mut self.order);
             }
         }
@@ -1049,19 +1028,15 @@ impl Worker {
                 }
                 if collect && group.owner.idle() && group.pending.is_none() {
                     let collecting_reads = group.read_collection_remaining != 0;
-                    if let Some(tick) = group.tick {
-                        let result = match tick {
-                            Tick::Immediate => group.owner.tick(),
-                            Tick::Contended(now) => group.owner.tick_with_pressure(Some(now)),
-                        };
-                        match result {
+                    if group.tick {
+                        match group.owner.tick() {
                             Ok(()) => {
-                                group.tick = None;
+                                group.tick = false;
                                 made = true;
                             }
                             Err(RuntimeError::NotReady) => (),
                             Err(RuntimeError::Overloaded) => {
-                                group.tick = None;
+                                group.tick = false;
                                 made = true;
                             }
                             Err(error) => group.fail(error),
@@ -1351,7 +1326,7 @@ impl Worker {
             if group.pending.is_some()
                 || group.settled.is_some()
                 || (group.failed.is_none()
-                    && (group.tick.is_some()
+                    && (group.tick
                         || group.wake_due
                         || !group.snapshot_hints.is_empty()
                         || !group.deferred.is_empty()
@@ -1612,7 +1587,7 @@ impl Worker {
                             Command::EnterPark(certificate) => {
                                 match group.owner.finish_park(certificate) {
                                     Ok(()) => {
-                                        group.tick = None;
+                                        group.tick = false;
                                         self.ticking.remove(&job.history);
                                         self.park_deadlines
                                             .set(job.history, group.owner.parked_effect_deadline());
@@ -1864,15 +1839,7 @@ impl Worker {
                 _ = stop.notified() => return Ok(()),
                 result = io => self.finish_batch(result)?,
                 Some(outcome) = self.settles.next(), if !self.settles.is_empty() => self.finish_settle(outcome),
-                _ = timer => {
-                    let now = self.domain.mono_ms().map_err(|_| RuntimeError::Closed)?;
-                    if now >= tick_at {
-                        if let Some(interval) = self.options.tick_interval_ms {
-                            self.tick(Tick::automatic(now, interval, !self.settling.is_empty()));
-                        }
-                        tick_at = now.saturating_add(self.options.tick_interval_ms.unwrap_or(1000));
-                    }
-                }
+                _ = timer => { let now=self.domain.mono_ms().map_err(|_| RuntimeError::Closed)?; if now>=tick_at { if self.options.tick_interval_ms.is_some() { self.tick(); } tick_at=now.saturating_add(self.options.tick_interval_ms.unwrap_or(1000)); } }
                 _ = events.closed() => return Ok(()),
                 capacity = events.reserve(), if !self.outbox.is_empty() => { if capacity.is_err() { return Ok(()); } }
                 _ = output.wake.notified() => (),
