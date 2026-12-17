@@ -1,0 +1,174 @@
+# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+name: Container runtime qualification
+
+# Runs native per-cell containers through a real Docker Engine on a disposable
+# runner: under runc, under gVisor's defaults, under gVisor with host-visible
+# files, and with gVisor as Docker's default runtime. Each gVisor scenario
+# lists the checks where gVisor is known to differ from runc; any other
+# failure, or a listed check that passes, fails its scenario.
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - claude/cg17-gvisor-linux-qualification
+
+permissions:
+  contents: read
+
+env:
+  # Under any file setting, gVisor mounts its own tmpfs over an empty /tmp,
+  # and a job that exhausts memory ends the whole sandbox.
+  GVISOR_KNOWN: files_host_to_job_in_tmp,files_job_to_host_in_tmp,container_survives_job_oom
+  # With gVisor's root overlay, the job's writes stay in the sandbox, and the
+  # job keeps reading the old content of a file the host replaces.
+  GVISOR_OVERLAY_KNOWN: files_job_to_host,files_host_overwrite_to_job
+
+jobs:
+  runtimes:
+    runs-on: ubuntu-24.04
+    # A cold build of the cellar test executable alone can exceed 20 minutes.
+    timeout-minutes: 75
+    env:
+      RUSTUP_TOOLCHAIN: "1.98.1"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_TARGET_DIR: '${{ github.workspace }}/.cellar/target-container-runtime'
+      JOB_IMAGE: python:3.13-alpine
+      CELLAR_RUNTIME_QUALIFY_SOCKET: /var/run/docker.sock
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Rust
+        run: rustup toolchain install 1.98.1 --profile minimal
+      - name: Install gVisor from its signed release repository
+        run: |
+          curl -fsSL https://gvisor.dev/archive.key \
+            | sudo gpg --dearmor -o /usr/share/keyrings/gvisor-archive-keyring.gpg
+          echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/gvisor-archive-keyring.gpg] https://storage.googleapis.com/gvisor/releases release main" \
+            | sudo tee /etc/apt/sources.list.d/gvisor.list >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq runsc
+          sudo runsc install
+          sudo runsc install --runtime=runsc-shared -- --file-access=shared --overlay2=none
+          sudo systemctl restart docker
+      - name: Record the host
+        run: |
+          runsc --version
+          sudo cat /etc/docker/daemon.json
+          docker info --format 'server={{.ServerVersion}} kernel={{.KernelVersion}} cgroup={{.CgroupVersion}} driver={{.Driver}} default-runtime={{.DefaultRuntime}}'
+          nproc; free -m
+      - name: Preload the job and fence images
+        run: |
+          docker pull -q "$JOB_IMAGE"
+          printf 'FROM alpine:3.20\nRUN apk add --no-cache nftables\n' \
+            | docker build -q -t cellar-runtime-fence -
+          job=$(docker image inspect -f '{{.Id}}' "$JOB_IMAGE"); job=${job#sha256:}
+          fence=$(docker image inspect -f '{{.Id}}' cellar-runtime-fence); fence=${fence#sha256:}
+          docker tag "$JOB_IMAGE" "cellar-image:$job"
+          docker tag cellar-runtime-fence "cellar-image:$fence"
+          echo "CELLAR_RUNTIME_QUALIFY_IMAGE=$job" >> "$GITHUB_ENV"
+          echo "CELLAR_RUNTIME_QUALIFY_FENCE=$fence" >> "$GITHUB_ENV"
+          docker image inspect -f '{{index .RepoDigests 0}}' "$JOB_IMAGE"
+          mkdir -p "$RUNNER_TEMP/runtime-reports"
+      - name: Build the qualification test
+        run: cargo test --locked -p cellar-main --test native_container_runtime --no-run
+      - name: Qualify runc (baseline)
+        id: runc
+        continue-on-error: true
+        env:
+          CELLAR_RUNTIME_QUALIFY_RUNTIME: runc
+          CELLAR_RUNTIME_QUALIFY_REPORT: ${{ runner.temp }}/runtime-reports/runc.json
+        run: cargo test --locked -p cellar-main --test native_container_runtime -- --ignored --nocapture --test-threads=1
+      - name: Qualify runsc with gVisor's defaults
+        id: runsc
+        continue-on-error: true
+        env:
+          CELLAR_RUNTIME_QUALIFY_RUNTIME: runsc
+          CELLAR_RUNTIME_QUALIFY_REPORT: ${{ runner.temp }}/runtime-reports/runsc.json
+          CELLAR_RUNTIME_QUALIFY_KNOWN: ${{ env.GVISOR_KNOWN }},${{ env.GVISOR_OVERLAY_KNOWN }}
+        run: cargo test --locked -p cellar-main --test native_container_runtime -- --ignored --nocapture --test-threads=1
+      - name: Qualify runsc with shared file access and no root overlay
+        id: runsc-shared
+        continue-on-error: true
+        env:
+          CELLAR_RUNTIME_QUALIFY_RUNTIME: runsc-shared
+          CELLAR_RUNTIME_QUALIFY_REPORT: ${{ runner.temp }}/runtime-reports/runsc-shared.json
+          CELLAR_RUNTIME_QUALIFY_KNOWN: ${{ env.GVISOR_KNOWN }}
+        run: cargo test --locked -p cellar-main --test native_container_runtime -- --ignored --nocapture --test-threads=1
+      - name: Qualify runsc as Docker's default runtime
+        # Cellar's fence container programs the host firewall, which gVisor
+        # cannot reach, so it must not inherit this default.
+        id: runsc-default
+        continue-on-error: true
+        env:
+          CELLAR_RUNTIME_QUALIFY_RUNTIME: runsc
+          CELLAR_RUNTIME_QUALIFY_REPORT: ${{ runner.temp }}/runtime-reports/runsc-default.json
+          CELLAR_RUNTIME_QUALIFY_KNOWN: ${{ env.GVISOR_KNOWN }},${{ env.GVISOR_OVERLAY_KNOWN }}
+        run: |
+          sudo python3 -c 'import json, pathlib; path = pathlib.Path("/etc/docker/daemon.json"); config = json.loads(path.read_text()); config["default-runtime"] = "runsc"; path.write_text(json.dumps(config, indent=4))'
+          sudo systemctl restart docker
+          docker info --format 'default-runtime={{.DefaultRuntime}}'
+          cargo test --locked -p cellar-main --test native_container_runtime -- --ignored --nocapture --test-threads=1
+      - name: Record leftovers
+        if: always()
+        run: |
+          docker ps -a --format '{{.ID}} {{.Image}} {{.Status}} {{.Names}}'
+          docker network ls --format '{{.Name}} {{.Driver}}'
+      - name: Summarize
+        if: always()
+        run: |
+          python3 - "$RUNNER_TEMP/runtime-reports" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json, pathlib, sys
+          paths = sorted(pathlib.Path(sys.argv[1]).glob("*.json"), key=lambda path: (len(path.stem), path.stem))
+          reports = [(path.stem, json.loads(path.read_text())) for path in paths]
+          names = []
+          for _, report in reports:
+              for check in report["checks"]:
+                  if check["name"] not in names:
+                      names.append(check["name"])
+          print("| Check | " + " | ".join(label for label, _ in reports) + " |")
+          print("| --- |" + " --- |" * len(reports))
+          for name in names:
+              cells = []
+              for _, report in reports:
+                  known = name in report.get("known_differences", [])
+                  match = [check for check in report["checks"] if check["name"] == name]
+                  if not match:
+                      cells.append("—")
+                  elif match[0]["passed"]:
+                      cells.append("**unexpected pass**" if known else "pass")
+                  else:
+                      cells.append("known" if known else "**fail**")
+              print(f"| {name} | " + " | ".join(cells) + " |")
+          for label, report in reports:
+              if report.get("error"):
+                  print(f"\n{label} stopped: {report['error']}")
+          for label, report in reports:
+              facts = json.dumps(report["facts"], indent=2)
+              print(f"\n<details><summary>{label} facts</summary>\n\n```json\n{facts}\n```\n</details>")
+          PY
+      - name: Retain the reports
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: container-runtime-reports
+          path: ${{ runner.temp }}/runtime-reports
+          if-no-files-found: warn
+      - name: Require every scenario
+        if: always()
+        env:
+          OUTCOMES: >-
+            runc=${{ steps.runc.outcome }}
+            runsc=${{ steps.runsc.outcome }}
+            runsc-shared=${{ steps.runsc-shared.outcome }}
+            runsc-default=${{ steps.runsc-default.outcome }}
+        run: |
+          failed=""
+          for outcome in $OUTCOMES; do
+            [ "${outcome#*=}" = success ] || failed="$failed ${outcome%%=*}"
+          done
+          if [ -n "$failed" ]; then
+            echo "scenarios that did not hold:$failed" >&2
+            exit 1
+          fi

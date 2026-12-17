@@ -27,6 +27,8 @@ mod files;
 #[derive(Default)]
 pub struct Engine {
     pub api_minor: AtomicUsize,
+    /// The runtime `/info` reports as the daemon default; `runc` when unset.
+    pub default_runtime: Mutex<Option<String>>,
     pub(super) files: files::Files,
     pub startup_gate: Mutex<Option<watch::Receiver<bool>>>,
     pub start_entered: AtomicBool,
@@ -39,6 +41,8 @@ pub struct Engine {
     pub lost_responses: AtomicUsize,
     pub exit_on_sigterm: AtomicBool,
     pub refuse_remove: AtomicBool,
+    /// Refuse terminal resizes the way containerd refuses a finished process.
+    pub refuse_resize: AtomicBool,
     pub defer_remove: AtomicBool,
     pub app_image_loaded: AtomicBool,
     pub containers: Mutex<HashMap<String, watch::Sender<Option<i64>>>>,
@@ -184,6 +188,9 @@ impl Engine {
         let value = if path == "/version" {
             let minor = self.api_minor.load(Ordering::SeqCst);
             json!({"ApiVersion":format!("1.{}", if minor == 0 { 43 } else { minor })})
+        } else if path == "/info" {
+            let runtime = self.default_runtime.lock().unwrap().clone();
+            json!({"DefaultRuntime":runtime.as_deref().unwrap_or("runc")})
         } else if path == "/containers/json" {
             let filters = url::form_urlencoded::parse(query.as_bytes())
                 .find(|(key, _)| key == "filters")
@@ -415,8 +422,13 @@ impl Engine {
                 self.terminal_execs.lock().unwrap().contains(id),
                 "resize requires a terminal exec"
             );
-            status = 201;
-            json!({})
+            if self.refuse_resize.load(Ordering::SeqCst) {
+                status = 500;
+                json!({"message":"cannot resize a stopped container: unknown"})
+            } else {
+                status = 201;
+                json!({})
+            }
         } else if path.starts_with("/exec/") && path.ends_with("/json") {
             let id = path.trim_start_matches("/exec/").trim_end_matches("/json");
             let ended = self

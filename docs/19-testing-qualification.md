@@ -64,7 +64,11 @@ Dispatch full qualification and the relevant specialist campaigns against the
 release candidate. The native SDK workflow also offers diagnostic modes for
 event replay, Python load and S3 recovery. JavaScript and Node, Python examples,
 typed RPC, container egress and cell-group disaster checks each have a manual
-workflow. Use `gh workflow run native-sdk.yml --ref <ref> -f mode=qualification`
+workflow. The [container runtime workflow](../.github/workflows/container-runtime.yml)
+runs native containers through a real Docker Engine under runc, two gVisor
+configurations and gVisor as Docker's default runtime. Each gVisor scenario
+lists the checks where gVisor is known to differ from runc; any other failure,
+or a listed check that now passes, fails it. Use `gh workflow run native-sdk.yml --ref <ref> -f mode=qualification`
 for the full native and Python qualification. Record the tested SHA and results
 in the [release checklist](templates/release-checklist.md).
 

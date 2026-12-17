@@ -167,6 +167,22 @@ impl Cell for Root {
                     let output = process.output(&context, 1024).await?;
                     json!({"is_pty":info.is_pty,"pid":info.pid,"code":output.exit_code,"stdout":output.stdout,"stderr":output.stderr})
                 }
+                "/terminal-unsized" => {
+                    let process = container
+                        .exec(
+                            &context,
+                            ExecOptions {
+                                cmd: vec!["echo-stdin".into()],
+                                pty: Some(TerminalSize::new(80, 24)?),
+                                ..Default::default()
+                            },
+                        )
+                        .await?;
+                    process.write(&context, [0, 255, 42]).await?;
+                    process.close_stdin(&context).await?;
+                    let output = process.output(&context, 1024).await?;
+                    json!({"code":output.exit_code,"stdout":output.stdout})
+                }
                 "/exec" => {
                     let process = container
                         .exec(
@@ -553,6 +569,52 @@ async fn run() -> Result<()> {
         call(&host, "Sandbox:test", "/terminal").await?,
         json!({"is_pty":true,"pid":null,"code":7,"stdout":[0,255,42,115,116,100,101,114,114],"stderr":[]})
     );
+    {
+        let calls = peer.calls.lock().unwrap();
+        let fence = calls
+            .iter()
+            .find(|(_, path, body)| {
+                path.starts_with("/containers/create?") && body["Labels"]["cellar.fence"] == "1"
+            })
+            .context("fence create")?;
+        assert!(
+            fence.2["HostConfig"].get("Runtime").is_none(),
+            "the fence keeps a native default runtime"
+        );
+        // runsc ignores ConsoleSize, so the requested size follows the start.
+        let start = calls
+            .iter()
+            .rposition(|(method, path, body)| {
+                method == "POST"
+                    && path.starts_with("/exec/")
+                    && path.ends_with("/start?")
+                    && body["Tty"] == true
+            })
+            .context("terminal start")?;
+        let exec = calls[start].1.trim_end_matches("/start?").to_owned();
+        let position = |query: &str| {
+            calls
+                .iter()
+                .position(|(method, path, _)| {
+                    method == "POST" && *path == format!("{exec}/resize?{query}")
+                })
+                .with_context(|| format!("{exec} resize {query}"))
+        };
+        let sized = position("h=24&w=80")?;
+        let resized = position("h=40&w=132")?;
+        assert!(
+            start < sized && sized < resized,
+            "the requested size follows the start and precedes a later resize"
+        );
+    }
+    // A refused initial size cannot fail a command that is already running.
+    peer.refuse_resize.store(true, Ordering::SeqCst);
+    let refused = call(&host, "Sandbox:test", "/terminal-unsized").await;
+    peer.refuse_resize.store(false, Ordering::SeqCst);
+    assert_eq!(
+        refused?,
+        json!({"code":7,"stdout":[0,255,42,115,116,100,101,114,114]})
+    );
     assert_eq!(call(&host, "Sandbox:test", "/limit").await?, true);
     assert_eq!(
         call(&host, "Sandbox:test", "/http").await?,
@@ -915,6 +977,8 @@ async fn owned_container_domains() -> Result<()> {
     let socket = directory.path().join("engine.sock");
     let listener = tokio::net::UnixListener::bind(&socket)?;
     let peer = Arc::new(Engine::default());
+    // A sandboxing default cannot program the host firewall.
+    *peer.default_runtime.lock().unwrap() = Some("runsc".into());
     let engine = peer.clone();
     let server = tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
@@ -1085,6 +1149,10 @@ async fn owned_container_domains() -> Result<()> {
                 .as_str()
                 .unwrap()
                 .contains("table inet cellar_"));
+            assert_eq!(
+                fence.2["HostConfig"]["Runtime"], "runc",
+                "the fence must not inherit a sandboxing default runtime"
+            );
         }
         (
             creates[0]
