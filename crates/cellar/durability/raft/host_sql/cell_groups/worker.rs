@@ -108,7 +108,18 @@ impl Request {
     }
 }
 
+// The worker may release up to three disposable workspaces before
+// settlement. A command still using scratch already occupies a physical
+// workspace and must not also consume a detached producer slot.
+const MAX_CAPTURED_WITHOUT_WORKSPACE: usize = 3;
+
+struct CapturedWorkspace {
+    _slot: Option<tokio::sync::OwnedSemaphorePermit>,
+    elapsed: crate::raft::performance::Timer,
+}
+
 struct Pending {
+    captured: Option<CapturedWorkspace>,
     producer: Producer,
     prepared: CellSqlPrepared,
     submitted: bool,
@@ -117,6 +128,7 @@ struct Pending {
 }
 
 struct StageRetention {
+    captured: Option<CapturedWorkspace>,
     lease: CellLease,
     bytes: Arc<Bytes>,
     max_result: usize,
@@ -174,6 +186,7 @@ const MAX_SPECULATIVE_OPENINGS: usize = 16;
 
 pub(in crate::raft::host_sql) struct Cells {
     opening: VecDeque<opening::Opening>,
+    detached: Arc<tokio::sync::Semaphore>,
     workspace_lane: Arc<tokio::sync::Semaphore>,
     pending: BTreeMap<CellHistory, Pending>,
     suspended: VecDeque<rpc::Suspended>,
@@ -203,6 +216,7 @@ impl Cells {
         let seen_retired_epoch = warm_tracker.retired_epoch();
         Self {
             opening: VecDeque::new(),
+            detached: Arc::new(tokio::sync::Semaphore::new(MAX_CAPTURED_WITHOUT_WORKSPACE)),
             workspace_lane: Arc::new(tokio::sync::Semaphore::new(16)),
             pending: BTreeMap::new(),
             suspended: VecDeque::new(),
@@ -587,6 +601,7 @@ impl Cells {
         now: u64,
     ) -> SqlReply {
         let StageRetention {
+            captured,
             lease,
             mut bytes,
             max_result,
@@ -614,6 +629,7 @@ impl Cells {
                 self.pending.insert(
                     cell,
                     Pending {
+                        captured,
                         producer: Producer::Command(Box::new(executor)),
                         prepared: prepared.clone(),
                         submitted: false,

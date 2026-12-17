@@ -671,6 +671,28 @@ impl RootBarriers {
         performance: Option<&std::sync::Arc<crate::raft::performance::Registry>>,
     ) -> Result<(), ManifestError> {
         use crate::raft::performance::Operation;
+        let settle_pages = || -> Result<(), ManifestError> {
+            if let Some(pages) = self.pages.as_ref().filter(|b| !b.settled()) {
+                let timer = performance.map(|p| p.timer(Operation::CellRootPageSync));
+                let result = pages.settle();
+                if let Some(timer) = timer {
+                    timer.finish(result.is_ok());
+                }
+                result?;
+            }
+            Ok(())
+        };
+        // Avoid releasing a whole generation of waiting groups into page
+        // sync together. Use the same blocking owner for independent work
+        // while the image helpers are occupied. Neither proof is optional.
+        let pages_first = self.pages.is_some()
+            && self
+                .images
+                .as_ref()
+                .is_some_and(|images| images.would_wait());
+        if pages_first {
+            settle_pages()?;
+        }
         if let Some(images) = self.images.as_ref().filter(|b| !b.settled()) {
             let timer = performance.map(|p| p.timer(Operation::CellRootImageSync));
             use cellar_ltx::internal::ExtentSync;
@@ -693,13 +715,8 @@ impl RootBarriers {
             }
             result.map_err(|_| ManifestError::Invalid("deferred image sync failed"))?;
         }
-        if let Some(pages) = self.pages.as_ref().filter(|b| !b.settled()) {
-            let timer = performance.map(|p| p.timer(Operation::CellRootPageSync));
-            let result = pages.settle();
-            if let Some(timer) = timer {
-                timer.finish(result.is_ok());
-            }
-            result?;
+        if !pages_first {
+            settle_pages()?;
         }
         Ok(())
     }
