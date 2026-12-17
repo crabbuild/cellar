@@ -116,6 +116,16 @@ class StoreProxy(http.server.BaseHTTPRequestHandler):
                 status, headers, body = result.status, result.getheaders(), result.read()
             finally:
                 conn.close()
+        if self.server.recovery_trace is not None and status == 200:
+            if self.command == "PUT" and key == "nodes/node1.json":
+                state = (json.loads(data).get("log") or {}).get("state")
+                if state in ("recovering", "sealed"):
+                    self.server.recovery_trace.append((state, time.monotonic()))
+            if self.command == "GET" and not key:
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                prefix = query.get("prefix", [""])[0]
+                if prefix.startswith("cells/") and "/ltx/" in prefix:
+                    self.server.recovery_trace.append(("coverage", time.monotonic()))
         if late_renewal:
             self.server.renewal_result = status
         if self.command == "PUT" and "/recovered/" in key and status == 200 and self.server.pause_checkpoint:
@@ -171,6 +181,9 @@ class Lab:
         self.backend = address()
         self.endpoint = "http://" + self.backend
         self.proxy = http.server.ThreadingHTTPServer(("127.0.0.1", 0), StoreProxy)
+        # Join in-flight proxy requests before shutting down the backing
+        # store, including requests abandoned by a killed process.
+        self.proxy.daemon_threads = False
         self.proxy.backend, self.proxy.events, self.proxy.hold = self.backend, [], False
         self.proxy.pause_bundle = self.proxy.discard_bundle = False
         self.proxy.pause_upload = self.proxy.pause_renewal = False
@@ -186,6 +199,7 @@ class Lab:
         self.proxy.release_bundle = threading.Event()
         self.proxy.stale_sample, self.proxy.stale_reads = None, 0
         self.proxy.pressure = {}
+        self.proxy.recovery_trace = None
         self.proxy.blackout = False
         self.proxy.cells_only = False
         self.proxy.refuse_marker = False
@@ -263,7 +277,7 @@ class Lab:
         self.proxy.release_renewal.set()
         self.proxy.release_checkpoint.set()
         self.proxy.release_bundle.set()
-        for proc in [*self.nodes.values(), self.store]:
+        for proc in self.nodes.values():
             if proc is not None:
                 if proc in self.supervised and proc.poll() is None:
                     try:
@@ -275,6 +289,9 @@ class Lab:
         self.proxy.shutdown()
         self.thread.join()
         self.proxy.server_close()
+        if self.store is not None:
+            self.store.kill()
+            self.store.wait()
 
     def state(self):
         return json.loads(request("http://" + self.ports["node1"][1] + "/state"))

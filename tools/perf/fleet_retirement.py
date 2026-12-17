@@ -9,13 +9,72 @@ import json
 import os
 from pathlib import Path
 import secrets
+import signal
+import time
+import urllib.error
 import subprocess
 import sys
 
 from fleet_witness import Lab, Ledger, address, request, require, save, store_request, validate_snapshot, wait
 
 
-def exercise(lab, dashboard):
+def recover_frozen(lab, policy, daemon, ledger):
+    # Neither node has bucket coverage. Lose the serving processes and
+    # recover node1 using only the signed recovery surface on node2.
+    holder = lab.nodes.pop("node2")
+    os.killpg(holder.pid, signal.SIGKILL)
+    holder.wait(timeout=10)
+    lab.kill("node1")
+    original = lab.lease("node2")
+    lab.proxy.hold = False
+    wait("expired frozen lease", lambda: time.time() * 1000 > original["expires_ms"] + 1000)
+    public, internal = lab.ports["node2"]
+    env = dict(PATH=os.environ["PATH"], CELLAR_NODE="node2", CELLAR_TOKIO_THREADS="2",
+               CELLAR_DURABILITY="bucket", CELLAR_REBALANCE_INTERVAL_MS="0",
+               CELLAR_FLEET_POLICY=json.dumps(policy), CELLAR_FLEET_RECOVERY_ONLY="1",
+               AWS_ACCESS_KEY_ID=lab.access, AWS_SECRET_ACCESS_KEY=lab.secret)
+    with (lab.root / "recovery-only.log").open("wb") as log:
+        directory = lab.root / "node2"
+        process = subprocess.Popen(
+            [sys.executable, Path(__file__).resolve().parents[1] / "fleet_retire.py",
+             "run", lab.root / "supervisor", directory, daemon, "--listen", public,
+             "--internal-listen", internal, "--advertise", internal, "--data-dir", directory,
+             "--bucket", lab.bucket, "--region", "us-east-1", "--endpoint", lab.endpoint],
+            env=env, cwd=lab.root, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        lab.nodes["node2"] = process
+        lab.supervised.add(process)
+
+    def restricted():
+        require(process.poll() is None, "recovery service exited early")
+        try:
+            request("http://" + internal + "/state", timeout=1)
+        except urllib.error.HTTPError as error:
+            return error.code == 503
+        raise RuntimeError("frozen service admitted management requests")
+
+    wait("signed recovery only", restricted)
+    require(lab.lease("node2") == original, "recovery listener changed the retained root")
+    lab.launch("node1", policy=policy)
+    lab.ready("node1")
+    state = json.loads(wait("recovered owner", lambda: request(lab.url(), timeout=10)))
+    validate_snapshot([ledger.operations[0]], state, final=True)
+    # A successor can CAS the dead session's folded log to recovering
+    # and sealed. It must preserve every lease field and log binding.
+    def sealed():
+        after = lab.lease("node2")
+        if (after.get("log") or {}).get("state") != "sealed":
+            return False
+        expected = dict(original, log=dict(original["log"], state="sealed",
+                                           claimant=None, claimed_ms=None))
+        require(after == expected, "dead recovery changed authority or binding")
+        return True
+
+    wait("dead owner sealed by successor", sealed, 90)
+    save(lab.root / "recovered.json", state)
+    print("Signed recovery served without restarting the frozen owner")
+
+
+def exercise(lab, dashboard, recovery_daemon=None):
     lab.start()
     directory = lab.root / "supervisor"
     nodes = {name: dict(disk=secrets.token_hex(16), host=name, region="lab", zone=name)
@@ -84,6 +143,10 @@ def exercise(lab, dashboard):
         require(cli("resume", *guards)["step"] == "Evacuating", "missing evacuation")
         restart()
         require(cli("resume", *guards)["blocked"] == "Incoming", "released only witness")
+        if recovery_daemon:
+            recover_frozen(lab, policy, recovery_daemon, ledger)
+            require(not restart()["removable"], "unjoined disk authorized")
+            return
         lab.proxy.hold = False
         lab.launch("node3", policy=policy)
         lab.ready("node3")
@@ -123,9 +186,10 @@ if __name__ == "__main__":
     parser.add_argument("root", type=Path)
     parser.add_argument("--binary", type=Path, default=Path("target/debug/cellar-perf-fault-cells"))
     parser.add_argument("--dashboard", type=Path, default=Path("target/debug/cellar-dashboard"))
+    parser.add_argument("--recovery-daemon", type=Path, help="test loss of both processes after freeze")
     args = parser.parse_args()
     instance = Lab(args.root.resolve(), args.binary.resolve(), "fleet", "http")
     try:
-        exercise(instance, args.dashboard.resolve())
+        exercise(instance, args.dashboard.resolve(), args.recovery_daemon.resolve() if args.recovery_daemon else None)
     finally:
         instance.close()

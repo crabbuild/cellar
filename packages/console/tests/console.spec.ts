@@ -2396,3 +2396,36 @@ test("empty fleets show no node observations or durability counters", async ({
   await expect(page.getByText("No node observations")).toBeVisible()
   await expect(page.getByRole("region", { name: "Durability" })).toHaveCount(0)
 })
+
+test("disk inspection shows the frozen generation and inbound obligations", async ({
+  page,
+}) => {
+  await page.route("**/nodes/*/retirement", async (route) => {
+    expect(route.request().postDataJSON()).toEqual({ action: "inspect" })
+    await route.fulfill({
+      json: {
+        generation: "gen-0",
+        disk: "a".repeat(32),
+        revision: 8,
+        step: "Evacuating",
+        blocked: "Incoming",
+        dependencies: [{ owner: "east", epoch: 12 }],
+        outbound: "open",
+        retirement: {
+          operation_id: "planned-stop",
+          history: [
+            [7, "Frozen"],
+            [8, "Evacuating"],
+          ],
+        },
+      },
+    })
+  })
+  await page.getByRole("link", { name: /node-vancouver-01/ }).click()
+  await page.getByRole("button", { name: "Inspect disk retirement" }).click()
+  const panel = page.getByRole("region", { name: "Disk retirement" })
+  await expect(panel).toContainText("Last verified step · Evacuating")
+  await expect(panel).toContainText("Blocked on Incoming")
+  await expect(panel).toContainText("east · Epoch 12")
+  await expect(panel).toContainText("planned-stop")
+})

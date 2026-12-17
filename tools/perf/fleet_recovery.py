@@ -46,6 +46,9 @@ def exercise(lab, damage):
         lab.kill("node1")
         lab.proxy.pause_renewal = False
         mark("owner_dead")
+        lab.proxy.recovery_trace = []
+        remaining = max(0, lab.lease()["expires_ms"] / 1000 - time.time())
+        phases["remaining_lease_s"] = round(remaining, 4)
         lab.proxy.hold = False
         lab.proxy.pause_checkpoint = True
         lab.proxy.pause_upload = damage
@@ -65,6 +68,8 @@ def exercise(lab, damage):
         require((lab.lease().get("log") or {}).get("claimant") == "node1",
                 "different node claimed recovery")
         mark("checkpoint")
+        claim = next(t for phase, t in lab.proxy.recovery_trace if phase == "recovering")
+        phases["claim"] = round(claim - start, 4)
         lab.kill("node1")
         lab.proxy.pause_checkpoint = False
         lab.proxy.release_checkpoint.set()
@@ -79,6 +84,12 @@ def exercise(lab, damage):
         mark("cold_restart")
         lab.ready("node1")
         mark("ready")
+        phases["cold_coverage_lists"] = sum(phase == "coverage" and t >= start + phases["cold_restart"]
+                                            for phase, t in lab.proxy.recovery_trace)
+        phases["sealed"] = round(next(t for phase, t in lab.proxy.recovery_trace
+                                      if phase == "sealed") - start, 4)
+        require(phases["cold_coverage_lists"] >= 4 if damage else phases["cold_coverage_lists"] == 0,
+                "unexpected cold coverage listing count")
         reads = list(lab.proxy.events[cut:])
         require(any(e["method"] == "GET" and e["key"] == key for e in reads),
                 "cold recovery missed checkpoint")
