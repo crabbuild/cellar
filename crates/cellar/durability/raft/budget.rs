@@ -2,12 +2,22 @@
 
 //! Byte and item admission retained through queued work and event delivery.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
+use tokio::sync::oneshot;
+
+struct Waiter {
+    id: u64,
+    bytes: usize,
+    sender: oneshot::Sender<Permit>,
+}
 
 #[derive(Default)]
 struct Usage {
     bytes: usize,
     items: usize,
+    next_waiter: u64,
+    waiters: VecDeque<Waiter>,
 }
 
 pub(crate) struct Budget {
@@ -29,6 +39,51 @@ impl Budget {
 
     fn lock(&self) -> MutexGuard<'_, Usage> {
         self.usage.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn drain_waiters(
+        self: &Arc<Self>,
+        usage: &mut Usage,
+    ) -> Vec<(oneshot::Sender<Permit>, Permit)> {
+        let mut granted = Vec::new();
+        while let Some(front) = usage.waiters.front() {
+            if front.sender.is_closed() {
+                usage.waiters.pop_front();
+                continue;
+            }
+            let Some(next_bytes) = usage
+                .bytes
+                .checked_add(front.bytes)
+                .filter(|n| *n <= self.max_bytes)
+            else {
+                break;
+            };
+            let Some(next_items) = usage.items.checked_add(1).filter(|n| *n <= self.max_items)
+            else {
+                break;
+            };
+            let waiter = usage.waiters.pop_front().expect("checked front waiter");
+            usage.bytes = next_bytes;
+            usage.items = next_items;
+            granted.push((
+                waiter.sender,
+                Permit {
+                    owner: self.clone(),
+                    bytes: waiter.bytes,
+                    item: true,
+                },
+            ));
+        }
+        granted
+    }
+
+    fn deliver_and_wake(self: &Arc<Self>, granted: Vec<(oneshot::Sender<Permit>, Permit)>) {
+        // Send outside the mutex: if a waiter cancelled concurrently, dropping
+        // the returned Permit re-enters Permit::drop and wakes the next waiter.
+        for (sender, permit) in granted {
+            let _ = sender.send(permit);
+        }
+        self.released();
     }
 
     fn released(&self) {
@@ -61,16 +116,86 @@ impl Budget {
             .items
             .checked_add(1)
             .filter(|n| *n <= self.max_items)?;
-        *usage = Usage {
-            bytes: next_bytes,
-            items: next_items,
-        };
+        usage.bytes = next_bytes;
+        usage.items = next_items;
         drop(usage);
         Some(Permit {
             owner: self.clone(),
             bytes,
             item: true,
         })
+    }
+
+    /// Wait in strict FIFO order for capacity in this bank. Returns `None` if
+    /// the request can never fit within the bank's configured bounds.
+    /// Dropping the returned future removes the waiter without leaking credit.
+    pub async fn acquire_fifo(self: &Arc<Self>, bytes: usize) -> Option<Permit> {
+        if bytes > self.max_bytes || self.max_items == 0 {
+            return None;
+        }
+        let (id, rx) = {
+            let mut usage = self.lock();
+            if usage.waiters.is_empty() {
+                if let (Some(next_bytes), Some(next_items)) = (
+                    usage
+                        .bytes
+                        .checked_add(bytes)
+                        .filter(|n| *n <= self.max_bytes),
+                    usage.items.checked_add(1).filter(|n| *n <= self.max_items),
+                ) {
+                    usage.bytes = next_bytes;
+                    usage.items = next_items;
+                    drop(usage);
+                    return Some(Permit {
+                        owner: self.clone(),
+                        bytes,
+                        item: true,
+                    });
+                }
+            }
+            let id = usage.next_waiter;
+            usage.next_waiter = usage.next_waiter.wrapping_add(1);
+            let (tx, rx) = oneshot::channel();
+            usage.waiters.push_back(Waiter {
+                id,
+                bytes,
+                sender: tx,
+            });
+            (id, rx)
+        };
+
+        struct CancelGuard {
+            bank: Arc<Budget>,
+            id: u64,
+            armed: bool,
+        }
+
+        impl Drop for CancelGuard {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                let granted = {
+                    let mut usage = self.bank.lock();
+                    if let Some(pos) = usage.waiters.iter().position(|w| w.id == self.id) {
+                        usage.waiters.remove(pos);
+                    }
+                    // Removing a head-of-line waiter may unblock a smaller waiter behind it.
+                    self.bank.drain_waiters(&mut usage)
+                };
+                if !granted.is_empty() {
+                    self.bank.deliver_and_wake(granted);
+                }
+            }
+        }
+        let mut guard = CancelGuard {
+            bank: self.clone(),
+            id,
+            armed: true,
+        };
+        let permit = rx.await.ok();
+        guard.armed = false;
+        permit
     }
 }
 
@@ -102,15 +227,21 @@ impl RetainedBytes {
 }
 
 impl Permit {
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
     /// Joined work can keep its byte owner in place while refunding its active
     /// operation slot. Repeated retention never refunds another operation.
     pub(crate) fn retain_in_place(&mut self) {
         if self.item {
-            let mut usage = self.owner.lock();
-            usage.items -= 1;
-            self.item = false;
-            drop(usage);
-            self.owner.released();
+            let granted = {
+                let mut usage = self.owner.lock();
+                usage.items -= 1;
+                self.item = false;
+                self.owner.drain_waiters(&mut usage)
+            };
+            self.owner.deliver_and_wake(granted);
         }
     }
 
@@ -173,12 +304,18 @@ impl Permit {
             return false;
         }
         let released = self.bytes - bytes;
-        let mut usage = self.owner.lock();
-        usage.bytes -= released;
-        self.bytes = bytes;
-        drop(usage);
+        let granted = {
+            let mut usage = self.owner.lock();
+            usage.bytes -= released;
+            self.bytes = bytes;
+            if released != 0 {
+                self.owner.drain_waiters(&mut usage)
+            } else {
+                Vec::new()
+            }
+        };
         if released != 0 {
-            self.owner.released();
+            self.owner.deliver_and_wake(granted);
         }
         true
     }
@@ -186,11 +323,13 @@ impl Permit {
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        let mut usage = self.owner.lock();
-        usage.bytes -= self.bytes;
-        usage.items -= usize::from(self.item);
-        drop(usage);
-        self.owner.released();
+        let granted = {
+            let mut usage = self.owner.lock();
+            usage.bytes -= self.bytes;
+            usage.items -= usize::from(self.item);
+            self.owner.drain_waiters(&mut usage)
+        };
+        self.owner.deliver_and_wake(granted);
     }
 }
 
@@ -377,6 +516,33 @@ mod tests {
         drop(capture);
         assert_eq!(budget.usage(), (80, 1));
         drop(next);
+        assert_eq!(budget.usage(), (0, 0));
+    }
+
+    #[test]
+    fn fifo_waiters_grant_in_order_and_cancel_cleanly() {
+        let budget = Budget::new(100, 2);
+        let mut held = budget.acquire(100).unwrap();
+        let mut first = Box::pin(budget.acquire_fifo(60));
+        let mut second = Box::pin(budget.acquire_fifo(40));
+        let mut third = Box::pin(budget.acquire_fifo(20));
+        assert!(first.as_mut().now_or_never().is_none());
+        assert!(second.as_mut().now_or_never().is_none());
+        assert!(third.as_mut().now_or_never().is_none());
+        // Partial shrink (40 free) cannot skip the 60-byte head-of-line waiter.
+        assert!(held.shrink_to(60));
+        assert!(first.as_mut().now_or_never().is_none());
+        assert!(second.as_mut().now_or_never().is_none());
+        // Cancelling the 60-byte head waiter immediately unblocks the 40-byte second waiter.
+        drop(first);
+        let p2 = second.as_mut().now_or_never().flatten().unwrap();
+        assert_eq!(budget.usage(), (100, 2));
+        assert!(third.as_mut().now_or_never().is_none());
+        drop(held);
+        let p3 = third.as_mut().now_or_never().flatten().unwrap();
+        assert_eq!(budget.usage(), (60, 2));
+        drop(p2);
+        drop(p3);
         assert_eq!(budget.usage(), (0, 0));
     }
 }

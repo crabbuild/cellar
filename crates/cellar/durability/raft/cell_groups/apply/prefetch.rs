@@ -289,6 +289,18 @@ impl Storage {
         if cell == &first.leaf.version.history.cell {
             return Ok(None);
         }
+        // The successor decodes under the first entry's still-held apply
+        // reservation. Skip prefetch if it needs a larger decode workspace.
+        let route = work.base.marker().route();
+        if self
+            .images
+            .entry_memory_bound(&next.entry, route, self.limits)
+            > self
+                .images
+                .entry_memory_bound(&work.entry, route, self.limits)
+        {
+            return Ok(None);
+        }
         if next.prepared_image.as_ref().is_some_and(|image| {
             !image.accepts(
                 &work.base.engine_owner,
@@ -365,11 +377,11 @@ impl CellGroupApplyImages {
                 if images.owns_image(pin) =>
             {
                 let manifest = pin.manifest().clone();
-                let buffer = &mut vec![0; cellar_ltx::internal::EXTENT_BYTES as usize];
+                let mut buffer = images.acquire_buffer();
                 if deferred {
-                    images.recheck_image_root(manifest, buffer)
+                    images.recheck_image_root(manifest, &mut buffer)
                 } else {
-                    images.seal_image_root(manifest, buffer)
+                    images.seal_image_root(manifest, &mut buffer)
                 }
                 .map_err(storage)?;
                 Ok(())

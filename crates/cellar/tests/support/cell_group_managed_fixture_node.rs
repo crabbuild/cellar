@@ -66,6 +66,7 @@ pub struct Fixture {
     pub effects: Option<RaftEffectOptions>,
     pub cell_limits: cellar::application::limits::CellLimits,
     pub sql_workers: usize,
+    pub warm_writers: Option<usize>,
     pub ordinary_admission: Option<(usize, usize)>,
     pub max_dispatch_invocations: Option<usize>,
     pub max_pending_transactions: usize,
@@ -285,6 +286,7 @@ impl Fixture {
             effects: None,
             cell_limits: Default::default(),
             sql_workers: 2,
+            warm_writers: None,
             ordinary_admission: None,
             max_dispatch_invocations: None,
             max_pending_transactions: 32,
@@ -488,6 +490,9 @@ impl Fixture {
         }
         if self.declaration.namespace.image_storage == RaftImageStorage::Extents {
             host.extents = Some(Default::default());
+        }
+        if let Some(warm_writers) = self.warm_writers {
+            host.warm_writers = warm_writers;
         }
         let mut log =
             ReplicaLogOptions::new(directory.join("raft"), peer.node, peer.disk, process, mode);

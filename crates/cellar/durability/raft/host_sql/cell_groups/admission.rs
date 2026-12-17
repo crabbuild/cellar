@@ -28,9 +28,10 @@ pub(crate) struct SqlStageCredit {
 }
 
 impl SqlCapacityWait {
-    /// Only the first equal-size node claimant observes budget releases. A
-    /// cancelled turn wakes the next claimant, which checks the bank before
-    /// sleeping. Different sizes must still make independent progress.
+    /// Claim returned node credit in strict FIFO order before repeating route
+    /// and SQL admission. Equal-size node claimants additionally serialize on
+    /// a per-size turn lock so cancellation wakes the next waiter cleanly while
+    /// different sizes make independent progress.
     pub(crate) async fn retry(&self, claim_node: bool) -> Option<SqlStageCredit> {
         let Some(turn) = self.node_turn.as_ref().filter(|_| claim_node) else {
             self.released().await;
@@ -38,18 +39,12 @@ impl SqlCapacityWait {
         };
         let _turn = turn.lock().await;
         let bank = self.bank.upgrade()?;
-        loop {
-            let mut changed = std::pin::pin!(bank.wake.notified());
-            changed.as_mut().enable();
-            if let Some(permit) = bank.acquire(self.bytes) {
-                return Some(SqlStageCredit {
-                    bank: self.bank.clone(),
-                    bytes: self.bytes,
-                    permit,
-                });
-            }
-            changed.await;
-        }
+        let permit = bank.acquire_fifo(self.bytes).await?;
+        Some(SqlStageCredit {
+            bank: self.bank.clone(),
+            bytes: self.bytes,
+            permit,
+        })
     }
 
     pub(crate) async fn released(&self) {
@@ -147,6 +142,7 @@ pub(super) struct Bytes {
 
 /// Queue and physical workspace preparation hold only the request and
 /// result allowance. The full capture must fit before the executor opens.
+#[cfg(test)]
 #[derive(Clone, Copy)]
 pub(super) struct CaptureCharge {
     pub queued: usize,
@@ -154,6 +150,7 @@ pub(super) struct CaptureCharge {
 }
 
 impl Bytes {
+    #[cfg(test)]
     pub(super) fn grow_capture(
         bytes: &mut Arc<Self>,
         charge: CaptureCharge,
@@ -189,6 +186,39 @@ impl Bytes {
             return Err(ExecutionError::Invalid("retained SQL output bound"));
         }
         Ok(())
+    }
+
+    /// Charge incremental memory growth before allocating capture/preview
+    /// buffers. If the group bank refuses, rolls back any node-bank growth.
+    pub fn grow_at_least(bytes: &mut Arc<Self>, required: usize) -> Result<(), ExecutionError> {
+        let unique =
+            Arc::get_mut(bytes).ok_or(ExecutionError::Invalid("shared capture admission"))?;
+        let previous = unique._node.bytes();
+        if required <= previous {
+            return Ok(());
+        }
+        if !unique._node.grow_at_least(required) {
+            return Err(overloaded());
+        }
+        if !unique._group.grow_at_least(required) {
+            let _ = unique._node.shrink_to(previous);
+            return Err(overloaded());
+        }
+        Ok(())
+    }
+
+    /// Adjust a uniquely owned reservation up or down to an exact post-capture
+    /// retained bound, refunding transient staging capacity when smaller.
+    pub fn adjust(bytes: &mut Arc<Self>, target: usize) -> Result<(), ExecutionError> {
+        let current = Arc::get_mut(bytes)
+            .ok_or(ExecutionError::Invalid("shared capture admission"))?
+            ._node
+            .bytes();
+        if target <= current {
+            Self::shrink(bytes, target)
+        } else {
+            Self::grow_at_least(bytes, target)
+        }
     }
 }
 
@@ -360,7 +390,7 @@ impl Admission {
         group: GroupHistory,
         bytes: usize,
     ) -> Result<(CellLease, Arc<Bytes>), Failure> {
-        self.reserve_retry(cell, group, bytes, bytes, None)
+        self.reserve_retry(cell, group, bytes, None)
     }
 
     pub(super) fn reserve_retry(
@@ -368,7 +398,6 @@ impl Admission {
         cell: &CellHistory,
         group: GroupHistory,
         bytes: usize,
-        full: usize,
         credit: Option<SqlStageCredit>,
     ) -> Result<(CellLease, Arc<Bytes>), Failure> {
         let mut state = self
@@ -387,23 +416,8 @@ impl Admission {
                     tokio::sync::TryAcquireError::Closed => unavailable(),
                 })
             })?;
-        // A queued reservation can fit even when another cell is already
-        // using the capture headroom in this group. Wait for that credit
-        // before dispatch instead of doing physical work and then failing
-        // growth. Reserve only the queued bytes below. The eventual growth
-        // still checks both banks atomically before entering SQLite.
-        if full > bytes && !state.closed && !state.retired.contains(&group) {
-            if let Some(bank) = state.groups.get(&group).and_then(Weak::upgrade) {
-                let (used, _) = bank.usage();
-                if full > bank.capacity().0.saturating_sub(used) {
-                    self.performance.increment(
-                        crate::raft::performance::Counter::SqlGroupAdmissionRefusals,
-                        1,
-                    );
-                    return Err(Failure::capacity(&bank, full, None));
-                }
-            }
-        }
+        // Reserve only the initial stage estimate. Capture growth charges
+        // the observed LTX size against both banks before preparation.
         let bytes = self.reserve_bytes(&mut state, group, bytes, credit)?;
         state.cells.insert(key.clone());
         Ok((

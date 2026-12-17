@@ -1,25 +1,38 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 use super::*;
-use rusqlite::OptionalExtension;
 
 pub(super) fn read(
     connection: &rusqlite::Connection,
     max: u32,
 ) -> Result<EffectSummary, ExecutionError> {
-    let scan = |table: &str, column: &str| -> Result<(u64, Option<u64>), ExecutionError> {
-        let kind: Option<String> = connection
-            .query_row(
-                "SELECT type FROM sqlite_schema WHERE name=?1",
-                [table],
-                |row| row.get(0),
-            )
-            .optional()
+    let facet_table = crate::application::consensus::native_work::FACET_ALARMS;
+    let mut existing = std::collections::BTreeSet::<String>::new();
+    {
+        let mut statement = connection
+            .prepare("SELECT name, type FROM sqlite_schema WHERE name IN (?1, ?2, ?3, ?4, ?5)")
             .map_err(storage)?;
-        match kind.as_deref() {
-            None => return Ok((0, None)),
-            Some("table") => (),
-            _ => return Err(ExecutionError::Invalid("effect summary schema")),
+        let mut rows = statement
+            .query([
+                "__sys_raft_alarms",
+                "__sys_raft_native_work",
+                facet_table,
+                "__sys_raft_outbox",
+                "__sys_raft_binding_intents",
+            ])
+            .map_err(storage)?;
+        while let Some(row) = rows.next().map_err(storage)? {
+            let name: String = row.get(0).map_err(storage)?;
+            let kind: String = row.get(1).map_err(storage)?;
+            if kind != "table" {
+                return Err(ExecutionError::Invalid("effect summary schema"));
+            }
+            existing.insert(name);
+        }
+    }
+    let scan = |table: &str, column: &str| -> Result<(u64, Option<u64>), ExecutionError> {
+        if !existing.contains(table) {
+            return Ok((0, None));
         }
         // Only constant internal identifiers reach this function. Limit the scan
         // before aggregation; corrupt/unbounded effect state cannot monopolize a worker.
@@ -36,10 +49,7 @@ pub(super) fn read(
     };
     let (_, alarm) = scan("__sys_raft_alarms", "due")?;
     let (_, callback) = scan("__sys_raft_native_work", "due")?;
-    let (_, facet) = scan(
-        crate::application::consensus::native_work::FACET_ALARMS,
-        "due",
-    )?;
+    let (_, facet) = scan(facet_table, "due")?;
     let next_alarm_unix_millis = alarm.into_iter().chain(callback).chain(facet).min();
     let (pending_outbox, _) = scan("__sys_raft_outbox", "next_at")?;
     let (calls, _) = scan("__sys_raft_binding_intents", "next_at")?;

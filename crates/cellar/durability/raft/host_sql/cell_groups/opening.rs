@@ -8,7 +8,7 @@ use std::task::{Context, Poll, Waker};
 
 struct CommandStart {
     forecast: Option<SettlementForecast>,
-    growth: Option<admission::CaptureCharge>,
+    incremental: bool,
     stage: Capture,
     authority: Option<CellExecutionAuthority>,
     activation: Option<RpcActivation>,
@@ -80,6 +80,7 @@ impl Starting {
 
 enum Start {
     Opening(Box<(CellSqlOptions, Starting)>),
+    Warm(Box<(Capture, CellPrivateExecutor, Option<RpcActivation>)>),
     Replay(Box<CellSqlEnrollment>),
 }
 
@@ -175,7 +176,7 @@ impl Cells {
                     };
                     let Stage {
                         forecast,
-                        growth,
+                        incremental,
                         options,
                         authority,
                         attempt,
@@ -192,11 +193,44 @@ impl Cells {
                         lease,
                         bytes,
                     };
+                    let mut authority = authority;
+                    if let Some(parked) = self.warm_writers.take(&cell) {
+                        let reuse = self
+                            .performance
+                            .timer(crate::raft::performance::Operation::SqlWorkspaceReuse);
+                        let (writer, pin) = parked.into_parts();
+                        let resumed = match &options {
+                            CellSqlOptions::Materialized(materialized) => {
+                                writer.resume_materialized(materialized, authority)
+                            }
+                            CellSqlOptions::Extents(rooted) => writer.resume_rooted(
+                                &rooted.images,
+                                rooted.application_digest,
+                                rooted.limits,
+                                &rooted.sqlite_vfs,
+                                self.root_apply_limits,
+                                authority,
+                            ),
+                        };
+                        match resumed {
+                            Ok(executor) => {
+                                reuse.finish(true);
+                                drop(pin);
+                                return Ok(Start::Warm(Box::new((capture, executor, activation))));
+                            }
+                            Err(refused) => {
+                                reuse.finish(false);
+                                let (writer, returned) = *refused;
+                                authority = returned;
+                                self.evict_warm_writer(writer, pin, domain);
+                            }
+                        }
+                    }
                     Ok(Start::Opening(Box::new((
                         options,
                         Starting::Command(Box::new(CommandStart {
                             forecast,
-                            growth,
+                            incremental,
                             stage: capture,
                             authority: Some(authority),
                             activation,
@@ -246,70 +280,17 @@ impl Cells {
         match start {
             Ok(Start::Opening(starting)) => {
                 let (options, mut starting) = *starting;
-                if let (Starting::Command(command), CellSqlOptions::Extents(root)) =
-                    (&starting, &options)
-                {
-                    if command.growth.is_some()
-                        && self.warm.as_ref().is_some_and(|writer| {
-                            command.authority.as_ref().is_some_and(|authority| {
-                                writer.matches(
-                                    authority,
-                                    &root.images,
-                                    root.application_digest,
-                                    &root.sqlite_vfs,
-                                )
-                            })
-                        })
-                    {
-                        let Starting::Command(command) = starting else {
-                            unreachable!()
-                        };
-                        let mut command = *command;
-                        let reuse = self
-                            .performance
-                            .timer(crate::raft::performance::Operation::SqlWorkspaceReuse);
-                        let opened = (|| {
-                            let charge = command.growth.take().ok_or_else(unavailable)?;
-                            let growth = self
-                                .performance
-                                .timer(crate::raft::performance::Operation::SqlCaptureGrowth);
-                            let result = Bytes::grow_capture(&mut command.stage.bytes, charge);
-                            growth.finish(result.is_ok());
-                            result?;
-                            let authority = command.authority.take().ok_or_else(unavailable)?;
-                            self.warm.take().ok_or_else(unavailable)?.resume(authority)
-                        })();
-                        reuse.finish(opened.is_ok());
-                        let success = match opened {
-                            Ok(executor) => self.capture_stage(
-                                cell,
-                                command.stage,
-                                reply,
-                                executor,
-                                domain,
-                                now,
-                            ),
-                            Err(error) => {
-                                let _ =
-                                    reply.send(Ok(CellSqlOutcome::FailedBeforeCheckpoint(error)));
-                                false
-                            }
-                        };
-                        timer.finish(success);
-                        return;
-                    }
-                }
                 let task = SqlOpening::new(&options, &cell, domain, self.workspace_lane.clone())
                     .observed(self.performance.clone());
                 let task = match &mut starting {
                     Starting::Command(command) => match command.stage.mode {
                         CellSqlStageMode::InvokeWithSettlement { deadline, .. } => task
-                            .growing_wal(command.growth.is_some())
+                            .growing_wal(command.incremental)
                             .with_forecast(command.forecast.take())
                             .wait_for_capacity_before(deadline)
                             .reserve_completion_time(now, deadline),
                         CellSqlStageMode::InvokeBefore(deadline) => task
-                            .growing_wal(command.growth.is_some())
+                            .growing_wal(command.incremental)
                             .wait_for_capacity_before(deadline),
                         _ => task,
                     },
@@ -329,6 +310,16 @@ impl Cells {
                     ))),
                     _slot: slot.into(),
                 });
+            }
+            Ok(Start::Warm(warm)) => {
+                let (stage, executor, activation) = *warm;
+                let success = match activation {
+                    Some(activation) => {
+                        self.capture_rpc(cell, stage, reply, (executor, activation), domain, now)
+                    }
+                    None => self.capture_stage(cell, stage, reply, executor, domain, now),
+                };
+                timer.finish(success);
             }
             Ok(Start::Replay(enrollment)) => {
                 timer.finish(true);
@@ -409,36 +400,17 @@ impl Cells {
                 frame
                     .task
                     .poll_with(&mut cx, admission, |root| match &mut frame.starting {
-                        Starting::Command(command) => {
-                            // The physical lane has prepared its separately charged
-                            // workspace. Refuse without entering application code
-                            // if either byte bank cannot fund the entire capture.
-                            let reusable = command.growth.is_some() && self.reuse_cell_writers;
-                            if let Some(charge) = command.growth.take() {
-                                let timer = self
-                                    .performance
-                                    .timer(crate::raft::performance::Operation::SqlCaptureGrowth);
-                                let result = Bytes::grow_capture(&mut command.stage.bytes, charge);
-                                timer.finish(result.is_ok());
-                                result?;
-                            }
-                            command
-                                .stage
-                                .options
-                                .clone()
-                                .open(
-                                    root,
-                                    command.authority.take().ok_or_else(unavailable)?,
-                                    self.root_apply_limits,
-                                )
-                                .map(|mut executor| {
-                                    if reusable {
-                                        executor.allow_reuse();
-                                    }
-                                    Box::new(executor)
-                                })
-                                .map(Opened::Command)
-                        }
+                        Starting::Command(command) => command
+                            .stage
+                            .options
+                            .clone()
+                            .open(
+                                root,
+                                command.authority.take().ok_or_else(unavailable)?,
+                                self.root_apply_limits,
+                            )
+                            .map(Box::new)
+                            .map(Opened::Command),
                         Starting::Enrollment(enrollment) => enrollment
                             .options
                             .clone()
@@ -557,8 +529,11 @@ impl Cells {
             .bytes()
             .len()
             .checked_add(4096)
-            .ok_or_else(overloaded)?;
-        Bytes::shrink(&mut bytes, retained)?;
+            .ok_or_else(overloaded);
+        if let Err(error) = retained.and_then(|retained| Bytes::adjust(&mut bytes, retained)) {
+            executor.close()?;
+            return Err(error);
+        }
         let prepared = CellSqlPrepared {
             prepared,
             _bytes: bytes,

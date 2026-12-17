@@ -390,6 +390,12 @@ impl MainWorkspace {
             }
         }
         state.slots[index].hydrated = true;
+        // Once this extent is copied and verified into the local main file,
+        // release its read-cache handle so open/warm workspaces do not pin
+        // shared `ScratchPool` file reservations or extent descriptors.
+        if let Some(image) = &self.image {
+            let _ = image.evict_all();
+        }
         Ok(())
     }
 

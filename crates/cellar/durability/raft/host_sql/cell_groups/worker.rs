@@ -32,7 +32,7 @@ pub(super) enum Callback {
 
 pub(super) struct Stage {
     pub forecast: Option<SettlementForecast>,
-    pub growth: Option<admission::CaptureCharge>,
+    pub incremental: bool,
     pub options: CellSqlOptions,
     pub authority: CellExecutionAuthority,
     pub attempt: CommandAttempt,
@@ -162,21 +162,26 @@ impl Producer {
     }
 }
 
-// A worker prepares one rooted workspace at a time. Keep one successor
-// ready to feed that lane, without using all pending-cell slots to queue
-// speculative work whose deadline can expire behind physical cleanup.
-const MAX_SPECULATIVE_OPENINGS: usize = 2;
+struct Evicting {
+    task: super::cleanup_task::CleanupTask,
+    waker: std::task::Waker,
+    _pin: warm_writers::WarmGroupPin,
+}
+
+// Match the per-worker workspace opening concurrency without queueing deep
+// speculative backlogs whose deadlines expire behind physical I/O.
+const MAX_SPECULATIVE_OPENINGS: usize = 16;
 
 pub(in crate::raft::host_sql) struct Cells {
     opening: VecDeque<opening::Opening>,
-    reuse_cell_writers: bool,
-    warm: Option<Box<crate::raft::execution::WarmCellWriter>>,
-    evicting: Option<super::cleanup_task::CleanupTask>,
     workspace_lane: Arc<tokio::sync::Semaphore>,
     pending: BTreeMap<CellHistory, Pending>,
     suspended: VecDeque<rpc::Suspended>,
     preparing: VecDeque<Preparing>,
     retiring: VecDeque<Retiring>,
+    warm_writers: warm_writers::WarmWriterCache,
+    evicting: VecDeque<Evicting>,
+    seen_retired_epoch: u64,
     activations: Arc<RpcCache>,
     wake: Arc<crate::raft::host_sql::WorkerWake>,
     performance: Arc<crate::raft::performance::Registry>,
@@ -188,24 +193,100 @@ impl Cells {
         activations: Arc<RpcCache>,
         wake: Arc<crate::raft::host_sql::WorkerWake>,
         performance: Arc<crate::raft::performance::Registry>,
-        reuse_cell_writers: bool,
         root_apply_limits: Option<cellar_ltx::apply::ApplyLimits>,
+        warm_capacity: usize,
+        warm_tracker: Arc<warm_writers::WarmWriterTracker>,
     ) -> Self {
+        let seen_retired_epoch = warm_tracker.retired_epoch();
         Self {
             opening: VecDeque::new(),
-            reuse_cell_writers,
-            warm: None,
-            evicting: None,
-            workspace_lane: Arc::new(tokio::sync::Semaphore::new(1)),
+            workspace_lane: Arc::new(tokio::sync::Semaphore::new(16)),
             pending: BTreeMap::new(),
             suspended: VecDeque::new(),
             preparing: VecDeque::new(),
             retiring: VecDeque::new(),
+            warm_writers: warm_writers::WarmWriterCache::new(warm_capacity, warm_tracker),
+            evicting: VecDeque::new(),
+            seen_retired_epoch,
             activations,
             wake,
             performance,
             root_apply_limits,
         }
+    }
+
+    pub(super) fn evict_warm_writer(
+        &mut self,
+        writer: crate::raft::execution::WarmCellWriter,
+        pin: warm_writers::WarmGroupPin,
+        domain: &crate::asyncrt::DomainToken,
+    ) {
+        let cleanup = writer.into_cleanup();
+        self.evicting.push_back(Evicting {
+            task: super::cleanup_task::CleanupTask::observed(
+                cleanup,
+                domain,
+                self.performance.clone(),
+            ),
+            waker: std::task::Waker::from(Arc::new(crate::raft::host_sql::ApplyWake(
+                self.wake.clone(),
+            ))),
+            _pin: pin,
+        });
+    }
+
+    pub(super) fn poll_warm_writers(
+        &mut self,
+        domain: &crate::asyncrt::DomainToken,
+        retire_parked: &AtomicBool,
+        now: u64,
+    ) -> Result<bool, ExecutionError> {
+        let mut progressed = false;
+        for _ in 0..self.evicting.len() {
+            let Some(mut frame) = self.evicting.pop_front() else {
+                break;
+            };
+            let mut cx = std::task::Context::from_waker(&frame.waker);
+            match frame.task.poll(&mut cx) {
+                std::task::Poll::Pending => self.evicting.push_back(frame),
+                std::task::Poll::Ready(Err(error)) if preparation::task_failed(&error) => {
+                    self.evicting.push_front(frame);
+                    return Err(error);
+                }
+                std::task::Poll::Ready(result) => {
+                    if let Err(error) = result {
+                        tracing::warn!(%error, "evicted warm SQL writer cleanup failed");
+                    }
+                    drop(frame);
+                    progressed = true;
+                }
+            }
+        }
+        let retired_epoch = self.warm_writers.tracker().retired_epoch();
+        if retire_parked.load(Ordering::Acquire) && !self.warm_writers.is_empty() {
+            for parked in self.warm_writers.drain_all() {
+                let (writer, pin) = parked.into_parts();
+                self.evict_warm_writer(writer, pin, domain);
+                progressed = true;
+            }
+        } else if retired_epoch != self.seen_retired_epoch {
+            self.seen_retired_epoch = retired_epoch;
+            for parked in self.warm_writers.drain_retired() {
+                let (writer, pin) = parked.into_parts();
+                self.evict_warm_writer(writer, pin, domain);
+                progressed = true;
+            }
+        } else if !self.warm_writers.is_empty() {
+            for parked in self
+                .warm_writers
+                .drain_expired(now, warm_writers::IDLE_TTL_MS)
+            {
+                let (writer, pin) = parked.into_parts();
+                self.evict_warm_writer(writer, pin, domain);
+                progressed = true;
+            }
+        }
+        Ok(progressed)
     }
 
     pub fn execute(
@@ -262,7 +343,7 @@ impl Cells {
                     // Only incremental public commands can be shed here. RPC
                     // continuations, enrollment and apply keep their own bounds.
                     Action::Stage(stage)
-                        if stage.growth.is_some()
+                        if stage.incremental
                             && (stage.mode.expired(now)
                                 || (matches!(&stage.options, CellSqlOptions::Extents(_))
                                     && (self.opening.len() >= MAX_SPECULATIVE_OPENINGS
@@ -489,14 +570,14 @@ impl Cells {
         } = retention;
         match result {
             Ok(CellStageOutcome::Prepared(prepared)) => {
-                let shrink = prepared
+                let adjust = prepared
                     .bytes()
                     .len()
                     .checked_add(max_result)
                     .and_then(|n| n.checked_add(4096))
                     .ok_or_else(overloaded)
-                    .and_then(|retained| Bytes::shrink(&mut bytes, retained));
-                if let Err(error) = shrink {
+                    .and_then(|retained| Bytes::adjust(&mut bytes, retained));
+                if let Err(error) = adjust {
                     executor.close()?;
                     if let Some(activation) = activation {
                         activation.close()?;
@@ -530,7 +611,7 @@ impl Cells {
                     .len()
                     .checked_add(4096)
                     .ok_or_else(overloaded)?;
-                Bytes::shrink(&mut bytes, retained)?;
+                Bytes::adjust(&mut bytes, retained)?;
                 Ok(CellSqlOutcome::Receipt(Box::new(CellSqlReceipt {
                     receipt: *receipt,
                     _retention: OutputRetention::Sql { _bytes: bytes },
@@ -583,14 +664,15 @@ impl Cells {
                 }
             }
         }
-        if let Some(mut cleanup) = self.evicting.take() {
-            let waker = std::task::Waker::from(Arc::new(crate::raft::host_sql::ApplyWake(
-                self.wake.clone(),
-            )));
-            result = result.and(cleanup.join(&waker));
+        for mut evicting in std::mem::take(&mut self.evicting) {
+            if let Err(error) = evicting.task.join(&evicting.waker) {
+                result = Err(error);
+            }
         }
-        if let Some(writer) = self.warm.take() {
-            result = result.and(writer.close());
+        for parked in self.warm_writers.drain_all() {
+            if let Err(error) = parked.writer.close() {
+                result = Err(error);
+            }
         }
         let cached = self.activations.close();
         result.and(cached)

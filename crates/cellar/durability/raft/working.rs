@@ -113,6 +113,17 @@ impl Working {
         self.frozen == Some(base.pin().state())
     }
 
+    pub fn matches_pin(&self, base: Option<&GenerationPin>) -> bool {
+        match base {
+            Some(pin) => self.frozen == Some(pin.state()),
+            None => false,
+        }
+    }
+
+    pub fn is_reusable(&self) -> bool {
+        self.frozen.is_some() && self.database.quiescent().is_some()
+    }
+
     pub fn captured_image(&self) -> Option<LtxImage> {
         self.frozen.map(image_position)
     }

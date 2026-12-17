@@ -16,6 +16,7 @@ pub(crate) use cell::{
     CellPrivateRetirement, CellReceiptSettlement, CellRpcDispatch, CellRpcEnvironment,
     CellRpcStart, CellRpcTurn, CellStageCapture, ReceiptSettlement, ReceiptSettlementCapture,
     ReceiptSettlementReconciliation, ReceiptSettlementWork, ReservedBinding, WarmCellWriter,
+    WarmPark,
 };
 pub(crate) use prepared_image::CellPreparedImage;
 pub use submission::{CellPreparedCommand, CellProposalRejection, CellSubmissionOutcome};

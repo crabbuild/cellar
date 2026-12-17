@@ -16,10 +16,6 @@ use crate::raft::receipts::{
 };
 use cellar_logic::cell_group::{CellVersion, MutationSequence};
 
-#[path = "warm_writer.rs"]
-mod warm_writer;
-pub(crate) use warm_writer::WarmCellWriter;
-
 #[path = "cell_preparation.rs"]
 mod preparation;
 pub(crate) use preparation::{CellPrivatePreparation, CellPrivatePrepared, CellStageCapture};
@@ -204,15 +200,133 @@ pub struct CellPrivateExecutor {
     pending: Option<PendingCell>,
     preparing: Option<PreparationOwner>,
     poisoned: bool,
-    reusable: bool,
     receipt_cursor: Option<ClientId>,
     lock: Option<PrivateLock>,
+}
+
+/// A warm writer that cannot serve this authority, returned for eviction.
+pub(crate) type WarmResumeRefusal = Box<(WarmCellWriter, CellExecutionAuthority)>;
+
+/// Settlement either parks the quiescent writer or closes it normally.
+pub(crate) enum WarmPark {
+    Parked(Box<WarmCellWriter>, CellPrivateCleanup),
+    Closed(CellPrivateCleanup),
+}
+
+/// A quiescent, committed SQLite writer retained between mutations on one cell
+/// without holding any group authority, lease, byte permit or log reservation.
+pub(crate) struct WarmCellWriter {
+    options: Options,
+    working: WorkingImage,
+    receipt_cursor: Option<ClientId>,
+    _lock: PrivateLock,
+}
+
+impl WarmCellWriter {
+    /// Close SQLite and capture on the owning SQL worker, returning physical
+    /// directory cleanup to run on a joined background task.
+    pub(crate) fn into_cleanup(self) -> CellPrivateCleanup {
+        let closed = self.working.close_cell_writer().map_err(storage);
+        CellPrivateCleanup {
+            options: Some(self.options),
+            lock: Some(self._lock),
+            closed,
+            discard: true,
+            retirement: None,
+        }
+    }
+
+    pub(crate) fn close(self) -> Result<(), ExecutionError> {
+        let store = self.options.images.root_store().cloned();
+        self.working.close_cell(&self.options).map_err(storage)?;
+        drop(self.options);
+        drop(self._lock);
+        if let Some(store) = store {
+            if store.usage().map_err(storage)?.quarantined {
+                return Err(storage(cellar_ltx::internal::StoreError::Quarantined));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn resume_materialized(
+        self,
+        options: &PrivateOptions,
+        authority: CellExecutionAuthority,
+    ) -> Result<CellPrivateExecutor, WarmResumeRefusal> {
+        if !self.options.compatible_with_materialized(options) {
+            return Err(Box::new((self, authority)));
+        }
+        self.resume_checked(authority)
+    }
+
+    pub(crate) fn resume_rooted(
+        self,
+        store: &cellar_ltx::internal::NodeExtentStore,
+        application_digest: [u8; 32],
+        limits: ExecutionLimits,
+        sqlite_vfs: &Option<String>,
+        root_apply_limits: Option<cellar_ltx::apply::ApplyLimits>,
+        authority: CellExecutionAuthority,
+    ) -> Result<CellPrivateExecutor, WarmResumeRefusal> {
+        if !self.options.compatible_with_extents(
+            store,
+            application_digest,
+            limits,
+            sqlite_vfs,
+            root_apply_limits,
+        ) {
+            return Err(Box::new((self, authority)));
+        }
+        self.resume_checked(authority)
+    }
+
+    fn resume_checked(
+        self,
+        authority: CellExecutionAuthority,
+    ) -> Result<CellPrivateExecutor, WarmResumeRefusal> {
+        if authority.check().is_err()
+            || authority.route().schema_digest != self.options.application_digest
+            || !self.working.matches_cell(&self.options, authority.image())
+        {
+            return Err(Box::new((self, authority)));
+        }
+        // A quarantined inventory admits no new writer. Opening reports it.
+        if self
+            .options
+            .images
+            .root_store()
+            .is_some_and(|store| store.usage().map_or(true, |usage| usage.quarantined))
+        {
+            return Err(Box::new((self, authority)));
+        }
+        if self
+            .working
+            .trim_cell(&self.options, authority.image())
+            .is_err()
+        {
+            return Err(Box::new((self, authority)));
+        }
+        if authority.check().is_err() {
+            return Err(Box::new((self, authority)));
+        }
+        Ok(CellPrivateExecutor {
+            options: self.options,
+            authority: std::sync::Arc::new(authority),
+            working: Some(self.working),
+            pending: None,
+            preparing: None,
+            poisoned: false,
+            receipt_cursor: self.receipt_cursor,
+            lock: Some(self._lock),
+        })
+    }
 }
 
 /// Disposable physical custody before SQL opens or after SQLite and capture
 /// close on their SQL owner. It contains no connection, continuation or callback.
 pub(crate) struct CellPrivateCleanup {
-    options: Options,
+    options: Option<Options>,
     lock: Option<PrivateLock>,
     closed: Result<(), ExecutionError>,
     discard: bool,
@@ -259,11 +373,23 @@ impl CellPrivateCleanup {
     /// A workspace rejected before a SQLite writer or lock was adopted.
     pub(crate) fn unopened_workspace(options: RootPrivateOptions) -> Self {
         Self {
-            options: Options::rooted(options, None),
+            options: Some(Options::rooted(options, None)),
             lock: None,
             closed: Ok(()),
             discard: false,
             retirement: None,
+        }
+    }
+
+    /// Retire preview and log reservations while the settled workspace remains
+    /// parked as a warm writer on its owning SQL worker.
+    pub(crate) fn retirement_only(retirement: CellPrivateRetirement) -> Self {
+        Self {
+            options: None,
+            lock: None,
+            closed: Ok(()),
+            discard: false,
+            retirement: Some(retirement),
         }
     }
 
@@ -283,7 +409,7 @@ impl CellPrivateCleanup {
             _workspace: options.images.workspace().cloned(),
         };
         Ok(Self {
-            options,
+            options: Some(options),
             lock: Some(lock),
             closed: Ok(()),
             discard: false,
@@ -306,12 +432,21 @@ impl CellPrivateCleanup {
             discard,
             retirement,
         } = self;
-        let store = options.images.root_store().cloned();
+        let store = options
+            .as_ref()
+            .and_then(|options| options.images.root_store().cloned())
+            .or_else(|| {
+                retirement
+                    .as_ref()
+                    .and_then(|retirement| retirement.images.root_store().cloned())
+            });
         // Inventory serialization can wait on another cell's physical I/O.
         // This work shares the joined cleanup task, never the SQL callback lane.
         let retired = retirement.map_or(Ok(()), |work| work.finish_observed(performance));
         let discarded = if discard {
-            options.discard_cell_scratch().map_err(storage)
+            options.as_ref().map_or(Ok(()), |options| {
+                options.discard_cell_scratch().map_err(storage)
+            })
         } else {
             Ok(())
         };
@@ -431,7 +566,6 @@ impl CellPrivateExecutor {
             pending: None,
             preparing: None,
             poisoned: false,
-            reusable: false,
             receipt_cursor: None,
             lock: Some(lock),
         })
@@ -1173,12 +1307,63 @@ impl CellPrivateExecutor {
             working.close_cell_writer().map_err(storage)
         });
         Ok(CellPrivateCleanup {
-            options: self.options,
+            options: Some(self.options),
             lock: self.lock,
             closed,
             discard,
             retirement: Some(retirement),
         })
+    }
+
+    /// Whether settlement could still park this captured writer for warm
+    /// reuse. A writer that cannot be parked may release its scratch early.
+    pub(crate) fn may_park_warm(&self) -> bool {
+        self.pending.is_none()
+            && self.lock.is_some()
+            && self
+                .working
+                .as_ref()
+                .is_some_and(|working| working.is_reusable(&self.options))
+            && self
+                .options
+                .images
+                .has_warm_workspace_headroom(self.options.limits)
+    }
+
+    /// Park a settled, quiescent writer for warm reuse when its WAL, reuse
+    /// count and shared extent-store headroom allow; otherwise close normally.
+    pub(crate) fn try_park_warm(
+        mut self,
+        retirement: CellPrivateRetirement,
+    ) -> Result<WarmPark, ExecutionError> {
+        // A writer whose scratch was released after capture has no
+        // workspace or directory lock left to park.
+        if self.pending.is_none()
+            && self.preparing.is_none()
+            && self.lock.is_some()
+            && self
+                .working
+                .as_ref()
+                .is_some_and(|working| working.is_reusable(&self.options))
+            && self
+                .options
+                .images
+                .has_warm_workspace_headroom(self.options.limits)
+        {
+            if let (Some(working), Some(lock)) = (self.working.take(), self.lock.take()) {
+                let warm = WarmCellWriter {
+                    options: self.options,
+                    working,
+                    receipt_cursor: self.receipt_cursor,
+                    _lock: lock,
+                };
+                return Ok(WarmPark::Parked(
+                    Box::new(warm),
+                    CellPrivateCleanup::retirement_only(retirement),
+                ));
+            }
+        }
+        self.close_writer(retirement).map(WarmPark::Closed)
     }
 }
 

@@ -256,11 +256,18 @@ pub(crate) async fn start(
                 "warm SQL capacity must cover active and idle writers"
             );
         }
-        let sql = CellGroupSqlPool::start_with_apply_limits(
+        let warm_writers = if options.warm_writers > 0 {
+            options.warm_writers
+        } else if options.extents.is_some_and(|o| o.reuse_cell_writers) {
+            limits.sql.workers
+        } else {
+            0
+        };
+        let sql = CellGroupSqlPool::start_with_options(
             &log,
             limits.sql,
-            options.extents.is_some_and(|o| o.reuse_cell_writers),
             Some(options.images.apply),
+            warm_writers,
         )?;
         startup.sql = Some(sql.clone());
         let checkpoint = limits

@@ -81,7 +81,9 @@ async fn run_mode(mode: Completion) -> Result<()> {
                 limits.max_pending_cells = if group_limited { 2 } else { 1 };
                 if group_limited {
                     limits.group_pending_cells = 2;
-                    limits.group_bytes = 96 * 1024 * 1024;
+                    // Fits one initial stage reservation (~324 KiB) and refuses
+                    // a second concurrent stage on group bytes alone.
+                    limits.group_bytes = 512 * 1024;
                 }
             })
             .await?;

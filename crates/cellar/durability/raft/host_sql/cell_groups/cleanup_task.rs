@@ -29,6 +29,13 @@ impl CleanupWork for CellPrivateCleanup {
     fn finish(self) -> Result<Self::Output, ExecutionError> {
         self.finish()
     }
+
+    fn finish_observed(
+        self,
+        performance: Option<&std::sync::Arc<crate::raft::performance::Registry>>,
+    ) -> Result<Self::Output, ExecutionError> {
+        CellPrivateCleanup::finish_observed(self, performance)
+    }
 }
 
 impl CleanupWork for CellPrivateRetirement {
@@ -36,6 +43,13 @@ impl CleanupWork for CellPrivateRetirement {
 
     fn finish(self) -> Result<Self::Output, ExecutionError> {
         self.finish()
+    }
+
+    fn finish_observed(
+        self,
+        performance: Option<&std::sync::Arc<crate::raft::performance::Registry>>,
+    ) -> Result<Self::Output, ExecutionError> {
+        CellPrivateRetirement::finish_observed(self, performance)
     }
 }
 

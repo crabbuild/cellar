@@ -111,14 +111,10 @@ impl NodeExtentStore {
         work: &mut RootApplyWork,
         sync: DirectorySync,
     ) -> Result<(), StoreError> {
-        super::publication::read_object_with_sync(&self.inner, id, sync, |offset, bytes| {
-            let start = offset as usize;
-            buffer
-                .get_mut(start..start + bytes.len())
-                .ok_or(StoreError::Integrity)?
-                .copy_from_slice(bytes);
-            Ok(())
-        })?;
+        let output = buffer
+            .get_mut(..id.length() as usize)
+            .ok_or(StoreError::Integrity)?;
+        super::publication::read_object_into_with_sync(&self.inner, id, sync, output)?;
         work.base_bytes_read = work
             .base_bytes_read
             .checked_add(u64::from(id.length()))
@@ -160,7 +156,7 @@ impl NodeExtentStore {
         buffer: &mut [u8],
     ) -> Result<SealedImageRoot, StoreError> {
         check_buffer(buffer)?;
-        let operation = self.begin()?;
+        let operation = self.begin_publication()?;
         let result = (|| {
             self.check_image(
                 &manifest,
@@ -340,7 +336,16 @@ impl NodeExtentStore {
             )?,
         };
         preflight(&current, update, limits)?;
-        let operation = self.begin()?;
+        let operation = if sync == DirectorySync::Deferred {
+            self.begin_publication()?
+        } else {
+            self.begin()?
+        };
+        let write_sync = if sync == DirectorySync::Deferred {
+            DirectorySync::Deferred
+        } else {
+            DirectorySync::ImagePublication
+        };
         let result = (|| {
             let mut deferred = DeferredSyncs::new(self);
             let mut work = RootApplyWork::default();
@@ -390,6 +395,7 @@ impl NodeExtentStore {
                     &mut rolling,
                     &mut work,
                     &mut deferred,
+                    write_sync,
                 )?;
             }
             // Preflight requires a nonempty chain. Every apply_image_file,
@@ -421,20 +427,17 @@ impl NodeExtentStore {
         manifest: &ExtentManifest,
         buffer: &mut [u8],
         work: &mut RootApplyWork,
+        sync: DirectorySync,
     ) -> Result<(), StoreError> {
         let binding = ImageBinding {
             checksum: 0,
             ..manifest.binding()
         };
         let geometry_only = manifest.with_updates(binding, manifest.geometry(), &[])?;
-        self.check_image(
-            &geometry_only,
-            buffer,
-            work,
-            DirectorySync::ImagePublication,
-        )
+        self.check_image(&geometry_only, buffer, work, sync)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_image_file(
         &self,
         before: &ExtentManifest,
@@ -443,6 +446,7 @@ impl NodeExtentStore {
         rolling: &mut Option<u64>,
         work: &mut RootApplyWork,
         deferred: &mut DeferredSyncs,
+        sync: DirectorySync,
     ) -> Result<ExtentManifest, StoreError> {
         let header = file.header();
         let geometry = Geometry::new(
@@ -514,6 +518,9 @@ impl NodeExtentStore {
         if rolling.is_some() && !header.is_snapshot() {
             touched.extend(geometry.extent_count()..old.extent_count());
         }
+        let lock_index = extent_index(lock, header.page_size);
+        let mut checked_extent_0 = false;
+        let mut checked_lock = false;
         let mut updates = Vec::with_capacity(touched.len());
         for index in touched {
             let old_length = old.extent_length(index).unwrap_or(0) as usize;
@@ -526,7 +533,7 @@ impl NodeExtentStore {
                     DirectorySync::ImagePublication,
                 )?;
             } else {
-                buffer.fill(0);
+                buffer[..length].fill(0);
             }
             if length > old_length {
                 buffer[old_length..length].fill(0);
@@ -581,7 +588,28 @@ impl NodeExtentStore {
             }
             let id = ExtentId::of(&buffer[..length])?;
             let exists = self.inner.state()?.objects.contains_key(&id);
-            self.put_extent_bytes_for_image(id, &buffer[..length], deferred)?;
+            self.put_extent_bytes_for_image(id, &buffer[..length], sync, deferred)?;
+            // `put_extent_bytes_for_image` independently verified the destination
+            // file's SHA-256 against `id`, so validating SQLite geometry and the
+            // lock-page hole on `&buffer[..length]` covers the exact on-disk
+            // extent without a redundant open/read/hash pass.
+            if index == 0 {
+                crate::apply::validate_sqlite_geometry(
+                    &buffer[..length],
+                    geometry.page_size(),
+                    geometry.length(),
+                )?;
+                checked_extent_0 = true;
+            }
+            if index == lock_index {
+                let at = (lock - first_page) as usize * geometry.page_size() as usize;
+                if let Some(page) = buffer.get(at..at + geometry.page_size() as usize) {
+                    if page.iter().any(|byte| *byte != 0) {
+                        return Err(ApplyError::Geometry.into());
+                    }
+                }
+                checked_lock = true;
+            }
             work.extents_prepared = work
                 .extents_prepared
                 .checked_add(1)
@@ -609,7 +637,11 @@ impl NodeExtentStore {
             geometry,
             &updates,
         )?;
-        self.check_image_geometry(&manifest, buffer, work)?;
+        let needs_lock_check =
+            geometry.length() > 0 && lock_index < geometry.extent_count() && !checked_lock;
+        if (geometry.length() > 0 && !checked_extent_0) || needs_lock_check {
+            self.check_image_geometry(&manifest, buffer, work, sync)?;
+        }
         Ok(manifest)
     }
 }

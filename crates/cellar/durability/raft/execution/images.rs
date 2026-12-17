@@ -112,6 +112,38 @@ impl From<RootPrivateOptions> for Options {
     }
 }
 
+fn same_execution_limits(a: ExecutionLimits, b: ExecutionLimits) -> bool {
+    a.envelope == b.envelope
+        && a.max_image_bytes == b.max_image_bytes
+        && a.max_result_bytes == b.max_result_bytes
+        && a.max_client_identities == b.max_client_identities
+        && a.max_retained_receipts == b.max_retained_receipts
+        && a.max_pending_transactions == b.max_pending_transactions
+        && a.max_retry_window_ms == b.max_retry_window_ms
+        && a.receipt_reserve_bytes == b.receipt_reserve_bytes
+        && a.receipt_maintenance == b.receipt_maintenance
+}
+
+fn same_apply_limits(
+    a: Option<cellar_ltx::apply::ApplyLimits>,
+    b: Option<cellar_ltx::apply::ApplyLimits>,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a.max_files == b.max_files
+                && a.max_total_encoded_bytes == b.max_total_encoded_bytes
+                && a.max_total_decoded_bytes == b.max_total_decoded_bytes
+                && a.max_total_pages == b.max_total_pages
+                && a.decode.max_encoded_bytes == b.decode.max_encoded_bytes
+                && a.decode.max_decoded_bytes == b.decode.max_decoded_bytes
+                && a.decode.max_pages == b.decode.max_pages
+                && a.decode.max_image_bytes == b.decode.max_image_bytes
+        }
+        _ => false,
+    }
+}
+
 impl Options {
     pub(super) fn rooted(
         options: RootPrivateOptions,
@@ -121,6 +153,34 @@ impl Options {
             root_apply_limits: limits,
             ..options.into()
         }
+    }
+
+    pub(super) fn compatible_with_materialized(&self, other: &PrivateOptions) -> bool {
+        self.application_digest == other.application_digest
+            && same_execution_limits(self.limits, other.limits)
+            && self.sqlite_vfs == other.sqlite_vfs
+            && matches!(
+                &self.images,
+                Images::Materialized(store) if store.same_inventory(&other.images)
+            )
+    }
+
+    pub(super) fn compatible_with_extents(
+        &self,
+        store: &NodeExtentStore,
+        application_digest: [u8; 32],
+        limits: ExecutionLimits,
+        sqlite_vfs: &Option<String>,
+        root_apply_limits: Option<cellar_ltx::apply::ApplyLimits>,
+    ) -> bool {
+        self.application_digest == application_digest
+            && same_execution_limits(self.limits, limits)
+            && self.sqlite_vfs == *sqlite_vfs
+            && same_apply_limits(self.root_apply_limits, root_apply_limits)
+            && matches!(
+                &self.images,
+                Images::Extents { store: mine, .. } if mine.same_inventory(store)
+            )
     }
 
     pub(super) fn prepare_directory(&self) -> Result<(), ExecutionError> {
@@ -526,6 +586,30 @@ impl WorkingImage {
         }
     }
 
+    pub(super) fn matches_cell(
+        &self,
+        options: &Options,
+        base: &crate::raft::cell_groups::CellImagePin,
+    ) -> bool {
+        use crate::raft::cell_groups::CellImagePin;
+        match (self, base) {
+            (Self::Materialized(working), CellImagePin::Materialized(pin)) => {
+                working.matches_pin(Some(pin))
+            }
+            (Self::Rooted(working), CellImagePin::Extents(pin)) => {
+                working.matches_pin(options, pin)
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn is_reusable(&self, options: &Options) -> bool {
+        match self {
+            Self::Materialized(working) => working.is_reusable(),
+            Self::Rooted(working) => working.is_reusable(options),
+        }
+    }
+
     pub fn capture(
         &mut self,
         options: &Options,
@@ -618,6 +702,30 @@ impl Images {
             }
         }
         Ok(())
+    }
+
+    /// Retain a settled workspace as warm only while the shared extent store
+    /// still has spare workspace slots, bytes and root headroom for active work.
+    pub(super) fn has_warm_workspace_headroom(&self, limits: ExecutionLimits) -> bool {
+        match self {
+            Self::Materialized(_) => true,
+            Self::Extents { store, .. } => {
+                let Ok(bounds) = RootPrivateOptions::workspace_bounds(limits) else {
+                    return false;
+                };
+                let Ok(reservation) = bounds.reservation() else {
+                    return false;
+                };
+                let Some((usage, ext_limits)) = store.observer().capture() else {
+                    return false;
+                };
+                !usage.quarantined
+                    && usage.workspaces.saturating_add(2) <= ext_limits.max_workspaces
+                    && usage.bytes.saturating_add(reservation.saturating_mul(2))
+                        <= ext_limits.max_bytes
+                    && usage.roots.saturating_add(16) <= ext_limits.max_roots
+            }
+        }
     }
 
     pub fn matches(&self, base: Option<&Published>) -> bool {
@@ -774,6 +882,7 @@ impl Images {
                 } else {
                     NodeExtentStore::prepare_image_root
                 };
+                let mut buffer = store.acquire_buffer();
                 let prepared = prepare(
                     store,
                     base,
@@ -794,7 +903,7 @@ impl Images {
                         segments,
                     },
                     &self.preparation_limits(options)?,
-                    &mut vec![0; cellar_ltx::internal::EXTENT_BYTES as usize],
+                    &mut buffer,
                 )?;
                 Ok(Preview::Rooted(Arc::new(prepared.image)))
             }

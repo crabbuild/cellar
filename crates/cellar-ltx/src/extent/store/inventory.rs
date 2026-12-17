@@ -80,8 +80,12 @@ impl NodeExtentStore {
 
     /// Serialize image operations from bounded blocking owners sharing one
     /// node inventory. Disposable workspace directories have independent IDs
-    /// and share the byte ledger without taking the image I/O lane. Waiting operations retain their caller's admission and
-    /// must be joined at shutdown. Never call this mode on an async executor.
+    /// and share the byte ledger without taking the exclusive lane; deferred
+    /// image publications share a concurrent publication gate with per-key
+    /// in-flight deduplication while exclusive operations (collection, durable
+    /// seals, reference reconciliation) drain active publications first.
+    /// Waiting operations retain their caller's admission and must be joined
+    /// at shutdown. Never call this mode on an async executor.
     ///
     /// An optional pre-provisioned `disposable` child is exclusively locked
     /// and used only for disposable or growing workspaces. It may be volatile.
@@ -236,6 +240,7 @@ impl NodeExtentStore {
                 settled: std::sync::atomic::AtomicU64::new(0),
                 settling: Mutex::new(owed::Turn::Idle),
                 sync_progress: Condvar::new(),
+                scratch_buffers: Mutex::new(Vec::new()),
                 _lock: lock,
             }),
         })
@@ -296,14 +301,13 @@ impl NodeExtentStore {
         let mut file = self
             .inner
             .checked_file(&path, u64::from(reference.length))?;
-        let mut bytes = Vec::with_capacity(reference.length as usize);
-        while bytes.len() < reference.length as usize {
-            let count = (reference.length as usize - bytes.len()).min(65536);
-            let next = file.read_exact_at(bytes.len() as u64, count)?;
-            if next.len() != count {
-                return Err(StoreError::Integrity);
-            }
-            bytes.extend_from_slice(&next);
+        let len = reference.length as usize;
+        let mut bytes = vec![0u8; len];
+        let mut offset = 0usize;
+        while offset < len {
+            let count = (len - offset).min(65536);
+            file.read_exact_into_at(offset as u64, &mut bytes[offset..offset + count])?;
+            offset += count;
         }
         if file.file_len()? != u64::from(reference.length) {
             return Err(StoreError::Integrity);

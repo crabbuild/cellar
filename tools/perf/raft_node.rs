@@ -156,7 +156,7 @@ async fn bind_raft_listeners(peer: &RaftPeerNode) -> Result<NodeRaftListeners> {
     })
 }
 
-#[tokio::main(flavor = "multi_thread", worker_threads = 1)]
+#[tokio::main(flavor = "multi_thread")]
 async fn main() -> Result<()> {
     let filter = match std::env::var("RUST_LOG") {
         Ok(value) => tracing_subscriber::EnvFilter::try_new(value).context("invalid RUST_LOG")?,
@@ -252,14 +252,23 @@ async fn main() -> Result<()> {
         "invalid archive byte budget"
     );
     let archive_max_unarchived_bytes = archive_max_unarchived_mib * 1024 * 1024;
+    let default_sql_workers = std::thread::available_parallelism()
+        .map_or(RaftHostOptions::default().blocking_workers, |n| {
+            n.get().clamp(2, 16)
+        });
     let sql_workers: usize = std::env::var("RAFT_SQL_WORKERS")
-        .unwrap_or_else(|_| RaftHostOptions::default().blocking_workers.to_string())
+        .unwrap_or_else(|_| default_sql_workers.to_string())
         .parse()?;
     let sql_worker_queue: usize = std::env::var("RAFT_SQL_WORKER_QUEUE")
         .unwrap_or_else(|_| RaftHostOptions::default().worker_queue.to_string())
         .parse()?;
+    let warm_writers: usize = std::env::var("RAFT_WARM_WRITERS")
+        .unwrap_or_else(|_| "512".into())
+        .parse()?;
     ensure!(
-        (1..=16).contains(&sql_workers) && (1..=256).contains(&sql_worker_queue),
+        (1..=16).contains(&sql_workers)
+            && (1..=256).contains(&sql_worker_queue)
+            && warm_writers <= 1024,
         "invalid SQL worker configuration"
     );
     let workload = match std::env::var("RAFT_WORKLOAD").as_deref() {
@@ -377,6 +386,7 @@ async fn main() -> Result<()> {
         max_requests: 256,
         blocking_workers: sql_workers,
         worker_queue: sql_worker_queue,
+        warm_writers,
         ..Default::default()
     };
     if let Some(value) = std::env::var_os("RAFT_SMALL_DELTA") {
