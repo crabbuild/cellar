@@ -1034,6 +1034,10 @@ pub(super) async fn preview_retirement_progress(
 ) -> Result<()> {
     sql::preview_retirement_progress(reconcile, store).await
 }
+
+pub(super) async fn warm_writer_reuse() -> Result<()> {
+    sql::warm_writer_reuse().await
+}
 #[allow(unused_imports)]
 pub(super) use sql::unproved_s3_responses;
 pub(super) use sql::{

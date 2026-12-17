@@ -147,12 +147,14 @@ pub(crate) async fn commands_with_transport(rooted: bool, tcp: bool) -> Result<(
         first.deadline_ms()
     );
     let other_pool = fixture.appliers[&(1, route.history)].0.clone();
-    // The dropped response retained the private producer. Wait until its large
-    // SQL workspace has settled into the small prepared command before resuming;
-    // otherwise the worker is still completing the same preparation.
+    // The dropped response retained the private producer. Until preparation
+    // publishes it, the producer keeps at least its initial stage reservation
+    // (256 KiB of SQL overhead plus the result allowance). Publication adjusts
+    // that to the small prepared command. Resuming earlier finds the worker
+    // still completing the same preparation.
     loop {
         let usage = pool.usage()?;
-        if usage.queued_or_running == 0 && usage.retained_bytes < 1024 * 1024 {
+        if usage.queued_or_running == 0 && usage.retained_bytes < 256 * 1024 {
             break;
         }
         if tokio::time::Instant::now() >= settle {

@@ -705,7 +705,7 @@ async fn one_returned_node_item_grants_one_retry_and_is_redeemed_once() -> anyho
         assert_eq!(f.admission.usage()?, (0, 32, 1));
         let admitted = f
             .admission
-            .reserve_retry(&cell_b, group, 32, 32, Some(credit))
+            .reserve_retry(&cell_b, group, 32, Some(credit))
             .map_err(|failure| failure.error)?;
         assert_eq!(f.admission.usage()?, (1, 32, 1));
         assert!(second.as_mut().now_or_never().is_none());
@@ -739,12 +739,45 @@ async fn retry_credit_cannot_bypass_group_retirement_or_change_size() -> anyhow:
         let bytes = if retired { 32 } else { 33 };
         let failure = f
             .admission
-            .reserve_retry(&local, group, bytes, bytes, Some(credit))
+            .reserve_retry(&local, group, bytes, Some(credit))
             .err()
             .expect("refused");
         assert!(failure.wait.is_none());
         assert_eq!(f.admission.usage()?, (0, 0, 0));
     }
+    f.close().await
+}
+
+#[tokio::test]
+async fn dynamic_growth_charges_both_banks_and_rolls_back_on_group_refusal() -> anyhow::Result<()> {
+    let f = Fixture::new(4, 4).await?;
+    let group_a = group(10)?;
+    let group_b = group(11)?;
+    let (lease_a, mut bytes_a) = f.admission.reserve(&cell(group_a, "a")?, group_a, 16)?;
+    let (lease_b, mut bytes_b) = f.admission.reserve(&cell(group_b, "b")?, group_b, 16)?;
+    assert_eq!(f.admission.usage()?, (2, 32, 2));
+
+    // Grow within both node (128) and group (64) bounds.
+    Bytes::grow_at_least(&mut bytes_a, 48)?;
+    assert_eq!(f.admission.usage()?, (2, 64, 2));
+
+    // Growing past group_a's 64-byte cap must fail with Overloaded and leave
+    // node-bank accounting completely rolled back to 64 bytes.
+    let err = Bytes::grow_at_least(&mut bytes_a, 72).expect_err("exceeds group cap");
+    assert!(matches!(
+        err,
+        ExecutionError::Refused(CommandFailure::Overloaded)
+    ));
+    assert_eq!(f.admission.usage()?, (2, 64, 2));
+
+    // Grow group_b to fill node cap (48 + 64 = 112 <= 128), then adjust down.
+    Bytes::adjust(&mut bytes_b, 64)?;
+    assert_eq!(f.admission.usage()?, (2, 112, 2));
+    Bytes::adjust(&mut bytes_a, 24)?;
+    assert_eq!(f.admission.usage()?, (2, 88, 2));
+
+    drop((lease_a, bytes_a, lease_b, bytes_b));
+    assert_eq!(f.admission.usage()?, (0, 0, 0));
     f.close().await
 }
 
@@ -780,28 +813,28 @@ async fn equal_size_claims_queue_in_order_and_cancel_without_losing_credit() -> 
 }
 
 #[tokio::test]
-async fn known_group_pressure_waits_for_capture_headroom_before_queueing() -> anyhow::Result<()> {
-    use futures_util::FutureExt;
+async fn known_group_pressure_admits_initial_bytes_and_refuses_only_observed_growth(
+) -> anyhow::Result<()> {
     let f = Fixture::new(4, 3).await?;
     let group = group(6)?;
     let local = cell(group, "a")?;
     let held = f.admission.reserve_read(group, 16)?;
-    let failure = f
+    // The worst-case capture would not fit, but the initial estimate does.
+    let (lease, mut bytes) = f
         .admission
-        .reserve_retry(&local, group, 8, 56, None)
-        .err()
-        .expect("capture pressure");
-    let wait = failure.wait.expect("can fit after release");
-    assert!(wait.released().now_or_never().is_none());
-    assert_eq!(f.admission.usage()?, (0, 16, 1));
-    drop(held);
-    assert!(wait.released().now_or_never().is_some());
-    let staged = f
-        .admission
-        .reserve_retry(&local, group, 8, 56, None)
+        .reserve_retry(&local, group, 8, None)
         .map_err(|failure| failure.error)?;
-    assert_eq!(f.admission.usage()?, (1, 8, 1));
-    drop(staged);
+    assert_eq!(f.admission.usage()?, (1, 24, 2));
+    // Only an observed capture that exceeds the group refuses, atomically.
+    assert!(matches!(
+        Bytes::grow_at_least(&mut bytes, 56),
+        Err(ExecutionError::Refused(CommandFailure::Overloaded))
+    ));
+    assert_eq!(f.admission.usage()?, (1, 24, 2));
+    drop(held);
+    Bytes::grow_at_least(&mut bytes, 56)?;
+    assert_eq!(f.admission.usage()?, (1, 56, 1));
+    drop((lease, bytes));
     f.close().await
 }
 

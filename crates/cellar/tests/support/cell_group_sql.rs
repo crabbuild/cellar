@@ -571,6 +571,10 @@ pub(super) async fn preview_retirement_progress(
     Box::pin(retirement::progress(reconcile, store)).await
 }
 
+pub(super) async fn warm_writer_reuse() -> Result<()> {
+    Box::pin(retirement::warm_writer_reuse()).await
+}
+
 pub(super) async fn reconcile_captured_receipt(
     rooted: bool,
     store: Arc<object_store::memory::InMemory>,

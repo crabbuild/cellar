@@ -114,16 +114,29 @@ pub fn shared(
     })
 }
 
-/// Back one shared live-image bank plus the actual rooted writer workspace.
+/// Back one shared live-image bank plus active and warm rooted writer workspaces.
 /// The generic 64-GiB extent default is not a lab disk reservation.
 pub fn extents(host: &RaftHostOptions) -> Result<RaftExtentOptions> {
     use cellar::raft::verification::RootPrivateOptions;
     let workspace = RootPrivateOptions::workspace_bounds(host.execution)?.reservation()?;
+    let active_workspaces = host.blocking_workers.saturating_mul(4).max(16);
+    let total_workspaces = host
+        .warm_writers
+        .saturating_add(active_workspaces)
+        .min(1024);
     let mut options = RaftExtentOptions::default();
+    options.inventory.max_workspaces = options.inventory.max_workspaces.max(total_workspaces);
+    options.inventory.max_roots = options.inventory.max_roots.max(16_384);
+    options.inventory.max_objects = options.inventory.max_objects.max(32_768);
     options.inventory.max_bytes = workspace
-        .checked_add(host.images.max_bytes)
+        .checked_mul(total_workspaces as u64)
+        .and_then(|n| n.checked_add(host.images.max_bytes))
         .and_then(|n| n.checked_add(4 * host.execution.max_image_bytes))
         .context("shared extent inventory reservation")?;
+    options.cache_scratch.max_files = options
+        .cache_scratch
+        .max_files
+        .max(active_workspaces.saturating_mul(8).min(512));
     Ok(options)
 }
 

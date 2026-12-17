@@ -47,12 +47,12 @@ pub(crate) async fn verify(rooted: bool, check: Check) -> Result<()> {
     };
     let fixture = RuntimeCluster::from_cluster(cluster, 256, 256, 1_000_000).await?;
     let (mut fixture, route, _, _) = enroll_sql_cells(fixture, rooted, filesystem).await?;
-    // Under pressure the bank holds the retained first apply (71,320,449 bytes)
-    // and the successor's fresh apply (71,324,898), but not also the
+    // Under pressure the bank holds the retained first apply (~5,260,161 bytes)
+    // and the successor's fresh apply (~5,264,610), but not also the
     // 99,202-byte prefetch that reusing it would keep, so the successor must
     // evict the prefetch.
     let bank = if matches!(check, Check::Pressure) {
-        142_695_000
+        10_574_424
     } else {
         512 * 1024 * 1024
     };

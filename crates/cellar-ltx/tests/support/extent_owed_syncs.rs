@@ -412,3 +412,148 @@ fn failed_live_removal_keeps_credit_and_quarantines() {
     assert_eq!((usage.bytes, usage.objects), (bytes.len() as u64, 1));
     assert!(matches!(store.reclaim(16), Err(StoreError::Quarantined)));
 }
+
+#[test]
+fn serialized_deferred_publications_run_concurrently_and_deduplicate() {
+    use cellar_ltx::internal::NodeExtentLimits;
+
+    let (fixture_a, before_a) = Fixture::new(4096, 4096);
+    let after_a = fixture_a.mutate("UPDATE counter SET value=11");
+    let after_b = fixture_a.mutate("UPDATE counter SET value=22");
+    let encoded_a = delta(&before_a, &after_a, 4096, 2, true);
+    let encoded_b = delta(&before_a, &after_b, 4096, 2, true);
+
+    let root = tempfile::tempdir().unwrap();
+    let files = Arc::new(bounded_files::BoundedFiles {
+        directory: root.path().into(),
+        metrics: Arc::default(),
+    });
+    files.metrics.writeback_mode.store(1, Ordering::Release);
+    let store = NodeExtentStore::open_serialized(
+        root.path().join("store"),
+        files.clone(),
+        NodeExtentLimits::default(),
+    )
+    .unwrap();
+
+    let mut buffer = vec![0; EXTENT_BYTES as usize];
+    let base_manifest = manifest(&before_a, 4096, 1, true);
+    store
+        .put_extent_bytes(base_manifest.extent(0).unwrap(), &before_a)
+        .unwrap();
+    let base = Arc::new(store.seal_image_root(base_manifest, &mut buffer).unwrap());
+    store.retain_only(&[base.reference()]).unwrap();
+
+    let store_a = store.clone();
+    let base_a = base.clone();
+    let enc_a = encoded_a.clone();
+    let bytes_a = after_a.clone();
+    let t_a = std::thread::spawn(move || {
+        let mut buf = vec![0; EXTENT_BYTES as usize];
+        let expected = manifest(&bytes_a, 4096, 2, true);
+        let file = ltx::decode_file_bounded(&enc_a, Default::default()).unwrap();
+        let update = ImageRootUpdate {
+            base: base_a.reference(),
+            result: reference(&expected),
+            binding: expected.binding(),
+            geometry: expected.geometry(),
+            segments: vec![LtxSegment {
+                bytes: &enc_a,
+                min_txid: file.header().min_txid,
+                max_txid: file.header().max_txid,
+                page_count: file.pages().len(),
+                decoded_bytes: file.decoded_bytes(),
+            }],
+        };
+        store_a
+            .prepare_deferred_transient_image_root(
+                Some(&base_a),
+                &update,
+                &ApplyLimits::default(),
+                &mut buf,
+            )
+            .unwrap()
+            .image
+    });
+
+    let store_b = store.clone();
+    let base_b = base.clone();
+    let enc_b = encoded_b.clone();
+    let bytes_b = after_b.clone();
+    let t_b = std::thread::spawn(move || {
+        let mut buf = vec![0; EXTENT_BYTES as usize];
+        let expected = manifest(&bytes_b, 4096, 2, true);
+        let file = ltx::decode_file_bounded(&enc_b, Default::default()).unwrap();
+        let update = ImageRootUpdate {
+            base: base_b.reference(),
+            result: reference(&expected),
+            binding: expected.binding(),
+            geometry: expected.geometry(),
+            segments: vec![LtxSegment {
+                bytes: &enc_b,
+                min_txid: file.header().min_txid,
+                max_txid: file.header().max_txid,
+                page_count: file.pages().len(),
+                decoded_bytes: file.decoded_bytes(),
+            }],
+        };
+        store_b
+            .prepare_deferred_transient_image_root(
+                Some(&base_b),
+                &update,
+                &ApplyLimits::default(),
+                &mut buf,
+            )
+            .unwrap()
+            .image
+    });
+
+    // Race a duplicate publication of `after_a` concurrently with `t_a` to test
+    // per-key `inflight_objects` and `inflight_roots` deduplication.
+    let store_dup = store.clone();
+    let base_dup = base.clone();
+    let enc_dup = encoded_a.clone();
+    let bytes_dup = after_a.clone();
+    let t_dup = std::thread::spawn(move || {
+        let mut buf = vec![0; EXTENT_BYTES as usize];
+        let expected = manifest(&bytes_dup, 4096, 2, true);
+        let file = ltx::decode_file_bounded(&enc_dup, Default::default()).unwrap();
+        let update = ImageRootUpdate {
+            base: base_dup.reference(),
+            result: reference(&expected),
+            binding: expected.binding(),
+            geometry: expected.geometry(),
+            segments: vec![LtxSegment {
+                bytes: &enc_dup,
+                min_txid: file.header().min_txid,
+                max_txid: file.header().max_txid,
+                page_count: file.pages().len(),
+                decoded_bytes: file.decoded_bytes(),
+            }],
+        };
+        store_dup
+            .prepare_deferred_transient_image_root(
+                Some(&base_dup),
+                &update,
+                &ApplyLimits::default(),
+                &mut buf,
+            )
+            .unwrap()
+            .image
+    });
+
+    let img_a = t_a.join().unwrap();
+    let img_b = t_b.join().unwrap();
+    let img_dup = t_dup.join().unwrap();
+    assert_eq!(img_a.reference(), img_dup.reference());
+    assert_ne!(img_a.reference(), img_b.reference());
+    assert!(!store.barrier().unwrap().settled());
+    store.barrier().unwrap().settle().unwrap();
+    assert!(store.barrier().unwrap().settled());
+    fixture_a.query(&img_a, 11);
+    fixture_a.query(&img_b, 22);
+    drop(img_a);
+    drop(img_dup);
+    drop(img_b);
+    assert!(store.reclaim(64).unwrap() > 0);
+}

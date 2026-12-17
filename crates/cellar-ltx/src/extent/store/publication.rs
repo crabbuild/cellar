@@ -16,8 +16,44 @@ pub(super) fn read_object_with_sync(
     inner: &Inner,
     id: ExtentId,
     sync: DirectorySync,
-    mut consume: impl FnMut(u64, &[u8]) -> Result<(), StoreError>,
+    consume: impl FnMut(u64, &[u8]) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
+    {
+        let mut state = inner.state()?;
+        while state.inflight_objects.contains(&id) {
+            if state.quarantined {
+                return Err(StoreError::Quarantined);
+            }
+            state = inner
+                .idle
+                .wait(state)
+                .map_err(|_| StoreError::Quarantined)?;
+        }
+    }
+    read_object_with_sync_locked(inner, id, sync, consume)
+}
+
+pub(super) fn read_object_into_with_sync(
+    inner: &Inner,
+    id: ExtentId,
+    sync: DirectorySync,
+    output: &mut [u8],
+) -> Result<(), StoreError> {
+    if output.len() != id.length() as usize {
+        return Err(StoreError::Integrity);
+    }
+    {
+        let mut state = inner.state()?;
+        while state.inflight_objects.contains(&id) {
+            if state.quarantined {
+                return Err(StoreError::Quarantined);
+            }
+            state = inner
+                .idle
+                .wait(state)
+                .map_err(|_| StoreError::Quarantined)?;
+        }
+    }
     let result = (|| {
         let (persistence, previous_proof) = {
             let state = inner.state()?;
@@ -37,15 +73,90 @@ pub(super) fn read_object_with_sync(
         let mut offset = 0;
         while offset < u64::from(id.length()) {
             let count = (u64::from(id.length()) - offset).min(65536) as usize;
-            let bytes = file.read_exact_at(offset, count)?;
-            if bytes.len() != count {
+            let start = offset as usize;
+            let chunk = &mut output[start..start + count];
+            file.read_exact_into_at(offset, chunk)?;
+            hash.update(&*chunk);
+            if previous_proof.is_none() {
+                VerifiedBlocks::record(id, &mut blocks, chunk);
+            }
+            offset += count as u64;
+        }
+        if <[u8; 32]>::from(hash.finalize()) != id.bytes()
+            || file.file_len()? != u64::from(id.length())
+        {
+            return Err(StoreError::Integrity);
+        }
+        let file_sync =
+            sync == DirectorySync::Immediate || persistence == ObjectPersistence::Unverified;
+        if persistence != ObjectPersistence::Durable {
+            if file_sync {
+                file.sync_all()?;
+            }
+            if sync == DirectorySync::Immediate {
+                inner.filesystem.sync_all(&inner.directory)?;
+            }
+        }
+        let proof = match previous_proof {
+            Some(proof) => proof,
+            None => VerifiedBlocks::from_verified(id, blocks)?,
+        };
+        let observed =
+            if persistence == ObjectPersistence::Durable || sync == DirectorySync::Immediate {
+                ObjectPersistence::Durable
+            } else if file_sync || persistence == ObjectPersistence::FileSynced {
+                ObjectPersistence::FileSynced
+            } else {
+                ObjectPersistence::Written
+            };
+        let mut state = inner.state()?;
+        let entry = state.objects.get_mut(&id).ok_or(StoreError::Missing)?;
+        entry.persistence = entry.persistence.max(observed);
+        entry.read_proof = Some(proof);
+        Ok(())
+    })();
+    if result.is_err() {
+        if let Some(entry) = inner.state()?.objects.get_mut(&id) {
+            entry.persistence = ObjectPersistence::Unverified;
+            entry.read_proof = None;
+        }
+    }
+    result
+}
+
+fn read_object_with_sync_locked(
+    inner: &Inner,
+    id: ExtentId,
+    sync: DirectorySync,
+    mut consume: impl FnMut(u64, &[u8]) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
+    let result = (|| {
+        let (persistence, previous_proof) = {
+            let state = inner.state()?;
+            let entry = state.objects.get(&id).ok_or(StoreError::Missing)?;
+            if entry.bytes != u64::from(id.length()) {
                 return Err(StoreError::Integrity);
             }
-            hash.update(&bytes);
+            (entry.persistence, entry.read_proof.clone())
+        };
+        let mut file = inner.checked_file(
+            &inner.directory.join(object_name(id)),
+            u64::from(id.length()),
+        )?;
+        let mut hash = id.stream_hasher();
+        let mut blocks =
+            Vec::with_capacity((id.length() as usize).div_ceil(VerifiedBlocks::width(id)));
+        let mut chunk = [0u8; 65536];
+        let mut offset = 0;
+        while offset < u64::from(id.length()) {
+            let count = (u64::from(id.length()) - offset).min(65536) as usize;
+            let bytes = &mut chunk[..count];
+            file.read_exact_into_at(offset, bytes)?;
+            hash.update(&*bytes);
             if previous_proof.is_none() {
-                VerifiedBlocks::record(id, &mut blocks, &bytes);
+                VerifiedBlocks::record(id, &mut blocks, bytes);
             }
-            consume(offset, &bytes)?;
+            consume(offset, bytes)?;
             offset += count as u64;
         }
         if <[u8; 32]>::from(hash.finalize()) != id.bytes()
@@ -129,16 +240,20 @@ impl NodeExtentStore {
         id: ExtentId,
         bytes: &[u8],
     ) -> Result<(), StoreError> {
-        self.put_extent_bytes_with_sync(id, bytes, DirectorySync::Immediate, None)
+        self.put_extent_bytes_with_sync(id, bytes, DirectorySync::Immediate, None, true)
     }
 
     pub(super) fn put_extent_bytes_for_image(
         &self,
         id: ExtentId,
         bytes: &[u8],
+        sync: DirectorySync,
         deferred: &mut DeferredSyncs,
     ) -> Result<(), StoreError> {
-        self.put_extent_bytes_with_sync(id, bytes, DirectorySync::ImagePublication, Some(deferred))
+        // Callers in `image.rs` derive `id` directly via `ExtentId::of(bytes)`
+        // immediately prior; `verify_file` still independently hashes the
+        // written destination before sealing.
+        self.put_extent_bytes_with_sync(id, bytes, sync, Some(deferred), false)
     }
 
     fn put_extent_bytes_with_sync(
@@ -147,8 +262,11 @@ impl NodeExtentStore {
         bytes: &[u8],
         sync: DirectorySync,
         deferred: Option<&mut DeferredSyncs>,
+        verify_source_digest: bool,
     ) -> Result<(), StoreError> {
-        if bytes.len() != id.length() as usize || ExtentId::of(bytes)? != id {
+        if bytes.len() != id.length() as usize
+            || (verify_source_digest && ExtentId::of(bytes)? != id)
+        {
             return Err(StoreError::Integrity);
         }
         self.put_extent_with(id, sync, deferred, |file| {
@@ -208,9 +326,10 @@ impl NodeExtentStore {
         deferred: Option<&mut DeferredSyncs>,
         write: impl FnOnce(&mut HostFile) -> Result<(), StoreError>,
     ) -> Result<(), StoreError> {
+        let inflight = self.lock_inflight_object(id)?;
         let exists = self.inner.state()?.objects.contains_key(&id);
         if exists && !self.discard_incomplete_object(id)? {
-            return read_object_with_sync(&self.inner, id, sync, |_, _| Ok(()));
+            return read_object_with_sync_locked(&self.inner, id, sync, |_, _| Ok(()));
         }
         {
             let mut state = self.inner.state()?;
@@ -263,12 +382,20 @@ impl NodeExtentStore {
             }
             Ok((proof, defer))
         })();
-        let (proof, persistence) = match (result, deferred) {
+        let (proof, persistence, owed_file) = match (result, deferred) {
             (Ok((proof, true)), Some(deferred)) => {
-                // The original descriptor stays open until the seal's sync, so
-                // a writeback error cannot be lost with an evicted inode.
-                deferred.files.push((id, file));
-                (proof, ObjectPersistence::Written)
+                if sync == DirectorySync::Deferred {
+                    // Register the open descriptor directly into the shared
+                    // owed set under the state lock so concurrent publications
+                    // referencing the same content-addressed extent see it as
+                    // immediately owed once this in-flight guard drops.
+                    (proof, ObjectPersistence::Written, Some(Some(file)))
+                } else {
+                    // The original descriptor stays open until the seal's sync,
+                    // so a writeback error cannot be lost with an evicted inode.
+                    deferred.files.push((id, file));
+                    (proof, ObjectPersistence::Written, None)
+                }
             }
             (Ok((proof, defer)), _) => {
                 drop(file);
@@ -280,7 +407,8 @@ impl NodeExtentStore {
                 } else {
                     ObjectPersistence::FileSynced
                 };
-                (proof, persistence)
+                let owed_file = (sync == DirectorySync::Deferred).then_some(None);
+                (proof, persistence, owed_file)
             }
             (Err(error), _) => {
                 drop(file);
@@ -291,10 +419,25 @@ impl NodeExtentStore {
                 return Err(error);
             }
         };
-        let mut state = self.inner.state()?;
-        let entry = state.objects.get_mut(&id).ok_or(StoreError::Missing)?;
-        entry.persistence = persistence;
-        entry.read_proof = Some(proof);
+        let full = {
+            let mut state = self.inner.state()?;
+            let entry = state.objects.get_mut(&id).ok_or(StoreError::Missing)?;
+            entry.persistence = persistence;
+            entry.read_proof = Some(proof);
+            match owed_file {
+                Some(Some(file)) => state
+                    .owed
+                    .register(vec![owed::OwedFile::Object(id, Some(file))]),
+                Some(None) if !state.owed.owes_object(&id) => {
+                    state.owed.register(vec![owed::OwedFile::Object(id, None)])
+                }
+                _ => false,
+            }
+        };
+        drop(inflight);
+        if full {
+            self.settle_owed()?;
+        }
         Ok(())
     }
 
@@ -554,11 +697,13 @@ impl NodeExtentStore {
         let operation = self.begin()?;
         let result = (|| {
             let mut deferred = DeferredSyncs::new(self);
+            // Received bytes are untrusted: authenticate the source digest.
             self.put_extent_bytes_with_sync(
                 id,
                 bytes,
                 DirectorySync::Deferred,
                 Some(&mut deferred),
+                true,
             )?;
             self.register_received(&BTreeSet::from([id]), &mut deferred, None)
         })();
@@ -636,6 +781,7 @@ impl NodeExtentStore {
         let bytes = manifest.encode()?;
         let reference = ExtentRootReference::new(manifest.root(), bytes.len() as u32)?;
         let path = self.inner.directory.join(root_name(reference.root));
+        let inflight = self.lock_inflight_root(reference.root)?;
         let exists = self.inner.state()?.roots.contains_key(&reference.root)
             && !self.discard_stale_root(reference)?;
         if exists {
@@ -712,14 +858,12 @@ impl NodeExtentStore {
                 file.sync_all()?;
             }
             // Read the owned destination, not a pathname which might replace it.
-            let mut observed = Vec::with_capacity(bytes.len());
-            while observed.len() < bytes.len() {
-                let count = (bytes.len() - observed.len()).min(65536);
-                let next = file.read_exact_at(observed.len() as u64, count)?;
-                if next.len() != count {
-                    return Err(StoreError::Integrity);
-                }
-                observed.extend_from_slice(&next);
+            let mut observed = vec![0u8; bytes.len()];
+            let mut offset = 0usize;
+            while offset < bytes.len() {
+                let count = (bytes.len() - offset).min(65536);
+                file.read_exact_into_at(offset as u64, &mut observed[offset..offset + count])?;
+                offset += count;
             }
             if observed != bytes || file.file_len()? != bytes.len() as u64 {
                 return Err(StoreError::Integrity);
@@ -746,16 +890,41 @@ impl NodeExtentStore {
             .map(|index| manifest.extent(index).ok_or(StoreError::Layout))
             .collect::<Result<BTreeSet<_>, _>>()?;
         let data = Arc::new(RootData { manifest, objects });
-        {
+        let (view, full) = {
             let mut state = self.inner.state()?;
-            let entry = state
-                .roots
-                .get_mut(&reference.root)
-                .ok_or(StoreError::Missing)?;
-            entry.persisted = sync == DirectorySync::Immediate;
-            entry.data = Some(data.clone());
+            let token = {
+                let entry = state
+                    .roots
+                    .get_mut(&reference.root)
+                    .ok_or(StoreError::Missing)?;
+                entry.persisted = sync == DirectorySync::Immediate;
+                entry.data = Some(data.clone());
+                entry.token.clone()
+            };
+            // Register a deferred root descriptor atomically under the state
+            // lock before releasing the in-flight root guard, so a concurrent
+            // recheck of the same root sees it already owed.
+            let full = match created {
+                Some(file) => state
+                    .owed
+                    .register(vec![owed::OwedFile::Root(reference.root, Some(file))]),
+                None => false,
+            };
+            (
+                RootView {
+                    inner: self.inner.clone(),
+                    reference,
+                    data,
+                    _token: token,
+                },
+                full,
+            )
+        };
+        drop(inflight);
+        if full {
+            self.settle_owed()?;
         }
-        Ok((self.view(reference, data)?, created))
+        Ok((view, None))
     }
 }
 

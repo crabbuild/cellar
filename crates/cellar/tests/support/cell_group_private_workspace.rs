@@ -119,6 +119,8 @@ async fn run(rooted: bool, durability: Durability, store: Arc<catalog_fault::Sto
     let mut fixture = Fixture::with_application(rooted, "Counter", application, store).await?;
     fixture.configuration = Some(configuration);
     fixture.sql_workers = 1;
+    // Exercise cold private workspace preparation rather than warm writer reuse.
+    fixture.warm_writers = Some(0);
     let faults = physical::Faults::new("unused-private-workspace-selection".into(), None);
     let opening = control.clone();
     *faults.lock_open.lock().unwrap() = Some(Arc::new(move |path| {

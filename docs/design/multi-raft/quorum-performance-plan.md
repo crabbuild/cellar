@@ -1237,3 +1237,241 @@ The [Q0 and Q1 release gates](scaling.md) still require the crash cases,
 six-process skewed 10,000-cell test, repair and 24-hour fault soak.
 The five-node healthy stretch run cannot satisfy those gates or establish
 Q2 physical scale.
+
+## Completed optimization stack (OPT-1 through OPT-4) and roadmap to surpass Fleet mode
+
+The implementation included alongside this section reconciles the
+P1.1–P1.5 workspace experiment (PR #411) with four
+additional SQL, admission and extent-store optimizations (OPT-1 through OPT-4),
+then defines six follow-on mechanisms required for Quorum mode to surpass Fleet
+mode on throughput and latency.
+
+### Summary of implemented optimizations (OPT-1 through OPT-4)
+
+| Stage | Implemented changes | Primary modules |
+| --- | --- | --- |
+| OPT-1: Admission & dynamic byte growth | Replace thundering-herd byte-wait wakeups with a FIFO waiter queue (`Budget::acquire_fifo`); admit SQL stages with `initial_stage_bytes` and grow dynamically to the actual captured LTX size (`Bytes::grow_at_least` / `Bytes::adjust`), preserving PR #411's settle-bound deadline budgeting and pre-entry shedding. | `crates/cellar/durability/raft/budget.rs`, `crates/cellar/durability/raft/host_sql/cell_groups/admission.rs`, `crates/cellar/durability/raft/host_sql/cell_groups/stage.rs` |
+| OPT-2: Multi-cell LRU warm SQLite writer pool | Replace the single-slot per-worker warm writer with a bounded multi-cell LRU `WarmWriterCache` / `WarmWriterTracker` (activated by `warm_writers` or `reuse_cell_writers`) that holds no group authority, cell lease or byte permit while parked, and expand `workspace_lane` / `MAX_SPECULATIVE_OPENINGS` to 16 concurrent openings per SQL worker. | `crates/cellar/durability/raft/host_sql/cell_groups/warm_writers.rs`, `crates/cellar/durability/raft/execution/cell.rs`, `crates/cellar/durability/raft/host_sql/cell_groups/{opening,cleanup,worker}.rs` |
+| OPT-3: Concurrent extent publications & parallel owed fsyncs | Replace single-flight serialization on deferred extent publications with a concurrent publication gate featuring per-key in-flight deduplication while draining cleanly for exclusive operations (reclaim, durable seals, reconciliation); parallelize `sync_owed_files` up to 16 workers and raise `FILES_PER_TURN` to 256. | `crates/cellar-ltx/src/extent/store/{mod,publication,owed,inventory}.rs`, `tools/perf/raft_limits.rs` |
+| OPT-4: Extent I/O, fast preview retirement & parallel barrier settlement | Pool 4 MiB `ExtentBuffer` allocations across reads, verification and staging; use Unix `pread64`/`pwrite64` in `DirectFile`; skip redundant image-geometry and source `ExtentId` recomputation; clear unretained/serialized preview pins under the metadata lock without queuing behind GC; parallelize `PackBarriers::settle_through` and run `RootBarriers::settle` concurrently; fold schema inspection into one `sqlite_schema` query. | `crates/cellar-ltx/src/extent/{file,store/{mod,image,publication,reclaim}}.rs`, `crates/cellar-ltx/src/host.rs`, `crates/cellar/durability/raft/cell_groups/{page_store/barrier.rs,root.rs,apply/summary.rs}` |
+
+### Measured baseline vs. Fleet mode on the 4-node verification profile
+
+Measurements below compare the same 4-container local profile (4 nodes × 2
+pinned vCPUs / 4 GiB RAM, 2,000 cells across 100 RF3 cell-groups, 20
+cells/group, 25 leader groups per node, local RustFS):
+
+| Workload | Fleet mode | Quorum baseline (`9f6ec255d`, fsync 1.66 ms) | Quorum OPT-1..4 (`opt-1-2-3-4b`, fsync 5.28 ms) | Quorum OPT-1..4 + PR #411 (fsync 6.78 ms) | Remaining gap to surpass Fleet |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Writes c=64 | 2,014 ops/s (p50 28.2 ms, p99 86.1 ms) | 330.9 ops/s | 588.9 ops/s (p50 93.5 ms, p99 452 ms) | 490.9 ops/s (p50 92.2 ms, 86.5% warm reuse) | ~3.4× throughput, ~3.3× p50 |
+| Writes c=128 | 2,922 ops/s (p50 36.0 ms, p99 150.7 ms) | 313.9 ops/s | 571.3 ops/s (p50 179 ms, p99 689 ms) | 541.4 ops/s (p50 168 ms) | ~4.4–5.1× throughput, ~5.0× p50 |
+| Linearizable reads c=64 | 25,156 ops/s (p50 2.2 ms, p99 9.2 ms) | — | 8,230 ops/s (p50 5.1 ms, p99 39.9 ms) | 7,751 ops/s (p50 4.4 ms) | ~3.1× throughput, ~2.2× p50 |
+| Follower reads c=64 | — | — | 9,949 ops/s (p50 4.5 ms, p99 28.9 ms) | 8,671 ops/s (p50 5.0 ms) | ~2.5× throughput, ~2.1× p50 |
+
+In matched back-to-back A/B runs (`fsync ≈ 5.3 ms`), OPT-4 cut `sql_publish` by
+87% (`9.13 -> 1.19 ms`), `cell_root_settle` by 27% (`21.62 -> 15.76 ms`), and
+`sql_image_prepare` by 22% (`15.82 -> 12.40 ms`). Across nodes 2–4 in the merged
+OPT-1..4 + PR #411 run, `WarmWriterCache` achieved an **86.5% hit rate**
+(`7,579 / 8,759` stages on `node2` at `2.8–2.9 ms`), `sql_workspace_lane` wait
+dropped to `0.00 ms`, `sql_opening_full` was `0`, and `sql_writer_cleanup`
+averaged `0.83–0.98 ms`.
+
+### Per-stage write latency budget (`node2`, `cell_command_local ≈ 111–113 ms`)
+
+| Stage | Mean (ms) | Share | Measured bottleneck |
+| --- | ---: | ---: | --- |
+| `cell_command_settle` | 74.8–81.1 | 68–72% | Synchronous `sql_prepare` (`14.4–17.4 ms`, `29,345` calls across leader + 2 followers) + `cell_root_settle` (`15.7–19.2 ms`, `18,010` calls) on every committed entry. |
+| `cell_command_prepare` | 26.8–29.7 | 24–27% | `sql_stage` (`5.7–5.9 ms`) + `cell_command_authority` (`3.7 ms`) + ~17 ms queueing behind in-flight per-cell/group work. |
+| `cell_command_submit` | 5.5–6.1 | 5% | Raft proposal submission and worker handoff. |
+| Raft log persistence | 7.5–8.9 | overlapping | `engine_file_sync` (`5.3–6.8 ms`) averages only **2.91 entries/persist** across 75 groups (`engine_queue = 0.21 ms`). |
+| Control transport | 1.1/RPC | overlapping | `264,432` per-group `transport_control_exchange` RPCs (`296 s` cumulative) vs. `9,124` data exchanges; `ReadIndex` cohort joins only `5.6%` (`1,621 / 28,719`). |
+
+### Six mechanisms to surpass Fleet mode (upstream implementation proposal)
+
+Once a write is committed and fsynced in the Raft log on a quorum (2/3 voters),
+it is already crash-durable. Rebuilding a sealed extent root and fsyncing extent
+files, root manifests and parent directories synchronously on every commit
+causes Quorum mode to pay 3–4× the physical persistence work of Fleet mode.
+Implementing the six mechanisms below reverses that ratio because Multi-Raft
+amortizes one sequential `raft-engine` WAL fsync across dozens of cell-groups
+and can serve reads from all three replicas.
+
+#### Mechanism 1: Decouple Quorum acknowledgement from synchronous extent-image materialization and `cell_root_settle`
+
+- **Target bottleneck:** `cell_command_settle` (`75–81 ms`, 70% of write latency)
+  and `793` task-seconds of synchronous `sql_prepare` + `cell_root_settle` I/O
+  per 2-vCPU node.
+- **Design:**
+  1. **WAL/overlay-backed applied state:** On Raft commit, apply the committed
+     LTX delta into an un-fsynced per-cell SQLite WAL / in-memory page overlay
+     and advance the group's in-memory `CellVersion`, applied index and receipt
+     index immediately — acknowledging Quorum writes without running
+     `cell_root_settle` fsyncs on the foreground critical path.
+  2. **Zero-copy leader apply:** When the leader's own proposal commits at the
+     expected base version, promote the already-executed `WarmCellWriter`
+     working state directly instead of re-parsing LTX and running
+     `sql_image_prepare` (`12 ms`) + `sql_manifest_prepare` (`2.5 ms`) +
+     `sql_image_inspect` (`1.4 ms`).
+  3. **Asynchronous batched extent-root sealing:** Materialize and durably seal
+     extent roots (`cell_root_settle`) on a background checkpoint cadence (every
+     *N* commits, *T* ms, Raft log-compaction watermark, S3 archive cut, or
+     graceful close).
+- **Safety and recovery invariants:**
+  - Pin the Raft log purge / compaction floor (`durable_applied_index`) strictly
+    to the last durably sealed extent root. Never truncate or reclaim Raft log
+    entries beyond the sealed root.
+  - On restart or failover, open the last durably sealed extent root and replay
+    the bounded committed Raft log suffix before admitting reads or writes.
+  - S3 durability (`Durability::S3`) and snapshot installation still require
+    sealed, verified extent roots and remote archive proofs.
+- **Primary touchpoints:**
+  - `crates/cellar/durability/raft/cell_groups/runtime/worker.rs`
+  - `crates/cellar/durability/raft/cell_groups/apply/{mod,images,prefetch}.rs`
+  - `crates/cellar/durability/raft/cell_groups/page_store/barrier.rs`
+  - `crates/cellar/durability/raft/host_sql/cell_groups/apply.rs`
+  - `crates/cellar/durability/raft/execution/cell.rs`
+- **Expected impact:** **3×–4× write throughput**, **-50 to -60 ms write p50**.
+
+#### Mechanism 2: Multi-entry group apply batching and pipelined cross-cell proposals
+
+- **Target bottleneck:** Per-group serialization (`1` entry per apply turn;
+  only `13.7%` apply prefetch hit rate) stalls all 20 cells in a group behind
+  one cell's apply.
+- **Design:**
+  1. Drain **all** newly committed entries for a group in one apply batch.
+  2. Partition the batch by `CellId`: coalesce consecutive LTX deltas for the
+     same cell into a single LTX chain, and execute disjoint cells within the
+     same group concurrently across SQL workers.
+  3. Allow pipelined Raft proposals for distinct cells in the same group to be
+     in flight simultaneously without blocking submission on prior cells' apply
+     settlement.
+- **Safety and recovery invariants:**
+  - Preserve strict per-cell `MutationSequence` ordering, receipt deduplication
+    and atomic group applied-index advancement (advance the group marker only
+    after every cell in the prefix batch has applied).
+  - Keep single-writer mutual exclusion per logical cell (`WriterGate`).
+- **Primary touchpoints:**
+  - `crates/cellar/durability/raft/cell_groups/apply/{mod,prefetch}.rs`
+  - `crates/cellar/durability/raft/cell_groups/runtime/worker.rs`
+  - `crates/cellar/durability/raft/host_sql/cell_groups/apply.rs`
+- **Expected impact:** **1.5×–2× write throughput** under high per-group fan-in.
+
+#### Mechanism 3: Adaptive `raft-engine` group-commit coalescing window
+
+- **Target bottleneck:** `engine_persist` flushes immediately
+  (`engine_queue = 0.21 ms`) with only **2.91 entries/fsync** across 75 groups,
+  spending `55–61 s` per node in small fsyncs.
+- **Design:**
+  - Introduce a bounded, adaptive group-commit linger window (e.g., `0.5–2 ms`,
+    auto-disabled when active writers <= 2 so low-concurrency p50 is unaffected,
+    and capped well below observed `engine_file_sync`) before invoking
+    `raft-engine` `write(..., sync = true)`.
+  - Flush ready outbound `MsgAppend` frames immediately in parallel with or
+    right after the batched fsync (parallel leader-disk and follower-network
+    pipelining where Raft safety allows).
+- **Safety and recovery invariants:**
+  - Never acknowledge commit or advance `HardState` before the fsync containing
+    those entries completes; preserve exact `raft-engine` recovery semantics.
+- **Primary touchpoints:**
+  - `crates/cellar/durability/raft/cell_groups/runtime/worker.rs`
+  - `crates/cellar/durability/raft/storage/`
+- **Expected impact:** **5×–10× higher entries/fsync** (`15–30 entries/fsync`),
+  cutting amortized WAL fsync cost from `~1.8 ms/op` to `~0.2–0.3 ms/op`.
+
+#### Mechanism 4: Time-bounded Leader Lease Reads and warm read-only SQLite connection cache
+
+- **Target bottleneck:** Linearizable reads (`8,230 ops/s`, p50 `5.1 ms`) trail
+  Fleet mode (`25,156 ops/s`, p50 `2.2 ms`) by `3×` due to per-read `ReadIndex`
+  network RTTs (`28,719` barriers, `5.6%` cohort join rate) and per-query SQLite
+  view opening.
+- **Design:**
+  1. **Leader Lease Reads (`CheckQuorum`):** Track the monotonic timestamp of
+     the latest quorum-acknowledged heartbeat / append round per group. While
+     `now < lease_expiry` (where `lease_expiry = last_quorum_ack + election_timeout - max_clock_drift`),
+     serve linearizable reads directly at the leader's current committed/applied
+     index with **zero network RTT**. Fall back seamlessly to `ReadIndex` when a
+     lease is absent, expired, or during membership/leadership transitions.
+  2. **Warm read-only SQLite connection LRU:** Maintain a bounded per-worker LRU
+     of opened read-only SQLite connections pinned to `(CellHistory, CellVersion)`
+     for both leader and follower reads; re-pin/invalidate only when a cell's
+     applied version advances or under memory/descriptor pressure.
+- **Safety and recovery invariants:**
+  - Require monotonic clocks (`domain.mono_ms()`), strict `CheckQuorum`, and
+    conservative clock-drift margin; revoke leases immediately on term change,
+    step-down, park/drain, or configuration change.
+  - Warm readers never retain stale pins past group reclamation or shutdown
+    (enforce the same `WarmGroupPin` / reclamation barrier used by
+    `WarmWriterCache`).
+- **Primary touchpoints:**
+  - `crates/cellar/durability/raft/cell_groups/runtime/reads.rs`
+  - `crates/cellar/durability/raft/cell_groups/dispatch/query.rs`
+  - `crates/cellar/durability/raft/host_sql/cell_groups/query.rs`
+- **Expected impact:** **3×–4× read throughput (`30,000–40,000+ reads/s`, p50 `< 2 ms`)**,
+  surpassing Fleet mode on both linearizable and follower reads.
+
+#### Mechanism 5: Speculative delta-only LTX staging without preview extent-root materialization
+
+- **Target bottleneck:** `sql_stage` (`5.7–5.9 ms`) constructs and pins a
+  speculative preview extent root before Raft commits the proposal, even though
+  the actual LTX delta for a typical mutation is only a few KiB.
+- **Design:**
+  - During `sql_stage` on a warm SQLite writer, execute the callback, capture
+    the compact LTX delta bytes in memory, and propose those bytes directly to
+    Raft without touching the extent store on the speculative path.
+  - On commit, Mechanism 1 promotes the warm SQLite state; on rejection or term
+    loss, discard/reset the uncommitted WAL frames (or evict the writer).
+- **Safety and recovery invariants:**
+  - Preserve full SQLite page/checksum/LTX validation and proposal byte limits
+    before proposing; never expose uncommitted WAL state to readers.
+- **Primary touchpoints:**
+  - `crates/cellar/durability/raft/execution/cell.rs`
+  - `crates/cellar/durability/raft/execution/cell_preparation.rs`
+  - `crates/cellar/durability/raft/host_sql/cell_groups/{stage,cleanup}.rs`
+- **Expected impact:** **-3 to -4 ms write p50** and elimination of speculative
+  extent-file writes and preview retirements.
+
+#### Mechanism 6: Per-peer Raft control/heartbeat multiplexing and isolated tick vs. I/O lanes
+
+- **Target bottleneck:** `264,432` individual `transport_control_exchange` RPCs
+  (`296 s` cumulative) and CPU contention between Raft ticks/transport and
+  blocking SQL/extent work (observed as `3×` slower `sql_image_prepare` and `5×`
+  slower `cell_command_submit` on `node1`).
+- **Design:**
+  1. Multiplex outbound `MsgHeartbeat`, `MsgHeartbeatResponse`, `MsgAppend` and
+     `MsgAppendResponse` across all groups targeting the same peer into one
+     framed batch per worker tick.
+  2. Run Raft state-machine ticks and peer transport on a dedicated, isolated
+     runtime/priority lane separate from blocking SQLite/LTX and archive I/O.
+- **Safety and recovery invariants:**
+  - Preserve per-group flow control, backpressure limits and framed message
+    integrity; keep control messages ahead of bulk snapshot/data transfers.
+- **Primary touchpoints:**
+  - `crates/cellar/durability/raft/transport/`
+  - `crates/cellar/durability/raft/cell_groups/runtime/worker.rs`
+- **Expected impact:** Eliminates heartbeat/election jitter under saturation and
+  cuts tail write/read latency variance (`p99` / `p999`) by **2×–3×**.
+
+### Recommended upstream rollout order and projected targets
+
+Implement and qualify incrementally behind explicit host options (keeping hard
+safety/crash-recovery tests passing at every step):
+
+1. **Phase A (Reads — lowest risk, immediate 3×–4× read win):** Mechanism 4
+   (Leader Lease Reads + warm read-only SQLite LRU) + Mechanism 6a (per-peer
+   heartbeat/control batching).
+2. **Phase B (Write critical path — decisive 3×–4× write win):** Mechanism 1
+   (WAL/overlay applied state + zero-copy leader apply + async batched extent
+   root sealing) + Mechanism 5 (delta-only speculative staging).
+3. **Phase C (High-concurrency scaling):** Mechanism 3 (adaptive `raft-engine`
+   group-commit coalescing) + Mechanism 2 (multi-entry group apply batching &
+   pipelined cross-cell proposals) + Mechanism 6b (isolated tick/I/O lanes).
+
+| Metric (4-node, 2 vCPU / 4 GiB, 2,000 cells) | Current Quorum (OPT-1..4) | Fleet Mode | Projected Quorum (M1–M6) |
+| --- | ---: | ---: | ---: |
+| Writes c=64 | 589 ops/s (p50 93 ms) | 2,014 ops/s (p50 28 ms) | **2,500–3,500 ops/s (p50 15–22 ms)** |
+| Writes c=128 | 571–664 ops/s (p50 179 ms) | 2,922 ops/s (p50 36 ms) | **3,500–5,000+ ops/s (p50 20–30 ms)** |
+| Reads c=64 (linearizable & follower) | 8,230–9,949 ops/s (p50 4.5–5.1 ms) | 25,156 ops/s (p50 2.2 ms) | **30,000–40,000+ ops/s (p50 < 2.0 ms)** |
+
+Every phase must pass full 3-replica verification, SIGKILL failover + rejoin
+catch-up, Raft log replay from the last sealed extent root after abrupt crash,
+and S3 archive coverage gates before enabling by default.

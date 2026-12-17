@@ -445,10 +445,18 @@ impl Drop for DirectFileLock {
 #[allow(clippy::disallowed_methods)]
 impl HostFileIo for DirectFile {
     fn read_exact_into_at(&mut self, offset: u64, output: &mut [u8]) -> io::Result<()> {
-        use std::io::{Read as _, Seek as _, SeekFrom};
         window_range(offset, output.len())?;
-        self.file.seek(SeekFrom::Start(offset))?;
-        self.file.read_exact(output)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt as _;
+            self.file.read_exact_at(output, offset)
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::{Read as _, Seek as _, SeekFrom};
+            self.file.seek(SeekFrom::Start(offset))?;
+            self.file.read_exact(output)
+        }
     }
 
     fn write_all_window(&mut self, bytes: &[u8]) -> io::Result<()> {
@@ -511,9 +519,17 @@ impl HostFileIo for DirectFile {
     }
 
     fn write_all_at(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
-        use std::io::{Seek as _, SeekFrom, Write as _};
-        self.file.seek(SeekFrom::Start(offset))?;
-        self.file.write_all(bytes)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt as _;
+            self.file.write_all_at(bytes, offset)
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::{Seek as _, SeekFrom, Write as _};
+            self.file.seek(SeekFrom::Start(offset))?;
+            self.file.write_all(bytes)
+        }
     }
 
     fn set_len(&mut self, length: u64) -> io::Result<()> {
@@ -525,10 +541,18 @@ impl HostFileIo for DirectFile {
     }
 
     fn read_exact_at(&mut self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
-        use std::io::{Read as _, Seek as _, SeekFrom};
-        self.file.seek(SeekFrom::Start(offset))?;
         let mut bytes = vec![0; len];
-        self.file.read_exact(&mut bytes)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt as _;
+            self.file.read_exact_at(&mut bytes, offset)?;
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::{Read as _, Seek as _, SeekFrom};
+            self.file.seek(SeekFrom::Start(offset))?;
+            self.file.read_exact(&mut bytes)?;
+        }
         Ok(bytes)
     }
 
