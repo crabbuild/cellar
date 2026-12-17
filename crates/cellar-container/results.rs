@@ -32,6 +32,33 @@ pub(crate) fn validate(operation: Operation, value: &Value, limit: usize) -> Res
             );
         }
         ResizeExec => ensure!(value.is_null(), "terminal resize result must be null"),
+        Snapshot => {
+            let fields = value
+                .as_object()
+                .context("snapshot result must be an object")?;
+            ensure!(
+                fields.len() == 3
+                    && ["id", "size", "name"]
+                        .iter()
+                        .all(|key| fields.contains_key(*key)),
+                "snapshot result fields"
+            );
+            ensure!(
+                value["id"].as_str().is_some_and(|id| {
+                    (1..=256).contains(&id.len())
+                        && id.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+                }),
+                "invalid snapshot ID"
+            );
+            ensure!(
+                value["size"].is_null() || value["size"].as_u64().is_some(),
+                "invalid snapshot size"
+            );
+            ensure!(
+                value["name"].is_null() || value["name"].as_str().is_some_and(|n| n.len() <= 64),
+                "invalid snapshot name"
+            );
+        }
         InterceptOutboundHttp | InterceptOutboundHttps => {
             ensure!(value.is_null(), "HTTP intercept result must be null")
         }
@@ -136,6 +163,28 @@ mod tests {
             json!({"pid":42,"is_pty":true,"exec_id":"foreign"}),
         ] {
             let error = validate(Operation::ExecInfo, &value, 256).unwrap_err();
+            assert!(!error.is::<Validation>());
+        }
+    }
+
+    #[test]
+    fn snapshot_results_carry_only_an_opaque_bounded_identity() {
+        for valid in [
+            json!({"id":"9016def7-636c-4854-bdcf-d765c2cfea96","size":976381,"name":"probe"}),
+            json!({"id":"s","size":null,"name":null}),
+        ] {
+            validate(Operation::Snapshot, &valid, 0).unwrap();
+        }
+        for invalid in [
+            json!({"id":"","size":1,"name":null}),
+            json!({"id":"a b","size":1,"name":null}),
+            json!({"id":"x".repeat(257),"size":1,"name":null}),
+            json!({"id":"s","size":-1,"name":null}),
+            json!({"id":"s","size":1}),
+            json!({"id":"s","size":1,"name":null,"token":"secret"}),
+            json!("s"),
+        ] {
+            let error = validate(Operation::Snapshot, &invalid, 0).unwrap_err();
             assert!(!error.is::<Validation>());
         }
     }

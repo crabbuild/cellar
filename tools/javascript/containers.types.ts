@@ -7,6 +7,7 @@ import {
   type ContainerFileMetadata,
   type ContainerExecOutput,
   type ContainerReconciliation,
+  type ContainerSnapshot,
 } from "../../packages/cellar-sdk/index.js";
 
 async function control(ctx: Context) {
@@ -57,6 +58,14 @@ async function control(ctx: Context) {
     void run;
   }
   await container.setInactivityTimeout(60000);
+  const snapshot: Readonly<ContainerSnapshot> = await container.snapshot({
+    name: "warm",
+  });
+  const size: number | null = snapshot.size;
+  void size;
+  // @ts-expect-error Snapshot identity is provider-owned.
+  snapshot.id = "forged";
+  await container.start({ snapshot: snapshot.id });
   await container.interceptOutboundHttp("*.example.test", "API");
   await container.interceptOutboundHttp(null, "API");
   await container.interceptOutboundHttps("*", "API");

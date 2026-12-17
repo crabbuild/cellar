@@ -58,6 +58,17 @@ fn invalid_options_are_proven_refusals_before_native_effects() {
             json!({"id":"1","code":1000,"reason":"x".repeat(124)}),
         ),
         ("container.inspect", json!({})),
+        ("container.start", json!({"options":{"snapshot":""}})),
+        ("container.start", json!({"options":{"snapshot":"a b"}})),
+        (
+            "container.start",
+            json!({"options":{"snapshot":"x".repeat(257)}}),
+        ),
+        ("container.snapshot", json!({"name":""})),
+        ("container.snapshot", json!({"name":"warm image"})),
+        ("container.snapshot", json!({"name":"x".repeat(65)})),
+        ("container.snapshot", json!({"label":"warm"})),
+        ("container.snapshot", json!([])),
     ] {
         let error = validate(name, &value, &limits())
             .unwrap_err()
@@ -91,6 +102,16 @@ fn binary_and_numeric_boundaries_are_exact() -> Result<()> {
         (
             "container.websocket.close",
             json!({"id":"1","code":4999,"reason":"x".repeat(123)}),
+        ),
+        (
+            "container.start",
+            json!({"options":{"snapshot":"x".repeat(256)}}),
+        ),
+        ("container.snapshot", json!({})),
+        ("container.snapshot", json!({"name":null})),
+        (
+            "container.snapshot",
+            json!({"name":format!("{}1234", "A.b_c-".repeat(10))}),
         ),
     ] {
         validate(name, &value, &limits())?;

@@ -18,9 +18,80 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{future::Future, sync::Arc, time::Duration};
 
+mod handles;
 mod settings;
 
+pub(crate) use handles::{Handle, HandleKind, Handles};
 pub(crate) use settings::{endpoint, environment, pairs, token, Settings};
+
+/// Lifecycle, bounded exec and file operations shared by every named backend.
+pub(crate) const BASE_OPERATIONS: &[Operation] = &[
+    Operation::Running,
+    Operation::Reconcile,
+    Operation::Start,
+    Operation::Destroy,
+    Operation::ExecOutput,
+    Operation::ReadFile,
+    Operation::WriteFile,
+    Operation::StatFile,
+    Operation::ListFiles,
+];
+
+const BASE_DATA: &[Operation] = &[
+    Operation::ExecOutput,
+    Operation::ReadFile,
+    Operation::WriteFile,
+    Operation::StatFile,
+    Operation::ListFiles,
+];
+
+/// Calls on a handle this invocation already holds. The backend rechecks the
+/// sandbox proof on every call, so no separate remote inspection precedes them.
+fn follows_handle(operation: Operation) -> bool {
+    matches!(
+        operation,
+        Operation::ReadStdout
+            | Operation::ReadStderr
+            | Operation::WriteStdin
+            | Operation::CloseStdin
+            | Operation::WaitExec
+            | Operation::KillExec
+            | Operation::ExecInfo
+            | Operation::ResizeExec
+            | Operation::Release
+            | Operation::ReadResponse
+            | Operation::CancelResponse
+    )
+}
+
+/// Waits whose total duration the guest controls. Each backend request stays
+/// bounded by the provider timeout; the wait itself ends with data, EOF, exit,
+/// readiness or cancellation of the invocation.
+fn waits(operation: Operation) -> bool {
+    matches!(
+        operation,
+        Operation::ReadStdout
+            | Operation::ReadStderr
+            | Operation::WaitExec
+            | Operation::ReadResponse
+            | Operation::WaitPort
+    )
+}
+
+/// Guest-driven work counts toward idle supervision. Output polling and
+/// handle bookkeeping do not, which keeps reads free of durable writes.
+fn records_activity(operation: Operation) -> bool {
+    !matches!(
+        operation,
+        Operation::ReadStdout
+            | Operation::ReadStderr
+            | Operation::WaitExec
+            | Operation::ExecInfo
+            | Operation::Release
+            | Operation::ReadResponse
+            | Operation::CancelResponse
+    )
+}
 
 fn hash(value: &Value) -> String {
     format!("{:x}", Sha256::digest(value.to_string()))
@@ -127,9 +198,57 @@ pub(crate) trait Backend: Clone + Send + Sync + 'static {
         input: Value,
         limits: &Limits,
     ) -> impl Future<Output = Result<Value>> + Send;
+
+    /// Every operation this backend implements, including `BASE_OPERATIONS`.
+    fn advertised_operations(&self) -> &'static [Operation] {
+        BASE_OPERATIONS
+    }
+
+    /// Whether exec accepts terminal allocation.
+    fn terminal_exec(&self) -> bool {
+        false
+    }
+
+    /// Live process and response handles one invocation may hold.
+    fn handle_limit(&self) -> usize {
+        0
+    }
+
+    /// Largest body this backend bridges, before per-operation limits.
+    fn body_limit(&self) -> usize {
+        usize::MAX
+    }
+
+    /// Interactive process, port, response and snapshot operations. Opening
+    /// calls follow a proof that the journaled generation runs; follow-up
+    /// calls carry a handle from `handles`, scoped to this invocation.
+    fn session(
+        &self,
+        context: &Context,
+        name: &Name,
+        operation: Operation,
+        input: Value,
+        limits: &Limits,
+        handles: &Handles,
+    ) -> impl Future<Output = Result<Value>> + Send {
+        let _ = (context, name, input, limits, handles);
+        async move { anyhow::bail!("unsupported provider operation {}", operation.name()) }
+    }
 }
 
-struct Named<B>(B);
+struct Named<B> {
+    backend: B,
+    handles: Handles,
+}
+
+impl<B> Named<B> {
+    fn new(backend: B) -> Self {
+        Self {
+            backend,
+            handles: Handles::default(),
+        }
+    }
+}
 
 impl<B: Backend> Provider for B {
     fn name(&self) -> &str {
@@ -149,29 +268,27 @@ impl<B: Backend> Provider for B {
     }
 
     fn max_resources(&self) -> Option<usize> {
-        Some(0)
+        Some(self.handle_limit())
+    }
+
+    fn exec_pty(&self) -> bool {
+        self.terminal_exec()
+    }
+
+    fn max_body_bytes(&self) -> usize {
+        self.body_limit()
     }
 
     fn operations(&self) -> &[Operation] {
-        &[
-            Operation::Running,
-            Operation::Reconcile,
-            Operation::Start,
-            Operation::Destroy,
-            Operation::ExecOutput,
-            Operation::ReadFile,
-            Operation::WriteFile,
-            Operation::StatFile,
-            Operation::ListFiles,
-        ]
+        self.advertised_operations()
     }
 
     fn maintenance_backend(&self) -> Option<Arc<dyn MaintenanceBackend>> {
-        Some(Arc::new(Named(self.clone())))
+        Some(Arc::new(Named::new(self.clone())))
     }
 
     fn open(&self) -> Box<dyn ProviderSession> {
-        Box::new(Named(self.clone()))
+        Box::new(Named::new(self.clone()))
     }
 }
 
@@ -196,7 +313,7 @@ impl<B: Backend> ProviderSession for Named<B> {
                     Operation::Start => {
                         journal.check_retention(context)?;
                         let options = self
-                            .0
+                            .backend
                             .start_options(&input["options"])
                             .context(Validation)?;
                         self.start(context, &journal, current, options).await
@@ -225,8 +342,17 @@ impl<B: Backend> ProviderSession for Named<B> {
                         }
                         Ok(Value::Null)
                     }
+                    _ if follows_handle(operation) => {
+                        self.backend
+                            .validate(operation, &input)
+                            .context(Validation)?;
+                        self.follow(context, &journal, current, name, operation, input, limits)
+                            .await
+                    }
                     _ => {
-                        self.0.validate(operation, &input).context(Validation)?;
+                        self.backend
+                            .validate(operation, &input)
+                            .context(Validation)?;
                         let (current, name) = current
                             .zip(name)
                             .context("provider has no active binding")?;
@@ -235,28 +361,35 @@ impl<B: Backend> ProviderSession for Named<B> {
                     }
                 }
             };
-            self.bounded(execute).await
+            if waits(operation) {
+                execute.await
+            } else {
+                self.bounded(execute).await
+            }
         })
     }
 }
 
 impl<B: Backend> Named<B> {
     fn journal(&self, context: &Context) -> Result<BindingJournal> {
-        BindingJournal::open(context, &self.0.settings().binding)
+        BindingJournal::open(context, &self.backend.settings().binding)
     }
 
     async fn bounded<T>(&self, work: impl Future<Output = Result<T>>) -> Result<T> {
-        cellar::asyncrt::timeout(Duration::from_millis(self.0.settings().timeout_ms), work)
-            .await
-            .map_err(|_| {
-                anyhow::anyhow!("provider operation timed out; submitted effects may have occurred")
-            })?
+        cellar::asyncrt::timeout(
+            Duration::from_millis(self.backend.settings().timeout_ms),
+            work,
+        )
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!("provider operation timed out; submitted effects may have occurred")
+        })?
     }
 
     fn checked_name(&self, context: &Context, record: &BindingRecord) -> Result<Name> {
-        ensure!(record.provider == B::NAME && record.configuration_digest == self.0.digest(),
+        ensure!(record.provider == B::NAME && record.configuration_digest == self.backend.digest(),
             "binding belongs to another provider configuration; retire it using its original provider");
-        Name::new(context, record, self.0.settings())
+        Name::new(context, record, self.backend.settings())
     }
 
     async fn inspect(
@@ -266,7 +399,7 @@ impl<B: Backend> Named<B> {
         name: &Name,
     ) -> Result<Option<Resource>> {
         let resource = self
-            .0
+            .backend
             .inspect(context, name, record.resource_id.as_deref())
             .await?;
         if let (Some(item), Some(id)) = (&resource, &record.resource_id) {
@@ -298,7 +431,7 @@ impl<B: Backend> Named<B> {
         cellar::asyncrt::rng("container.named_remote.create").fill_bytes(&mut nonce);
         let record = BindingRecord {
             provider: B::NAME.into(),
-            configuration_digest: self.0.digest(),
+            configuration_digest: self.backend.digest(),
             parameters_digest: hash(&options),
             generation,
             request_id: nonce.iter().map(|byte| format!("{byte:02x}")).collect(),
@@ -306,7 +439,7 @@ impl<B: Backend> Named<B> {
             intent: BindingIntent::Running,
             observation: BindingObservation::Pending,
         };
-        let name = Name::new(context, &record, self.0.settings())?;
+        let name = Name::new(context, &record, self.backend.settings())?;
         let pending = journal
             .compare_exchange(context, previous.as_ref().map(|item| item.revision), record)
             .await?;
@@ -317,7 +450,7 @@ impl<B: Backend> Named<B> {
             }
             return Err(error);
         }
-        let mut resource = match self.0.create(context, &name, options).await {
+        let mut resource = match self.backend.create(context, &name, options).await {
             Err(error) if error.is::<CreateRefused>() => {
                 Self::retire(context, journal, pending).await?;
                 return Err(error.context(Validation));
@@ -464,7 +597,7 @@ impl<B: Backend> Named<B> {
                 .await?;
         }
         if resource.state != State::Deleting {
-            self.0.delete(context, name, &resource.id).await?;
+            self.backend.delete(context, name, &resource.id).await?;
         }
         loop {
             let observed = self.inspect(context, &current.record, name).await?;
@@ -505,11 +638,67 @@ impl<B: Backend> Named<B> {
             journal.load(context)?.as_ref() == Some(&current),
             "provider binding changed during inspection"
         );
+        let result = if BASE_DATA.contains(&operation) {
+            self.backend
+                .data(context, name, &resource.id, operation, input, limits)
+                .await?
+        } else {
+            self.backend
+                .session(context, name, operation, input, limits, &self.handles)
+                .await?
+        };
+        if records_activity(operation) {
+            journal.activity(context, current.record.generation).await?;
+        }
+        Ok(result)
+    }
+
+    /// Continue work on an invocation handle. A handle from a retired or
+    /// replaced generation fails; release and cancellation stay local then.
+    #[allow(clippy::too_many_arguments)]
+    async fn follow(
+        &self,
+        context: &Context,
+        journal: &BindingJournal,
+        current: Option<BindingCheckpoint>,
+        name: Option<Name>,
+        operation: Operation,
+        input: Value,
+        limits: &Limits,
+    ) -> Result<Value> {
+        let id = crate::values::field(&input, "id").context(Validation)?;
+        let live = current.zip(name).filter(|(current, _)| {
+            current.record.intent == BindingIntent::Running
+                && current.record.observation == BindingObservation::Confirmed
+        });
+        let Some((current, name)) = live else {
+            // The remote handle ended with its sandbox. Releasing it is local.
+            return match operation {
+                Operation::CancelResponse => {
+                    self.handles.remove(id);
+                    Ok(Value::Null)
+                }
+                Operation::Release => {
+                    self.handles
+                        .remove(id)
+                        .context("unknown invocation resource")
+                        .context(Validation)?;
+                    Ok(Value::Null)
+                }
+                _ => {
+                    ensure!(self.handles.contains(id), Validation);
+                    anyhow::bail!("provider lifecycle requires reconciliation")
+                }
+            };
+        };
+        journal.check_retention(context)?;
         let result = self
-            .0
-            .data(context, name, &resource.id, operation, input, limits)
+            .backend
+            .session(context, &name, operation, input, limits, &self.handles)
             .await?;
-        journal.activity(context, current.record.generation).await?;
+        if records_activity(operation) {
+            journal.activity(context, current.record.generation).await?;
+        }
         Ok(result)
     }
 }
@@ -517,9 +706,9 @@ impl<B: Backend> Named<B> {
 impl<B: Backend> MaintenanceBackend for Named<B> {
     fn identity(&self) -> BackendIdentity {
         BackendIdentity {
-            binding: self.0.settings().binding.clone(),
+            binding: self.backend.settings().binding.clone(),
             provider: B::NAME.into(),
-            configuration_digest: self.0.digest(),
+            configuration_digest: self.backend.digest(),
         }
     }
 

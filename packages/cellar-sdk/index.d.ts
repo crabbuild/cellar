@@ -120,6 +120,17 @@ export interface ContainerStartOptions {
   env?: [string, string][];
   enable_internet?: boolean;
   labels?: [string, string][];
+  /** Restore the filesystem from `snapshot()` instead of the image. Only
+   * providers that advertise `container.snapshot` accept it. */
+  snapshot?: string;
+}
+
+/** Provider-owned filesystem snapshot. The ID is opaque; retention follows the
+ * provider (Cloudflare keeps a snapshot 30 days after creation or last use). */
+export interface ContainerSnapshot {
+  readonly id: string;
+  readonly size: number | null;
+  readonly name: string | null;
 }
 
 export interface ContainerExecOptions {
@@ -275,6 +286,9 @@ export interface Container {
   signal(signal: number): Promise<null>;
   /** Integral milliseconds, at most one day. */
   setInactivityTimeout(timeout_ms: number): Promise<null>;
+  /** Capture the running sandbox's filesystem, not its processes or memory.
+   * Pass the ID to `start({ snapshot })` for a later generation. */
+  snapshot(options?: { name?: string }): Promise<Readonly<ContainerSnapshot>>;
   /** Requires the explicit native HTTP-helper provider profile. Null selects
    * all plain HTTP on port 80; binding is a declared Worker service name. */
   interceptOutboundHttp(target: string | null, binding: string): Promise<null>;

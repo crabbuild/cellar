@@ -91,19 +91,19 @@ mod tests {
         assert_eq!(capabilities.max_resources, Some(64));
         assert!(capabilities.synchronous_running);
         assert!(capabilities.queued_lifecycle);
-        assert_eq!(capabilities.operations.len(), Operation::ALL.len() - 2);
+        assert_eq!(capabilities.operations.len(), Operation::ALL.len() - 3);
         assert!(!capabilities
             .operations
             .contains(&Operation::InterceptOutboundHttp.name().into()));
         let extended = Adapter::new(Arc::new(Native.with_http_interception()))
             .capabilities(&Limits { max_body_bytes: 42 });
-        assert_eq!(extended.operations.len(), Operation::ALL.len() - 1);
+        assert_eq!(extended.operations.len(), Operation::ALL.len() - 2);
         assert!(!extended
             .operations
             .contains(&Operation::InterceptOutboundHttps.name().into()));
         let tls = Adapter::new(Arc::new(Native.with_https_interception()))
             .capabilities(&Limits { max_body_bytes: 42 });
-        assert_eq!(tls.operations.len(), Operation::ALL.len());
+        assert_eq!(tls.operations.len(), Operation::ALL.len() - 1);
         assert!(tls
             .operations
             .contains(&Operation::InterceptOutboundHttps.name().into()));

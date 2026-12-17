@@ -104,6 +104,8 @@ struct Start {
     env: Vec<(String, String)>,
     enable_internet: bool,
     labels: Vec<(String, String)>,
+    /// Provider snapshot ID to restore. Native containers refuse it.
+    snapshot: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -126,6 +128,12 @@ struct Terminal {
 
 fn start(value: &Value) -> Result<containers::StartOptions> {
     let options: Start = serde_json::from_value(value["options"].clone())?;
+    ensure!(
+        options.snapshot.as_deref().is_none_or(|id| {
+            (1..=256).contains(&id.len()) && id.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+        }),
+        "invalid snapshot ID"
+    );
     Ok(containers::StartOptions {
         entrypoint: options.entrypoint,
         env: options.env,
@@ -231,6 +239,25 @@ pub(crate) fn validate(name: &str, value: &Value, limits: &Limits) -> Result<()>
         }
         "container.set_inactivity_timeout" => {
             timeout(value)?;
+        }
+        "container.snapshot" => {
+            let options = value
+                .as_object()
+                .context("snapshot options must be an object")?;
+            ensure!(
+                options.keys().all(|key| key == "name"),
+                "unknown snapshot option"
+            );
+            ensure!(
+                value["name"].is_null()
+                    || value["name"].as_str().is_some_and(|name| {
+                        (1..=64).contains(&name.len())
+                            && name.bytes().all(|byte| {
+                                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
+                            })
+                    }),
+                "invalid snapshot name"
+            );
         }
         "container.exec" | "container.exec_output" => {
             exec(value)?;
@@ -346,10 +373,14 @@ pub(crate) async fn execute_on(
             };
             Ok(Reconciliation::value(state, None))
         }
-        "container.start" => Ok(json!(container
-            .start(context, start(&value)?)
-            .await?
-            .to_string())),
+        "container.start" => {
+            // The session refuses restores for providers without snapshots.
+            ensure!(value["options"]["snapshot"].is_null(), Validation);
+            Ok(json!(container
+                .start(context, start(&value)?)
+                .await?
+                .to_string()))
+        }
         "container.monitor" => Ok(json!(container.monitor(context).await?)),
         "container.destroy" => {
             container.destroy(context).await?;
