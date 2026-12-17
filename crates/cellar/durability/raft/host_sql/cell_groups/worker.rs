@@ -108,10 +108,10 @@ impl Request {
     }
 }
 
-// The worker may release up to three disposable workspaces before
-// settlement. A command still using scratch already occupies a physical
-// workspace and must not also consume a detached producer slot.
-const MAX_CAPTURED_WITHOUT_WORKSPACE: usize = 3;
+// Pool the existing three early releases per worker. A hot shard may use
+// an idle shard's credit, but each detached producer still holds its own
+// permit through resolution. Writers retaining scratch need no permit.
+const DETACHED_PER_WORKER: usize = 3;
 
 struct CapturedWorkspace {
     _slot: Option<tokio::sync::OwnedSemaphorePermit>,
@@ -220,6 +220,16 @@ pub(in crate::raft::host_sql) struct Cells {
 }
 
 impl Cells {
+    pub(in crate::raft::host_sql) fn detached_budget(
+        workers: usize,
+    ) -> Result<Arc<tokio::sync::Semaphore>, ExecutionError> {
+        let capacity = workers
+            .checked_mul(DETACHED_PER_WORKER)
+            .filter(|n| *n <= tokio::sync::Semaphore::MAX_PERMITS)
+            .ok_or(ExecutionError::Invalid("SQL detached workspace capacity"))?;
+        Ok(Arc::new(tokio::sync::Semaphore::new(capacity)))
+    }
+
     pub(in crate::raft::host_sql) fn new(
         activations: Arc<RpcCache>,
         wake: Arc<crate::raft::host_sql::WorkerWake>,
@@ -227,11 +237,12 @@ impl Cells {
         root_apply_limits: Option<cellar_ltx::apply::ApplyLimits>,
         warm_capacity: usize,
         warm_tracker: Arc<warm_writers::WarmWriterTracker>,
+        detached: Arc<tokio::sync::Semaphore>,
     ) -> Self {
         let seen_retired_epoch = warm_tracker.retired_epoch();
         Self {
             opening: VecDeque::new(),
-            detached: Arc::new(tokio::sync::Semaphore::new(MAX_CAPTURED_WITHOUT_WORKSPACE)),
+            detached,
             workspace_lane: Arc::new(tokio::sync::Semaphore::new(MAX_SPECULATIVE_OPENINGS)),
             pending: BTreeMap::new(),
             suspended: VecDeque::new(),

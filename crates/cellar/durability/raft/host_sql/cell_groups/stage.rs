@@ -188,8 +188,8 @@ fn try_detach<T>(
 
 #[test]
 fn retained_captures_do_not_block_reuse_of_a_settled_slot() {
-    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CAPTURED_WITHOUT_WORKSPACE));
-    let mut pending: Vec<_> = (0..MAX_CAPTURED_WITHOUT_WORKSPACE)
+    let slots = Cells::detached_budget(1).unwrap();
+    let mut pending: Vec<_> = (0..DETACHED_PER_WORKER)
         .map(|i| try_detach(&slots, || Some(i)).unwrap())
         .collect();
     let retained = try_detach::<usize>(&slots, || panic!("no capacity to detach"));
@@ -199,5 +199,24 @@ fn retained_captures_do_not_block_reuse_of_a_settled_slot() {
     let replacement = try_detach(&slots, || Some(42)).unwrap();
     assert_eq!(slots.available_permits(), 0);
     drop((pending, retained, replacement));
-    assert_eq!(slots.available_permits(), MAX_CAPTURED_WITHOUT_WORKSPACE);
+    assert_eq!(slots.available_permits(), DETACHED_PER_WORKER);
+}
+
+#[test]
+fn uneven_worker_load_borrows_only_unoccupied_detachment_slots() {
+    let hot = Cells::detached_budget(2).unwrap();
+    let cold = hot.clone();
+    let held: Vec<_> = (0..=DETACHED_PER_WORKER)
+        .map(|i| try_detach(&hot, || Some(i)).unwrap())
+        .collect();
+    let rest: Vec<_> = (1..DETACHED_PER_WORKER)
+        .map(|i| try_detach(&cold, || Some(i)).unwrap())
+        .collect();
+    assert!(try_detach::<()>(&hot, || panic!("all slots held")).is_none());
+    assert!(try_detach::<()>(&cold, || panic!("all slots held")).is_none());
+    drop(held);
+    assert_eq!(cold.available_permits(), DETACHED_PER_WORKER + 1);
+    drop(rest);
+    assert_eq!(hot.available_permits(), 2 * DETACHED_PER_WORKER);
+    assert!(Cells::detached_budget(usize::MAX).is_err());
 }
