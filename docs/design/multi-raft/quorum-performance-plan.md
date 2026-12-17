@@ -1029,6 +1029,115 @@ target the full opening queues and workspace lifetime through settlement.
 Keep the higher rates, 30-minute run and Raft batching on hold. Two
 clean command windows do not rule out deadline failures under pressure.
 
+### Pinned reads, scratch lifetime and live collection
+
+The follow-up uses the same three Colima voters with two CPUs, 4 GiB and
+two SQL workers each, four workspaces per node, RF3 and 1,000 active
+cells across 50 groups. Each diagnostic starts fresh with a 30-second
+warmup and a 120-second 50/50 measurement. The five-second command
+budget and single 250 ms pinned attempt are unchanged. In-window rates
+exclude late responses. Pinned checks run separately after the archive
+audit. They are faster than concurrent workload reads.
+
+**Pinning and verification.** A new timing journal records each requested
+voter, HTTP status, elapsed time and verified prefix without tokens or
+response bodies. Read authority, SQL queueing and immutable opening have
+separate timings. Up to 256 KiB per extent, 4 KiB verification blocks
+avoid hashing unrelated SQLite pages. Larger extents keep 64 KiB blocks.
+All blocks returned are rechecked, within the existing 64-hash maximum.
+The Linux direct filesystem requests `O_NOATIME` only on immutable
+inventory files. Permission or unsupported-flag fallback uses a normal
+read-only open. No mount change is required.
+
+**Writer lifetime.** Eligible disposable single-stage public commands
+transfer scratch and its lock to joined cleanup after capturing owned
+LTX. At most three in-flight preparations or pending commands per worker
+can use this early release. Admission, the base pin, log reservation and
+proposal remain live. Exact settlement still checks the committed entry,
+version and authority, then looks up the receipt in the immutable image.
+Reusable writers, RPC, binding settlement and enrollment keep their
+existing lifetimes.
+
+**Failed experiments and controls.** At 100 offers/s the initial release
+of scratch before settlement exposed an inventory bottleneck. The old
+16-file turns fell behind. A voter reached 4,096 roots at about 103 s.
+All 216 ambiguous commands and the first recovery attempt returned
+overload. Their original ledger remains unresolved. Live collection now
+admits up to 128 files per turn, adding 14 KiB of reserved working memory
+per collector. Pin checks, deletion ordering, syncs and ceilings are
+unchanged. A fresh run peaked at 1,135 sampled roots and verified all
+3,000 pinned reads, with a 215.45 ms maximum.
+
+At 250 offers/s with two early releases per worker, voter 3 failed the
+651st pinned attempt at 253 ms. Its sampled window contained 217 reads,
+905 ms of SQL opening, 11 ms of queueing and 3.5 ms of authority selection.
+A diagnostic using a guest SQL bind mount with access-time updates
+disabled reduced mean workload opening from 6.382 to 0.095 ms. Its
+3,000 pinned reads finished within 11.13 ms each. This changed the
+mount and included kernel wait sampling, so it is diagnostic evidence.
+
+**Restored default mounts.** The following runs use `9ae6914b6` with
+normal ext4 `relatime` mounts and a fresh connection per request.
+The deployed source matches the image built before rebasing the
+identical tree onto the merged PR. An earlier 250/s setup timed out
+starting RustFS before issuing traffic.
+
+| Offered/s | Reads/s | Commands/s | Read p99 ms | Command p99 ms | Full opening | All server refusals | Generator refusals | Pinned p99 / max ms | Final archive s |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | 50.00 | 34.22 | 567.93 | 2,009.22 | 1,689 | 1,876 | 0 | 7.24 / 59.11 | 26.61 |
+| 250 | 124.87 | 34.39 | 467.98 | 2,694.35 | 10,259 | 10,836 | 24 | 3.20 / 10.48 | 23.02 |
+
+Both runs passed model reconciliation, coverage of all 1,000 archived
+cells and all 3,000 exact voter checks. There were no ambiguous writes
+or storage deadline responses. Settlement forecasts refused 9 and 436
+commands before preparation as overload. Workload SQL opening averaged
+0.134 and 0.078 ms respectively. The highest voter memory peaks were
+480.0 and 487.5 MiB. Sampled roots peaked at 1,140 and 1,156.
+
+At 100/s mean workspace occupancy across 111 node samples fell from
+3.38 and 3.33 in the previous repeats to 2.00. All four slots were
+occupied in 37 samples, down from 69 and 71. Mean private open time
+fell from 67.66 and 89.55 ms to 46.76 ms. At 250/s, 101 of 111 samples
+were full, a capacity wait averaged 184 ms, and command settlement
+averaged 495 ms. Command p99 regressed relative to the 2,155 ms
+two-release diagnostic. Host builds overlapped some runs, including
+the 100/s measurement. These are diagnostic comparisons without a
+matched reverse order.
+
+**500/s stop.** Responses stopped about 37 seconds into the window.
+The ledger recorded 60,000 offers, 39,599 generator refusals, 7,850
+server refusals, 9,060 successful reads, 1,244 successful commands,
+1,319 failed reads and 928 ambiguous commands. The final metrics request
+timed out before receipt recovery. The original retry window has expired.
+Keep that ledger unresolved. The guest forwarding process still held
+81,542 descriptors after shutdown of the test containers, below its
+524,287 soft limit. The observation does not establish exhaustion.
+
+**Separate 500/s diagnostic.** `a4ab5ce50` enables `--reuse-load-http`
+for this fresh trial. Connection reuse is opt-in for short healthy runs.
+The runner closes the pool between phases and never retries a send.
+A metrics timeout on a phase with ambiguity now preserves the configured
+identity recovery attempt while still failing the run. The normal audit
+continues to use fresh connections and the same deadline.
+
+The measurement opened 169 connections and reused a connection 55,200
+times. Of 60,000 offers, 4,631 were refused by the generator and 24,276
+by the server, including 22,496 full opening queues. Seven completions
+were late. In-window reads reached 229.87/s with 666 ms p99 and commands
+29.18/s with 3,071 ms p99. No command was ambiguous. The model matched,
+archive coverage took 26.32 s for 1,000 cells and all 3,000 pinned checks
+passed with 3.54 ms p99 and 11.64 ms maximum. Peak voter memory was
+451 MiB. The guest forwarding process still held over 120,000 descriptors
+after container shutdown. Investigate the complete forwarding lifecycle
+before attributing the earlier outage to a specific resource.
+
+This diagnostic cannot repair the failed original history or qualify
+a speedup. Hold escalation, the 30-minute trial and Raft batching.
+The next target is shorter settlement under contention. At 500/s,
+97 of 111 workspace samples were full, mean capacity wait was 200 ms
+and mean settlement was 623 ms. Isolate the cost of image barriers
+and measure per-worker time retaining scratch before expanding admission.
+
 ### P0 deliverables before independent-host qualification
 
 1. **Benchmark driver.** Reuse the [reference application](../../../tools/perf/raft_workload.rs)
