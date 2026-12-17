@@ -532,8 +532,11 @@ fn group_commit_lingers_only_for_enough_recent_writers() {
     options.group_commit_linger_us = 0;
     assert_eq!(commit.linger(&options, 40), None, "disabled");
     // Writers that have not persisted within four syncs or lingers expire.
+    // Groups 1 and 2 last persisted at 10 and group 3 at 30.
     options.group_commit_linger_us = 1_000;
-    assert_eq!(commit.linger(&options, 30 + 24_000), Some((25_030, 3)));
+    assert_eq!(commit.linger(&options, 10 + 24_000), Some((25_010, 3)));
+    assert_eq!(commit.linger(&options, 10 + 24_001), None);
+    assert_eq!(commit.recent.len(), 1);
     assert_eq!(commit.linger(&options, 30 + 24_001), None);
     assert!(commit.recent.is_empty());
 }
@@ -574,8 +577,9 @@ async fn prime_writers(f: &Fixture) -> anyhow::Result<()> {
             f.gate.entered.notified(),
         ))
         .await??;
+    // A sleep reads the domain clock when it is created.
     f.domain
-        .run(crate::asyncrt::sleep(Duration::from_millis(300)))
+        .run(async move { crate::asyncrt::sleep(Duration::from_millis(300)).await })
         .await?;
     drop(release);
     prime.await?;

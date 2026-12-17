@@ -26,18 +26,26 @@ fn opened(fixture: &RuntimeCluster) -> Result<u64> {
         .succeeded)
 }
 
+/// Scratch files that the extent cache of `options` has reserved.
+fn reserved(options: &CellSqlOptions) -> Result<usize> {
+    let CellSqlOptions::Extents(rooted) = options else {
+        anyhow::bail!("rooted warm reader fixture");
+    };
+    Ok(rooted.cache_pool.usage()?.reserved_files)
+}
+
 async fn get(
     fixture: &mut RuntimeCluster,
     pool: &CellGroupSqlPool,
     class: &Arc<RaftClass>,
+    options: &CellSqlOptions,
     cell: &CellHistory,
     input: &[u8],
 ) -> Result<i64> {
-    let options = fixture.cell_options(cell).await?;
     let authority = reads::selected(fixture, 0, cell, CellReadConsistency::Stale).await?;
     let output = pool
         .query_registered(
-            options,
+            options.clone(),
             authority,
             class.clone(),
             class.contract("Get").context("Get")?,
@@ -51,6 +59,7 @@ async fn increment(
     fixture: &mut RuntimeCluster,
     pool: &CellGroupSqlPool,
     class: &Arc<RaftClass>,
+    options: &CellSqlOptions,
     route: &GroupRoute,
     cell: &CellHistory,
 ) -> Result<()> {
@@ -63,7 +72,7 @@ async fn increment(
         .await?;
     let CellSqlOutcome::Prepared(prepared) = pool
         .stage_registered(
-            fixture.cell_options(cell).await?,
+            options.clone(),
             authority,
             attempt,
             class.clone(),
@@ -120,45 +129,57 @@ pub(crate) async fn reuse() -> Result<()> {
     let (mut fixture, route, a, b) =
         Box::pin(registered::setup_with_warm_readers(&class, 4)).await?;
     let pool = fixture.appliers[&(0, route.history)].0.clone();
-    let CellSqlOptions::Extents(rooted) = fixture.cell_options(&a).await? else {
-        anyhow::bail!("rooted warm reader fixture");
-    };
-    let scratch = rooted.cache_pool.clone();
+    // A host builds a namespace's options once and clones them for every
+    // query, so its queries share query services, scratch pool and cache.
+    let at_a = fixture.cell_options(&a).await?;
+    let at_b = fixture.cell_options(&b).await?;
 
     // The first read opens a connection and parks it. Parking releases the
     // image's cached extents, so the parked reader holds no scratch.
-    assert_eq!(get(&mut fixture, &pool, &class, &a, b"").await?, 0);
+    assert_eq!(get(&mut fixture, &pool, &class, &at_a, &a, b"").await?, 0);
     assert_eq!((opened(&fixture)?, warm_hits(&fixture)?), (1, 0));
-    assert_eq!(scratch.usage()?.reserved_files, 0);
-    assert_eq!(get(&mut fixture, &pool, &class, &a, b"").await?, 0);
+    assert_eq!(reserved(&at_a)?, 0);
+    assert_eq!(get(&mut fixture, &pool, &class, &at_a, &a, b"").await?, 0);
     assert_eq!((opened(&fixture)?, warm_hits(&fixture)?), (1, 1));
-    assert_eq!(scratch.usage()?.reserved_files, 0);
+    assert_eq!(reserved(&at_a)?, 0);
 
     // Another cell has its own reader.
-    assert_eq!(get(&mut fixture, &pool, &class, &b, b"").await?, 0);
+    assert_eq!(get(&mut fixture, &pool, &class, &at_b, &b, b"").await?, 0);
     assert_eq!((opened(&fixture)?, warm_hits(&fixture)?), (2, 1));
-    assert_eq!(get(&mut fixture, &pool, &class, &b, b"").await?, 0);
+    assert_eq!(get(&mut fixture, &pool, &class, &at_b, &b, b"").await?, 0);
     assert_eq!((opened(&fixture)?, warm_hits(&fixture)?), (2, 2));
+    assert_eq!(reserved(&at_b)?, 0);
 
     // A callback that unwinds closes the reader it took.
-    let panicked = get(&mut fixture, &pool, &class, &a, b"panic").await;
+    let panicked = get(&mut fixture, &pool, &class, &at_a, &a, b"panic").await;
     assert!(panicked.is_err());
     assert_eq!((opened(&fixture)?, warm_hits(&fixture)?), (2, 3));
-    assert_eq!(get(&mut fixture, &pool, &class, &a, b"").await?, 0);
+    assert_eq!(get(&mut fixture, &pool, &class, &at_a, &a, b"").await?, 0);
     assert_eq!((opened(&fixture)?, warm_hits(&fixture)?), (3, 3));
+
+    // Options with other query services or another scratch pool never take
+    // a parked reader. The reader they find closes, and theirs replaces it.
+    let other = fixture.cell_options(&a).await?;
+    assert_eq!(get(&mut fixture, &pool, &class, &other, &a, b"").await?, 0);
+    assert_eq!((opened(&fixture)?, warm_hits(&fixture)?), (4, 3));
+    assert_eq!(get(&mut fixture, &pool, &class, &at_a, &a, b"").await?, 0);
+    assert_eq!((opened(&fixture)?, warm_hits(&fixture)?), (5, 3));
+    assert_eq!(get(&mut fixture, &pool, &class, &at_a, &a, b"").await?, 0);
+    assert_eq!((opened(&fixture)?, warm_hits(&fixture)?), (5, 4));
+    assert_eq!(reserved(&other)?, 0);
 
     // A committed mutation moves the cell to a new root. The parked reader of
     // the old root is dropped, and the new root opens and parks its own.
-    increment(&mut fixture, &pool, &class, &route, &a).await?;
-    assert_eq!(get(&mut fixture, &pool, &class, &a, b"").await?, 7);
-    assert_eq!((opened(&fixture)?, warm_hits(&fixture)?), (4, 3));
-    assert_eq!(get(&mut fixture, &pool, &class, &a, b"").await?, 7);
-    assert_eq!((opened(&fixture)?, warm_hits(&fixture)?), (4, 4));
+    increment(&mut fixture, &pool, &class, &at_a, &route, &a).await?;
+    assert_eq!(get(&mut fixture, &pool, &class, &at_a, &a, b"").await?, 7);
+    assert_eq!((opened(&fixture)?, warm_hits(&fixture)?), (6, 4));
+    assert_eq!(get(&mut fixture, &pool, &class, &at_a, &a, b"").await?, 7);
+    assert_eq!((opened(&fixture)?, warm_hits(&fixture)?), (6, 5));
     // The other cell's root did not move.
-    assert_eq!(get(&mut fixture, &pool, &class, &b, b"").await?, 0);
-    assert_eq!((opened(&fixture)?, warm_hits(&fixture)?), (4, 5));
-    assert_eq!(calls.load(Ordering::SeqCst), 9);
-    assert_eq!(scratch.usage()?.reserved_files, 0);
+    assert_eq!(get(&mut fixture, &pool, &class, &at_b, &b, b"").await?, 0);
+    assert_eq!((opened(&fixture)?, warm_hits(&fixture)?), (6, 6));
+    assert_eq!(calls.load(Ordering::SeqCst), 12);
+    assert_eq!(reserved(&at_a)? + reserved(&at_b)?, 0);
 
     drop(pool);
     fixture.close().await?;

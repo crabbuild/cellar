@@ -7,6 +7,7 @@ use super::*;
 const BARRIERS: &str = "cell_linearizable_read_barriers";
 const HITS: &str = "cell_linearizable_read_lease_hits";
 const PROBES: &str = "cell_linearizable_read_lease_probes";
+
 // The 100 ms test tick gives a 1530 ms lease.
 const LEASE_MS: u64 = 1530;
 
@@ -41,19 +42,25 @@ async fn read(
     Ok(i64::from_le_bytes(output.result().try_into()?))
 }
 
+/// Commit the test client's command `sequence` on `cell`.
 async fn increment(
     fixture: &mut RuntimeCluster,
     pool: &CellGroupSqlPool,
     cell: &CellHistory,
-    attempt: u8,
+    sequence: u8,
 ) -> Result<()> {
     let group = fixture.cluster.birth.route().history;
     let authority = fixture.runtimes[0]
         .execution_authority(group, cell.clone())
         .await?;
     let options = fixture.cell_options(cell).await?;
+    // Each increment is the client's next command. A repeated command id
+    // would return the first command's receipt instead of preparing again,
+    // and a client's ids have no gaps.
+    let mut command = cell_attempt(60 + sequence)?;
+    command.request.id = CommandId::new(ClientId::new([81; 16])?, u64::from(sequence))?;
     let CellSqlOutcome::Prepared(prepared) = pool
-        .stage(options, authority, cell_attempt(attempt)?, true, |tx| {
+        .stage(options, authority, command, true, |tx| {
             tx.execute("UPDATE value SET n=n+1", [])?;
             Ok(b"leased".to_vec())
         })
@@ -132,7 +139,7 @@ pub(crate) async fn run() -> Result<()> {
     // is visible to the next read that the lease serves.
     let mut leased_after_write = false;
     for attempt in 0..4u8 {
-        increment(&mut fixture, &pool, &a, 60 + attempt).await?;
+        increment(&mut fixture, &pool, &a, attempt + 1).await?;
         let hits = counter(&fixture, 0, HITS)?;
         assert_eq!(
             read(&mut fixture, &pool, 0, &a).await?,

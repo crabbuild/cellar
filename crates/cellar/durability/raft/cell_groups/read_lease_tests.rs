@@ -30,6 +30,7 @@ use cellar_ltx::DirectFileSystem;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 const TICK_MS: u64 = 200;
+
 // The quiet period is one election timeout less two scheduled ticks.
 const QUIET_MS: u64 = (super::ELECTION_TICKS - 2) * TICK_MS;
 
@@ -87,13 +88,14 @@ async fn birth(domain: &ExecutionDomain) -> anyhow::Result<(RangeDirectory, Cell
 }
 
 /// Attach member 1 from its durable state. Nothing beyond genesis is applied.
+/// The owner starts its quiet period between the two returned clock samples.
 async fn open(
     domain: &ExecutionDomain,
     directory: &RangeDirectory,
     birth: &CellGroupBirth,
     log: &ReplicaLog,
     pages: PathBuf,
-) -> anyhow::Result<(CellGroupRuntime, CellGroupRuntimeEvents, u64)> {
+) -> anyhow::Result<(CellGroupRuntime, CellGroupRuntimeEvents, (u64, u64))> {
     let permit = domain
         .run(directory.bootstrap_group_member(birth, log))
         .await??;
@@ -124,10 +126,10 @@ async fn open(
         },
     )
     .await?;
-    // The owner starts its quiet period no earlier than this sample.
     let opened = log.domain().mono_ms()?;
     runtime.attach(permit, genesis).await?;
-    Ok((runtime, events, opened))
+    let attached = log.domain().mono_ms()?;
+    Ok((runtime, events, (opened, attached)))
 }
 
 fn vote(from: u64, term: u64, kind: MessageType, transfer: bool) -> Message {
@@ -264,7 +266,7 @@ async fn reopened_voter_refuses_votes_until_its_quiet_period_ends() -> anyhow::R
     drop(events);
 
     // Durable term 2 may include a heartbeat acknowledged for a leader lease.
-    let (runtime, mut events, opened) = open(
+    let (runtime, mut events, (opened, attached)) = open(
         &domain,
         &directory,
         &birth,
@@ -272,9 +274,12 @@ async fn reopened_voter_refuses_votes_until_its_quiet_period_ends() -> anyhow::R
         root.path().join("pages-1"),
     )
     .await?;
-    let quiet_until = opened + QUIET_MS;
+    // The quiet period ends no earlier than `quiet_from` and no later than
+    // `quiet_until`.
+    let quiet_from = opened + QUIET_MS;
+    let quiet_until = attached + QUIET_MS;
     let campaign = runtime.campaign(history).await;
-    if log.domain().mono_ms()? < quiet_until {
+    if log.domain().mono_ms()? < quiet_from {
         assert!(
             matches!(campaign, Err(RuntimeError::NotReady)),
             "quiet voter started an explicit campaign: {campaign:?}"
@@ -292,7 +297,7 @@ async fn reopened_voter_refuses_votes_until_its_quiet_period_ends() -> anyhow::R
     {
         // Only a vote this actor turned to after the quiet period may answer.
         assert!(
-            at >= quiet_until,
+            at >= quiet_from,
             "quiet voter answered {:?} after {} ms",
             message.get_msg_type(),
             at - opened
@@ -313,10 +318,11 @@ async fn reopened_voter_refuses_votes_until_its_quiet_period_ends() -> anyhow::R
     // After one quiet period an ordinary vote is answered again.
     let now = log.domain().mono_ms()?;
     if now < quiet_until {
+        // A sleep reads the domain clock when it is created.
         domain
-            .run(crate::asyncrt::sleep(Duration::from_millis(
-                quiet_until - now,
-            )))
+            .run(async move {
+                crate::asyncrt::sleep(Duration::from_millis(quiet_until - now)).await
+            })
             .await?;
     }
     runtime
@@ -326,7 +332,7 @@ async fn reopened_voter_refuses_votes_until_its_quiet_period_ends() -> anyhow::R
         .await?
         .context("vote after the quiet period")?;
     assert_eq!(later.get_msg_type(), MessageType::MsgRequestVoteResponse);
-    assert!(!later.reject && at >= quiet_until);
+    assert!(!later.reject && at >= quiet_from);
     runtime.close().await?;
     Ok(())
 }
