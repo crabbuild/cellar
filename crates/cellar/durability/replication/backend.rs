@@ -2520,6 +2520,7 @@ impl LtxRepl {
             !self.stop.is_stopped(),
             "LTX replication stopped before activation started"
         );
+        let activation_started = asyncrt::mono_ms();
         let ActivationOptions {
             cell,
             epoch,
@@ -2994,6 +2995,15 @@ impl LtxRepl {
             self.spawn_hydration(cell, epoch, name.clone(), dst.clone(), hydration);
         }
 
+        if took_over {
+            info!(
+                event = "ltx_takeover_activation",
+                cell,
+                epoch,
+                elapsed_ms = asyncrt::mono_ms().saturating_sub(activation_started),
+                "takeover activation complete"
+            );
+        }
         Ok(ActivationResult {
             path: dst,
             restored,

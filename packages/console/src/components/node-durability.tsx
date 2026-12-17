@@ -20,6 +20,10 @@ export type DurabilitySample = {
     mode: "fleet" | "bucket"
     target: number
     minimum: number
+    assignment_changes?: number
+    reduced_width_ms?: number
+    receiver_declines?: number
+    receiver_pressure?: number[] | null
     installed: number
     eligible: number
     reason: string
@@ -95,6 +99,17 @@ export function NodeDurability({
         </dd>
         <dt>Distinct domains</dt>
         <dd>{count(owner?.distinct_domains)}</dd>
+        <dt>Assignment changes / reduced width (ms)</dt>
+        <dd>
+          {count(owner?.assignment_changes)} / {count(owner?.reduced_width_ms)}
+        </dd>
+        <dt>Receiver declines</dt>
+        <dd>{count(owner?.receiver_declines)}</dd>
+        <dt>Incoming bytes/s / p99 fsync (µs)</dt>
+        <dd>
+          {count(owner?.receiver_pressure?.[1])} /{" "}
+          {count(owner?.receiver_pressure?.[2])}
+        </dd>
         <dt>Last coverage</dt>
         <dd>{count(owner?.last_coverage)}</dd>
         <dt>Outstanding rows / bytes</dt>

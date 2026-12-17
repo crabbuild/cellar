@@ -1021,3 +1021,21 @@ fn raft_node_accepted_audit_cannot_be_downgraded_by_late_failure() {
         );
     }
 }
+
+#[tokio::test]
+async fn protected_fleet_retirement_needs_a_separate_grant() {
+    let (_dir, app, domain) = fixture().await;
+    let endpoint = "/api/v1/fleets/alpha/nodes/alpha-node/retirement";
+    for action in ["begin", "resume"] {
+        let body = json!({
+            "action":action, "operation_id":"retire", "disk":"a".repeat(32),
+            "generation":"old", "expected_revision":1
+        });
+        let (status, _) = event_request(&app, endpoint, TOKEN, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    let (status, _) =
+        event_request(&app, endpoint, CONFIGURE_TOKEN, json!({"action":"status"})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    domain.shutdown().await;
+}

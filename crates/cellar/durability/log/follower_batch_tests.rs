@@ -230,3 +230,19 @@ async fn saturation_retains_entered_work_until_domain_shutdown() -> anyhow::Resu
     assert_eq!(sample["peak"], 256);
     Ok(())
 }
+
+#[test]
+fn receiver_pressure_bounds_slots_and_expires() {
+    let receiver = work::Receiver::default();
+    let slots = (0..32)
+        .map(|_| receiver.enter().unwrap())
+        .collect::<Vec<_>>();
+    assert!(receiver.enter().is_none());
+    assert_eq!(receiver.declined(), 1);
+    receiver.completed(50, 5000, 3000);
+    let spool = work::Spool::default();
+    assert_eq!(receiver.sample(50, &spool), [0, 1000, 3000, 32]);
+    drop(slots);
+    assert_eq!(receiver.sample(5050, &spool), [0; 4]);
+    assert!(receiver.enter().is_some());
+}

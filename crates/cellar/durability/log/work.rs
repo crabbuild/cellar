@@ -121,3 +121,85 @@ impl Spool {
         Ok(spool)
     }
 }
+
+/// Time-bounded window. A stale high latency must not permanently exclude
+/// an idle disk. Limit retained samples even when append traffic is high.
+#[derive(Default)]
+pub(super) struct Receiver {
+    recent: std::sync::Mutex<std::collections::VecDeque<(u64, u64, u64)>>,
+    active: std::sync::atomic::AtomicUsize,
+    declines: std::sync::atomic::AtomicU64,
+}
+
+pub(super) struct Slot<'a>(&'a Receiver);
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        self.0
+            .active
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+impl Receiver {
+    pub(super) fn enter(&self) -> Option<Slot<'_>> {
+        use std::sync::atomic::Ordering;
+        if self
+            .active
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < 32).then_some(n + 1)
+            })
+            .is_err()
+        {
+            self.decline();
+            return None;
+        }
+        Some(Slot(self))
+    }
+
+    pub(super) fn decline(&self) {
+        self.declines
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(super) fn declined(&self) -> u64 {
+        self.declines.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(super) fn completed(&self, now: u64, bytes: u64, fsync_us: u64) {
+        let mut recent = self.recent.lock().unwrap();
+        if recent.len() == 1024 {
+            recent.pop_front();
+        }
+        recent.push_back((now, bytes, fsync_us));
+    }
+
+    pub(super) fn sample(
+        &self,
+        now: u64,
+        spool: &Spool,
+    ) -> cellar_logic::fleet_placement::Pressure {
+        let recent = self.recent.lock().unwrap();
+        let mut bytes = 0_u64;
+        let mut latencies = Vec::new();
+        for &(_, size, latency) in recent
+            .iter()
+            .filter(|(ts, _, _)| now.saturating_sub(*ts) < 5000)
+        {
+            bytes = bytes.saturating_add(size);
+            latencies.push(latency);
+        }
+        drop(recent);
+        latencies.sort_unstable();
+        let p99 = latencies
+            .get((latencies.len() * 99).div_ceil(100).saturating_sub(1))
+            .copied()
+            .unwrap_or(0);
+        [
+            (spool.used * 10000 / (1 << 30)).max(spool.files.len() as u64 * 10000 / 65536),
+            bytes / 5,
+            p99,
+            self.active.load(std::sync::atomic::Ordering::Acquire) as u64,
+        ]
+    }
+}

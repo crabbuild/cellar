@@ -16,7 +16,9 @@ import platform
 import re
 from pathlib import Path
 import secrets
+import signal
 import socket
+import sys
 import struct
 import subprocess
 import threading
@@ -78,6 +80,19 @@ class StoreProxy(http.server.BaseHTTPRequestHandler):
             self.send_error(400)
             return
         data = self.rfile.read(size)
+        late_renewal = False
+        if self.command == "PUT" and key == "nodes/node1.json" and self.server.pause_renewal:
+            log = json.loads(data).get("log") or {}
+            if log.get("state") == "open" and log.get("may_have_fleet_acks"):
+                late_renewal = True
+                self.server.renewal_entered.set()
+                if not self.server.release_renewal.wait(60):
+                    deny = True
+        if (self.command == "PUT" and key.startswith("cells/") and replica(key)
+                and self.server.pause_upload):
+            self.server.upload_entered.set()
+            if not self.server.release_upload.wait(35):
+                deny = True
         if self.command == "PUT" and key == "nodes/node1.json" and self.server.refuse_marker:
             log = json.loads(data).get("log") or {}
             if log.get("may_have_fleet_acks") is True:
@@ -101,6 +116,19 @@ class StoreProxy(http.server.BaseHTTPRequestHandler):
                 status, headers, body = result.status, result.getheaders(), result.read()
             finally:
                 conn.close()
+        if late_renewal:
+            self.server.renewal_result = status
+        if self.command == "PUT" and "/recovered/" in key and status == 200 and self.server.pause_checkpoint:
+            self.server.committed_checkpoint = key
+            self.server.release_checkpoint.wait(30)
+        if self.command == "GET" and key in self.server.pressure and status == 200:
+            # Change only advisory receiver measurements on the way to the
+            # reader. Never change a guard, binding or eligibility field.
+            wire = json.loads(body)
+            wire["load"]["follower_pressure"] = self.server.pressure[key]
+            headers = [(name, value) for name, value in headers
+                       if not name.lower().startswith(("x-amz-checksum", "content-md5"))]
+            body = json.dumps(wire).encode()
         if self.command == "GET" and key == self.server.stale_sample and status == 200:
             # Alter only the sampled timestamp in the returned observation.
             # Do not mutate the signed PUT, lease expiry, disk or log epoch.
@@ -136,6 +164,7 @@ class Lab:
         root.mkdir()
         self.root, self.binary, self.mode = root, binary, mode
         self.nodes, self.ports = {}, {}
+        self.supervised = set()
         self.bucket = "witness-" + secrets.token_hex(6)
         self.access, self.secret = secrets.token_hex(10), secrets.token_hex(32)
         self.peer = base64.b64encode(secrets.token_bytes(32)).decode()
@@ -144,9 +173,19 @@ class Lab:
         self.proxy = http.server.ThreadingHTTPServer(("127.0.0.1", 0), StoreProxy)
         self.proxy.backend, self.proxy.events, self.proxy.hold = self.backend, [], False
         self.proxy.pause_bundle = self.proxy.discard_bundle = False
+        self.proxy.pause_upload = self.proxy.pause_renewal = False
+        self.proxy.release_upload = threading.Event()
+        self.proxy.upload_entered = threading.Event()
+        self.proxy.renewal_entered = threading.Event()
+        self.proxy.release_renewal = threading.Event()
+        self.proxy.renewal_result = None
+        self.proxy.pause_checkpoint = False
+        self.proxy.committed_checkpoint = None
+        self.proxy.release_checkpoint = threading.Event()
         self.proxy.bundle_entered = threading.Event()
         self.proxy.release_bundle = threading.Event()
         self.proxy.stale_sample, self.proxy.stale_reads = None, 0
+        self.proxy.pressure = {}
         self.proxy.blackout = False
         self.proxy.cells_only = False
         self.proxy.refuse_marker = False
@@ -179,7 +218,7 @@ class Lab:
     def lease(self, node="node1"):
         return json.loads(self.get(f"nodes/{node}.json"))
 
-    def launch(self, node, fresh=False, policy=None, advertise=None):
+    def launch(self, node, fresh=False, policy=None, advertise=None, supervisor=None):
         if node not in self.ports:
             self.ports[node] = address(), address()
         public, internal = self.ports[node]
@@ -197,11 +236,16 @@ class Lab:
                 path.mkdir()
                 token.write_text(policy["nodes"][node]["disk"])
             env["CELLAR_PERF_FLEET_POLICY"] = json.dumps(policy)
+        command = [self.binary, "--bucket", self.bucket, "--endpoint", f"http://127.0.0.1:{self.proxy.server_port}",
+                   "--region", "us-east-1", "--listen", public, "--internal-listen", internal, "--advertise", advertise or internal]
+        if supervisor:
+            command = [sys.executable, Path(__file__).resolve().parents[1] / "fleet_retire.py",
+                       "run", supervisor, env["CELLAR_PERF_DATA_DIR"], *command]
         with (self.root / (node + ".log")).open("ab") as log:
-            self.nodes[node] = subprocess.Popen(
-                [self.binary, "--bucket", self.bucket, "--endpoint", f"http://127.0.0.1:{self.proxy.server_port}",
-                 "--region", "us-east-1", "--listen", public, "--internal-listen", internal, "--advertise", advertise or internal],
-                env=env, cwd=self.root, stdout=log, stderr=subprocess.STDOUT)
+            self.nodes[node] = subprocess.Popen(command, env=env, cwd=self.root, stdout=log,
+                                                start_new_session=bool(supervisor), stderr=subprocess.STDOUT)
+        if supervisor:
+            self.supervised.add(self.nodes[node])
 
     def ready(self, node):
         def probe():
@@ -215,9 +259,17 @@ class Lab:
         require(proc.wait(timeout=10) == -9, f"{node} did not die at the fault cut")
 
     def close(self):
+        self.proxy.release_upload.set()
+        self.proxy.release_renewal.set()
+        self.proxy.release_checkpoint.set()
         self.proxy.release_bundle.set()
         for proc in [*self.nodes.values(), self.store]:
             if proc is not None:
+                if proc in self.supervised and proc.poll() is None:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
                 proc.kill()
                 proc.wait()
         self.proxy.shutdown()

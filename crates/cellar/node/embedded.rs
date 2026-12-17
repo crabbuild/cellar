@@ -1095,7 +1095,7 @@ async fn prepare(
             ownership = ownership.with_lease_executor(executor);
         }
         ownership
-            .bind_profile(&config.data_dir, services.policy)
+            .bind_profile(&config.data_dir, services.policy, false)
             .await?;
         let ownership = Arc::new(ownership);
         let wake = Arc::new(crate::wake::WakeFlusher::new());

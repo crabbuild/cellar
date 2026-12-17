@@ -688,6 +688,7 @@ pub(crate) fn log_to_wire(
     may_have_fleet_acks: bool,
 ) -> crate::ownership_store::NodeLogWire {
     crate::ownership_store::NodeLogWire {
+        binding: None,
         state: match record.state {
             LogState::Open => "open",
             LogState::Recovering => "recovering",
@@ -714,6 +715,7 @@ async fn read_node_record(
     };
     let wire: crate::ownership_store::NodeLeaseWire = serde_json::from_slice(&bytes)?;
     anyhow::ensure!(wire.node == node, "node lease identity mismatch for {node}");
+    crate::fleet_admission::verify(bucket, &wire).await?;
     Ok(Some((wire, token)))
 }
 
@@ -773,7 +775,9 @@ pub(crate) async fn write_dead_record(
 ) -> anyhow::Result<Option<String>> {
     let (node, _) = session.split_once('/').unwrap_or((session, ""));
     let mut wire = prior.clone();
-    wire.log = Some(log_to_wire(record, may_have_fleet_acks));
+    let mut updated = log_to_wire(record, may_have_fleet_acks);
+    updated.binding = prior.log.as_ref().and_then(|l| l.binding.clone());
+    wire.log = Some(updated);
     let body = serde_json::to_vec(&wire)?;
     bucket.put_cas(&lease_key(node), body, Some(token)).await
 }
@@ -803,12 +807,16 @@ impl OwnLog {
     ) -> anyhow::Result<()> {
         let _serialized = self.write_lock.lock().await;
         let mut rx = self.ownership.applied_log();
-        let seq = self.ownership.set_own_log(log);
+        let seq = self.ownership.set_own_log(log.clone());
         (self.nudge)();
         let deadline = crate::asyncrt::mono_ms()
             .saturating_add(crate::replication_options::duration_ms(timeout));
         loop {
             if rx.borrow_and_update().1 >= seq {
+                anyhow::ensure!(
+                    self.current() == log,
+                    "owner guard changed before log publication"
+                );
                 return Ok(());
             }
             crate::asyncrt::select_biased! {
@@ -880,7 +888,9 @@ impl LiveLogTransitions {
         if current_record != *expected {
             return Ok(false);
         }
-        transition.write(Some(log_to_wire(expected, true))).await?;
+        let mut activated = log_to_wire(expected, true);
+        activated.binding = current.binding;
+        transition.write(Some(activated)).await?;
         Ok(true)
     }
 }
@@ -2198,10 +2208,14 @@ impl FollowerStore {
         // covers the accepted entries and encoded copy through both fsyncs.
         let _commit = if let Some(profile) = &self.profile {
             let charge = (batch.entry_bytes.unwrap_or_default() + 72) * 2;
-            let Some(permit) = profile.commit_buffers.reserve(charge as u64) else {
+            let Some(slot) = profile.receiver.enter() else {
                 return refusals(batch.frames.len(), FollowerState::default());
             };
-            Some(permit)
+            let Some(permit) = profile.commit_buffers.reserve(charge as u64) else {
+                profile.receiver.decline();
+                return refusals(batch.frames.len(), FollowerState::default());
+            };
+            Some((permit, slot))
         } else {
             None
         };
@@ -2402,6 +2416,7 @@ impl FollowerStore {
                     .unwrap()
                     .reserve(&path, (cost + 72) as u64)
                 {
+                    profile.receiver.decline();
                     return refusals(frame_count, state);
                 }
             }
@@ -2473,6 +2488,17 @@ impl FollowerStore {
             state_directory_us = state_timing.directory_us,
             "follower persisted an append batch"
         );
+        if let Some(profile) = &self.profile {
+            if state_ok && !accepted.is_empty() {
+                profile.receiver.completed(
+                    mono_ms(),
+                    committed_entry_bytes(&accepted).unwrap_or_default() as u64,
+                    entry_fsync_us.saturating_add(state_timing.fsync_us),
+                );
+            } else if !state_ok {
+                profile.receiver.decline();
+            }
+        }
         if !state_ok {
             return refusals(frame_count, state);
         }
@@ -4338,6 +4364,7 @@ pub struct NodeLogManager {
     /// One-slot cache for the compactor's fetches: bundles are read many
     /// rows at a time, and re-GETting per row would refund the savings.
     bundle_cache: tokio::sync::Mutex<Option<(String, Arc<Vec<u8>>)>>,
+    balance: Mutex<cellar_logic::fleet_placement::Balance>,
     /// The gray-follower ledger: append timings in, eviction verdicts and
     /// the quarantine out. Outlives every shipper swap.
     health: Arc<Mutex<cellar_logic::log_evict::FollowerHealth>>,
@@ -4940,6 +4967,7 @@ impl NodeLogManager {
             bundle_gc_clean: std::sync::Mutex::new(None),
             other_generation_gc_idle: std::sync::Mutex::new(IdleSweep::default()),
             bundle_cache: tokio::sync::Mutex::new(None),
+            balance: Mutex::default(),
             health: Arc::new(Mutex::new(
                 cellar_logic::log_evict::FollowerHealth::default(),
             )),
@@ -5315,7 +5343,20 @@ impl NodeLogManager {
         let mut count = 0_usize;
         let mut uploads =
             futures_util::stream::iter(uploads).buffer_unordered(RECOVERY_UPLOAD_CONCURRENCY);
-        while let Some(uploaded) = futures_util::StreamExt::next(&mut uploads).await {
+        // A saturated store can stall every upload simultaneously. A
+        // completion-driven heartbeat alone would let the claim expire.
+        let mut ticker = crate::asyncrt::interval(RECOVERY_HEARTBEAT);
+        loop {
+            let uploaded = crate::asyncrt::select! {
+                result = futures_util::StreamExt::next(&mut uploads) => result,
+                _ = ticker.tick(), if claim.is_some() => {
+                    if let Some((dead, beat, _)) = claim.as_mut() {
+                        self.beat_claim(dead, beat).await?;
+                    }
+                    continue;
+                },
+            };
+            let Some(uploaded) = uploaded else { break };
             let (cell, uploaded) = uploaded?;
             count += uploaded;
             if let Some((dead, beat, progress)) = claim.as_mut() {
@@ -5483,6 +5524,7 @@ impl NodeLogManager {
     async fn recover_serial(&self, dead: &str, mode: RecoverMode) -> anyhow::Result<()> {
         let stale_after_ms = RECOVERY_CLAIM_TTL.as_millis() as u64;
         for _attempt in 0..5 {
+            let claim_started = mono_ms();
             let Some(folded) = read_record(&self.bucket, dead).await? else {
                 return Ok(());
             };
@@ -5627,6 +5669,9 @@ impl NodeLogManager {
             budget.hold_rows(&mut tail_rows);
             let now = crate::ownership_store::now_ms();
             let pass_started = mono_ms();
+            let claim_ms = pass_started.saturating_sub(claim_started);
+            let mut seal_ms = 0u64;
+            let mut transfer_ms = 0u64;
             let mut complete_witnesses = 0_usize;
             // A member is CONCLUSIVE when its fate is known: lease provably
             // expired and unreachable, reachable with a different fragment
@@ -5669,11 +5714,15 @@ impl NodeLogManager {
                     leader: dead.to_string(),
                     epoch: record.epoch,
                 };
+                let seal_started = mono_ms();
                 let sealed = match self
                     .post::<_, SealResp>(member, &addr, "/peer/log/seal", &seal)
                     .await
                 {
-                    Ok(sealed) => sealed,
+                    Ok(sealed) => {
+                        seal_ms += mono_ms().saturating_sub(seal_started);
+                        sealed
+                    }
                     Err(error) => {
                         // Startup serves follower requests before it renews
                         // the lease. An HTTP error proves a response, not a
@@ -5694,11 +5743,15 @@ impl NodeLogManager {
                 let tail = TailReq {
                     leader: dead.to_string(),
                 };
+                let transfer_started = mono_ms();
                 let tail = match self
                     .post_tail(member, &addr, &tail, Some((dead, &mut beat)), Some(&budget))
                     .await
                 {
-                    Ok(tail) => tail,
+                    Ok(tail) => {
+                        transfer_ms += mono_ms().saturating_sub(transfer_started);
+                        tail
+                    }
                     Err(error) => {
                         // The seal answer and the fragment are TWO requests,
                         // and only the second carries the data. Counting the
@@ -5866,6 +5919,7 @@ impl NodeLogManager {
             // acked rows of the current epoch, fold with the LAST window;
             // folded first, their txids would have raised the watermark
             // over every bundled row behind them and orphaned the session.
+            let scan_started = mono_ms();
             let bundle_metas = self
                 .recovery_wait(
                     cancellation.clone(),
@@ -5874,6 +5928,7 @@ impl NodeLogManager {
                 )
                 .await
                 .with_context(|| format!("list retained recovery bundles for {dead}"))?;
+            let scan_ms = mono_ms().saturating_sub(scan_started);
             let bundles_read = bundle_metas.len();
             #[cfg(all(test, cellar_internal_tests))]
             let window_bytes = self.recovery_gather_window_bytes.load(Ordering::SeqCst);
@@ -5932,8 +5987,12 @@ impl NodeLogManager {
                 count += self
                     .upload_spilled(gathered, Some((dead, &mut beat, loaded)))
                     .await?;
+                self.beat_claim(dead, &mut beat).await?;
+                loaded.flush(&self.bucket).await;
+                self.beat_claim(dead, &mut beat).await?;
                 upload_ms += mono_ms().saturating_sub(upload_started);
             }
+            let finish_started = mono_ms();
             // The record is re-read for the token the beats moved.
             let mut sealed = false;
             for _ in 0..3 {
@@ -5971,6 +6030,11 @@ impl NodeLogManager {
                     entries = count,
                     pass = _attempt,
                     members_ms,
+                    claim_ms,
+                    seal_ms,
+                    transfer_ms,
+                    scan_ms,
+                    finish_ms = mono_ms().saturating_sub(finish_started),
                     bundles_read,
                     windows = window_count,
                     gathered_bytes,
@@ -6158,10 +6222,9 @@ impl NodeLogManager {
             state: LogState::Sealed,
             ..record
         };
-        match transition
-            .write(Some(log_to_wire(&sealed, may_have_fleet_acks)))
-            .await
-        {
+        let mut closing = log_to_wire(&sealed, may_have_fleet_acks);
+        closing.binding = transition.current().and_then(|log| log.binding);
+        match transition.write(Some(closing)).await {
             Ok(()) => eprintln!("node-log close: sealed epoch {}", sealed.epoch),
             Err(error) => eprintln!("node-log close: seal not durable: {error:#}"),
         }
@@ -6264,6 +6327,10 @@ impl NodeLogManager {
                 state.trip().map(|v| format!("{v:?}")),
             )
         });
+        let (changes, reduced_ms) = self.balance.lock().unwrap().observe(
+            mono_ms(),
+            fleet && (!active || installed < self.followers.target()),
+        );
         let limited = snapshot.as_ref().is_some_and(|s| s.3.is_some());
         let reason = match (fleet, installed, active) {
             (true, _, _) if limited => "exposure_limit",
@@ -6293,6 +6360,9 @@ impl NodeLogManager {
                 "follower":self.ownership.profile().map(|profile|serde_json::json!({
                     "commit":profile.commit_buffers.sample(),"spool":profile.spool.lock().unwrap().sample()
                 }))},
+            "assignment_changes":changes, "reduced_width_ms":reduced_ms,
+            "receiver_pressure":self.ownership.profile().map(|p|p.pressure()),
+            "receiver_declines":self.ownership.profile().map(|p|p.receiver.declined()),
             "blocked_recovery_phase": null
         }))
     }
@@ -6378,6 +6448,7 @@ impl NodeLogManager {
         let now = crate::ownership_store::now_ms();
         let mono = mono_ms();
         let mut eligible_until = u64::MAX;
+        let mut compared_epoch = None;
         // Kept before the filters consume the vector: a fleet with no peer at
         // all is a different message from a fleet whose peers are all
         // ineligible, and an operator needs to be told which one they have.
@@ -6392,6 +6463,7 @@ impl NodeLogManager {
             });
             eligible_until = owner.and_then(|w| profile.expiry(w, now)).unwrap_or(0);
             let current = self.inner.lock().unwrap().clone();
+            compared_epoch = current.as_ref().map(|s| s.epoch);
             let candidates = peers
                 .iter()
                 .filter(|peer| {
@@ -6401,7 +6473,13 @@ impl NodeLogManager {
                 })
                 .map(|peer| (peer.node.as_str(), peer))
                 .collect::<BTreeMap<_, _>>();
-            let selected = profile.select(
+            self.balance.lock().unwrap().observe(
+                mono,
+                !self.healthy() || self.ensemble_width() < self.followers.target(),
+            );
+            let selected = profile.choose(
+                &self.balance,
+                &candidates,
                 &self.node,
                 candidates.keys().map(|&name| {
                     let keep = current
@@ -6448,6 +6526,9 @@ impl NodeLogManager {
         }
         {
             let inner = self.inner.lock().unwrap().clone();
+            if profile.is_some() && inner.as_ref().map(|s| s.epoch) != compared_epoch {
+                return Ok(()); // A different pass already installed a successor.
+            }
             if let Some(current) = inner {
                 // Same strength available: nothing to improve.
                 if current.is_active()
@@ -6554,7 +6635,23 @@ impl NodeLogManager {
         if eligible_until <= crate::ownership_store::now_ms() {
             return Ok(());
         }
-        transition.write(Some(log_to_wire(&record, false))).await?;
+        let mut opening = log_to_wire(&record, false);
+        if let Some(profile) = profile {
+            crate::fleet_admission::prepare(
+                &self.bucket,
+                profile,
+                &self.node,
+                self.ownership
+                    .process_generation()
+                    .context("missing protected generation")?,
+                &mut opening,
+            )
+            .await?;
+            if self.task_stop.is_stopped() || eligible_until <= crate::ownership_store::now_ms() {
+                return Ok(());
+            }
+        }
+        transition.write(Some(opening)).await?;
         #[cfg(all(test, cellar_internal_tests))]
         self.pause_maintenance_install_for_world().await;
         info!(
@@ -6562,6 +6659,7 @@ impl NodeLogManager {
             members = ?record.ensemble,
             "log ensemble open; fleet acks enabled"
         );
+        self.balance.lock().unwrap().installed(mono_ms());
         self.health.lock().unwrap().reset();
         let hedge = self.options.hedge;
         // Local shutdown publishes stop before it takes `inner`. Keep the

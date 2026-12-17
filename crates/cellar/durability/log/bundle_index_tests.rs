@@ -520,6 +520,7 @@ async fn dead_leader_sweep_reuses_only_unchanged_logless_tombstones() -> anyhow:
         // Reuse the key with a sealed record. A fresh read must drive
         // the sealed-session collector even though expiry is still zero.
         lease.log = Some(crate::ownership_store::NodeLogWire {
+            binding: None,
             state: "sealed".into(),
             epoch: 1,
             ensemble: Vec::new(),
@@ -554,4 +555,49 @@ fn saturation_retains_index_charges_until_gc() {
     index.remove(&["key".into()]);
     assert_eq!(budget.sample()["bytes"], 0);
     assert!(budget.reserve(512).is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cold_recovery_reuses_partial_windows_and_rejects_corrupt_hints() -> anyhow::Result<()> {
+    use recovery_progress::{CoveredCell, Progress};
+    with_throttled_log(async |manager, _| {
+        let mut beat = ClaimBeat::new();
+        let session = "s";
+        let mut first = Progress::load(manager, session, &mut beat).await?;
+        first
+            .completed(
+                &manager.bucket,
+                CoveredCell {
+                    cell: "a".into(),
+                    epoch: 1,
+                    through: 7,
+                },
+            )
+            .await;
+        first.flush(&manager.bucket).await;
+        drop(first);
+        let mut cold = Progress::load(manager, session, &mut beat).await?;
+        assert_eq!(cold.through("a", 1), Some(7));
+        assert_eq!(cold.through("a", 2), None);
+        cold.completed(
+            &manager.bucket,
+            CoveredCell {
+                cell: "a".into(),
+                epoch: 1,
+                through: 6,
+            },
+        )
+        .await;
+        cold.flush(&manager.bucket).await;
+        let keys = manager.bucket.list("log/s/recovered/").await?;
+        assert_eq!(keys.len(), 1);
+        manager
+            .bucket
+            .put(keys[0].location.as_ref(), b"corrupt".to_vec())
+            .await?;
+        let retry = Progress::load(manager, session, &mut beat).await?;
+        assert_eq!(retry.through("a", 1), None);
+        Ok(())
+    })
+    .await
 }

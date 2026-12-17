@@ -5134,8 +5134,15 @@ async fn async_main(
             },
         )
         .transpose()?;
+    let recovery_only = match std::env::var_os("CELLAR_FLEET_RECOVERY_ONLY") {
+        None => false,
+        Some(value) if value == "1" => true,
+        Some(_) => anyhow::bail!("CELLAR_FLEET_RECOVERY_ONLY must be 1 or unset"),
+    };
     if let Some(Ownership::Bucket(store)) = &ownership {
-        store.bind_profile(&data_dir, profile).await?;
+        store
+            .bind_profile(&data_dir, profile, recovery_only)
+            .await?;
     } else {
         anyhow::ensure!(profile.is_none(), "protected Fleet requires bucket storage");
     }
@@ -5219,6 +5226,43 @@ async fn async_main(
         operation_deadline_ms,
         follower: follower.clone(),
     };
+
+    if recovery_only {
+        // Never start the actor, publish a lease, run fragment GC or serve
+        // application requests. Only the existing signed seal/tail surface
+        // is reachable, at the retained owner's original address.
+        let store = ready_ownership.as_ref().context("missing recovery store")?;
+        let profile = store.profile().context("missing recovery policy")?;
+        anyhow::ensure!(follower.is_some(), "missing recovery listener store");
+        let bucket = store.bucket_client();
+        let disk = &profile.policy.nodes[&node].disk;
+        let (wire, _) = crate::fleet_admission::root(&bucket, &node).await?;
+        anyhow::ensure!(
+            wire.addr == advertise
+                && wire.lineage == *disk
+                && wire.profile.as_ref() == Some(&profile.digest)
+                && wire.expires_ms <= crate::ownership_store::now_ms(),
+            "recovery-only needs the expired original endpoint and lineage"
+        );
+        return recover_with_follower_listener(&internal_listener, app, async {
+            loop {
+                let (registry, _) =
+                    crate::fleet_admission::Registry::read(&bucket, &node, disk, &profile.digest)
+                        .await?;
+                anyhow::ensure!(
+                    registry
+                        .retirement
+                        .is_some_and(|r| r.generation == wire.generation),
+                    "frozen recovery generation changed"
+                );
+                if registry.incoming.is_empty() {
+                    return Ok(());
+                }
+                crate::asyncrt::sleep(std::time::Duration::from_secs(2)).await;
+            }
+        })
+        .await;
+    }
 
     // The in-fleet log tier, v0. The takeover interlock is installed in
     // every posture — a bucket-posture node can take over from a

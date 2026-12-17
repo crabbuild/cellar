@@ -49,7 +49,16 @@ def exercise(lab):
     start(lab, "node1", "fleet", policy, "unprovisioned", "missing Fleet durability authority")
     # Supply canonical bytes independently to the disposable bucket. A change
     # in the daemon's interpretation must fail the lease digest comparison.
-    encoded = json.dumps(policy, separators=(",", ":")).encode()
+    encoded = json.dumps(dict(incoming_reservations=True, policy=policy), separators=(",", ":")).encode()
+    records = {"fleet/retiring.json": None}
+    for node, facts in nodes.items():
+        records[f"fleet/incoming/{facts['disk']}.json"] = dict(
+            node=node, disk=facts["disk"], policy=hashlib.sha256(encoded).hexdigest(),
+            revision=1, incoming={}, retirement=None)
+    for name, value in records.items():
+        with store_request(lab.endpoint, lab.bucket + "/" + name, lab.access, lab.secret,
+                           "PUT", json.dumps(value).encode()) as response:
+            require(response.status == 200, "could not initialize incoming registry")
     with store_request(lab.endpoint, lab.bucket + "/fleet/durability-v1.json",
                        lab.access, lab.secret, "PUT", encoded) as response:
         require(response.status == 200, "fixture failed to provision")

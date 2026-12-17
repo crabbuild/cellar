@@ -215,6 +215,8 @@ impl TryFrom<NodeLeaseWireRaw> for NodeLeaseWire {
 /// record moved into the lease, the shape did not change.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(crate) struct NodeLogWire {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) binding: Option<crate::fleet_admission::Binding>,
     pub(crate) state: String,
     pub(crate) epoch: u64,
     pub(crate) ensemble: Vec<String>,
@@ -245,6 +247,12 @@ pub(crate) fn log_state_from_wire(
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 pub struct NodeLoadWire {
+    // Distinguish identical same-millisecond renewals on content-based stores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) publication: Option<u64>,
+    /// Optional receiver load. Eligibility always comes from the lease and topology.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follower_pressure: Option<cellar_logic::fleet_placement::Pressure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_container_slots: Option<std::collections::BTreeMap<String, u64>>,
     pub sampled_ms: u64,
@@ -414,6 +422,7 @@ pub struct BucketOwnership {
     /// body, and the applied notification reports the seq of the body
     /// that actually landed — never a re-read of this slot. A confirmation
     /// must carry the identity of the write it confirms.
+    publication: std::sync::atomic::AtomicU64,
     own_log: std::sync::Mutex<(u64, Option<NodeLogWire>)>,
     /// Every APPLIED write of our own lease record, as (etag, the publish
     /// seq its body carried). A waiter that published seq S is satisfied
@@ -519,6 +528,7 @@ impl BucketOwnership {
             fleet_sample_ms: 5_000,
             #[cfg(all(test, cellar_internal_tests))]
             ambient_load_override: None,
+            publication: Default::default(),
             own_log: std::sync::Mutex::new((0, None)),
             applied: tokio::sync::watch::channel((String::new(), 0)).0,
         }
@@ -532,9 +542,11 @@ impl BucketOwnership {
         &self,
         root: &std::path::Path,
         policy: Option<crate::node_log::FleetDurabilityPolicy>,
+        recovery_only: bool,
     ) -> anyhow::Result<()> {
         let profile =
-            crate::node_log::Profile::bind(&self.bucket, root, &self.node, policy).await?;
+            crate::node_log::Profile::bind(&self.bucket, root, &self.node, policy, recovery_only)
+                .await?;
         anyhow::ensure!(
             self.lineage.get().is_none() && self.profile.set(profile).is_ok(),
             "late Fleet profile installation"
@@ -1072,6 +1084,19 @@ impl BucketOwnership {
         epoch: u64,
     ) -> anyhow::Result<CasOutcome> {
         let key = format!("cells/{cell}/own.json");
+        if let Some(profile) = self.profile() {
+            let (state, _) = crate::fleet_admission::Registry::read(
+                &self.bucket,
+                &self.node,
+                &profile.policy.nodes[&self.node].disk,
+                &profile.digest,
+            )
+            .await?;
+            anyhow::ensure!(
+                state.retirement.is_none(),
+                "frozen Fleet disk cannot claim cells"
+            );
+        }
         let body = serde_json::to_vec(&OwnerWire {
             lineage: Some(
                 self.lineage()
@@ -1127,7 +1152,58 @@ impl BucketOwnership {
         // Snapshot the folded log ONCE, before serialization: the applied
         // notification below reports THIS seq — the identity of the body
         // that landed — never a re-read of the slot.
-        let (log_seq, log) = self.own_log.lock().unwrap().clone();
+        let (log_seq, mut log) = self.own_log.lock().unwrap().clone();
+        if self.profile().is_some() && self.applied.borrow().1 < log_seq {
+            if let Some(desired) = log.as_ref() {
+                let CasGuard::Match(token) = &guard else {
+                    return Err(LeaseCasError::NotCommitted(anyhow::anyhow!(
+                        "protected publication requires a predecessor"
+                    )));
+                };
+                if let Some(prior) = crate::fleet_admission::predecessor(
+                    &self.bucket,
+                    &self.node,
+                    &record.generation,
+                    token,
+                    desired,
+                )
+                .await
+                .map_err(LeaseCasError::NotCommitted)?
+                {
+                    let mut slot = self.own_log.lock().unwrap();
+                    if slot.0 != log_seq {
+                        return Err(LeaseCasError::NotCommitted(anyhow::anyhow!(
+                            "superseded publication"
+                        )));
+                    }
+                    slot.1 = prior.clone();
+                    log = prior;
+                }
+            }
+        }
+        let mut load = self.process_load();
+        if let Some(profile) = self.profile() {
+            let (state, _) = crate::fleet_admission::Registry::read(
+                &self.lease_bucket,
+                &self.node,
+                &profile.policy.nodes[&self.node].disk,
+                &profile.digest,
+            )
+            .await
+            .map_err(LeaseCasError::NotCommitted)?;
+            if let Some(operation) = state.retirement {
+                if operation.generation != record.generation {
+                    return Err(LeaseCasError::NotCommitted(anyhow::anyhow!(
+                        "frozen Fleet disk cannot restart"
+                    )));
+                }
+                load.draining = Some(true);
+            }
+            load.publication = Some(
+                self.publication
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            );
+        }
         // Report the stamp through the out-parameter, synchronously,
         // before the first await: a caller that times this future out
         // still learns what the possibly-landed body carried.
@@ -1142,7 +1218,7 @@ impl BucketOwnership {
             peer_protocol: record.peer_protocol,
             paced_handoff: true,
             generation: record.generation.clone(),
-            load: self.process_load(),
+            load,
             // The CORE's lease writes carry the folded log through
             // UNCHANGED: the full object lives in own_log, written only by
             // the log tier's own core-mediated updates.
@@ -1190,7 +1266,7 @@ impl BucketOwnership {
         })?;
         match applied {
             Some(etag) => {
-                let _ = self.applied.send((etag.clone(), log_seq));
+                self.applied.send_replace((etag.clone(), log_seq));
                 Ok(LeaseCasOutcome::Applied { etag })
             }
             None => Ok(LeaseCasOutcome::Rejected),
@@ -1202,6 +1278,8 @@ impl BucketOwnership {
         if let Some(ambient) = &self.ambient_load_override {
             let rss_bytes = ambient.rss_bytes.max(1);
             return NodeLoadWire {
+                publication: None,
+                follower_pressure: self.profile().map(|p| p.pressure()),
                 sampled_ms: now_ms(),
                 owned_cells: owned_cells(&self.live),
                 placement_weight: placement_weight(&self.live),
@@ -1225,7 +1303,9 @@ impl BucketOwnership {
                 container_instances: Default::default(),
             };
         }
-        process_load(&self.live)
+        let mut load = process_load(&self.live);
+        load.follower_pressure = self.profile().map(|p| p.pressure());
+        load
     }
 }
 
@@ -1449,6 +1529,8 @@ pub(crate) fn process_load(live: &LiveLoad) -> NodeLoadWire {
     let in_use_bytes = sample.in_use_bytes.max(1).min(rss_bytes);
 
     NodeLoadWire {
+        publication: None,
+        follower_pressure: None,
         // Version the whole record, including live counters. Reusing the resource
         // sample's time would retain peers' capacity reservations across renewals.
         sampled_ms: now_ms(),

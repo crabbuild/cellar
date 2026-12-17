@@ -214,6 +214,8 @@ pub mod event_metrics;
 pub mod event_state;
 #[path = "observability/filesystem_state.rs"]
 pub mod filesystem_state;
+#[path = "fleet/admission.rs"]
+pub(crate) mod fleet_admission;
 #[path = "fleet/operator.rs"]
 pub(crate) mod operator_cell;
 #[doc(hidden)]

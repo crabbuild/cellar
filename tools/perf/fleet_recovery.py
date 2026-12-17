@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+"""Cold interrupted Fleet fold, with intact and damaged progress hints."""
+
+import argparse
+import json
+from pathlib import Path
+import time
+
+from fleet_witness import (Lab, Ledger, request, require, save, sha, store_request,
+                           validate_snapshot, wait)
+
+
+def exercise(lab, damage):
+    lab.start()
+    for node in ("node2", "node1"):
+        lab.launch(node)
+        lab.ready(node)
+    wait("single witness", lambda: (lab.lease().get("log") or {}).get("ensemble") == ["node2"])
+    ledger = Ledger(lab.root / "operations.json", 4, 1)
+
+    def url(cell):
+        return lab.url()[:-4] + f"{cell:04}"
+
+    def audit(cell):
+        state = json.loads(wait("restored cell", lambda: request(url(cell), timeout=10)))
+        validate_snapshot([op for op in ledger.operations if op["cell"] == cell], state, final=True)
+        return state
+
+    phases = {}
+    start = time.monotonic()
+
+    def mark(name):
+        phases[name] = round(time.monotonic() - start, 4)
+
+    try:
+        lab.proxy.hold = True
+        for op in ledger.operations[:4]:
+            require(ledger.attempt(op, url(op["cell"])), "unacknowledged warm write")
+        require(not lab.coverage(), "unexpected fallback before crash")
+        mark("writes")
+        if damage:
+            lab.proxy.pause_renewal = True
+            require(lab.proxy.renewal_entered.wait(12), "no in-flight owner renewal")
+        lab.kill("node1")
+        lab.proxy.pause_renewal = False
+        mark("owner_dead")
+        lab.proxy.hold = False
+        lab.proxy.pause_checkpoint = True
+        lab.proxy.pause_upload = damage
+        lab.launch("node1", fresh=True)
+        if damage:
+            wait("recovery upload", lab.proxy.upload_entered.is_set, 70)
+            first_claim = lab.lease()["log"]["claimed_ms"]
+            mark("upload_blocked")
+            lab.proxy.release_renewal.set()
+            require(wait("late owner CAS", lambda: lab.proxy.renewal_result) in (409, 412),
+                    "older owner completion escaped the claim")
+            wait("claim heartbeat during stalled uploads",
+                 lambda: lab.lease()["log"]["claimed_ms"] > first_claim, 16)
+            mark("refreshed")
+            lab.proxy.release_upload.set()
+        key = wait("committed checkpoint", lambda: lab.proxy.committed_checkpoint, 90)
+        require((lab.lease().get("log") or {}).get("claimant") == "node1",
+                "different node claimed recovery")
+        mark("checkpoint")
+        lab.kill("node1")
+        lab.proxy.pause_checkpoint = False
+        lab.proxy.release_checkpoint.set()
+        mark("recoverer_dead")
+        (lab.root / "node1-fresh").rename(lab.root / "interrupted")
+        if damage:
+            with store_request(lab.endpoint, f"{lab.bucket}/{key}", lab.access, lab.secret,
+                               "PUT", b"damaged hint") as response:
+                require(response.status == 200, "failed to damage hint")
+        cut = len(lab.proxy.events)
+        lab.launch("node1", fresh=True)
+        mark("cold_restart")
+        lab.ready("node1")
+        mark("ready")
+        reads = list(lab.proxy.events[cut:])
+        require(any(e["method"] == "GET" and e["key"] == key for e in reads),
+                "cold recovery missed checkpoint")
+        save(lab.root / "cold-requests.json", reads)
+        first = audit(0)
+        mark("first_cell")
+        save(lab.root / "pre-replay.json", [first] + [audit(i) for i in range(1, 4)])
+        mark("active_set")
+        require(ledger.attempt(ledger.operations[-1], url(0)), "successor write refused")
+        audit(0)
+        mark("verified_write")
+        save(lab.root / "final.json", [audit(i) for i in range(4)])
+        mark("audit")
+        save(lab.root / "phases.json", dict(phases, damaged=damage, binary=sha(lab.binary)))
+        print(json.dumps(phases))
+    finally:
+        ledger.save()
+        ledger.close()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("root", type=Path)
+    parser.add_argument("--binary", type=Path, default=Path("target/debug/cellar-perf-fault-cells"))
+    parser.add_argument("--transport", choices=("http", "stream"), default="http")
+    options = parser.parse_args()
+    options.root.mkdir(mode=0o700)
+    for damaged in (False, True):
+        instance = Lab(options.root.resolve() / ("damaged" if damaged else "intact"),
+                       options.binary.resolve(), "fleet", options.transport)
+        try:
+            exercise(instance, damaged)
+        finally:
+            instance.close()

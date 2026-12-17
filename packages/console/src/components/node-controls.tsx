@@ -4,6 +4,7 @@ import {
   NodeDurability,
   type DurabilitySample,
 } from "@/components/node-durability"
+import { NodeRetirement } from "@/components/node-retirement"
 import { NodeStopControls } from "@/components/node-stop-controls"
 import { useState } from "react"
 import { useMutation, useQueryClient } from "@tanstack/react-query"
@@ -185,6 +186,11 @@ export function NodeControls({ fleet, node }: { fleet: string; node: Node }) {
         {mutation.data && mutation.variables !== "state" ? (
           <JsonView value={mutation.data} />
         ) : null}
+        <NodeRetirement
+          key={JSON.stringify([fleet, node.id, node.generation])}
+          fleet={fleet}
+          node={node}
+        />
         <NodeStopControls
           fleet={fleet}
           node={node}
