@@ -1,7 +1,6 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Node-lease storage requests run on their dedicated lease runtime, so a
-//! saturated host runtime cannot delay a renewal.
+//! Ownership claim races and node-lease runtime isolation.
 // The fixture owns its runtimes and drives the store double directly.
 #![allow(clippy::disallowed_methods)]
 
@@ -32,6 +31,8 @@ struct PinnedStore {
     inner: Arc<object_store::memory::InMemory>,
     driver: OnceLock<tokio::runtime::Handle>,
     served_on: Arc<Mutex<Vec<Option<String>>>>,
+    miss_next_read: AtomicBool,
+    refuse_listing: AtomicBool,
 }
 
 impl PinnedStore {
@@ -81,6 +82,12 @@ impl ObjectStore for PinnedStore {
     }
 
     async fn get_opts(&self, path: &Path, options: GetOptions) -> object_store::Result<GetResult> {
+        if self.miss_next_read.swap(false, Ordering::SeqCst) {
+            return Err(object_store::Error::NotFound {
+                path: path.to_string(),
+                source: "read preceded concurrent creation".into(),
+            });
+        }
         let (inner, path) = (self.inner.clone(), path.clone());
         self.drive(async move { inner.get_opts(&path, options).await })
             .await
@@ -99,6 +106,14 @@ impl ObjectStore for PinnedStore {
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        if self.refuse_listing.load(Ordering::SeqCst) {
+            return stream::once(async {
+                Err(object_store::Error::NotSupported {
+                    source: "history listing unavailable".into(),
+                })
+            })
+            .boxed();
+        }
         self.inner.list(prefix)
     }
 
@@ -129,6 +144,89 @@ impl PaginatedListStore for NoListing {
             source: "no lease listing".into(),
         })
     }
+}
+
+#[tokio::test]
+async fn fresh_claim_checks_history_at_lookup_and_again_before_creation() -> anyhow::Result<()> {
+    let domain = crate::asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let result = domain
+        .run(async {
+            let store = Arc::new(PinnedStore::default());
+            let bucket = Bucket::from_clients(
+                store.clone(),
+                store.clone(),
+                Arc::new(NoListing),
+                StorageBackend::S3,
+                "data".into(),
+                "fleet/".into(),
+            )?;
+            let owner = BucketOwnership::new(
+                bucket.clone(),
+                bucket.clone(),
+                NODE.into(),
+                PROBE_KEY.into(),
+            );
+            owner.prepare_lineage().await?;
+            let cell = "Account:abc";
+            let key = "cells/Account:abc/own.json";
+            bucket
+                .put("cells/Account:abcd/ltx/e2/entry", vec![1])
+                .await?;
+            assert!(owner.read_owner_for_claim(cell).await?.is_none());
+
+            store.refuse_listing.store(true, Ordering::SeqCst);
+            assert!(owner.read_owner_for_claim(cell).await.is_err());
+            assert!(matches!(
+                owner.cas_owner_classified(cell, CasGuard::Absent, 1).await,
+                Err(LeaseCasError::NotCommitted(_))
+            ));
+            assert!(bucket.get(key).await?.is_none());
+            store.refuse_listing.store(false, Ordering::SeqCst);
+
+            for suffix in ["e17/0000/entry.ltx", "retired.json"] {
+                let history = format!("cells/{cell}/ltx/{suffix}");
+                assert!(owner.read_owner_for_claim(cell).await?.is_none());
+                bucket.put(&history, vec![1]).await?;
+                assert_eq!(
+                    owner.cas_owner(cell, CasGuard::Absent, 1).await?,
+                    CasOutcome::Rejected
+                );
+                assert!(owner.read_owner_for_claim(cell).await.is_err());
+                assert!(bucket.get(key).await?.is_none());
+                bucket.delete(&history).await?;
+            }
+
+            // The initial GET missed a concurrent winner. Its LTX and ownership
+            // record are both visible by the time the listing returns.
+            assert_eq!(
+                owner.cas_owner(cell, CasGuard::Absent, 1).await?,
+                CasOutcome::Applied
+            );
+            bucket
+                .put("cells/Account:abc/ltx/e1/0000/entry.ltx", vec![1])
+                .await?;
+            let record = owner.read_owner(cell).await?.unwrap();
+            store.miss_next_read.store(true, Ordering::SeqCst);
+            assert_eq!(
+                owner.read_owner_for_claim(cell).await?,
+                Some(record.clone())
+            );
+            store.refuse_listing.store(true, Ordering::SeqCst);
+            assert_eq!(
+                owner.read_owner_for_claim(cell).await?,
+                Some(record.clone())
+            );
+            assert_eq!(
+                owner
+                    .cas_owner(cell, CasGuard::Match(record.etag), 2)
+                    .await?,
+                CasOutcome::Applied
+            );
+            Ok::<_, anyhow::Error>(())
+        })
+        .await;
+    domain.shutdown().await;
+    result?
 }
 
 /// A host runtime with one worker, as on a 1-vCPU node, a core runtime that
