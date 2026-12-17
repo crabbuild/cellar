@@ -245,6 +245,8 @@ pub mod replication;
 pub(crate) mod replication_coverage;
 #[path = "durability/replication/options.rs"]
 pub mod replication_options;
+#[path = "durability/replication/work.rs"]
+pub(crate) mod replication_work;
 #[path = "runtime/mod.rs"]
 pub mod runtime;
 #[path = "runtime/policy.rs"]

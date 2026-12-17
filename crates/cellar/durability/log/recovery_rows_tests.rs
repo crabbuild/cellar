@@ -759,3 +759,37 @@ fn upload_batches_bound_payload_and_metadata_without_losing_rows() -> Result<()>
     }
     Ok(())
 }
+
+#[test]
+fn saturation_refuses_growth_and_retains_sorted_scratch_until_last_upload() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let pool = crate::replication_work::Pool::new(512);
+    let mut rows =
+        Rows::new(Arc::new(DirectFileSystem), directory.path().to_owned()).with_budget(&pool);
+    rows.insert(
+        ("a".into(), 1, 1),
+        [7; 64],
+        Priority::Preferred,
+        Duplicates::Last,
+    )?;
+    let charge = pool.sample()["bytes"].as_u64().unwrap();
+    assert!(charge > 64 && charge <= 512);
+    assert!(rows
+        .insert(
+            ("a".into(), 1, 2),
+            [8; 64],
+            Priority::Preferred,
+            Duplicates::Last
+        )
+        .is_err());
+    assert_eq!(rows.payload_bytes(), 64 + DESCRIPTOR_TAG_BYTES as u64);
+    let mut reader = rows.finish()?;
+    let upload = reader.retention();
+    assert_eq!(reader.next_batch()?.len(), 1);
+    drop(reader);
+    assert_eq!(pool.sample()["bytes"], charge);
+    drop(upload);
+    assert_eq!(pool.sample()["bytes"], 0);
+    assert_eq!(pool.sample()["jobs"], 0);
+    Ok(())
+}

@@ -3,6 +3,10 @@
 //! Historical row-cache hints must not outgrow the retained bundle inventory.
 use super::*;
 
+fn insert(index: &mut BundleIndex, key: String, rows: Vec<cellar_ltx::bundle::BundleRow>) {
+    index.insert(key, rows, WorkPool::new(1).reserve(1).unwrap());
+}
+
 fn row(epoch: u64) -> cellar_ltx::bundle::BundleRow {
     cellar_ltx::bundle::BundleRow {
         cell: "Counter:fixed".into(),
@@ -17,7 +21,7 @@ fn row(epoch: u64) -> cellar_ltx::bundle::BundleRow {
 fn epoch_churn_keeps_eviction_markers_bounded() {
     let mut index = BundleIndex::default();
     for epoch in 1..=20_000 {
-        index.insert(format!("bundle-{epoch}"), vec![row(epoch)]);
+        insert(&mut index, format!("bundle-{epoch}"), vec![row(epoch)]);
         if epoch > BUNDLE_ROW_INDEX_CAPACITY as u64 {
             index.remove(&[format!(
                 "bundle-{}",
@@ -39,7 +43,7 @@ fn epoch_churn_keeps_eviction_markers_bounded() {
 fn complete_bundle_gc_releases_eviction_markers() {
     let mut index = BundleIndex::default();
     for epoch in 1..=BUNDLE_ROW_INDEX_CAPACITY as u64 + 1 {
-        index.insert(format!("bundle-{epoch}"), vec![row(epoch)]);
+        insert(&mut index, format!("bundle-{epoch}"), vec![row(epoch)]);
     }
     assert_eq!(index.evicted.len(), 1);
     let keys = index.bundles.keys().cloned().collect::<Vec<_>>();
@@ -56,15 +60,15 @@ fn later_lower_row_cannot_understate_a_retained_eviction_cut() {
     let mut high = row(1);
     high.cell = "Counter:slow".into();
     high.txid = 100;
-    index.insert("slow-high".into(), vec![high.clone()]);
+    insert(&mut index, "slow-high".into(), vec![high.clone()]);
     for epoch in 1..=8192 {
-        index.insert(format!("busy-{epoch}"), vec![row(epoch)]);
+        insert(&mut index, format!("busy-{epoch}"), vec![row(epoch)]);
     }
     let mut low = high;
     low.txid = 50;
-    index.insert("slow-low".into(), vec![low]);
+    insert(&mut index, "slow-low".into(), vec![low]);
     for number in 0..BUNDLE_ROW_INDEX_CAPACITY {
-        index.insert(format!("flush-{number}"), vec![row(u64::MAX)]);
+        insert(&mut index, format!("flush-{number}"), vec![row(u64::MAX)]);
     }
     let view = index.cell_rows("Counter:slow", 1);
     assert!(view.located.is_empty());
@@ -82,10 +86,10 @@ fn gc_releases_distinct_epoch_membership_once_per_evicted_bundle() {
     let mut index = BundleIndex::default();
     let mut second = row(1);
     second.txid = 2;
-    index.insert("mixed".into(), vec![row(1), second, row(2)]);
-    index.insert("shared".into(), vec![row(1)]);
+    insert(&mut index, "mixed".into(), vec![row(1), second, row(2)]);
+    insert(&mut index, "shared".into(), vec![row(1)]);
     for number in 0..BUNDLE_ROW_INDEX_CAPACITY {
-        index.insert(format!("flush-{number}"), vec![row(u64::MAX)]);
+        insert(&mut index, format!("flush-{number}"), vec![row(u64::MAX)]);
     }
     let first_epoch = ("Counter:fixed".into(), 1);
     let second_epoch = ("Counter:fixed".into(), 2);
@@ -93,7 +97,7 @@ fn gc_releases_distinct_epoch_membership_once_per_evicted_bundle() {
     assert_eq!(index.evicted[&second_epoch].bundles, 1);
 
     // A bundle whose rows are still cached owns no eviction-cut reference.
-    index.insert("recent".into(), vec![row(1)]);
+    insert(&mut index, "recent".into(), vec![row(1)]);
     index.remove(&["recent".into()]);
     assert_eq!(index.evicted[&first_epoch].bundles, 2);
     index.remove(&["mixed".into()]);
@@ -190,9 +194,9 @@ async fn evicted_row_metadata_reloads_persisted_rows_and_rejects_corruption() ->
                 bucket.put(key, body.clone()).await?;
                 {
                     let mut index = manager.bundle_index.lock().unwrap();
-                    index.insert(key.into(), bundle::decode_rows(&body)?);
+                    insert(&mut index, key.into(), bundle::decode_rows(&body)?);
                     for epoch in 2..=BUNDLE_ROW_INDEX_CAPACITY as u64 + 1 {
-                        index.insert(format!("filler-{epoch}"), vec![row(epoch)]);
+                        insert(&mut index, format!("filler-{epoch}"), vec![row(epoch)]);
                     }
                     // Row metadata left the cache, but its retained bundle
                     // still owns the cutoff needed to find the persisted row.
@@ -537,4 +541,17 @@ async fn dead_leader_sweep_reuses_only_unchanged_logless_tombstones() -> anyhow:
         Ok(())
     })
     .await
+}
+
+#[test]
+fn saturation_retains_index_charges_until_gc() {
+    let budget = WorkPool::new(512);
+    let mut index = BundleIndex::default();
+    index.insert("key".into(), vec![row(1)], budget.reserve(512).unwrap());
+    assert!(budget.reserve(1).is_none());
+    index.remove(&["missing".into()]);
+    assert!(budget.reserve(1).is_none());
+    index.remove(&["key".into()]);
+    assert_eq!(budget.sample()["bytes"], 0);
+    assert!(budget.reserve(512).is_some());
 }

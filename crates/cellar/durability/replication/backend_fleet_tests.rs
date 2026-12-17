@@ -1,0 +1,257 @@
+// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+use super::*;
+
+#[test]
+fn capture_saturation_skips_oversized_rows_and_rotates_hot_cells() {
+    let mut budget = CaptureBudget::default();
+    assert!(matches!(
+        budget.reserve(10, 8 << 20),
+        CaptureResult::Oversized
+    ));
+    assert!(matches!(
+        budget.reserve(10, u64::MAX),
+        CaptureResult::Oversized
+    ));
+    for _ in 0..4096 {
+        assert!(matches!(budget.reserve(1, 1), CaptureResult::Reserved));
+    }
+    assert!(matches!(budget.reserve(1, 1), CaptureResult::Full));
+    let mut turn = 0;
+    for first in 0..8 {
+        let mut page = [0, 1, 2, 3, 4, 5, 6, 7];
+        rotate_page(&mut page, &mut turn, false);
+        assert_eq!(page[0], first);
+        let mut budget = CaptureBudget::default();
+        assert!(matches!(
+            budget.reserve(1, (8 << 20) - 51),
+            CaptureResult::Reserved
+        ));
+        assert!(matches!(budget.reserve(1, 1), CaptureResult::Full));
+        assert_eq!(budget.bytes + 16, 8 << 20);
+    }
+}
+
+#[test]
+fn ordered_empty_requires_the_same_live_prefix_and_grant() {
+    use cellar_logic::exposure::{Ledger, Limits, Row};
+    let mut ledger = Ledger::new(Limits {
+        rows: 2,
+        bytes: 100,
+        age_ms: 10,
+    })
+    .unwrap();
+    let grant = (7, ledger.grant(0).unwrap());
+    assert!(ledger.reserve(
+        Row {
+            log_epoch: 7,
+            cell: "a".into(),
+            cell_epoch: 4,
+            txid: 11
+        },
+        1,
+        0,
+        0
+    ));
+    let prior = Some((grant, 11));
+    assert!(settlement_allowed(
+        4,
+        0,
+        grant,
+        ledger.grant(9).map(|g| (7, g))
+    ));
+    assert!(!peer_prefix_allowed(true, grant, false, None, 11));
+    assert!(peer_prefix_allowed(true, grant, true, None, 11));
+    assert!(peer_prefix_allowed(true, grant, false, prior, 11));
+    assert!(!peer_prefix_allowed(true, grant, false, prior, 12));
+    assert!(!peer_prefix_allowed(true, (8, grant.1), false, prior, 11));
+    assert!(!peer_prefix_allowed(
+        ledger.grant(10).is_some(),
+        grant,
+        true,
+        prior,
+        11
+    ));
+    assert!(!settlement_allowed(
+        4,
+        0,
+        grant,
+        ledger.grant(10).map(|g| (7, g))
+    ));
+    assert!(!settlement_allowed(4, 4, grant, Some(grant)));
+    assert!(!settlement_allowed(4, 0, grant, Some((8, grant.1))));
+    ledger.refresh(11, |_| 11);
+    let next = (7, ledger.grant(11).unwrap());
+    assert!(!peer_prefix_allowed(true, next, false, prior, 11));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn saturation_keeps_small_uploads_live_and_preserves_cancelled_cuts() -> anyhow::Result<()> {
+    use crate::ltx_replication::Replication;
+    use object_store::throttle::{ThrottleConfig, ThrottledStore};
+    let directory = tempfile::tempdir()?;
+    let domain = asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let store = Arc::new(ThrottledStore::new(
+        object_store::memory::InMemory::new(),
+        ThrottleConfig::default(),
+    ));
+    let replica = domain
+        .run(async {
+            Replication::start(
+                directory.path(),
+                ReplicaStorage::new(store.clone(), Default::default())?,
+                crate::replication_options::ReplicationOptions {
+                    sync_concurrency: 3,
+                    compaction: None,
+                    flush_interval: Duration::ZERO,
+                    ..Default::default()
+                },
+            )
+        })
+        .await??;
+    let ltx = replica.ltx();
+    let result = domain
+        .run(async {
+            let cells = ["Account:large1", "Account:large2", "Account:small"];
+            for cell in cells {
+                let active = ltx
+                    .activate(ActivationOptions {
+                        cell,
+                        epoch: 1,
+                        fresh: true,
+                        took_over: false,
+                        resume_local: false,
+                        prior: None,
+                    })
+                    .await?;
+                let writer = rusqlite::Connection::open(active.path)?;
+                writer.execute_batch("CREATE TABLE data(payload BLOB)")?;
+                writer.execute(
+                    "INSERT INTO data VALUES (randomblob(?1))",
+                    [if cell == cells[2] { 128 } else { 9 << 20 }],
+                )?;
+            }
+            store.config_mut(|cfg| cfg.wait_put_per_call = Duration::from_secs(120));
+            let wait = |cell| ltx.sync_wait(cell, 1, Duration::from_secs(90));
+            let mut held = Box::pin(futures_util::future::join(wait(cells[0]), wait(cells[1])));
+            asyncrt::timeout(Duration::from_secs(60), async {
+                loop {
+                    let tick = Box::pin(asyncrt::sleep(Duration::from_millis(10)));
+                    if let futures_util::future::Either::Right(_) =
+                        futures_util::future::select(tick, &mut held).await
+                    {
+                        anyhow::bail!("stalled multipart requests unexpectedly completed")
+                    }
+                    if ltx.direct.streams.sample()["jobs"] == 2 {
+                        break;
+                    }
+                }
+                anyhow::Ok(())
+            })
+            .await
+            .map_err(|_| anyhow!("multipart slots did not fill"))??;
+            assert!(ltx.direct.streams.reserve(1).is_none());
+            store.config_mut(|cfg| cfg.wait_put_per_call = Duration::ZERO);
+            assert!(matches!(wait(cells[2]).await, SyncWait::Durable));
+            assert_eq!(ltx.direct.windows.sample()["peak_jobs"], 3);
+            drop(held);
+            for cell in &cells[..2] {
+                let handle = ltx.cells.lock().unwrap()[&(cell.to_string(), 1)].clone();
+                assert_eq!(handle.percell_txid.load(Ordering::Acquire), 0);
+                assert!(matches!(wait(cell).await, SyncWait::Durable));
+                let snapshot = replica
+                    .restore_snapshot(cell)
+                    .await?
+                    .ok_or_else(|| anyhow!("missing snapshot"))?;
+                let db = rusqlite::Connection::open(snapshot.path())?;
+                assert_eq!(
+                    db.query_row("SELECT length(payload) FROM data", [], |row| row
+                        .get::<_, i64>(0))?,
+                    9 << 20
+                );
+            }
+            for cell in cells {
+                ltx.close_in_place(cell, 1).await?;
+            }
+            anyhow::Ok(())
+        })
+        .await?;
+    domain.shutdown().await;
+    result?;
+    for pool in [&ltx.direct.streams, &ltx.direct.windows] {
+        let sample = pool.sample();
+        assert_eq!(sample["jobs"], 0);
+        assert_eq!(sample["bytes"], 0);
+        assert_eq!(sample["peak"], sample["limit"]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn reordered_replies_and_empty_rounds_cannot_cross_a_failed_head() -> anyhow::Result<()> {
+    use futures_util::{FutureExt, StreamExt};
+    let domain = asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+    domain
+        .run(async {
+            let round = |completion| ShipRound {
+                completion,
+                credits: vec![],
+                permission: None,
+                appended: Default::default(),
+                #[cfg(all(test, cellar_internal_tests))]
+                observer_rounds: vec![],
+                covered_seq: 0,
+                entries: 0,
+                bytes: 0,
+                capture_ms: 0,
+                sync_ms: 0,
+                lock_ms: 0,
+                gap_ms: 0,
+                submitted: asyncrt::mono_ms(),
+                read_us: 0,
+                pool_wait_us: 0,
+                sync_timing: Default::default(),
+                snap_reasons: [0; 9],
+                read_kinds: [0; 4],
+                read_bytes: 0,
+                probe_us: 0,
+            };
+            let cells = Arc::default();
+            for success in [false, true] {
+                let mut ledger = cellar_logic::log_tier::ShipLedger::default();
+                ledger.observe_epoch(1);
+                let mut queue = ShipQueue::new();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                queue.push_back(Box::pin(async move {
+                    round(ShipRoundCompletion::Append(ShipCompletion::unreserved(
+                        rx.await.unwrap(),
+                    )))
+                }));
+                queue.push_back(Box::pin(std::future::ready(round(
+                    ShipRoundCompletion::OrderedEmpty,
+                ))));
+                queue.push_back(Box::pin(std::future::ready(round(
+                    ShipRoundCompletion::Append(ShipCompletion::unreserved(Some(2))),
+                ))));
+                assert!(queue.next().now_or_never().is_none());
+                tx.send(success.then_some(1)).unwrap();
+                let head = queue.next().await.unwrap();
+                apply_ordered(&mut ledger, &mut queue, &cells, head);
+                assert_eq!(queue.len(), if success { 2 } else { 0 });
+                if success {
+                    let empty = queue.next().await.unwrap();
+                    apply_ordered(&mut ledger, &mut queue, &cells, empty);
+                    ledger.advance(|_| true);
+                    assert_eq!(ledger.covered_seq(), 1);
+                    let last = queue.next().await.unwrap();
+                    apply_ordered(&mut ledger, &mut queue, &cells, last);
+                }
+                ledger.advance(|_| true);
+                assert_eq!(ledger.covered_seq(), if success { 2 } else { 0 });
+                ledger.observe_epoch(2);
+                assert_eq!(ledger.covered_seq(), 0);
+            }
+        })
+        .await?;
+    domain.shutdown().await;
+    Ok(())
+}

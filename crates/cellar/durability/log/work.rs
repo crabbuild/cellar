@@ -31,6 +31,9 @@ impl Transport {
         let Some(frame) = frame_size(request) else {
             return false;
         };
+        if !(1..=2).contains(&width) {
+            return false;
+        }
         let Some(charge) = frame.checked_mul(1 + 2 * width) else {
             return false;
         };
@@ -60,6 +63,7 @@ pub(super) fn frame_size(request: &AppendReq) -> Option<usize> {
 pub(super) struct Spool {
     files: BTreeMap<PathBuf, u64>,
     used: u64,
+    peak: u64,
 }
 
 impl Spool {
@@ -71,7 +75,13 @@ impl Spool {
         }
         self.files.insert(path.to_owned(), previous + growth);
         self.used += growth;
+        self.peak = self.peak.max(self.used);
         true
+    }
+
+    pub(super) fn sample(&self) -> serde_json::Value {
+        serde_json::json!({"bytes":self.used, "peak":self.peak, "limit":1_u64 << 30,
+            "files":self.files.len(), "file_limit":65536})
     }
 
     pub(super) fn removed(&mut self, path: &Path) {

@@ -157,3 +157,76 @@ fn follower_spool_refunds_only_on_removal_and_rebuilds_from_disk() -> anyhow::Re
     assert!(!spool.reserve(&path, 1));
     Ok(())
 }
+
+#[test]
+fn fleet_replies_require_the_fragment_and_contiguous_end_even_on_success() {
+    for ok in [true, false] {
+        for epoch in [None, Some(6), Some(7), Some(8)] {
+            for end in [10, 11, 12] {
+                let answer = AppendSend::Answered(AppendResp { ok, epoch, end });
+                assert_eq!(send_confirms(7, 11, &answer), epoch == Some(7) && end >= 11);
+            }
+        }
+    }
+}
+
+#[test]
+fn saturation_bounds_queued_and_replayed_frames_independently_of_disk() {
+    let mut budget = work::Transport::default();
+    let mut pending = Vec::new();
+    for seq in 1..=32 {
+        let req = Arc::new(request(seq, 1024));
+        assert!(budget.reserve(&req, 2));
+        pending.push(req);
+    }
+    let extra = Arc::new(request(33, 1024));
+    assert!(!budget.reserve(&extra, 2));
+    let (used, peak, jobs) = budget.usage();
+    assert_eq!((used, jobs), (5 * 32 * encode_append(&extra).len(), 32));
+    pending.pop();
+    assert!(budget.reserve(&extra, 2));
+    drop((pending, extra));
+    assert_eq!(budget.usage(), (0, peak, 0));
+    let req = Arc::new(request(1, 8 << 20));
+    for _ in 0..6 {
+        assert!(budget.reserve(&req, 2));
+    }
+    assert!(!budget.reserve(&req, 2));
+    let peak = budget.usage().1;
+    assert!((240 << 20..=256 << 20).contains(&peak));
+    drop(req);
+    assert_eq!(budget.usage(), (0, peak, 0));
+}
+
+#[tokio::test]
+async fn saturation_retains_entered_work_until_domain_shutdown() -> anyhow::Result<()> {
+    let domain = crate::asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let pool = WorkPool::new(256);
+    let (release, hold) = std::sync::mpsc::channel();
+    let (entered, ready) = tokio::sync::oneshot::channel();
+    domain
+        .run(async {
+            let permit = pool.reserve(256).unwrap();
+            let worker = crate::asyncrt::blocking(move || {
+                let _permit = permit;
+                let _ = entered.send(());
+                let _ = hold.recv();
+            });
+            let mut worker = Box::pin(worker);
+            match futures_util::future::select(ready, &mut worker).await {
+                futures_util::future::Either::Left((Ok(()), _)) => {}
+                _ => panic!("worker exited before release"),
+            }
+            drop(worker);
+            assert!(pool.reserve(1).is_none());
+            assert_eq!(pool.sample()["bytes"], 256);
+            release.send(()).unwrap();
+        })
+        .await?;
+    domain.shutdown().await;
+    let sample = pool.sample();
+    assert_eq!(sample["bytes"], 0);
+    assert_eq!(sample["jobs"], 0);
+    assert_eq!(sample["peak"], 256);
+    Ok(())
+}

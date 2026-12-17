@@ -110,7 +110,7 @@ impl FleetDurabilityPolicy {
 
 pub(crate) struct Profile {
     pub(super) spool: std::sync::Mutex<super::work::Spool>,
-    pub(super) commit_buffers: tokio::sync::Semaphore,
+    pub(super) commit_buffers: Arc<crate::replication_work::Pool>,
     pub policy: FleetDurabilityPolicy,
     pub digest: String,
     pub followers: FollowerPolicy,
@@ -152,7 +152,7 @@ impl Profile {
                 digest,
                 followers,
                 spool: std::sync::Mutex::new(spool),
-                commit_buffers: tokio::sync::Semaphore::new(256 << 20),
+                commit_buffers: crate::replication_work::Pool::new(256 << 20),
             }))
         } else {
             None
@@ -255,3 +255,7 @@ impl Profile {
                 == record.ensemble.len()
     }
 }
+
+#[cfg(test)]
+#[path = "profile_tests.rs"]
+mod tests;

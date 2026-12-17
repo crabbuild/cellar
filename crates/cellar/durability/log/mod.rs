@@ -46,6 +46,7 @@ use crate::bucket::Bucket;
 use crate::log_options::LogOptions;
 use crate::ltx_repl::ShipEntry;
 use crate::peer_auth::PeerAuth;
+use crate::replication_work::{Lease as WorkLease, Pool as WorkPool};
 
 mod bundle_budget;
 #[cfg(test)]
@@ -386,6 +387,7 @@ impl IdleSweep {
 }
 
 struct IndexedBundle {
+    _reservation: Arc<WorkLease>,
     epochs: BTreeSet<(String, u64)>,
     rows: Option<Vec<cellar_ltx::bundle::BundleRow>>,
 }
@@ -418,7 +420,12 @@ struct CellBundleRows {
 }
 
 impl BundleIndex {
-    fn insert(&mut self, key: String, rows: Vec<cellar_ltx::bundle::BundleRow>) {
+    fn insert(
+        &mut self,
+        key: String,
+        rows: Vec<cellar_ltx::bundle::BundleRow>,
+        reservation: Arc<WorkLease>,
+    ) {
         let epochs: BTreeSet<(String, u64)> = rows
             .iter()
             .map(|row| (row.cell.clone(), row.cell_epoch))
@@ -433,6 +440,7 @@ impl BundleIndex {
         let previous = self.bundles.insert(
             key.clone(),
             IndexedBundle {
+                _reservation: reservation,
                 epochs,
                 rows: Some(rows),
             },
@@ -2180,7 +2188,9 @@ impl FollowerStore {
                 .map(|_| AppendResp {
                     ok: false,
                     end: state.end,
-                    epoch: Some(state.fragment_epoch),
+                    // No completed state barrier. Preserve the diagnostic
+                    // end without letting a replay infer a durable prefix.
+                    epoch: None,
                 })
                 .collect()
         }
@@ -2188,7 +2198,7 @@ impl FollowerStore {
         // covers the accepted entries and encoded copy through both fsyncs.
         let _commit = if let Some(profile) = &self.profile {
             let charge = (batch.entry_bytes.unwrap_or_default() + 72) * 2;
-            let Ok(permit) = profile.commit_buffers.try_acquire_many(charge as u32) else {
+            let Some(permit) = profile.commit_buffers.reserve(charge as u64) else {
                 return refusals(batch.frames.len(), FollowerState::default());
             };
             Some(permit)
@@ -3152,8 +3162,8 @@ enum AppendSend {
     Failed(#[allow(dead_code)] anyhow::Error),
 }
 
-/// Whether one member's answer confirms this append. Direct acceptance
-/// confirms; a refusal still confirms when the follower echoes the same
+/// Even a successful response must identify the requested fragment and
+/// cover the batch. A retransmission can confirm when it echoes the same
 /// fragment epoch and its contiguous end covers the batch — the entries are
 /// durable there, which is all write-all needs, and it is exactly the shape
 /// a hedged retransmission produces when the original landed first. The
@@ -3161,7 +3171,7 @@ enum AppendSend {
 /// another fragment reports an end that says nothing about these sequences.
 #[doc(hidden)]
 pub fn append_confirms(req_epoch: u64, last: u64, resp: &AppendResp) -> bool {
-    resp.ok || (resp.epoch == Some(req_epoch) && resp.end >= last)
+    resp.epoch == Some(req_epoch) && resp.end >= last
 }
 
 /// Whether one ATTEMPT confirms this append. Only a well-formed answer can:
@@ -3602,7 +3612,7 @@ async fn stream_lane(
     let mut conn: Option<StreamConnection> = None;
     let mut inflight: std::collections::VecDeque<StreamInFlight> =
         std::collections::VecDeque::new();
-    let mut hedge_rx: Option<tokio::sync::oneshot::Receiver<AppendSend>> = None;
+    let mut hedge_rx: Option<futures_util::future::BoxFuture<'static, AppendSend>> = None;
 
     async fn dial(
         member: &Member,
@@ -3784,10 +3794,7 @@ async fn stream_lane(
                 },
                 answer = async {
                     match &mut hedge_rx {
-                        Some(receiver) => match receiver.await {
-                            Ok(answer) => answer,
-                            Err(_) => AppendSend::Failed(anyhow::anyhow!("hedge task dropped")),
-                        },
+                        Some(answer) => answer.await,
                         None => std::future::pending().await,
                     }
                 } => LaneEvent::HedgeAnswer(answer),
@@ -3959,8 +3966,8 @@ async fn stream_lane(
                         hedge_ms = armed_hedge_ms,
                         "stream head hedged after the deadline"
                     );
-                    let (send, receive) = tokio::sync::oneshot::channel();
-                    hedge_rx = Some(receive);
+                    // The lane owns and polls its duplicate. Ending the lane
+                    // cancels the hedge and releases its physical request.
                     let transport = transport.clone();
                     let policy_owned = policy.clone();
                     let member_owned = member.clone();
@@ -3969,12 +3976,9 @@ async fn stream_lane(
                         .as_ref()
                         .map(|job| job.req.clone())
                         .expect("checked job.is_some");
-                    crate::asyncrt::spawn(async move {
-                        let resp =
-                            post_append_to(&transport, &policy_owned, &member_owned, &req).await;
-                        let _ = send.send(resp);
-                    })
-                    .detach();
+                    hedge_rx = Some(Box::pin(async move {
+                        post_append_to(&transport, &policy_owned, &member_owned, &req).await
+                    }));
                 }
             }
             LaneEvent::HedgeAnswer(resp) => {
@@ -4293,6 +4297,9 @@ pub struct NodeLogManager {
     /// membership stays complete for the process session, while full row
     /// metadata stays bounded. A restart loses the index safely because it
     /// creates a new session and recovers the previous session as one unit.
+    index_budget: Arc<WorkPool>,
+    scratch_budget: Arc<WorkPool>,
+    bundle_budget_bytes: Arc<WorkPool>,
     bundle_index: Mutex<BundleIndex>,
     /// Shared across cell folds and close; a cancelled caller's entered I/O
     /// and derived spool retain admission until their actual resources drop.
@@ -4923,6 +4930,9 @@ impl NodeLogManager {
             fleet_requested: std::sync::OnceLock::new(),
             inner: Mutex::new(None),
             bundle_seq: std::sync::atomic::AtomicU64::new(0),
+            index_budget: WorkPool::new(128 << 20),
+            scratch_budget: WorkPool::new(8 << 30),
+            bundle_budget_bytes: WorkPool::new(32 << 20),
             bundle_index: Mutex::new(BundleIndex::default()),
             bundle_scan_budget: bundle_budget::Budget::default(),
             bundle_gc_cursor: tokio::sync::Mutex::new(None),
@@ -5318,7 +5328,7 @@ impl NodeLogManager {
 
     fn recovery_rows(&self) -> recovery_rows::Rows {
         let (filesystem, directory) = self.ltx.recovery_scratch();
-        recovery_rows::Rows::new(filesystem, directory)
+        recovery_rows::Rows::new(filesystem, directory).with_budget(&self.scratch_budget)
     }
 
     /// Every long recovery wait beats its claim and propagates cancellation
@@ -6278,6 +6288,11 @@ impl NodeLogManager {
             "outstanding_bytes": snapshot.as_ref().map(|s|s.1), "oldest_ms": snapshot.as_ref().map(|s|s.2),
             "exposure_trip": snapshot.as_ref().and_then(|s|s.3.as_ref()),
             "resume_below": self.ownership.profile().map(|p|serde_json::json!({"rows":p.policy.max_rows.div_ceil(2),"bytes":p.policy.max_bytes.div_ceil(2),"age_ms":p.policy.max_age_ms.div_ceil(2)})), "reserved_bytes": reserved, "peak_transport_bytes":peak, "transport_jobs":jobs,
+            "work": {"scratch":self.scratch_budget.sample(),"index":self.index_budget.sample(),
+                "bundle":self.bundle_budget_bytes.sample(), "direct":self.ltx.direct_usage(),
+                "follower":self.ownership.profile().map(|profile|serde_json::json!({
+                    "commit":profile.commit_buffers.sample(),"spool":profile.spool.lock().unwrap().sample()
+                }))},
             "blocked_recovery_phase": null
         }))
     }
@@ -7788,12 +7803,21 @@ fn spawn_fragment_gc(
     });
 }
 
+pub(crate) enum BundleOutcome {
+    Credited,
+    Retry,
+    Capacity,
+}
+
 impl NodeLogManager {
     /// One object per node-flush: `log/<node>/bundle/e<epoch>-<seq>.ltxb`,
     /// verbatim L0 segments plus the footer (`crate::bundle`). Keys are
     /// unique per (epoch, seq), so the PUT needs no condition; the epoch in
     /// the key scopes recovery's gather and the eventual GC sweep.
-    pub(crate) async fn put_bundle(&self, entries: Vec<cellar_ltx::bundle::BundleEntry>) -> bool {
+    pub(crate) async fn put_bundle(
+        &self,
+        entries: Vec<cellar_ltx::bundle::BundleEntry>,
+    ) -> BundleOutcome {
         struct FlushGuard<'a>(&'a std::sync::atomic::AtomicBool);
 
         impl Drop for FlushGuard<'_> {
@@ -7807,26 +7831,46 @@ impl NodeLogManager {
             let inner = self.inner.lock().unwrap();
             match inner.as_ref() {
                 Some(shipper) => (shipper.epoch, shipper.clone()),
-                None => return false,
+                None => return BundleOutcome::Retry,
             }
         };
         let seq = self.bundle_seq.fetch_add(1, Ordering::SeqCst);
+        let key = format!("log/{}/bundle/e{epoch}-{seq:08}.ltxb", self.session);
+        // Keep funding for each row, its epoch, cell membership and eviction
+        // cut until GC. Evicting row details alone cannot return that space.
+        let mut metadata = 256 + 3 * key.len() as u64;
+        let mut encoded = 16_u64;
+        for row in &entries {
+            metadata = metadata.saturating_add(512 + 4 * row.cell.len() as u64 + key.len() as u64);
+            encoded = encoded.saturating_add(34 + row.cell.len() as u64 + row.bytes.len() as u64);
+        }
+        let Some(index) = self.index_budget.reserve(metadata) else {
+            return BundleOutcome::Capacity;
+        };
+        // Source, encoder and PUT copies. Row metadata is reserved above.
+        let Some(buffers) = self.bundle_budget_bytes.reserve(encoded.saturating_mul(3)) else {
+            return BundleOutcome::Capacity;
+        };
         let body = match cellar_ltx::bundle::encode(&entries) {
             Ok(body) => body,
             Err(error) => {
                 warn!(%error, "bundle encode failed");
-                return false;
+                return BundleOutcome::Retry;
             }
         };
         let rows = match cellar_ltx::bundle::decode_rows(&body) {
             Ok(rows) => rows,
             Err(error) => {
                 warn!(%error, "bundle self-decode failed");
-                return false;
+                return BundleOutcome::Retry;
             }
         };
-        let key = format!("log/{}/bundle/e{epoch}-{seq:08}.ltxb", self.session);
-        match self.bucket.put(&key, body).await {
+        drop(entries);
+        match self
+            .bucket
+            .put_guarded(&key, body, crate::bucket::IoGuard::new(buffers.clone()))
+            .await
+        {
             Ok(()) => {
                 // The credit check: the PUT is unconditional, so by
                 // itself it proves nothing to the ack path — a healed
@@ -7862,14 +7906,14 @@ impl NodeLogManager {
                     // the alternative as an epoch-churn loop.
                     flusher.degrade("record moved under a bundle flush");
                     warn!(key, "bundle flush not credited: record moved");
-                    return false;
+                    return BundleOutcome::Retry;
                 }
-                self.bundle_index.lock().unwrap().insert(key, rows);
-                true
+                self.bundle_index.lock().unwrap().insert(key, rows, index);
+                BundleOutcome::Credited
             }
             Err(error) => {
                 warn!(%error, key, "bundle put failed");
-                false
+                BundleOutcome::Retry
             }
         }
     }
