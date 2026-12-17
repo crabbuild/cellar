@@ -367,6 +367,10 @@ pub(crate) struct Worker {
 }
 
 impl Pool {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the pool fixes its worker shape, admission, apply limits and warm connection bounds at start"
+    )]
     pub(in crate::raft::host_sql) fn start(
         domain: crate::asyncrt::DomainToken,
         count: usize,

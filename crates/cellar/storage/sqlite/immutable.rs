@@ -129,14 +129,14 @@ impl QueryFrame {
             cursors,
             database,
             storage,
-            kv_present,
+            // A cached flag holds no SQLite resource.
+            kv_present: _,
         } = self;
         // Keep the frame's own drop order. Raw statements, including idle
         // cache entries, close before the connection is reused or closed.
         drop(lifetime);
         drop(cursors);
         drop(storage);
-        drop(kv_present);
         database
     }
 
