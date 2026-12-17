@@ -307,6 +307,27 @@ def verify_image(image, docker, expected=None, *, binary_name='cellar-perf-raft'
             'source_manifest_sha256': input_digest(actual), 'build_profile': profile}
 
 
+QUORUM_OPTION_DEFAULTS = {'lease_reads': False, 'group_commit_linger_us': 0, 'group_commit_min_writers': 3,
+                          'warm_readers': 0}
+
+
+def quorum_options(args):
+    """Opt-in Quorum roadmap mechanisms. The defaults leave every node unchanged."""
+    options = {key: getattr(args, key, default) for key, default in QUORUM_OPTION_DEFAULTS.items()}
+    require(type(options['lease_reads']) is bool
+            and type(options['group_commit_linger_us']) is int and 0 <= options['group_commit_linger_us'] <= 100000
+            and type(options['group_commit_min_writers']) is int and 2 <= options['group_commit_min_writers'] <= 32768
+            and type(options['warm_readers']) is int and 0 <= options['warm_readers'] <= 1024,
+            'invalid Quorum roadmap options')
+    env = ['-e', 'RAFT_LEASE_READS=1'] if options['lease_reads'] else []
+    if options['group_commit_linger_us']:
+        env.extend(['-e', f"RAFT_GROUP_COMMIT_LINGER_US={options['group_commit_linger_us']}",
+                    '-e', f"RAFT_GROUP_COMMIT_MIN_WRITERS={options['group_commit_min_writers']}"])
+    if options['warm_readers']:
+        env.extend(['-e', f"RAFT_WARM_READERS={options['warm_readers']}"])
+    return options, env
+
+
 def matched_comparison(left, right):
     require(left.get('reuse_load_http', False) == right.get('reuse_load_http', False),
             'unmatched benchmark HTTP connection reuse')
@@ -559,6 +580,14 @@ def main():
     parser.add_argument('--workspace-limit', type=int, help='cap concurrent physical workspaces per voter independently of bytes')
     parser.add_argument('--workspace-slots', type=int, default=1, choices=range(1,17))
     parser.add_argument('--reuse-cell-writers', action='store_true')
+    parser.add_argument('--lease-reads', action='store_true',
+                        help='serve linearizable leader reads from a quorum-renewed read lease')
+    parser.add_argument('--group-commit-linger-us', type=int, default=0,
+                        help='let the log worker wait this long for recently active groups; 0 disables')
+    parser.add_argument('--group-commit-min-writers', type=int, default=3,
+                        help='recently active groups required before the log worker lingers')
+    parser.add_argument('--warm-readers', type=int, default=0,
+                        help='node-wide read-only SQLite connections parked between same-root reads; 0 disables')
     parser.add_argument('--seed-delay-ms', type=int, default=0)
     parser.add_argument('--isolated-storage', action='store_true', help='require three pre-mounted guest filesystems')
     parser.add_argument('--reuse-load-http', action='store_true',
@@ -584,6 +613,7 @@ def main():
     check_capacity(profile)
     check_arrivals(profile)
     require(0 <= args.seed_delay_ms <= 1000, 'invalid seed pacing')
+    quorum_options(args)
     if args.workspace_tmpfs:
         require(args.isolated_storage and profile.get('image_mode', 'extents') == 'extents'
                 and profile['resources']['node_memory_bytes'] >= 4 * 1024**3
@@ -759,6 +789,9 @@ def run(args, profile, build, docker, cpus, memory):
             execution_env.extend(['-e', f'RAFT_WORKSPACE_SLOTS={slots}'])
         if reuse:
             execution_env.extend(['-e','RAFT_REUSE_CELL_WRITERS=1'])
+        options, option_env = quorum_options(args)
+        report['quorum_options'] = options
+        execution_env.extend(option_env)
         report['initialization'] = json.loads(docker('run', '--rm', *runtime_bounds, '--label', owner, '--network', prefix,
             *node_flags(0, resources),
             *storage(nodes[0]), '-v', config_volume + ':/config:ro',

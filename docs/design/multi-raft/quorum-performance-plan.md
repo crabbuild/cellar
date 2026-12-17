@@ -1761,3 +1761,21 @@ safety/crash-recovery tests passing at every step):
 Every phase must pass full 3-replica verification, SIGKILL failover + rejoin
 catch-up, Raft log replay from the last sealed extent root after abrupt crash,
 and S3 archive coverage gates before enabling by default.
+
+### Roadmap implementation status
+
+The first mechanisms are implemented behind explicit options that default to
+off. They change no acknowledgement or durability rule, and every format
+marker stays at 1. Lab measurements on the 4-node profile are still pending,
+so the projected targets above are not yet evidence.
+
+| Mechanism | Status | Option | Contract |
+| --- | --- | --- | --- |
+| M4a leader lease reads | Implemented | `RaftRuntimeOptions::lease_reads` | A quorum `ReadIndex` grants a lease from its submission time for `(election_tick - 3) * tick * 0.9`. That is below the time a follower that acknowledged the heartbeat needs before it may vote for anyone else. A lease ends on a term, role or membership change, a pending configuration change, a park or a leadership transfer. A member that opens with a durable term above genesis refuses non-transfer votes and explicit campaigns for one election timeout less two ticks, so a lease it acknowledged before a restart stays exclusive. It needs automatic ticks, so manual ticks are refused. Every member must use the same setting and tick interval. Background probes renew a lease only while reads keep using it. |
+| M3 adaptive group commit | Implemented | `ReplicaLogOptions::group_commit_linger_us`, `group_commit_min_writers` | After draining queued disjoint writes, the storage worker waits up to the linger for groups that persisted recently. It waits only while at least `group_commit_min_writers` groups are active, for at most half the observed persistence time, and stops as soon as every active group has joined. A same-group write ends the wait and keeps its order. Replies still follow the sync that contains their writes. |
+| M4b warm read-only connections | Implemented | `RaftHostOptions::warm_readers` | After an application query over an extent root succeeds, its SQL worker parks the read-only connection, keyed by cell. A later query reuses it only for the same cell, group and root, with the same clock and randomness services and extent cache. A newer root drops the stale reader, so a reader never serves an older version than its authority. Parking restores the read-only authorizer, clears the progress handler and result limit, and releases SQLite's page cache and the image's cached extents. A parked reader keeps only its parsed schema and holds no scratch that apply, writers and active reads share. It keeps its own root pin and a group pin, so group retirement waits for it as it waits for parked writers. Parked readers close on retirement, handoff, shutdown, LRU displacement and ten idle seconds. A callback that fails or unwinds closes the connection it used. Framework reads still open a fresh connection. |
+| M6a per-peer control batching | Not started | — | Each control frame carries one authenticated route and receives one response. Batching needs a multi-route frame with a disposition per group, per-group admission and flow control, and a hard cutover in sender and receiver. |
+| M6b isolated tick and I/O lanes | Not started | — | The consensus worker could run on a caller-owned executor (`ExecutionDomain::spawn_on`). Its tick timer still binds to the domain's host runtime, and the simulated runtime has no lane-bound timer. Isolation on 2-vCPU nodes also needs OS thread priority for the blocking SQL and extent pools, which must be measured. |
+| M1 deferred extent-root materialization | Not started | — | Acknowledging before `cell_root_settle` moves the durable restart point to the last sealed root. The log purge floor must follow it, and restart must replay the committed suffix before serving. |
+| M5 delta-only staging | Not started | — | This depends on M1 promoting the warm writer's working state at commit. |
+| M2 multi-entry apply | Not started | — | Cells in a group already pipeline proposals up to `CellSqlLimits::group_pending_cells`. Applying several committed entries in one turn changes the one-entry `CellGroupApply` handoff between the runtime, the applier and the SQL host. |

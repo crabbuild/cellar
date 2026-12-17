@@ -214,8 +214,10 @@ pub(in crate::raft::host_sql) struct Cells {
     preparing: VecDeque<Preparing>,
     retiring: VecDeque<Retiring>,
     warm_writers: warm_writers::WarmWriterCache,
+    warm_readers: warm_readers::WarmReaders<super::query::ParkedReader>,
     evicting: VecDeque<Evicting>,
     seen_retired_epoch: u64,
+    seen_reader_epoch: u64,
     activations: Arc<RpcCache>,
     wake: Arc<crate::raft::host_sql::WorkerWake>,
     performance: Arc<crate::raft::performance::Registry>,
@@ -233,12 +235,17 @@ impl Cells {
         Ok(Arc::new(tokio::sync::Semaphore::new(capacity)))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each worker fixes its apply limits, warm connection bounds and shared detached budget at start"
+    )]
     pub(in crate::raft::host_sql) fn new(
         activations: Arc<RpcCache>,
         wake: Arc<crate::raft::host_sql::WorkerWake>,
         performance: Arc<crate::raft::performance::Registry>,
         root_apply_limits: Option<cellar_ltx::apply::ApplyLimits>,
         warm_capacity: usize,
+        reader_capacity: usize,
         warm_tracker: Arc<warm_writers::WarmWriterTracker>,
         detached: Arc<tokio::sync::Semaphore>,
     ) -> Self {
@@ -251,9 +258,11 @@ impl Cells {
             suspended: VecDeque::new(),
             preparing: VecDeque::new(),
             retiring: VecDeque::new(),
+            warm_readers: warm_readers::WarmReaders::new(reader_capacity, warm_tracker.clone()),
             warm_writers: warm_writers::WarmWriterCache::new(warm_capacity, warm_tracker),
             evicting: VecDeque::new(),
             seen_retired_epoch,
+            seen_reader_epoch: seen_retired_epoch,
             activations,
             wake,
             performance,
@@ -309,6 +318,17 @@ impl Cells {
             }
         }
         let retired_epoch = self.warm_writers.tracker().retired_epoch();
+        // Parked readers close in place: they own no workspace to clean up.
+        let readers = if retire_parked.load(Ordering::Acquire) {
+            self.warm_readers.drain_all()
+        } else if retired_epoch != self.seen_reader_epoch {
+            self.seen_reader_epoch = retired_epoch;
+            self.warm_readers.drain_retired()
+        } else {
+            self.warm_readers
+                .drain_expired(now, warm_readers::IDLE_TTL_MS)
+        };
+        progressed |= readers > 0;
         if retire_parked.load(Ordering::Acquire) && !self.warm_writers.is_empty() {
             for parked in self.warm_writers.drain_all() {
                 let (writer, pin) = parked.into_parts();
@@ -465,7 +485,14 @@ impl Cells {
                                 .any(|preparation| preparation.cell == cell)
                             && !self.retiring.iter().any(|frame| frame.cell == cell);
                         let writer_idle = binding_ready && !self.pending.contains_key(&cell);
-                        super::query::run(*query, domain, binding_ready, writer_idle, performance)
+                        super::query::run(
+                            *query,
+                            domain,
+                            binding_ready,
+                            writer_idle,
+                            performance,
+                            &mut self.warm_readers,
+                        )
                     }
                     action => self.run(cell, action),
                 }
@@ -732,6 +759,7 @@ impl Cells {
                 result = Err(error);
             }
         }
+        self.warm_readers.drain_all();
         let cached = self.activations.close();
         result.and(cached)
     }

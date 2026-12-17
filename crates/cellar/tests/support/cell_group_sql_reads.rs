@@ -9,6 +9,10 @@ use raft::prelude::Entry;
 mod changes;
 pub(crate) use changes::run as change_reads;
 
+#[path = "cell_group_lease_reads.rs"]
+mod leases;
+pub(crate) use leases::run as lease_reads;
+
 #[path = "cell_group_read_cohorts.rs"]
 mod cohorts;
 pub(crate) use cohorts::{

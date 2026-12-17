@@ -20,6 +20,7 @@ pub(in crate::raft::cell_groups) fn reserved_context(context: &[u8]) -> bool {
     context.starts_with(PREFIX)
         || context.starts_with(MEMBERSHIP_PREFIX)
         || context.starts_with(CELL_FORWARD_PREFIX)
+        || context.starts_with(super::super::read_lease::PROBE_PREFIX)
 }
 
 /// Forwarded metadata reads have a separate namespace from local execution

@@ -458,6 +458,16 @@ impl Worker {
 
     fn dispatch(&mut self, mut request: Request) {
         if matches!(request.command, Command::Tick) {
+            if self.options.lease_reads {
+                // A lease bounds elections by the scheduled tick interval.
+                reply(
+                    request,
+                    Err(RuntimeError::Invalid(
+                        "lease reads use the runtime's own clock".into(),
+                    )),
+                );
+                return;
+            }
             self.tick();
             reply(request, Ok(Response::Unit));
             return;
@@ -1863,23 +1873,35 @@ impl Worker {
                                 if term.is_none()
                                     || status.leader != Some(group.owner.membership_read_origin())
                                 {
-                                    if term.is_none()
-                                        && self.reads >= self.options.max_pending_reads
-                                    {
-                                        return Err(RuntimeError::Overloaded);
+                                    let leased = if term.is_none() {
+                                        group.owner.lease_read_index()?
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(index) = leased {
+                                        // A valid leader lease proves this
+                                        // committed index without a heartbeat.
+                                        *term = Some(status.term);
+                                        *barrier = Some(index);
+                                    } else {
+                                        if term.is_none()
+                                            && self.reads >= self.options.max_pending_reads
+                                        {
+                                            return Err(RuntimeError::Overloaded);
+                                        }
+                                        group.owner.read_forwarded_cell_index(
+                                            context.to_vec(),
+                                            term.is_none(),
+                                        )?;
+                                        // Cohorts initiate after the ordinary group
+                                        // turn. Account the actual RawNode entry
+                                        // before another group's cohort can enter.
+                                        let reads = group.owner.usage().2;
+                                        self.reads = self.reads - group.usage.2 + reads;
+                                        group.usage.2 = reads;
+                                        group.wake(history, &mut self.order);
+                                        *term = Some(status.term);
                                     }
-                                    group.owner.read_forwarded_cell_index(
-                                        context.to_vec(),
-                                        term.is_none(),
-                                    )?;
-                                    // Cohorts initiate after the ordinary group
-                                    // turn. Account the actual RawNode entry
-                                    // before another group's cohort can enter.
-                                    let reads = group.owner.usage().2;
-                                    self.reads = self.reads - group.usage.2 + reads;
-                                    group.usage.2 = reads;
-                                    group.wake(history, &mut self.order);
-                                    *term = Some(status.term);
                                 }
                             }
                             group

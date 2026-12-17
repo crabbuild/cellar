@@ -127,6 +127,12 @@ pub struct RaftHostOptions {
     /// Bounded node-wide LRU pool of warm, quiescent per-cell SQLite writers
     /// retained across committed mutations (0 disables warm writer reuse).
     pub warm_writers: usize,
+    /// Bounded node-wide LRU pool of read-only SQLite connections parked
+    /// between queries of the same cell and extent root (0 disables reuse).
+    /// A parked connection holds no query reservation or extent cache scratch.
+    /// It does hold its root pin and SQLite page cache until a newer root,
+    /// group retirement, handoff, LRU displacement or ten idle seconds.
+    pub warm_readers: usize,
     /// Node-wide physical SDK query-reader reservations (1..=16). Each remains
     /// owned until its callback and immutable connection exit, even if cancelled.
     pub max_query_pins: usize,
@@ -170,6 +176,7 @@ impl Default for RaftHostOptions {
             blocking_workers: 2,
             worker_queue: 32,
             warm_writers: 64,
+            warm_readers: 0,
             max_query_pins: 16,
             max_requests: 128,
             max_control_requests: 16,
@@ -328,6 +335,7 @@ impl RaftHostOptions {
                 && (1..=16).contains(&self.blocking_workers)
                 && (1..=256).contains(&self.worker_queue)
                 && self.warm_writers <= 1024
+                && self.warm_readers <= 1024
                 && (1..=16).contains(&self.max_query_pins)
                 && (1..=4096).contains(&self.max_requests)
                 && (1..=256).contains(&self.max_control_requests)

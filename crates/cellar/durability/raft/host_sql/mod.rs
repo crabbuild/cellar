@@ -367,6 +367,10 @@ pub(crate) struct Worker {
 }
 
 impl Pool {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the pool fixes its worker shape, admission, apply limits and warm connection bounds at start"
+    )]
     pub(in crate::raft::host_sql) fn start(
         domain: crate::asyncrt::DomainToken,
         count: usize,
@@ -375,6 +379,7 @@ impl Pool {
         performance: Arc<Performance>,
         root_apply_limits: Option<cellar_ltx::apply::ApplyLimits>,
         warm_tracker: Arc<cell_groups::WarmWriterTracker>,
+        warm_readers: usize,
     ) -> Result<Self, ExecutionError> {
         let stopped = Arc::new(AtomicBool::new(false));
         let retire_parked = Arc::new(AtomicBool::new(false));
@@ -406,6 +411,9 @@ impl Pool {
             let running = running.clone();
             let activations = pool.activations.clone();
             let worker_warm_capacity = warm_tracker.worker_capacity(worker_index);
+            // Split parked readers as parked writers are split.
+            let worker_reader_capacity =
+                warm_readers / count + usize::from(worker_index < warm_readers % count);
             let worker_warm_tracker = warm_tracker.clone();
             let wake = Arc::new(WorkerWake(OnceLock::new()));
             let worker_wake = wake.clone();
@@ -426,6 +434,7 @@ impl Pool {
                         performance.clone(),
                         root_apply_limits,
                         worker_warm_capacity,
+                        worker_reader_capacity,
                         worker_warm_tracker,
                         detached,
                     );

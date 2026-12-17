@@ -30,6 +30,20 @@ impl ImmutableQuery {
         self.result_limit
     }
 
+    /// Restore this opener's policy before another read of the same immutable
+    /// image reuses the connection. Whatever the previous caller installed, the
+    /// next one starts with no progress handler, no result limit and the
+    /// read-only authorizer. The page cache is released, so an idle connection
+    /// keeps its parsed schema but no pages that no budget charges.
+    pub(crate) fn prepare_reuse(&mut self) -> anyhow::Result<()> {
+        self.result_limit = usize::MAX;
+        let connection = self.database.connection();
+        connection.progress_handler(0, None::<fn() -> bool>)?;
+        connection.authorizer(Some(authorize_query))?;
+        connection.release_memory()?;
+        Ok(())
+    }
+
     /// Application SQL retains the read-only authorizer and the reservation of
     /// framework tables. Framework receipt lookup uses its separate connection
     /// path; a query callback cannot depend on or expose those private rows.
@@ -65,10 +79,22 @@ thread_local! {
 }
 
 impl QueryFrame {
+    #[cfg(test)]
     pub(crate) fn run<T>(
         database: ImmutableQuery,
         callback: impl FnOnce(&Self) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
+        Self::run_returning(database, callback).0
+    }
+
+    /// Install this frame for one callback, and return the connection if no
+    /// reference to the frame outlives it. The frame's cursors, cached raw
+    /// statements, storage views and lifetime close first, so a later frame
+    /// over the same image starts with none of them.
+    pub(crate) fn run_returning<T>(
+        database: ImmutableQuery,
+        callback: impl FnOnce(&Self) -> anyhow::Result<T>,
+    ) -> (anyhow::Result<T>, Option<ImmutableQuery>) {
         struct Installed;
 
         impl Drop for Installed {
@@ -83,14 +109,35 @@ impl QueryFrame {
             storage: OnceCell::new(),
             kv_present: OnceCell::new(),
         });
-        let _installed = CURRENT_QUERY.with(|current| {
-            let mut current = current.borrow_mut();
-            anyhow::ensure!(current.is_none(), "nested Raft query");
-            *current = Some(frame.clone());
-            Ok::<_, anyhow::Error>(Installed)
-        })?;
-        let _cursors = frame.cursors.install();
-        callback(&frame)
+        let result = (|| {
+            let _installed = CURRENT_QUERY.with(|current| {
+                let mut current = current.borrow_mut();
+                anyhow::ensure!(current.is_none(), "nested Raft query");
+                *current = Some(frame.clone());
+                Ok::<_, anyhow::Error>(Installed)
+            })?;
+            let _cursors = frame.cursors.install();
+            callback(&frame)
+        })();
+        let database = Rc::try_unwrap(frame).ok().map(Self::into_database);
+        (result, database)
+    }
+
+    fn into_database(self) -> ImmutableQuery {
+        let Self {
+            lifetime,
+            cursors,
+            database,
+            storage,
+            // A cached flag holds no SQLite resource.
+            kv_present: _,
+        } = self;
+        // Keep the frame's own drop order. Raw statements, including idle
+        // cache entries, close before the connection is reused or closed.
+        drop(lifetime);
+        drop(cursors);
+        drop(storage);
+        database
     }
 
     pub(crate) fn database(&self) -> &ImmutableQuery {

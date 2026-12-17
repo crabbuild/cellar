@@ -77,6 +77,12 @@ impl ScratchPool {
             .map_err(|_| Error::Invalid("poisoned snapshot scratch admission"))
     }
 
+    /// Whether both handles charge the same pool. Equal limits do not make two
+    /// pools the same.
+    pub fn same_pool(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     pub(crate) fn acquire(&self, bytes: u64, files: usize) -> Result<Reservation, Error> {
         if bytes == 0 || files == 0 {
             return Err(Error::Limit);
