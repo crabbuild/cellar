@@ -337,6 +337,33 @@ enum Phase {
 /// crash and the committed log suffix a flush must find cached.
 const MAX_LAZY_ENTRIES: u64 = 32;
 
+// Under shared I/O pressure give the next ordinary mutation a chance to
+// advance the same lazy root. This is a deadline from the first dirty tick,
+// not a debounce that new applies can keep extending.
+#[derive(Default)]
+struct IdleRootFlush {
+    due_ms: Option<u64>,
+}
+
+impl IdleRootFlush {
+    const WINDOW_MS: u64 = 1_000;
+
+    fn due(&mut self, lag: u64, contended_at_ms: Option<u64>) -> bool {
+        if lag == 0 {
+            self.due_ms = None;
+            return false;
+        }
+        let Some(now) = contended_at_ms else {
+            return true;
+        };
+        lag >= MAX_LAZY_ENTRIES
+            || now
+                >= *self
+                    .due_ms
+                    .get_or_insert_with(|| now.saturating_add(Self::WINDOW_MS))
+    }
+}
+
 /// Ticks for which a refused durable-root consumer keeps every root durable.
 const DURABLE_WANTED_TICKS: u8 = 4;
 
@@ -427,6 +454,7 @@ pub struct CellGroupOwner {
     // An idle tick found the applied root leading, or a durable-root
     // consumer requested its flush.
     flush_due: bool,
+    idle_flush: IdleRootFlush,
     // Runtime-only barrier work. While it runs the exact applied root stays
     // pinned and apply stays paused, but Raft Ready processing can continue.
     root_settlement: Option<RootSettlement>,
@@ -579,6 +607,7 @@ impl CellGroupOwner {
             startup_candidate,
             durable_wanted: AtomicU8::new(0),
             flush_due: false,
+            idle_flush: IdleRootFlush::default(),
             root_settlement: None,
             folded_root: None,
             persisted_root: None,
@@ -1958,6 +1987,13 @@ impl CellGroupOwner {
     }
 
     pub fn tick(&mut self) -> Result<(), RuntimeError> {
+        self.tick_with_pressure(None)
+    }
+
+    pub(super) fn tick_with_pressure(
+        &mut self,
+        contended_at_ms: Option<u64>,
+    ) -> Result<(), RuntimeError> {
         use crate::raft::performance::Counter;
         self.live()?;
         if self.parked.is_some() {
@@ -1970,13 +2006,15 @@ impl CellGroupOwner {
             return Err(RuntimeError::NotReady);
         }
         self.expire_park_preparation()?;
-        if self.durable_lag()? == 0 {
+        let lag = self.durable_lag()?;
+        let idle_due = self.idle_flush.due(lag, contended_at_ms);
+        if lag == 0 {
             let _ =
                 self.durable_wanted
                     .fetch_update(Ordering::AcqRel, Ordering::Acquire, |ticks| {
                         ticks.checked_sub(1)
                     });
-        } else if self.apply.is_empty() && self.applying.is_none() {
+        } else if idle_due && self.apply.is_empty() && self.applying.is_none() {
             self.flush_due = true;
         }
         let incoming = self.incoming_voter();
@@ -3894,6 +3932,11 @@ impl CellGroupOwner {
                         continue;
                     }
                     if lazy {
+                        // A new suffix can start before the timer observes
+                        // the previous root becoming durable.
+                        if lag == 0 {
+                            self.idle_flush = IdleRootFlush::default();
+                        }
                         self.group
                             .publish_applied(&next, self.node.raft.raft_log.committed)?;
                     } else if !submitted {
@@ -4648,4 +4691,17 @@ fn retained_handoff_requires_a_caught_up_voter_on_both_sides() {
         None
     );
     assert_eq!(retained_handoff_target(2, &[2], &[2], |_| true), None);
+}
+
+#[test]
+fn idle_root_deadline_does_not_slide_or_delay_a_full_suffix() {
+    let mut flush = IdleRootFlush::default();
+    assert!(!flush.due(1, Some(10)));
+    assert!(!flush.due(2, Some(1_009)));
+    assert!(flush.due(3, Some(1_010)));
+    assert!(flush.due(4, Some(1_011)));
+    assert!(!flush.due(0, Some(1_012)));
+    assert!(!flush.due(1, Some(1_013)));
+    assert!(flush.due(MAX_LAZY_ENTRIES, Some(1_014)));
+    assert!(flush.due(1, None));
 }
