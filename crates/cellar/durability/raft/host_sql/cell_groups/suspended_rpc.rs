@@ -709,6 +709,7 @@ impl Cells {
                 start,
                 mode,
                 StageRetention {
+                    captured: None,
                     lease,
                     bytes,
                     max_result,

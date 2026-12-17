@@ -566,6 +566,7 @@ impl Cells {
         self.pending.insert(
             cell,
             Pending {
+                captured: None,
                 producer: Producer::Enrollment(Box::new(executor)),
                 prepared: prepared.clone(),
                 submitted: false,

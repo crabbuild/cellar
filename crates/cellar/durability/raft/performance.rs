@@ -130,9 +130,11 @@ pub(crate) enum Operation {
     CellReadAuthority,
     SqlQueryOpen,
     SqlCapturedCleanup,
+    SqlCapturedRetention,
+    SqlCapturedDetached,
 }
 
-const OPERATIONS: [Operation; 93] = [
+const OPERATIONS: [Operation; 95] = [
     Operation::EngineQueue,
     Operation::EngineFileSync,
     Operation::EngineDirectorySync,
@@ -226,6 +228,8 @@ const OPERATIONS: [Operation; 93] = [
     Operation::CellReadAuthority,
     Operation::SqlQueryOpen,
     Operation::SqlCapturedCleanup,
+    Operation::SqlCapturedRetention,
+    Operation::SqlCapturedDetached,
 ];
 
 impl Operation {
@@ -323,6 +327,8 @@ impl Operation {
             Self::CellReadAuthority => "cell_read_authority",
             Self::SqlQueryOpen => "sql_query_open",
             Self::SqlCapturedCleanup => "sql_captured_cleanup",
+            Self::SqlCapturedRetention => "sql_captured_retention",
+            Self::SqlCapturedDetached => "sql_captured_detached",
             Self::CellRootSettleAppendWait => "cell_root_settle_append_wait",
         }
     }

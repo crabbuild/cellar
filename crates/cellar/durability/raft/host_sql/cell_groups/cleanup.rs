@@ -417,12 +417,18 @@ impl Cells {
             Ok(Prepared::Cleanup(work)) => {
                 let (pending, settlement, retirement) = *work;
                 let Pending {
+                    captured,
                     producer,
                     prepared,
                     _lease,
                     activation,
                     submitted,
                 } = pending;
+                // Receipt/proposal resolution is complete. Physical cleanup has
+                // separate queue and I/O timers.
+                if let Some(workspace) = captured {
+                    workspace.elapsed.finish(true);
+                }
                 let cleanup_timer = self
                     .performance
                     .timer(crate::raft::performance::Operation::SqlWriterCleanup);
