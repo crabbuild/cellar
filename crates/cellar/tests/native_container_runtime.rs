@@ -43,6 +43,8 @@ const PEER_PORT: u16 = 8081;
 const MAIN_PORT: u16 = 8080;
 const MAIN: &str = "Sandbox:main";
 const PEER: &str = "Sandbox:peer";
+/// A directory of the job image's own root filesystem.
+const WORK_DIR: &str = "/root";
 
 const PROBE: &str = r#"import errno, json, socket, time
 results = []
@@ -371,13 +373,17 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// Inspect the container a cell owns: the Engine names its hostname after it.
-async fn inspect(host: &RuntimeManager, docker: &Docker, scope: &str) -> Result<Value> {
+/// The Engine names a container's hostname after its ID.
+async fn container_id(host: &RuntimeManager, scope: &str) -> Result<String> {
     let id = sh(host, scope, "hostname").await?.stdout.trim().to_owned();
     ensure!(
         !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_hexdigit()),
         "unexpected container hostname {id:?}"
     );
+    Ok(id)
+}
+
+async fn inspect_id(docker: &Docker, id: &str) -> Result<Value> {
     docker
         .expect(
             "GET",
@@ -387,6 +393,97 @@ async fn inspect(host: &RuntimeManager, docker: &Docker, scope: &str) -> Result<
         )
         .await?
         .json()
+}
+
+async fn inspect(host: &RuntimeManager, docker: &Docker, scope: &str) -> Result<Value> {
+    inspect_id(docker, &container_id(host, scope).await?).await
+}
+
+/// The host cgroup holding the container's host process, where the runtime
+/// applied the limits it was asked for.
+async fn cgroup_of(docker: &Docker, id: &str) -> Result<PathBuf> {
+    let pid = inspect_id(docker, id)
+        .await?
+        .pointer("/State/Pid")
+        .and_then(Value::as_u64)
+        .filter(|pid| *pid > 0)
+        .context("container has no host process")?;
+    let membership = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
+        .with_context(|| format!("read the cgroup of process {pid}"))?;
+    let path = membership
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))
+        .context("process has no cgroup v2 membership")?;
+    Ok(Path::new("/sys/fs/cgroup").join(path.trim_start_matches('/')))
+}
+
+fn cgroup_file(directory: &Path, name: &str) -> Value {
+    match std::fs::read_to_string(directory.join(name)) {
+        Ok(text) => json!(text.trim()),
+        Err(error) => json!(format!("unreadable: {error}")),
+    }
+}
+
+/// One `key value` counter from a cgroup events file.
+fn cgroup_counter(directory: &Path, file: &str, key: &str) -> Option<u64> {
+    std::fs::read_to_string(directory.join(file))
+        .ok()?
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(' ')?;
+            if name == key {
+                value.trim().parse().ok()
+            } else {
+                None
+            }
+        })
+}
+
+fn outcome(result: Result<Value>) -> Value {
+    result.unwrap_or_else(|error| json!({"error": format!("{error:#}")}))
+}
+
+/// The host writes through the Engine's archive API; the job reads it back.
+async fn host_to_job(host: &RuntimeManager, directory: &str) -> Result<(bool, Value)> {
+    let path = format!("{directory}/cellar-in.bin");
+    call(host, MAIN, "/write", &[("path", &path)]).await?;
+    let read = format!("od -An -tx1 -v {path} | tr -d ' \\n'");
+    let expected = hex(HOST_BYTES);
+    let first = sh(host, MAIN, &read).await?;
+    let visible = first.stdout == expected;
+    let mut detail = json!({"path": path, "first_read": first.detail()});
+    if !visible {
+        let refresh =
+            format!("touch {directory}/.cellar-refresh; ls -a {directory} >/dev/null; {read}");
+        detail["after_directory_refresh"] =
+            json!(sh(host, MAIN, &refresh).await?.stdout == expected);
+    }
+    Ok((visible, detail))
+}
+
+/// The job writes a file; the host reads and lists it through the archive API.
+async fn job_to_host(host: &RuntimeManager, directory: &str) -> Result<(bool, Value)> {
+    let path = format!("{directory}/cellar-out.txt");
+    let written = sh(
+        host,
+        MAIN,
+        &format!("printf %s {JOB_TEXT} > {path} && sync && cat {path}"),
+    )
+    .await?;
+    ensure!(
+        written.code == 0,
+        "the job could not write {path}: {}",
+        written.stderr
+    );
+    let read = call(host, MAIN, "/read", &[("path", &path)]).await;
+    let passed = read
+        .as_ref()
+        .is_ok_and(|value| value["hex"] == hex(JOB_TEXT.as_bytes()));
+    let listing = outcome(call(host, MAIN, "/list", &[("path", directory)]).await);
+    Ok((
+        passed,
+        json!({"path": path, "read": outcome(read), "listing": listing}),
+    ))
 }
 
 fn bridge(inspected: &Value) -> Result<(String, String)> {
@@ -440,11 +537,40 @@ async fn exercise(config: &Config, host: &RuntimeManager, report: &mut Report) -
     call(host, MAIN, "/start", &[])
         .await
         .context("start the main container")?;
+    // The first start also creates the node's bridges and fence rules.
     report
         .facts
         .insert("start_ms".into(), json!(began.elapsed().as_millis() as u64));
+    let main_id = container_id(host, MAIN).await?;
+    let cgroup = cgroup_of(&docker, &main_id).await;
+    report.facts.insert(
+        "cgroup".into(),
+        match &cgroup {
+            Ok(directory) => json!({
+                "path": directory.display().to_string(),
+                "pids.max": cgroup_file(directory, "pids.max"),
+                "pids.current": cgroup_file(directory, "pids.current"),
+                "memory.max": cgroup_file(directory, "memory.max"),
+                "memory.swap.max": cgroup_file(directory, "memory.swap.max"),
+                "cpu.max": cgroup_file(directory, "cpu.max"),
+            }),
+            Err(error) => json!({"error": format!("{error:#}")}),
+        },
+    );
+    if let Ok(shell) = sh(host, MAIN, "grep -E '^[^ ]+ /(tmp)? ' /proc/mounts").await {
+        report.facts.insert(
+            "mounts".into(),
+            json!(shell.stdout.lines().collect::<Vec<_>>()),
+        );
+    }
+    let counter = |file: &str, key: &str| {
+        cgroup
+            .as_ref()
+            .ok()
+            .and_then(|directory| cgroup_counter(directory, file, key))
+    };
 
-    match inspect(host, &docker, MAIN).await {
+    match inspect_id(&docker, &main_id).await {
         Ok(inspected) => {
             let config_view = &inspected["HostConfig"];
             let security: Vec<&str> = config_view["SecurityOpt"]
@@ -480,9 +606,10 @@ async fn exercise(config: &Config, host: &RuntimeManager, report: &mut Report) -
         Err(error) => report.failed("create_request", error),
     }
 
-    match sh(host, MAIN, "cat /proc/version; dmesg 2>&1 | head -n 3").await {
+    match sh(host, MAIN, "cat /proc/version").await {
         Ok(shell) => {
-            let gvisor = shell.stdout.contains("gVisor");
+            // gVisor names its own kernel, such as `4.19.0-gvisor`.
+            let gvisor = shell.stdout.to_ascii_lowercase().contains("gvisor");
             report.check(
                 "kernel_identity",
                 gvisor == config.expects_gvisor(),
@@ -505,12 +632,16 @@ async fn exercise(config: &Config, host: &RuntimeManager, report: &mut Report) -
         Ok(value) => {
             let stdout = value["stdout"].as_str().unwrap_or_default();
             report.check(
-                "terminal_and_resize",
-                stdout.contains("24 80") && stdout.contains("40 132"),
-                value,
+                "terminal_initial_size",
+                stdout.contains("24 80"),
+                json!({"requested": "24 80", "stdout": stdout}),
             );
+            report.check("terminal_resize", stdout.contains("40 132"), value);
         }
-        Err(error) => report.failed("terminal_and_resize", error),
+        Err(error) => {
+            report.failed("terminal_initial_size", anyhow!("{error:#}"));
+            report.failed("terminal_resize", error);
+        }
     }
 
     let privileges = "grep -E '^(CapEff|CapBnd|NoNewPrivs|Seccomp):' /proc/self/status; \
@@ -533,75 +664,34 @@ async fn exercise(config: &Config, host: &RuntimeManager, report: &mut Report) -
         Err(error) => report.failed("no_capabilities_or_engine_socket", error),
     }
 
-    // Files the host writes through the Engine's archive API, read by the job.
-    let expected = hex(HOST_BYTES);
-    let read_in = "od -An -tx1 -v /tmp/cellar-in.bin | tr -d ' \\n'";
-    match call(host, MAIN, "/write", &[("path", "/tmp/cellar-in.bin")]).await {
-        Ok(_) => match sh(host, MAIN, read_in).await {
-            Ok(first) => {
-                let visible = first.stdout == expected;
-                let mut detail = json!({"expected": expected, "first_read": first.detail()});
-                if !visible {
-                    let refresh =
-                        format!("touch /tmp/.cellar-refresh; ls -a /tmp >/dev/null; {read_in}");
-                    if let Ok(second) = sh(host, MAIN, &refresh).await {
-                        detail["after_directory_refresh"] = json!(second.stdout == expected);
-                    }
-                }
-                report.check("files_host_to_job", visible, detail);
-            }
-            Err(error) => report.failed("files_host_to_job", error),
-        },
-        Err(error) => report.failed("files_host_to_job", error),
-    }
-
-    // Files the job writes, read through the Engine's archive API.
-    let job_write =
-        format!("printf %s {JOB_TEXT} > /tmp/cellar-out.txt && sync && cat /tmp/cellar-out.txt");
-    match sh(host, MAIN, &job_write).await {
-        Ok(written) if written.code == 0 => {
-            let read = call(host, MAIN, "/read", &[("path", "/tmp/cellar-out.txt")]).await;
-            let listed = call(host, MAIN, "/list", &[("path", "/tmp")]).await;
-            let passed = read
-                .as_ref()
-                .is_ok_and(|value| value["hex"] == hex(JOB_TEXT.as_bytes()));
-            let listing = match &listed {
-                Ok(value) => value.clone(),
-                Err(error) => json!({"error": format!("{error:#}")}),
-            };
-            let read = match read {
-                Ok(value) => value,
-                Err(error) => json!({"error": format!("{error:#}")}),
-            };
-            report.check(
-                "files_job_to_host",
-                passed,
-                json!({"read": read, "listing": listing}),
-            );
+    // Files through the Engine's archive API: in a directory of the image's
+    // root filesystem, and in /tmp, which a runtime may mount inside the
+    // sandbox instead (see the `mounts` fact).
+    for (directory, suffix) in [(WORK_DIR, ""), ("/tmp", "_in_tmp")] {
+        let name = format!("files_host_to_job{suffix}");
+        match host_to_job(host, directory).await {
+            Ok((passed, detail)) => report.check(&name, passed, detail),
+            Err(error) => report.failed(&name, error),
         }
-        Ok(written) => report.check("files_job_to_host", false, written.detail()),
-        Err(error) => report.failed("files_job_to_host", error),
+        let name = format!("files_job_to_host{suffix}");
+        match job_to_host(host, directory).await {
+            Ok((passed, detail)) => report.check(&name, passed, detail),
+            Err(error) => report.failed(&name, error),
+        }
     }
 
+    let round_trip = format!("{WORK_DIR}/cellar-round-trip.bin");
     match async {
-        call(
-            host,
-            MAIN,
-            "/write",
-            &[("path", "/tmp/cellar-round-trip.bin")],
-        )
-        .await?;
-        call(
-            host,
-            MAIN,
-            "/read",
-            &[("path", "/tmp/cellar-round-trip.bin")],
-        )
-        .await
+        call(host, MAIN, "/write", &[("path", &round_trip)]).await?;
+        call(host, MAIN, "/read", &[("path", &round_trip)]).await
     }
     .await
     {
-        Ok(value) => report.check("files_host_round_trip", value["hex"] == expected, value),
+        Ok(value) => report.check(
+            "files_host_round_trip",
+            value["hex"] == hex(HOST_BYTES),
+            value,
+        ),
         Err(error) => report.failed("files_host_round_trip", error),
     }
 
@@ -651,7 +741,7 @@ async fn exercise(config: &Config, host: &RuntimeManager, report: &mut Report) -
     }
 
     let serve = format!(
-        "nohup python3 -m http.server {MAIN_PORT} --bind 0.0.0.0 --directory /tmp \
+        "nohup python3 -m http.server {MAIN_PORT} --bind 0.0.0.0 --directory {WORK_DIR} \
          >/tmp/http-{MAIN_PORT}.log 2>&1 &"
     );
     match async {
@@ -668,6 +758,9 @@ async fn exercise(config: &Config, host: &RuntimeManager, report: &mut Report) -
         Err(error) => report.failed("port_forwarding", error),
     }
 
+    // The host cgroup's counters say which limit stopped the burst.
+    let refused_before = counter("pids.events", "max");
+    let memory_full_before = counter("memory.events", "max");
     match sh(
         host,
         MAIN,
@@ -681,34 +774,66 @@ async fn exercise(config: &Config, host: &RuntimeManager, report: &mut Report) -
                 .split_whitespace()
                 .find_map(|field| field.strip_prefix("started="))
                 .and_then(|value| value.parse::<u64>().ok());
+            let refused_after = counter("pids.events", "max");
+            let refused = matches!(
+                (refused_before, refused_after),
+                (Some(before), Some(after)) if after > before
+            );
             report.check(
                 "process_cap",
-                started.is_some_and(|started| started < PROCESS_LIMIT),
-                json!({"started": started, "limit": PROCESS_LIMIT, "attempts": PROCESS_ATTEMPTS, "shell": shell.detail()}),
+                started.is_some_and(|started| started < PROCESS_LIMIT) && refused,
+                json!({
+                    "started": started,
+                    "limit": PROCESS_LIMIT,
+                    "attempts": PROCESS_ATTEMPTS,
+                    "pids_events_max": [refused_before, refused_after],
+                    "memory_events_max": [memory_full_before, counter("memory.events", "max")],
+                    "pids_peak": cgroup.as_ref().ok().map(|directory| cgroup_file(directory, "pids.peak")),
+                    "shell": shell.detail(),
+                }),
             );
         }
         Err(error) => report.failed("process_cap", error),
     }
 
     // Last: exhausting memory may take the whole container with it.
-    match sh(host, MAIN, &python(MEMORY)).await {
-        Ok(shell) => {
-            let running = call(host, MAIN, "/running", &[]).await.ok();
-            report.check(
-                "memory_ceiling",
-                !shell.stdout.contains("unbounded"),
-                json!({"shell": shell.detail(), "container_running_after": running}),
-            );
-        }
-        Err(error) => {
-            // An exec cut short counts only when the limit took the container down.
-            let running = call(host, MAIN, "/running", &[]).await.ok();
-            report.check(
-                "memory_ceiling",
-                running == Some(json!(false)),
-                json!({"exec_error": format!("{error:#}"), "container_running_after": running}),
-            );
-        }
+    let kills_before = counter("memory.events", "oom_kill");
+    let exhausted = sh(host, MAIN, &python(MEMORY)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let kills_after = counter("memory.events", "oom_kill");
+    let killed = matches!(
+        (kills_before, kills_after),
+        (Some(before), Some(after)) if after > before
+    );
+    let state = outcome(inspect_id(&docker, &main_id).await.map(|inspected| {
+        let state = &inspected["State"];
+        json!({
+            "Status": state["Status"],
+            "OOMKilled": state["OOMKilled"],
+            "ExitCode": state["ExitCode"],
+            "Error": state["Error"],
+        })
+    }));
+    match exhausted {
+        Ok(shell) => report.check(
+            "memory_ceiling",
+            !shell.stdout.contains("unbounded")
+                && (killed || shell.stdout.contains("memory-error")),
+            json!({"shell": shell.detail(), "oom_kill": [kills_before, kills_after], "state_after": state}),
+        ),
+        Err(error) => report.check(
+            "memory_ceiling",
+            killed,
+            json!({"exec_error": format!("{error:#}"), "oom_kill": [kills_before, kills_after], "state_after": state}),
+        ),
+    }
+    match sh(host, MAIN, "echo alive").await {
+        Ok(shell) => report.check(
+            "container_survives_job_oom",
+            shell.code == 0 && shell.stdout.trim() == "alive",
+            shell.detail(),
+        ),
+        Err(error) => report.failed("container_survives_job_oom", error),
     }
 
     for scope in [MAIN, PEER] {
@@ -729,9 +854,14 @@ async fn fence_checks(
     report: &mut Report,
 ) -> Result<()> {
     let (_, gateway) = bridge(&inspect(host, docker, MAIN).await?)?;
+    let began = Instant::now();
     call(host, PEER, "/start", &[])
         .await
         .context("start the peer container")?;
+    report.facts.insert(
+        "peer_start_ms".into(),
+        json!(began.elapsed().as_millis() as u64),
+    );
     let serve = format!(
         "nohup python3 -m http.server {PEER_PORT} --bind 0.0.0.0 --directory /tmp \
          >/tmp/http-{PEER_PORT}.log 2>&1 &"
