@@ -66,7 +66,26 @@ def verify_attempts(rows, original, report):
     return first
 
 
-def recover_seed(root, report, original, failed, send, *, wall=time.time):
+def wait_for_seed_leader(cell, balance, retry_until_ms, budget_ms, wall):
+    """Use the startup placement loop only while initialization is paused.
+
+    A timed-out producer can overlap an election. Never spend either receipt
+    request while the assigned leader is unavailable. Recheck after the
+    probe, which may have waited on a leadership transfer.
+    """
+    end = time.monotonic() + 30
+    probes = 0
+    while time.monotonic() < end and int(wall()*1000) + budget_ms < retry_until_ms:
+        probes += 1
+        if balance(cell):
+            if time.monotonic() < end and int(wall()*1000) + budget_ms < retry_until_ms:
+                return probes
+            break
+        time.sleep(0.25)
+    raise ValueError('seed leadership unavailable within original deadline')
+
+
+def recover_seed(root, report, original, failed, send, *, balance, wall=time.time):
     """Recover once, confirm the identical receipt, then pin the assigned follower.
 
     This can either observe the original commit or execute an absent command.
@@ -84,8 +103,9 @@ def recover_seed(root, report, original, failed, send, *, wall=time.time):
         budget = profile['timing']['request_timeout_ms'] + 1000
         headers = {k: original[k] for k in ('command_id', 'retry_until_ms')}
         for attempt in (1, 2):
+            probes = wait_for_seed_leader(cell, balance, original['retry_until_ms'], (3 - attempt) * budget, wall)
             began = int(wall()*1000)
-            ledger.append(dict(event='invoke', invocation=original, wall_ms=began))
+            ledger.append(dict(event='invoke', invocation=original, wall_ms=began, placement_probes=probes))
             sent = int(wall()*1000)
             require(began <= sent and sent + budget < headers['retry_until_ms'],
                     'seed retry cannot fit original deadline')

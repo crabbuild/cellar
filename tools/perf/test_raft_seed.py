@@ -6,10 +6,10 @@ import hashlib
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from raft_groups import profile_layout
-from raft_seed import audit_seeds, recover_seed
+from raft_seed import audit_seeds, recover_seed, wait_for_seed_leader
 from raft_workload import input_digest, model
 
 
@@ -32,18 +32,20 @@ class SeedRecovery(unittest.TestCase):
         self.receipt = dict(cell='Workload:0', incarnation='04'*16, group=group['group'],
                             group_incarnation=group['incarnation'], sequence=2, term=3, index=7,
                             state=state, changed=changed, durability='quorum', version_token='original')
+        self.balance = Mock(return_value=True)
         self.failed = (503, dict(ambiguous=True, error='Failed(Runtime(DeadlineExceeded))'))
         self.follower = dict(self.receipt, served_by=self.voter)
         self.send = Mock(side_effect=[(200, self.receipt), (200, dict(self.receipt, version_token='renewed')),
                                       (200, self.follower)])
 
     def recover(self, wall=lambda: 1):
-        return recover_seed(self.root, self.report, self.original, self.failed, self.send, wall=wall)
+        return recover_seed(self.root, self.report, self.original, self.failed, self.send, balance=self.balance, wall=wall)
 
     def test_exact_deadline_identity_confirmation_and_assigned_follower(self):
         result = self.recover()
         self.assertEqual(result, self.receipt)
         self.assertEqual(self.send.call_count, 3)
+        self.assertEqual(self.balance.call_count, 2)
         for call in self.send.call_args_list[:2]:
             self.assertEqual(call.args, (0, 'command', self.original['input'], self.headers))
         self.assertEqual(self.send.call_args.kwargs, dict(member=self.voter-1))
@@ -57,8 +59,28 @@ class SeedRecovery(unittest.TestCase):
 
     def test_journal_delay_cannot_renew_window(self):
         with self.assertRaisesRegex(ValueError, 'original deadline'):
+            self.recover(iter([1, 1, 1, 14]).__next__)
+        self.send.assert_not_called()
+
+    def test_leaderless_group_waits_without_spending_a_command_attempt(self):
+        self.balance.side_effect = [False, False, True, True]
+        with patch('raft_seed.time.sleep') as sleep:
+            self.recover()
+        self.assertEqual(sleep.call_count, 2)
+        self.assertEqual(self.send.call_count, 3)
+        self.assertEqual(self.balance.call_count, 4)
+
+    def test_probe_exhausts_original_deadline_before_receipt(self):
+        with self.assertRaisesRegex(ValueError, 'leadership unavailable'):
             self.recover(iter([1, 14]).__next__)
         self.send.assert_not_called()
+
+    def test_election_wait_has_a_monotonic_cap(self):
+        self.balance.return_value = False
+        with patch('raft_seed.time.monotonic', side_effect=[0, 0, 30]), patch('raft_seed.time.sleep'):
+            with self.assertRaisesRegex(ValueError, 'leadership unavailable'):
+                wait_for_seed_leader(0, self.balance, 300000, 12000, lambda: 1)
+        self.assertEqual(self.balance.call_count, 1)
 
     def test_definite_rejection_is_not_retried(self):
         self.failed[1]['ambiguous'] = False

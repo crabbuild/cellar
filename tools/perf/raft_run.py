@@ -786,12 +786,18 @@ def run(args, profile, build, docker, cpus, memory):
         print(f'Created {prefix} in {args.context}; waiting for actual group leadership.', flush=True)
         def balance(cell):
             try:
-                code, state = request(bases[layout.members(cell, node_count)[0]-1], f'/admin/{cell}', token)
-                if code != 200:
+                assigned = layout.members(cell, node_count)
+                primary = assigned[0]
+                code, state = request(bases[primary-1], f'/admin/{cell}', token)
+                if code != 200 or state['cell'] != cell or state['node'] != primary:
                     return False
-                if state['leader'] and state['leader'] != layout.members(cell, node_count)[0]:
-                    request(bases[state['leader']-1], f'/admin/{cell}', token, method='POST')
-                return state['ready'] and state['leader'] == layout.members(cell, node_count)[0]
+                leader = state['leader']
+                if type(leader) is not int or leader not in assigned:
+                    return False
+                if leader != primary:
+                    request(bases[leader-1], f'/admin/{cell}', token, method='POST')
+                    return False
+                return state['ready'] and state['role'] == 'Leader'
             except (OSError, ValueError):
                 return False
         if isolated:
@@ -926,7 +932,7 @@ def run(args, profile, build, docker, cpus, memory):
             try:
                 code, reply = send(cell, 'command', change, headers)
                 if getattr(args, 'reconcile_ambiguous', False) and seed_timeout(code, reply):
-                    reply = recover_seed(root, report, original, (code, reply), send)
+                    reply = recover_seed(root, report, original, (code, reply), send, balance=balance)
                     report.setdefault('recovered_seeds', []).append(cell)
                     code, recovered = 200, True
             except Exception:
