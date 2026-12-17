@@ -79,6 +79,8 @@ struct Group {
     park_write: Option<Request>,
     // Root persistence requests and the applied index each must see durable.
     root_waiters: Vec<(u64, Request)>,
+    // One lazy subscription per group, shared by its accepted proposals.
+    apply_progress: Option<tokio::sync::watch::Sender<ApplyProgress>>,
     // One status per current peer, retaining node-wide hint item/byte admission.
     snapshot_hints: BTreeMap<u64, (bool, Permit)>,
     inbound: Arc<Budget>,
@@ -216,6 +218,7 @@ impl Group {
 
     fn fail(&mut self, error: RuntimeError) {
         self.owner.revoke_execution();
+        self.apply_progress = None;
         self.failed = Some(error.clone());
         self.pending = Some(Err(error.clone()));
         self.settled = None;
@@ -366,6 +369,12 @@ impl Worker {
             self.ticking.remove(&history);
             self.park_deadlines.remove(&history);
         }
+        if let Some(tx) = &group.apply_progress {
+            match group.owner.apply_progress() {
+                Ok(next) if !tx.is_closed() => next.publish(tx),
+                _ => group.apply_progress = None,
+            }
+        }
         let usage = group.usage();
         self.ready = self.ready - group.usage.0 + usage.0;
         self.apply = self.apply - group.usage.1 + usage.1;
@@ -439,6 +448,7 @@ impl Worker {
                 completion: None,
                 park_write: None,
                 root_waiters: Vec::new(),
+                apply_progress: None,
                 snapshot_hints: BTreeMap::new(),
                 inbound: Budget::new(
                     (self.options.max_request_bytes / 4).max(self.options.max_message_bytes + 4096),
@@ -583,6 +593,19 @@ impl Worker {
                 }
                 Err(error) => reply(request, Err(error)),
             }
+            return;
+        }
+        if matches!(request.command, Command::WatchApply) {
+            // Subscribe and sample on the same owner turn. No apply can fall
+            // between the status check and registering a new waiter.
+            let result = group.owner.apply_progress().map(|current| {
+                let tx = group
+                    .apply_progress
+                    .get_or_insert_with(|| tokio::sync::watch::Sender::new(current));
+                current.publish(tx);
+                Response::ApplyProgress(tx.subscribe())
+            });
+            reply(request, result);
             return;
         }
         if matches!(request.command, Command::Status) {
@@ -848,6 +871,7 @@ impl Worker {
             return Err(error.clone());
         }
         group.retiring = true;
+        group.apply_progress = None;
         group.owner.revoke_execution();
         group.tick = false;
         group.wake_due = false;

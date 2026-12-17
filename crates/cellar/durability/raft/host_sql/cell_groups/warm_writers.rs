@@ -160,6 +160,10 @@ impl WarmWriterCache {
         &self.tracker
     }
 
+    pub(super) fn contains(&self, cell: &CellHistory) -> bool {
+        self.entries.contains_key(cell)
+    }
+
     pub(super) fn take(&mut self, cell: &CellHistory) -> Option<ParkedWriter> {
         let entry = self.entries.remove(cell)?;
         self.lru.remove(&(entry.seq, cell.clone()));

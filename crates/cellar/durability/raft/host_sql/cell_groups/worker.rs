@@ -184,6 +184,24 @@ struct Evicting {
 // speculative backlogs whose deadlines expire behind physical I/O.
 const MAX_SPECULATIVE_OPENINGS: usize = 16;
 
+// A full shared inventory can release several workspaces in one turn.
+// Keep a single cold successor behind a blocked opener. Warm hits need no
+// new workspace, but a stale hit can fall back to a cold open, so retain
+// the absolute bound. Authority, cell and byte admission still follow.
+fn opening_full(openings: usize, waiting: bool, warm: bool) -> bool {
+    openings >= MAX_SPECULATIVE_OPENINGS || (waiting && openings >= 2 && !warm)
+}
+
+#[test]
+fn contended_openings_allow_one_successor_and_bounded_warm_hits() {
+    assert!(!opening_full(1, true, false));
+    assert!(opening_full(2, true, false));
+    assert!(!opening_full(2, true, true));
+    assert!(!opening_full(MAX_SPECULATIVE_OPENINGS - 1, false, false));
+    assert!(opening_full(MAX_SPECULATIVE_OPENINGS, false, true));
+    assert!(opening_full(MAX_SPECULATIVE_OPENINGS, true, true));
+}
+
 pub(in crate::raft::host_sql) struct Cells {
     opening: VecDeque<opening::Opening>,
     detached: Arc<tokio::sync::Semaphore>,
@@ -214,7 +232,7 @@ impl Cells {
         Self {
             opening: VecDeque::new(),
             detached: Arc::new(tokio::sync::Semaphore::new(MAX_CAPTURED_WITHOUT_WORKSPACE)),
-            workspace_lane: Arc::new(tokio::sync::Semaphore::new(16)),
+            workspace_lane: Arc::new(tokio::sync::Semaphore::new(MAX_SPECULATIVE_OPENINGS)),
             pending: BTreeMap::new(),
             suspended: VecDeque::new(),
             preparing: VecDeque::new(),
@@ -360,11 +378,13 @@ impl Cells {
                         if stage.incremental
                             && (stage.mode.expired(now)
                                 || (matches!(&stage.options, CellSqlOptions::Extents(_))
-                                    && (self.opening.len() >= MAX_SPECULATIVE_OPENINGS
-                                        || self
-                                            .opening
+                                    && opening_full(
+                                        self.opening.len(),
+                                        self.opening
                                             .iter()
-                                            .any(opening::Opening::waiting_for_capacity)))) =>
+                                            .any(opening::Opening::waiting_for_capacity),
+                                        self.warm_writers.contains(&cell),
+                                    ))) =>
                     {
                         performance.increment(
                             if stage.mode.expired(now) {
