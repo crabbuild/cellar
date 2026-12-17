@@ -149,3 +149,67 @@ fn failed_lookahead_cannot_be_overwritten_by_directory_completion() {
     assert!(matches!(second.settle(), Err(StoreError::Quarantined)));
     assert!(store.inner.state().unwrap().quarantined);
 }
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn later_files_can_overlap_the_last_current_file_without_sharing_its_proof() {
+    let (_dir, store, first, second) = two_generations();
+    {
+        // Force a real first file even on platforms with inline writeback.
+        let mut turn = store.inner.settling.lock().unwrap();
+        let Turn::Files { files, .. } = &mut *turn else {
+            panic!("missing files")
+        };
+        let [OwedFile::Object(id, file)] = files.as_mut_slice() else {
+            panic!("expected one extent")
+        };
+        if file.is_none() {
+            let path = store.inner.directory.join(object_name(*id));
+            *file = Some(store.inner.filesystem.open_read_write(&path).unwrap());
+        }
+    }
+    let (entered, started) = channel();
+    let (claimed, syncing) = channel();
+    let (release, blocked) = channel();
+    std::thread::scope(|scope| {
+        let current = first.clone();
+        let earlier = scope.spawn(move || {
+            current
+                .settle_observed(|event| {
+                    if event == ExtentSync::File {
+                        entered.send(()).unwrap();
+                        syncing.recv_timeout(LIMIT).unwrap();
+                    }
+                })
+                .unwrap();
+        });
+        started.recv_timeout(LIMIT).unwrap();
+        assert!(first.would_wait());
+        assert!(!second.would_wait());
+        let later = second.clone();
+        let helper = scope.spawn(move || {
+            let mut events = vec![];
+            later
+                .settle_observed(|event| {
+                    events.push(event);
+                    if event == ExtentSync::File {
+                        claimed.send(()).unwrap();
+                        blocked.recv_timeout(LIMIT).unwrap();
+                    }
+                })
+                .unwrap();
+            events
+        });
+        earlier.join().unwrap();
+        assert!(first.settled());
+        assert!(!second.settled());
+        release.send(()).unwrap();
+        use ExtentSync::*;
+        assert_eq!(
+            helper.join().unwrap(),
+            [File, Complete, Directory, Complete]
+        );
+    });
+    assert!(second.settled());
+    assert!(store.inner.state().unwrap().owed.is_empty());
+}
