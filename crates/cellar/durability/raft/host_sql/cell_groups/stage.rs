@@ -5,10 +5,6 @@
 use super::*;
 use crate::raft::execution::{CellStageCapture, ReceiptSettlementCapture};
 
-// Bound immutable work per worker even when disposable scratch is free.
-// Shared admission still charges the cell, command and pending proposal.
-const MAX_CAPTURED_WITHOUT_WORKSPACE: usize = 3;
-
 impl Cells {
     pub(super) fn capture_stage(
         &mut self,
@@ -44,8 +40,7 @@ impl Cells {
                     commits: None,
                     class, ..
                 } if !class.is_cell_rpc(&attempt.request.operation)
-            )
-            && self.pending.len() + self.preparing.len() < MAX_CAPTURED_WITHOUT_WORKSPACE;
+            );
         let captured = match callback {
             Callback::Verification(callback) => {
                 executor.capture(attempt, mode.allows_new(), callback)
@@ -90,6 +85,7 @@ impl Cells {
             }
         };
         let mut retention = StageRetention {
+            captured: None,
             lease,
             bytes,
             max_result,
@@ -113,10 +109,24 @@ impl Cells {
                     let release =
                         disposable && !(self.warm_writers.enabled() && executor.may_park_warm());
                     let cleanup = if release {
-                        executor.release_captured_workspace(&mut input).map(|work| {
-                            let timer = self
-                                .performance
-                                .timer(crate::raft::performance::Operation::SqlCapturedCleanup);
+                        use crate::raft::performance::Operation;
+                        let (slot, cleanup) = try_detach(&self.detached, || {
+                            executor.release_captured_workspace(&mut input)
+                        })
+                        .unzip();
+                        if slot.is_some() || matches!(options, CellSqlOptions::Extents(_)) {
+                            let operation = if slot.is_some() {
+                                Operation::SqlCapturedDetached
+                            } else {
+                                Operation::SqlCapturedRetention
+                            };
+                            retention.captured = Some(CapturedWorkspace {
+                                _slot: slot,
+                                elapsed: self.performance.timer(operation),
+                            });
+                        }
+                        cleanup.map(|work| {
+                            let timer = self.performance.timer(Operation::SqlCapturedCleanup);
                             (
                                 super::cleanup_task::CleanupTask::observed(
                                     work,
@@ -164,4 +174,30 @@ impl Cells {
         let _ = reply.send(result);
         success
     }
+}
+
+// Reserve before touching SQLite. If custody cannot be transferred, the
+// command retains scratch and the next eligible capture can use the slot.
+fn try_detach<T>(
+    slots: &Arc<tokio::sync::Semaphore>,
+    release: impl FnOnce() -> Option<T>,
+) -> Option<(tokio::sync::OwnedSemaphorePermit, T)> {
+    let slot = slots.clone().try_acquire_owned().ok()?;
+    Some((slot, release()?))
+}
+
+#[test]
+fn retained_captures_do_not_block_reuse_of_a_settled_slot() {
+    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CAPTURED_WITHOUT_WORKSPACE));
+    let mut pending: Vec<_> = (0..MAX_CAPTURED_WITHOUT_WORKSPACE)
+        .map(|i| try_detach(&slots, || Some(i)).unwrap())
+        .collect();
+    let retained = try_detach::<usize>(&slots, || panic!("no capacity to detach"));
+    assert!(retained.is_none());
+    drop(pending.pop());
+    assert!(try_detach::<usize>(&slots, || None).is_none());
+    let replacement = try_detach(&slots, || Some(42)).unwrap();
+    assert_eq!(slots.available_permits(), 0);
+    drop((pending, retained, replacement));
+    assert_eq!(slots.available_permits(), MAX_CAPTURED_WITHOUT_WORKSPACE);
 }

@@ -219,7 +219,8 @@ CLEANUP_OPERATIONS = WORKSPACE_OPERATIONS + ('sql_cleanup_queue', 'sql_cleanup_p
 PHYSICAL_CLEANUP_OPERATIONS = CLEANUP_OPERATIONS + ('sql_cleanup_preview_retire', 'sql_cleanup_log_release', 'sql_cleanup_remove', 'sql_cleanup_sync_wait', 'sql_cleanup_sync')
 ROOT_SYNC_OPERATIONS = PHYSICAL_CLEANUP_OPERATIONS + ('cell_root_image_sync', 'cell_root_page_sync')
 BARRIER_OPERATIONS = ROOT_SYNC_OPERATIONS + ('cell_root_image_file_sync', 'cell_root_image_directory_sync')
-OPERATIONS = BARRIER_OPERATIONS + ('cell_read_authority', 'sql_query_open', 'sql_captured_cleanup')
+PINNED_OPERATIONS = BARRIER_OPERATIONS + ('cell_read_authority', 'sql_query_open', 'sql_captured_cleanup')
+OPERATIONS = PINNED_OPERATIONS + ('sql_captured_retention', 'sql_captured_detached')
 REQUEST_COUNTERS = ROOT_SETTLE_COUNTERS + (
     'object_head_requests', 'object_not_found', 'object_precondition_failures', 'object_list_entries',
 )
@@ -303,6 +304,7 @@ SCHEMAS = ((LEGACY_OPERATIONS, LEGACY_COUNTERS, LEGACY_BOUNDS),
            (PHYSICAL_CLEANUP_OPERATIONS, COUNTERS, BOUNDS),
            (ROOT_SYNC_OPERATIONS, COUNTERS, BOUNDS),
            (BARRIER_OPERATIONS, COUNTERS, BOUNDS),
+           (PINNED_OPERATIONS, COUNTERS, BOUNDS),
            (OPERATIONS, COUNTERS, BOUNDS))
 FIELDS = ('started', 'succeeded', 'failed', 'abandoned', 'timing_unavailable', 'count', 'sum_us')
 

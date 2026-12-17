@@ -7,7 +7,7 @@ import re
 import unittest
 from raft_metrics import (
     APPLY_PHASE_OPERATIONS, WORKSPACE_OPERATIONS, OBJECT_COUNTERS, PREPARATION_OPERATIONS, OBJECT_OPERATIONS, BOUNDS, CHECKPOINT_COUNTERS, CHECKPOINT_OPERATIONS, COMMAND_OPERATIONS,
-    COUNTERS, FIELDS, FIRST_GROUP_OPERATIONS, OPERATIONS, RETAINED_COUNTERS, ROOT_SETTLE_COUNTERS,
+    COUNTERS, FIELDS, FIRST_GROUP_OPERATIONS, OPERATIONS, PINNED_OPERATIONS, RETAINED_COUNTERS, ROOT_SETTLE_COUNTERS,
     ROOT_SETTLE_OPERATIONS, SETTLEMENT_COUNTERS,
     SETTLEMENT_OPERATIONS, delta, node_samples, periodic, phases, samples, snapshot, window_delta,
 )
@@ -275,6 +275,16 @@ class ReclamationVocabulary(unittest.TestCase):
             self.assertIn(op, snapshot(observation())['operations'])
             with self.assertRaisesRegex(ValueError, 'vocabulary differs'):
                 snapshot(observation(operations=tuple(x for x in OPERATIONS if x != op)))
+
+    def test_captured_retention_has_its_own_window(self):
+        old = observation(operations=PINNED_OPERATIONS)
+        self.assertNotIn('sql_captured_retention', snapshot(old)['operations'])
+        for op in ('sql_captured_retention', 'sql_captured_detached'):
+            self.assertIn(op, snapshot(observation())['operations'])
+            with self.assertRaisesRegex(ValueError, 'vocabulary differs'):
+                snapshot(observation(operations=tuple(x for x in OPERATIONS if x != op)))
+        with self.assertRaisesRegex(ValueError, 'vocabulary changed'):
+            delta(old, observation(stamp=2))
 
     def test_prior_workspace_window_cannot_mix_cleanup_timings(self):
         old = observation(operations=WORKSPACE_OPERATIONS)

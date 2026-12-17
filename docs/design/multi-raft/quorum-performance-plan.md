@@ -1138,6 +1138,85 @@ The next target is shorter settlement under contention. At 500/s,
 and mean settlement was 623 ms. Isolate the cost of image barriers
 and measure per-worker time retaining scratch before expanding admission.
 
+### SQL workspace and image settlement sweep on 2026-12-16
+
+**Candidate `193c99642`.** Each SQL worker now charges its three
+early-release slots only to producers that actually release scratch.
+The permit follows preparation through pending settlement. Commands that
+keep scratch still consume physical workspace capacity. Timers
+`sql_captured_detached` and `sql_captured_retention` measure capture
+through resolution for each path, with physical cleanup timed separately.
+Both timers are required together in new measurement windows.
+
+During an image directory sync, up to three other existing helpers
+can start syncing files from later registrations. The earlier directory
+sync covers only its original generation. The next turn inherits the
+claimed prefix and outstanding sync count and still owes its own directory
+sync. Four owners remain the limit. An independent manifest page sync
+can run first if the current image generation would block the caller.
+The hint confers no authority. Engine selection still requires both proofs.
+
+**Experimental history.** At 100 offers/s, `0f5025e64` overlapped
+generations and changed SQL accounting. The server rejected 1,695
+commands, mean settlement was 422 ms and two commands missed the
+five-second deadline. Deferring contended idle root flushes for up
+to a second at `630af8d65` reduced root settlements per command from
+2.89 to 2.00 and 1.92 across two fresh trials. Mean settlement rose
+to 525 and 488 ms, with four and two ambiguous commands. All eight
+ambiguous commands across these three trials had matching receipts and
+follower reads. The trials failed. We reverted the idle delay before
+testing page ordering.
+
+**Final candidate.** Three colocated Colima voters, two CPUs and 4 GiB
+per voter, RF3, 50 groups of 20 cells, two SQL workers and four single-slot
+workspaces per voter. The balanced open-loop mix offered equal numbers
+of reads and commands for 30 seconds of warmup and 120 seconds of
+measurement. Raft, SQL and object storage used separate guest disks.
+Only disposable workspace scratch used tmpfs. All load windows used
+`--reuse-load-http`. The earlier 100 and 250/s windows used fresh
+connections. The previous 500/s diagnostic used the same pooling mode.
+Concurrent host builds and swapping affected the higher rates. These
+single-order observations cannot establish a repeatable speedup.
+
+| Offered/s | In-window reads/s | In-window commands/s | Command p99 ms | Mean settle ms | Overloads | Opening full | Generator skips |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | 49.78 | 37.38 | 2,304 | 378 | 1,492 | 1,311 | 0 |
+| 250 | 124.66 | 35.65 | 2,561 | 576 | 10,656 | 10,232 | 79 |
+| 500 diagnostic, failed | 232.62 | 33.08 | 2,610 | 656 | 24,176 | 23,520 | 3,898 |
+
+Rates exclude late completions. At 100/s overloads fell 20.5% from
+1,876, while command p99 rose 14.7% from 2,009 ms, outside the 10%
+regression limit. At 250/s the mean settlement increased from 495 ms.
+All four workspaces were occupied in 40/111, 93/111 and 89/99 voter
+samples respectively. At 250/s the retained path averaged 702 ms and
+the detached path 650 ms. The detached cleanup itself averaged 0.52 ms.
+At 500/s command throughput improved from 29.18/s and command p99 fell
+from 3,071 ms. Mean settlement increased from 623 ms and full opening
+queues accounted for 97% of server rejections.
+
+**Verification and stop.** The 100 and 250/s steps had no ambiguous
+commands. Both matched the reference model and covered all 1,000 cells
+in the archive in 20.83 and 34.27 seconds. All 3,000 pinned reads per
+step passed with maxima of 12.55 and 14.68 ms. Neither step met the
+traffic objectives.
+
+The first 500/s setup stopped on a runtime deadline seeding cell 876.
+All three voters reported applied and archived index 38. These indices
+cannot prove the original receipt. Retain that unresolved ledger and
+do not replay the seed. An independent fresh diagnostic completed the
+load with zero ambiguous commands. Separate checks matched the model,
+archive coverage in 34.22 seconds and 3,000 pinned reads with 35.56 ms
+maximum. The official run failed the assigned-follower check. During
+warmup, cells 756 and 963 served reads on voter 2 instead of voter 1.
+All 27,923 successful measurement reads used their assigned follower.
+The runner sends workload reads to the assigned endpoint with default
+SDK routing. Only pinned checks explicitly set the member plan.
+
+Keep the routing assertion. Trace fallback attempts and repeat on a
+quiet host. Investigate the remaining image and page sync stalls before
+changing producer limits. The 750 and 1,020/s steps, 30-minute run
+and Raft batching remain on hold.
+
 ### P0 deliverables before independent-host qualification
 
 1. **Benchmark driver.** Reuse the [reference application](../../../tools/perf/raft_workload.rs)
