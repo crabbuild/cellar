@@ -3,8 +3,10 @@
 //! Native per-cell containers on a real Docker Engine under one OCI runtime.
 //! A finite external campaign: run it on a disposable Linux host through
 //! `.github/workflows/container-runtime.yml`, once per runtime. It creates
-//! containers, bridges and host fence rules, records every check in a JSON
-//! report, and fails when any check fails.
+//! containers, bridges and host fence rules and records every check in a JSON
+//! report. `CELLAR_RUNTIME_QUALIFY_KNOWN` lists checks where the runtime is
+//! known to differ from runc: the campaign fails when any other check fails,
+//! or when a listed check passes.
 #![allow(clippy::disallowed_methods)] // Finite external campaign owns and joins all work.
 
 #[path = "support/html.rs"]
@@ -24,7 +26,7 @@ use cellar::{
 };
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -37,6 +39,8 @@ const HOST_BYTES: &[u8] = b"cellar-in\x00\xff*";
 const HOST_BYTES_2: &[u8] = b"cellar-in-2\x00\xfe*";
 const JOB_TEXT: &str = "cellar-out";
 const OUTPUT_LIMIT: usize = 1 << 20;
+/// Terminal commands that read their size first, run one after another.
+const TERMINAL_SAMPLES: usize = 20;
 const INSTANCE_TYPE: &str = "compute-2";
 const MEMORY_LIMIT: u64 = 4 * 1024 * 1024 * 1024;
 const PROCESS_LIMIT: u64 = 1024;
@@ -117,6 +121,8 @@ struct Config {
     image: String,
     fence: String,
     report: PathBuf,
+    /// Checks where this runtime is known to differ from runc.
+    known: BTreeSet<String>,
 }
 
 impl Config {
@@ -136,6 +142,13 @@ impl Config {
             image: key("CELLAR_RUNTIME_QUALIFY_IMAGE")?,
             fence: key("CELLAR_RUNTIME_QUALIFY_FENCE")?,
             report: var("CELLAR_RUNTIME_QUALIFY_REPORT")?.into(),
+            known: std::env::var("CELLAR_RUNTIME_QUALIFY_KNOWN")
+                .unwrap_or_default()
+                .split(',')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .collect(),
         })
     }
 
@@ -162,19 +175,26 @@ fn native_containers_hold_under_the_selected_runtime() -> Result<()> {
     if let Some(error) = report["error"].as_str() {
         bail!("campaign stopped under {}: {error}", config.runtime);
     }
-    let failed: Vec<&str> = report["checks"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|check| check["passed"] != true)
-        .filter_map(|check| check["name"].as_str())
-        .collect();
+    let checks = report["checks"].as_array().cloned().unwrap_or_default();
+    let mut unexpected = Vec::new();
+    for check in &checks {
+        let name = check["name"].as_str().unwrap_or_default();
+        match (check["passed"] == true, config.known.contains(name)) {
+            (false, false) => unexpected.push(format!("{name} failed")),
+            (true, true) => unexpected.push(format!("{name} passed but is listed as known")),
+            _ => {}
+        }
+    }
+    for name in &config.known {
+        if !checks.iter().any(|check| check["name"] == name.as_str()) {
+            unexpected.push(format!("{name} is listed as known but did not run"));
+        }
+    }
     ensure!(
-        failed.is_empty(),
-        "{} check(s) failed under {}: {}",
-        failed.len(),
+        unexpected.is_empty(),
+        "under {}: {}",
         config.runtime,
-        failed.join(", ")
+        unexpected.join("; ")
     );
     Ok(())
 }
@@ -200,6 +220,7 @@ async fn qualify(config: &Config) -> Value {
         "image_key": config.image,
         "facts": report.facts,
         "checks": report.checks,
+        "known_differences": config.known,
         "error": outcome.err().map(|error| format!("{error:#}")),
     })
 }
@@ -645,6 +666,23 @@ async fn exercise(config: &Config, host: &RuntimeManager, report: &mut Report) -
             report.failed("terminal_resize", error);
         }
     }
+    // A command that reads its size as its first action races the size Cellar
+    // sends after the start; count what it saw.
+    report.facts.insert(
+        "terminal_first_read".into(),
+        match call(host, MAIN, "/terminal-first", &[]).await {
+            Ok(outputs) => {
+                let mut seen = serde_json::Map::new();
+                for output in outputs.as_array().into_iter().flatten() {
+                    let key = output.as_str().unwrap_or_default().trim().to_owned();
+                    let count = seen.get(&key).and_then(Value::as_u64).unwrap_or(0);
+                    seen.insert(key, json!(count + 1));
+                }
+                json!({"requested": "24 80", "seen": seen})
+            }
+            Err(error) => json!({"error": format!("{error:#}")}),
+        },
+    );
 
     let privileges = "grep -E '^(CapEff|CapBnd|NoNewPrivs|Seccomp):' /proc/self/status; \
         id -u; if [ -e /var/run/docker.sock ] || [ -e /run/docker.sock ]; \
@@ -1019,6 +1057,24 @@ async fn route(context: &Context, path: &str, query: &HashMap<String, String>) -
             process.write(context, b"stty size\nexit\n").await?;
             let output = process.output(context, OUTPUT_LIMIT).await?;
             json!({"code": output.exit_code, "stdout": String::from_utf8_lossy(&output.stdout)})
+        }
+        "/terminal-first" => {
+            let mut outputs = Vec::new();
+            for _ in 0..TERMINAL_SAMPLES {
+                let output = container
+                    .exec_output(
+                        context,
+                        ExecOptions {
+                            cmd: vec!["stty".into(), "size".into()],
+                            pty: Some(TerminalSize::new(80, 24)?),
+                            ..Default::default()
+                        },
+                        OUTPUT_LIMIT,
+                    )
+                    .await?;
+                outputs.push(String::from_utf8_lossy(&output.stdout).into_owned());
+            }
+            json!(outputs)
         }
         "/write" => {
             let path = FilePath::new(param(query, "path")?)?;

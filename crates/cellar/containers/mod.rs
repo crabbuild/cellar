@@ -236,6 +236,12 @@ const ICC_OPTION: &str = "com.docker.network.bridge.enable_icc";
 // neither the isolation rules nor the memory limit depend on foreign tables.
 const FENCE_MEMORY_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Runtimes that run the fence on the host kernel's network stack. Under a
+/// sandboxing runtime such as gVisor's runsc, nft cannot reach the host's
+/// netlink, so the fence would fail.
+const FENCE_NATIVE_RUNTIMES: &[&str] = &["runc", "crun"];
+const FENCE_RUNTIME: &str = "runc";
+
 /// How a cell stop treats its container.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Release {
@@ -1207,6 +1213,21 @@ impl ContainerEngine {
         Ok(names)
     }
 
+    /// The fence programs the host's nftables, so it keeps the engine's default
+    /// runtime only when that runtime is native, or when the engine names
+    /// none; a host whose default is a sandbox such as runsc runs it under runc.
+    async fn fence_runtime(&self) -> anyhow::Result<Option<&'static str>> {
+        let info = self
+            .docker
+            .expect("GET", "/info", None, "inspect the engine's runtimes")
+            .await?
+            .json()?;
+        Ok(match info.get("DefaultRuntime").and_then(Value::as_str) {
+            Some(runtime) if !FENCE_NATIVE_RUNTIMES.contains(&runtime) => Some(FENCE_RUNTIME),
+            _ => None,
+        })
+    }
+
     /// Install the fence on the node's bridges, once per process. Every
     /// container start waits on this and fails when it fails: a node that
     /// cannot fence its bridges runs no container, because an unfenced
@@ -1234,7 +1255,7 @@ impl ContainerEngine {
         self.ensure_image(&image).await?;
         self.networks().await?;
         let rules = self.names.fence_rules();
-        let body = json!({
+        let mut body = json!({
             "Image": image,
             "Env": [format!("CELLAR_NFT={rules}")],
             "Cmd": ["sh", "-c", "printf '%s' \"$CELLAR_NFT\" | nft -f -"],
@@ -1242,6 +1263,9 @@ impl ContainerEngine {
             "HostConfig": { "NetworkMode": "host", "CapAdd": ["NET_ADMIN"],
                 "NanoCpus": 62500000u64, "Memory": FENCE_MEMORY_BYTES, "MemorySwap": FENCE_MEMORY_BYTES },
         });
+        if let Some(runtime) = self.fence_runtime().await? {
+            body["HostConfig"]["Runtime"] = json!(runtime);
+        }
         let created = self
             .docker
             .expect(
@@ -2324,6 +2348,33 @@ impl ContainerEngine {
             .await
     }
 
+    /// Size a started terminal again: gVisor's runsc ignores ConsoleSize and
+    /// leaves a new terminal at 0x0 until its first resize. The command is
+    /// already running, so a refusal cannot fail the exec, and a command that
+    /// has already exited leaves no terminal to size.
+    async fn size_terminal(&self, exec_id: &str, size: TerminalSize) {
+        let path = format!("/exec/{exec_id}/resize?h={}&w={}", size.rows(), size.cols());
+        match self.docker.call("POST", &path, None).await {
+            Ok(reply) if reply.status.is_success() => {}
+            Ok(reply) if matches!(reply.status.as_u16(), 404 | 409) => tracing::debug!(
+                exec = exec_id,
+                error = %reply.message(),
+                "the exec ended before its terminal was sized"
+            ),
+            Ok(reply) => tracing::warn!(
+                exec = exec_id,
+                status = reply.status.as_u16(),
+                error = %reply.message(),
+                "the engine refused a new exec terminal's size"
+            ),
+            Err(error) => tracing::warn!(
+                exec = exec_id,
+                error = %format!("{error:#}"),
+                "size a new exec terminal"
+            ),
+        }
+    }
+
     pub async fn exec(
         &self,
         cell: &Arc<CellContainer>,
@@ -2389,6 +2440,9 @@ impl ContainerEngine {
         }
         let exec_id = self.create_exec(&container, body).await?;
         let stream = self.start_exec(&exec_id, params.pty).await?;
+        if let Some(size) = params.pty {
+            self.size_terminal(&exec_id, size).await;
+        }
         let (mut read, write) = tokio::io::split(stream);
         let identity = if tracked {
             Some(if params.pty.is_some() {

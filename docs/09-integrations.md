@@ -242,8 +242,23 @@ Native container control requires a running Linux Docker or Docker-compatible Po
 engine with a reachable Unix socket. At the CLI boundary, use `DOCKER_HOST` with
 `unix://...` for a non-default socket. Application-owned hosts can pass
 `NodeServices::containers` / `EngineOptions` explicitly. Cellar installs its
-network fence before starting managed containers. Container declarations can
-select an OCI `runtime` such as `runsc`; the daemon must have it configured.
+network fence before starting managed containers. The fence programs the host's
+nftables, so it runs under `runc` when the engine's default runtime is neither
+`runc` nor `crun`. Container declarations can select an OCI `runtime` such as
+`runsc`; the daemon must have it configured.
+
+Under gVisor's `runsc`, Cellar sets a terminal's size again just after the
+command starts, because gVisor ignores the size requested at creation. A
+command that reads its size as its very first action can still see 0×0. Under
+any gVisor file setting, `/tmp` is a private tmpfs that Cellar's file calls do
+not reach, and a command that exhausts the container's memory ends the whole
+container. With gVisor's default root overlay, files the command writes stay
+inside the sandbox, and it keeps reading the old content of a file the host
+replaces; a runtime installed with `--file-access=shared --overlay2=none`
+shares both directions. gVisor's own host threads count against the process
+limit, and a refused fork reports `ENOMEM`. The
+[runtime qualification](../.github/workflows/container-runtime.yml) checks
+these differences on a disposable Linux runner.
 
 Linux hosts reach container ports through their bridge addresses. On macOS,
 the default profile uses published ports; declare them with image `EXPOSE`

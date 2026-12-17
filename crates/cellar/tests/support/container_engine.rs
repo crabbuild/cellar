@@ -27,6 +27,8 @@ mod files;
 #[derive(Default)]
 pub struct Engine {
     pub api_minor: AtomicUsize,
+    /// The runtime `/info` reports as the daemon default; `runc` when unset.
+    pub default_runtime: Mutex<Option<String>>,
     pub(super) files: files::Files,
     pub startup_gate: Mutex<Option<watch::Receiver<bool>>>,
     pub start_entered: AtomicBool,
@@ -184,6 +186,9 @@ impl Engine {
         let value = if path == "/version" {
             let minor = self.api_minor.load(Ordering::SeqCst);
             json!({"ApiVersion":format!("1.{}", if minor == 0 { 43 } else { minor })})
+        } else if path == "/info" {
+            let runtime = self.default_runtime.lock().unwrap().clone();
+            json!({"DefaultRuntime":runtime.as_deref().unwrap_or("runc")})
         } else if path == "/containers/json" {
             let filters = url::form_urlencoded::parse(query.as_bytes())
                 .find(|(key, _)| key == "filters")
