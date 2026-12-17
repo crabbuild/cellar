@@ -1217,6 +1217,84 @@ quiet host. Investigate the remaining image and page sync stalls before
 changing producer limits. The 750 and 1,020/s steps, 30-minute run
 and Raft batching remain on hold.
 
+### Follower routing and settlement sweep on 2026-12-17
+
+The previous run sent reads to the assigned HTTP endpoint, but automatic
+routing could execute them elsewhere. The local reference driver now
+selects that voter explicitly for non-linearizable reads, with one attempt
+within the existing five-second request budget. The separate pinned
+replica audit retains its 250 ms attempt. Linearizable reads keep their
+normal routing.
+
+An accepted proposal now subscribes to its group's term, leader and applied
+index. Unrelated controller events no longer enqueue repeated status
+requests. The subscription only schedules reconciliation. Acknowledgement
+still requires the original authority and receipt checks. During capacity
+contention a worker allows one additional cold opener behind a blocked
+opener. Warm hits can bypass that restriction within the existing limit
+of 16 speculative openings. Explicit workspace-limit experiments disable
+the separate 512-entry cache and check the live budget.
+
+**Setup recovery.** Only short, balanced, healthy Quorum diagnostics using
+`--reconcile-ambiguous` can resolve an ambiguous initialization deadline
+before load. The [seed journal](../../../tools/perf/raft_seed.py) retains
+the failure and both attempts under the original command ID, input and
+expiry. Require matching receipts and an assigned-voter read with the
+first token before advancing. The offline analyzer cross-checks each
+declared resolution against the main ledger. A retry may execute an absent
+command. Warmup and measurement ambiguity still fail the run.
+
+**Results.** Three Colima voters each had two vCPUs, 4 GiB, two SQL
+workers and four single-slot workspaces. RF3 covered 1,000 cells across
+50 groups. The 50/50 open-loop schedule used pooled HTTP connections,
+500 ms seed pacing, 30 s warmup and 120 s measurement. The separate
+guest disks shared one physical device. Only scratch used tmpfs.
+Concurrent host compilation and swapping varied between runs. These
+single-order measurements include upstream changes and a routing change.
+They do not establish a repeatable speedup.
+
+| Offered/s | In-window reads/s | In-window commands/s | Read p99 ms | Command p99 ms | Mean settle ms | Overloads | Opening full | Generator skips | Final placement |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 100 | 50.00 | 41.18 | 363 | 1,886 | 366 | 1,041 | 997 | 0 | Passed |
+| 250 | 124.95 | 42.97 | 439 | 2,340 | 500 | 9,802 | 9,424 | 2 | Passed |
+| 500 | 227.98 | 39.90 | 652 | 2,744 | 545 | 23,122 | 23,545 | 4,686 | Failed |
+| 500 after seed guard | 222.43 | 39.69 | 612 | 2,901 | 545 | 22,430 | 21,718 | 6,025 | Failed |
+
+Rates and percentiles exclude late completions. Opening counters count
+internal attempts and can exceed client refusals. At 100 and 250/s
+overloads fell 30.2% and 8.0% from the preceding sweep. The extra waiting
+has a cost. Mean private opening rose from 34 to 63 ms and 109 to 184 ms
+respectively. All four workspaces were occupied in 35/114, 88/114,
+106/111 and 97/108 voter samples. Peak voter memory was 557 MiB or less
+in each run. Mean SQL queue time stayed below 1 ms. At the final 500/s
+step, image and page sync averaged 445 and 383 ms. These stages overlap.
+
+**Failures and verification.** A separate first 100/s warmup stopped with
+21 ambiguous commands during host compilation. Recovery confirmed one
+receipt and hit `NotLeader` on the next identity. Keep this failed ledger
+separate. The fresh 250/s run recovered a seed deadline on cell 36 with
+matching term 3, index 24, sequence 2 receipts and confirmation by voter 1.
+Between the two 500/s windows, a fresh setup failed on cell 737. All three
+voters reported no leader in term 4 and the recovery request returned
+`NotLeader`. That ledger remains unresolved. The last build now checks
+startup placement before each recovery request with a 30 s polling budget
+and the original expiry. The last run needed no seed retries, so only
+focused tests exercised the new election wait.
+
+All four measured windows had zero ambiguous commands and zero wrong-voter
+reads, including their warmups. Independent checks matched the reference
+model, all 3,000 pinned reads per run and archive coverage for every cell
+in 22.08, 18.74, 23.53 and 21.01 seconds. In both 500/s runs, all three
+voters agreed on a leader change from node 1 to node 3 for one group of
+20 cells. Group 24 changed from term 3 to 4 during warmup. Group 27
+changed from term 2 to 3 during measurement on the last build. The final
+placement assertion correctly failed both runs.
+
+No step met the traffic objectives. Capture heartbeat delays and Raft
+persistence stalls around elections, then reduce workspace retention
+before repeating 500/s. Keep 750/s, 1,020/s, the sustained run and Raft
+batching on hold.
+
 ### P0 deliverables before independent-host qualification
 
 1. **Benchmark driver.** Reuse the [reference application](../../../tools/perf/raft_workload.rs)
