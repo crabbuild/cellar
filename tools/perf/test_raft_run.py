@@ -15,11 +15,32 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from raft_run import (LoadHTTP, request, audit_replicas, check_replica, drain_archive, verify_workspace_settings, capacity, check_capacity, main, matched_comparison, parse_manifest, quorum_options, read_json, reference_read_headers,
+from raft_run import (LoadHTTP, request, audit_replicas, check_replica, drain_archive, verify_workspace_settings, capacity, check_capacity, main, matched_comparison, parse_manifest, quorum_options, read_json, reference_read_headers, voter_read_headers,
                       summarize_ledger, validate_profile, verify_image)
 from raft_groups import Layout, group_members, profile_layout
 from raft_topology import verify_traffic
 from raft_workload import BatchedLedger, Ledger, WorkloadViolation, input_digest, model, run_load
+
+
+class VoterRouting(unittest.TestCase):
+    def test_load_pins_assigned_member_without_changing_linearizable_or_audit_budgets(self):
+        for consistency in ('at-least', 'stale'):
+            headers = voter_read_headers(consistency, 'v3', 2)
+            self.assertEqual(headers, {**reference_read_headers(consistency, 'v3'),
+                                       'x-query-members': '2', 'x-query-attempt-ms': '5000'})
+        self.assertEqual(voter_read_headers('linearizable', None, 3), {'x-read-consistency': 'linearizable'})
+        self.assertEqual(voter_read_headers('at-least', 'v4', 1, audit=True),
+                         {'x-read-consistency': 'at-least', 'x-min-version': 'v4', 'x-query-members': '1'})
+
+    def test_cold_workspace_budget_cannot_silently_enable_a_writer_pool(self):
+        report = dict(workspace_slots=1, reuse_cell_writers=False, warm_writers=0)
+        resource = dict(report)
+        rows = [{'sample': {'resources': resource}}]
+        verify_workspace_settings(rows, report)
+        for value in (None, False, 512):
+            resource['warm_writers'] = value
+            with self.assertRaisesRegex(ValueError, 'warm writer'):
+                verify_workspace_settings(rows, report)
 
 
 class LoadConnections(unittest.TestCase):

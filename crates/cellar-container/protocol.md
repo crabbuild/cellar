@@ -31,9 +31,16 @@ default slot. The provider cannot interpret a guest selector as new configuratio
 | `container.bindings` | `{}` only; no selector | Array of `{name,capabilities}` for configured slots; no provider effects |
 | `container.reconcile` | `{}` only | `{state,generation}`; lifecycle evidence and nullable decimal generation |
 | `container.running` / `.monitor` / `.destroy` | `{}` | Boolean / integer exit code / `null` |
-| `container.start` | `{options:{entrypoint?,env?,enable_internet?,labels?}}` | Run token |
+| `container.start` | `{options:{entrypoint?,env?,enable_internet?,labels?,snapshot?}}` | Run token |
+| `container.snapshot` | `{name?}`; name is 1–64 bytes of `[A-Za-z0-9._-]` | `{id,size,name}`; opaque ID, nullable byte size and name |
 | `container.signal` | `{signal}` | `null` |
 | `container.set_inactivity_timeout` | `{timeout_ms}` | `null` |
+
+A snapshot captures the running sandbox's filesystem, not its processes or
+memory. `snapshot` in start options restores that filesystem instead of the
+image. Only providers that advertise `container.snapshot` accept it; the session
+refuses it for other providers before any effect. Snapshot retention and
+deletion belong to the provider.
 
 Reconciliation states are `unbound`, `running`, `stopped`, `deleting` and
 `deleted`. The native provider reports `running`/`stopped` and a null generation.

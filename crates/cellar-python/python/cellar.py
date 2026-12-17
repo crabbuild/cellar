@@ -1022,6 +1022,14 @@ class ContainerReconciliation:
     generation: str | None
 
 
+@dataclass(frozen=True)
+class ContainerSnapshot:
+    """Provider-owned filesystem snapshot; retention follows the provider."""
+    id: str
+    size: int | None
+    name: str | None
+
+
 class Container:
     """Control a root cell's configured provider through native ownership gates."""
     def __init__(self, context: Context) -> None:
@@ -1040,9 +1048,20 @@ class Container:
         return await self._context._call("container.running")
 
     async def start(self, *, entrypoint: list[str] | None = None, env: Headers = (),
-                    enable_internet: bool = False, labels: Headers = ()) -> str:
-        return await self._context._call("container.start", options=dict(
-            entrypoint=entrypoint, env=list(env), enable_internet=enable_internet, labels=list(labels)))
+                    enable_internet: bool = False, labels: Headers = (),
+                    snapshot: str | None = None) -> str:
+        """Start from the image, or restore the filesystem of ``snapshot``."""
+        options = dict(entrypoint=entrypoint, env=list(env), enable_internet=enable_internet,
+                       labels=list(labels))
+        if snapshot is not None:
+            options["snapshot"] = snapshot
+        return await self._context._call("container.start", options=options)
+
+    async def snapshot(self, *, name: str | None = None) -> ContainerSnapshot:
+        """Capture the running filesystem, not processes or memory."""
+        value = await self._context._call("container.snapshot",
+                                          **({} if name is None else {"name": name}))
+        return ContainerSnapshot(value["id"], value["size"], value["name"])
 
     async def monitor(self) -> int:
         return await self._context._call("container.monitor")

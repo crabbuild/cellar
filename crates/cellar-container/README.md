@@ -79,11 +79,11 @@ adapter does not move SDK effects onto the Python, Node or V8 runtime thread.
 | Local Cloudflare Workers / Containers / Sandbox APIs | Experimental compatibility slices in a separate package; full application/image conformance remains pending | [Cloudflare facade](../../packages/cellar-cloudflare/README.md) |
 | E2B control API + envd | Experimental bounded execution/files; explicit weaker ownership, local protocol tests; live account qualification pending | [E2B configuration and recovery](e2b.md) |
 | Vercel named sandbox + session API | Experimental bounded execution/files with image-local helper; local protocol/runtime tests; live VM qualification pending | [Vercel configuration and recovery](vercel.md) |
-| Hosted Cloudflare Containers | Experimental gateway and portable provider | [Cloudflare configuration and recovery](cloudflare.md) |
+| Hosted Cloudflare Containers | Experimental gateway and portable provider, including interactive processes, PTY, ports and filesystem snapshots; selected flows pass against a deployed account | [Cloudflare configuration and recovery](cloudflare.md) |
 | Daytona management and toolbox APIs | Experimental bounded execution/files | [Daytona configuration and recovery](daytona.md) |
 | Modal Sandboxes | Experimental gateway and portable provider | [Modal configuration and recovery](modal.md) |
 | Runloop Devboxes | Experimental direct API provider | [Runloop configuration and recovery](runloop.md) |
-| Dynamic Worker isolates, PTY and snapshots | Planned features; the current operation set does not implement them | [Implementation ledger](../../docs/design/sandbox-provider-progress.md) |
+| Dynamic Worker isolates | Planned; PTY ships for Native and hosted Cloudflare, and snapshots for hosted Cloudflare | [Implementation ledger](../../docs/design/sandbox-provider-progress.md) |
 
 **Tested Sandbox baseline:** 0.12.9 SDK + matching image; unchanged exec, file,
 background-process discovery and teardown routes pass. A published `execStream()`

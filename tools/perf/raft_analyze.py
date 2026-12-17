@@ -6,6 +6,7 @@ import argparse
 import json
 from pathlib import Path
 from raft_run import verify_workspace_settings, check_archive_elapsed, decode_json, input_digest, read_json, require, summarize_ledger, traffic_objectives, validate_profile
+from raft_seed import audit_seeds
 from raft_workload import reconcile
 from raft_metrics import phases, periodic
 from raft_faults import fault_evidence, validate_scenario
@@ -78,6 +79,8 @@ def analyze(root):
     history = reconcile(root / 'operations.jsonl', resolutions=resolutions, sustained=profile.get('sustained', False))
     with (root / 'operations.jsonl').open() as stream:
         distribution = verify_traffic((decode_json(line) for line in stream), profile)
+    with (root / 'operations.jsonl').open() as stream:
+        audit_seeds(root, report, (decode_json(line) for line in stream))
     require(distribution == report.get('distribution'), 'traffic distribution differs from ledger')
     require(history['cells'] == profile['cells']['total'], 'missing seeded cells')
     summary = summarize_ledger(root / 'operations.jsonl', 'measurement', profile['timing']['measurement_seconds'], sustained=profile.get('sustained', False))

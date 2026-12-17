@@ -1081,6 +1081,17 @@ impl CellGroupOwner {
         Ok(self.node.raft.state == StateRole::Leader)
     }
 
+    // Sampled only on the owner. This deliberately omits readiness and
+    // durable state. A scheduling observation grants no execution authority.
+    pub(super) fn apply_progress(&self) -> Result<super::runtime::ApplyProgress, RuntimeError> {
+        self.live()?;
+        Ok(super::runtime::ApplyProgress {
+            term: Term::new(self.node.raft.term),
+            leader: self.node.raft.leader_id,
+            applied: self.current.marker().position().index,
+        })
+    }
+
     pub fn status(&self) -> Result<CellGroupStatus, RuntimeError> {
         self.live()?;
         let cache = self.group.read()?;

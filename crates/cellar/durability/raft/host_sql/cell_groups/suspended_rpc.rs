@@ -595,6 +595,28 @@ impl Cells {
                 .poll(&mut cx, stopped.load(Ordering::Acquire))
             {
                 Poll::Pending => {
+                    if !stopped.load(Ordering::Acquire) {
+                        if let Some((captured, input)) = preparation
+                            .retention
+                            .captured
+                            .as_mut()
+                            .zip(preparation.task.retry_input())
+                        {
+                            if let Some(cleanup) =
+                                captured.try_release(&self.detached, &self.performance, || {
+                                    preparation.executor.release_captured_workspace(input)
+                                })
+                            {
+                                preparation.task.clean_before_resume(
+                                    None,
+                                    cleanup,
+                                    self.performance.clone(),
+                                );
+                                self.preparing.push_back(preparation);
+                                return Ok(true);
+                            }
+                        }
+                    }
                     self.preparing.push_back(preparation);
                     continue;
                 }
@@ -603,6 +625,29 @@ impl Cells {
                     // worker closure; do not deliver this as a callback refusal.
                     self.preparing.push_front(preparation);
                     return Err(error);
+                }
+                // A disposable command can miss a release slot at capture.
+                // Recheck after immutable preparation joins, before publication.
+                Poll::Ready(Ok(mut image)) if !stopped.load(Ordering::Acquire) => {
+                    let cleanup = preparation
+                        .retention
+                        .captured
+                        .as_mut()
+                        .and_then(|captured| {
+                            captured.try_release(&self.detached, &self.performance, || {
+                                preparation.executor.release_prepared_workspace(&mut image)
+                            })
+                        });
+                    if let Some(cleanup) = cleanup {
+                        preparation.task.clean_before_resume(
+                            Some(image),
+                            cleanup,
+                            self.performance.clone(),
+                        );
+                        self.preparing.push_back(preparation);
+                        return Ok(true);
+                    }
+                    Ok(image)
                 }
                 Poll::Ready(result) => result,
             };

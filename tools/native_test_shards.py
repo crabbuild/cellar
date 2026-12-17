@@ -55,7 +55,7 @@ SHARDS = (
     --bin=cellar-streaming-example --bin=cellar-xtask --bin=export-openapi --bin=fleetcare-daemon
     --bin=fleetcare-embedded --bin=fleetcare-load --bin=fleetcare-publish --bin=fleetcare-raft
     --test=alarm_reset --test=application --test=bindings --test=body --test=builder --test=call_order
-    --test=cell_id --test=checkpoint_scheduling --test=child_execution --test=clone
+    --test=cell_id --test=checkpoint_scheduling --test=child_execution --test=clone --test=cloudflare_live
     --test=committed_image --test=console --test=descriptor_admission --test=disposable_capture
     --test=durability --test=e2b --test=errors --test=event_context --test=event_interleavings
     --test=events --test=extent_apply --test=extent_file --test=extent_image --test=extent_observer

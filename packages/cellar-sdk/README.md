@@ -721,8 +721,10 @@ for examples, cleanup after deployment removal, limits and production boundaries
 embedded V8 and Node. It includes `running`, `start`, `monitor`, `destroy`,
 `signal`, `setInactivityTimeout`, interactive `exec`, bounded `execOutput`,
 `readFile` / `writeFile` / `statFile` / `listFiles`, and
-`port(number)` for readiness, HTTP, TCP and WebSockets. TypeScript exposes the
-`Container`, `ContainerExec`, `ContainerSocket` and `ContainerWebSocket` types.
+`port(number)` for readiness, HTTP, TCP and WebSockets. Providers that advertise
+`container.snapshot` also accept `snapshot()` and `start({ snapshot })`.
+TypeScript exposes the `Container`, `ContainerExec`, `ContainerSocket`,
+`ContainerWebSocket` and `ContainerSnapshot` types.
 Byte methods use `Uint8Array`; HTTP uses the SDK's encoded `request()` builder.
 
 Container facades and resource handles belong to one invocation. Read streams

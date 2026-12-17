@@ -759,6 +759,13 @@
         signal: (signal) => containerCall("container.signal", { signal }),
         setInactivityTimeout: (timeout_ms) =>
           containerCall("container.set_inactivity_timeout", { timeout_ms }),
+        snapshot: async ({ name } = {}) =>
+          freeze(
+            await containerCall(
+              "container.snapshot",
+              name === undefined ? {} : { name },
+            ),
+          ),
         interceptOutboundHttp: (target, binding) =>
           containerCall("container.intercept_outbound_http", {
             target,

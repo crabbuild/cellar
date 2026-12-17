@@ -758,6 +758,7 @@ async fn main() -> Result<()> {
                     resources["execution_max_payload_bytes"] = max_payload_bytes.into();
                     resources["workspace_slots"] = workspace_slots.into();
                     resources["reuse_cell_writers"] = reuse.into();
+                    resources["warm_writers"] = warm_writers.into();
                     resources["sql_workers"] = sql_workers.into();
                     (axum::http::StatusCode::OK,axum::Json(serde_json::json!({"resources":resources,"performance":RaftCellsOperator::new(&metrics).performance()})))
                 }

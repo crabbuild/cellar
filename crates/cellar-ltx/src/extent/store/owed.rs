@@ -43,6 +43,8 @@ impl Owed {
             files: std::mem::take(&mut self.files),
             next,
             active,
+            ahead_next: 0,
+            ahead_active: 0,
         }
     }
 
@@ -110,8 +112,13 @@ impl ExtentBarrier {
                 active,
                 next,
                 files,
+                through,
+                ahead_active,
                 ..
-            } => *active >= MAX_SYNC_OWNERS || (*active != 0 && *next == files.len()),
+            } => {
+                *active + *ahead_active >= MAX_SYNC_OWNERS
+                    || (*active != 0 && *next == files.len() && self.generation <= *through)
+            }
             Turn::Directory {
                 through, active, ..
             } => self.generation <= *through || *active >= MAX_SYNC_OWNERS - 1,
@@ -183,6 +190,11 @@ pub(super) enum Turn {
         files: Vec<OwedFile>,
         next: usize,
         active: usize,
+        // While the final current files are syncing, spare owners may
+        // claim later registrations. Never wait for those to sync this
+        // generation's directory, or certify them with its proof.
+        ahead_next: usize,
+        ahead_active: usize,
     },
     // A helper for a later generation may already sync the prefix
     // of owed.files. Only the directory owner advances the frontier.
@@ -240,6 +252,7 @@ fn settle_through(
         if inner.settled.load(Ordering::Acquire) >= generation {
             return Ok(());
         }
+        let mut ahead_of = None;
         let file = match &mut *turn {
             Turn::Failed => return Err(StoreError::Quarantined),
             Turn::Idle => {
@@ -254,8 +267,22 @@ fn settle_through(
                 files,
                 next,
                 active,
-                ..
-            } if *active < MAX_SYNC_OWNERS => claim(files, next, active),
+                through,
+                ahead_next,
+                ahead_active,
+            } if *active + *ahead_active < MAX_SYNC_OWNERS => {
+                let current = claim(files, next, active);
+                if current.is_none() && *active > 0 && generation > *through {
+                    let mut state = inner.state()?;
+                    if state.quarantined {
+                        return Err(StoreError::Quarantined);
+                    }
+                    ahead_of = Some(*through);
+                    claim(&mut state.owed.files, ahead_next, ahead_active)
+                } else {
+                    current
+                }
+            }
             Turn::Directory {
                 through,
                 next,
@@ -286,6 +313,15 @@ fn settle_through(
             guard.0 = None;
             turn = inner.settling.lock().map_err(|_| StoreError::Quarantined)?;
             match &mut *turn {
+                // The directory owner can move this claim into Directory
+                // or promote it into the next Files turn during the sync.
+                Turn::Files {
+                    through,
+                    ahead_active,
+                    ..
+                } if ahead_of == Some(*through) => {
+                    *ahead_active -= 1;
+                }
                 Turn::Files { active, .. } | Turn::Directory { active, .. } => *active -= 1,
                 _ => return Err(StoreError::Quarantined),
             }
@@ -295,6 +331,8 @@ fn settle_through(
             through,
             files,
             active: 0,
+            ahead_next,
+            ahead_active,
             ..
         } = &mut *turn
         {
@@ -302,8 +340,8 @@ fn settle_through(
             let files = std::mem::take(files);
             *turn = Turn::Directory {
                 through,
-                next: 0,
-                active: 0,
+                next: *ahead_next,
+                active: *ahead_active,
             };
             inner.sync_progress.notify_all();
             drop(turn);

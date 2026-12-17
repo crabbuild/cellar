@@ -103,6 +103,7 @@ Python uses embedded CPython. TypeScript compiles before deployment.
 | Running state | `running(context)` | `await running()` | `await running()` |
 | Lifecycle | `start`, `monitor`, `destroy`, `signal` | Same async names | Same async names |
 | Idle policy | `set_inactivity_timeout` | `set_inactivity_timeout` | `setInactivityTimeout` |
+| Filesystem snapshot and restore, where the provider offers it | `Operation::Snapshot`; `snapshot` start option | `snapshot(name=…)`; `start(snapshot=id)` | `snapshot({name})`; `start({snapshot})` |
 | Discover provider operations/limits | `Adapter::capabilities` | `capabilities` | `capabilities` |
 | Select a named provider slot | `Bindings::sessions().get(name)` | `ctx.containers.get(name)` | `ctx.containers.get(name)` |
 | Reconcile provider recovery/expiry | `Session::execute(Operation::Reconcile, …)` | `reconcile` | `reconcile` |
@@ -295,9 +296,11 @@ ephemeral. The application contracts differ:
 
 This comparison follows [celld's container guide](https://github.com/denoland/celld/blob/main/docs/services/containers.md).
 Cellar does not claim drop-in compatibility with `@cloudflare/containers` or
-`@cloudflare/sandbox`, filesystem snapshots, persistent Docker volumes, arbitrary
-Docker administration, Windows named-pipe engines or remote TCP/TLS Docker APIs.
-Those require separate contracts and qualification. Native control of Docker
+`@cloudflare/sandbox`. Native containers offer no filesystem snapshots,
+persistent Docker volumes, arbitrary Docker administration, Windows named-pipe
+engines or remote TCP/TLS Docker APIs; those require separate contracts and
+qualification. The hosted Cloudflare provider offers
+[filesystem snapshots](../crates/cellar-container/cloudflare.md#snapshots). Native control of Docker
 workloads in all four application languages does not imply those additional
 features.
 

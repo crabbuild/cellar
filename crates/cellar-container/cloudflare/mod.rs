@@ -2,12 +2,13 @@
 
 #![doc = include_str!("../cloudflare.md")]
 mod config;
+mod session;
 
 pub use crate::Ownership;
 use crate::{
     gateway::Gateway,
     linux_helper,
-    named_remote::{self, Backend, Name, Resource, Settings},
+    named_remote::{self, Backend, Handles, Name, Resource, Settings},
     Limits, Operation,
 };
 use anyhow::{ensure, Result};
@@ -19,6 +20,40 @@ use std::sync::Arc;
 /// Portable operations backed by one hosted Cloudflare Container per binding generation.
 #[derive(Clone)]
 pub struct Cloudflare(Arc<Config>);
+
+/// Shared lifecycle, bounded exec and files, plus interactive processes with
+/// terminals, port readiness and HTTP, response streams and snapshots.
+const OPERATIONS: &[Operation] = &[
+    Operation::Running,
+    Operation::Reconcile,
+    Operation::Start,
+    Operation::Destroy,
+    Operation::Snapshot,
+    Operation::Exec,
+    Operation::ExecOutput,
+    Operation::ReadFile,
+    Operation::WriteFile,
+    Operation::StatFile,
+    Operation::ListFiles,
+    Operation::ReadStdout,
+    Operation::ReadStderr,
+    Operation::WriteStdin,
+    Operation::CloseStdin,
+    Operation::WaitExec,
+    Operation::KillExec,
+    Operation::ExecInfo,
+    Operation::ResizeExec,
+    Operation::WaitPort,
+    Operation::Fetch,
+    Operation::FetchStream,
+    Operation::ReadResponse,
+    Operation::CancelResponse,
+    Operation::Release,
+];
+
+/// Live process and response handles per invocation. The gateway separately
+/// caps live handles per sandbox generation.
+const HANDLE_LIMIT: usize = 32;
 
 impl Cloudflare {
     pub fn new(config: Config) -> Self {
@@ -72,6 +107,15 @@ impl Backend for Cloudflare {
                     && !value.chars().any(char::is_control)),
             "invalid Cloudflare container labels"
         );
+        let snapshot = &input["snapshot"];
+        ensure!(
+            snapshot.is_null()
+                || snapshot.as_str().is_some_and(|id| {
+                    (1..=256).contains(&id.len())
+                        && id.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+                }),
+            "invalid Cloudflare snapshot ID"
+        );
         let internet = input["enable_internet"] == true;
         ensure!(
             !internet || self.0.settings.allow_internet,
@@ -87,7 +131,8 @@ impl Backend for Cloudflare {
             );
         }
         let options = json!({"env":named_remote::environment(&input["env"])?,"labels":labels,
-            "internet":internet,"entrypoint":argv,"lifetime_ms":self.0.lifetime_ms});
+            "internet":internet,"entrypoint":argv,"lifetime_ms":self.0.lifetime_ms,
+            "snapshot":snapshot});
         ensure!(
             serde_json::to_vec(&options)?.len() <= 60 * 1024,
             "Cloudflare start options exceed limit"
@@ -97,6 +142,40 @@ impl Backend for Cloudflare {
 
     fn validate(&self, operation: Operation, input: &Value) -> Result<()> {
         crate::gateway::validate(operation, input)
+    }
+
+    fn advertised_operations(&self) -> &'static [Operation] {
+        OPERATIONS
+    }
+
+    fn terminal_exec(&self) -> bool {
+        true
+    }
+
+    fn handle_limit(&self) -> usize {
+        HANDLE_LIMIT
+    }
+
+    fn body_limit(&self) -> usize {
+        session::CHUNK_BYTES
+    }
+
+    async fn session(
+        &self,
+        context: &Context,
+        name: &Name,
+        operation: Operation,
+        input: Value,
+        limits: &Limits,
+        handles: &Handles,
+    ) -> Result<Value> {
+        session::Session {
+            gateway: self.0.gateway(name),
+            handles,
+            handle_limit: HANDLE_LIMIT,
+        }
+        .execute(context, operation, input, limits)
+        .await
     }
 
     async fn create(&self, context: &Context, name: &Name, options: Value) -> Result<Resource> {
