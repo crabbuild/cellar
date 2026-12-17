@@ -310,6 +310,7 @@ pub struct ExternalNodeServices {
 }
 
 struct StartupServices {
+    policy: Option<crate::node_log::FleetDurabilityPolicy>,
     filesystem: Arc<dyn cellar_ltx::FileSystem>,
     wall_clock: Option<Arc<crate::asyncrt::WallClock>>,
     http_client: Option<crate::http_policy::HttpClientFactory>,
@@ -330,6 +331,7 @@ struct StartupServices {
 impl StartupServices {
     fn native(services: NodeServices) -> anyhow::Result<Self> {
         Ok(Self {
+            policy: None,
             filesystem: Arc::new(cellar_ltx::DirectFileSystem),
             wall_clock: services.wall_clock,
             http_client: services.http_client,
@@ -353,6 +355,7 @@ impl StartupServices {
         receiver: mpsc::UnboundedReceiver<super::ingress::IngressCall>,
     ) -> Self {
         Self {
+            policy: None,
             filesystem: Arc::new(cellar_ltx::DirectFileSystem),
             wall_clock: services.wall_clock,
             http_client: services.http_client,
@@ -516,6 +519,24 @@ impl Node {
             applications,
         )
         .await
+    }
+
+    /// Start against an immutable protected Fleet deployment. The local
+    /// disk identity and deployment authority must match before recovery.
+    pub async fn start_with_fleet_policy(
+        config: NodeConfig,
+        services: NodeServices,
+        graph: DeploymentGraph,
+        applications: CompiledApplications,
+        policy: crate::node_log::FleetDurabilityPolicy,
+    ) -> anyhow::Result<Self> {
+        let mut services = StartupServices::native(services)?;
+        anyhow::ensure!(
+            services.fleet.is_some(),
+            "protected Fleet requires bucket storage"
+        );
+        services.policy = Some(policy);
+        Self::start_with_services(config, services, graph, applications).await
     }
 
     /// Start with caller-owned durability I/O captured by this node's execution
@@ -1073,6 +1094,9 @@ async fn prepare(
         if let Some(executor) = lease_executor {
             ownership = ownership.with_lease_executor(executor);
         }
+        ownership
+            .bind_profile(&config.data_dir, services.policy)
+            .await?;
         let ownership = Arc::new(ownership);
         let wake = Arc::new(crate::wake::WakeFlusher::new());
         crate::wake_entry::set_arm_gate(ArmGate {
@@ -1145,11 +1169,14 @@ async fn prepare(
     drop(reload_rx);
     let (websockets, websocket_rx) = mpsc::unbounded_channel();
     let follower = ownership.as_ref().map(|ownership| {
-        Arc::new(crate::node_log::FollowerStore::new(
-            &config.data_dir,
-            Some(Arc::new(ownership.bucket_client())),
-            &node,
-        ))
+        Arc::new(
+            crate::node_log::FollowerStore::new(
+                &config.data_dir,
+                Some(Arc::new(ownership.bucket_client())),
+                &node,
+            )
+            .with_profile(ownership.profile()),
+        )
     });
     let app = AppHandle {
         tx,

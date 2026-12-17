@@ -154,7 +154,7 @@ class Lab:
     def lease(self, node="node1"):
         return json.loads(self.get(f"nodes/{node}.json"))
 
-    def launch(self, node, fresh=False):
+    def launch(self, node, fresh=False, policy=None):
         if node not in self.ports:
             self.ports[node] = address(), address()
         public, internal = self.ports[node]
@@ -163,6 +163,11 @@ class Lab:
                    CELLAR_PERF_DURABILITY=self.mode, CELLAR_PERF_LOG_LEVEL="warn",
                    CELLAR_PERF_LOG_TRANSPORT=self.transport,
                    AWS_ACCESS_KEY_ID=self.access, AWS_SECRET_ACCESS_KEY=self.secret)
+        if policy is not None:
+            path = Path(env["CELLAR_PERF_DATA_DIR"])
+            path.mkdir()
+            (path / "fleet-disk").write_text(policy["nodes"][node]["disk"])
+            env["CELLAR_PERF_FLEET_POLICY"] = json.dumps(policy)
         with (self.root / (node + ".log")).open("ab") as log:
             self.nodes[node] = subprocess.Popen(
                 [self.binary, "--bucket", self.bucket, "--endpoint", f"http://127.0.0.1:{self.proxy.server_port}",

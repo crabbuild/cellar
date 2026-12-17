@@ -361,6 +361,21 @@ count reconciliation. Production workloads can share barriers. These cuts
 exercise the [local Fleet acceptance cases](../../docs/design/fleet-durability/qualification.md)
 and do not qualify independent disks or zones.
 
+## Protected Fleet limits
+
+Use the same binary and private parent directory as the witness driver.
+Each run creates a new disposable deployment with three logical placement
+labels on the local machine. It verifies bucket fallback below minimum
+width, then blocks data PUTs while allowing lease renewals. The next
+write must wait for storage after a trip. After healing, the original
+ticket needs a bucket decision and a new write must get a peer decision
+without restart. Samples, original receipts and store requests stay local.
+
+```sh
+python3 tools/perf/fleet_limits.py "$root/rows" --transport http --trigger Rows
+python3 tools/perf/fleet_limits.py "$root/age" --transport stream --trigger Age
+```
+
 ## Requested-size HTTP capacity lab
 
 FleetCare's `--profile capacity --node-resources capacity` selects 3,000 roots

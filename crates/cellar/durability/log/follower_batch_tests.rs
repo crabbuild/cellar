@@ -126,3 +126,34 @@ fn group_commit_bounds_empty_frames_too() {
     );
     assert_eq!(batch.frame_count(), 64);
 }
+
+#[test]
+fn transport_charges_survive_waiter_drop_and_release_after_the_last_copy() {
+    let mut budget = work::Transport::default();
+    let request = Arc::new(request(1, 4096));
+    let frame = encode_append(&request).len();
+    let hedge = request.clone();
+    assert!(budget.reserve(&request, 2));
+    drop(request);
+    assert_eq!(budget.usage(), (5 * frame, 5 * frame, 1));
+    drop(hedge);
+    assert_eq!(budget.usage(), (0, 5 * frame, 0));
+}
+
+#[test]
+fn follower_spool_refunds_only_on_removal_and_rebuilds_from_disk() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("1-1.batch");
+    DirectFileSystem.write(&path, &[0; 32])?;
+    let mut spool = work::Spool::recover(&DirectFileSystem, directory.path())?;
+    let second = directory.path().join("2-2.batch");
+    assert!(!spool.reserve(&second, 1 << 30));
+    assert!(spool.reserve(&second, (1 << 30) - 32));
+    assert!(!spool.reserve(&second, u64::MAX));
+    DirectFileSystem.remove_file(&path)?;
+    spool.removed(&path);
+    spool.removed(&path);
+    assert!(spool.reserve(&second, 1 << 30));
+    assert!(!spool.reserve(&path, 1));
+    Ok(())
+}

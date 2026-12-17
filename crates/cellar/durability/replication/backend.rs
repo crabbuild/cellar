@@ -861,6 +861,8 @@ struct HandoffSnapshot {
 /// and, because a sync credits only tickets whose writes committed before it
 /// started (which the sync's `db.sync` captures), never one it did not upload.
 struct Cell {
+    identity: (String, u64),
+    peer_prefix: Mutex<Option<(PeerGrant, u64)>>,
     /// A handoff snapshot of this cell did not publish inside the durability
     /// deadline, or its size showed that it cannot. Every later eviction of
     /// this epoch proves durability through the L0 chain instead of building
@@ -885,6 +887,9 @@ struct Cell {
     /// the log tier's proof. The gate accepts either proof, so this stays 0
     /// forever when no shipper is installed.
     shipped_seq: AtomicU64,
+    // Direct coverage is irrevocable through this ticket, even when a
+    // later capture can use the peer path again.
+    bucket_through: AtomicU64,
     /// Highest ticket included in a submitted fleet round. It can run ahead
     /// of `shipped_seq` while the pipeline is in flight, so the next capture
     /// does not submit the same write again.
@@ -948,6 +953,42 @@ struct Cell {
 }
 
 type CellHandle = Arc<Cell>;
+pub(crate) type Exposure = cellar_logic::exposure::Ledger<Arc<AtomicU64>>;
+type PeerGrant = (u64, cellar_logic::exposure::Grant);
+
+/// The actor checks the original permission after its mailbox delay. Keep
+/// the same ticket and deadline for a compulsory bucket fallback.
+pub(crate) struct PendingProof {
+    handle: CellHandle,
+    manager: Arc<crate::node_log::NodeLogManager>,
+    ticket: u64,
+    deadline: u64,
+    permission: PeerGrant,
+}
+
+impl PendingProof {
+    pub(crate) fn valid(&self) -> bool {
+        self.ticket > self.handle.bucket_through.load(Ordering::Acquire)
+            && self.manager.proof_grant(true) == Some(self.permission)
+    }
+
+    pub(crate) async fn bucket(self) -> bool {
+        self.handle
+            .bucket_through
+            .fetch_max(self.ticket, Ordering::SeqCst);
+        self.manager.replication().wake_bucket();
+        loop {
+            let ready = self.handle.ready.notified();
+            if self.handle.synced_seq.load(Ordering::Acquire) >= self.ticket {
+                return true;
+            }
+            if asyncrt::mono_ms() >= self.deadline {
+                return false;
+            }
+            let _ = asyncrt::timeout_at(self.deadline, ready).await;
+        }
+    }
+}
 
 /// The successor still needs a per-cell fold, but epoch replacement needs
 /// only bucket coverage. Keep the ending bound and both live proofs together:
@@ -1766,6 +1807,10 @@ impl LtxRepl {
             generation,
             _targets: targets,
         })
+    }
+
+    pub(crate) fn wake_bucket(&self) {
+        self.dirty.notify_one();
     }
 
     /// Wait for the active replicas' shipped frames to reach the bucket.
@@ -2788,6 +2833,8 @@ impl LtxRepl {
                 })
             });
         let handle = Arc::new(Cell {
+            identity: (cell.to_owned(), epoch),
+            peer_prefix: Mutex::new(None),
             snapshot_declined: AtomicBool::new(false),
             paged_vfs: paged_vfs_name.clone(),
             hydration: hydration.clone(),
@@ -2797,6 +2844,7 @@ impl LtxRepl {
             req_seq: AtomicU64::new(0),
             synced_seq: AtomicU64::new(0),
             shipped_seq: AtomicU64::new(0),
+            bucket_through: AtomicU64::new(0),
             submitted_seq: AtomicU64::new(0),
             // Frames at or below the seed came from the bucket (or a proven
             // snapshot); the followers only ever need what follows.
@@ -3216,6 +3264,45 @@ impl LtxRepl {
         Ok(())
     }
 
+    pub(crate) async fn protected_output(
+        &self,
+        manager: Arc<crate::node_log::NodeLogManager>,
+        cell: &str,
+        epoch: u64,
+        position: u64,
+    ) -> anyhow::Result<(u64, cellar_logic::ProofSource, Option<PendingProof>)> {
+        let handle = self
+            .cells
+            .lock()
+            .unwrap()
+            .get(&(cell.to_owned(), epoch))
+            .cloned()
+            .ok_or_else(|| anyhow!("cell is not resident"))?;
+        let deadline = asyncrt::mono_ms().saturating_add(self.durability_timeout_ms);
+        let permission = manager.proof_grant(false);
+        let ticket = handle.req_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        if permission.is_none() {
+            handle.bucket_through.fetch_max(ticket, Ordering::SeqCst);
+        }
+        self.dirty.notify_one();
+        self.dirty_ship.notify_one();
+        let source = self
+            .wait_for_durability_ticket(&handle, cell, epoch, ticket)
+            .await?;
+        let pending = if source == cellar_logic::ProofSource::Fleet {
+            Some(PendingProof {
+                handle,
+                manager,
+                ticket,
+                deadline,
+                permission: permission.ok_or_else(|| anyhow!("missing Fleet permission"))?,
+            })
+        } else {
+            None
+        };
+        Ok((position, source, pending))
+    }
+
     async fn wait_for_durability_ticket(
         &self,
         handle: &CellHandle,
@@ -3229,6 +3316,11 @@ impl LtxRepl {
             budget_ms: self.durability_timeout_ms,
         };
         let started = wait.started_ms;
+        let protected =
+            registered_durability(&self.registration).filter(|t| t.manager.exposure.is_some());
+        let admission = protected
+            .as_ref()
+            .and_then(|t| t.manager.proof_grant(false));
         loop {
             // Register the waiter before checking, so a sync that completes
             // between the check and the await is not missed. Either proof
@@ -3237,7 +3329,14 @@ impl LtxRepl {
             let ready = handle.ready.notified();
             // Prefer the fleet proof when both hold: it is the arbitrated
             // one, and it spares the caller an ownership read.
-            let shipped = handle.shipped_seq.load(Ordering::SeqCst) >= ticket;
+            let has_credit = handle.shipped_seq.load(Ordering::SeqCst) >= ticket;
+            if let Some(targets) = &protected {
+                if admission.is_none() || admission != targets.manager.proof_grant(has_credit) {
+                    handle.bucket_through.fetch_max(ticket, Ordering::SeqCst);
+                    self.wake_bucket();
+                }
+            }
+            let shipped = has_credit && ticket > handle.bucket_through.load(Ordering::SeqCst);
             if handle.synced_seq.load(Ordering::SeqCst) >= ticket || shipped {
                 let source = if shipped {
                     cellar_logic::ProofSource::Fleet
@@ -3267,6 +3366,11 @@ impl LtxRepl {
                     capture_started_ms: handle.capture_started_ms.load(Ordering::SeqCst),
                 },
             );
+            let deadline = if protected.is_some() {
+                deadline.min(started.saturating_add(self.durability_timeout_ms))
+            } else {
+                deadline
+            };
             if asyncrt::mono_ms() >= deadline {
                 anyhow::bail!("ltx durability timed out for {cell} epoch {epoch}");
             }
@@ -4817,6 +4921,21 @@ async fn sync_loop(
         // Without a shipper (or degraded), uploads run immediately: they
         // are the ack path again.
         let registered = registered_durability(&registration);
+        // Both direct sync and bundle upload advance these same contiguous
+        // watermarks. Poll retained handles even after a cell has stopped.
+        if let Some(state) = registered
+            .as_ref()
+            .and_then(|t| t.manager.exposure.as_ref())
+        {
+            let mut ledger = state.lock().unwrap();
+            let was = ledger.trip();
+            ledger.refresh(asyncrt::mono_ms(), |watermark| {
+                watermark.load(Ordering::Acquire)
+            });
+            if was != ledger.trip() {
+                info!(event="fleet_exposure_transition",trip=?ledger.trip(),rows=ledger.rows(),bytes=ledger.bytes(),"Fleet coverage changed admission");
+            }
+        }
         let paced = flush_ms > 0
             && registered
                 .as_ref()
@@ -4835,10 +4954,12 @@ async fn sync_loop(
             map.values()
                 .filter(|c| {
                     c.req_seq.load(Ordering::SeqCst) > c.synced_seq.load(Ordering::SeqCst)
-                        && !bundling
-                        && (!paced
-                            || now.saturating_sub(c.last_sync_ms.load(Ordering::SeqCst))
-                                >= flush_ms)
+                        && (c.bucket_through.load(Ordering::SeqCst)
+                            > c.synced_seq.load(Ordering::SeqCst)
+                            || (!bundling
+                                && (!paced
+                                    || now.saturating_sub(c.last_sync_ms.load(Ordering::SeqCst))
+                                        >= flush_ms)))
                 })
                 .cloned()
                 .collect()
@@ -4957,6 +5078,39 @@ async fn maintenance_loop(cells: Arc<Mutex<BTreeMap<(String, u64), CellHandle>>>
     }
 }
 
+/// A round has one shared allowance across every blocking capture worker.
+/// Include the encoded bundle footer, framing and cell identity. The ship
+/// pipeline and bundle uploader own independent rounds.
+#[derive(Default)]
+struct CaptureBudget {
+    bytes: u64,
+    rows: usize,
+    full: bool,
+}
+
+enum CaptureResult {
+    Reserved,
+    Full,
+    Oversized,
+}
+
+impl CaptureBudget {
+    fn reserve(&mut self, cell_bytes: usize, size: u64) -> CaptureResult {
+        const LIMIT: u64 = (8 << 20) - 16;
+        let charge = size.saturating_add(34).saturating_add(cell_bytes as u64);
+        if charge > LIMIT || cell_bytes > u16::MAX as usize || size == 0 {
+            return CaptureResult::Oversized;
+        }
+        if self.rows == 4096 || self.bytes > LIMIT - charge {
+            self.full = true;
+            return CaptureResult::Full;
+        }
+        self.bytes += charge;
+        self.rows += 1;
+        CaptureResult::Reserved
+    }
+}
+
 /// The bundle loop: paced like the per-cell tiering it replaces, but the
 /// unit is the node, not the cell. Every dirty cell's captured L0 segments
 /// go up as ONE object per flush interval — the Class A collapse — and the
@@ -5006,6 +5160,7 @@ async fn bundle_loop(
         }
 
         type Credits = Vec<(CellHandle, u64, u64)>;
+        let budget = Mutex::new(CaptureBudget::default());
         let (entries, credits): (Vec<cellar_ltx::bundle::BundleEntry>, Credits) =
             asyncrt::blocking(move || {
                 let mut entries = Vec::new();
@@ -5022,10 +5177,25 @@ async fn bundle_loop(
                     }
                     let Ok(pos) = db.pos() else { continue };
                     let from = handle.durable_txid.load(Ordering::SeqCst) + 1;
-                    let mut complete = true;
+                    let mut through = pos.txid.0;
+                    let first_entry = entries.len();
                     for txid in from..=pos.txid.0 {
-                        match db.read_ltx_file(0, TXID(txid), TXID(txid)) {
-                            Ok(bytes) => entries.push(cellar_ltx::bundle::BundleEntry {
+                        match db.read_l0_if(TXID(txid), |size| {
+                            let mut budget = budget.lock().unwrap();
+                            match budget.reserve(cell.len(), size) {
+                                CaptureResult::Reserved => true,
+                                CaptureResult::Full => false,
+                                CaptureResult::Oversized => {
+                                    handle.bucket_through.fetch_max(tickets, Ordering::SeqCst);
+                                    false
+                                }
+                            }
+                        }) {
+                            Ok(None) => {
+                                through = txid - 1;
+                                break;
+                            }
+                            Ok(Some(bytes)) => entries.push(cellar_ltx::bundle::BundleEntry {
                                 cell: cell.clone(),
                                 cell_epoch: epoch,
                                 txid,
@@ -5033,14 +5203,18 @@ async fn bundle_loop(
                             }),
                             Err(error) => {
                                 warn!(%error, txid, "read staged l0 for bundle failed");
-                                complete = false;
+                                through = txid - 1;
+                                handle.bucket_through.fetch_max(tickets, Ordering::SeqCst);
                                 break;
                             }
                         }
                     }
                     drop(replica);
-                    if complete {
-                        credits.push((handle, tickets, pos.txid.0));
+                    if through == pos.txid.0 {
+                        credits.push((handle, tickets, through));
+                    } else if entries.len() > first_entry {
+                        // Position only. A prefix never proves the snapshot ticket.
+                        credits.push((handle, 0, through));
                     }
                 }
                 (entries, credits)
@@ -5250,7 +5424,8 @@ async fn ship_loop(
             }
             group_us += lap_us(&mut lap);
         }
-        let installed = registered_durability(&registration).map(|targets| targets.shipper.clone());
+        let targets = registered_durability(&registration);
+        let installed = targets.as_ref().map(|targets| targets.shipper.clone());
         let Some(active) = installed.filter(|shipper| shipper.active()) else {
             // The shipper is gone or degraded: outstanding rounds can never
             // credit under it, so they die uncredited — conservative, the
@@ -5280,6 +5455,7 @@ async fn ship_loop(
             scan.next_page(&map, |cell| {
                 let req = cell.req_seq.load(Ordering::SeqCst);
                 req > cell.submitted_seq.load(Ordering::SeqCst)
+                    && req > cell.bucket_through.load(Ordering::SeqCst)
                     && req > cell.synced_seq.load(Ordering::SeqCst)
             })
         };
@@ -5305,7 +5481,9 @@ async fn ship_loop(
 
         type Credits = Vec<(CellHandle, u64, u64)>;
         let spawned = asyncrt::mono_us();
+        let budget = Arc::new(Mutex::new(CaptureBudget::default()));
         let captures = futures_util::future::join_all(chunks.into_iter().map(|chunk| {
+            let budget = budget.clone();
             asyncrt::blocking(move || {
                 // The closed-book ledger: pool_wait is the blocking-pool
                 // queue delay before this chunk ran at all; phases below
@@ -5372,12 +5550,31 @@ async fn ship_loop(
                         continue;
                     }
                     let Ok(pos) = db.pos() else { continue };
-                    let from = handle.submitted_txid.load(Ordering::SeqCst) + 1;
-                    let mut complete = true;
+                    let from = handle
+                        .submitted_txid
+                        .load(Ordering::SeqCst)
+                        .max(handle.durable_txid.load(Ordering::SeqCst))
+                        + 1;
+                    let mut through = pos.txid.0;
+                    let first_entry = entries.len();
                     let read_started = asyncrt::mono_us();
                     for txid in from..=pos.txid.0 {
-                        match db.read_ltx_file(0, TXID(txid), TXID(txid)) {
-                            Ok(bytes) => entries.push(ShipEntry {
+                        match db.read_l0_if(TXID(txid), |size| {
+                            let mut budget = budget.lock().unwrap();
+                            match budget.reserve(cell.len(), size) {
+                                CaptureResult::Reserved => true,
+                                CaptureResult::Full => false,
+                                CaptureResult::Oversized => {
+                                    handle.bucket_through.fetch_max(tickets, Ordering::SeqCst);
+                                    false
+                                }
+                            }
+                        }) {
+                            Ok(None) => {
+                                through = txid - 1;
+                                break;
+                            }
+                            Ok(Some(bytes)) => entries.push(ShipEntry {
                                 cell: cell.clone(),
                                 epoch,
                                 txid,
@@ -5388,15 +5585,19 @@ async fn ship_loop(
                             // leaves the cell uncredited for this round.
                             Err(_) if txid <= handle.durable_txid.load(Ordering::SeqCst) => {}
                             Err(_) => {
-                                complete = false;
+                                through = txid - 1;
+                                handle.bucket_through.fetch_max(tickets, Ordering::SeqCst);
                                 break;
                             }
                         }
                     }
                     read_us += asyncrt::mono_us().saturating_sub(read_started);
                     drop(replica);
-                    if complete {
-                        credits.push((handle, tickets, pos.txid.0));
+                    if through == pos.txid.0 {
+                        credits.push((handle, tickets, through));
+                    } else if entries.len() > first_entry {
+                        // Position only. A prefix never proves the snapshot ticket.
+                        credits.push((handle, 0, through));
                     }
                 }
                 (
@@ -5478,6 +5679,9 @@ async fn ship_loop(
         if credits.is_empty() {
             continue;
         }
+        if budget.lock().unwrap().full {
+            dirty_ship.notify_one();
+        }
         ledger.advance(|cells| ship_batch_covered(cells));
         let covered_seq = ledger.covered_seq();
         let captured_ms = asyncrt::mono_ms().saturating_sub(round);
@@ -5502,6 +5706,49 @@ async fn ship_loop(
                 handle.begin_fleet_capture_for_world(*tickets, *position, count, capture_epoch)
             })
             .collect::<Vec<_>>();
+        let mut permission = None;
+        let mut appended = BTreeSet::new();
+        if let Some(manager) = targets
+            .as_ref()
+            .map(|t| &t.manager)
+            .filter(|m| m.exposure.is_some())
+        {
+            let by_identity = credits
+                .iter()
+                .map(|(h, _, _)| ((&*h.identity.0, h.identity.1), h))
+                .collect::<BTreeMap<_, _>>();
+            let allowed = {
+                let mut ledger = manager.exposure.as_ref().unwrap().lock().unwrap();
+                let now = asyncrt::mono_ms();
+                let reserved = entries.iter().all(|entry| {
+                    let Some(handle) = by_identity.get(&(entry.cell.as_str(), entry.epoch)) else {
+                        return false;
+                    };
+                    appended.insert((entry.cell.clone(), entry.epoch, entry.txid));
+                    handle.durable_txid.load(Ordering::Acquire) >= entry.txid
+                        || ledger.reserve(
+                            cellar_logic::exposure::Row {
+                                log_epoch: capture_epoch,
+                                cell: entry.cell.clone(),
+                                cell_epoch: entry.epoch,
+                                txid: entry.txid,
+                            },
+                            entry.bytes.len() as u64,
+                            handle.durable_txid.clone(),
+                            now,
+                        )
+                });
+                ledger.grant(now).filter(|_| reserved)
+            };
+            let Some(grant) = allowed else {
+                for (handle, ticket, _) in &credits {
+                    handle.bucket_through.fetch_max(*ticket, Ordering::SeqCst);
+                }
+                manager.replication().wake_bucket();
+                continue;
+            };
+            permission = Some((manager.clone(), (capture_epoch, grant)));
+        }
         let append = if entries.is_empty() {
             None
         } else {
@@ -5518,6 +5765,8 @@ async fn ship_loop(
         let submitted = asyncrt::mono_ms();
         inflight.push_back(Box::pin(async move {
             ShipRound {
+                permission,
+                appended,
                 #[cfg(all(test, cellar_internal_tests))]
                 observer_rounds,
                 completion: match append {
@@ -5557,6 +5806,8 @@ enum ShipRoundCompletion {
 
 /// One pipelined round's completion, applied strictly in submission order.
 struct ShipRound {
+    appended: BTreeSet<(String, u64, u64)>,
+    permission: Option<(Arc<crate::node_log::NodeLogManager>, PeerGrant)>,
     #[cfg(all(test, cellar_internal_tests))]
     observer_rounds: Vec<LtxFleetCaptureForWorld>,
     completion: ShipRoundCompletion,
@@ -5671,7 +5922,30 @@ fn apply_round(
     for observer in &round.observer_rounds {
         observer.finish(LtxFleetCaptureStatusForWorld::Applied);
     }
+    let eligible = round
+        .permission
+        .as_ref()
+        .is_none_or(|(manager, permission)| manager.proof_grant(true) == Some(*permission));
     for (handle, tickets, position) in round.credits {
+        if let Some((manager, grant)) = &round.permission {
+            // An empty or mixed round can only inherit real peer evidence
+            // for this cell in the same uninterrupted grant interval.
+            let appended =
+                round
+                    .appended
+                    .contains(&(handle.identity.0.clone(), handle.identity.1, position));
+            let prior = *handle.peer_prefix.lock().unwrap();
+            if !eligible || (!appended && prior != Some((*grant, position))) {
+                if appended {
+                    handle.shipped_txid.fetch_max(position, Ordering::SeqCst);
+                }
+                handle.bucket_through.fetch_max(tickets, Ordering::SeqCst);
+                manager.replication().wake_bucket();
+                handle.ready.notify_waiters();
+                continue;
+            }
+            *handle.peer_prefix.lock().unwrap() = Some((*grant, position));
+        }
         #[cfg(all(test, cellar_internal_tests))]
         handle.record_fleet_credit_for_world(tickets, position, proof_last_seq);
         handle.shipped_txid.fetch_max(position, Ordering::SeqCst);

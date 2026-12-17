@@ -39,6 +39,8 @@ struct OwnerWireOwned {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(try_from = "NodeLeaseWireRaw")]
 pub(crate) struct NodeLeaseWire {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) profile: Option<String>,
     pub(crate) lineage: String,
     pub(crate) node: String,
     pub(crate) expires_ms: u64,
@@ -171,6 +173,7 @@ impl NodeLeaseWire {
 /// lease field names and probe-key fallbacks are intentionally unsupported.
 #[derive(Deserialize)]
 struct NodeLeaseWireRaw {
+    profile: Option<String>,
     lineage: String,
     node: String,
     expires_ms: u64,
@@ -193,6 +196,7 @@ impl TryFrom<NodeLeaseWireRaw> for NodeLeaseWire {
         crate::machine::validate_node_name(&raw.node)?;
         crate::machine::validate_node_name(&raw.generation)?;
         Ok(Self {
+            profile: raw.profile,
             lineage: raw.lineage,
             node: raw.node,
             expires_ms: raw.expires_ms,
@@ -384,6 +388,7 @@ struct PreparedNodeLineage {
 /// store definitively returned HTTP 412, or the attempt provably wrote no
 /// object. See [`LeaseCasError`].
 pub struct BucketOwnership {
+    profile: std::sync::OnceLock<Option<std::sync::Arc<crate::node_log::Profile>>>,
     bucket: Bucket,
     lease_bucket: Bucket,
     /// Runs every request on `lease_bucket` when the node supplied one, so its
@@ -507,6 +512,7 @@ impl BucketOwnership {
             lease_executor: None,
             node,
             probe_public_key,
+            profile: std::sync::OnceLock::new(),
             lineage: std::sync::OnceLock::new(),
             live: Arc::new(LiveLoad::default()),
             lease_ttl_ms: 0,
@@ -516,6 +522,24 @@ impl BucketOwnership {
             own_log: std::sync::Mutex::new((0, None)),
             applied: tokio::sync::watch::channel((String::new(), 0)).0,
         }
+    }
+
+    pub(crate) fn profile(&self) -> Option<&std::sync::Arc<crate::node_log::Profile>> {
+        self.profile.get().and_then(Option::as_ref)
+    }
+
+    pub(crate) async fn bind_profile(
+        &self,
+        root: &std::path::Path,
+        policy: Option<crate::node_log::FleetDurabilityPolicy>,
+    ) -> anyhow::Result<()> {
+        let profile =
+            crate::node_log::Profile::bind(&self.bucket, root, &self.node, policy).await?;
+        anyhow::ensure!(
+            self.lineage.get().is_none() && self.profile.set(profile).is_ok(),
+            "late Fleet profile installation"
+        );
+        Ok(())
     }
 
     /// Capture the persistent node identity before actor/log construction.
@@ -533,11 +557,27 @@ impl BucketOwnership {
                         wire.node == self.node,
                         "node lineage root identity mismatch"
                     );
+                    anyhow::ensure!(
+                        wire.profile.as_deref() == self.profile().map(|p| p.digest.as_str()),
+                        "node Fleet authority mismatch"
+                    );
+                    if let Some(profile) = self.profile() {
+                        anyhow::ensure!(
+                            wire.lineage == profile.policy.nodes[&self.node].disk,
+                            "node Fleet disk changed"
+                        );
+                    }
                     PreparedNodeLineage {
                         value: wire.lineage,
                         retained_root: true,
                     }
                 }
+                None if self.profile().is_some() => PreparedNodeLineage {
+                    value: self.profile().unwrap().policy.nodes[&self.node]
+                        .disk
+                        .clone(),
+                    retained_root: false,
+                },
                 None => {
                     let mut bytes = [0u8; 16];
                     rand::RngCore::fill_bytes(&mut crate::asyncrt::rng("node_lineage"), &mut bytes);
@@ -742,7 +782,7 @@ impl BucketOwnership {
             .collect())
     }
 
-    async fn read_capacity_leases(&self) -> anyhow::Result<Vec<NodeLeaseWire>> {
+    pub(crate) async fn read_capacity_leases(&self) -> anyhow::Result<Vec<NodeLeaseWire>> {
         self.read_capacity_lease_bodies()
             .await?
             .iter()
@@ -1093,6 +1133,7 @@ impl BucketOwnership {
         // still learns what the possibly-landed body carried.
         *stamped = log_state_from_wire(&log);
         let body = serde_json::to_vec(&NodeLeaseWire {
+            profile: self.profile().map(|p| p.digest.clone()),
             lineage: self.lineage().unwrap().to_owned(),
             node: record.node.clone(),
             expires_ms: record.expires_ms,

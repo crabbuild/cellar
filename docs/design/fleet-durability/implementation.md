@@ -8,7 +8,9 @@ Purpose: Deliver stronger ordinary Fleet durability in dependency order, from re
 
 **Delivery status.** [FD-01](fd-01.md) and [FD-02](fd-02.md) passed
 their local acceptance cases. [FD-03](fd-03.md) and [FD-05](fd-05.md)
-are in progress. Protected mode remains disabled. FD-01 through FD-15 form
+are in progress. The [FD-04 placement](fd-04.md) and [FD-06 limits](fd-06.md)
+are experimental and await prerequisite qualification. Use only disposable
+lab deployments for the opt-in profile. FD-01 through FD-15 form
 the protected Fleet release. FD-16 and FD-17 are separate decisions that
 can finish with a documented rejection.
 
@@ -115,6 +117,8 @@ Use only isolated fresh storage for changed record shapes.
 
 ### FD-04 · Require independent failure domains
 
+[Implementation evidence](fd-04.md)
+
 **Enforce independent placement.** Add a bounded pure selector with
 deterministic ties. Feed trusted host/zone facts and lineage through
 [lease observations](../../../crates/cellar/fleet/ownership.rs). Recheck
@@ -143,6 +147,8 @@ high-water usage, outstanding physical workers and final refunds. Test store
 stalls, filesystem exhaustion, cancellation and shutdown under saturation.
 
 ### FD-06 · Enforce outstanding history and age limits
+
+[Implementation evidence](fd-06.md)
 
 **Enforce exposure limits.** Implement the [exposure ledger](README.md#exposure-ledger)
 and deterministic transition tests. Integrate reservation before submission,

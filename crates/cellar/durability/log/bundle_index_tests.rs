@@ -488,6 +488,7 @@ async fn dead_leader_sweep_reuses_only_unchanged_logless_tombstones() -> anyhow:
         let node = "peer-test";
         let key = lease_key(node);
         let mut lease = crate::ownership_store::NodeLeaseWire {
+            profile: None,
             lineage: manager.lineage.clone(),
             node: node.into(),
             expires_ms: 0,

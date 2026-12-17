@@ -210,6 +210,7 @@ pub use crate::native_deploy::{
 pub use crate::node_lifecycle::{
     FenceReason, FenceReport, NodeOutcome, ShutdownMode, ShutdownPolicy, ShutdownReport,
 };
+pub use crate::node_log::{FleetDisk, FleetDurabilityPolicy};
 pub use crate::node_log::{LogStreamDuplex, LogStreamIo, LogTransport, SignedPeerTransport};
 pub use crate::ownership_store::LiveLoad;
 pub use crate::peer_auth::PeerAuth;

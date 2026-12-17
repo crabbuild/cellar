@@ -2982,3 +2982,124 @@ async fn signed_cron_history_forwards_without_arming_and_refuses_other_protocols
     management.shutdown().await;
     Ok(())
 }
+
+fn protected_policy() -> FleetDurabilityPolicy {
+    FleetDurabilityPolicy {
+        revision: 1,
+        minimum_followers: 2,
+        target_followers: 2,
+        distinct_zones: true,
+        observation_ms: 10_000,
+        max_rows: 100_000,
+        max_bytes: 256 << 20,
+        max_age_ms: 10_000,
+        nodes: ["east", "west", "north"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, node)| {
+                (
+                    node.to_owned(),
+                    FleetDisk {
+                        disk: format!("{i:032x}"),
+                        host: node.into(),
+                        region: "test".into(),
+                        zone: node.into(),
+                    },
+                )
+            })
+            .collect(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn protected_fleet_pins_authority_including_bucket_only_and_rejects_replacement_disk(
+) -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let bucket = Bucket::open_dev(&root.path().join("fleet.sqlite"))?;
+    let core = Executor::new("fleet-pin")?;
+    let policy = protected_policy();
+    policy.provision(&bucket).await?;
+    policy.provision(&bucket).await?;
+    let dir = root.path().join("east");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join("fleet-disk"), &policy.nodes["east"].disk)?;
+    let (config, services) = inputs("east", &dir, &core, Some(bucket.clone()), 10).await?;
+    let node = Node::start_with_fleet_policy(
+        config,
+        services,
+        graph(),
+        applications("a", None)?,
+        policy.clone(),
+    )
+    .await?;
+    ready(&node).await?;
+    let lease: serde_json::Value =
+        serde_json::from_slice(&bucket.get("nodes/east.json").await?.unwrap().0)?;
+    assert_eq!(lease["profile"], policy.digest()?);
+    assert_eq!(lease["lineage"], policy.nodes["east"].disk);
+    stopped(node).await?;
+    for case in ["missing", "conflict", "wrong disk"] {
+        let (config, mut services) = inputs("east", &dir, &core, Some(bucket.clone()), 10).await?;
+        services.fleet.as_mut().unwrap().fleet_durability = false;
+        let mut changed = policy.clone();
+        if case == "conflict" {
+            changed.minimum_followers = 1;
+        }
+        if case == "wrong disk" {
+            std::fs::write(dir.join("fleet-disk"), &policy.nodes["west"].disk)?;
+        }
+        let result = if case == "missing" {
+            Node::start(config, services, graph(), applications("a", None)?).await
+        } else {
+            Node::start_with_fleet_policy(
+                config,
+                services,
+                graph(),
+                applications("a", None)?,
+                changed,
+            )
+            .await
+        };
+        let message = format!(
+            "{:#}",
+            result.err().context("invalid protected start succeeded")?
+        );
+        let expected = if case == "wrong disk" {
+            "disk identity mismatch"
+        } else {
+            "conflicting Fleet durability authority"
+        };
+        ensure!(
+            message.contains(expected),
+            "{case} failed for unexpected reason {message}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn protected_fleet_policy_requires_unique_disks_and_positive_limits() -> Result<()> {
+    let policy = protected_policy();
+    let original = policy.digest()?;
+    let mut changed = policy.clone();
+    changed.nodes.get_mut("north").unwrap().zone = "shared".into();
+    assert_ne!(changed.digest()?, original);
+    changed.nodes.get_mut("north").unwrap().disk = policy.nodes["east"].disk.clone();
+    assert!(changed.validate().is_err());
+    for field in [
+        "revision",
+        "minimum_followers",
+        "target_followers",
+        "max_bytes",
+        "max_rows",
+        "max_age_ms",
+        "observation_ms",
+    ] {
+        let mut value = serde_json::to_value(&policy)?;
+        value[field] = serde_json::json!(0);
+        assert!(serde_json::from_value::<FleetDurabilityPolicy>(value)?
+            .validate()
+            .is_err());
+    }
+    Ok(())
+}

@@ -277,7 +277,14 @@ pub(super) fn run_observed(
         // also completes run_until through the returned node outcome.
         #[cfg(unix)]
         let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        let node = Node::start(config, services, graph, applications).await?;
+        let node = match std::env::var_os("CELLAR_PERF_FLEET_POLICY") {
+            Some(value) => {
+                let policy:cellar::sdk::FleetDurabilityPolicy=serde_json::from_str(value.to_str().context("invalid Fleet policy encoding")?)?;
+                policy.provision(&services.fleet.as_ref().context("missing lab fleet")?.bucket).await?;
+                Node::start_with_fleet_policy(config,services,graph,applications,policy).await?
+            }
+            None => Node::start(config,services,graph,applications).await?,
+        };
         report(serde_json::json!({
             "event": "embedded_node_started", "executors": "caller_owned",
             "max_resident": resident, "max_cached_routes": cached_routes,

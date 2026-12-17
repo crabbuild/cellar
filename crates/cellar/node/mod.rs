@@ -5125,6 +5125,20 @@ async fn async_main(
     let resume_generation = crate::runtime::take_clean_reload_generation(&data_dir, &node);
     let clean_reload_candidate = resume_generation.is_some();
     let drain_pins = DrainPinRegistry::default();
+    let profile = std::env::var_os("CELLAR_FLEET_POLICY")
+        .map(
+            |value| -> anyhow::Result<crate::node_log::FleetDurabilityPolicy> {
+                Ok(serde_json::from_str(
+                    value.to_str().context("non-UTF8 CELLAR_FLEET_POLICY")?,
+                )?)
+            },
+        )
+        .transpose()?;
+    if let Some(Ownership::Bucket(store)) = &ownership {
+        store.bind_profile(&data_dir, profile).await?;
+    } else {
+        anyhow::ensure!(profile.is_none(), "protected Fleet requires bucket storage");
+    }
     let actor = Actor::from_environment_with_services(
         AdmissionLimits {
             resident: max_resident,
@@ -5167,13 +5181,14 @@ async fn async_main(
     // leaders replicate here live under the node's data dir beside the cell
     // databases.
     let follower = match &actor.ownership {
-        Ownership::Bucket(bucket_ownership) if settings.bucket.is_some() => {
-            Some(Arc::new(crate::node_log::FollowerStore::new(
+        Ownership::Bucket(bucket_ownership) if settings.bucket.is_some() => Some(Arc::new(
+            crate::node_log::FollowerStore::new(
                 &data_dir,
                 Some(Arc::new(bucket_ownership.bucket_client())),
                 &node,
-            )))
-        }
+            )
+            .with_profile(bucket_ownership.profile()),
+        )),
         _ => None,
     };
     #[cfg(all(test, cellar_internal_tests))]

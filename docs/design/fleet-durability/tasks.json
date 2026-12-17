@@ -50,7 +50,7 @@
       "id": "FD-04",
       "title": "Require independent failure domains",
       "owner": "Fleet ownership and log manager",
-      "status": "TODO",
+      "status": "BLOCKED",
       "depends_on": [
         "FD-03"
       ],
@@ -58,7 +58,9 @@
         "F04",
         "F05"
       ],
-      "evidence": []
+      "evidence": [
+        "fd-04.md"
+      ]
     },
     {
       "id": "FD-05",
@@ -79,7 +81,7 @@
       "id": "FD-06",
       "title": "Enforce outstanding history and age limits",
       "owner": "Logic, actor and replication",
-      "status": "TODO",
+      "status": "BLOCKED",
       "depends_on": [
         "FD-02",
         "FD-03",
@@ -91,7 +93,9 @@
         "F07",
         "F08"
       ],
-      "evidence": []
+      "evidence": [
+        "fd-06.md"
+      ]
     },
     {
       "id": "FD-07",

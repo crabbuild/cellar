@@ -650,9 +650,33 @@
       "category": "Design and evidence"
     },
     {
+      "path": "design/fleet-durability/fd-04.md",
+      "title": "FD-04 · Independent follower placement",
+      "summary": "Record the experimental placement changes and the cases still blocking qualification.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
       "path": "design/fleet-durability/fd-05.md",
       "title": "FD-05 · Bounded dirty-cell selection",
       "summary": "Track the first F06 work on capture and physical resources.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/fleet-durability/fd-06.md",
+      "title": "FD-06 · Outstanding history and age",
+      "summary": "Record the exposure limit implementation and its qualification boundary.",
       "roles": [
         "builder",
         "platform",

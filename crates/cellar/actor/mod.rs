@@ -1080,6 +1080,7 @@ struct EffectTiming {
 }
 
 pub struct CompletedEffect {
+    pending_proof: Option<Box<(crate::ltx_repl::PendingProof, u64)>>,
     event: Event,
     timing: Option<EffectTiming>,
 }
@@ -1088,6 +1089,7 @@ impl CompletedEffect {
     fn plain(event: Event) -> Self {
         Self {
             event,
+            pending_proof: None,
             timing: None,
         }
     }
@@ -1095,6 +1097,7 @@ impl CompletedEffect {
     fn timed(event: Event, cell: String, stage: RouteStage, started_mono_ms: u64) -> Self {
         Self {
             event,
+            pending_proof: None,
             timing: Some(EffectTiming {
                 cell,
                 stage,
@@ -2851,6 +2854,38 @@ impl Actor {
         match input {
             ActorInput::Message(message) => self.handle_message(message, out),
             ActorInput::Completed(completed) => {
+                if let Some(pending) = completed.pending_proof {
+                    let (proof, started) = *pending;
+                    if !proof.valid() {
+                        // The grant changed while the completion was in the
+                        // mailbox. Reuse its original deadline and ticket.
+                        let Event::DurableReached { op, result, .. } = completed.event else {
+                            unreachable!("pending durability proof on a different effect")
+                        };
+                        let proofs = self.output_proofs.clone();
+                        out.spawn_scoped(async move {
+                            let covered = proof.bucket().await;
+                            proofs.finish(
+                                covered.then_some(cellar_logic::ProofSource::Bucket),
+                                crate::asyncrt::mono_us().saturating_sub(started),
+                            );
+                            CompletedEffect::plain(Event::DurableReached {
+                                op,
+                                result: if covered {
+                                    result
+                                } else {
+                                    Err(Failure::Ambiguous)
+                                },
+                                source: cellar_logic::ProofSource::Bucket,
+                            })
+                        });
+                        return;
+                    }
+                    self.output_proofs.finish(
+                        Some(cellar_logic::ProofSource::Fleet),
+                        crate::asyncrt::mono_us().saturating_sub(started),
+                    );
+                }
                 let route_cell = completed.timing.as_ref().map(|timing| timing.cell.clone());
                 if let Some(timing) = completed.timing {
                     self.record_effect_timing(timing);
@@ -4063,6 +4098,12 @@ impl Actor {
                 if let Some(runtime) = self.host.clone() {
                     let proofs = self.output_proofs.clone();
                     proofs.start();
+                    let protected = self
+                        .node_log
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .filter(|manager| manager.exposure.is_some());
                     out.spawn_scoped(async move {
                         let started = crate::asyncrt::mono_us();
                         // The replicator reports the position it actually
@@ -4070,17 +4111,37 @@ impl Actor {
                         // core acks only if the position covers this write,
                         // and decides per source whether ownership
                         // verification must run first (Effect::VerifyOwnership).
-                        let (result, source) =
-                            match runtime.await_durable(&cell, epoch, position).await {
-                                Ok((durable, source)) => (Ok(durable), source),
-                                Err(error) => {
-                                    eprintln!(
-                                        "cellar output-gate durability proof failed for {cell} \
+                        let reached = match protected {
+                            Some(manager) => {
+                                manager
+                                    .replication()
+                                    .protected_output(manager.clone(), &cell, epoch, position)
+                                    .await
+                            }
+                            None => runtime
+                                .await_durable(&cell, epoch, position)
+                                .await
+                                .map(|(value, source)| (value, source, None)),
+                        };
+                        let (result, source) = match reached {
+                            Ok((durable, source, Some(proof))) => {
+                                let mut completed = CompletedEffect::plain(Event::DurableReached {
+                                    op,
+                                    result: Ok(durable),
+                                    source,
+                                });
+                                completed.pending_proof = Some(Box::new((proof, started)));
+                                return completed;
+                            }
+                            Ok((durable, source, None)) => (Ok(durable), source),
+                            Err(error) => {
+                                eprintln!(
+                                    "cellar output-gate durability proof failed for {cell} \
                                          epoch {epoch}: {error:#}"
-                                    );
-                                    (Err(Failure::Ambiguous), cellar_logic::ProofSource::Bucket)
-                                }
-                            };
+                                );
+                                (Err(Failure::Ambiguous), cellar_logic::ProofSource::Bucket)
+                            }
+                        };
                         proofs.finish(
                             result.is_ok().then_some(source),
                             crate::asyncrt::mono_us().saturating_sub(started),
