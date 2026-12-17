@@ -1,5 +1,9 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
+import {
+  NodeDurability,
+  type DurabilitySample,
+} from "@/components/node-durability"
 import { NodeStopControls } from "@/components/node-stop-controls"
 import { useState } from "react"
 import { useMutation, useQueryClient } from "@tanstack/react-query"
@@ -29,6 +33,7 @@ import { date, fleetPath, request, type Node } from "@/lib/api"
 import { useSession } from "@/lib/session"
 
 type Live = {
+  durability?: DurabilitySample | null
   generation: string
   authoritative: boolean
   fleet_ready: boolean
@@ -160,6 +165,14 @@ export function NodeControls({ fleet, node }: { fleet: string; node: Node }) {
             ) : null}
           </dl>
         ) : null}
+        {observed && (
+          <NodeDurability
+            key={observed.observed_at}
+            generation={node.generation}
+            sample={observed.durability}
+            current={node.lease_current && !mutation.error}
+          />
+        )}
         {mutation.error ? (
           <Alert variant="destructive">
             <AlertTitle>Node action failed</AlertTitle>

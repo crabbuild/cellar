@@ -510,6 +510,7 @@ test("node controls discover capabilities and send the selected generation", asy
   await page
     .getByRole("button", { name: "Inspect live state", exact: true })
     .click()
+  await expect(page.getByText("Durability sample unavailable")).toBeVisible()
   await expect(
     page.getByRole("button", { name: "Reload deployment", exact: true })
   ).toBeDisabled()
@@ -2316,4 +2317,82 @@ test("cron execution history keeps adoption, acceptance and interruption distinc
     "Empty history is not evidence"
   )
   expect(queries).toEqual(["?limit=50", "?limit=50&before=1"])
+})
+
+test("node durability separates decisions from releases and hides reset counters", async ({
+  page,
+}) => {
+  let generation = "gen-0"
+  await page.route("**/nodes/*/action", (route) =>
+    route.fulfill({
+      json: {
+        result: {
+          generation: "gen-0",
+          authoritative: true,
+          fleet_ready: true,
+          draining: false,
+          observed_at: Date.now(),
+          capabilities: { balancing: false, reload: false },
+          deployment: null,
+          durability: {
+            generation,
+            sampled_ms: Date.now() - 60_000,
+            completeness: "partial",
+            authoritative: true,
+            adapter: { started: 4, fleet: 3, bucket: 1, errors: 0 },
+            decisions: {
+              default: {
+                fleet: {
+                  accepted: 2,
+                  rejected: 1,
+                  released_outputs: 7,
+                  refused_outputs: 1,
+                },
+              },
+            },
+          },
+        },
+      },
+    })
+  )
+  await page.getByRole("link", { name: /node-vancouver-01/ }).click()
+  const inspect = page.getByRole("button", {
+    name: "Inspect live state",
+    exact: true,
+  })
+  await inspect.click()
+  const panel = page.getByRole("region", { name: "Durability" })
+  await expect(panel).toContainText("Partial sample")
+  await expect(panel).toContainText("Stale sample")
+  await expect(panel.getByRole("row").nth(1).getByRole("cell")).toHaveText([
+    "3",
+    "2",
+    "1",
+    "7",
+    "1",
+  ])
+  await expect(panel.getByRole("row").nth(2).getByRole("cell")).toHaveText([
+    "1",
+    "Unknown",
+    "Unknown",
+    "Unknown",
+    "Unknown",
+  ])
+  generation = "gen-1"
+  await inspect.click()
+  await expect(panel).toHaveCount(0)
+  await expect(
+    page.getByText("Node generation changed. Inspect live state again.")
+  ).toBeVisible()
+})
+
+test("empty fleets show no node observations or durability counters", async ({
+  page,
+}) => {
+  await page.route(/\/nodes(\?.*)?$/, (route) =>
+    route.fulfill({ json: pageOf([]) })
+  )
+  await page.getByRole("button", { name: "Refresh", exact: true }).click()
+  await expect(page.getByText("No node observations")).toBeVisible()
+  await expect(page.getByRole("region", { name: "Durability" })).toHaveCount(0)
 })

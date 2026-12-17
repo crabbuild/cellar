@@ -252,3 +252,129 @@ fn handoff_reports_the_current_refusal_until_alarm_coverage_arrives() {
         .any(|effect| matches!(effect, Effect::EnsureDurable { .. })));
     assert!(state.drain_pins().is_empty());
 }
+
+#[test]
+fn shared_barrier_counts_one_verdict_and_each_output_only_after_authority() {
+    for decision in [Some(true), Some(false), None] {
+        let accepted = decision == Some(true);
+        let mut state = resident();
+        let output = |request, position| Event::Output {
+            request,
+            channel: Channel::Response,
+            position,
+            observed: None,
+            epoch: Some(8),
+        };
+        on_event(
+            &mut state,
+            Event::Request {
+                request: 2,
+                cell: CELL.into(),
+            },
+        );
+        let effects = on_event(&mut state, output(1, Some(2)));
+        let op = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::AwaitDurable { op, .. } => Some(*op),
+                _ => None,
+            })
+            .unwrap();
+        let trailing = on_event(&mut state, output(2, None));
+        assert!(!trailing
+            .iter()
+            .any(|effect| matches!(effect, Effect::Release { .. })));
+        let verify = on_event(
+            &mut state,
+            Event::DurableReached {
+                op,
+                source: ProofSource::Bucket,
+                result: Ok(2),
+            },
+        );
+        assert!(verify
+            .iter()
+            .any(|effect| matches!(effect, Effect::VerifyOwnership { .. })));
+        assert_eq!(state.gate_outcomes(), Default::default());
+        let verdict = match decision {
+            Some(accepted) => Event::OwnershipVerified {
+                op,
+                result: if accepted {
+                    Ok(())
+                } else {
+                    Err(Failure::Ambiguous)
+                },
+            },
+            None => Event::TimerFired {
+                timer: Timer::OperationDeadline { op },
+                now_ms: 30_001,
+                now_mono_ms: 30_001,
+            },
+        };
+        let effects = on_event(&mut state, verdict);
+        let releases = effects.iter().filter(
+            |effect| matches!(effect, Effect::Release { result, .. } if result.is_ok() == accepted),
+        );
+        assert_eq!(releases.count(), 2);
+        let outcomes = state.gate_outcomes();
+        assert_eq!(outcomes.bucket.accepted, u64::from(accepted));
+        assert_eq!(outcomes.bucket.rejected, u64::from(!accepted));
+        assert_eq!(outcomes.bucket.released_outputs, 2 * u64::from(accepted));
+        assert_eq!(outcomes.bucket.refused_outputs, 2 * u64::from(!accepted));
+        assert_eq!(outcomes.last.unwrap().op, op);
+        let late = on_event(&mut state, Event::OwnershipVerified { op, result: Ok(()) });
+        assert!(!late
+            .iter()
+            .any(|effect| matches!(effect, Effect::Release { .. })));
+        assert_eq!(state.gate_outcomes(), outcomes);
+    }
+}
+
+#[test]
+fn fence_after_adapter_success_refuses_the_gate_before_a_late_ownership_reply() {
+    let mut state = resident();
+    let effects = on_event(
+        &mut state,
+        Event::Output {
+            request: 1,
+            channel: Channel::Response,
+            position: Some(5),
+            observed: None,
+            epoch: Some(8),
+        },
+    );
+    let op = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::AwaitDurable { op, .. } => Some(*op),
+            _ => None,
+        })
+        .unwrap();
+    on_event(
+        &mut state,
+        Event::DurableReached {
+            op,
+            source: ProofSource::Bucket,
+            result: Ok(5),
+        },
+    );
+    let refused = on_event(&mut state, Event::NodeFenced);
+    assert!(refused.iter().any(|effect| matches!(
+        effect,
+        Effect::Release {
+            request: 1,
+            result: Err(RequestError::NodeFenced),
+            ..
+        }
+    )));
+    let outcomes = state.gate_outcomes();
+    assert_eq!(outcomes.bucket.accepted, 0);
+    assert_eq!(outcomes.bucket.rejected, 1);
+    assert_eq!(outcomes.bucket.refused_outputs, 1);
+    let late = on_event(&mut state, Event::OwnershipVerified { op, result: Ok(()) });
+    assert!(!late
+        .iter()
+        .any(|effect| matches!(effect, Effect::Release { .. })));
+    assert_eq!(state.gate_outcomes(), outcomes);
+    assert_eq!(resident().gate_outcomes(), Default::default());
+}

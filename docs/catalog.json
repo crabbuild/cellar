@@ -602,6 +602,90 @@
       "category": "Design and evidence"
     },
     {
+      "path": "design/fleet-durability/README.md",
+      "title": "Fleet durability and safe node removal",
+      "summary": "Specify when ordinary Fleet can acknowledge from peer disks, how to bound pending uploads, and how to retire a disk without losing another owner's recovery log.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/fleet-durability/fd-01.md",
+      "title": "FD-01 · Recovery before replay",
+      "summary": "Record the local F01 and F02 evidence for the implementation plan before changing Fleet behavior.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/fleet-durability/fd-02.md",
+      "title": "FD-02 · Observing final output decisions",
+      "summary": "Track F03 evidence for the Fleet durability plan and the operator view.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/fleet-durability/fd-03.md",
+      "title": "FD-03 · Follower eligibility",
+      "summary": "Track the width and activation portion of FD-03 against F04 and F05.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/fleet-durability/fd-05.md",
+      "title": "FD-05 · Bounded dirty-cell selection",
+      "summary": "Track the first F06 work on capture and physical resources.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/fleet-durability/implementation.md",
+      "title": "Fleet durability implementation plan",
+      "summary": "Deliver stronger ordinary Fleet durability in dependency order, from reproducible failure traces through controlled deployment and safe disk retirement.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/fleet-durability/qualification.md",
+      "title": "Fleet durability acceptance and rollout",
+      "summary": "Define the tests, failure evidence, deployment decisions and recovery actions required to ship protected Fleet durability.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
       "path": "design/javascript-bridge-performance-2026-10-22.md",
       "title": "JS/TS bridge performance — 2026-10-22",
       "summary": "Compare recorded V8 and Node bridge measurements, failure cases, workload assumptions, and reproduction inputs.",

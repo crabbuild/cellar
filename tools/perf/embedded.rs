@@ -132,6 +132,12 @@ pub(super) fn run_observed(
         threads > 0 && resident > 0 && requests > 0 && shutdown_ms > 0,
         "invalid node limits"
     );
+    let transport = setting("CELLAR_PERF_LOG_TRANSPORT", String::from("http"))?;
+    let ordered_streams = match transport.as_str() {
+        "http" => false,
+        "stream" => true,
+        _ => anyhow::bail!("CELLAR_PERF_LOG_TRANSPORT must be http or stream"),
+    };
     let fleet_durability = match std::env::var("CELLAR_PERF_DURABILITY")?.as_str() {
         "fleet" => true,
         "bucket" => false,
@@ -208,7 +214,10 @@ pub(super) fn run_observed(
             log_transport: Arc::new(cellar::sdk::SignedPeerTransport::from_clients(
                 peer_http.clone(), stream_http, auth.clone(),
             )),
-            log: LogOptions::default(),
+            log: LogOptions {
+                ordered_streams,
+                ..LogOptions::default()
+            },
             fleet_durability,
         };
         let actor = ActorOptions {
@@ -273,7 +282,7 @@ pub(super) fn run_observed(
             "event": "embedded_node_started", "executors": "caller_owned",
             "max_resident": resident, "max_cached_routes": cached_routes,
             "max_requests": requests,
-            "lease_ttl_ms": lease_ms,
+            "lease_ttl_ms": lease_ms, "log_transport": transport,
             "operation_deadline_ms": operation_ms,
             "lease_generation": node.info().lease_generation,
             "log_level": log_level.to_string(),

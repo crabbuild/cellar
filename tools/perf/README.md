@@ -327,6 +327,40 @@ measure production network partitions, sustained independent arrivals,
 unbounded data growth, hot-cell skew or long soaks. Fleet acknowledgement may
 fall back to a bucket proof. Results do not certify a production fleet size.
 
+### Native follower recovery cuts
+
+Use [the witness driver](fleet_witness.py) for a disposable, single-host
+receipt audit. It needs Python 3.11+, RustFS on PATH and the native fault
+application. Each case starts isolated processes on loopback, uses new
+credentials and kills only its own processes. Use a fresh output directory.
+Keep its data, raw logs and operation journal outside the repository.
+
+```sh
+df -h ~/.cargo/targets/
+cargo build --locked -p cellar-main --all-features --bin cellar-perf-fault-cells
+root=$(mktemp -d "$HOME/Workspace/CrabBuild/witness-XXXXXX")
+python3 tools/perf/fleet_witness.py "$root/default" --decisions
+python3 tools/perf/fleet_witness.py "$root/default" --audit
+python3 tools/perf/fleet_witness.py "$root/ordered" --decisions --transport stream --burst 2 --scenario fleet marker withheld survivor
+python3 tools/perf/fleet_witness.py "$root/ordered" --audit --scenario fleet marker withheld survivor
+```
+
+The default cases are Bucket and Fleet controls, a retained follower,
+the only follower withheld and returned, one survivor out of two, and a
+corrupt retained bundle. The separate `marker` case denies the owner lease
+write that would set the first peer acknowledgement marker. It releases
+data uploads when that write is refused. Keep this case short so the
+owner can still demonstrate verified bucket fallback before lease expiry.
+
+The client fsyncs original attempts and outcomes, including one successful
+upstream reply that never reached the client. The offline audit checks
+checksums, acknowledgement order, proof counts, refusal evidence and the
+pre-replay state. With `--decisions` it also checks the final gate counts
+and a new generation with fresh counters. A serial fixture permits exact
+count reconciliation. Production workloads can share barriers. These cuts
+exercise the [local Fleet acceptance cases](../../docs/design/fleet-durability/qualification.md)
+and do not qualify independent disks or zones.
+
 ## Requested-size HTTP capacity lab
 
 FleetCare's `--profile capacity --node-resources capacity` selects 3,000 roots

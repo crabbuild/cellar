@@ -98,6 +98,30 @@ Do not call a lost fencing-report channel a genuine authority loss. Keep
 `NodeOutcome` semantics in incident evidence. For ambiguous client writes,
 query receipts or retry the same command ID; avoid issuing a new ID automatically.
 
+### Inspect Fleet durability
+
+Open a node and choose **Inspect live state**, or read
+`Node::durability_sample()` in an embedded application. The console uses
+the existing generation-checked metadata read. Match the generation and
+sample time before comparing counters. Refresh after 30 seconds, on
+authority loss or if the clock appears ahead. Discard a delta across
+generations. A missing sample, partial observation or unknown number
+cannot establish healthy coverage or authorize disk deletion.
+
+Adapter successes count completed storage waits. The default requirement
+breaks down final barrier decisions by observed source. A bucket wait can
+still fail ownership verification. The unknown group includes cancellations
+before a source returned. A single barrier can release many outputs, and
+an alarm may have none. Client delivery still needs independent receipts.
+The owner width describes the installed shipper at sampling time. Neither
+width nor the activation marker certifies an individual write.
+
+| Signal | Operator response | Required evidence before resuming |
+| --- | --- | --- |
+| Recovery reports no complete witness or a bad bundle | Keep the original disks, lease and objects. Stop replacement and cleanup. Restore the exact witness or verified original bundle. A blocked startup may have no live sample. | Successful recovery of the original generation followed by a pre-replay receipt audit |
+| Below target, degraded or growing resource pressure | Check peer availability, fsync latency, free disk and bucket upload progress. Reduce offered writes and pause removals. | Stable headroom, successful coverage and a current eligible set or verified bucket path |
+| Failed lease or rejected ownership verification | Withdraw ingress, preserve the typed outcome and reconcile ambiguous commands by ID. | Fresh authoritative sample for the serving generation and verified receipts |
+
 ## Routine maintenance
 
 Review capacity/backlog and overdue alarms, exercise credential rotation,

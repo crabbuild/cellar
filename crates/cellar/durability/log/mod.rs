@@ -302,11 +302,6 @@ where
     }
 }
 
-/// Followers a node recruits: three copies of an acknowledged write. The
-/// ensemble keeps acknowledging on fewer (`NodeLogManager::healthy`), and
-/// `maintain` grows it back to this width when peers allow.
-const RECRUIT_FOLLOWERS: usize = 2;
-
 /// The posture watch's retry interval while a repair can still make progress.
 const REPAIR_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -3009,6 +3004,7 @@ impl StreamWindow {
 /// contiguous. Membership and epoch are immutable — an ensemble change
 /// builds a new shipper and the manager swaps it.
 pub struct FleetShipper {
+    followers: log_tier::FollowerPolicy,
     node: String,
     transport: Arc<dyn LogTransport>,
     live_log: Arc<LiveLogTransitions>,
@@ -3087,7 +3083,7 @@ impl FleetShipper {
     }
 
     fn is_active(&self) -> bool {
-        !self.degraded.load(Ordering::SeqCst)
+        self.followers.permits(self.members.len()) && !self.degraded.load(Ordering::SeqCst)
     }
 }
 
@@ -4057,7 +4053,7 @@ impl FleetShipper {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = crate::ltx_repl::ShipCompletion> + Send + 'static>,
     > {
-        if self.members.is_empty() || batch.is_empty() {
+        if !self.followers.permits(self.members.len()) || batch.is_empty() {
             return Box::pin(std::future::ready(
                 crate::ltx_repl::ShipCompletion::unreserved(None),
             ));
@@ -4120,6 +4116,7 @@ impl FleetShipper {
             epoch: self.epoch,
             ensemble: self.record.ensemble.clone(),
         };
+        let followers = self.followers;
         let activated = self.activated.clone();
         let degraded = self.degraded.clone();
         let live_log = self.live_log.clone();
@@ -4153,7 +4150,15 @@ impl FleetShipper {
                         return crate::ltx_repl::ShipCompletion::reserved(None, outstanding);
                     }
                 }
-                return crate::ltx_repl::ShipCompletion::reserved(Some(last), outstanding);
+                // The round reservation prevents a swap through ordered
+                // credit. A concurrent degradation can still end eligibility
+                // while waiting for the activation write.
+                let marker = (activated.load(Ordering::SeqCst) && !degraded.load(Ordering::SeqCst))
+                    .then_some(epoch);
+                let credit = followers
+                    .allows_credit(&view, &ends, last, marker)
+                    .then_some(last);
+                return crate::ltx_repl::ShipCompletion::reserved(credit, outstanding);
             }
             degrade_shared(&degraded, epoch, "member append failed");
             crate::ltx_repl::ShipCompletion::reserved(None, outstanding)
@@ -4185,6 +4190,9 @@ pub(crate) const EPOCH_GC_CELLS_PER_PASS: usize = 32;
 /// Everything node-log recovery needs from the node: the bucket, the signed
 /// peer client, address resolution, and the raw per-cell upload.
 pub struct NodeLogManager {
+    followers: log_tier::FollowerPolicy,
+    /// Advisory only. Set when the lifecycle owner installs its registration.
+    fleet_requested: std::sync::OnceLock<bool>,
     node: String,
     lineage: String,
     /// The single-writer path for our own folded log state: publishes to
@@ -4363,6 +4371,7 @@ impl DurabilityOwner {
             ltx.register_durability(manager.clone())
                 .expect("a new durability owner cannot install on a stopped LTX service")
         });
+        let _ = manager.fleet_requested.set(fleet);
         Self::from_claimed_registration(manager, fleet, ltx, ltx_tasks, registration)
     }
 
@@ -4814,6 +4823,8 @@ impl NodeLogManager {
             ownership,
             ltx,
             transport,
+            followers: log_tier::FollowerPolicy::ORDINARY,
+            fleet_requested: std::sync::OnceLock::new(),
             inner: Mutex::new(None),
             bundle_seq: std::sync::atomic::AtomicU64::new(0),
             bundle_index: Mutex::new(BundleIndex::default()),
@@ -6130,6 +6141,36 @@ impl NodeLogManager {
         }
     }
 
+    /// Bounded observation of one installed shipper. Never scan cells or
+    /// storage, or infer durable coverage from submitted sequence numbers.
+    pub(crate) fn owner_observation(&self) -> Option<serde_json::Value> {
+        let fleet = *self.fleet_requested.get()?;
+        let current = self.inner.lock().unwrap().clone();
+        let installed = current.as_ref().map_or(0, |s| s.members.len());
+        let active = current.as_ref().is_some_and(|s| s.is_active());
+        let reason = match (fleet, installed, active) {
+            (false, _, _) => "bucket_only",
+            (true, 0, _) => "no_followers",
+            (true, _, false) => "degraded",
+            (true, width, true) if width < self.followers.target() => "below_target",
+            _ => "at_target",
+        };
+        Some(serde_json::json!({
+            "mode": if fleet { "fleet" } else { "bucket" },
+            "target": if fleet { self.followers.target() } else { 0 },
+            "minimum": if fleet { self.followers.minimum() } else { 0 },
+            "installed": installed,
+            "eligible": if fleet && active { installed } else { 0 },
+            "reason": reason,
+            "epoch": current.as_ref().map(|s| s.epoch),
+            "marker": current.as_ref().map(|s| s.activated.load(Ordering::Acquire)),
+            "in_flight_rounds": current.as_ref().map(|s| s.outstanding.load(Ordering::Acquire)),
+            "distinct_domains": null, "last_coverage": null, "outstanding_rows": null,
+            "outstanding_bytes": null, "oldest_ms": null, "reserved_bytes": null,
+            "blocked_recovery_phase": null
+        }))
+    }
+
     /// Followers in the installed ensemble, whether or not it is active.
     /// Currently recruited followers, for application health and metrics.
     pub fn ensemble_width(&self) -> usize {
@@ -6179,7 +6220,7 @@ impl NodeLogManager {
         // tail had one witness on a three-node fleet (denoland/celld#245).
         // The width check below returns before any change when no further
         // peer is eligible, so the cost is one peer listing per tick.
-        if self.healthy() && self.ensemble_width() >= RECRUIT_FOLLOWERS {
+        if self.healthy() && self.ensemble_width() >= self.followers.target() {
             return Ok(());
         }
         // Self-suspicion parks recruitment: opening epochs into our own
@@ -6208,7 +6249,7 @@ impl NodeLogManager {
             .filter(|peer| !self.health.lock().unwrap().quarantined(&peer.node, mono))
             // Replication factor and the in-sync floor are separate numbers:
             // recruit to the target, serve on one.
-            .take(RECRUIT_FOLLOWERS)
+            .take(self.followers.target())
             .map(|peer| Member {
                 node: peer.node,
                 addr: peer.addr,
@@ -6245,7 +6286,7 @@ impl NodeLogManager {
                 }
             }
         }
-        if members.is_empty() {
+        if !self.followers.permits(members.len()) {
             self.note_peer_shortfall();
             self.report_fleet_shortfall(live_peers, mono);
             return Ok(());
@@ -6254,6 +6295,10 @@ impl NodeLogManager {
             return Ok(()); // re-checked: the drain may regress between locks
         }
         let ensemble: BTreeSet<String> = members.iter().map(|member| member.node.clone()).collect();
+        anyhow::ensure!(
+            ensemble.len() == members.len(),
+            "duplicate node in follower candidate set"
+        );
         // The in-process folded state IS the record (single lease writer):
         // no bucket read, and no CAS-lost re-read loop — the only
         // concurrent mutation is a peer's recovery of our EXPIRED lease,
@@ -6348,6 +6393,7 @@ impl NodeLogManager {
             lanes.push(send);
         }
         *installed = Some(Arc::new(FleetShipper {
+            followers: self.followers,
             // The wire leader identity IS the session string: followers key
             // fragments and seal marks by it, so a restarted process's
             // appends can never collide with its predecessor's fragments.
@@ -7468,7 +7514,7 @@ fn spawn_maintenance(
                 // One follower satisfies the serving floor. A later peer
                 // still needs recruitment to reach the requested two-follower
                 // target; otherwise it waits for the 30-second maintenance pass.
-                if watcher.ensemble_width() >= RECRUIT_FOLLOWERS {
+                if watcher.ensemble_width() >= watcher.followers.target() {
                     continue;
                 }
             } else if repair_since.is_none() {

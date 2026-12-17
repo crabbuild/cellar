@@ -1419,6 +1419,16 @@ async fn public_nodes_drain_admitted_writes_isolate_fleets_and_leave_caller_exec
         call(&client, &b, reqwest::Method::POST, "/write").await? == "b:1",
         "fleet B state crossed"
     );
+    let sample = b.durability_sample().await?;
+    ensure!(
+        sample["generation"] == b.info().lease_generation
+            && sample["owner"]["mode"] == "fleet"
+            && sample["owner"]["installed"] == 0
+            && sample["owner"]["outstanding_bytes"].is_null()
+            && sample["decisions"]["default"]["bucket"]["accepted"] == 1
+            && sample["decisions"]["default"]["bucket"]["released_outputs"] == 1,
+        "unexpected isolated owner durability sample {sample}"
+    );
     let hold_client = client.clone();
     let address = a.info().public_address;
     let held = tokio::spawn(async move {

@@ -12,6 +12,7 @@ import threading
 import unittest
 from unittest import mock
 
+from fleet_witness import check_cut, check_decisions, operations_from_journal, replica, read_batch
 from faults import Ledger, LostResponse, audit_run, validate_isolation, validate_reply, validate_snapshot
 
 
@@ -196,6 +197,94 @@ class IsolationProofTests(unittest.TestCase):
         value["proof"]["caller_executors_alive"] = False
         with self.assertRaises(RuntimeError):
             validate_isolation(value)
+
+
+class WitnessTests(unittest.TestCase):
+    def test_final_decisions_require_current_samples_and_fresh_restart(self):
+        def sample(generation, accepted):
+            rows = {k: dict(accepted=0, released_outputs=0, refused_outputs=0, rejected=0)
+                    for k in ("bucket", "fleet", "unknown")}
+            rows["fleet"].update(accepted=accepted, released_outputs=accepted)
+            return dict(generation=generation, sampled_ms=1, authoritative=True,
+                        owner=dict(mode="fleet", installed=1), decisions={"default": rows})
+
+        cut = dict(case="fleet", lease=dict(generation="original", log=dict(ensemble=["node2"])),
+                   before=dict(fleet=0, bucket=0), after=dict(fleet=2, bucket=0),
+                   samples=[sample("original", 0), sample("original", 2)])
+        check_decisions(cut, sample("new", 0))
+        for restart in (None, sample("original", 0), sample("new", 1)):
+            with self.assertRaisesRegex(RuntimeError, "fresh process"):
+                check_decisions(cut, restart)
+        cut["samples"][1] = sample("original", 1)
+        with self.assertRaisesRegex(RuntimeError, "serial workload"):
+            check_decisions(cut, sample("new", 0))
+        cut["samples"][1] = None
+        with self.assertRaisesRegex(RuntimeError, "missing or stale"):
+            check_decisions(cut, sample("new", 0))
+
+    def test_marker_refusal_needs_real_lease_failure_and_bucket_credit(self):
+        log = dict(state="open", epoch=1, ensemble=["node2"], may_have_fleet_acks=False)
+        cut = dict(lease=dict(node="node1", lineage="a" * 32, generation="b" * 64, log=log),
+                   original=dict(node="node1"), previous={}, coverage={"log/node1/a/b/bundle/1": "digest"},
+                   before=dict(started=0, fleet=0, bucket=0, errors=0),
+                   after=dict(started=3, fleet=0, bucket=3, errors=0),
+                   requests=[dict(method="PUT", key="nodes/node1.json", denied=True, status=403)])
+        check_cut("marker", cut, 3)
+        cut["after"].update(bucket=2, fleet=1)
+        with self.assertRaisesRegex(RuntimeError, "adapter proof"):
+            check_cut("marker", cut, 3)
+        cut["after"].update(bucket=3, fleet=0)
+        log["may_have_fleet_acks"] = True
+        with self.assertRaisesRegex(RuntimeError, "unexpectedly published"):
+            check_cut("marker", cut, 3)
+        log["may_have_fleet_acks"] = False
+        cut["requests"].clear()
+        with self.assertRaisesRegex(RuntimeError, "failed marker"):
+            check_cut("marker", cut, 3)
+
+    def test_fault_scope_preserves_leases_and_cell_ownership(self):
+        for key in ("log/node1/a/b/bundle/e1-0.ltxb", "cells/Entity:id/ltx/e1/a"):
+            self.assertTrue(replica(key))
+        for key in ("nodes/node1.json", "cells/Entity:id/own.json", "catalog/node"):
+            self.assertFalse(replica(key))
+
+    def test_unsupported_cut_or_invented_peer_proof(self):
+        cut = dict(lease=dict(node="node1", lineage="a" * 32, generation="b" * 64,
+                              log=dict(state="open", epoch=1, ensemble=["node2"], may_have_fleet_acks=True)),
+                   original=dict(node="node1"), disks={"node2": {}}, previous={}, coverage={},
+                   before=dict(started=0, fleet=0, bucket=0, errors=0),
+                   after=dict(started=3, fleet=3, bucket=0, errors=0),
+                   requests=[dict(method="PUT", key="nodes/node1.json", denied=False, status=200),
+                             dict(method="PUT", key=f"log/node1/{'a' * 32}/{'b' * 64}/bundle/e1-0.ltxb",
+                                  denied=True, status=403)])
+        check_cut("withheld", cut, 3)
+        with self.assertRaisesRegex(RuntimeError, "unsupported failure cut"):
+            check_cut("lost", cut, 3)
+        with self.assertRaisesRegex(RuntimeError, "ensemble"):
+            check_cut("survivor", cut, 3)
+        cut["after"].update(bucket=1, fleet=2)
+        with self.assertRaisesRegex(RuntimeError, "adapter proof"):
+            check_cut("withheld", cut, 3)
+        cut["after"].update(bucket=0, fleet=3)
+        cut["lease"]["log"]["may_have_fleet_acks"] = False
+        with self.assertRaisesRegex(RuntimeError, "missing Fleet proof"):
+            check_cut("withheld", cut, 3)
+        cut["lease"]["log"]["may_have_fleet_acks"] = True
+        cut["coverage"]["log/node1/bundle"] = "present"
+        with self.assertRaisesRegex(RuntimeError, "bucket contains"):
+            check_cut("withheld", cut, 3)
+
+    def test_missing_journal_receipt_cannot_be_inferred_from_snapshot(self):
+        with tempfile.TemporaryDirectory() as root:
+            ledger = Ledger(pathlib.Path(root) / "operations.json", 1, 1)
+            ledger._append("attempt", operation_id=ledger.operations[0]["operation_id"], attempt=1)
+            ledger.close()
+            with self.assertRaisesRegex(RuntimeError, "original receipt"):
+                operations_from_journal(ledger.path.with_suffix(".jsonl"))
+
+    def test_damaged_batch_is_not_a_witness(self):
+        with self.assertRaisesRegex(RuntimeError, "checksum"):
+            read_batch(b"CLB1" + bytes(80))
 
 
 if __name__ == "__main__":

@@ -4974,26 +4974,32 @@ async fn bundle_loop(
     if flush_ms == 0 {
         return;
     }
+    let mut scan = cellar_logic::log_tier::CaptureScan::default();
     let mut tick = asyncrt::interval(Duration::from_millis(flush_ms));
     tick.set_missed_tick_behavior(asyncrt::MissedTickBehavior::Delay);
     loop {
         asyncrt::select_biased! {
             "a stop signal that ties the bundle tick prevents another bucket flush";
             _ = stop.stopped() => break,
-            _ = tick.tick() => {},
+            _ = async {
+                if scan.pending() {
+                    // Continue this flush without waiting another full interval.
+                    asyncrt::sleep(Duration::from_millis(1)).await;
+                } else {
+                    tick.tick().await;
+                }
+            } => {},
         }
         let installed = registered_durability(&registration).map(|targets| targets.manager.clone());
         let Some(active) = installed.filter(|sink| sink.bundle_active()) else {
+            scan = Default::default();
             continue;
         };
-        let work: Vec<((String, u64), CellHandle)> = {
+        let work = {
             let map = cells.lock().unwrap();
-            map.iter()
-                .filter(|(_, cell)| {
-                    cell.req_seq.load(Ordering::SeqCst) > cell.synced_seq.load(Ordering::SeqCst)
-                })
-                .map(|(key, cell)| (key.clone(), cell.clone()))
-                .collect()
+            scan.next_page(&map, |cell| {
+                cell.req_seq.load(Ordering::SeqCst) > cell.synced_seq.load(Ordering::SeqCst)
+            })
         };
         if work.is_empty() {
             continue;
@@ -5100,6 +5106,7 @@ async fn ship_loop(
     // the followers' truncate_to. This is what bounds follower disks, and
     // the ledger's epoch reset is what keeps a stale watermark from
     // truncating a fresh fragment.
+    let mut scan = cellar_logic::log_tier::CaptureScan::default();
     let mut ledger: cellar_logic::log_tier::ShipLedger<Vec<(CellHandle, u64)>> =
         cellar_logic::log_tier::ShipLedger::default();
     // Rounds in flight, completed strictly in submission order. A later
@@ -5224,7 +5231,7 @@ async fn ship_loop(
             false
         } else {
             let map = cells.lock().unwrap();
-            map.iter().any(|((cell, _), handle)| {
+            scan.any(&map, |((cell, _), handle)| {
                 cell.split_once(':')
                     .is_some_and(|(class, _)| class == crate::deploy::QUEUE_CLASS)
                     && {
@@ -5268,17 +5275,17 @@ async fn ship_loop(
             current_epoch = Some(capture_epoch);
         }
         ledger.observe_epoch(capture_epoch);
-        let work: Vec<((String, u64), CellHandle)> = {
+        let work = {
             let map = cells.lock().unwrap();
-            map.iter()
-                .filter(|(_, cell)| {
-                    let req = cell.req_seq.load(Ordering::SeqCst);
-                    req > cell.submitted_seq.load(Ordering::SeqCst)
-                        && req > cell.synced_seq.load(Ordering::SeqCst)
-                })
-                .map(|(key, cell)| (key.clone(), cell.clone()))
-                .collect()
+            scan.next_page(&map, |cell| {
+                let req = cell.req_seq.load(Ordering::SeqCst);
+                req > cell.submitted_seq.load(Ordering::SeqCst)
+                    && req > cell.synced_seq.load(Ordering::SeqCst)
+            })
         };
+        if scan.pending() {
+            dirty_ship.notify_one();
+        }
         scan_us += lap_us(&mut lap);
         if work.is_empty() {
             continue;

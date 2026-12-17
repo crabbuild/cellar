@@ -30,6 +30,7 @@ pub mod kv;
 pub mod log_evict;
 pub mod log_tier;
 mod output_gate;
+pub use output_gate::{BarrierDecision, BarrierOutcomes, GateOutcomes};
 pub mod peer;
 pub mod pressure;
 pub mod queue;
@@ -416,6 +417,7 @@ enum GateOwner {
 /// One local write held open by the output gate.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Barrier {
+    source: Option<ProofSource>,
     /// What opened it. An output's `channel` is returned verbatim in the
     /// release effect; nothing in the core reads it.
     owner: GateOwner,
@@ -829,6 +831,7 @@ pub struct State {
     /// underneath it; a fence drains these to a failed response so a write is
     /// never acknowledged after the node loses authority.
     barriers: BTreeMap<OpId, Barrier>,
+    gate_outcomes: GateOutcomes,
     /// Requests whose activity ended while a write of theirs was still on the
     /// output gate. The pin outlives the activity: it keeps the cell from being
     /// evicted under the gate, and keeps a later write of the same request able
@@ -1014,6 +1017,7 @@ impl State {
             admitted_gates: BTreeSet::new(),
             admitted_gate_cells: BTreeMap::new(),
             barriers: BTreeMap::new(),
+            gate_outcomes: GateOutcomes::default(),
             gate_pinned: BTreeSet::new(),
             worker_cursor: None,
             activity: ActivitySnapshot::default(),
@@ -3830,6 +3834,7 @@ impl State {
                 self.barriers.insert(
                     gate,
                     Barrier {
+                        source: None,
                         owner: GateOwner::Alarm {
                             alarm: op,
                             snapshot,
@@ -6133,6 +6138,7 @@ impl State {
             let Some(gate) = self.barriers.remove(&op) else {
                 continue;
             };
+            self.gate_outcomes.record(op, &gate, false);
             let GateOwner::Output(owner) = gate.owner else {
                 unreachable!("only output gates were selected")
             };
@@ -6925,6 +6931,7 @@ impl State {
             let Some(gate) = self.barriers.remove(&op) else {
                 continue;
             };
+            self.gate_outcomes.record(op, &gate, false);
             match gate.owner {
                 GateOwner::Output(held) => {
                     self.gate_pinned.remove(&held.request);
@@ -7172,7 +7179,8 @@ impl State {
         // must fail rather than be acknowledged — the fence and the fail are
         // atomic. A late DurableReached for a drained op is ignored.
         self.gate_pinned.clear();
-        for (_, gate) in std::mem::take(&mut self.barriers) {
+        for (op, gate) in std::mem::take(&mut self.barriers) {
+            self.gate_outcomes.record(op, &gate, false);
             // An alarm has no output to fail, and unlike `reset_cell` it is not
             // replayed either. The per-cell teardown below retires its firing
             // op and clears the alarm, and the wake entry is left where it is,

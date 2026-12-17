@@ -140,6 +140,10 @@ async function setup(
   await page.route("**/api/v1/**", async (route) => {
     const url = new URL(route.request().url())
     const path = decodeURIComponent(url.pathname)
+    // This fixture serves ordinary Fleet. A generic empty page here would
+    // advertise a Raft backend and route the overview to the wrong inventory.
+    if (path.endsWith("/raft/status"))
+      return route.fulfill({ status: 501, json: { error: "Raft unavailable" } })
     let result: unknown
     if (path.endsWith("/session"))
       result = {

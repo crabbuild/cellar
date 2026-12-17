@@ -802,6 +802,12 @@ impl Node {
         self.domain.is_closed()
     }
 
+    /// Read the local actor's bounded durability observations. Counters
+    /// reset with the lease generation. Null fields are unobserved.
+    pub async fn durability_sample(&self) -> anyhow::Result<serde_json::Value> {
+        self.domain.run(self.app.durability_sample()).await?
+    }
+
     pub async fn is_ready(&self) -> anyhow::Result<bool> {
         Ok(self
             .domain

@@ -557,6 +557,9 @@ pub enum Message {
     Snapshot {
         reply: oneshot::Sender<(String, Vec<cellar_logic::DrainPin>, SwapCensus)>,
     },
+    DurabilitySample {
+        reply: oneshot::Sender<serde_json::Value>,
+    },
     Health {
         reply: oneshot::Sender<bool>,
     },
@@ -1808,6 +1811,16 @@ impl AppHandle {
         receive
             .await
             .context("actor stopped before observing owned cells")
+    }
+
+    pub(crate) async fn durability_sample(&self) -> anyhow::Result<serde_json::Value> {
+        let (reply, receive) = oneshot::channel();
+        self.tx
+            .send(Message::DurabilitySample { reply })
+            .map_err(|_| anyhow::anyhow!("actor stopped"))?;
+        receive
+            .await
+            .context("actor stopped before sampling durability")
     }
 
     pub async fn snapshot(&self) -> String {
@@ -3242,6 +3255,9 @@ impl Actor {
                 };
                 let _ = reply.send((self.state_json(), self.state.drain_pins(), census));
             }
+            Message::DurabilitySample { reply } => {
+                let _ = reply.send(self.durability_sample());
+            }
             Message::Health { reply } => {
                 let _ = reply.send(self.state.ready_to_serve());
             }
@@ -4403,6 +4419,20 @@ impl Actor {
         }
     }
 
+    fn durability_sample(&self) -> serde_json::Value {
+        let manager = self.node_log.lock().unwrap().clone();
+        let owner = manager.and_then(|manager| manager.owner_observation());
+        serde_json::json!({
+            "generation": self.lease_spec.generation,
+            "sampled_ms": now_ms(),
+            "completeness": "partial",
+            "authoritative": self.state.ready_to_serve(),
+            "owner": owner,
+            "adapter": self.output_proofs.snapshot(),
+            "decisions": output_proofs::decisions(self.state.gate_outcomes())
+        })
+    }
+
     fn state_json(&self) -> String {
         // The lease sample reads counts the load tick last stored. Store them
         // now, so the sample below agrees with the state beside it.
@@ -4450,7 +4480,7 @@ impl Actor {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            "{{\"ownership\":{:?},\"owned_cells\":{},\"occupied\":{},\"cached_routes\":{},\"quiescing\":{},\"evicting\":{},\"releasing\":{},\"adopting\":{},\"restoring\":{},\"activating\":{},\"activation_waiting\":{},\"capacity_waiting\":{},\"phases\":{{{}}},\"handed_off\":{},\"handoff_failed\":{},\"rebalanced\":{},\"rebalance_failed\":{},\"remote_route_refreshes\":{},\"shedding\":{},\"rss_bytes\":{},\"in_use_bytes\":{},\"allocator\":{},\"libc_malloc\":{},\"cgroup_working_set_bytes\":{},\"cgroup_current_bytes\":{},\"node_load\":{},\"residents\":[{}],\"published\":[{}],\"publishes\":{},\"stops\":{},\"output_proofs\":{},\"pressure_config\":{}}}",
+            "{{\"ownership\":{:?},\"owned_cells\":{},\"occupied\":{},\"cached_routes\":{},\"quiescing\":{},\"evicting\":{},\"releasing\":{},\"adopting\":{},\"restoring\":{},\"activating\":{},\"activation_waiting\":{},\"capacity_waiting\":{},\"phases\":{{{}}},\"handed_off\":{},\"handoff_failed\":{},\"rebalanced\":{},\"rebalance_failed\":{},\"remote_route_refreshes\":{},\"shedding\":{},\"rss_bytes\":{},\"in_use_bytes\":{},\"allocator\":{},\"libc_malloc\":{},\"cgroup_working_set_bytes\":{},\"cgroup_current_bytes\":{},\"node_load\":{},\"residents\":[{}],\"published\":[{}],\"publishes\":{},\"stops\":{},\"output_proofs\":{},\"durability\":{},\"pressure_config\":{}}}",
             self.ownership.name(),
             self.state.owned_cells(),
             self.state.occupied(),
@@ -4492,6 +4522,7 @@ impl Actor {
             self.publishes,
             self.stops,
             self.output_proofs.snapshot(),
+            self.durability_sample(),
             serde_json::json!({"high_bytes":self.state.pressure_config().high_bytes,
                                "rss_hard_bytes":self.state.pressure_config().rss_hard_bytes})
         )
