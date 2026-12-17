@@ -1295,6 +1295,66 @@ persistence stalls around elections, then reduce workspace retention
 before repeating 500/s. Keep 750/s, 1,020/s, the sustained run and Raft
 batching on hold.
 
+### Storage pressure and election diagnostics on 2026-12-17
+
+**Candidate `e3b708503`.** A tick can yield once to a heartbeat, append
+or corresponding response already at the head of the group queue. Only
+Raft processing can refresh leader contact. The pending tick remains
+due even if more messages arrive. Election and heartbeat intervals are
+unchanged.
+
+SQL workers share the existing three early releases per worker across
+the pool. A captured producer keeps its permit through resolution.
+An image sync owner can claim later files while the last current files
+are syncing. Each generation still requires its own directory proof.
+The four-owner bound remains. The single page helper becomes available
+when its blocking I/O ends, even if its paired image barrier is pending.
+
+**Colima rerun.** The preceding RF3 topology, worker budgets, arrival
+schedule and verification gates stayed fixed. All runs used fresh data.
+Concurrent host builds continued through portions of the trials. The
+guest's three ext4 volumes share one physical drive. These results are
+diagnostic. They do not isolate the cost of any one change.
+
+| Trial | Window | Reads/s | Commands/s | Command p99 ms | Rejected | Ambiguous | Election timeouts |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100/s | 120 s measurement | 50.00 | 34.36 | 2,449 | 1,838 | 0 | 0 |
+| 250/s | 30 s warmup | 118.43 | 29.40 | 3,185 | 2,679 | 22 | 0 |
+| 250/s repeat | 30 s warmup | 116.10 | 28.73 | 3,640 | 2,621 | 1 | 0 |
+| 100/s repeat | 30 s warmup | 49.47 | 15.83 | 4,603 | 984 | 34 | 4 |
+
+Rates and p99 include only successes inside each window. Rejections
+exclude generator skips. The three failed warmups skipped 361, 503
+and 10 arrivals respectively. All successful reads used the assigned
+voter. The completed 100/s window had no skips, 740 ms read p99,
+1,757 full-opening events, 498 ms mean mutation settlement and 510 MiB
+or less peak voter memory. The model, final placement, all 3,000 pinned
+replica reads and archive coverage in 22.48 seconds passed.
+
+Compared with the previous 100/s window, mean retained workspace time
+rose from 527 to 705 ms, and full occupancy rose from 35/114 to 82/108
+voter samples. Mean image sync was 427 ms versus 424 ms. Mean page sync
+rose from 300 to 390 ms and engine sync from 38 to 61 ms. Neither
+retention nor latency improved in this comparison.
+
+The 250/s setups recovered two seed deadlines and the final 100/s setup
+recovered one. All three seed journals passed offline verification.
+During the first 250/s warmup all three voters made little storage
+progress for several seconds. Three recovery receipt pairs matched
+before overload stopped recovery. The repeat verified the single
+ambiguous identity with both receipts and its follower read. That
+warmup still failed. The final 100/s warmup recorded responses from
+group 12 in term 4 after starting in term 3, with mean engine sync
+of 169 ms and mean root settlement of 2,168 ms. Two receipt pairs
+matched before another overload. Neither partial recovery reached
+follower verification. Preserve both ledgers without replaying expired
+identities.
+
+Stop before 500/s. The traffic and leadership goals remain open.
+Next, correlate per-group missed heartbeats with the time spent waiting
+for a log write, a root barrier or transport delivery. Rerun on isolated
+storage with no competing builds before assessing Raft batching.
+
 ### P0 deliverables before independent-host qualification
 
 1. **Benchmark driver.** Reuse the [reference application](../../../tools/perf/raft_workload.rs)
