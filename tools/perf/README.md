@@ -395,6 +395,15 @@ before resuming peer proof. The host and zone labels are synthetic.
 python3 tools/perf/fleet_placement.py "$root/placement" --transport http
 ```
 
+The [daemon check](fleet_daemon.py) uses the compiled native counter
+and a disposable RustFS bucket. It checks refusal before provisioning,
+policy conflicts and a Fleet write witnessed by two bucket-only nodes.
+
+```sh
+cargo build --locked -p cellar-main --all-features --bin cellar-native-counter
+python3 tools/perf/fleet_daemon.py "$root/daemon"
+```
+
 ## Requested-size HTTP capacity lab
 
 FleetCare's `--profile capacity --node-resources capacity` selects 3,000 roots

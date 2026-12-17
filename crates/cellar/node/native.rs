@@ -34,6 +34,10 @@ pub(super) fn print_help() -> anyhow::Result<()> {
          application. Fleet graphs watch the deployment pointer and accept only\n\
          registered script versions. Use the application's Rust delivery workflow\n\
          to build and publish code. The source deploy/dev commands are unavailable.\n\n\
+         FLEET DURABILITY:\n\
+           CELLAR_DURABILITY                        fleet (default) or bucket\n\
+           CELLAR_FLEET_POLICY                      Experimental protected profile JSON.\n\
+                                                   Provision the bucket policy and local fleet-disk first.\n\n\
          COMPILED LOADER BUDGETS:\n\
            CELLAR_LOADER_MAX_WORKERS                Workers per host (default: 256)\n\
            CELLAR_LOADER_MAX_WORKERS_PER_PRINCIPAL  Workers per script and generation\n\
