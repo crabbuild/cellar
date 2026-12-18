@@ -1787,7 +1787,7 @@ impl Worker {
         &mut self,
         mut requests: mailbox::Receiver<Request>,
         closing: &AtomicBool,
-        stop: &Notify,
+        stop: &tokio::sync::Semaphore,
     ) -> Result<(), RuntimeError> {
         let mut tick_at = self
             .domain
@@ -1995,7 +1995,7 @@ impl Worker {
                 request = requests.recv() => {
                     let Some(request) = request else { return Ok(()); }; self.dispatch(request);
                 }
-                _ = stop.notified() => return Ok(()),
+                _ = stop.acquire() => return Ok(()),
                 result = io => self.finish_batch(result)?,
                 Some(outcome) = self.settles.next(), if !self.settles.is_empty() => self.finish_settle(outcome),
                 _ = timer => {
