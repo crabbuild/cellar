@@ -16,9 +16,16 @@ from fleet_witness import (Lab, Ledger, request, require, save, sha, store_reque
 def exercise(lab, damage):
     lab.start()
     lab.proxy.meter = Meter()
-    for node in ("node2", "node1"):
-        lab.launch(node)
-        lab.ready(node)
+    # The checkpoint cut belongs to node1. A Fleet owner's periodic
+    # dead-leader sweep on node2 can claim it first under load. A Bucket
+    # node still stores and serves real follower history, but cannot race
+    # the recovering owner. Keep node1 in Fleet on every startup.
+    lab.mode = "bucket"
+    lab.launch("node2")
+    lab.ready("node2")
+    lab.mode = "fleet"
+    lab.launch("node1")
+    lab.ready("node1")
     wait("single witness", lambda: (lab.lease().get("log") or {}).get("ensemble") == ["node2"])
     ledger = Ledger(lab.root / "operations.json", 4, 1)
 
@@ -41,6 +48,8 @@ def exercise(lab, damage):
         for op in ledger.operations[:4]:
             require(ledger.attempt(op, url(op["cell"])), "unacknowledged warm write")
         require(not lab.coverage(), "unexpected fallback before crash")
+        require(lab.state()["durability"]["decisions"]["default"]["fleet"]["accepted"] >= 4,
+                "missing peer proofs before the checkpoint cut")
         mark("writes")
         if damage:
             lab.proxy.pause_renewal = True
