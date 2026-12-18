@@ -337,9 +337,10 @@ enum Phase {
 /// crash and the committed log suffix a flush must find cached. At 500 ops/s
 /// the 32-entry cap made root settlement the next limit (3,898 settlements
 /// at 73 ms mean); 64 let the 600 ops/s warmup pass but its measurement
-/// still saturated. 128 halves the cap-bound frequency again while replay
-/// stays bounded by the same cached suffix.
-const MAX_LAZY_ENTRIES: u64 = 128;
+/// still saturated. 128 cut 600 ops/s election timeouts from 45 to 15 and
+/// ambiguous commands from 41 to 3; 256 halves the cap-bound frequency
+/// again while replay stays bounded by the same cached suffix.
+const MAX_LAZY_ENTRIES: u64 = 256;
 
 /// Ticks for which a refused durable-root consumer keeps every root durable.
 const DURABLE_WANTED_TICKS: u8 = 4;
