@@ -336,9 +336,10 @@ enum Phase {
 /// Applied roots that may lead the durable root. This bounds replay after a
 /// crash and the committed log suffix a flush must find cached. At 500 ops/s
 /// the 32-entry cap made root settlement the next limit (3,898 settlements
-/// at 73 ms mean); 64 halves the cap-bound frequency while replay stays
-/// bounded by the same cached suffix.
-const MAX_LAZY_ENTRIES: u64 = 64;
+/// at 73 ms mean); 64 let the 600 ops/s warmup pass but its measurement
+/// still saturated. 128 halves the cap-bound frequency again while replay
+/// stays bounded by the same cached suffix.
+const MAX_LAZY_ENTRIES: u64 = 128;
 
 /// Ticks for which a refused durable-root consumer keeps every root durable.
 const DURABLE_WANTED_TICKS: u8 = 4;
