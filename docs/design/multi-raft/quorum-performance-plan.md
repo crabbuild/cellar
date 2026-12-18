@@ -1614,6 +1614,14 @@ rejected, 0 ambiguous) but the measurement failed: 73,793 completed,
 rejections but ambiguity rose; 600 ops/s stays the passing point. At
 750 the limit is workspace contention rather than elections.
 
+**Detached permit budget 12 per worker.** At 600 ops/s 4,459 of 33,340
+commands still missed a detached permit at capture (78.5 ms mean); at
+750 ops/s (workspace limit 8, lazy 256) the 6-permit budget gave 73,793
+completed, 5,199 rejected and 309 ambiguous. Raising it to 12
+(`bf561f35d`) gave 76,784 completed, 2,332 rejected and 269 ambiguous at
+750 — an improvement, but the 750 measurement still fails. 600 remains
+the passing point.
+
 ### P0 deliverables before independent-host qualification
 
 1. **Benchmark driver.** Reuse the [reference application](../../../tools/perf/raft_workload.rs)
