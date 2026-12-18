@@ -85,11 +85,23 @@ impl StepOutput {
         let ownership = ownership.clone();
         let future: EffectFuture = match request {
             LeaseRequest::ReadSelf { op, node } => Box::pin(async move {
+                let started = crate::asyncrt::mono_ms();
                 let result = ownership.read_self_node_lease(&node).await;
+                let completed = crate::asyncrt::mono_ms();
+                let elapsed_ms = completed.saturating_sub(started);
+                if elapsed_ms >= 250 || result.is_err() {
+                    tracing::warn!(
+                        event = "node_lease_self_read",
+                        %node,
+                        elapsed_ms,
+                        failed = result.is_err(),
+                        "slow or failed node lease read"
+                    );
+                }
                 CompletedEffect::plain(Event::SelfNodeLeaseRead {
                     op,
                     now_ms: now_ms(),
-                    now_mono_ms: crate::asyncrt::mono_ms(),
+                    now_mono_ms: completed,
                     result,
                 })
             }),

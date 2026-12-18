@@ -2850,12 +2850,24 @@ impl State {
             .next_timer_generation
             .checked_add(1)
             .expect("timer generation exhausted");
-        // A nudge that arrived mid-write could not ride the write that
-        // just landed (its body predates the publish): renew again NOW.
+        // Aim to finish the next renewal by the ordinary one-third mark
+        // if the last round trip repeats. Include readback and time lost
+        // to either clock. Limit periodic writes to five per TTL even if
+        // a slow store would otherwise keep us continuously renewing.
+        // The published expiry and the monotonic fence never move here.
+        let remaining = record.expires_ms.saturating_sub(self.now_ms).min(
+            spec.ttl_ms
+                .saturating_sub(self.now_mono_ms.saturating_sub(anchor_mono_ms)),
+        );
+        let spent = spec.ttl_ms.saturating_sub(remaining);
         let renew_after = if std::mem::take(&mut self.nudge_pending) {
+            // A publication that arrived mid-write still needs its own CAS.
             1
         } else {
-            (spec.ttl_ms / 3).max(1)
+            (spec.ttl_ms / 3)
+                .saturating_sub(spent)
+                .max(spec.ttl_ms / 5)
+                .max(1)
         };
         effects.push(Effect::ScheduleTimer {
             timer: Timer::NodeLeaseRenew { generation },
@@ -2892,32 +2904,35 @@ impl State {
         now_mono_ms: u64,
         effects: &mut Vec<Effect>,
     ) {
-        // A publish that arrived mid-write must not wait a full ttl/3
-        // behind a transient failure: the
-        // OwnLog waiter's deadline is shorter than that.
+        let now_mono_ms = self.now_mono_ms.max(now_mono_ms);
+        if !prior.live(self.now_ms, now_mono_ms) {
+            self.fence_node(HaltReason::NodeLeaseExpired, effects);
+            return;
+        }
         let retry_after = if std::mem::take(&mut self.nudge_pending) {
             1
         } else {
-            // A failed CAS and its readback consume authority without moving
-            // the published expiry. Waiting another full cadence can put the
-            // retry at or beyond that expiry, so a recovered store gets no
-            // further attempt and the node fences. Keep the normal cadence
-            // only while it leaves at least half of the remaining window
-            // for the retry's CAS and readback; the attempt that just
-            // failed shows how long an attempt can take. Otherwise retry
-            // after a quarter of the window, so a store that answers as
-            // slowly as it just did still lands the retry before the
-            // expiry. On 2026-09-03 a fleet kept the full cadence with
-            // 4.4 s left after a 2.5 s ambiguous write and every node
-            // fenced in the same second.
-            let authority_deadline = prior.last_ok_mono_ms.saturating_add(prior.spec.ttl_ms);
-            let remaining = authority_deadline.saturating_sub(now_mono_ms);
-            let cadence = (prior.spec.ttl_ms / 3).max(1);
-            if cadence <= remaining / 2 {
+            // Count the failed attempt and its readback against the backoff.
+            // A 2.5s registry stall with 3.4s left must not cost another
+            // 850ms before the next guarded attempt. Retain a short delay
+            // after slow failures and the ordinary spacing for fast errors.
+            let ttl = prior.spec.ttl_ms;
+            let remaining = prior
+                .record
+                .expires_ms
+                .saturating_sub(self.now_ms)
+                .min(ttl.saturating_sub(now_mono_ms.saturating_sub(prior.last_ok_mono_ms)));
+            let cadence = ttl / 3;
+            let budget = if cadence <= remaining / 2 {
                 cadence
             } else {
-                (remaining / 4).max(1)
-            }
+                remaining / 4
+            };
+            let elapsed = now_mono_ms.saturating_sub(prior.last_attempt_mono_ms);
+            budget
+                .saturating_sub(elapsed)
+                .max((ttl / 40).min(budget))
+                .max(1)
         };
         effects.push(Effect::ScheduleTimer {
             timer: Timer::NodeLeaseRenew {
