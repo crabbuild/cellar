@@ -1656,6 +1656,10 @@ failed in warmup: 18,410 of 22,500 completed, 937 rejected and 22
 ambiguous. Both variations are rejected; keep the 500 µs linger and the
 single-slot bounded workspace configuration.
 
+Three SQL workers at 750 ops/s (limit 16, 12 permits, lazy 256, 10 s
+interval) failed in warmup: 13,092 of 22,500 completed, 4,883 rejected
+and 31 ambiguous. Two SQL workers remain the best setting.
+
 ### P0 deliverables before independent-host qualification
 
 1. **Benchmark driver.** Reuse the [reference application](../../../tools/perf/raft_workload.rs)
