@@ -1501,8 +1501,37 @@ retention: `sql_captured_retention` 358 ms (798 samples) versus 345 ms
 permit-recycling change is unconfirmed and remains experimental. The
 next lever is the permit budget (three per worker): 525 of about 5,900
 captures missed at capture in the control, so raising the budget is the
-change most likely to remove the remaining retention. It is not
-implemented.
+change most likely to remove the remaining retention. It is implemented
+in `57c2b14d5` (six per worker; see below).
+
+### Full-usability sweep on internal disk on 2026-12-18
+
+**Candidate `57c2b14d5`.** Raise the SQL detached-workspace permit budget
+to six per worker (12 permits per voter) and enable the implemented
+levers: `--root-seal-interval-ms 1000`, `--group-commit-linger-us 500
+--group-commit-min-writers 3`. The first 100 ops/s run also enabled
+`--lease-reads` and `--warm-readers 64`. Neither produced a lease hit or
+a warm-reader hit in this at-least-read workload; at 250 ops/s they
+coincided with election timeouts (12 at workspace-limit 4, 6 at 8) and
+ambiguous commands (12 and 2). Dropping them made 250 ops/s pass with
+zero elections and zero ambiguous commands, and cut the read p99 from
+478 ms to 127 ms.
+
+| Offered/s | Workspace limit | In-window ops/s | Commands/s | Reads/s | Command p50/p99 ms | Read p99 ms | Retention ms | Capacity ms | Settle ms | Ambiguous | Rejected |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | 4 | 99.98 | 49.98 | 50.00 | 46.6 / 335.0 | 203.6 | 51.5 | 5.1 | 25.9 | 0 | 1 |
+| 250 | 8 | 248.0 | 123.0 | 125.0 | 67.6 / 547.1 | 127.1 | 226.8 | 111.5 | 65.3 | 0 | 224 |
+
+The 100/s row includes `--lease-reads` and `--warm-readers 64`, neither
+of which made a hit; the 250/s row omits them and passed with zero
+election timeouts, zero ambiguous commands, 3,000 verified replicas and
+reconciliation. At 500 ops/s the same options saturated: 5,654
+rejections, 2 ambiguous (reconciliation resolved both), 13 election
+timeouts, 119 deadline refusals, 5,658 `sql_opening_full`, 12,917
+capacity waits (25.9 ms) and 12,107 retentions (134.5 ms); voters peaked
+at 153% CPU of 200%. Mutation p50 67.6 ms and read p99 127 ms at 250/s
+are still far from the 10 ms and 5 ms goals; the next lever is workspace
+capacity and apply/prepare cost, not more of the same option bundle.
 
 ### P0 deliverables before independent-host qualification
 
