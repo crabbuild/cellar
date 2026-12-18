@@ -422,11 +422,21 @@ struct Barrier {
     cell: CellId,
     epoch: Epoch,
     position: u64,
+    /// The owner read this gate is waiting for, if its bucket proof arrived.
+    verification: Option<OpId>,
     /// Read-only outputs that finished after this write committed but before
     /// its durability proof completed. They reveal the same state, so they
     /// share the write's verdict -- one proof, one verdict, however many
     /// channels are waiting on it.
     followers: Vec<Held>,
+}
+
+/// Only positions durable before this ownership read started may join it.
+#[derive(Clone, Debug)]
+struct BucketVerification {
+    epoch: Epoch,
+    through: u64,
+    gates: BTreeSet<OpId>,
 }
 
 /// One withheld output: which request raised it, and which way it leaves.
@@ -464,6 +474,9 @@ struct Cell {
     /// begins, because positions belong to one runtime's connection, and a
     /// proof at another epoch covers nothing here.
     proven_position: Option<(Epoch, u64)>,
+    /// Newest outstanding bucket verification for this residency. A
+    /// generation swap can reuse the epoch but never its position space.
+    pending_verification: Option<OpId>,
     /// Failed dead-owner log recovery cycles in the current episode.
     /// Reset when a recovery succeeds or the episode fails its cap, so
     /// a later episode starts with the full budget.
@@ -715,6 +728,7 @@ impl Default for Cell {
             phase: Phase::Inactive,
             cached_route_order: None,
             proven_position: None,
+            pending_verification: None,
             owner_log_recovery_attempts: 0,
             quiescing: false,
             requests: BTreeSet::new(),
@@ -833,6 +847,7 @@ pub struct State {
     /// underneath it; a fence drains these to a failed response so a write is
     /// never acknowledged after the node loses authority.
     barriers: BTreeMap<OpId, Barrier>,
+    bucket_verifications: BTreeMap<OpId, BucketVerification>,
     /// Requests whose activity ended while a write of theirs was still on the
     /// output gate. The pin outlives the activity: it keeps the cell from being
     /// evicted under the gate, and keeps a later write of the same request able
@@ -1018,6 +1033,7 @@ impl State {
             admitted_gates: BTreeSet::new(),
             admitted_gate_cells: BTreeMap::new(),
             barriers: BTreeMap::new(),
+            bucket_verifications: BTreeMap::new(),
             gate_pinned: BTreeSet::new(),
             worker_cursor: None,
             activity: ActivitySnapshot::default(),
@@ -1949,7 +1965,27 @@ impl State {
         // adapters on that pair, so a second output for the same pair would be
         // released once and stranded once.
         let mut held_outputs: BTreeSet<(RequestId, &'static str)> = BTreeSet::new();
+        for (read, group) in &self.bucket_verifications {
+            if group.gates.is_empty()
+                || group.gates.iter().any(|id| {
+                    self.barriers.get(id).is_none_or(|gate| {
+                        gate.verification != Some(*read)
+                            || group.epoch != gate.epoch
+                            || group.through < gate.position
+                    })
+                })
+            {
+                return Err(format!("invalid ownership verification {read}"));
+            }
+        }
         for (op, barrier) in &self.barriers {
+            if barrier.verification.is_some_and(|read| {
+                self.bucket_verifications
+                    .get(&read)
+                    .is_none_or(|group| !group.gates.contains(op))
+            }) {
+                return Err(format!("missing verification for gate {op}"));
+            }
             match &barrier.owner {
                 // A held output keeps its request pinned, so the cell cannot be
                 // evicted underneath the barrier and a later write of the same
@@ -3829,6 +3865,7 @@ impl State {
                         cell: fired.clone(),
                         epoch,
                         position,
+                        verification: None,
                         followers: Vec::new(),
                     },
                 );
@@ -6133,7 +6170,7 @@ impl State {
             .map(|(op, _)| *op)
             .collect();
         for op in outputs {
-            let Some(gate) = self.barriers.remove(&op) else {
+            let Some(gate) = self.remove_barrier(op) else {
                 continue;
             };
             let GateOwner::Output(owner) = gate.owner else {
@@ -6925,7 +6962,7 @@ impl State {
             .map(|(op, _)| *op)
             .collect();
         for op in doomed {
-            let Some(gate) = self.barriers.remove(&op) else {
+            let Some(gate) = self.remove_barrier(op) else {
                 continue;
             };
             match gate.owner {
@@ -7175,6 +7212,7 @@ impl State {
         // must fail rather than be acknowledged — the fence and the fail are
         // atomic. A late DurableReached for a drained op is ignored.
         self.gate_pinned.clear();
+        self.bucket_verifications.clear();
         for (_, gate) in std::mem::take(&mut self.barriers) {
             // An alarm has no output to fail, and unlike `reset_cell` it is not
             // replayed either. The per-cell teardown below retires its firing
@@ -7666,6 +7704,7 @@ fn set_phase(occupied: &mut usize, cell: &mut Cell, phase: Phase) {
     // its runtime, as one a failed eviction returns to, proves once more.
     if matches!(&phase, Phase::Resident { .. }) {
         cell.proven_position = None;
+        cell.pending_verification = None;
     }
     // A swap lives on exactly these phases. Any other change — an eviction
     // that won the race, a fence, a failed start — ends it, and the cell

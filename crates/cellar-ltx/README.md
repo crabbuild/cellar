@@ -206,6 +206,18 @@ virtual filesystem loads each page on first use through indexes in retained
 segments. A paged epoch continues the history from which it was opened.
 Read the [LTX format notes](reference/ltx-format.md) before changing the codec.
 
+For restore, `ReplicaClient::ltx_levels` returns an inventory grouped by
+level. The object-store client streams a single paginated prefix per visited
+epoch, while other clients can use the default bounded per-level listings.
+Compaction retains its separate bounded seek. The bundle overlay merges
+pending L0 rows by exact transaction range before epoch clipping.
+
+The host builds `PageSource::from_plan` directly. Its sparse index stores one
+object number, offset and frame size per page and shares the plan metadata.
+The VFS tracks hydration in 64-page bitsets, excluding the lock page and
+writes beyond the cut from progress. Callers needing individual locators
+can still use `build_page_map`.
+
 The fleet host uses `Db::capture` for proof-bound work and schedules
 `Db::checkpoint_if_due` separately, visiting one resident every 10 ms with one
 maintenance job in flight. This spreads age-triggered checkpoints across cells.

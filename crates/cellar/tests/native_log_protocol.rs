@@ -615,3 +615,6 @@ async fn a_new_lineage_cannot_certify_or_collect_an_old_follower_session() -> Re
     domain.shutdown().await;
     result
 }
+
+#[path = "support/log_transport_benchmark.rs"]
+mod log_transport_benchmark;
