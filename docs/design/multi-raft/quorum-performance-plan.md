@@ -1681,6 +1681,14 @@ only verified 600 ops/s pass used 6 permits, `bf561f35d` is reverted
 at 750 (76,784 versus 73,793 completed) stays documented for a future
 quiet-host re-test.
 
+Re-applying 12 permits (`74a258fda`) and rebuilding (`usability11`) let a
+600 ops/s run pass warmup (17,999 of 18,000, 1 rejected), but its
+measurement failed: 67,662 completed, 1,456 rejected and 160 ambiguous
+with 27 elections and 275 deadline refusals, against the 6-permit pass
+(69,258 completed, 1,390 rejected, no ambiguous). Load average rose to
+14 during the run, so this is not a clean comparison; 12 permits are
+reverted again (`0cd8d2bbb`) to the verified 6-permit pass.
+
 ### P0 deliverables before independent-host qualification
 
 1. **Benchmark driver.** Reuse the [reference application](../../../tools/perf/raft_workload.rs)
