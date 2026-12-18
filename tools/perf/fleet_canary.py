@@ -7,6 +7,7 @@ import argparse
 import json
 from pathlib import Path
 
+from faults import LostResponse
 from fleet_campaign import NODES, check_owner, policy_for_lab, state, stop
 from fleet_witness import Lab, Ledger, require, request, save, sha, validate_snapshot, wait
 
@@ -24,9 +25,28 @@ def verify_capacity(sample, policy):
         require(0 <= owner["outstanding_" + unit] <= policy["max_" + unit], "exposure limit exceeded")
     require(0 <= owner["oldest_ms"] <= policy["max_age_ms"], "uncovered debt too old")
     work = owner["work"]
+    spool = work["follower"]["spool"]
+    require(0 <= spool["files"] <= spool["file_limit"], "follower file budget exceeded")
     for pool in (work["bundle"], work["index"], work["scratch"], work["direct"]["windows"],
-                 work["direct"]["streams"], work["follower"]["commit"], work["follower"]["spool"]):
+                 work["direct"]["streams"], work["follower"]["commit"], spool):
         require(0 <= pool["bytes"] <= pool["peak"] <= pool["limit"], "resource budget exceeded")
+
+
+def verify_peer_writes(baseline, current, lease, policy, minimum):
+    verify_capacity(current, policy)
+    require(baseline["generation"] == current["generation"] == lease["generation"],
+            "generation changed during proof")
+    decisions = current["decisions"]["default"]
+    prior = baseline["decisions"]["default"]
+    require(decisions["fleet"]["accepted"] - prior["fleet"]["accepted"] >= minimum
+            and decisions["bucket"]["accepted"] == prior["bucket"]["accepted"],
+            "missing fresh peer credit or unexpected fallback")
+    log = lease["log"]
+    targets = {n: policy["nodes"][n]["disk"] for n in NODES if n != "node1"}
+    require(lease["node"] == "node1" and lease["lineage"] == policy["nodes"]["node1"]["disk"]
+            and log["state"] == "open" and log["may_have_fleet_acks"] is True
+            and sorted(log["ensemble"]) == sorted(targets)
+            and log["binding"]["targets"] == targets, "wrong owner or witness disks")
 
 
 def rehearse(lab):
@@ -36,6 +56,7 @@ def rehearse(lab):
     save(root / "manifest.json", dict(profile=policy, binary=sha(lab.binary),
                                       transport=lab.transport, scope="local-rehearsal"))
     ledger = Ledger(root / "operations.json", 1, 1)
+    warm, lost, successor = ledger.operations
     owners = {}
 
     def admit(stage):
@@ -59,24 +80,30 @@ def rehearse(lab):
         for node in ("node2", "node3", "node1"):
             lab.launch(node, policy=policy, rebalance=node == "node1")
             lab.ready(node)
-        admit("initial")
+        initial = admit("initial")
         authority = lab.get("fleet/durability-v1.json")
         lab.proxy.hold = True
-        require(ledger.attempt(ledger.operations[0], lab.url()), "initial write failed")
+        require(ledger.attempt(warm, lab.url()), "initial write failed")
+        with LostResponse(ledger, lost, lab.url()) as proxy:
+            require(not ledger.attempt(lost, proxy) and lost["upstream_ack"], "missing dropped response")
         before = state(lab, "node1")
-        verify_capacity(before, policy)
-        require(before["decisions"]["default"]["fleet"]["accepted"] > 0, "no peer credit")
-        audit("original", 1)
+        verify_peer_writes(initial, before, lab.lease(), policy, 2)
+        save(root / "before.json", before)
+        audit("original", 2)
         # Interrupt while only the witnesses have the tail. Stop issuing
         # requests and prove the replacement failed before installing a lease.
-        previous = lab.lease()
         lab.kill("node1")
+        previous = lab.lease()
+        log = root / "node1.log"
+        start = log.stat().st_size
         lab.launch("node1", policy=dict(policy, revision=2))
         code = lab.nodes["node1"].wait(timeout=30)
-        require(code != 0 and "conflicting Fleet durability authority" in (root / "node1.log").read_text(),
-                "incompatible rollout did not refuse")
-        require(lab.lease()["generation"] == previous["generation"]
-                and lab.get("fleet/durability-v1.json") == authority, "authority changed on refusal")
+        with log.open("rb") as stream:
+            stream.seek(start)
+            require(code > 0 and b"conflicting Fleet durability authority" in stream.read(),
+                    "incompatible rollout did not refuse")
+        require(lab.lease() == previous and lab.get("fleet/durability-v1.json") == authority,
+                "authority changed on refusal")
         save(root / "stopped.json", dict(incompatible_exit=code, traffic="closed"))
         lab.proxy.hold = False
         # Same disks, deployment identity, policy and executable. Disable
@@ -85,14 +112,24 @@ def rehearse(lab):
         lab.ready("node1")
         after = admit("restored")
         require(after["generation"] != before["generation"], "no new session")
-        audit("pre-replay", 1)
-        require(ledger.attempt(ledger.operations[0], lab.url()), "receipt replay failed")
-        require(ledger.attempt(ledger.operations[1], lab.url()), "successor write failed")
-        audit("verified", 2)
-        verify_capacity(state(lab, "node1"), policy)
+        audit("pre-replay", 2)
+        require(ledger.attempt(lost, lab.url()), "receipt replay failed")
+        audit("replayed", 2)
+        # Recovery and an idempotent replay cannot prove that the new
+        # session can grant peer credit. Require a fresh, distinct write.
+        baseline = state(lab, "node1")
+        lab.proxy.hold = True
+        require(ledger.attempt(successor, lab.url()), "successor write failed")
+        final = state(lab, "node1")
+        verify_peer_writes(baseline, final, lab.lease(), policy, 1)
+        save(root / "successor.json", final)
+        lab.proxy.hold = False
+        audit("verified", 3)
         require(lab.get("fleet/durability-v1.json") == authority, "unexpected profile migration")
         save(root / "shutdown.json", {node: stop(lab, node) for node in NODES})
-        save(root / "result.json", dict(verified=True, distinct_writes=2, promotion=False))
+        require(sha(lab.binary) == json.loads((root / "manifest.json").read_text())["binary"],
+                "binary changed during rehearsal")
+        save(root / "result.json", dict(verified=True, distinct_writes=3, promotion=False))
     finally:
         lab.proxy.hold = False
         ledger.save()
