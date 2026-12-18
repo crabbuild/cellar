@@ -21,7 +21,7 @@ umask 077
 RUN=$(mktemp -d "$HOME/Workspace/CrabBuild/fleet-release-XXXXXX")
 nice cargo build --locked --all-features -j 2 -p cellar-main --bin cellar-perf-fault-cells --bin cellar-native-counter
 nice cargo build --locked --all-features -j 2 -p cellar-admin --bin cellar-dashboard
-python3 tools/perf/fleet_matrix.py "$RUN/local" --groups renewal regression controls faults scale
+python3 tools/perf/fleet_matrix.py "$RUN/local" --groups renewal expiry regression controls faults scale
 python3 tools/perf/fleet_matrix.py "$RUN/local" --audit
 ```
 
@@ -37,6 +37,17 @@ a definite failure for the read and an ambiguous outcome for the write.
 The same process must publish an expiry beyond the stalled candidate,
 return the original receipt and grant fresh Fleet credit with uploads
 blocked. The test preserves the original renewal timer and watchdog.
+
+The separate expiry case runs on a fresh prefix. It blocks data uploads
+after the first write and verifies a second receipt with peer credit.
+It delays an open-session lease PUT and then holds retry registry reads
+through expiry. Require an ambiguous submission, definite read failures
+and watchdog exit for expired authority. Restart on the same disk with
+the original policy before releasing the delayed write. The store must
+reject that stale guard with 409 or 412. Check the new generation against
+the stored lease, verify both receipts before any replay, and require
+joined shutdown on all three processes. Inspect `expiry.json`, `late.json`
+and `pre-replay.json` alongside the original operation journal.
 
 The [mixed-owner driver](../../../tools/perf/fleet_campaign.py) journals
 one write per cell, then consumes and drops a response. It kills one

@@ -7,10 +7,34 @@ import unittest
 from unittest.mock import Mock, patch
 
 from fleet_campaign import CampaignProxy, StoreTiming, check_owner
+from fleet_lease import verify_expiry, verify_late_write
 from fleet_matrix import audit, checksum_tree, scenarios
 
 
 class CampaignTests(unittest.TestCase):
+    def test_expiry_requires_ordered_failures_watchdog_and_a_rejected_late_write(self):
+        proof = dict(outcome="fenced", reason="node_lease_expired", fence_code=3,
+                     caller_executors_alive=True)
+        submitted = 'outcome="ambiguous" phase=Submitted'
+        registry = 'outcome="definite_failure" phase=Registry'
+        attempts = [submitted, registry]
+        verify_expiry(1, proof, attempts)
+        for code, evidence, rows in (
+            (0, proof, attempts),
+            (1, dict(proof, reason="other"), attempts),
+            (1, dict(proof, caller_executors_alive=False), attempts),
+            (1, proof, attempts[::-1]),
+            (1, proof, [submitted]),
+        ):
+            with self.subTest(code=code, evidence=evidence, rows=rows):
+                with self.assertRaises(RuntimeError):
+                    verify_expiry(code, evidence, rows)
+        for status in (409, 412):
+            verify_late_write(status)
+        for status in (200, 403, 503, None):
+            with self.assertRaises(RuntimeError):
+                verify_late_write(status)
+
     def test_store_timing_is_bounded_and_never_retains_resource_names(self):
         timing = StoreTiming()
         for _ in range(300):
@@ -53,12 +77,13 @@ class CampaignTests(unittest.TestCase):
 
     def test_groups_are_disjoint_and_cover_both_transports(self):
         cases = {}
-        for group in ("regression", "controls", "scale", "faults", "canary", "renewal"):
+        for group in ("regression", "controls", "scale", "faults", "canary", "renewal", "expiry"):
             for name, driver, args in scenarios(group):
                 self.assertNotIn(name, cases)
                 cases[name] = (driver, args)
         for transport in ("stream", "http"):
             self.assertEqual(cases["renewal-" + transport], ("lease", ["--transport", transport]))
+            self.assertEqual(cases["expiry-" + transport], ("lease", ["--transport", transport, "--outage"]))
             self.assertEqual(cases["canary-" + transport], ("canary", ["--transport", transport]))
             self.assertIn("10000", cases["scale-" + transport][1])
             self.assertIn("--reset-cycles", cases["reset-" + transport][1])
