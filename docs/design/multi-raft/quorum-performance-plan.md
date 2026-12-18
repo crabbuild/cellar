@@ -1539,6 +1539,20 @@ workspaces made contention worse, so workspace capacity is not the
 500/s limiter; the saturated two-vCPU node and per-command prepare and
 apply work are.
 
+**Root-seal interval 10 s at 500 ops/s.** Raising the idle
+`root_seal_interval_ms` from 1 s to 10 s (still bounded by the 32-entry
+lazy cap) let 500 ops/s pass: 491.6 in-window ops/s (242.2 commands/s and
+249.4 reads/s), command p50/p99 51.6/599.9 ms, read p50/p99 10.1/647.0 ms,
+`sql_captured_retention` 139.3 ms (773 samples), capacity 20.1 ms (563),
+settlement 48.7 ms, `cell_root_settle` 3,898 calls at 73.0 ms (down from
+12,244 at 126 ms), `sql_prepare` 10.2 ms, zero ambiguous, zero election
+timeouts, 852 rejected, 3 deadline refusals and 660 `sql_opening_full`;
+3,000 replicas and reconciliation verified. The larger interval removed
+most root settlement work, but it also leaves more replay debt per crash
+(still bounded by 32 entries) and needs recovery qualification.
+`--sql-workers 4` at 500/s failed: 13,341 completed of 60,000, 40,480
+rejected, 125 ambiguous (identity recovery unresolved).
+
 ### P0 deliverables before independent-host qualification
 
 1. **Benchmark driver.** Reuse the [reference application](../../../tools/perf/raft_workload.rs)
