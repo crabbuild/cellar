@@ -24,6 +24,7 @@ cellar --help
 cellar --version
 cellar build PROJECT.json --output DIRECTORY
 cellar dev PROJECT.json [--host IP] [--port PORT] [--logs] [--no-watch]
+cellar candidate DIRECTORY --package-sha256 HEX
 cellar deploy DIRECTORY --bucket NAME [--endpoint URL] [--region REGION]
 cellar install DIRECTORY --bucket NAME --output EXECUTABLE [--target TRIPLE]
 cellar supervise --health-url URL [OPTIONS] -- PROGRAM [ARG...]
@@ -42,6 +43,11 @@ between requests. Preserve the entire local state directory, including `-wal`
 sidecars; copying only a `.sqlite` file can omit committed state. SQLite's normal
 automatic checkpoints remain enabled. A request connection closing does not
 force an extra checkpoint that could block lease renewal.
+
+`candidate` runs the [offline registration check](12-packaging-deployment.md#check-a-candidate-before-activation)
+for a trusted, staged package. Supply the lowercase SHA-256 digest of the
+release builder's `package.json`. The command emits JSON and takes no fleet
+or activation options.
 
 `deploy` publishes a verified package to a bucket, including executable/assets
 and configuration. `install` reads `package.json` from the supplied directory,

@@ -19,6 +19,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 mod build;
+pub(crate) mod candidate;
 mod filesystem;
 mod images;
 mod node_environment;

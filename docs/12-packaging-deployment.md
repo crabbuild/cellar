@@ -47,6 +47,39 @@ closure remain OS prerequisites. Changing Python source, registrations or
 inventory requires rebuilding and replacing the process. See the
 [environment workflow](../tools/python/README.md).
 
+## Check a candidate before activation
+
+The release builder should record the SHA-256 digest of the exact
+`package.json` bytes and deliver it through a trusted channel. This pins
+the primary manifest, cohosted manifests and their artifact digests together.
+For example, run `shasum -a 256 counter-package/package.json` on the builder.
+Before publishing, use that trusted digest on a host matching the target.
+
+```sh
+cellar candidate counter-package --package-sha256 "$RELEASE_PACKAGE_SHA256"
+```
+
+Cellar validates the package and staged resource references, checks the native
+executable for the current target, and verifies that all scripts use the same
+executable. It runs a private, verified copy with a cleared environment, no
+stdin and a 30-second registration deadline. A matching host confirms the
+package digest only after checking the executable identity, runtime inventories
+and every script/version registration. Successful JSON output contains the
+package and executable digests, target and registrations. The original staging
+directory stays unchanged.
+
+**Run only trusted application binaries.** A digest establishes identity.
+The subprocess still has the operator's OS permissions, and application
+startup code before the SDK host entry point still runs. Use a separate
+unprivileged account without fleet access for isolated release checks.
+
+The host check stops before constructing application factories, opening a
+fleet client, starting listeners or dispatching requests. It cannot prove
+handler behavior, class support, or compatibility with live data. A failed
+check or a missing acknowledgment stops this diagnostic. No command is
+retried or published. Use a separate deployment step after reviewing the
+report. The diagnostic accepts no migration, URL or arbitrary command.
+
 ## Running workers and upgrading code
 
 Cellar supplies the worker runtime and fleet coordination inside each application
