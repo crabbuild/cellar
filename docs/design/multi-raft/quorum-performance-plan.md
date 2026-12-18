@@ -1707,6 +1707,31 @@ completed, 7,391 rejected and 365 ambiguous — worse than limit 16 with
 12 permits (78,631 / 2,533 / 161). The permit-12 gain at 750 is
 confirmed; its 600 ops/s effect remains unresolved.
 
+### TiKV-derived work after round 20
+
+The TiKV multi-raft path (`/Volumes/Workspace/Github/tikv`) offers five
+structural analogues to the remaining gaps:
+
+1. **Consensus worker lanes** (TiKV `store_batch_system.pool_size`). One
+   `cell-group-consensus` task owns every group today: at 600 ops/s
+   `cell_command_authority` is 19.1 ms mean and `cell_read_authority`
+   14.0 ms — mailbox queue waits. Add `RaftRuntimeOptions::consensus_lanes`
+   (default 1), `lane = hash(GroupHistory) % lanes`, one `worker::Worker`
+   and mailbox per lane in `CellGroupRuntime::new`, broadcast `Tick`,
+   per-lane `LeadershipBatch` scan, and join all lanes on close.
+2. **LocalReader-style at-least read authority** (TiKV `worker/read.rs`):
+   cache the applied state (term, manifest position, membership) behind a
+   validated epoch so `read_authority` need not take a worker turn.
+3. **Apply batch (M2)** (TiKV `fsm/apply.rs`): several committed entries per
+   `CellGroupApply` turn share one prepare and one sync; `sql_prepare` is
+   16.0 ms x 101,910 calls at 600 ops/s.
+4. **Workspace admission**: replace the `opening_full` shed with a bounded
+   wait inside the stage deadline (or size the permit bank better);
+   1,429 of the 1,580 rejections at 600 ops/s are `sql_opening_full`,
+   retention is 91 ms mean.
+5. **M6a per-peer control batching** (TiKV batch-raft-message): 324,563
+   control exchanges at 600 ops/s.
+
 ### P0 deliverables before independent-host qualification
 
 1. **Benchmark driver.** Reuse the [reference application](../../../tools/perf/raft_workload.rs)
