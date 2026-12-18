@@ -1660,6 +1660,13 @@ Three SQL workers at 750 ops/s (limit 16, 12 permits, lazy 256, 10 s
 interval) failed in warmup: 13,092 of 22,500 completed, 4,883 rejected
 and 31 ambiguous. Two SQL workers remain the best setting.
 
+A 600 ops/s re-run with 12 permits was inconclusive: it failed warmup
+with 13,551 of 18,000 completed, 3,966 rejected and 35 ambiguous while
+the host had other cargo builds running (31 GiB used, 10 GB swap, setup
+took ~10 minutes). The earlier 600 pass used 6 permits; re-verify 600
+with 12 permits on a quiet host before keeping this as the passing
+point.
+
 ### P0 deliverables before independent-host qualification
 
 1. **Benchmark driver.** Reuse the [reference application](../../../tools/perf/raft_workload.rs)
