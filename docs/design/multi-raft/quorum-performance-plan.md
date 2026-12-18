@@ -1424,6 +1424,41 @@ runs reconciled. A fresh repeat of the four-slot candidate verified
 3,000 replicas without ambiguity but rejected 2,153 commands. Mean page
 sync including queueing reached 1,278 ms versus 353 ms in the final run.
 
+### SQL workspace permit recycling on 2026-12-17
+
+**Candidate `da4dc0709`.** `sql_captured_retention` starts at capture when a
+disposable public Extents capture cannot obtain one of the node-wide
+detached-workspace permits (three per SQL worker, shared across workers).
+The permit was held from detach through settlement resolution, and a
+returned permit was only handed to a retained submitted producer when
+another command settled **and** this worker already had an opening frame
+waiting. Otherwise the permit could sit idle until the next capture, and a
+producer that missed at capture kept its physical workspace and its
+`sql_captured_retention` timer until its own settlement. That is the
+454 ms mean and the 139 ms mean capacity wait in the preceding 100 ops/s
+run.
+
+Every worker turn now drains returned permits into frozen submitted
+producers that still retain scratch. The same submitted/proposal, RPC,
+maintenance and reusable-writer guards apply; no lease, byte, receipt or
+authority check changes. A retained workspace is therefore released as
+soon as a permit is available, and the physical workspace reaches a
+waiting opener sooner. The permit budget itself is unchanged: the change
+does not add permits, only stops returning ones from waiting for an
+opening. A larger budget remains a separate experiment to qualify.
+
+### Internal-disk diagnostic setup
+
+The preceding Colima runs placed the VM data disk and lab directories on
+the mounted volume. A new `cellar-multi-raft` Colima profile and its lab
+directory now live on the internal APFS volume: 9 vCPUs, 19 GiB, a sparse
+80 GiB data disk, and three 12 GiB ext4 loop filesystems inside that data
+disk for `--isolated-storage` and `--workspace-limit 4`. The three
+filesystems share one physical device, so these remain single-VM
+diagnostics and cannot establish independent physical I/O or
+independent-host capacity. Host builds and swap must be recorded beside
+the results.
+
 ### P0 deliverables before independent-host qualification
 
 1. **Benchmark driver.** Reuse the [reference application](../../../tools/perf/raft_workload.rs)
