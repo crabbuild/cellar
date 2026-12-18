@@ -165,7 +165,7 @@ impl Context {
             .gates()
             .command_log
             .get()
-            .and_then(std::sync::Weak::upgrade)
+            .and_then(|current| current())
             .ok_or_else(|| anyhow::anyhow!("Fleet commands require protected Fleet"))?;
         let key = key.to_owned();
         let epoch = sample.epoch;

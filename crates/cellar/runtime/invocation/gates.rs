@@ -420,10 +420,13 @@ pub(crate) async fn gated_channel_send<T>(
     .await
 }
 
+// Keep the log's internal Send/Sync graph out of every SDK worker future.
+type CommandLog = Box<dyn Fn() -> Option<Arc<crate::node_log::NodeLogManager>> + Send + Sync>;
+
 /// Input gates and request cancellation belong to one execution domain.
 /// Identical cell scopes in separate hosts must never share a holder or waiter.
 pub(crate) struct GateService {
-    pub(crate) command_log: std::sync::OnceLock<std::sync::Weak<crate::node_log::NodeLogManager>>,
+    pub(crate) command_log: std::sync::OnceLock<CommandLog>,
     pub(crate) cells: Mutex<HashMap<String, CellGate>>,
     waiters: Mutex<HashMap<String, Vec<GateWake>>>,
     pub(crate) engagements: Arc<AtomicUsize>,

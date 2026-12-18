@@ -4488,10 +4488,11 @@ impl DurabilityOwner {
         if fleet && manager.exposure.is_some() {
             // The execution domain owns admission. Never keep a stopped
             // replication stack alive through an application handle.
+            let log = Arc::downgrade(&manager);
             let _ = crate::asyncrt::services()
                 .gates()
                 .command_log
-                .set(Arc::downgrade(&manager));
+                .set(Box::new(move || log.upgrade()));
         }
         Self::from_claimed_registration(manager, fleet, ltx, ltx_tasks, registration)
     }
