@@ -330,3 +330,55 @@ async fn reordered_replies_and_empty_rounds_cannot_cross_a_failed_head() -> anyh
     domain.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn preserving_scan_checks_all_chunks_and_refuses_an_incomplete_inventory(
+) -> anyhow::Result<()> {
+    let domain = asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let result = domain
+        .run(async {
+            let dir = tempfile::tempdir()?;
+            let backend = Arc::new(LtxRepl::start(
+                dir.path(),
+                ReplicaStorage::new(
+                    Arc::new(object_store::memory::InMemory::new()),
+                    Default::default(),
+                )?,
+                ReplicationOptions::default(),
+            )?);
+            let host = backend.ltx_host.clone();
+            let root = dir.path().to_path_buf();
+            asyncrt::try_blocking(move || -> anyhow::Result<()> {
+                for i in 0..260 {
+                    let epoch = root.join(format!("Account:{i}/ltx/e1"));
+                    host.create_dir_all(&epoch)?;
+                    let name = if i == 0 || i == 259 {
+                        "db.sqlite"
+                    } else {
+                        "db.evicted"
+                    };
+                    host.write(&epoch.join(name), b"fixture")?;
+                }
+                Ok(())
+            })?
+            .await??;
+            let keep = BTreeSet::from([("Account:0".to_owned(), 1)]);
+            let missing = BTreeSet::from([("Account:1".to_owned(), 1)]);
+            assert!(backend.prepare_reload_inventory(missing).await.is_err());
+            assert_eq!(backend.prepare_reload_inventory(keep.clone()).await?, 1);
+            assert_eq!(backend.prepare_reload_inventory(keep.clone()).await?, 0);
+            let bad = backend.db_path("Account:1", 1);
+            let host = backend.ltx_host.clone();
+            asyncrt::try_blocking(move || -> anyhow::Result<()> {
+                assert!(host.metadata(&bad.with_extension("evicted"))?.is_file);
+                host.create_dir_all(&bad)?;
+                Ok(())
+            })?
+            .await??;
+            assert!(backend.prepare_reload_inventory(keep).await.is_err());
+            anyhow::Ok(())
+        })
+        .await?;
+    domain.shutdown().await;
+    result
+}

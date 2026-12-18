@@ -1430,8 +1430,7 @@ impl RuntimeManager {
         while let Some(result) = closes.next().await {
             result?;
         }
-        let pruned = replication.prune_stale_live(&keep)?;
-        Ok(pruned)
+        replication.prepare_reload_inventory(keep).await
     }
 
     /// Take a cell out of its isolate for a generation swap.

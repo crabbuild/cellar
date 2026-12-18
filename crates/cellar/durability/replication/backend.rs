@@ -4454,39 +4454,122 @@ impl LtxRepl {
         cells
     }
 
+    /// Only live databases can be certified. Unlike best-effort discovery,
+    /// an unreadable directory must fail the preserving stop.
+    fn live_inventory(
+        filesystem: &dyn cellar_ltx::FileSystem,
+        dirs: Vec<cellar_ltx::HostDirEntry>,
+    ) -> anyhow::Result<BTreeSet<(String, u64)>> {
+        let mut live = BTreeSet::new();
+        for dir in dirs.into_iter().filter(|dir| dir.is_dir) {
+            let epochs = match filesystem.read_dir(&dir.path.join("ltx")) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            for entry in epochs {
+                let Some(epoch) = entry
+                    .file_name
+                    .to_str()
+                    .and_then(|name| name.strip_prefix('e'))
+                    .and_then(|name| name.parse::<u64>().ok())
+                else {
+                    continue;
+                };
+                match filesystem.metadata(&entry.path.join("db.sqlite")) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error.into()),
+                    Ok(metadata) => anyhow::ensure!(metadata.is_file, "invalid live database"),
+                }
+                let cell = dir
+                    .file_name
+                    .to_str()
+                    .ok_or_else(|| anyhow!("invalid live cell name"))?;
+                anyhow::ensure!(
+                    entry.file_name == std::ffi::OsStr::new(&format!("e{epoch}")),
+                    "noncanonical live epoch"
+                );
+                live.insert((cell.to_owned(), epoch));
+            }
+        }
+        Ok(live)
+    }
+
+    /// Cell admission is closed and the last database handles have been
+    /// released. Bound the metadata fan-out even when a small resident set
+    /// has cycled through thousands of now-empty epoch directories.
+    pub(crate) async fn prepare_reload_inventory(
+        self: &Arc<Self>,
+        keep: BTreeSet<(String, u64)>,
+    ) -> anyhow::Result<usize> {
+        use futures_util::StreamExt as _;
+        let host = self.ltx_host.clone();
+        let watch = self.watch.clone();
+        let dirs = asyncrt::try_blocking(move || host.read_dir(&watch))?.await??;
+        let mut scans = futures_util::stream::iter(dirs)
+            .chunks(128)
+            .map(|chunk| {
+                let filesystem = self.ltx_host.filesystem();
+                async move {
+                    asyncrt::try_blocking(move || Self::live_inventory(&*filesystem, chunk))?
+                        .await?
+                }
+            })
+            .buffer_unordered(8);
+        let mut live = BTreeSet::new();
+        while let Some(part) = scans.next().await {
+            live.extend(part?);
+        }
+        if live == keep {
+            return Ok(0);
+        }
+        let replica = self.clone();
+        asyncrt::try_blocking(move || replica.prune_inventory(live, &keep))?.await?
+    }
+
     /// Delete stale live-named epochs after the runtime has identified and
     /// closed its exact resident set. Remote replicas remain authoritative.
-    pub fn prune_stale_live(
+    pub fn prune_stale_live(&self, keep: &BTreeSet<(String, u64)>) -> anyhow::Result<usize> {
+        self.prune_inventory(self.reload_inventory()?, keep)
+    }
+
+    fn reload_inventory(&self) -> anyhow::Result<BTreeSet<(String, u64)>> {
+        let filesystem = self.ltx_host.filesystem();
+        Self::live_inventory(&*filesystem, filesystem.read_dir(&self.watch)?)
+    }
+
+    fn prune_inventory(
         &self,
-        keep: &std::collections::BTreeSet<(String, u64)>,
+        live: BTreeSet<(String, u64)>,
+        keep: &BTreeSet<(String, u64)>,
     ) -> anyhow::Result<usize> {
-        let stale: Vec<_> = self
-            .local_cells()
-            .into_iter()
-            .filter(|cell| cell.live && !keep.contains(&(cell.id.clone(), cell.epoch)))
-            .collect();
-        for cell in &stale {
-            let db = self.db_path(&cell.id, cell.epoch);
+        anyhow::ensure!(
+            keep.is_subset(&live),
+            "clean reload inventory missing a resident database"
+        );
+        let mut pruned = 0;
+        for (cell, epoch) in live.difference(keep) {
+            let db = self.db_path(cell, *epoch);
             if let Some(parent) = db.parent() {
                 self.ltx_host.remove_dir_all(parent)?;
                 let mut preserved = self.preserved.lock().expect("preserved cache poisoned");
                 preserved.forget(&db.with_extension("evicted"));
                 preserved.forget(&db.with_extension("hibernated"));
+                pruned += 1;
             }
         }
-        let remaining: std::collections::BTreeSet<_> = self
-            .local_cells()
-            .into_iter()
-            .filter(|cell| cell.live)
-            .map(|cell| (cell.id, cell.epoch))
-            .collect();
-        anyhow::ensure!(
-            &remaining == keep,
-            "clean reload inventory mismatch after pruning: expected {}, found {}",
-            keep.len(),
-            remaining.len()
-        );
-        Ok(stale.len())
+        // A mutation requires a fresh proof. For an exact first inventory
+        // the unchanged, quiesced tree has already supplied that proof.
+        if pruned != 0 {
+            let remaining = self.reload_inventory()?;
+            anyhow::ensure!(
+                &remaining == keep,
+                "clean reload inventory mismatch after pruning: expected {}, found {}",
+                keep.len(),
+                remaining.len()
+            );
+        }
+        Ok(pruned)
     }
 
     /// There is no external process, so the in-process replicator is healthy while cellar runs.
