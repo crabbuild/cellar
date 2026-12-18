@@ -59,6 +59,7 @@ mod follower_file;
 mod follower_index;
 mod follower_state;
 mod recovery_bundles;
+mod recovery_members;
 mod recovery_progress;
 mod recovery_rows;
 mod reply_reader;
@@ -5068,34 +5069,6 @@ impl NodeLogManager {
         Ok(serde_json::from_slice(&bytes)?)
     }
 
-    /// One verified snapshot; a partial connection never supplies a witness.
-    async fn post_tail(
-        &self,
-        node: &str,
-        addr: &str,
-        req: &TailReq,
-        claim: Option<(&str, &mut ClaimBeat)>,
-        budget: Option<&bundle_budget::Scope>,
-    ) -> anyhow::Result<tail_stream::Snapshot> {
-        let cancellation = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flag = cancellation.clone();
-        self.recovery_wait(cancellation, claim, async {
-            let io = crate::asyncrt::timeout(
-                std::time::Duration::from_secs(10),
-                self.transport.open_stream(node, addr, "/peer/log/tail"),
-            )
-            .await
-            .context("tail upgrade deadline")??;
-            let (filesystem, directory) = self.ltx.recovery_scratch();
-            let filesystem = match budget {
-                Some(budget) => budget.filesystem(filesystem),
-                None => filesystem,
-            };
-            tail_stream::receive(io, req, filesystem, directory, flag).await
-        })
-        .await
-    }
-
     /// Node-log recovery, the model's StartRecovery/SealFollower/
     /// FinishRecovery in one pass: fence via CAS, seal every reachable
     /// member, gather their tails, require one matching member to return its
@@ -5510,167 +5483,14 @@ impl NodeLogManager {
             budget.hold_rows(&mut tail_rows);
             let now = crate::ownership_store::now_ms();
             let pass_started = mono_ms();
-            let mut complete_witnesses = 0_usize;
-            // A member is CONCLUSIVE when its fate is known: lease provably
-            // expired and unreachable, reachable with a different fragment
-            // epoch, or reachable with an explicitly incomplete retained
-            // range. A failed tail or an old response without that range is
-            // inconclusive. A witness-free epoch with possible fleet
-            // acknowledgements must remain blocked even when every member
-            // is conclusive; a loss diagnostic is not recovery proof.
-            let mut inconclusive = 0_usize;
-            let mut witnesses = startup_retry::Witnesses::new(now);
-            // "A blink is not death" applies to loss diagnostics too: a
-            // member whose lease merely lapsed (a restart, a fleet-wide
-            // power cycle) is NOT conclusively gone — its fsync'd fragments
-            // boot back in seconds, and declaring loss against boot order
-            // would discard acked writes sitting intact on disk — so a
-            // 3x-TTL grace applies to MEMBER fate here, unrelated to the
-            // sweep (which, under the fold, judges the record's own
-            // published expiry with no grace).
-            let grace_ms = (self.ownership.lease_ttl_ms() * 3).max(20_000);
-            for member in &record.ensemble {
-                self.beat_claim(dead, &mut beat).await?;
-                let lease = self.ownership.read_node_lease(member).await;
-                witnesses.observe(member, lease.as_ref().ok().and_then(Option::as_ref));
-                let lease_live = matches!(&lease, Ok(Some(lease)) if lease.expires_ms > now);
-                let lease_long_dead = matches!(
-                    &lease,
-                    Ok(Some(lease)) if lease.expires_ms.saturating_add(grace_ms) < now
-                );
-                let addr = match lease {
-                    Ok(Some(lease)) => Some(lease.addr),
-                    _ => None,
-                };
-                let Some(addr) = addr else {
-                    if lease_live || !lease_long_dead {
-                        inconclusive += 1;
-                    }
-                    continue;
-                };
-                let seal = SealReq {
-                    leader: dead.to_string(),
-                    epoch: record.epoch,
-                };
-                let sealed = match self
-                    .post::<_, SealResp>(member, &addr, "/peer/log/seal", &seal)
-                    .await
-                {
-                    Ok(sealed) => sealed,
-                    Err(error) => {
-                        // Startup serves follower requests before it renews
-                        // the lease. An HTTP error proves a response, not a
-                        // missing fragment: a transient scan failure on an
-                        // expired member must not seal away its intact rows.
-                        let answered = error.downcast_ref::<PeerHttpError>().is_some()
-                            || error.downcast_ref::<serde_json::Error>().is_some();
-                        if answered || lease_live || !lease_long_dead {
-                            inconclusive += 1;
-                        }
-                        continue;
-                    }
-                };
-                let Some(held_fragment_epoch) = sealed.held_fragment_epoch else {
-                    inconclusive += 1;
-                    continue;
-                };
-                let tail = TailReq {
-                    leader: dead.to_string(),
-                };
-                let tail = match self
-                    .post_tail(member, &addr, &tail, Some((dead, &mut beat)), Some(&budget))
-                    .await
-                {
-                    Ok(tail) => tail,
-                    Err(error) => {
-                        // The seal answer and the fragment are TWO requests,
-                        // and only the second carries the data. Counting the
-                        // witness on the first let a fragment this pass never
-                        // read satisfy the certify guard: recovery sealed the
-                        // record as "the bucket is complete" while the acked
-                        // frames sat fsync'd on a member that had just
-                        // answered, and the fragment GC then deleted the last
-                        // copy. A member that sealed has a live disk, so its
-                        // fate is open, not conclusive — it joins the loud
-                        // retry instead.
-                        warn!(
-                            member,
-                            dead,
-                            epoch = record.epoch,
-                            %error,
-                            "recovery could not read a sealed member's tail"
-                        );
-                        inconclusive += 1;
-                        continue;
-                    }
-                };
-                // A matching fragment epoch identifies the right fragment,
-                // but it does not prove that every retained sequence is still
-                // readable. The seal and tail responses must describe the same
-                // range, and the ranged tail must certify its own complete read.
-                if held_fragment_epoch == record.epoch {
-                    match sealed.base {
-                        Some(base)
-                            if tail.range().fragment_epoch == held_fragment_epoch
-                                && tail.range().base == base
-                                && tail.range().end == sealed.end
-                                && tail.range().complete
-                                && sealed.fragment_epoch == held_fragment_epoch =>
-                        {
-                            complete_witnesses += 1;
-                        }
-                        Some(base)
-                            if tail.range().fragment_epoch == held_fragment_epoch
-                                && tail.range().base == base
-                                && tail.range().end == sealed.end
-                                && !tail.range().complete =>
-                        {
-                            warn!(
-                                dead,
-                                member,
-                                base,
-                                end = sealed.end,
-                                "sealed follower returned an incomplete tail"
-                            );
-                        }
-                        Some(base) => {
-                            inconclusive += 1;
-                            warn!(
-                                dead,
-                                member,
-                                base,
-                                end = sealed.end,
-                                tail_epoch = tail.range().fragment_epoch,
-                                tail_base = tail.range().base,
-                                tail_end = tail.range().end,
-                                tail_complete = tail.range().complete,
-                                "sealed follower returned inconsistent tail metadata"
-                            );
-                        }
-                        None => {
-                            inconclusive += 1;
-                            warn!(
-                                dead,
-                                member, "sealed follower did not report its retained range"
-                            );
-                        }
-                    }
-                }
-                tail_rows = self
-                    .recovery_io(
-                        tail_rows.cancellation(),
-                        Some((dead, &mut beat)),
-                        move || {
-                            tail.gather_into(
-                                tail_rows,
-                                recovery_rows::Priority::Preferred,
-                                recovery_rows::Duplicates::Last,
-                                None,
-                            )
-                        },
-                    )
-                    .await?;
-            }
+            let recovery_members::Gather {
+                rows: tail_rows,
+                complete: complete_witnesses,
+                inconclusive,
+                witnesses,
+            } = self
+                .gather_sealed_members(dead, &record, now, &mut beat, &budget, tail_rows)
+                .await?;
             let members_ms = mono_ms().saturating_sub(pass_started);
             // `may_have_fleet_acks` was CASed before the epoch's first fleet
             // credit, so this marker without a complete witness means that
@@ -7778,72 +7598,9 @@ impl NodeLogManager {
             .await?
             .ok_or_else(|| anyhow!("fold session {} has no log record", self.session))?;
         let record = folded.record;
-        let mut complete_witnesses = 0_usize;
-        for member in &record.ensemble {
-            let addr = match self.ownership.read_node_lease(member).await {
-                Ok(Some(lease)) => lease.addr,
-                Ok(None) => {
-                    warn!(cell, member, "live-session fold member has no lease");
-                    continue;
-                }
-                Err(error) => {
-                    warn!(cell, member, %error, "live-session fold could not read a member lease");
-                    continue;
-                }
-            };
-            let tail = match self
-                .post_tail(
-                    member,
-                    &addr,
-                    &TailReq {
-                        leader: self.session.clone(),
-                    },
-                    None,
-                    Some(&budget),
-                )
-                .await
-            {
-                Ok(tail) => tail,
-                Err(error) => {
-                    warn!(cell, member, %error, "live-session fold could not read a follower tail");
-                    continue;
-                }
-            };
-            let range = tail.range();
-            if range.fragment_epoch != record.epoch {
-                warn!(
-                    cell,
-                    member,
-                    record_epoch = record.epoch,
-                    tail_epoch = range.fragment_epoch,
-                    "live-session fold received a different fragment epoch"
-                );
-                continue;
-            }
-            if range.complete {
-                complete_witnesses += 1;
-            } else {
-                warn!(
-                    cell,
-                    member,
-                    base = range.base,
-                    end = range.end,
-                    tail_complete = range.complete,
-                    "live-session fold rejected an incomplete follower tail"
-                );
-            }
-            let cell = cell.to_owned();
-            gathered = self
-                .recovery_io(gathered.cancellation(), None, move || {
-                    tail.gather_into(
-                        gathered,
-                        recovery_rows::Priority::Fallback,
-                        recovery_rows::Duplicates::First,
-                        Some(&cell),
-                    )
-                })
-                .await?;
-        }
+        let (mut gathered, complete_witnesses) = self
+            .gather_live_members(cell, &record, &budget, gathered)
+            .await?;
         // Activation is durable before the epoch's first fleet credit. An
         // epoch without fleet acknowledgements can credit a bundle PUT without
         // appending to any follower, so requiring a follower would strand a
