@@ -698,6 +698,18 @@
       "category": "Design and evidence"
     },
     {
+      "path": "design/fleet-durability/fd-11-13.md",
+      "title": "Fleet ownership pressure, request costs and command receipts",
+      "summary": "Record FD-11 through FD-13 behavior, controls and acceptance evidence.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
       "path": "design/fleet-durability/implementation.md",
       "title": "Fleet durability implementation plan",
       "summary": "Deliver stronger ordinary Fleet durability in dependency order, from reproducible failure traces through controlled deployment and safe disk retirement.",

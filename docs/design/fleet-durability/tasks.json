@@ -179,7 +179,7 @@
       "id": "FD-11",
       "title": "Balance dormant ownership by measured pressure",
       "owner": "Actor and ownership",
-      "status": "TODO",
+      "status": "IN_PROGRESS",
       "depends_on": [
         "FD-07"
       ],
@@ -187,13 +187,15 @@
         "F09",
         "F13"
       ],
-      "evidence": []
+      "evidence": [
+        "fd-11-13.md"
+      ]
     },
     {
       "id": "FD-12",
       "title": "Attribute store costs and adapt bounded batches",
       "owner": "Object storage and replication",
-      "status": "TODO",
+      "status": "IN_PROGRESS",
       "depends_on": [
         "FD-06",
         "FD-10"
@@ -203,13 +205,15 @@
         "F07",
         "F14"
       ],
-      "evidence": []
+      "evidence": [
+        "fd-11-13.md"
+      ]
     },
     {
       "id": "FD-13",
       "title": "Support explicit per-invocation bucket coverage",
       "owner": "SDK, routing and output gate",
-      "status": "TODO",
+      "status": "IN_PROGRESS",
       "depends_on": [
         "FD-06",
         "FD-08"
@@ -219,7 +223,9 @@
         "F04",
         "F15"
       ],
-      "evidence": []
+      "evidence": [
+        "fd-11-13.md"
+      ]
     },
     {
       "id": "FD-14",
