@@ -1459,6 +1459,51 @@ diagnostics and cannot establish independent physical I/O or
 independent-host capacity. Host builds and swap must be recorded beside
 the results.
 
+**Internal-disk control.** A fresh `a5f1eb03a` image ran the 100 ops/s
+Quorum diagnostic (30 s warmup, 120 s measurement, 1,000 cells in 50
+groups, RF3, 2 vCPU / 4 GiB voters, two SQL workers, workspace limit 4
+with one slot, workspace tmpfs, 500 ms seed pacing, pooled HTTP) with the
+VM and lab on the internal APFS volume. The independent analyzer
+verified it: 3,000 pinned replicas, archive coverage and reconciliation.
+
+| Metric | External-volume 100/s (`c33b88fc6`) | Internal-volume 100/s (`a5f1eb03a`) |
+| --- | ---: | ---: |
+| In-window reads/s | 49.96 | 50.00 |
+| In-window commands/s | 35.28 | 48.58 |
+| Combined in-window ops/s | 85.24 | 98.58 |
+| Command p50 / p99 ms | 743 / 2,459 | 128 / 1,220 |
+| Read p99 ms | 766 | 74 |
+| Mean command settlement ms | 538 | 117 |
+| Mean captured-workspace retention ms | 454 | 345 |
+| Mean workspace capacity wait ms | 139 | 117 |
+| Server rejections | 1,725 | 132 |
+| `sql_opening_full` | 1,593 | 132 |
+| Election timeouts | 0 | 0 |
+| Ambiguous | 0 | 0 |
+
+The code also differs: `a5f1eb03a` includes #415, whose three mechanisms
+default off. Other host compilation and swapping continued during both
+runs, which are single-order observations on one shared VM. The internal
+volume is nevertheless the main difference that could move several
+metrics this far; it cannot qualify capacity.
+
+**Permit-recycling candidate.** The `da4dc0709` candidate at the same
+profile produced 24 ambiguous commands, all completing between 115.4 and
+117.0 seconds of the 120-second measurement and all resolved by receipt
+reconciliation (24 replayed commands, 24 recovery reads). Host
+`rustc`/clippy jobs and heavy swapping overlapped the run. A rerun
+failed its 15-second `docker exec` check before traffic. The candidate
+was slower outside the ambiguous cluster too (`sql_prepare` 98.5 versus
+69.1 ms, `engine_file_sync` 23.5 versus 20.4 ms), so host load confounds
+the comparison. In the partial measurement the candidate did not lower
+retention: `sql_captured_retention` 358 ms (798 samples) versus 345 ms
+(525), and `sql_workspace_capacity` 143 versus 117 ms. The
+permit-recycling change is unconfirmed and remains experimental. The
+next lever is the permit budget (three per worker): 525 of about 5,900
+captures missed at capture in the control, so raising the budget is the
+change most likely to remove the remaining retention. It is not
+implemented.
+
 ### P0 deliverables before independent-host qualification
 
 1. **Benchmark driver.** Reuse the [reference application](../../../tools/perf/raft_workload.rs)
