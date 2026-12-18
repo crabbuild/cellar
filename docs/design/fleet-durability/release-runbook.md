@@ -21,7 +21,7 @@ umask 077
 RUN=$(mktemp -d "$HOME/Workspace/CrabBuild/fleet-release-XXXXXX")
 nice cargo build --locked --all-features -j 2 -p cellar-main --bin cellar-perf-fault-cells --bin cellar-native-counter
 nice cargo build --locked --all-features -j 2 -p cellar-admin --bin cellar-dashboard
-python3 tools/perf/fleet_matrix.py "$RUN/local" --groups regression controls faults scale
+python3 tools/perf/fleet_matrix.py "$RUN/local" --groups renewal regression controls faults scale
 python3 tools/perf/fleet_matrix.py "$RUN/local" --audit
 ```
 
@@ -30,6 +30,13 @@ the whole campaign for a release candidate. A local pass is insufficient
 for release. Local host names and zone labels share one failure domain.
 Run the [deterministic and container checks](qualification.md#reproduction-path)
 separately. The same candidate must pass all [cases](qualification.md#acceptance-cases).
+
+The [renewal exercise](../../../tools/perf/fleet_lease.py) holds a registry
+GET and then a lease PUT past the bounded renewal attempt. It requires
+a definite failure for the read and an ambiguous outcome for the write.
+The same process must publish an expiry beyond the stalled candidate,
+return the original receipt and grant fresh Fleet credit with uploads
+blocked. The test preserves the original renewal timer and watchdog.
 
 The [mixed-owner driver](../../../tools/perf/fleet_campaign.py) journals
 one write per cell, then consumes and drops a response. It kills one
@@ -41,6 +48,25 @@ audits again and requires a second joined shutdown. Check that each
 ingress sees at most one owner at a given epoch. In the 10,000-cell
 exercise the resident limit remains 256 per process, so this includes
 eviction and hydration work. Report all failures separately from latency.
+
+The mixed-owner lab reuses HTTP connections to the proxy and RustFS.
+It never reissues a failed mutation. The cost meter counts store attempts
+without retaining every request. After the proxy has joined, inspect
+`store-timing.json` for request counts, maxima and the last 256 upstream
+calls taking at least 250 ms. Slow calls include wall-clock completion
+time and monotonic duration. A null status means transport failure.
+These intervals cover the proxy's request through receipt of the RustFS
+body. They exclude time waiting for the actor and downstream delivery.
+Lease and registry categories include other readers of the same keys.
+
+Correlate slow calls with `node_lease_attempt` in each node log. A renewal
+timeout in `Predecessor` or `Registry` occurred before write submission.
+The actor retains its existing expiry and retries under the original
+guard. `Submitted` means the write may have reached storage. An ambiguous
+result requires readback. Compare `wait_overrun_ms` and
+`prior_authority_headroom_ms` with the watchdog event before drawing
+conclusions about store latency or scheduling. Never widen the lease to
+turn a failed trial into a pass.
 
 ## Independent hosts
 
@@ -55,7 +81,15 @@ running. Invoking the schedule without execution arguments has no effects.
 ```sh
 python3 tools/perf/fleet_release.py "$MANIFEST"
 python3 tools/perf/fleet_release.py "$MANIFEST" --adapter "$LAB_ADAPTER" --output "$RUN/hosts"
+python3 tools/perf/fleet_release.py "$MANIFEST" --audit "$RUN/hosts" --index-sha256 "$INDEX_SHA256"
 ```
+
+Archive the printed index digest separately with the reviewed manifest.
+Use that value for `INDEX_SHA256`. Offline audit checks the archive,
+reconstructs the ordered schedule and runs the evidence checks again.
+It does not invoke the provider. Keep the archive free of symbolic links.
+A digest protects against changes after collection. The reviewer must
+still establish that the measurements came from the declared deployment.
 
 ### Manifest and adapter contract
 
@@ -78,7 +112,10 @@ For each transport the coordinator alternates reference and candidate
 order across three pairs for zone loss, owner plus follower loss, all
 witnesses withheld, Bucket restore and 5→10→5 elasticity. The separate
 candidate soak uses absolute limits. Each attempt gets a unique prefix.
-Start with an empty disposable bucket namespace. The adapter must refuse
+The policy must bind one distinct node and disk to each inventoried host
+and match its zone. Use the host IDs for placement reports, with the
+first six active for the fixed topology and the first five before and
+after expansion. Start with an empty disposable bucket namespace. The adapter must refuse
 an existing prefix, shared host identity, wrong executable or ambiguous
 resource ownership. It must independently verify the actual provider
 inventory and report the measured placement. Respect the frozen seed,
@@ -98,14 +135,20 @@ and policy, actual `placement` stages with `active` IDs and `assignments`
 of owner and followers, observed `faults` keyed by the case's required
 events, measured seconds, success count, metrics and explicit zero
 counts for every safety violation. Supply `files` mapping the following
-base names to the SHA-256 of each JSON file.
+base names to the SHA-256 of each JSON file. The positive
+`measured_seconds` interval must fit inside the exercise. Compute
+`metrics.ops_s` from original successful writes divided by that interval.
+Count a success seen only upstream once and exclude retries. Retain
+client-observed availability separately.
 
 - `ledger.json` contains one record per cell. Include the cell ID,
   original `issued` operations in the [receipt format](../../../tools/perf/faults.py),
   `audit_before_replay`, `before` and `reconciled` snapshots. Record
   definite refusals and ambiguous-absent operations separately in the raw
   trace. With all witnesses withheld, require null `before`, false
-  `replayed` and actual startup refusal.
+  `replayed`, no reconciled state and actual startup refusal. For
+  recoverable cases preserve every receipt observed before replay, even
+  if neither the client nor the upstream journal saw the original reply.
 - `faults.json` contains independent observations for every injection.
 - `samples.json` contains per-window resource, cost and latency metrics.
   Retain original timestamped samples including p50, p95, p99, denominators,
@@ -127,9 +170,18 @@ loopback-only RustFS store. It cannot target a deployed fleet or reopen
 traffic. It can be exercised while the distributed gate remains closed.
 
 ```sh
-python3 tools/perf/fleet_canary.py "$RUN/drill-http" --transport http
-python3 tools/perf/fleet_canary.py "$RUN/drill-stream" --transport stream
+python3 tools/perf/fleet_matrix.py "$RUN/drill" --groups canary
+python3 tools/perf/fleet_matrix.py "$RUN/drill" --audit
 ```
+
+Both transports must prove a normal write and one with a lost response
+while data uploads are blocked. The incompatible replacement must exit
+with an authority conflict and leave the stopped node's entire lease
+unchanged. On recovery, verify both receipts through all ingresses
+before retrying the lost response. After replay, block uploads again and
+require fresh peer credit for a third write with the original two disk
+bindings. Check follower file counts and memory budgets, then inspect
+all joined stop reports.
 
 For deployment, require completed FD-14 and operator sign-off first.
 Use the exact approved build and fresh prefix with independent disk
