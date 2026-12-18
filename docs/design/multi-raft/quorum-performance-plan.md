@@ -1649,6 +1649,13 @@ applies, gave 72,175 completed, 1,309 rejected and 276 ambiguous with
 16,240 generator rejections — worse than limit 16 (78,631 / 2,533 /
 161). Keep the bounded workspace limit.
 
+At 750 ops/s a 2 ms group-commit linger gave 76,729 completed, 2,253
+rejected and 322 ambiguous — worse than 500 µs (78,631 / 2,533 / 161).
+`--reuse-cell-writers --workspace-slots 4` (no tmpfs or workspace limit)
+failed in warmup: 18,410 of 22,500 completed, 937 rejected and 22
+ambiguous. Both variations are rejected; keep the 500 µs linger and the
+single-slot bounded workspace configuration.
+
 ### P0 deliverables before independent-host qualification
 
 1. **Benchmark driver.** Reuse the [reference application](../../../tools/perf/raft_workload.rs)
