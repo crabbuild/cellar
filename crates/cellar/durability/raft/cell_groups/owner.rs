@@ -427,6 +427,11 @@ pub struct CellGroupOwner {
     // An idle tick found the applied root leading, or a durable-root
     // consumer requested its flush.
     flush_due: bool,
+    // Mono time when the oldest currently unsealed applied entry was applied
+    // (the applied root first led the durable root). `None` while both roots
+    // agree or before the first lazy apply. Only the optional
+    // root_seal_interval_ms trigger reads it; every other flush ignores it.
+    root_unsealed_since_ms: Option<u64>,
     // Runtime-only barrier work. While it runs the exact applied root stays
     // pinned and apply stays paused, but Raft Ready processing can continue.
     root_settlement: Option<RootSettlement>,
@@ -595,6 +600,7 @@ impl CellGroupOwner {
             startup_candidate,
             durable_wanted: AtomicU8::new(0),
             flush_due: false,
+            root_unsealed_since_ms: None,
             root_settlement: None,
             folded_root: None,
             persisted_root: None,
@@ -1026,6 +1032,9 @@ impl CellGroupOwner {
         {
             return Err(RuntimeError::NotReady);
         }
+        // Seeding captures `current` as a durable cut. A leading applied root
+        // is not an invalid cut; request the flush and let the retry succeed.
+        self.require_durable()?;
         Ok(super::seed_authority::SeedSelection {
             group: self.group.clone(),
             root: self.current.clone(),
@@ -1326,6 +1335,9 @@ impl CellGroupOwner {
         limit: u16,
     ) -> Result<super::CellGroupCellPage, RuntimeError> {
         self.live()?;
+        // A leading applied root is not listable until it is durable. Ask for
+        // that flush so a retry is not left waiting on an idle tick.
+        self.require_durable()?;
         let cache = self.group.read()?;
         let marker = self.current.marker();
         if cache.group_manifest.as_ref() != Some(marker) {
@@ -2014,12 +2026,13 @@ impl CellGroupOwner {
         }
         self.expire_park_preparation()?;
         if self.durable_lag()? == 0 {
+            self.root_unsealed_since_ms = None;
             let _ =
                 self.durable_wanted
                     .fetch_update(Ordering::AcqRel, Ordering::Acquire, |ticks| {
                         ticks.checked_sub(1)
                     });
-        } else if self.apply.is_empty() && self.applying.is_none() {
+        } else if self.apply.is_empty() && self.applying.is_none() && self.idle_root_flush_due()? {
             self.flush_due = true;
         }
         let incoming = self.incoming_voter();
@@ -3435,6 +3448,21 @@ impl CellGroupOwner {
         Err(RuntimeError::NotReady)
     }
 
+    /// Whether an idle tick may arm the applied root's flush. Without a
+    /// configured interval it always may, preserving the original immediate
+    /// seal. With one, the tick waits until the oldest unsealed applied entry
+    /// is that old; an unknown age flushes instead of deferring unknown debt.
+    /// Every other flush trigger bypasses this check.
+    fn idle_root_flush_due(&self) -> Result<bool, RuntimeError> {
+        let Some(interval) = self.options.root_seal_interval_ms else {
+            return Ok(true);
+        };
+        let Some(since) = self.root_unsealed_since_ms else {
+            return Ok(true);
+        };
+        Ok(self.mono_now()?.saturating_sub(since) >= interval)
+    }
+
     fn root_flush_due(&self, lag: u64) -> bool {
         self.flush_due
             || self.durable_wanted.load(Ordering::Acquire) != 0
@@ -4058,6 +4086,11 @@ impl CellGroupOwner {
                         continue;
                     }
                     if lazy {
+                        if lag == 0 || self.root_unsealed_since_ms.is_none() {
+                            // The oldest entry of this unsealed run sets the
+                            // optional interval deadline.
+                            self.root_unsealed_since_ms = Some(self.mono_now()?);
+                        }
                         self.group
                             .publish_applied(&next, self.node.raft.raft_log.committed)?;
                     } else if !submitted {

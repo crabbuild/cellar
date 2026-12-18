@@ -435,24 +435,27 @@ class QuorumOptions(unittest.TestCase):
     def test_defaults_add_no_node_settings(self):
         options, env = quorum_options(object())
         self.assertEqual(options, {'lease_reads': False, 'group_commit_linger_us': 0, 'group_commit_min_writers': 3,
-                                   'warm_readers': 0})
+                                   'warm_readers': 0, 'root_seal_interval_ms': 0})
         self.assertEqual(env, [])
 
     def test_enabled_mechanisms_reach_every_node(self):
         args = argparse.Namespace(lease_reads=True, group_commit_linger_us=500, group_commit_min_writers=4,
-                                  warm_readers=64)
+                                  warm_readers=64, root_seal_interval_ms=1000)
         options, env = quorum_options(args)
         self.assertEqual(options, {'lease_reads': True, 'group_commit_linger_us': 500, 'group_commit_min_writers': 4,
-                                   'warm_readers': 64})
+                                   'warm_readers': 64, 'root_seal_interval_ms': 1000})
         self.assertEqual(env, ['-e', 'RAFT_LEASE_READS=1', '-e', 'RAFT_GROUP_COMMIT_LINGER_US=500',
-                               '-e', 'RAFT_GROUP_COMMIT_MIN_WRITERS=4', '-e', 'RAFT_WARM_READERS=64'])
+                               '-e', 'RAFT_GROUP_COMMIT_MIN_WRITERS=4', '-e', 'RAFT_WARM_READERS=64',
+                               '-e', 'RAFT_ROOT_SEAL_INTERVAL_MS=1000'])
 
     def test_out_of_range_options_are_refused(self):
         for changed in ({'group_commit_linger_us': 100001}, {'group_commit_linger_us': -1},
                         {'group_commit_min_writers': 1}, {'lease_reads': 1}, {'warm_readers': 1025},
-                        {'warm_readers': -1}):
+                        {'warm_readers': -1}, {'root_seal_interval_ms': 60001},
+                        {'root_seal_interval_ms': -1}):
             args = argparse.Namespace(**dict({'lease_reads': False, 'group_commit_linger_us': 0,
-                                              'group_commit_min_writers': 3, 'warm_readers': 0}, **changed))
+                                              'group_commit_min_writers': 3, 'warm_readers': 0,
+                                              'root_seal_interval_ms': 0}, **changed))
             with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, 'Quorum roadmap'):
                 quorum_options(args)
 

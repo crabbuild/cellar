@@ -168,6 +168,14 @@ pub struct RaftRuntimeOptions {
     /// tick interval: after opening a group, a member refuses other votes and
     /// explicit campaigns for one election timeout. Manual ticks are refused.
     pub lease_reads: bool,
+    /// Maximum age, in milliseconds, of the oldest applied entry whose root is
+    /// not yet durable before an idle tick seals that root. `None` keeps the
+    /// original behavior: an idle tick flushes a leading applied root at once.
+    /// `Some` never delays a flush that the 32-entry lag bound, a non-lazy
+    /// entry or a durable-root consumer requests; an unknown age is never
+    /// deferred. The deadline is evaluated on ticks, so the effective delay
+    /// is tick-granular.
+    pub root_seal_interval_ms: Option<u64>,
 }
 
 impl Default for RaftRuntimeOptions {
@@ -191,6 +199,7 @@ impl Default for RaftRuntimeOptions {
             max_read_pin_bytes: 64 * 1024 * 1024,
             max_cells_per_group: 1_000_000,
             lease_reads: false,
+            root_seal_interval_ms: None,
         }
     }
 }
@@ -233,6 +242,9 @@ impl RaftRuntimeOptions {
             || self.max_cells_per_group == 0
             || self.max_cells_per_group > 1_000_000
             || self.lease_reads && self.tick_interval_ms.is_none()
+            || self
+                .root_seal_interval_ms
+                .is_some_and(|ms| !(1..=60_000).contains(&ms))
         {
             return Err(super::completion::RuntimeError::Invalid(
                 "invalid runtime bounds".into(),
@@ -275,5 +287,29 @@ mod tests {
                 assert!(options.validate(&log).is_err());
             }
         }
+    }
+
+    #[test]
+    fn root_seal_interval_defaults_to_the_original_idle_tick() {
+        let log = ReplicaLogOptions::new(
+            PathBuf::from("root-seal-bounds"),
+            NodeId::new([1; 16]).unwrap(),
+            DiskLineage::new([2; 16]).unwrap(),
+            ProcessGeneration::new([3; 16]).unwrap(),
+            LogOpenMode::Create,
+        );
+        let mut options = RaftRuntimeOptions::default();
+        assert_eq!(options.root_seal_interval_ms, None);
+        // Manual ticks still evaluate a configured deadline; no tick option
+        // requirement like the vote-lease has.
+        options.tick_interval_ms = None;
+        options.root_seal_interval_ms = Some(1);
+        assert!(options.validate(&log).is_ok());
+        options.root_seal_interval_ms = Some(60_000);
+        assert!(options.validate(&log).is_ok());
+        options.root_seal_interval_ms = Some(0);
+        assert!(options.validate(&log).is_err());
+        options.root_seal_interval_ms = Some(60_001);
+        assert!(options.validate(&log).is_err());
     }
 }

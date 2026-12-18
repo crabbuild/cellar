@@ -291,6 +291,17 @@ async fn main() -> Result<()> {
         .unwrap_or_else(|_| "0".into())
         .parse()?;
     ensure!(warm_readers <= 1024, "invalid warm reader configuration");
+    let root_seal_interval_ms: Option<u64> = match std::env::var("RAFT_ROOT_SEAL_INTERVAL_MS") {
+        Ok(raw) => {
+            let value: u64 = raw.parse()?;
+            ensure!(
+                (1..=60_000).contains(&value),
+                "invalid root seal interval configuration"
+            );
+            Some(value)
+        }
+        Err(_) => None,
+    };
     let workload = match std::env::var("RAFT_WORKLOAD").as_deref() {
         Ok("reference") => true,
         Ok("counter") | Err(_) => false,
@@ -669,6 +680,7 @@ async fn main() -> Result<()> {
                 max_requests: queue_items,
                 max_events: queue_items,
                 lease_reads,
+                root_seal_interval_ms,
                 ..Default::default()
             },
             transport: TransportOptions {
@@ -920,7 +932,7 @@ async fn main() -> Result<()> {
         }));
     let listener = tokio::net::TcpListener::bind("0.0.0.0:8082").await?;
     cellar::note!(
-        "raft_perf_ready node={} groups={} tick_ms={} queue_items={} archive_producers={} archive_blocking_jobs={} sql_workers={} sql_worker_queue={} lease_reads={} group_commit_linger_us={} group_commit_min_writers={} warm_readers={} durability={:?} archive={}",
+        "raft_perf_ready node={} groups={} tick_ms={} queue_items={} archive_producers={} archive_blocking_jobs={} sql_workers={} sql_worker_queue={} lease_reads={} group_commit_linger_us={} group_commit_min_writers={} warm_readers={} root_seal_interval_ms={:?} durability={:?} archive={}",
         i,
         if is_managed { 0 } else { local_count },
         tick_ms,
@@ -933,6 +945,7 @@ async fn main() -> Result<()> {
         group_commit_linger_us,
         group_commit_min_writers,
         warm_readers,
+        root_seal_interval_ms,
         durability,
         if managed.as_ref().is_some_and(|m| m.config.ec2.is_some()) { "s3" } else { "rustfs" }
     );
