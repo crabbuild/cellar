@@ -552,6 +552,11 @@ impl Worker {
             reply(request, result.map(|()| Response::Unit));
             return;
         }
+        // Mirror `progress`'s apply/ready byte budget so the dispatch-turn
+        // authority fast path below only answers where the ordered path
+        // would admit the request on this same turn.
+        let collect = self.ready.saturating_add(self.inflight_bytes) < self.options.max_ready_bytes
+            && self.apply < self.options.max_apply_bytes;
         let Some(group) = self.groups.get_mut(&history) else {
             reply(request, Err(RuntimeError::NotFound));
             return;
@@ -930,6 +935,33 @@ impl Worker {
                         .start(history, &mut group.owner, *read, request.reply, now);
                     return;
                 }
+            }
+            // An independent authority only reads the current leader term,
+            // its committed prefix and the proposal cache. With no earlier
+            // request queued and the group already admissible, answer it on
+            // this dispatch turn instead of waiting for the next progress
+            // pass. At 600 ops/s that wait averaged 16.5 ms per command.
+            // Queued requests, pending effects/completions, park transitions,
+            // a pending tick or a spent byte budget keep the ordered path.
+            if matches!(&request.command, Command::IndependentCell(_))
+                && group.deferred.is_empty()
+                && group.pending.is_none()
+                && group.completion.is_none()
+                && group.park_write.is_none()
+                && !group.owner.park_fenced()
+                && !group.tick
+                && group.owner.idle()
+                && collect
+            {
+                let Command::IndependentCell(cell) = &request.command else {
+                    unreachable!()
+                };
+                let result = group
+                    .owner
+                    .independent_cell_authority(cell)
+                    .map(|authority| Response::Execution(Box::new(authority)));
+                reply(request, result);
+                return;
             }
             group.push_deferred(request, &self.log);
         }
