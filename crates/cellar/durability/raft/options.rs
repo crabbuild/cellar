@@ -176,6 +176,13 @@ pub struct RaftRuntimeOptions {
     /// deferred. The deadline is evaluated on ticks, so the effective delay
     /// is tick-granular.
     pub root_seal_interval_ms: Option<u64>,
+    /// Independent consensus worker lanes. Each lane owns a disjoint hash
+    /// partition of groups with its own mailbox and `worker::Worker`, so one
+    /// group's turn or queue wait does not delay another lane's. Node-wide
+    /// budgets, events and the tick schedule stay shared. One keeps the
+    /// original single worker; ticks broadcast to every lane and leadership
+    /// samples merge across lanes.
+    pub consensus_lanes: usize,
 }
 
 impl Default for RaftRuntimeOptions {
@@ -200,6 +207,7 @@ impl Default for RaftRuntimeOptions {
             max_cells_per_group: 1_000_000,
             lease_reads: false,
             root_seal_interval_ms: None,
+            consensus_lanes: 1,
         }
     }
 }
@@ -245,6 +253,8 @@ impl RaftRuntimeOptions {
             || self
                 .root_seal_interval_ms
                 .is_some_and(|ms| !(1..=60_000).contains(&ms))
+            || self.consensus_lanes == 0
+            || self.consensus_lanes > 16
         {
             return Err(super::completion::RuntimeError::Invalid(
                 "invalid runtime bounds".into(),
