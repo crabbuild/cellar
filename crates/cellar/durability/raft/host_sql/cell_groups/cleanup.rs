@@ -364,31 +364,38 @@ impl Cells {
         ))))
     }
 
-    // One returned slot can unblock an opening even if the remaining
-    // producers have already submitted. Never transfer a lease or a
-    // receipt, and never detach RPC, maintenance or reusable writers.
-    fn release_waiting_scratch(&mut self, domain: &crate::asyncrt::DomainToken) {
-        if self.opening.is_empty() || self.detached.available_permits() == 0 {
-            return;
-        }
-        for pending in self.pending.values_mut() {
-            if !pending.submitted || pending.scratch.is_some() {
-                continue;
+    // A returned detached permit belongs to a frozen submitted producer even
+    // when no opening is waiting for its workspace: the producer's workspace
+    // would otherwise stay retained until its own settlement. Drain every
+    // permit and stop at the first producer that still needs its scratch.
+    // Never transfer a lease or a receipt, and never detach RPC, maintenance
+    // or reusable writers.
+    pub(super) fn release_retained_scratch(&mut self, domain: &crate::asyncrt::DomainToken) {
+        while self.detached.available_permits() != 0 {
+            let mut released = false;
+            for pending in self.pending.values_mut() {
+                if !pending.submitted || pending.scratch.is_some() {
+                    continue;
+                }
+                let (Some(captured), Producer::Command(executor)) =
+                    (&mut pending.captured, &mut pending.producer)
+                else {
+                    continue;
+                };
+                if let Some(work) = captured.try_release(&self.detached, &self.performance, || {
+                    executor.release_submitted_workspace(pending.prepared.proposal())
+                }) {
+                    pending.scratch = Some(CleanupTask::observed(
+                        work,
+                        domain,
+                        self.performance.clone(),
+                    ));
+                    released = true;
+                    break;
+                }
             }
-            let (Some(captured), Producer::Command(executor)) =
-                (&mut pending.captured, &mut pending.producer)
-            else {
-                continue;
-            };
-            if let Some(work) = captured.try_release(&self.detached, &self.performance, || {
-                executor.release_submitted_workspace(pending.prepared.proposal())
-            }) {
-                pending.scratch = Some(CleanupTask::observed(
-                    work,
-                    domain,
-                    self.performance.clone(),
-                ));
-                return;
+            if !released {
+                break;
             }
         }
     }
@@ -426,7 +433,7 @@ impl Cells {
                     workspace.elapsed.finish(true);
                     if workspace.slot.is_some() {
                         drop(workspace.slot);
-                        self.release_waiting_scratch(domain);
+                        self.release_retained_scratch(domain);
                     }
                 }
                 let cleanup_timer = self

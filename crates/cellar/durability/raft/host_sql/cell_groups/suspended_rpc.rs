@@ -957,6 +957,12 @@ impl Cells {
         if self.poll_retiring()? {
             return Ok(true);
         }
+        // An idle detached permit (returned by a settlement or an abandoned
+        // producer) belongs to a frozen submitted producer, not to the next
+        // capture. Drain it on every turn so a retained workspace is released
+        // as soon as a permit is available, without requiring an opening to
+        // wait first.
+        self.release_retained_scratch(domain);
         let Ok(now) = domain.mono_ms() else {
             return Ok(false);
         };
