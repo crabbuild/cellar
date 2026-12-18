@@ -1631,7 +1631,7 @@ impl LtxRepl {
         // Retain every root until the unique durability owner claims them.
         // Dropping a task handle detaches the task, so a cloneable replicator
         // cannot be the final lifecycle capability.
-        let concurrency = options.sync_concurrency.min(64);
+        let concurrency = options.direct_concurrency();
         let direct = Arc::new(DirectUploads {
             slots: Arc::new(Semaphore::new(concurrency)),
             windows: crate::replication_work::Pool::new((concurrency * 3 * DIRECT_WINDOW) as u64),
@@ -3269,15 +3269,11 @@ impl LtxRepl {
     /// cell that traffic made live again. A revocable eviction therefore does
     /// the remote work it can do here, where the answer can still be acted on.
     ///
-    /// `handoff_wait` reports which mechanism proved the cell durable, and
-    /// that names the successor's restore source. A bucket proof means the
-    /// per-cell tiering is the acknowledgement path, so the objects under
-    /// `cells/<cell>/ltx/e<epoch>` are already there. Ask the bucket whether
-    /// they survived: an upload this process completed does not prove that
-    /// they did. A fleet proof means the paced shipper is active, and
-    /// `bundle_loop` then leaves the per-cell prefix untouched by design, so
-    /// that prefix is legitimately empty and an unconditional question here
-    /// would refuse every fleet-posture eviction.
+    /// A bucket ticket can come from a shared bundle, even when this
+    /// epoch has never published an individual cell object. Materialize
+    /// that prefix before checking visibility. A prior per-cell upload
+    /// still has to be visible. Fleet proofs may leave the prefix empty
+    /// until the closed snapshot is published by `evict` below.
     ///
     /// The fleet proof therefore keeps the window this closes for the bucket
     /// proof. Moving the handoff snapshot forward would not close it: the
@@ -3300,11 +3296,35 @@ impl LtxRepl {
         epoch: u64,
         revocable: bool,
     ) -> anyhow::Result<()> {
+        let deadline = asyncrt::mono_ms().saturating_add(self.durability_timeout_ms);
         let proof = self.handoff_wait(cell, epoch).await?;
-        if revocable
-            && matches!(proof, cellar_logic::ProofSource::Bucket)
-            && !self.epoch_replicated(cell, epoch).await
-        {
+        if !revocable || !matches!(proof, cellar_logic::ProofSource::Bucket) {
+            return Ok(());
+        }
+        let bundle_only = self
+            .cells
+            .lock()
+            .unwrap()
+            .get(&(cell.to_owned(), epoch))
+            .is_some_and(|handle| {
+                handle.durable_txid.load(Ordering::SeqCst) > 0
+                    && handle.percell_txid.load(Ordering::SeqCst) == 0
+            });
+        if bundle_only {
+            // Use the normal serialized direct path. Never promote a bundle
+            // watermark to per-cell coverage, even if the checkpoint is fresh.
+            let remaining = deadline.saturating_sub(asyncrt::mono_ms());
+            anyhow::ensure!(
+                remaining > 0
+                    && matches!(
+                        self.sync_wait(cell, epoch, Duration::from_millis(remaining))
+                            .await,
+                        SyncWait::Durable
+                    ),
+                "could not publish bundle-only prefix for {cell} epoch {epoch}"
+            );
+        }
+        if !self.epoch_replicated(cell, epoch).await {
             return Err(anyhow!(
                 "no replica objects for {cell} epoch {epoch}; refusing to \
                  evict state the bucket cannot restore"

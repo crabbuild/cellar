@@ -84,6 +84,81 @@ fn ordered_empty_requires_the_same_live_prefix_and_grant() {
     assert!(!peer_prefix_allowed(true, next, false, prior, 11));
 }
 
+#[tokio::test]
+async fn bundle_only_handoff_materializes_a_visible_prefix_and_still_refuses_loss(
+) -> anyhow::Result<()> {
+    let domain = asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let result = domain
+        .run(async {
+            let dir = tempfile::tempdir()?;
+            let objects = Arc::new(object_store::memory::InMemory::new());
+            let backend = LtxRepl::start(
+                dir.path(),
+                ReplicaStorage::new(objects.clone(), Default::default())?,
+                ReplicationOptions {
+                    sync_concurrency: 1,
+                    compaction: None,
+                    ..Default::default()
+                },
+            )?;
+            let cell = "Account:bundle";
+            let active = backend
+                .activate(ActivationOptions {
+                    cell,
+                    epoch: 1,
+                    fresh: true,
+                    took_over: false,
+                    resume_local: false,
+                    prior: None,
+                })
+                .await?;
+            let handle = backend.cells.lock().unwrap()[&(cell.to_owned(), 1)].clone();
+            let staged = handle.clone();
+            let through = backend
+                .ltx_host
+                .run_blocking(move || -> anyhow::Result<u64> {
+                    let writer = rusqlite::Connection::open(active.path)?;
+                    writer.execute_batch("CREATE TABLE data(n); INSERT INTO data VALUES (41)")?;
+                    let mut replica = staged.replica.lock().unwrap();
+                    let db = managed_db_mut(&mut replica).unwrap();
+                    db.capture()?;
+                    Ok(db.pos()?.txid.0)
+                })
+                .await??;
+            assert!(through > 0);
+            assert!(!backend.epoch_replicated(cell, 1).await);
+            assert_eq!(backend.options().direct_concurrency(), 1);
+            // Settle the requested ticket exactly as bundle_loop does, before
+            // yielding to the background direct uploader on this single worker.
+            let gate = backend.handoff_gate(cell, 1, true);
+            tokio::pin!(gate);
+            assert!(futures_util::poll!(&mut gate).is_pending());
+            handle.durable_txid.store(through, Ordering::SeqCst);
+            handle
+                .synced_seq
+                .store(handle.req_seq.load(Ordering::SeqCst), Ordering::SeqCst);
+            handle.ready.notify_waiters();
+            assert_eq!(handle.percell_txid.load(Ordering::SeqCst), 0);
+            gate.await?;
+            assert!(handle.percell_txid.load(Ordering::SeqCst) >= through);
+            assert!(backend.epoch_replicated(cell, 1).await);
+            // A once-visible prefix that disappeared is a different case.
+            // Neither the old ticket nor a direct sync with no new rows suffices.
+            use futures_util::TryStreamExt;
+            let files: Vec<_> = objects.list(None).try_collect().await?;
+            for file in files {
+                objects.delete(&file.location).await?;
+            }
+            assert!(!backend.epoch_replicated(cell, 1).await);
+            assert!(backend.handoff_gate(cell, 1, true).await.is_err());
+            backend.close_in_place(cell, 1).await?;
+            anyhow::Ok(())
+        })
+        .await?;
+    domain.shutdown().await;
+    result
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn saturation_keeps_small_uploads_live_and_preserves_cancelled_cuts() -> anyhow::Result<()> {
     use crate::ltx_replication::Replication;

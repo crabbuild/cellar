@@ -1423,7 +1423,10 @@ impl RuntimeManager {
                     anyhow::Ok(())
                 }
             })
-            .buffer_unordered(128);
+            // Do not start a second wave of per-cell deadlines while
+            // the first wave can occupy every direct upload slot. The
+            // process deadline still bounds the entire preserving stop.
+            .buffer_unordered(replication.options().direct_concurrency());
         while let Some(result) = closes.next().await {
             result?;
         }
