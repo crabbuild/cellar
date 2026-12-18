@@ -1321,6 +1321,19 @@ impl State {
             .count()
     }
 
+    /// Count the same cells eligible at release time. The recommendation
+    /// never confers permission to skip a changed pin.
+    pub fn movable_cells(&self) -> usize {
+        self.cells
+            .values()
+            .filter(|cell| matches!(cell.phase, Phase::Dormant { .. }) && self.movable(cell))
+            .count()
+    }
+
+    fn movable(&self, cell: &Cell) -> bool {
+        cell.releasing.is_none() && cell.requests.is_empty() && !self.alarm_is_imminent(cell)
+    }
+
     /// Are fewer than `ceiling` cells occupying capacity?
     fn occupied_below(&self, ceiling: usize) -> bool {
         self.occupied < ceiling
@@ -6362,11 +6375,7 @@ impl State {
             .cells
             .iter()
             .filter_map(|(id, cell)| match cell.phase {
-                Phase::Dormant { epoch }
-                    if cell.releasing.is_none()
-                        && cell.requests.is_empty()
-                        && !self.alarm_is_imminent(cell) =>
-                {
+                Phase::Dormant { epoch } if self.movable(cell) => {
                     Some((id.clone(), epoch, cell.last_used_mono_ms))
                 }
                 _ => None,

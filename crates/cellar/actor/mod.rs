@@ -234,12 +234,12 @@ impl Ownership {
         }
     }
 
-    async fn read_capacity_peers(&self) -> Result<Vec<cellar_logic::CapacityPeer>, Failure> {
+    async fn handoff_view(&self) -> Result<crate::ownership_store::BalanceView, Failure> {
         match self {
             // The in-memory adapter is a single-node development mode. It has
             // no external membership enumeration to offer.
-            Self::Memory(_) => Ok(Vec::new()),
-            Self::Bucket(bucket) => bucket.read_capacity_peers().await.map_err(|error| {
+            Self::Memory(_) => Ok(Default::default()),
+            Self::Bucket(bucket) => bucket.handoff_view().await.map_err(|error| {
                 eprintln!("cellar capacity peer read failed: {error:#}");
                 Failure::Definite
             }),
@@ -421,6 +421,7 @@ pub enum Message {
     /// A periodic resource sample. The measuring is the shell's job; every
     /// decision that follows belongs to the core.
     SampleLoad(crate::host_services::HostMetricsSample),
+    ObservedLoad(crate::host_services::HostMetricsSample, u64),
     /// The log tier changed the folded log object the next lease write
     /// must carry (lease-fold): renew now so the change becomes durable.
     NudgeNodeLease,
@@ -2154,6 +2155,7 @@ struct HandoffCellTiming {
 struct HandoffDirectory {
     sampled_at_mono_ms: Option<u64>,
     peers: Vec<CapacityPeer>,
+    pressure: cellar_logic::rebalance::Observations,
 }
 
 const HANDOFF_DIRECTORY_MAX_AGE_MS: u64 = 500;
@@ -2189,7 +2191,9 @@ async fn handoff_candidates(
         .sampled_at_mono_ms
         .is_none_or(|sampled| now_mono_ms.saturating_sub(sampled) >= HANDOFF_DIRECTORY_MAX_AGE_MS);
     if stale {
-        directory.peers = ownership.read_capacity_peers().await?;
+        let (_, peers, pressure) = ownership.handoff_view().await?;
+        directory.peers = peers;
+        directory.pressure = pressure;
         directory.sampled_at_mono_ms = Some(now_mono_ms);
     }
     let peers = directory.peers.clone();
@@ -2222,8 +2226,29 @@ async fn handoff_candidates(
         // A drain takes any peer with room. A balancing move takes only a
         // peer below its ownership target, least dense first; a fuller peer
         // would hand the cell straight back on its own next sample.
-        let receivers =
-            cellar_logic::rebalance::receivers(&directory.peers, source, now_ms(), lease_ttl_ms);
+        let mut receivers =
+            cellar_logic::rebalance::receivers(&directory.peers, source, current_ms, lease_ttl_ms);
+        if let Ownership::Bucket(bucket) = ownership {
+            if let Some((node, until)) = bucket.live().nominated.lock().unwrap().as_ref() {
+                if *until > current_ms {
+                    receivers.clear();
+                    if directory
+                        .peers
+                        .iter()
+                        .all(|p| p.expires_ms <= current_ms || !p.rebalance_paused)
+                        && directory
+                            .pressure
+                            .get(node)
+                            .is_some_and(|p| p.accepts(current_ms, lease_ttl_ms))
+                        && ranked.iter().any(|p| {
+                            &p.node == node && p.restoring == 0 && p.memory_headroom == Some(true)
+                        })
+                    {
+                        receivers.push(node.clone());
+                    }
+                }
+            }
+        }
         ranked.retain(|peer| receivers.contains(&peer.node));
         ranked.sort_by_key(|peer| receivers.iter().position(|node| *node == peer.node));
         if ranked.is_empty() {
@@ -3047,6 +3072,48 @@ impl Actor {
                 };
                 let _ = reply.send(epoch);
             }
+            Message::ObservedLoad(metrics, observed_ms) if !self.preserving => {
+                let queue_ms = now_ms().saturating_sub(observed_ms);
+                self.sample_load(metrics, out);
+                if !matches!(&self.ownership, Ownership::Bucket(bucket) if bucket.profile().is_some())
+                {
+                    return;
+                }
+                let memory = self.state.pressure_config();
+                let ratio = |n: u64, d: u64| n.saturating_mul(10000) / d.max(1);
+                let memory_bp = memory
+                    .high_bytes
+                    .map(|cap| {
+                        ratio(
+                            metrics
+                                .in_use_bytes
+                                .max(metrics.cgroup_working_set_bytes.unwrap_or_default()),
+                            cap,
+                        )
+                    })
+                    .or_else(|| {
+                        memory.rss_hard_bytes.map(|cap| {
+                            ratio(
+                                metrics.cgroup_current_bytes.unwrap_or(metrics.rss_bytes),
+                                cap,
+                            )
+                        })
+                    })
+                    .unwrap_or(if self.state.memory_headroom() {
+                        0
+                    } else {
+                        10000
+                    });
+                *self.live_load.owner_load.lock().unwrap() =
+                    Some(crate::ownership_store::OwnerLoad {
+                        observed_ms,
+                        queue_ms,
+                        memory_bp,
+                        movable: self.state.movable_cells(),
+                        cooldown_until_ms: 0,
+                    });
+            }
+            Message::ObservedLoad(metrics, _) => self.live_load.store_sample(metrics),
             Message::SampleLoad(metrics) if self.preserving => self.live_load.store_sample(metrics),
             Message::SampleLoad(metrics) => self.sample_load(metrics, out),
             Message::Output {

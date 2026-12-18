@@ -136,6 +136,8 @@ class StoreProxy(http.server.BaseHTTPRequestHandler):
             # reader. Never change a guard, binding or eligibility field.
             wire = json.loads(body)
             wire["load"]["follower_pressure"] = self.server.pressure[key]
+            if self.server.counts_only:
+                wire["load"].pop("owner_load", None)
             headers = [(name, value) for name, value in headers
                        if not name.lower().startswith(("x-amz-checksum", "content-md5"))]
             body = json.dumps(wire).encode()
@@ -199,6 +201,7 @@ class Lab:
         self.proxy.release_bundle = threading.Event()
         self.proxy.stale_sample, self.proxy.stale_reads = None, 0
         self.proxy.pressure = {}
+        self.proxy.counts_only = False
         self.proxy.recovery_trace = None
         self.proxy.blackout = False
         self.proxy.cells_only = False
@@ -232,7 +235,7 @@ class Lab:
     def lease(self, node="node1"):
         return json.loads(self.get(f"nodes/{node}.json"))
 
-    def launch(self, node, fresh=False, policy=None, advertise=None, supervisor=None):
+    def launch(self, node, fresh=False, policy=None, advertise=None, supervisor=None, rebalance=False):
         if node not in self.ports:
             self.ports[node] = address(), address()
         public, internal = self.ports[node]
@@ -241,6 +244,9 @@ class Lab:
                    CELLAR_PERF_DURABILITY=self.mode, CELLAR_PERF_LOG_LEVEL="warn",
                    CELLAR_PERF_LOG_TRANSPORT=self.transport,
                    AWS_ACCESS_KEY_ID=self.access, AWS_SECRET_ACCESS_KEY=self.secret)
+        if rebalance:
+            env["CELLAR_PERF_REBALANCE"] = "true"
+            env["CELLAR_PERF_LOG_LEVEL"] = "info"
         if policy is not None:
             path = Path(env["CELLAR_PERF_DATA_DIR"])
             token = path / "fleet-disk"

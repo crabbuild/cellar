@@ -5,7 +5,7 @@
 //! Ownership balancing after the fleet membership changes.
 //!
 //! The densest node gives a bounded batch of idle cells to the peers below
-//! their weighted share. This module only counts. Every move still goes
+//! their weighted share. Protected fleets additionally compare sustained pressure. Every move still goes
 //! through the release CAS and the signed successor acquire, so a wrong count
 //! here costs movement, never authority.
 
@@ -167,4 +167,159 @@ pub fn receivers(
         .into_iter()
         .map(|member| member.peer.node.clone())
         .collect()
+}
+
+/// Host and protected spool observations from the same lease. Resource
+/// levels are basis points, independent of the configured ownership weight.
+#[derive(Debug, Clone, Copy)]
+pub struct Pressure {
+    pub observed_ms: u64,
+    pub cpu: u64,
+    pub queue: u64,
+    pub memory: u64,
+    pub disk: u64,
+    pub follower: u64,
+    pub movable: usize,
+    pub cooldown_until_ms: u64,
+}
+
+impl Pressure {
+    fn peak(self) -> u64 {
+        [self.cpu, self.queue, self.memory, self.disk, self.follower]
+            .into_iter()
+            .max()
+            .unwrap_or_default()
+            .min(10000)
+    }
+
+    pub fn accepts(self, now: u64, age: u64) -> bool {
+        self.fresh(now, age) && self.peak() < 6500
+    }
+
+    fn fresh(self, now: u64, age: u64) -> bool {
+        self.observed_ms > 0 && self.observed_ms <= now && now - self.observed_ms <= age
+    }
+}
+
+pub type Observations = std::collections::BTreeMap<NodeId, Pressure>;
+
+/// Shadow recommendations do not release anything. A pressure batch is
+/// deliberately just one cell, via the same release pipeline as counts.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Decision {
+    Hold,
+    Weighted(usize),
+    Pinned(u64),
+    Recommend(NodeId, u64),
+    Transfer(NodeId, u64),
+}
+
+#[derive(Debug, Default)]
+pub struct Planner {
+    candidate: Option<(NodeId, u64, u64, usize)>,
+    cooldown_until_ms: u64,
+}
+
+pub const COOLDOWN_MS: u64 = 60_000;
+
+impl Planner {
+    /// Repeated reads of the shared sample do not count as independent
+    /// observations. A pause, missed interval or changed winner resets the run.
+    pub fn plan(
+        &mut self,
+        peers: &[CapacityPeer],
+        pressure: &Observations,
+        source: &str,
+        now: u64,
+        age: u64,
+        batch: usize,
+    ) -> Decision {
+        let previous = self.candidate.take();
+        let Some(fleet) = Fleet::observe(peers, source, now, age, 0) else {
+            return Decision::Hold;
+        };
+        if batch == 0 || self.cooldown_until_ms > now {
+            return Decision::Hold;
+        }
+        if fleet.members.iter().any(|m| {
+            pressure
+                .get(&m.peer.node)
+                .is_some_and(|p| p.fresh(now, age) && p.cooldown_until_ms > now)
+        }) {
+            return Decision::Hold;
+        }
+        let weighted = || {
+            surplus(peers, source, now, age, 0, batch).map_or(Decision::Hold, Decision::Weighted)
+        };
+        let mut oldest = u64::MAX;
+        let mut newest = 0;
+        for m in &fleet.members {
+            let Some(p) = pressure.get(&m.peer.node).filter(|p| p.fresh(now, age)) else {
+                return weighted();
+            };
+            oldest = oldest.min(p.observed_ms);
+            newest = newest.max(p.observed_ms);
+        }
+        let Some(donor) = fleet
+            .members
+            .iter()
+            .filter(|m| !m.peer.draining && m.owned > 0)
+            .max_by(|a, b| {
+                pressure[&a.peer.node]
+                    .peak()
+                    .cmp(&pressure[&b.peer.node].peak())
+                    .then_with(|| a.denser(b))
+            })
+        else {
+            return weighted();
+        };
+        let hot = pressure[&donor.peer.node];
+        if hot.peak() < 7500 {
+            return weighted();
+        }
+        // Keep weighted counts within one cell or ten percent of target.
+        // Do not let count-only balancing immediately undo relief.
+        let margin = |m: &Member<'_>| fleet.target(m).div_ceil(10);
+        let receiver = fleet
+            .members
+            .iter()
+            .filter(|m| {
+                m.receives_from(&donor.peer.node)
+                    && !m.peer.addr.is_empty()
+                    && m.peer.peer_protocol == donor.peer.peer_protocol
+                    && m.peer.memory_headroom == Some(true)
+                    && m.owned < fleet.target(m) + margin(m)
+                    && pressure[&m.peer.node].accepts(now, age)
+            })
+            .min_by_key(|m| (pressure[&m.peer.node].peak(), &m.peer.node));
+        let Some(receiver) = receiver else {
+            return Decision::Hold;
+        };
+        let gap = hot.peak() - pressure[&receiver.peer.node].peak();
+        if donor.peer.node != source || gap < 2000 {
+            return Decision::Hold;
+        }
+        if hot.movable == 0 || donor.owned + margin(donor) <= fleet.target(donor) {
+            return Decision::Pinned(gap);
+        }
+        let target = &receiver.peer.node;
+        let (start, last, count) = match previous {
+            Some((peer, start, last, n))
+                if &peer == target && newest >= last && newest - last <= age =>
+            {
+                if oldest > last {
+                    (start, newest, n.saturating_add(1))
+                } else {
+                    (start, last, n)
+                }
+            }
+            _ => (newest, newest, 1),
+        };
+        if count >= 3 && oldest.saturating_sub(start) >= 10_000 {
+            self.cooldown_until_ms = now.saturating_add(COOLDOWN_MS);
+            return Decision::Transfer(target.clone(), gap);
+        }
+        self.candidate = Some((target.clone(), start, last, count));
+        Decision::Recommend(target.clone(), gap)
+    }
 }

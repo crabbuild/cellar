@@ -120,6 +120,7 @@ pub(super) fn run_observed(
     let node: Arc<str> = std::env::var("CELLAR_PERF_NODE")?.into();
     let directory = PathBuf::from(std::env::var("CELLAR_PERF_DATA_DIR")?);
     let threads = setting("CELLAR_PERF_THREADS", 1usize)?;
+    let rebalance = setting("CELLAR_PERF_REBALANCE", false)?;
     let resident = setting("CELLAR_PERF_MAX_RESIDENT", 256usize)?;
     let cached_routes = setting("CELLAR_PERF_MAX_CACHED_ROUTES", 2_048usize)?;
     let requests = setting("CELLAR_PERF_MAX_REQUESTS", 512usize)?;
@@ -235,7 +236,7 @@ pub(super) fn run_observed(
                 owner_log_recovery_backoff_ms: 1_000,
                 owner_log_recovery_attempts: 240,
                 alarm_resident_ms: 3_600_000,
-                idle_evict_ms: None,
+                idle_evict_ms: rebalance.then_some(2000),
                 pressure: Default::default(),
             },
             lease_ttl_ms: lease_ms,
@@ -248,7 +249,7 @@ pub(super) fn run_observed(
             actor,
             directory,
         );
-        config.maintenance.rebalance = false;
+        config.maintenance.rebalance = rebalance;
         // Root requests retain admission while nested cell calls settle. Size
         // this finite application limit for the offered benchmark concurrency.
         config.runtime.max_stateless_requests = Some(requests);

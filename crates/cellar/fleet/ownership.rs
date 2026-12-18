@@ -104,25 +104,39 @@ struct CapacitySample {
     leases: Vec<Box<RawValue>>,
 }
 
+use cellar_logic::rebalance::{Observations, Pressure};
+
+pub(crate) type BalanceView = (u64, Vec<CapacityPeer>, Observations);
+
+fn balance_view(start: u64, leases: Vec<NodeLeaseWire>) -> BalanceView {
+    let mut pressure = Observations::new();
+    let mut peers = Vec::with_capacity(leases.len());
+    for lease in leases {
+        if let Some(sample) = lease.load.pressure() {
+            pressure.insert(lease.node.clone(), sample);
+        }
+        peers.push(lease.into_capacity_peer());
+    }
+    (start, peers, pressure)
+}
+
 impl CapacitySample {
     fn age_ms(&self, now: u64) -> Option<u64> {
         now.checked_sub(self.started_ms)
     }
 
     /// The instant this sample was taken, and its peers.
-    fn taken(&self) -> anyhow::Result<(u64, Vec<CapacityPeer>)> {
-        Ok((self.started_ms, self.peers()?))
-    }
-
-    fn peers(&self) -> anyhow::Result<Vec<CapacityPeer>> {
-        self.leases
+    fn taken(&self) -> anyhow::Result<BalanceView> {
+        let leases = self
+            .leases
             .iter()
             .map(|lease| {
                 let lease: NodeLeaseWire = serde_json::from_str(lease.get())
                     .context("decode a lease in the fleet sample")?;
-                Ok(lease.into_capacity_peer())
+                Ok(lease)
             })
-            .collect()
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        Ok(balance_view(self.started_ms, leases))
     }
 }
 
@@ -245,8 +259,38 @@ pub(crate) fn log_state_from_wire(
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+pub(crate) struct OwnerLoad {
+    pub observed_ms: u64,
+    pub queue_ms: u64,
+    pub memory_bp: u64,
+    pub movable: usize,
+    pub cooldown_until_ms: u64,
+}
+
+impl NodeLoadWire {
+    fn pressure(&self) -> Option<Pressure> {
+        let host = self.owner_load?;
+        let [disk, bytes, latency, slots] = self.follower_pressure?;
+        Some(Pressure {
+            observed_ms: host.observed_ms,
+            cpu: self.cpu_percent_x100,
+            queue: host.queue_ms.saturating_mul(100),
+            memory: host.memory_bp,
+            disk,
+            follower: (slots.saturating_mul(10000) / 32)
+                .max(latency / 5)
+                .max(bytes.saturating_mul(10000) / (32 << 20)),
+            movable: host.movable,
+            cooldown_until_ms: host.cooldown_until_ms,
+        })
+    }
+}
+
 #[derive(Clone, Default, Deserialize, Serialize)]
 pub struct NodeLoadWire {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) owner_load: Option<OwnerLoad>,
     // Distinguish identical same-millisecond renewals on content-based stores.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) publication: Option<u64>,
@@ -464,6 +508,8 @@ pub fn node_is_shedding() -> bool {
 pub struct LiveLoad {
     /// Keep telemetry together: a torn RSS/in-use pair reads as allocator retention.
     sample: Mutex<Option<HostMetricsSample>>,
+    pub(crate) owner_load: Mutex<Option<OwnerLoad>>,
+    pub(crate) nominated: Mutex<Option<(String, u64)>>,
     pub owned_cells: AtomicUsize,
     /// False until the actor has confirmed every record on its own disk
     /// after a start. The lease publishes no owned count until then, so a
@@ -894,6 +940,70 @@ impl BucketOwnership {
         &self,
         sample_ms: u64,
     ) -> anyhow::Result<(u64, Vec<CapacityPeer>)> {
+        let (view, peers, _) = self.read_balance_view(sample_ms).await?;
+        Ok((view, peers))
+    }
+
+    pub(crate) fn balance(
+        &self,
+        planner: &mut cellar_logic::rebalance::Planner,
+        view: &BalanceView,
+        settled: u64,
+        capacity: usize,
+    ) -> Option<usize> {
+        use cellar_logic::rebalance::{Decision, COOLDOWN_MS};
+        let (view_ms, peers, pressure) = view;
+        let current = now_ms();
+        let ttl = self.lease_ttl_ms();
+        if peers
+            .iter()
+            .any(|p| p.expires_ms > *view_ms && p.sampled_ms <= settled)
+        {
+            return None;
+        }
+        // Count-only deployments judge the shared lease view at its
+        // original instant. Pressure recommendations also require freshness
+        // at dispatch, including every member still present in that view.
+        let current = if pressure.is_empty() {
+            *view_ms
+        } else {
+            current
+        };
+        if peers
+            .iter()
+            .any(|p| p.expires_ms > *view_ms && p.expires_ms <= current)
+        {
+            return None;
+        }
+        match planner.plan(peers, pressure, &self.node, current, ttl, capacity) {
+            Decision::Hold => None,
+            Decision::Weighted(count) => Some(count),
+            Decision::Pinned(gap_bp) => {
+                tracing::info!(
+                    event = "ownership_pressure_pinned",
+                    gap_bp,
+                    "hot owner cannot split active work or exceed count margin"
+                );
+                None
+            }
+            Decision::Recommend(target, gap_bp) => {
+                tracing::info!(event = "ownership_pressure_recommendation", %target, gap_bp);
+                None
+            }
+            Decision::Transfer(target, gap_bp) => {
+                tracing::info!(event = "ownership_pressure_move", %target, gap_bp);
+                *self.live.nominated.lock().unwrap() =
+                    Some((target, current.saturating_add(COOLDOWN_MS)));
+                Some(1)
+            }
+        }
+    }
+
+    pub(crate) async fn handoff_view(&self) -> anyhow::Result<BalanceView> {
+        Ok(balance_view(now_ms(), self.read_capacity_leases().await?))
+    }
+
+    pub(crate) async fn read_balance_view(&self, sample_ms: u64) -> anyhow::Result<BalanceView> {
         anyhow::ensure!(sample_ms > 0, "the fleet sample interval must be positive");
         // Two attempts: a node that loses the claim race re-reads once, so it
         // takes the winner's previous view or result instead of reporting the
@@ -916,7 +1026,7 @@ impl BucketOwnership {
     async fn read_or_claim_capacity_sample(
         &self,
         sample_ms: u64,
-    ) -> anyhow::Result<Option<(u64, Vec<CapacityPeer>)>> {
+    ) -> anyhow::Result<Option<BalanceView>> {
         let current = load_json::<CapacitySampleWire>(&self.bucket, CAPACITY_SAMPLE_KEY).await?;
         let now = now_ms();
         let (token, previous) = match current {
@@ -1279,6 +1389,7 @@ impl BucketOwnership {
             let rss_bytes = ambient.rss_bytes.max(1);
             return NodeLoadWire {
                 publication: None,
+                owner_load: None,
                 follower_pressure: self.profile().map(|p| p.pressure()),
                 sampled_ms: now_ms(),
                 owned_cells: owned_cells(&self.live),
@@ -1305,6 +1416,18 @@ impl BucketOwnership {
         }
         let mut load = process_load(&self.live);
         load.follower_pressure = self.profile().map(|p| p.pressure());
+        if load.follower_pressure.is_some() {
+            load.owner_load = *self.live.owner_load.lock().unwrap();
+            if let Some(host) = &mut load.owner_load {
+                host.cooldown_until_ms = self
+                    .live
+                    .nominated
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map_or(0, |(_, until)| *until);
+            }
+        }
         load
     }
 }
@@ -1530,6 +1653,7 @@ pub(crate) fn process_load(live: &LiveLoad) -> NodeLoadWire {
 
     NodeLoadWire {
         publication: None,
+        owner_load: None,
         follower_pressure: None,
         // Version the whole record, including live counters. Reusing the resource
         // sample's time would retain peers' capacity reservations across renewals.

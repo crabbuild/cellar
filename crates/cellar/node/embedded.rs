@@ -1361,7 +1361,13 @@ fn start_maintenance(
                     continue;
                 }
             };
-            if tx.send(Message::SampleLoad(sample)).is_err() {
+            if tx
+                .send(Message::ObservedLoad(
+                    sample,
+                    crate::ownership_store::now_ms(),
+                ))
+                .is_err()
+            {
                 return;
             }
         }
@@ -1395,7 +1401,6 @@ fn start_maintenance(
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
     let app = app.clone();
-    let node = node.to_string();
     let period = policy.fleet_sample_period;
     let rebalance = policy.rebalance;
     let sample_ms = duration_ms("fleet sample period", period)?;
@@ -1403,19 +1408,22 @@ fn start_maintenance(
         let mut tick = tokio::time::interval(period);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut settled_after_ms = 0;
+        let mut planner = cellar_logic::rebalance::Planner::default();
         loop {
             tick.tick().await;
             let now_ms = now_ms();
-            let (view_ms, peers) = ownership
-                .read_shared_capacity_peers(sample_ms)
+            let view = ownership
+                .read_balance_view(sample_ms)
                 .await
                 .unwrap_or_else(|error| {
                     tracing::info!(%error, "fleet sample failed");
-                    (now_ms, Vec::new())
+                    (now_ms, Vec::new(), Default::default())
                 });
+            let view_ms = view.0;
+            let peers = &view.1;
             if let Some(replication) = &replication {
                 replication.set_paged_fleet(cellar_logic::format::fleet_reads(
-                    &peers,
+                    peers,
                     view_ms,
                     cellar_logic::format::BUCKET_FORMAT,
                 ));
@@ -1435,11 +1443,9 @@ fn start_maintenance(
             if in_flight >= DEFAULT_REBALANCE_BATCH_CELLS {
                 continue;
             }
-            if let Some(cells) = cellar_logic::rebalance::surplus(
-                &peers,
-                &node,
-                view_ms,
-                ownership.lease_ttl_ms(),
+            if let Some(cells) = ownership.balance(
+                &mut planner,
+                &view,
                 settled_after_ms,
                 DEFAULT_REBALANCE_BATCH_CELLS - in_flight,
             ) {

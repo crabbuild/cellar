@@ -5487,7 +5487,13 @@ async fn async_main(
                         continue;
                     }
                 };
-                if sample_tx.send(Message::SampleLoad(sample)).is_err() {
+                if sample_tx
+                    .send(Message::ObservedLoad(
+                        sample,
+                        crate::ownership_store::now_ms(),
+                    ))
+                    .is_err()
+                {
                     return;
                 }
             }
@@ -5601,13 +5607,13 @@ async fn async_main(
     // process clones, which is always safe.
     if let Some(ownership) = ready_ownership.clone() {
         let app = app.clone();
-        let node = node.clone();
         let replication = explorer_replication.clone();
         let sample_ms = fleet_sample_ms;
         crate::asyncrt::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_millis(sample_ms));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut settled_after_ms = 0;
+            let mut planner = cellar_logic::rebalance::Planner::default();
             loop {
                 tick.tick().await;
                 let now_ms = crate::ownership_store::now_ms();
@@ -5617,7 +5623,7 @@ async fn async_main(
                 // at this node's clock a view a few seconds old shows every
                 // lease dead at once: on the 2026-09-05 fleet that closed the
                 // gate and skipped balancing on a third of the ticks.
-                let (view_ms, peers) = match ownership.read_shared_capacity_peers(sample_ms).await {
+                let view = match ownership.read_balance_view(sample_ms).await {
                     Ok(view) => view,
                     Err(error) => {
                         // At info with the chain: a failed tick closes the
@@ -5625,12 +5631,14 @@ async fn async_main(
                         tracing::info!(event = "fleet_sample_failed", error = format!("{error:#}"));
                         // A missing or in-flight refresh cannot keep granting
                         // format permission from an earlier fleet membership.
-                        (now_ms, Vec::new())
+                        (now_ms, Vec::new(), Default::default())
                     }
                 };
+                let view_ms = view.0;
+                let peers = &view.1;
                 if let Some(replication) = &replication {
                     let format = cellar_logic::format::BUCKET_FORMAT;
-                    let open = cellar_logic::format::fleet_reads(&peers, view_ms, format);
+                    let open = cellar_logic::format::fleet_reads(peers, view_ms, format);
                     if replication.set_paged_fleet(open) != open {
                         tracing::info!(
                             event = "paged_gate",
@@ -5662,11 +5670,9 @@ async fn async_main(
                 if in_flight >= DEFAULT_REBALANCE_BATCH_CELLS {
                     continue;
                 }
-                let Some(cells) = cellar_logic::rebalance::surplus(
-                    &peers,
-                    &node,
-                    view_ms,
-                    ownership.lease_ttl_ms(),
+                let Some(cells) = ownership.balance(
+                    &mut planner,
+                    &view,
                     settled_after_ms,
                     DEFAULT_REBALANCE_BATCH_CELLS - in_flight,
                 ) else {
@@ -5675,7 +5681,7 @@ async fn async_main(
                 tracing::info!(
                     event = "rebalance_batch",
                     cells,
-                    "handing idle cells to peers below their ownership target"
+                    "handing idle cells to eligible peers"
                 );
                 if app.tx.send(Message::Rebalance { cells }).is_err() {
                     return;
