@@ -3,6 +3,7 @@
 //! Wake failed startup recovery when an actual witness lease returns.
 use crate::ownership_store::BucketOwnership;
 use cellar_logic::NodeLeaseRecord;
+use futures_util::StreamExt;
 use std::time::Duration;
 
 #[derive(Debug)]
@@ -41,6 +42,29 @@ impl Witnesses {
                     || old.expires_ms <= self.observed_ms
             })
     }
+
+    async fn any_returned<'a, F>(&'a self, read: impl Fn(&'a str) -> F) -> bool
+    where
+        F: std::future::Future<Output = anyhow::Result<Option<NodeLeaseRecord>>>,
+    {
+        // A stalled peer's lease read must not mask a returning sibling.
+        // A wake only schedules a fresh recovery pass, so this scan can
+        // stop at the first positive observation in completion order.
+        for group in self.members.chunks(super::recovery_members::MEMBER_READS) {
+            let mut pending = futures_util::stream::FuturesUnordered::new();
+            for (member, old) in group {
+                let result = read(member);
+                pending.push(async move { (old, result.await) });
+            }
+            while let Some((old, read)) = pending.next().await {
+                let Ok(Some(current)) = read else { continue };
+                if self.returned(old.as_ref(), &current, crate::ownership_store::now_ms()) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
 pub(super) async fn wait(error: &anyhow::Error, ownership: &BucketOwnership, backoff: Duration) {
@@ -54,13 +78,11 @@ pub(super) async fn wait(error: &anyhow::Error, ownership: &BucketOwnership, bac
     // The timeout includes all reads; no detached task survives cancellation.
     let _ = crate::asyncrt::timeout(backoff, async {
         loop {
-            for (member, old) in &witnesses.members {
-                if let Ok(Some(current)) = ownership.read_node_lease(member).await {
-                    if witnesses.returned(old.as_ref(), &current, crate::ownership_store::now_ms())
-                    {
-                        return;
-                    }
-                }
+            if witnesses
+                .any_returned(|member| ownership.read_node_lease(member))
+                .await
+            {
+                return;
             }
             crate::asyncrt::sleep(Duration::from_millis(100)).await;
         }
@@ -147,6 +169,40 @@ mod tests {
                         .log_state
                         .is_none());
                 }
+                anyhow::Ok(())
+            })
+            .await?;
+        domain.shutdown().await;
+        result
+    }
+
+    #[tokio::test]
+    async fn stalled_first_lookup_cannot_hide_a_returning_sibling() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
+        let result = domain
+            .run(async {
+                let bucket = Bucket::open_dev(&directory.path().join("store.sqlite"))?;
+                let (ownership, _) = fixture(&bucket, &record("new", u64::MAX)).await?;
+                let mut witnesses = Witnesses::new(crate::ownership_store::now_ms());
+                witnesses.observe("slow", None);
+                witnesses.observe("witness", None);
+                let slot = tokio::sync::Semaphore::new(1);
+                let started = &tokio::sync::Notify::new();
+                let slot_ref = &slot;
+                let owner = &ownership;
+                let returned = witnesses.any_returned(|member| async move {
+                    if member == "slow" {
+                        let _guard = slot_ref.try_acquire()?;
+                        started.notify_one();
+                        return std::future::pending().await;
+                    }
+                    started.notified().await;
+                    assert_eq!(slot_ref.available_permits(), 0);
+                    owner.read_node_lease(member).await
+                });
+                assert!(crate::asyncrt::timeout(Duration::from_secs(2), returned).await?);
+                assert_eq!(slot.available_permits(), 1);
                 anyhow::Ok(())
             })
             .await?;
