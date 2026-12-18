@@ -18,6 +18,16 @@ complete ranged tails; original aliases and entries-only tails are rejected.
 Expired node leases become CAS tombstones after sealing their logs, retaining
 recovery pointers and protecting successor generations.
 
+Cellar reads up to two followers concurrently during predecessor recovery
+and when rebuilding a single cell from a live leader's log. The recovering
+node renews its claim while waiting for leases, seals and tail transfers.
+Each dead-session witness must supply its own matching seal and verified
+tail. A live leader's followers remain unsealed. Both paths merge snapshots
+in ensemble order so response timing cannot change duplicate selection.
+Allow local scratch space for two staged follower snapshots in addition to
+the recovery spool. A returning witness can wake a retry, but the new pass
+must still establish the complete recovery proof.
+
 Do not erase tombstones, logs or ownership data because a node appears offline.
 Cell restore/hydration and takeover require the correct write history and
 authority. Follower proof can acknowledge before bucket upload; losing all
