@@ -369,6 +369,108 @@ measure production network partitions, sustained independent arrivals,
 unbounded data growth, hot-cell skew or long soaks. Fleet acknowledgement may
 fall back to a bucket proof. Results do not certify a production fleet size.
 
+### Native follower recovery cuts
+
+Use [the witness driver](fleet_witness.py) for a disposable, single-host
+receipt audit. It needs Python 3.11+, RustFS on PATH and the native fault
+application. Each case starts isolated processes on loopback, uses new
+credentials and kills only its own processes. Use a fresh output directory.
+Keep its data, raw logs and operation journal outside the repository.
+
+```sh
+df -h ~/.cargo/targets/
+cargo build --locked -p cellar-main --all-features --bin cellar-perf-fault-cells
+root=$(mktemp -d "$HOME/Workspace/CrabBuild/witness-XXXXXX")
+python3 tools/perf/fleet_witness.py "$root/default" --decisions
+python3 tools/perf/fleet_witness.py "$root/default" --audit
+python3 tools/perf/fleet_witness.py "$root/ordered" --decisions --transport stream --burst 2 --scenario fleet marker withheld survivor
+python3 tools/perf/fleet_witness.py "$root/ordered" --audit --scenario fleet marker withheld survivor
+```
+
+The default cases are Bucket and Fleet controls, a retained follower,
+the only follower withheld and returned, one survivor out of two, and a
+corrupt retained bundle. The separate `marker` case denies the owner lease
+write that would set the first peer acknowledgement marker. It releases
+data uploads when that write is refused. Keep this case short so the
+owner can still demonstrate verified bucket fallback before lease expiry.
+
+The client fsyncs original attempts and outcomes, including one successful
+upstream reply that never reached the client. The offline audit checks
+checksums, acknowledgement order, proof counts, refusal evidence and the
+pre-replay state. With `--decisions` it also checks the final gate counts
+and a new generation with fresh counters. A serial fixture permits exact
+count reconciliation. Production workloads can share barriers. These cuts
+exercise the [local Fleet acceptance cases](../../docs/design/fleet-durability/qualification.md)
+and do not qualify independent disks or zones.
+
+## Protected Fleet limits
+
+Use the same binary and private parent directory as the witness driver.
+Each run creates a new disposable deployment with three logical placement
+labels on the local machine. It verifies bucket fallback below minimum
+width, then blocks data PUTs while allowing lease renewals. The next
+write must wait for storage after a trip. After healing, the original
+ticket needs a bucket decision and a new write must get a peer decision
+without restart. Samples, original receipts and store requests stay local.
+
+```sh
+for transport in http stream; do
+  python3 tools/perf/fleet_limits.py "$root/rows-$transport" --transport "$transport" --trigger Rows
+  python3 tools/perf/fleet_limits.py "$root/age-$transport" --transport "$transport" --trigger Age
+  python3 tools/perf/fleet_limits.py "$root/bytes-$transport" --transport "$transport" --trigger Bytes --fence
+done
+```
+
+The byte case uses a 900-byte limit for the fixed receipt workload.
+`--fence` waits for drainage, denies all storage requests including
+renewals, checks the expired-lease outcome of every node, and restarts
+the same three disks to verify the receipts before replay.
+
+For a live same-width replacement, run the
+[placement driver](fleet_placement.py). It loses one follower after
+coverage, offers a replacement sharing the owner host and another
+sharing its zone, then starts an independent replacement. The owner
+must use bucket proof while short and activate a later log epoch
+before resuming peer proof. The host and zone labels are synthetic.
+
+```sh
+python3 tools/perf/fleet_placement.py "$root/placement" --transport http
+```
+
+The [daemon check](fleet_daemon.py) uses the compiled native counter
+and a disposable RustFS bucket. It checks refusal before provisioning,
+policy conflicts and a Fleet write witnessed by two bucket-only nodes.
+
+```sh
+cargo build --locked -p cellar-main --all-features --bin cellar-native-counter
+python3 tools/perf/fleet_daemon.py "$root/daemon"
+```
+
+### Protected Fleet fault cuts
+
+Use a new directory for each case. The relay delays one follower response,
+then drops peer connections while storage remains available. The stale
+case returns an expired load sample on lease reads while preserving the
+stored lease. The marker case refuses the activating lease write. The
+stall case blocks a real bundle request, checks the charged buffers and
+renewal, kills the owner and discards the interrupted request. It verifies
+the original receipts after a restart on the same disk. The uncovered
+limit case isolates the whole store before the last peer proof has drained.
+
+```sh
+for transport in http stream; do
+  for fault in peer stale marker stall; do
+    python3 tools/perf/fleet_faults.py "$root/$fault-$transport" --transport "$transport" --case "$fault"
+  done
+  python3 tools/perf/fleet_limits.py "$root/uncovered-$transport" --trigger Rows --transport "$transport" --uncovered
+done
+```
+
+Inspect `samples.json`, `pre-replay.json`, `store-requests.json` and
+`result.json` together. A timed-out operation remains ambiguous until
+the receipt inspection. Retain failed runs separately from successful
+repetitions. Keep node roots and raw logs private.
+
 ## Requested-size HTTP capacity lab
 
 FleetCare's `--profile capacity --node-resources capacity` selects 3,000 roots

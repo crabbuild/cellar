@@ -26,6 +26,7 @@ pub enum Permission {
     FleetCapacity,
     FleetEvacuate,
     FleetRemove,
+    FleetRetire,
     FleetStop,
     /// Preparation is independent of stop and capacity grants.
     FleetMaintenance,

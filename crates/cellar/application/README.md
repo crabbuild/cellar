@@ -18,6 +18,7 @@ application admission error.
 | `kv/` | Namespace bindings, options, validation and structured-value encoding |
 | `blob/` | Object storage, metadata, conditions, ranges and checksums |
 | `queue/` | Producers, delivery settlement, message codecs and broker configuration |
+| `fleet_command.rs` | Protected Fleet JSON commands and replayable receipts |
 | `storage/` | Cell state, transactions, outbox emission and consumer inbox receipts |
 | `event_stream/` | Durable event history, replay and resumable subscriptions |
 | `outbox.rs` | Internal dispatch of committed events to their bound streams |
@@ -156,3 +157,45 @@ valid `Context` and retain the host's ownership, transaction and durability chec
 
 See the [API reference](../../../docs/22-api-reference.md) for bindings and the
 [examples](../../../examples/README.md) for complete applications.
+
+## Require per-cell bucket coverage
+
+The native root cell handler opts in by calling `Context::fleet_command`.
+Forward the entire `cellar::sdk::fleet_command::Command` in the request body.
+Select a fixed document key in the application. Validate permissions before
+dispatch. A pure synchronous transition returns the new JSON document and
+a bounded JSON receipt.
+
+```rust,no_run
+use cellar::sdk::{Context, fleet_command::{Command, Minimum, Receipt}};
+use serde_json::{json, Value};
+
+async fn reserve(ctx: &Context, id: String) -> anyhow::Result<Receipt> {
+    let command = Command {
+        operation_id: id,
+        payload: "reserve-v1".to_owned(),
+        minimum: Minimum::Bucket,
+    };
+    ctx.fleet_command("reserved", command, |old, _, payload| {
+        anyhow::ensure!(payload == "reserve-v1", "unsupported command");
+        let previous = match old {
+            None => 0,
+            Some(value) => value.as_u64().ok_or_else(|| anyhow::anyhow!("bad count"))?,
+        };
+        let count = previous.checked_add(1).ok_or_else(|| anyhow::anyhow!("overflow"))?;
+        Ok((json!(count), json!({"reservation": count})))
+    }).await
+}
+```
+
+Use a new operation ID for each intended change. After a lost response or
+timeout, resend the same ID, key and payload. The original receipt and
+mutation share one transaction. Requesting Bucket on a retry strengthens
+the proof without running the transition again. Return or forward the result
+only after the future succeeds. Never perform I/O in the transition or
+offer another mutation path for those IDs. A failed call can have committed.
+
+This API requires a protected Fleet deployment. It excludes facets, Raft,
+stateless handlers and open storage transactions. Bucket covers the
+individual cell. Recovery of its predecessor session can still block until
+the required witness is available.

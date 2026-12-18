@@ -18,6 +18,11 @@ use std::collections::BTreeMap;
 // One completed upload window per checkpoint amortizes the extra PUT without
 // coupling different sessions or changing the existing upload concurrency.
 const BATCH: usize = super::RECOVERY_UPLOAD_CONCURRENCY;
+
+// Hints may be omitted. Never page through an unbounded checkpoint
+// inventory or trust listing sizes to limit a subsequent GET.
+const MAX_HINTS: usize = 256;
+const MAX_HINT_BYTES: usize = 64 << 10;
 const IO_TIMEOUT: std::time::Duration = super::RECOVERY_HEARTBEAT;
 
 #[derive(Serialize, Deserialize)]
@@ -36,6 +41,10 @@ struct Checkpoint {
 /// Validate content addressing and format before treating a checkpoint as
 /// a hint. Deletion still requires independent coverage of every listed cell.
 pub(super) fn decode_checkpoint(key: &str, bytes: &[u8]) -> anyhow::Result<Vec<CoveredCell>> {
+    anyhow::ensure!(
+        bytes.len() <= MAX_HINT_BYTES,
+        "checkpoint exceeds read budget"
+    );
     let digest = format!("{:x}.json", sha2::Sha256::digest(bytes));
     anyhow::ensure!(
         key.rsplit('/').next() == Some(digest.as_str()),
@@ -43,6 +52,10 @@ pub(super) fn decode_checkpoint(key: &str, bytes: &[u8]) -> anyhow::Result<Vec<C
     );
     let checkpoint: Checkpoint = serde_json::from_slice(bytes)?;
     anyhow::ensure!(checkpoint.version == 1, "unknown checkpoint version");
+    anyhow::ensure!(
+        checkpoint.cells.len() <= BATCH,
+        "checkpoint has too many cells"
+    );
     Ok(checkpoint.cells)
 }
 
@@ -66,35 +79,44 @@ impl Progress {
             pending: Vec::new(),
             writable: true,
         };
-        let listed = match asyncrt::timeout(IO_TIMEOUT, bucket.list(&progress.prefix)).await {
+        let listed = match asyncrt::timeout(
+            IO_TIMEOUT,
+            bucket.list_page(&progress.prefix, None, MAX_HINTS, None),
+        )
+        .await
+        {
             Ok(Ok(listed)) => listed,
             result => {
                 tracing::warn!(
                     session,
-                    ?result,
+                    timeout = result.is_err(),
                     "recovery checkpoints unavailable; checking cell coverage"
                 );
                 return Ok(progress);
             }
         };
-        let reads = listed.into_iter().map(|meta| async move {
-            let key = meta.location.as_ref();
-            let read = async {
-                let (bytes, _) = bucket
-                    .get(key)
-                    .await?
-                    .ok_or_else(|| anyhow!("checkpoint disappeared"))?;
-                // Content-addressing keeps interrupted or corrupt metadata
-                // from over-reporting coverage. Unknown versions are hints
-                // we cannot use, not a reason to refuse a recoverable log.
-                decode_checkpoint(key, &bytes)
-            };
-            let result = asyncrt::timeout(IO_TIMEOUT, read)
-                .await
-                .context("checkpoint read timed out")
-                .and_then(|result| result);
-            (meta, result)
-        });
+        let reads = listed
+            .objects
+            .into_iter()
+            .filter(|m| m.size <= MAX_HINT_BYTES as u64)
+            .map(|meta| async move {
+                let key = &meta.key;
+                let read = async {
+                    let (bytes, _) = bucket
+                        .get_bounded(key, MAX_HINT_BYTES)
+                        .await?
+                        .ok_or_else(|| anyhow!("checkpoint disappeared"))?;
+                    // Content-addressing keeps interrupted or corrupt metadata
+                    // from over-reporting coverage. Unknown versions are hints
+                    // we cannot use, not a reason to refuse a recoverable log.
+                    decode_checkpoint(key, &bytes)
+                };
+                let result = asyncrt::timeout(IO_TIMEOUT, read)
+                    .await
+                    .context("checkpoint read timed out")
+                    .and_then(|result| result);
+                (meta, result)
+            });
         let mut reads = futures_util::stream::iter(reads).buffer_unordered(BATCH);
         while let Some((meta, result)) = reads.next().await {
             manager.beat_claim(session, beat).await?;
@@ -109,12 +131,18 @@ impl Progress {
                     // Stop at the first unavailable hint. Waiting through
                     // every failed read window could make this optional
                     // optimization slower than checking the cell layout.
-                    tracing::warn!(key = %meta.location, %error,
+                    tracing::warn!(key = %meta.key, %error,
                         "recovery checkpoint unavailable; checking remaining cell coverage");
                     break;
                 }
             }
         }
+        tracing::info!(
+            session,
+            covered = progress.covered.len(),
+            truncated = listed.truncated,
+            "loaded recovery hints"
+        );
         Ok(progress)
     }
 
@@ -132,12 +160,22 @@ impl Progress {
             .covered
             .entry((cell.cell.clone(), cell.epoch))
             .or_default();
-        *through = (*through).max(cell.through);
+        if *through >= cell.through {
+            return;
+        }
+        *through = cell.through;
         if !self.writable {
             return;
         }
         self.pending.push(cell);
         if self.pending.len() < BATCH {
+            return;
+        }
+        self.flush(bucket).await;
+    }
+
+    pub async fn flush(&mut self, bucket: &Bucket) {
+        if !self.writable || self.pending.is_empty() {
             return;
         }
         let checkpoint = Checkpoint {
@@ -146,6 +184,10 @@ impl Progress {
         };
         let write = async {
             let bytes = serde_json::to_vec(&checkpoint)?;
+            anyhow::ensure!(
+                bytes.len() <= MAX_HINT_BYTES,
+                "checkpoint exceeds write budget"
+            );
             let key = format!("{}{:x}.json", self.prefix, sha2::Sha256::digest(&bytes));
             bucket.put(&key, bytes).await
         };

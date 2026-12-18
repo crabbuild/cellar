@@ -32,6 +32,7 @@ struct FleetConfig {
     #[serde(default = "region")]
     region: String,
     local_store: Option<PathBuf>,
+    exclusion_directory: Option<PathBuf>,
     #[serde(default)]
     allow_public_peers: bool,
     #[serde(default)]
@@ -90,6 +91,9 @@ async fn main() -> Result<()> {
                     bucket.clone(),
                     fleet.allow_public_peers,
                 );
+                if let Some(directory) = fleet.exclusion_directory {
+                    client = client.with_local_supervisor(base.join(directory));
+                }
                 if let Some(connection) = fleet.raft {
                     let control = cellar::fleet::management::RaftFleetControl::connect(
                         &domain,

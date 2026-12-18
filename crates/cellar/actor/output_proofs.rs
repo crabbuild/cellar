@@ -37,6 +37,21 @@ impl OutputProofs {
             "elapsed_us":get(&self.elapsed_us), "max_us":get(&self.max_us)})
     }
 }
+
+/// The final gate uses one requirement today. Future requirements must
+/// retain their own counters when the barrier opens.
+pub(super) fn decisions(gate: cellar_logic::GateOutcomes) -> serde_json::Value {
+    let row = |c: cellar_logic::BarrierOutcomes| {
+        serde_json::json!({
+            "accepted": c.accepted, "rejected": c.rejected,
+            "released_outputs": c.released_outputs, "refused_outputs": c.refused_outputs
+        })
+    };
+    serde_json::json!({"default": {
+        "fleet": row(gate.fleet), "bucket": row(gate.bucket), "unknown": row(gate.unknown)
+    }})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

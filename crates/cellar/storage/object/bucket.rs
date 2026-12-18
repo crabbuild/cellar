@@ -1254,6 +1254,22 @@ impl Bucket {
         Ok(())
     }
 
+    pub(crate) async fn put_guarded(
+        &self,
+        key: &str,
+        body: Vec<u8>,
+        guard: IoGuard,
+    ) -> anyhow::Result<()> {
+        let key = self.key(key);
+        let mut options = object_store::PutOptions::default();
+        options.extensions.insert(guard);
+        self.store
+            .put_opts(&Path::from(key.as_str()), body.into(), options)
+            .await
+            .with_context(|| format!("write {}://{}/{key}", self.scheme(), self.name))?;
+        Ok(())
+    }
+
     /// Size plus one user-metadata value (`x-amz-meta-*` / `x-goog-meta-*`
     /// / `x-ms-meta-*`), or `None` when the key does not exist. A plain
     /// `head` cannot see user metadata; this one can, under either spelling

@@ -327,3 +327,33 @@ fn capture_handoff_preserves_durable_sync_failures() {
     drop(writer);
     db.close().unwrap();
 }
+
+#[test]
+fn measured_l0_read_declines_before_payload_and_preserves_exact_bytes() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("measured.sqlite");
+    let mut db = Db::open(&path).unwrap();
+    let writer = rusqlite::Connection::open(&path).unwrap();
+    writer
+        .execute_batch("CREATE TABLE t(a); INSERT INTO t VALUES(42);")
+        .unwrap();
+    db.capture().unwrap();
+    let txid = db.pos().unwrap().txid;
+    let original = db.read_ltx_file(0, txid, txid).unwrap();
+    let mut observed = None;
+    assert!(db
+        .read_l0_if(txid, |size| {
+            observed = Some(size);
+            false
+        })
+        .unwrap()
+        .is_none());
+    assert_eq!(observed, Some(original.len() as u64));
+    assert_eq!(
+        db.read_l0_if(txid, |size| size == original.len() as u64)
+            .unwrap(),
+        Some(original)
+    );
+    drop(writer);
+    db.close().unwrap();
+}

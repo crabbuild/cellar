@@ -310,6 +310,7 @@ pub struct ExternalNodeServices {
 }
 
 struct StartupServices {
+    policy: Option<crate::node_log::FleetDurabilityPolicy>,
     filesystem: Arc<dyn cellar_ltx::FileSystem>,
     wall_clock: Option<Arc<crate::asyncrt::WallClock>>,
     http_client: Option<crate::http_policy::HttpClientFactory>,
@@ -330,6 +331,7 @@ struct StartupServices {
 impl StartupServices {
     fn native(services: NodeServices) -> anyhow::Result<Self> {
         Ok(Self {
+            policy: None,
             filesystem: Arc::new(cellar_ltx::DirectFileSystem),
             wall_clock: services.wall_clock,
             http_client: services.http_client,
@@ -353,6 +355,7 @@ impl StartupServices {
         receiver: mpsc::UnboundedReceiver<super::ingress::IngressCall>,
     ) -> Self {
         Self {
+            policy: None,
             filesystem: Arc::new(cellar_ltx::DirectFileSystem),
             wall_clock: services.wall_clock,
             http_client: services.http_client,
@@ -516,6 +519,24 @@ impl Node {
             applications,
         )
         .await
+    }
+
+    /// Start against an immutable protected Fleet deployment. The local
+    /// disk identity and deployment authority must match before recovery.
+    pub async fn start_with_fleet_policy(
+        config: NodeConfig,
+        services: NodeServices,
+        graph: DeploymentGraph,
+        applications: CompiledApplications,
+        policy: crate::node_log::FleetDurabilityPolicy,
+    ) -> anyhow::Result<Self> {
+        let mut services = StartupServices::native(services)?;
+        anyhow::ensure!(
+            services.fleet.is_some(),
+            "protected Fleet requires bucket storage"
+        );
+        services.policy = Some(policy);
+        Self::start_with_services(config, services, graph, applications).await
     }
 
     /// Start with caller-owned durability I/O captured by this node's execution
@@ -802,6 +823,12 @@ impl Node {
         self.domain.is_closed()
     }
 
+    /// Read the local actor's bounded durability observations. Counters
+    /// reset with the lease generation. Null fields are unobserved.
+    pub async fn durability_sample(&self) -> anyhow::Result<serde_json::Value> {
+        self.domain.run(self.app.durability_sample()).await?
+    }
+
     pub async fn is_ready(&self) -> anyhow::Result<bool> {
         Ok(self
             .domain
@@ -1067,6 +1094,9 @@ async fn prepare(
         if let Some(executor) = lease_executor {
             ownership = ownership.with_lease_executor(executor);
         }
+        ownership
+            .bind_profile(&config.data_dir, services.policy, false)
+            .await?;
         let ownership = Arc::new(ownership);
         let wake = Arc::new(crate::wake::WakeFlusher::new());
         crate::wake_entry::set_arm_gate(ArmGate {
@@ -1139,11 +1169,14 @@ async fn prepare(
     drop(reload_rx);
     let (websockets, websocket_rx) = mpsc::unbounded_channel();
     let follower = ownership.as_ref().map(|ownership| {
-        Arc::new(crate::node_log::FollowerStore::new(
-            &config.data_dir,
-            Some(Arc::new(ownership.bucket_client())),
-            &node,
-        ))
+        Arc::new(
+            crate::node_log::FollowerStore::new(
+                &config.data_dir,
+                Some(Arc::new(ownership.bucket_client())),
+                &node,
+            )
+            .with_profile(ownership.profile()),
+        )
     });
     let app = AppHandle {
         tx,
@@ -1328,7 +1361,13 @@ fn start_maintenance(
                     continue;
                 }
             };
-            if tx.send(Message::SampleLoad(sample)).is_err() {
+            if tx
+                .send(Message::ObservedLoad(
+                    sample,
+                    crate::ownership_store::now_ms(),
+                ))
+                .is_err()
+            {
                 return;
             }
         }
@@ -1362,7 +1401,6 @@ fn start_maintenance(
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
     let app = app.clone();
-    let node = node.to_string();
     let period = policy.fleet_sample_period;
     let rebalance = policy.rebalance;
     let sample_ms = duration_ms("fleet sample period", period)?;
@@ -1370,19 +1408,22 @@ fn start_maintenance(
         let mut tick = tokio::time::interval(period);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut settled_after_ms = 0;
+        let mut planner = cellar_logic::rebalance::Planner::default();
         loop {
             tick.tick().await;
             let now_ms = now_ms();
-            let (view_ms, peers) = ownership
-                .read_shared_capacity_peers(sample_ms)
+            let view = ownership
+                .read_balance_view(sample_ms)
                 .await
                 .unwrap_or_else(|error| {
                     tracing::info!(%error, "fleet sample failed");
-                    (now_ms, Vec::new())
+                    (now_ms, Vec::new(), Default::default())
                 });
+            let view_ms = view.0;
+            let peers = &view.1;
             if let Some(replication) = &replication {
                 replication.set_paged_fleet(cellar_logic::format::fleet_reads(
-                    &peers,
+                    peers,
                     view_ms,
                     cellar_logic::format::BUCKET_FORMAT,
                 ));
@@ -1402,11 +1443,9 @@ fn start_maintenance(
             if in_flight >= DEFAULT_REBALANCE_BATCH_CELLS {
                 continue;
             }
-            if let Some(cells) = cellar_logic::rebalance::surplus(
-                &peers,
-                &node,
-                view_ms,
-                ownership.lease_ttl_ms(),
+            if let Some(cells) = ownership.balance(
+                &mut planner,
+                &view,
                 settled_after_ms,
                 DEFAULT_REBALANCE_BATCH_CELLS - in_flight,
             ) {

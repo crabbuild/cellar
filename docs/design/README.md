@@ -15,7 +15,8 @@ The library connects each contract to implementation and evidence. Recorded test
 | Topic | Contract and delivery plan | Implementation or evidence | Code and usage |
 | --- | --- | --- | --- |
 | Consensus and recovery | [Multi-Raft package](multi-raft/README.md) | [Task inventory](multi-raft/tasks.json), [validation](multi-raft/validation.md) | [Raft host](../../crates/cellar/durability/raft/README.md) |
-| Fleet operations | [Balancing and maintenance](multi-raft/fleet-operations/README.md) | [Progress](multi-raft/fleet-operations/progress.md) | [Operator workflows](multi-raft/fleet-operations/operator-workflows.md) |
+| Fleet durability | [Peer replication and safe disk removal](fleet-durability/README.md) | [Implementation plan](fleet-durability/implementation.md), [task inventory](fleet-durability/tasks.json) | [Acceptance and rollout](fleet-durability/qualification.md) |
+| Raft fleet operations | [Balancing and maintenance](multi-raft/fleet-operations/README.md) | [Progress](multi-raft/fleet-operations/progress.md) | [Operator workflows](multi-raft/fleet-operations/operator-workflows.md) |
 | Follower I/O | [Durability and external side effects](../06-storage-transactions.md#durability-and-external-side-effects) | [Transport and storage experiments](follower-io.md) | [Follower log](../../crates/cellar/durability/log/mod.rs) |
 | Idle durable state | [RF3 storage and archive design](multi-raft/idle-state/README.md), [object-store cost](multi-raft/idle-state/object-store.md) | [Implementation and qualification plan](multi-raft/idle-state/implementation.md) | [EC2 density evidence](../../examples/ec2-counter/density.md) |
 | Event delivery | [Outbox, streams, subscriptions](002-outbox-streams-subscriptions.md) | [Implementation ledger](outbox-implementation-status.md) | [Current SDK guide](../26-event-delivery.md) |

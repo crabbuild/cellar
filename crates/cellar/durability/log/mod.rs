@@ -46,6 +46,7 @@ use crate::bucket::Bucket;
 use crate::log_options::LogOptions;
 use crate::ltx_repl::ShipEntry;
 use crate::peer_auth::PeerAuth;
+use crate::replication_work::{Lease as WorkLease, Pool as WorkPool};
 
 mod bundle_budget;
 #[cfg(test)]
@@ -53,11 +54,16 @@ mod bundle_index_tests;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod bundle_scan_tests;
 mod bundle_snapshot;
+mod command;
 #[cfg(test)]
 mod follower_batch_tests;
 mod follower_file;
 mod follower_index;
 mod follower_state;
+mod profile;
+mod work;
+pub(crate) use profile::Profile;
+pub use profile::{FleetDisk, FleetDurabilityPolicy};
 mod recovery_bundles;
 mod recovery_members;
 mod recovery_progress;
@@ -303,11 +309,6 @@ where
     }
 }
 
-/// Followers a node recruits: three copies of an acknowledged write. The
-/// ensemble keeps acknowledging on fewer (`NodeLogManager::healthy`), and
-/// `maintain` grows it back to this width when peers allow.
-const RECRUIT_FOLLOWERS: usize = 2;
-
 /// The posture watch's retry interval while a repair can still make progress.
 const REPAIR_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -370,6 +371,15 @@ struct IdleSweep {
 }
 
 impl IdleSweep {
+    // The maintenance interval has an immediate first tick for recruitment.
+    // Historical GC scans every previous session and independently verifies
+    // cell coverage. Keep that optional work off the cold startup path.
+    fn defer_history_scan(&mut self, now_ms: u64) {
+        self.resume_at_ms = self
+            .resume_at_ms
+            .max(now_ms.saturating_add(LOG_MAINTENANCE_TICK_MS));
+    }
+
     fn due(&self, now_ms: u64) -> bool {
         now_ms >= self.resume_at_ms
     }
@@ -388,6 +398,7 @@ impl IdleSweep {
 }
 
 struct IndexedBundle {
+    _reservation: Arc<WorkLease>,
     epochs: BTreeSet<(String, u64)>,
     rows: Option<Vec<cellar_ltx::bundle::BundleRow>>,
 }
@@ -420,7 +431,12 @@ struct CellBundleRows {
 }
 
 impl BundleIndex {
-    fn insert(&mut self, key: String, rows: Vec<cellar_ltx::bundle::BundleRow>) {
+    fn insert(
+        &mut self,
+        key: String,
+        rows: Vec<cellar_ltx::bundle::BundleRow>,
+        reservation: Arc<WorkLease>,
+    ) {
         let epochs: BTreeSet<(String, u64)> = rows
             .iter()
             .map(|row| (row.cell.clone(), row.cell_epoch))
@@ -435,6 +451,7 @@ impl BundleIndex {
         let previous = self.bundles.insert(
             key.clone(),
             IndexedBundle {
+                _reservation: reservation,
                 epochs,
                 rows: Some(rows),
             },
@@ -682,6 +699,7 @@ pub(crate) fn log_to_wire(
     may_have_fleet_acks: bool,
 ) -> crate::ownership_store::NodeLogWire {
     crate::ownership_store::NodeLogWire {
+        binding: None,
         state: match record.state {
             LogState::Open => "open",
             LogState::Recovering => "recovering",
@@ -708,6 +726,7 @@ async fn read_node_record(
     };
     let wire: crate::ownership_store::NodeLeaseWire = serde_json::from_slice(&bytes)?;
     anyhow::ensure!(wire.node == node, "node lease identity mismatch for {node}");
+    crate::fleet_admission::verify(bucket, &wire).await?;
     Ok(Some((wire, token)))
 }
 
@@ -767,7 +786,9 @@ pub(crate) async fn write_dead_record(
 ) -> anyhow::Result<Option<String>> {
     let (node, _) = session.split_once('/').unwrap_or((session, ""));
     let mut wire = prior.clone();
-    wire.log = Some(log_to_wire(record, may_have_fleet_acks));
+    let mut updated = log_to_wire(record, may_have_fleet_acks);
+    updated.binding = prior.log.as_ref().and_then(|l| l.binding.clone());
+    wire.log = Some(updated);
     let body = serde_json::to_vec(&wire)?;
     bucket.put_cas(&lease_key(node), body, Some(token)).await
 }
@@ -797,12 +818,16 @@ impl OwnLog {
     ) -> anyhow::Result<()> {
         let _serialized = self.write_lock.lock().await;
         let mut rx = self.ownership.applied_log();
-        let seq = self.ownership.set_own_log(log);
+        let seq = self.ownership.set_own_log(log.clone());
         (self.nudge)();
         let deadline = crate::asyncrt::mono_ms()
             .saturating_add(crate::replication_options::duration_ms(timeout));
         loop {
             if rx.borrow_and_update().1 >= seq {
+                anyhow::ensure!(
+                    self.current() == log,
+                    "owner guard changed before log publication"
+                );
                 return Ok(());
             }
             crate::asyncrt::select_biased! {
@@ -874,7 +899,9 @@ impl LiveLogTransitions {
         if current_record != *expected {
             return Ok(false);
         }
-        transition.write(Some(log_to_wire(expected, true))).await?;
+        let mut activated = log_to_wire(expected, true);
+        activated.binding = current.binding;
+        transition.write(Some(activated)).await?;
         Ok(true)
     }
 }
@@ -1034,7 +1061,7 @@ fn decode_entry(buf: &mut &[u8]) -> anyhow::Result<Entry> {
 }
 
 pub fn encode_append(req: &AppendReq) -> Vec<u8> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(work::frame_size(req).unwrap_or_default());
     out.extend_from_slice(APPEND_MAGIC);
     out.extend_from_slice(&(req.leader.len() as u16).to_le_bytes());
     out.extend_from_slice(req.leader.as_bytes());
@@ -1420,7 +1447,7 @@ impl CommittedBatchScan {
 fn encode_committed_batch(state: FollowerState, entries: &[Entry]) -> Vec<u8> {
     use sha2::Digest as _;
 
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(72 + committed_entry_bytes(entries).unwrap_or_default());
     out.extend_from_slice(COMMITTED_BATCH_MAGIC);
     out.extend_from_slice(&state.fragment_epoch.to_le_bytes());
     out.extend_from_slice(&state.base.to_le_bytes());
@@ -1524,6 +1551,7 @@ struct FollowerPersistTiming {
 /// persists the seal mark before it sends the response, so the mark survives a
 /// follower restart. Only this current session layout is discovered.
 pub struct FollowerStore {
+    profile: Option<Arc<Profile>>,
     root: PathBuf,
     filesystem: Arc<dyn cellar_ltx::FileSystem>,
     bucket: Option<Arc<Bucket>>,
@@ -1550,11 +1578,17 @@ pub struct FollowerStore {
 }
 
 impl FollowerStore {
+    pub(crate) fn with_profile(mut self, profile: Option<&Arc<Profile>>) -> Self {
+        self.profile = profile.cloned();
+        self
+    }
+
     pub fn new(root: &Path, bucket: Option<Arc<Bucket>>, node: &str) -> Self {
         let filesystem = crate::asyncrt::fs();
         #[cfg(cellar_internal_tests)]
         let directory_filesystem = filesystem.clone();
         Self {
+            profile: None,
             root: root.join("peerlog"),
             filesystem,
             bucket,
@@ -2130,6 +2164,9 @@ impl FollowerStore {
             // Straddling batches retain their covered prefix as harmless data.
             if follower_batch_range(name, ".batch").is_some_and(|(_, last)| last <= seq) {
                 self.filesystem.remove_file(&item.path)?;
+                if let Some(profile) = &self.profile {
+                    profile.spool.lock().unwrap().removed(&item.path);
+                }
             }
         }
         Ok(())
@@ -2172,10 +2209,27 @@ impl FollowerStore {
                 .map(|_| AppendResp {
                     ok: false,
                     end: state.end,
-                    epoch: Some(state.fragment_epoch),
+                    // No completed state barrier. Preserve the diagnostic
+                    // end without letting a replay infer a durable prefix.
+                    epoch: None,
                 })
                 .collect()
         }
+        // Reserve before entering the follower commit path. The guard
+        // covers the accepted entries and encoded copy through both fsyncs.
+        let _commit = if let Some(profile) = &self.profile {
+            let charge = (batch.entry_bytes.unwrap_or_default() + 72) * 2;
+            let Some(slot) = profile.receiver.enter() else {
+                return refusals(batch.frames.len(), FollowerState::default());
+            };
+            let Some(permit) = profile.commit_buffers.reserve(charge as u64) else {
+                profile.receiver.decline();
+                return refusals(batch.frames.len(), FollowerState::default());
+            };
+            Some((permit, slot))
+        } else {
+            None
+        };
         let frames = batch.frames;
         let leader = frames[0].leader.clone();
         let epoch = frames[0].epoch;
@@ -2190,6 +2244,19 @@ impl FollowerStore {
             guard_us,
             entries: total_entries,
         };
+        // The folded lease binds the digest to this exact owner session
+        // and epoch. Recheck even on the fast path for an adopted fragment.
+        if let Some(profile) = &self.profile {
+            let accepted = match &self.bucket {
+                Some(bucket) => {
+                    matches!(read_record(bucket,&leader).await,Ok(Some(ref folded)) if leader.contains('/') && profile.accepts(folded,&self.node,epoch))
+                }
+                None => false,
+            };
+            if !accepted {
+                return refusals(frames.len(), FollowerState::default());
+            }
+        }
         let mut state = match self.load(&leader) {
             Ok(state) => state,
             Err(error) => {
@@ -2350,6 +2417,20 @@ impl FollowerStore {
                 .expect("an accepted batch has a last entry")
                 .seq;
             let path = dir.join(format!("{first}-{last}.batch"));
+            if let Some(profile) = &self.profile {
+                let Some(cost) = committed_entry_bytes(&accepted) else {
+                    return refusals(frame_count, state);
+                };
+                if !profile
+                    .spool
+                    .lock()
+                    .unwrap()
+                    .reserve(&path, (cost + 72) as u64)
+                {
+                    profile.receiver.decline();
+                    return refusals(frame_count, state);
+                }
+            }
             let encoded = encode_committed_batch(new_state, &accepted);
             let write_started = mono_us();
             let write = self.filesystem.write(&path, &encoded);
@@ -2418,6 +2499,17 @@ impl FollowerStore {
             state_directory_us = state_timing.directory_us,
             "follower persisted an append batch"
         );
+        if let Some(profile) = &self.profile {
+            if state_ok && !accepted.is_empty() {
+                profile.receiver.completed(
+                    mono_ms(),
+                    committed_entry_bytes(&accepted).unwrap_or_default() as u64,
+                    entry_fsync_us.saturating_add(state_timing.fsync_us),
+                );
+            } else if !state_ok {
+                profile.receiver.decline();
+            }
+        }
         if !state_ok {
             return refusals(frame_count, state);
         }
@@ -3010,6 +3102,9 @@ impl StreamWindow {
 /// contiguous. Membership and epoch are immutable — an ensemble change
 /// builds a new shipper and the manager swaps it.
 pub struct FleetShipper {
+    transport_budget: Arc<Mutex<work::Transport>>,
+    eligible_until: Arc<std::sync::atomic::AtomicU64>,
+    followers: log_tier::FollowerPolicy,
     node: String,
     transport: Arc<dyn LogTransport>,
     live_log: Arc<LiveLogTransitions>,
@@ -3088,7 +3183,9 @@ impl FleetShipper {
     }
 
     fn is_active(&self) -> bool {
-        !self.degraded.load(Ordering::SeqCst)
+        self.followers.permits(self.members.len())
+            && !self.degraded.load(Ordering::SeqCst)
+            && self.eligible_until.load(Ordering::Acquire) > crate::ownership_store::now_ms()
     }
 }
 
@@ -3102,8 +3199,8 @@ enum AppendSend {
     Failed(#[allow(dead_code)] anyhow::Error),
 }
 
-/// Whether one member's answer confirms this append. Direct acceptance
-/// confirms; a refusal still confirms when the follower echoes the same
+/// Even a successful response must identify the requested fragment and
+/// cover the batch. A retransmission can confirm when it echoes the same
 /// fragment epoch and its contiguous end covers the batch — the entries are
 /// durable there, which is all write-all needs, and it is exactly the shape
 /// a hedged retransmission produces when the original landed first. The
@@ -3111,7 +3208,7 @@ enum AppendSend {
 /// another fragment reports an end that says nothing about these sequences.
 #[doc(hidden)]
 pub fn append_confirms(req_epoch: u64, last: u64, resp: &AppendResp) -> bool {
-    resp.ok || (resp.epoch == Some(req_epoch) && resp.end >= last)
+    resp.epoch == Some(req_epoch) && resp.end >= last
 }
 
 /// Whether one ATTEMPT confirms this append. Only a well-formed answer can:
@@ -3414,6 +3511,8 @@ pub async fn member_lane(
 /// response. `job` empties when the hedge answers first; the entry then
 /// only holds the FIFO slot for the stream's late duplicate answer.
 struct StreamInFlight {
+    // A hedged answer may take the job while replay still retains the frame.
+    _reservation: Arc<AppendReq>,
     job: Option<LaneJob>,
     frame: Vec<u8>,
     /// When the frame was written — queue residency starts here.
@@ -3550,7 +3649,7 @@ async fn stream_lane(
     let mut conn: Option<StreamConnection> = None;
     let mut inflight: std::collections::VecDeque<StreamInFlight> =
         std::collections::VecDeque::new();
-    let mut hedge_rx: Option<tokio::sync::oneshot::Receiver<AppendSend>> = None;
+    let mut hedge_rx: Option<futures_util::future::BoxFuture<'static, AppendSend>> = None;
 
     async fn dial(
         member: &Member,
@@ -3649,6 +3748,7 @@ async fn stream_lane(
                 continue;
             }
             inflight.push_back(StreamInFlight {
+                _reservation: job.req.clone(),
                 job: Some(job),
                 frame,
                 started,
@@ -3731,10 +3831,7 @@ async fn stream_lane(
                 },
                 answer = async {
                     match &mut hedge_rx {
-                        Some(receiver) => match receiver.await {
-                            Ok(answer) => answer,
-                            Err(_) => AppendSend::Failed(anyhow::anyhow!("hedge task dropped")),
-                        },
+                        Some(answer) => answer.await,
                         None => std::future::pending().await,
                     }
                 } => LaneEvent::HedgeAnswer(answer),
@@ -3784,6 +3881,7 @@ async fn stream_lane(
                 match written {
                     Ok(()) => {
                         inflight.push_back(StreamInFlight {
+                            _reservation: job.req.clone(),
                             job: Some(job),
                             frame,
                             started,
@@ -3796,6 +3894,7 @@ async fn stream_lane(
                     }
                     Err(_) => {
                         inflight.push_back(StreamInFlight {
+                            _reservation: job.req.clone(),
                             job: Some(job),
                             frame,
                             started,
@@ -3904,8 +4003,8 @@ async fn stream_lane(
                         hedge_ms = armed_hedge_ms,
                         "stream head hedged after the deadline"
                     );
-                    let (send, receive) = tokio::sync::oneshot::channel();
-                    hedge_rx = Some(receive);
+                    // The lane owns and polls its duplicate. Ending the lane
+                    // cancels the hedge and releases its physical request.
                     let transport = transport.clone();
                     let policy_owned = policy.clone();
                     let member_owned = member.clone();
@@ -3914,12 +4013,9 @@ async fn stream_lane(
                         .as_ref()
                         .map(|job| job.req.clone())
                         .expect("checked job.is_some");
-                    crate::asyncrt::spawn(async move {
-                        let resp =
-                            post_append_to(&transport, &policy_owned, &member_owned, &req).await;
-                        let _ = send.send(resp);
-                    })
-                    .detach();
+                    hedge_rx = Some(Box::pin(async move {
+                        post_append_to(&transport, &policy_owned, &member_owned, &req).await
+                    }));
                 }
             }
             LaneEvent::HedgeAnswer(resp) => {
@@ -4058,7 +4154,7 @@ impl FleetShipper {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = crate::ltx_repl::ShipCompletion> + Send + 'static>,
     > {
-        if self.members.is_empty() || batch.is_empty() {
+        if !self.is_active() || batch.is_empty() {
             return Box::pin(std::future::ready(
                 crate::ltx_repl::ShipCompletion::unreserved(None),
             ));
@@ -4094,6 +4190,19 @@ impl FleetShipper {
             truncate_to: covered_seq,
             entries,
         });
+        if !self
+            .transport_budget
+            .lock()
+            .unwrap()
+            .reserve(&req, self.members.len())
+        {
+            // A sequence range was assigned. Never continue on this fragment
+            // after refusing to enqueue that range.
+            self.degrade("append work budget exhausted");
+            return Box::pin(async move {
+                crate::ltx_repl::ShipCompletion::reserved(None, outstanding)
+            });
+        }
         let req_bytes = req
             .entries
             .iter()
@@ -4121,6 +4230,8 @@ impl FleetShipper {
             epoch: self.epoch,
             ensemble: self.record.ensemble.clone(),
         };
+        let eligible_until = self.eligible_until.clone();
+        let followers = self.followers;
         let activated = self.activated.clone();
         let degraded = self.degraded.clone();
         let live_log = self.live_log.clone();
@@ -4154,7 +4265,17 @@ impl FleetShipper {
                         return crate::ltx_repl::ShipCompletion::reserved(None, outstanding);
                     }
                 }
-                return crate::ltx_repl::ShipCompletion::reserved(Some(last), outstanding);
+                // The round reservation prevents a swap through ordered
+                // credit. A concurrent degradation can still end eligibility
+                // while waiting for the activation write.
+                let marker = (activated.load(Ordering::SeqCst)
+                    && !degraded.load(Ordering::SeqCst)
+                    && eligible_until.load(Ordering::Acquire) > crate::ownership_store::now_ms())
+                .then_some(epoch);
+                let credit = followers
+                    .allows_credit(&view, &ends, last, marker)
+                    .then_some(last);
+                return crate::ltx_repl::ShipCompletion::reserved(credit, outstanding);
             }
             degrade_shared(&degraded, epoch, "member append failed");
             crate::ltx_repl::ShipCompletion::reserved(None, outstanding)
@@ -4186,6 +4307,11 @@ pub(crate) const EPOCH_GC_CELLS_PER_PASS: usize = 32;
 /// Everything node-log recovery needs from the node: the bucket, the signed
 /// peer client, address resolution, and the raw per-cell upload.
 pub struct NodeLogManager {
+    transport_budget: Arc<Mutex<work::Transport>>,
+    pub(crate) exposure: Option<Mutex<crate::ltx_repl::Exposure>>,
+    followers: log_tier::FollowerPolicy,
+    /// Advisory only. Set when the lifecycle owner installs its registration.
+    fleet_requested: std::sync::OnceLock<bool>,
     node: String,
     lineage: String,
     /// The single-writer path for our own folded log state: publishes to
@@ -4208,6 +4334,9 @@ pub struct NodeLogManager {
     /// membership stays complete for the process session, while full row
     /// metadata stays bounded. A restart loses the index safely because it
     /// creates a new session and recovers the previous session as one unit.
+    index_budget: Arc<WorkPool>,
+    scratch_budget: Arc<WorkPool>,
+    bundle_budget_bytes: Arc<WorkPool>,
     bundle_index: Mutex<BundleIndex>,
     /// Shared across cell folds and close; a cancelled caller's entered I/O
     /// and derived spool retain admission until their actual resources drop.
@@ -4246,6 +4375,7 @@ pub struct NodeLogManager {
     /// One-slot cache for the compactor's fetches: bundles are read many
     /// rows at a time, and re-GETting per row would refund the savings.
     bundle_cache: tokio::sync::Mutex<Option<(String, Arc<Vec<u8>>)>>,
+    balance: Mutex<cellar_logic::fleet_placement::Balance>,
     /// The gray-follower ledger: append timings in, eviction verdicts and
     /// the quarantine out. Outlives every shipper swap.
     health: Arc<Mutex<cellar_logic::log_evict::FollowerHealth>>,
@@ -4364,6 +4494,16 @@ impl DurabilityOwner {
             ltx.register_durability(manager.clone())
                 .expect("a new durability owner cannot install on a stopped LTX service")
         });
+        let _ = manager.fleet_requested.set(fleet);
+        if fleet && manager.exposure.is_some() {
+            // The execution domain owns admission. Never keep a stopped
+            // replication stack alive through an application handle.
+            let log = Arc::downgrade(&manager);
+            let _ = crate::asyncrt::services()
+                .gates()
+                .command_log
+                .set(Box::new(move || log.upgrade()));
+        }
         Self::from_claimed_registration(manager, fleet, ltx, ltx_tasks, registration)
     }
 
@@ -4670,6 +4810,9 @@ impl crate::ltx_repl::Shipper for NodeLogManager {
     }
 
     fn active(&self) -> bool {
+        if self.exposure.is_some() {
+            return self.proof_grant(false).is_some();
+        }
         self.inner
             .lock()
             .unwrap()
@@ -4812,11 +4955,31 @@ impl NodeLogManager {
             session: session.to_string(),
             live_log,
             bucket,
+            transport_budget: Default::default(),
+            exposure: ownership.profile().map(|profile| {
+                let policy = &profile.policy;
+                Mutex::new(
+                    cellar_logic::exposure::Ledger::new(cellar_logic::exposure::Limits {
+                        rows: policy.max_rows,
+                        bytes: policy.max_bytes,
+                        age_ms: policy.max_age_ms,
+                    })
+                    .expect("validated Fleet limits"),
+                )
+            }),
+            followers: ownership
+                .profile()
+                .map_or(log_tier::FollowerPolicy::ORDINARY, |p| p.followers),
             ownership,
             ltx,
             transport,
+
+            fleet_requested: std::sync::OnceLock::new(),
             inner: Mutex::new(None),
             bundle_seq: std::sync::atomic::AtomicU64::new(0),
+            index_budget: WorkPool::new(128 << 20),
+            scratch_budget: WorkPool::new(8 << 30),
+            bundle_budget_bytes: WorkPool::new(32 << 20),
             bundle_index: Mutex::new(BundleIndex::default()),
             bundle_scan_budget: bundle_budget::Budget::default(),
             bundle_gc_cursor: tokio::sync::Mutex::new(None),
@@ -4824,6 +4987,7 @@ impl NodeLogManager {
             bundle_gc_clean: std::sync::Mutex::new(None),
             other_generation_gc_idle: std::sync::Mutex::new(IdleSweep::default()),
             bundle_cache: tokio::sync::Mutex::new(None),
+            balance: Mutex::default(),
             health: Arc::new(Mutex::new(
                 cellar_logic::log_evict::FollowerHealth::default(),
             )),
@@ -5171,7 +5335,20 @@ impl NodeLogManager {
         let mut count = 0_usize;
         let mut uploads =
             futures_util::stream::iter(uploads).buffer_unordered(RECOVERY_UPLOAD_CONCURRENCY);
-        while let Some(uploaded) = futures_util::StreamExt::next(&mut uploads).await {
+        // A saturated store can stall every upload simultaneously. A
+        // completion-driven heartbeat alone would let the claim expire.
+        let mut ticker = crate::asyncrt::interval(RECOVERY_HEARTBEAT);
+        loop {
+            let uploaded = crate::asyncrt::select! {
+                result = futures_util::StreamExt::next(&mut uploads) => result,
+                _ = ticker.tick(), if claim.is_some() => {
+                    if let Some((dead, beat, _)) = claim.as_mut() {
+                        self.beat_claim(dead, beat).await?;
+                    }
+                    continue;
+                },
+            };
+            let Some(uploaded) = uploaded else { break };
             let (cell, uploaded) = uploaded?;
             count += uploaded;
             if let Some((dead, beat, progress)) = claim.as_mut() {
@@ -5184,7 +5361,7 @@ impl NodeLogManager {
 
     fn recovery_rows(&self) -> recovery_rows::Rows {
         let (filesystem, directory) = self.ltx.recovery_scratch();
-        recovery_rows::Rows::new(filesystem, directory)
+        recovery_rows::Rows::new(filesystem, directory).with_budget(&self.scratch_budget)
     }
 
     /// Every long recovery wait beats its claim and propagates cancellation
@@ -5339,6 +5516,7 @@ impl NodeLogManager {
     async fn recover_serial(&self, dead: &str, mode: RecoverMode) -> anyhow::Result<()> {
         let stale_after_ms = RECOVERY_CLAIM_TTL.as_millis() as u64;
         for _attempt in 0..5 {
+            let claim_started = mono_ms();
             let Some(folded) = read_record(&self.bucket, dead).await? else {
                 return Ok(());
             };
@@ -5483,11 +5661,14 @@ impl NodeLogManager {
             budget.hold_rows(&mut tail_rows);
             let now = crate::ownership_store::now_ms();
             let pass_started = mono_ms();
+            let claim_ms = pass_started.saturating_sub(claim_started);
             let recovery_members::Gather {
                 rows: tail_rows,
                 complete: complete_witnesses,
                 inconclusive,
                 witnesses,
+                seal_ms,
+                transfer_ms,
             } = self
                 .gather_sealed_members(dead, &record, now, &mut beat, &budget, tail_rows)
                 .await?;
@@ -5569,6 +5750,7 @@ impl NodeLogManager {
             // acked rows of the current epoch, fold with the LAST window;
             // folded first, their txids would have raised the watermark
             // over every bundled row behind them and orphaned the session.
+            let scan_started = mono_ms();
             let bundle_metas = self
                 .recovery_wait(
                     cancellation.clone(),
@@ -5577,6 +5759,7 @@ impl NodeLogManager {
                 )
                 .await
                 .with_context(|| format!("list retained recovery bundles for {dead}"))?;
+            let scan_ms = mono_ms().saturating_sub(scan_started);
             let bundles_read = bundle_metas.len();
             #[cfg(all(test, cellar_internal_tests))]
             let window_bytes = self.recovery_gather_window_bytes.load(Ordering::SeqCst);
@@ -5635,8 +5818,12 @@ impl NodeLogManager {
                 count += self
                     .upload_spilled(gathered, Some((dead, &mut beat, loaded)))
                     .await?;
+                self.beat_claim(dead, &mut beat).await?;
+                loaded.flush(&self.bucket).await;
+                self.beat_claim(dead, &mut beat).await?;
                 upload_ms += mono_ms().saturating_sub(upload_started);
             }
+            let finish_started = mono_ms();
             // The record is re-read for the token the beats moved.
             let mut sealed = false;
             for _ in 0..3 {
@@ -5674,6 +5861,11 @@ impl NodeLogManager {
                     entries = count,
                     pass = _attempt,
                     members_ms,
+                    claim_ms,
+                    seal_ms,
+                    transfer_ms,
+                    scan_ms,
+                    finish_ms = mono_ms().saturating_sub(finish_started),
                     bundles_read,
                     windows = window_count,
                     gathered_bytes,
@@ -5861,10 +6053,9 @@ impl NodeLogManager {
             state: LogState::Sealed,
             ..record
         };
-        match transition
-            .write(Some(log_to_wire(&sealed, may_have_fleet_acks)))
-            .await
-        {
+        let mut closing = log_to_wire(&sealed, may_have_fleet_acks);
+        closing.binding = transition.current().and_then(|log| log.binding);
+        match transition.write(Some(closing)).await {
             Ok(()) => eprintln!("node-log close: sealed epoch {}", sealed.epoch),
             Err(error) => eprintln!("node-log close: seal not durable: {error:#}"),
         }
@@ -5950,6 +6141,63 @@ impl NodeLogManager {
         }
     }
 
+    /// Bounded observation of one installed shipper. Never scan cells or
+    /// storage, or infer durable coverage from submitted sequence numbers.
+    pub(crate) fn owner_observation(&self) -> Option<serde_json::Value> {
+        let fleet = *self.fleet_requested.get()?;
+        let current = self.inner.lock().unwrap().clone();
+        let installed = current.as_ref().map_or(0, |s| s.members.len());
+        let active = current.as_ref().is_some_and(|s| s.is_active());
+        let (reserved, peak, jobs) = self.transport_budget.lock().unwrap().usage();
+        let snapshot = self.exposure.as_ref().map(|state| {
+            let state = state.lock().unwrap();
+            (
+                state.rows(),
+                state.bytes(),
+                state.age(mono_ms()),
+                state.trip().map(|v| format!("{v:?}")),
+            )
+        });
+        let (changes, reduced_ms) = self.balance.lock().unwrap().observe(
+            mono_ms(),
+            fleet && (!active || installed < self.followers.target()),
+        );
+        let limited = snapshot.as_ref().is_some_and(|s| s.3.is_some());
+        let reason = match (fleet, installed, active) {
+            (true, _, _) if limited => "exposure_limit",
+            (false, _, _) => "bucket_only",
+            (true, 0, _) => "no_followers",
+            (true, _, false) => "degraded",
+            (true, width, true) if width < self.followers.target() => "below_target",
+            _ => "at_target",
+        };
+        Some(serde_json::json!({
+            "mode": if fleet { "fleet" } else { "bucket" },
+            "target": if fleet { self.followers.target() } else { 0 },
+            "minimum": if fleet { self.followers.minimum() } else { 0 },
+            "installed": installed,
+            "eligible": if fleet && active && !limited { installed } else { 0 },
+            "reason": reason,
+            "epoch": current.as_ref().map(|s| s.epoch),
+            "marker": current.as_ref().map(|s| s.activated.load(Ordering::Acquire)),
+            "in_flight_rounds": current.as_ref().map(|s| s.outstanding.load(Ordering::Acquire)),
+            "distinct_domains": snapshot.as_ref().map(|_| installed), "last_coverage": null,
+            "outstanding_rows": snapshot.as_ref().map(|s|s.0),
+            "outstanding_bytes": snapshot.as_ref().map(|s|s.1), "oldest_ms": snapshot.as_ref().map(|s|s.2),
+            "exposure_trip": snapshot.as_ref().and_then(|s|s.3.as_ref()),
+            "resume_below": self.ownership.profile().map(|p|serde_json::json!({"rows":p.policy.max_rows.div_ceil(2),"bytes":p.policy.max_bytes.div_ceil(2),"age_ms":p.policy.max_age_ms.div_ceil(2)})), "reserved_bytes": reserved, "peak_transport_bytes":peak, "transport_jobs":jobs,
+            "work": {"scratch":self.scratch_budget.sample(),"index":self.index_budget.sample(),
+                "bundle":self.bundle_budget_bytes.sample(), "direct":self.ltx.direct_usage(),
+                "follower":self.ownership.profile().map(|profile|serde_json::json!({
+                    "commit":profile.commit_buffers.sample(),"spool":profile.spool.lock().unwrap().sample()
+                }))},
+            "assignment_changes":changes, "reduced_width_ms":reduced_ms,
+            "receiver_pressure":self.ownership.profile().map(|p|p.pressure()),
+            "receiver_declines":self.ownership.profile().map(|p|p.receiver.declined()),
+            "blocked_recovery_phase": null
+        }))
+    }
+
     /// Followers in the installed ensemble, whether or not it is active.
     /// Currently recruited followers, for application health and metrics.
     pub fn ensemble_width(&self) -> usize {
@@ -5958,6 +6206,24 @@ impl NodeLogManager {
             .unwrap()
             .as_ref()
             .map_or(0, |shipper| shipper.members.len())
+    }
+
+    pub(crate) fn proof_grant(
+        &self,
+        activated: bool,
+    ) -> Option<(u64, cellar_logic::exposure::Grant)> {
+        let current = self.inner.lock().unwrap();
+        let shipper = current.as_ref()?;
+        if !shipper.is_active() || (activated && !shipper.activated.load(Ordering::Acquire)) {
+            return None;
+        }
+        let grant = self.exposure.as_ref()?.lock().unwrap().grant(mono_ms());
+
+        grant.map(|grant| (shipper.epoch, grant))
+    }
+
+    pub(crate) fn replication(&self) -> &crate::ltx_repl::LtxRepl {
+        &self.ltx
     }
 
     pub fn healthy(&self) -> bool {
@@ -5999,7 +6265,8 @@ impl NodeLogManager {
         // tail had one witness on a three-node fleet (denoland/celld#245).
         // The width check below returns before any change when no further
         // peer is eligible, so the cost is one peer listing per tick.
-        if self.healthy() && self.ensemble_width() >= RECRUIT_FOLLOWERS {
+        let profile = self.ownership.profile();
+        if profile.is_none() && self.healthy() && self.ensemble_width() >= self.followers.target() {
             return Ok(());
         }
         // Self-suspicion parks recruitment: opening epochs into our own
@@ -6008,9 +6275,11 @@ impl NodeLogManager {
         if self.suspect_self.load(Ordering::SeqCst) {
             return Ok(());
         }
-        let peers = self.ownership.read_capacity_peers().await?;
+        let peers = self.ownership.read_capacity_leases().await?;
         let now = crate::ownership_store::now_ms();
         let mono = mono_ms();
+        let mut eligible_until = u64::MAX;
+        let mut compared_epoch = None;
         // Kept before the filters consume the vector: a fleet with no peer at
         // all is a different message from a fleet whose peers are all
         // ineligible, and an operator needs to be told which one they have.
@@ -6018,22 +6287,67 @@ impl NodeLogManager {
             .iter()
             .filter(|peer| peer.node != self.node && peer.expires_ms > now)
             .count();
-        let members: Vec<Member> = peers
-            .into_iter()
-            .filter(|peer| peer.node != self.node && peer.expires_ms > now)
-            // Only a follower that cannot serve appends at all sits out a
-            // term. A gray one is recruitable again at once, because the
-            // latency rule can judge it again and the swap rate cap is what
-            // bounds flapping.
-            .filter(|peer| !self.health.lock().unwrap().quarantined(&peer.node, mono))
-            // Replication factor and the in-sync floor are separate numbers:
-            // recruit to the target, serve on one.
-            .take(RECRUIT_FOLLOWERS)
-            .map(|peer| Member {
-                node: peer.node,
-                addr: peer.addr,
-            })
-            .collect();
+        let members: Vec<Member> = if let Some(profile) = profile {
+            let owner = peers.iter().find(|wire| {
+                wire.node == self.node
+                    && Some(wire.generation.as_str()) == self.ownership.process_generation()
+            });
+            eligible_until = owner.and_then(|w| profile.expiry(w, now)).unwrap_or(0);
+            let current = self.inner.lock().unwrap().clone();
+            compared_epoch = current.as_ref().map(|s| s.epoch);
+            let candidates = peers
+                .iter()
+                .filter(|peer| {
+                    peer.node != self.node
+                        && profile.expiry(peer, now).is_some()
+                        && !self.health.lock().unwrap().quarantined(&peer.node, mono)
+                })
+                .map(|peer| (peer.node.as_str(), peer))
+                .collect::<BTreeMap<_, _>>();
+            self.balance.lock().unwrap().observe(
+                mono,
+                !self.healthy() || self.ensemble_width() < self.followers.target(),
+            );
+            let selected = profile.choose(
+                &self.balance,
+                &candidates,
+                &self.node,
+                candidates.keys().map(|&name| {
+                    let keep = current
+                        .as_ref()
+                        .is_some_and(|s| s.members.iter().any(|m| m.node == name));
+                    (name, keep)
+                }),
+            );
+            selected
+                .into_iter()
+                .filter_map(|name| {
+                    let peer = candidates.get(name)?;
+                    eligible_until = eligible_until.min(profile.expiry(peer, now)?);
+                    (eligible_until > now).then(|| Member {
+                        node: peer.node.clone(),
+                        addr: peer.addr.clone(),
+                    })
+                })
+                .collect()
+        } else {
+            peers
+                .into_iter()
+                .filter(|peer| peer.node != self.node && peer.expires_ms > now)
+                // Only a follower that cannot serve appends at all sits out a
+                // term. A gray one is recruitable again at once, because the
+                // latency rule can judge it again and the swap rate cap is what
+                // bounds flapping.
+                .filter(|peer| !self.health.lock().unwrap().quarantined(&peer.node, mono))
+                // Replication factor and the in-sync floor are separate numbers:
+                // recruit to the target, serve on one.
+                .take(self.followers.target())
+                .map(|peer| Member {
+                    node: peer.node,
+                    addr: peer.addr,
+                })
+                .collect()
+        };
         // Peer discovery is intentionally outside the transition guard.
         // Recheck the lifecycle after that await, then keep the snapshot,
         // publication, and successor installation in one critical section.
@@ -6043,15 +6357,34 @@ impl NodeLogManager {
         }
         {
             let inner = self.inner.lock().unwrap().clone();
+            if profile.is_some() && inner.as_ref().map(|s| s.epoch) != compared_epoch {
+                return Ok(()); // A different pass already installed a successor.
+            }
             if let Some(current) = inner {
                 // Same strength available: nothing to improve.
-                if current.is_active() && members.len() <= current.members.len() {
-                    self.note_peer_shortfall();
+                if current.is_active()
+                    && members.len() <= current.members.len()
+                    && (profile.is_none()
+                        || (eligible_until > crate::ownership_store::now_ms()
+                            && current.members.len() == members.len()
+                            && current.members.iter().all(|old| {
+                                members
+                                    .iter()
+                                    .any(|m| m.node == old.node && m.addr == old.addr)
+                            })))
+                {
+                    current
+                        .eligible_until
+                        .store(eligible_until, Ordering::Release);
+                    if members.len() < self.followers.target() {
+                        self.note_peer_shortfall();
+                    }
                     return Ok(());
                 }
                 // Deactivate first: acks fall to the bucket and pacing
                 // stops, so the drain below converges.
                 current.degraded.store(true, Ordering::SeqCst);
+                self.ltx.wake_bucket();
                 // The reconfiguration barrier is a core decision: a batch
                 // between capture and credit is invisible to the coverage
                 // counters, and every fleet-shipped frame must be
@@ -6065,15 +6398,26 @@ impl NodeLogManager {
                 }
             }
         }
-        if members.is_empty() {
+        if !self.followers.permits(members.len()) {
             self.note_peer_shortfall();
             self.report_fleet_shortfall(live_peers, mono);
+            return Ok(());
+        }
+        if self
+            .exposure
+            .as_ref()
+            .is_some_and(|l| l.lock().unwrap().rows() != 0)
+        {
             return Ok(());
         }
         if !self.ltx.all_fragment_rows_tiered() {
             return Ok(()); // re-checked: the drain may regress between locks
         }
         let ensemble: BTreeSet<String> = members.iter().map(|member| member.node.clone()).collect();
+        anyhow::ensure!(
+            ensemble.len() == members.len(),
+            "duplicate node in follower candidate set"
+        );
         // The in-process folded state IS the record (single lease writer):
         // no bucket read, and no CAS-lost re-read loop — the only
         // concurrent mutation is a peer's recovery of our EXPIRED lease,
@@ -6119,7 +6463,26 @@ impl NodeLogManager {
         if self.task_stop.is_stopped() {
             return Ok(());
         }
-        transition.write(Some(log_to_wire(&record, false))).await?;
+        if eligible_until <= crate::ownership_store::now_ms() {
+            return Ok(());
+        }
+        let mut opening = log_to_wire(&record, false);
+        if let Some(profile) = profile {
+            crate::fleet_admission::prepare(
+                &self.bucket,
+                profile,
+                &self.node,
+                self.ownership
+                    .process_generation()
+                    .context("missing protected generation")?,
+                &mut opening,
+            )
+            .await?;
+            if self.task_stop.is_stopped() || eligible_until <= crate::ownership_store::now_ms() {
+                return Ok(());
+            }
+        }
+        transition.write(Some(opening)).await?;
         #[cfg(all(test, cellar_internal_tests))]
         self.pause_maintenance_install_for_world().await;
         info!(
@@ -6127,6 +6490,7 @@ impl NodeLogManager {
             members = ?record.ensemble,
             "log ensemble open; fleet acks enabled"
         );
+        self.balance.lock().unwrap().installed(mono_ms());
         self.health.lock().unwrap().reset();
         let hedge = self.options.hedge;
         // Local shutdown publishes stop before it takes `inner`. Keep the
@@ -6168,6 +6532,9 @@ impl NodeLogManager {
             lanes.push(send);
         }
         *installed = Some(Arc::new(FleetShipper {
+            transport_budget: self.transport_budget.clone(),
+            eligible_until: Arc::new(std::sync::atomic::AtomicU64::new(eligible_until)),
+            followers: self.followers,
             // The wire leader identity IS the session string: followers key
             // fragments and seal marks by it, so a restarted process's
             // appends can never collide with its predecessor's fragments.
@@ -7189,6 +7556,11 @@ fn spawn_maintenance(
     roots: &crate::ltx_repl::TaskGroup,
     fleet: bool,
 ) {
+    manager
+        .other_generation_gc_idle
+        .lock()
+        .unwrap()
+        .defer_history_scan(mono_ms());
     let maintenance_manager = Arc::downgrade(&manager);
     let watcher = Arc::downgrade(&manager);
     let maintenance_stop = stop.clone();
@@ -7288,7 +7660,9 @@ fn spawn_maintenance(
                 // One follower satisfies the serving floor. A later peer
                 // still needs recruitment to reach the requested two-follower
                 // target; otherwise it waits for the 30-second maintenance pass.
-                if watcher.ensemble_width() >= RECRUIT_FOLLOWERS {
+                if watcher.ownership.profile().is_none()
+                    && watcher.ensemble_width() >= watcher.followers.target()
+                {
                     continue;
                 }
             } else if repair_since.is_none() {
@@ -7363,12 +7737,21 @@ fn spawn_fragment_gc(
     });
 }
 
+pub(crate) enum BundleOutcome {
+    Credited,
+    Retry,
+    Capacity,
+}
+
 impl NodeLogManager {
     /// One object per node-flush: `log/<node>/bundle/e<epoch>-<seq>.ltxb`,
     /// verbatim L0 segments plus the footer (`crate::bundle`). Keys are
     /// unique per (epoch, seq), so the PUT needs no condition; the epoch in
     /// the key scopes recovery's gather and the eventual GC sweep.
-    pub(crate) async fn put_bundle(&self, entries: Vec<cellar_ltx::bundle::BundleEntry>) -> bool {
+    pub(crate) async fn put_bundle(
+        &self,
+        entries: Vec<cellar_ltx::bundle::BundleEntry>,
+    ) -> BundleOutcome {
         struct FlushGuard<'a>(&'a std::sync::atomic::AtomicBool);
 
         impl Drop for FlushGuard<'_> {
@@ -7382,26 +7765,46 @@ impl NodeLogManager {
             let inner = self.inner.lock().unwrap();
             match inner.as_ref() {
                 Some(shipper) => (shipper.epoch, shipper.clone()),
-                None => return false,
+                None => return BundleOutcome::Retry,
             }
         };
         let seq = self.bundle_seq.fetch_add(1, Ordering::SeqCst);
+        let key = format!("log/{}/bundle/e{epoch}-{seq:08}.ltxb", self.session);
+        // Keep funding for each row, its epoch, cell membership and eviction
+        // cut until GC. Evicting row details alone cannot return that space.
+        let mut metadata = 256 + 3 * key.len() as u64;
+        let mut encoded = 16_u64;
+        for row in &entries {
+            metadata = metadata.saturating_add(512 + 4 * row.cell.len() as u64 + key.len() as u64);
+            encoded = encoded.saturating_add(34 + row.cell.len() as u64 + row.bytes.len() as u64);
+        }
+        let Some(index) = self.index_budget.reserve(metadata) else {
+            return BundleOutcome::Capacity;
+        };
+        // Source, encoder and PUT copies. Row metadata is reserved above.
+        let Some(buffers) = self.bundle_budget_bytes.reserve(encoded.saturating_mul(3)) else {
+            return BundleOutcome::Capacity;
+        };
         let body = match cellar_ltx::bundle::encode(&entries) {
             Ok(body) => body,
             Err(error) => {
                 warn!(%error, "bundle encode failed");
-                return false;
+                return BundleOutcome::Retry;
             }
         };
         let rows = match cellar_ltx::bundle::decode_rows(&body) {
             Ok(rows) => rows,
             Err(error) => {
                 warn!(%error, "bundle self-decode failed");
-                return false;
+                return BundleOutcome::Retry;
             }
         };
-        let key = format!("log/{}/bundle/e{epoch}-{seq:08}.ltxb", self.session);
-        match self.bucket.put(&key, body).await {
+        drop(entries);
+        match self
+            .bucket
+            .put_guarded(&key, body, crate::bucket::IoGuard::new(buffers.clone()))
+            .await
+        {
             Ok(()) => {
                 // The credit check: the PUT is unconditional, so by
                 // itself it proves nothing to the ack path — a healed
@@ -7437,14 +7840,14 @@ impl NodeLogManager {
                     // the alternative as an epoch-churn loop.
                     flusher.degrade("record moved under a bundle flush");
                     warn!(key, "bundle flush not credited: record moved");
-                    return false;
+                    return BundleOutcome::Retry;
                 }
-                self.bundle_index.lock().unwrap().insert(key, rows);
-                true
+                self.bundle_index.lock().unwrap().insert(key, rows, index);
+                BundleOutcome::Credited
             }
             Err(error) => {
                 warn!(%error, key, "bundle put failed");
-                false
+                BundleOutcome::Retry
             }
         }
     }

@@ -3,8 +3,8 @@
 //! Fetch independent follower snapshots concurrently, then consume each group
 //! in ensemble order. Only the gather owns the recovery heartbeat and row spool.
 use super::{
-    bundle_budget, log_tier, recovery_rows, startup_retry, tail_stream, ClaimBeat, NodeLogManager,
-    PeerHttpError, SealReq, SealResp, TailRange, TailReq,
+    bundle_budget, log_tier, mono_ms, recovery_rows, startup_retry, tail_stream, ClaimBeat,
+    NodeLogManager, PeerHttpError, SealReq, SealResp, TailRange, TailReq,
 };
 use anyhow::{Context, Result};
 use cellar_logic::NodeLeaseRecord;
@@ -37,6 +37,8 @@ struct Observation {
     lease: Option<NodeLeaseRecord>,
     evidence: Evidence,
     tail: Option<tail_stream::Snapshot>,
+    seal_ms: u64,
+    transfer_ms: u64,
 }
 
 pub(super) struct Gather {
@@ -44,6 +46,10 @@ pub(super) struct Gather {
     pub complete: usize,
     pub inconclusive: usize,
     pub witnesses: startup_retry::Witnesses,
+    // Successful peer operations can overlap. The caller measures the
+    // elapsed time of the whole gather separately as members_ms.
+    pub seal_ms: u64,
+    pub transfer_ms: u64,
 }
 
 fn classify(dead: &str, member: &str, epoch: u64, seal: &SealResp, range: TailRange) -> Evidence {
@@ -112,6 +118,8 @@ impl NodeLogManager {
             lease: self.ownership.read_node_lease(member).await.ok().flatten(),
             evidence: Evidence::Undecided,
             tail: None,
+            seal_ms: 0,
+            transfer_ms: 0,
         };
         let Some(lease) = &observed.lease else {
             return observed;
@@ -120,6 +128,7 @@ impl NodeLogManager {
             leader: dead.to_owned(),
             epoch,
         };
+        let seal_started = mono_ms();
         let sealed = match self
             .post::<_, SealResp>(member, &lease.addr, "/peer/log/seal", &seal)
             .await
@@ -137,13 +146,16 @@ impl NodeLogManager {
                 return observed;
             }
         };
+        observed.seal_ms = mono_ms().saturating_sub(seal_started);
         if sealed.held_fragment_epoch.is_none() {
             return observed;
         }
         // A seal alone never certifies a witness. Require a verified tail
         // from this same member and compare both descriptions of its range.
+        let transfer_started = mono_ms();
         match self.post_tail(member, &lease.addr, dead, budget).await {
             Ok(tail) => {
+                observed.transfer_ms = mono_ms().saturating_sub(transfer_started);
                 observed.evidence = classify(dead, member, epoch, &sealed, tail.range());
                 observed.tail = Some(tail);
             }
@@ -166,6 +178,8 @@ impl NodeLogManager {
         let mut witnesses = startup_retry::Witnesses::new(now);
         let mut complete = 0;
         let mut inconclusive = 0;
+        let mut seal_ms = 0u64;
+        let mut transfer_ms = 0u64;
         for group in windows(&record.ensemble) {
             self.beat_claim(dead, beat).await?;
             let reads = group
@@ -179,6 +193,8 @@ impl NodeLogManager {
                 })
                 .await?;
             for (member, observed) in group.into_iter().zip(observations) {
+                seal_ms = seal_ms.saturating_add(observed.seal_ms);
+                transfer_ms = transfer_ms.saturating_add(observed.transfer_ms);
                 witnesses.observe(member, observed.lease.as_ref());
                 match observed.evidence {
                     Evidence::Complete => complete += 1,
@@ -206,6 +222,8 @@ impl NodeLogManager {
             complete,
             inconclusive,
             witnesses,
+            seal_ms,
+            transfer_ms,
         })
     }
 

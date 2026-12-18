@@ -16,8 +16,12 @@ use std::{
 
 const LEADER: &str = "leader/11111111111111111111111111111111/generation";
 
-#[derive(Clone, Copy)]
 enum Fault {
+    DiskFull,
+    PauseSync {
+        entered: tokio::sync::Notify,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    },
     None,
     LengthNotFound,
     ReadNotFound,
@@ -189,11 +193,24 @@ impl FileSystem for Filesystem {
 
     fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
         self.0.mutation();
+        if matches!(self.0.fault, Fault::DiskFull) && path.ends_with("2-2.batch") {
+            return Err(io::Error::from(io::ErrorKind::StorageFull));
+        }
         DirectFileSystem.write(path, bytes)
     }
 
     fn sync_all(&self, path: &Path) -> io::Result<()> {
         self.0.mutation();
+        if path.ends_with("1-1.batch") {
+            if let Fault::PauseSync { entered, release } = &self.0.fault {
+                entered.notify_one();
+                release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(20))
+                    .map_err(io::Error::other)?;
+            }
+        }
         DirectFileSystem.sync_all(path)
     }
 
@@ -867,6 +884,7 @@ async fn tail_refuses_valid_payload_substitution_after_indexing() -> anyhow::Res
                 .await;
             assert!(!probe_reply.ok);
             assert_eq!(probe_reply.end, 1);
+            assert!(!super::super::append_confirms(7, 1, &probe_reply));
             assert_eq!(probe.persistence.load(Ordering::SeqCst), 0);
             assert_eq!(DirectFileSystem.read(&path.join("1-1.batch"))?, bytes);
             anyhow::Ok(())
@@ -1093,6 +1111,74 @@ async fn warm_observed_loss(seal: bool, corrupt: bool) -> anyhow::Result<()> {
         assert_eq!(DirectFileSystem.read(&store.dir(LEADER).join("state.json"))?, observed_state);
         anyhow::Ok(())
     }).await?;
+    domain.shutdown().await;
+    result
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn saturation_delayed_fsync_and_disk_full_never_confirm_a_missing_suffix(
+) -> anyhow::Result<()> {
+    use super::super::{append_confirms, Entry};
+    let directory = tempfile::tempdir()?;
+    let domain = crate::asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let result = domain
+        .run(async {
+            let frame = |seq| AppendReq {
+                leader: LEADER.into(),
+                epoch: 7,
+                truncate_to: 0,
+                entries: vec![Entry {
+                    seq,
+                    cell: "cell".into(),
+                    cell_epoch: 1,
+                    txid: seq,
+                    bytes: vec![7],
+                }],
+            };
+            let (send, receive) = std::sync::mpsc::channel();
+            let fault = Fault::PauseSync {
+                entered: Default::default(),
+                release: std::sync::Mutex::new(receive),
+            };
+            let (store, probe, path) = fixture(directory.path(), 1024, fault)?;
+            let before = DirectFileSystem.read(&path)?;
+            let mut pending = crate::asyncrt::spawn(async move { store.append(frame(1)).await });
+            let Fault::PauseSync { entered, .. } = &probe.fault else {
+                unreachable!()
+            };
+            let entered = Box::pin(entered.notified());
+            if matches!(
+                futures_util::future::select(entered, &mut pending).await,
+                futures_util::future::Either::Right(_)
+            ) {
+                anyhow::bail!("follower replied before fsync")
+            }
+            assert_eq!(DirectFileSystem.read(&path)?, before);
+            send.send(())?;
+            assert!(append_confirms(7, 1, &pending.await?));
+            let mut full = FollowerStore::new(directory.path(), None, "witness");
+            full.filesystem = Arc::new(Filesystem(Arc::new(Probe {
+                peak: AtomicU64::new(0),
+                persistence: AtomicUsize::new(0),
+                fault: Fault::DiskFull,
+                batch: false,
+                cap: 4096,
+                rss_peak: None,
+                reads: AtomicUsize::new(0),
+            })));
+            let refused = full.append(frame(2)).await;
+            assert!(!refused.ok && !append_confirms(7, 2, &refused));
+            let cold = FollowerStore::new(directory.path(), None, "witness");
+            let tail = cold
+                .tail(&TailReq {
+                    leader: LEADER.into(),
+                })
+                .await?;
+            assert!(tail.range.complete && tail.range.end == 1 && tail.entries.len() == 1);
+            assert!(append_confirms(7, 2, &cold.append(frame(2)).await));
+            anyhow::Ok(())
+        })
+        .await?;
     domain.shutdown().await;
     result
 }

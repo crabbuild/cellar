@@ -5125,6 +5125,27 @@ async fn async_main(
     let resume_generation = crate::runtime::take_clean_reload_generation(&data_dir, &node);
     let clean_reload_candidate = resume_generation.is_some();
     let drain_pins = DrainPinRegistry::default();
+    let profile = std::env::var_os("CELLAR_FLEET_POLICY")
+        .map(
+            |value| -> anyhow::Result<crate::node_log::FleetDurabilityPolicy> {
+                Ok(serde_json::from_str(
+                    value.to_str().context("non-UTF8 CELLAR_FLEET_POLICY")?,
+                )?)
+            },
+        )
+        .transpose()?;
+    let recovery_only = match std::env::var_os("CELLAR_FLEET_RECOVERY_ONLY") {
+        None => false,
+        Some(value) if value == "1" => true,
+        Some(_) => anyhow::bail!("CELLAR_FLEET_RECOVERY_ONLY must be 1 or unset"),
+    };
+    if let Some(Ownership::Bucket(store)) = &ownership {
+        store
+            .bind_profile(&data_dir, profile, recovery_only)
+            .await?;
+    } else {
+        anyhow::ensure!(profile.is_none(), "protected Fleet requires bucket storage");
+    }
     let actor = Actor::from_environment_with_services(
         AdmissionLimits {
             resident: max_resident,
@@ -5167,13 +5188,14 @@ async fn async_main(
     // leaders replicate here live under the node's data dir beside the cell
     // databases.
     let follower = match &actor.ownership {
-        Ownership::Bucket(bucket_ownership) if settings.bucket.is_some() => {
-            Some(Arc::new(crate::node_log::FollowerStore::new(
+        Ownership::Bucket(bucket_ownership) if settings.bucket.is_some() => Some(Arc::new(
+            crate::node_log::FollowerStore::new(
                 &data_dir,
                 Some(Arc::new(bucket_ownership.bucket_client())),
                 &node,
-            )))
-        }
+            )
+            .with_profile(bucket_ownership.profile()),
+        )),
         _ => None,
     };
     #[cfg(all(test, cellar_internal_tests))]
@@ -5204,6 +5226,43 @@ async fn async_main(
         operation_deadline_ms,
         follower: follower.clone(),
     };
+
+    if recovery_only {
+        // Never start the actor, publish a lease, run fragment GC or serve
+        // application requests. Only the existing signed seal/tail surface
+        // is reachable, at the retained owner's original address.
+        let store = ready_ownership.as_ref().context("missing recovery store")?;
+        let profile = store.profile().context("missing recovery policy")?;
+        anyhow::ensure!(follower.is_some(), "missing recovery listener store");
+        let bucket = store.bucket_client();
+        let disk = &profile.policy.nodes[&node].disk;
+        let (wire, _) = crate::fleet_admission::root(&bucket, &node).await?;
+        anyhow::ensure!(
+            wire.addr == advertise
+                && wire.lineage == *disk
+                && wire.profile.as_ref() == Some(&profile.digest)
+                && wire.expires_ms <= crate::ownership_store::now_ms(),
+            "recovery-only needs the expired original endpoint and lineage"
+        );
+        return recover_with_follower_listener(&internal_listener, app, async {
+            loop {
+                let (registry, _) =
+                    crate::fleet_admission::Registry::read(&bucket, &node, disk, &profile.digest)
+                        .await?;
+                anyhow::ensure!(
+                    registry
+                        .retirement
+                        .is_some_and(|r| r.generation == wire.generation),
+                    "frozen recovery generation changed"
+                );
+                if registry.incoming.is_empty() {
+                    return Ok(());
+                }
+                crate::asyncrt::sleep(std::time::Duration::from_secs(2)).await;
+            }
+        })
+        .await;
+    }
 
     // The in-fleet log tier, v0. The takeover interlock is installed in
     // every posture — a bucket-posture node can take over from a
@@ -5428,7 +5487,13 @@ async fn async_main(
                         continue;
                     }
                 };
-                if sample_tx.send(Message::SampleLoad(sample)).is_err() {
+                if sample_tx
+                    .send(Message::ObservedLoad(
+                        sample,
+                        crate::ownership_store::now_ms(),
+                    ))
+                    .is_err()
+                {
                     return;
                 }
             }
@@ -5542,13 +5607,13 @@ async fn async_main(
     // process clones, which is always safe.
     if let Some(ownership) = ready_ownership.clone() {
         let app = app.clone();
-        let node = node.clone();
         let replication = explorer_replication.clone();
         let sample_ms = fleet_sample_ms;
         crate::asyncrt::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_millis(sample_ms));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut settled_after_ms = 0;
+            let mut planner = cellar_logic::rebalance::Planner::default();
             loop {
                 tick.tick().await;
                 let now_ms = crate::ownership_store::now_ms();
@@ -5558,7 +5623,7 @@ async fn async_main(
                 // at this node's clock a view a few seconds old shows every
                 // lease dead at once: on the 2026-09-05 fleet that closed the
                 // gate and skipped balancing on a third of the ticks.
-                let (view_ms, peers) = match ownership.read_shared_capacity_peers(sample_ms).await {
+                let view = match ownership.read_balance_view(sample_ms).await {
                     Ok(view) => view,
                     Err(error) => {
                         // At info with the chain: a failed tick closes the
@@ -5566,12 +5631,14 @@ async fn async_main(
                         tracing::info!(event = "fleet_sample_failed", error = format!("{error:#}"));
                         // A missing or in-flight refresh cannot keep granting
                         // format permission from an earlier fleet membership.
-                        (now_ms, Vec::new())
+                        (now_ms, Vec::new(), Default::default())
                     }
                 };
+                let view_ms = view.0;
+                let peers = &view.1;
                 if let Some(replication) = &replication {
                     let format = cellar_logic::format::BUCKET_FORMAT;
-                    let open = cellar_logic::format::fleet_reads(&peers, view_ms, format);
+                    let open = cellar_logic::format::fleet_reads(peers, view_ms, format);
                     if replication.set_paged_fleet(open) != open {
                         tracing::info!(
                             event = "paged_gate",
@@ -5603,11 +5670,9 @@ async fn async_main(
                 if in_flight >= DEFAULT_REBALANCE_BATCH_CELLS {
                     continue;
                 }
-                let Some(cells) = cellar_logic::rebalance::surplus(
-                    &peers,
-                    &node,
-                    view_ms,
-                    ownership.lease_ttl_ms(),
+                let Some(cells) = ownership.balance(
+                    &mut planner,
+                    &view,
                     settled_after_ms,
                     DEFAULT_REBALANCE_BATCH_CELLS - in_flight,
                 ) else {
@@ -5616,7 +5681,7 @@ async fn async_main(
                 tracing::info!(
                     event = "rebalance_batch",
                     cells,
-                    "handing idle cells to peers below their ownership target"
+                    "handing idle cells to eligible peers"
                 );
                 if app.tx.send(Message::Rebalance { cells }).is_err() {
                     return;

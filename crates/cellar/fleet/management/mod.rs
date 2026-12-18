@@ -23,6 +23,9 @@ mod kv;
 pub use kv::{EditExpiration, EditIdentity, KvEdit, RevisionCondition};
 mod nodes;
 mod operations;
+mod retirement;
+pub(crate) use retirement::Retirement;
+pub use retirement::RetirementRequest;
 mod raft;
 pub(crate) use raft::ConfiguredPartition;
 mod raft_stop;
@@ -98,6 +101,7 @@ use std::time::Duration;
 pub struct FleetClient {
     bucket: Bucket,
     allow_public_peers: bool,
+    supervisor: Option<std::path::PathBuf>,
     raft: Option<RaftFleetControl>,
     declared: Option<std::sync::Arc<[crate::protocol::Manifest]>>,
 }
@@ -118,6 +122,7 @@ impl FleetClient {
         Self {
             bucket,
             allow_public_peers,
+            supervisor: None,
             raft: None,
             declared: None,
         }

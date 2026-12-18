@@ -3,6 +3,10 @@
 //! Historical row-cache hints must not outgrow the retained bundle inventory.
 use super::*;
 
+fn insert(index: &mut BundleIndex, key: String, rows: Vec<cellar_ltx::bundle::BundleRow>) {
+    index.insert(key, rows, WorkPool::new(1).reserve(1).unwrap());
+}
+
 fn row(epoch: u64) -> cellar_ltx::bundle::BundleRow {
     cellar_ltx::bundle::BundleRow {
         cell: "Counter:fixed".into(),
@@ -17,7 +21,7 @@ fn row(epoch: u64) -> cellar_ltx::bundle::BundleRow {
 fn epoch_churn_keeps_eviction_markers_bounded() {
     let mut index = BundleIndex::default();
     for epoch in 1..=20_000 {
-        index.insert(format!("bundle-{epoch}"), vec![row(epoch)]);
+        insert(&mut index, format!("bundle-{epoch}"), vec![row(epoch)]);
         if epoch > BUNDLE_ROW_INDEX_CAPACITY as u64 {
             index.remove(&[format!(
                 "bundle-{}",
@@ -39,7 +43,7 @@ fn epoch_churn_keeps_eviction_markers_bounded() {
 fn complete_bundle_gc_releases_eviction_markers() {
     let mut index = BundleIndex::default();
     for epoch in 1..=BUNDLE_ROW_INDEX_CAPACITY as u64 + 1 {
-        index.insert(format!("bundle-{epoch}"), vec![row(epoch)]);
+        insert(&mut index, format!("bundle-{epoch}"), vec![row(epoch)]);
     }
     assert_eq!(index.evicted.len(), 1);
     let keys = index.bundles.keys().cloned().collect::<Vec<_>>();
@@ -56,15 +60,15 @@ fn later_lower_row_cannot_understate_a_retained_eviction_cut() {
     let mut high = row(1);
     high.cell = "Counter:slow".into();
     high.txid = 100;
-    index.insert("slow-high".into(), vec![high.clone()]);
+    insert(&mut index, "slow-high".into(), vec![high.clone()]);
     for epoch in 1..=8192 {
-        index.insert(format!("busy-{epoch}"), vec![row(epoch)]);
+        insert(&mut index, format!("busy-{epoch}"), vec![row(epoch)]);
     }
     let mut low = high;
     low.txid = 50;
-    index.insert("slow-low".into(), vec![low]);
+    insert(&mut index, "slow-low".into(), vec![low]);
     for number in 0..BUNDLE_ROW_INDEX_CAPACITY {
-        index.insert(format!("flush-{number}"), vec![row(u64::MAX)]);
+        insert(&mut index, format!("flush-{number}"), vec![row(u64::MAX)]);
     }
     let view = index.cell_rows("Counter:slow", 1);
     assert!(view.located.is_empty());
@@ -82,10 +86,10 @@ fn gc_releases_distinct_epoch_membership_once_per_evicted_bundle() {
     let mut index = BundleIndex::default();
     let mut second = row(1);
     second.txid = 2;
-    index.insert("mixed".into(), vec![row(1), second, row(2)]);
-    index.insert("shared".into(), vec![row(1)]);
+    insert(&mut index, "mixed".into(), vec![row(1), second, row(2)]);
+    insert(&mut index, "shared".into(), vec![row(1)]);
     for number in 0..BUNDLE_ROW_INDEX_CAPACITY {
-        index.insert(format!("flush-{number}"), vec![row(u64::MAX)]);
+        insert(&mut index, format!("flush-{number}"), vec![row(u64::MAX)]);
     }
     let first_epoch = ("Counter:fixed".into(), 1);
     let second_epoch = ("Counter:fixed".into(), 2);
@@ -93,7 +97,7 @@ fn gc_releases_distinct_epoch_membership_once_per_evicted_bundle() {
     assert_eq!(index.evicted[&second_epoch].bundles, 1);
 
     // A bundle whose rows are still cached owns no eviction-cut reference.
-    index.insert("recent".into(), vec![row(1)]);
+    insert(&mut index, "recent".into(), vec![row(1)]);
     index.remove(&["recent".into()]);
     assert_eq!(index.evicted[&first_epoch].bundles, 2);
     index.remove(&["mixed".into()]);
@@ -190,9 +194,9 @@ async fn evicted_row_metadata_reloads_persisted_rows_and_rejects_corruption() ->
                 bucket.put(key, body.clone()).await?;
                 {
                     let mut index = manager.bundle_index.lock().unwrap();
-                    index.insert(key.into(), bundle::decode_rows(&body)?);
+                    insert(&mut index, key.into(), bundle::decode_rows(&body)?);
                     for epoch in 2..=BUNDLE_ROW_INDEX_CAPACITY as u64 + 1 {
-                        index.insert(format!("filler-{epoch}"), vec![row(epoch)]);
+                        insert(&mut index, format!("filler-{epoch}"), vec![row(epoch)]);
                     }
                     // Row metadata left the cache, but its retained bundle
                     // still owns the cutoff needed to find the persisted row.
@@ -223,6 +227,19 @@ async fn evicted_row_metadata_reloads_persisted_rows_and_rejects_corruption() ->
     domain.shutdown().await;
     checked??;
     Ok(())
+}
+
+#[test]
+fn historical_scan_skips_immediate_tick_without_shortening_backoff() {
+    let mut sweep = IdleSweep::default();
+    sweep.defer_history_scan(250);
+    assert!(!sweep.due(250));
+    assert!(!sweep.due(249 + LOG_MAINTENANCE_TICK_MS));
+    assert!(sweep.due(250 + LOG_MAINTENANCE_TICK_MS));
+    sweep.cycle_ended(1000, 120_000, 600_000);
+    sweep.defer_history_scan(2000);
+    assert!(!sweep.due(120_999));
+    assert!(sweep.due(121_000));
 }
 
 #[test]
@@ -488,6 +505,7 @@ async fn dead_leader_sweep_reuses_only_unchanged_logless_tombstones() -> anyhow:
         let node = "peer-test";
         let key = lease_key(node);
         let mut lease = crate::ownership_store::NodeLeaseWire {
+            profile: None,
             lineage: manager.lineage.clone(),
             node: node.into(),
             expires_ms: 0,
@@ -515,6 +533,7 @@ async fn dead_leader_sweep_reuses_only_unchanged_logless_tombstones() -> anyhow:
         // Reuse the key with a sealed record. A fresh read must drive
         // the sealed-session collector even though expiry is still zero.
         lease.log = Some(crate::ownership_store::NodeLogWire {
+            binding: None,
             state: "sealed".into(),
             epoch: 1,
             ensemble: Vec::new(),
@@ -533,6 +552,64 @@ async fn dead_leader_sweep_reuses_only_unchanged_logless_tombstones() -> anyhow:
         anyhow::ensure!(manager.bucket.get(&bundle).await?.is_none());
         anyhow::ensure!(manager.bucket.get(&key).await?.is_some());
 
+        Ok(())
+    })
+    .await
+}
+
+#[test]
+fn saturation_retains_index_charges_until_gc() {
+    let budget = WorkPool::new(512);
+    let mut index = BundleIndex::default();
+    index.insert("key".into(), vec![row(1)], budget.reserve(512).unwrap());
+    assert!(budget.reserve(1).is_none());
+    index.remove(&["missing".into()]);
+    assert!(budget.reserve(1).is_none());
+    index.remove(&["key".into()]);
+    assert_eq!(budget.sample()["bytes"], 0);
+    assert!(budget.reserve(512).is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cold_recovery_reuses_partial_windows_and_rejects_corrupt_hints() -> anyhow::Result<()> {
+    use recovery_progress::{CoveredCell, Progress};
+    with_throttled_log(async |manager, _| {
+        let mut beat = ClaimBeat::new();
+        let session = "s";
+        let mut first = Progress::load(manager, session, &mut beat).await?;
+        first
+            .completed(
+                &manager.bucket,
+                CoveredCell {
+                    cell: "a".into(),
+                    epoch: 1,
+                    through: 7,
+                },
+            )
+            .await;
+        first.flush(&manager.bucket).await;
+        drop(first);
+        let mut cold = Progress::load(manager, session, &mut beat).await?;
+        assert_eq!(cold.through("a", 1), Some(7));
+        assert_eq!(cold.through("a", 2), None);
+        cold.completed(
+            &manager.bucket,
+            CoveredCell {
+                cell: "a".into(),
+                epoch: 1,
+                through: 6,
+            },
+        )
+        .await;
+        cold.flush(&manager.bucket).await;
+        let keys = manager.bucket.list("log/s/recovered/").await?;
+        assert_eq!(keys.len(), 1);
+        manager
+            .bucket
+            .put(keys[0].location.as_ref(), b"corrupt".to_vec())
+            .await?;
+        let retry = Progress::load(manager, session, &mut beat).await?;
+        assert_eq!(retry.through("a", 1), None);
         Ok(())
     })
     .await

@@ -195,13 +195,19 @@ def request(url, method="GET", timeout=5):
 
 
 def create_bucket(endpoint, name, access, secret):
-    # SigV4 CreateBucket using only the Python standard library.
+    with store_request(endpoint, name, access, secret, "PUT") as response:
+        return response.status
+
+
+def store_request(endpoint, name, access, secret, method="GET", body=b""):
+    """Sign a fixture request for a bucket or simple object key without a query."""
+
     timestamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     date = timestamp[:8]
     host = endpoint.removeprefix("http://")
-    payload_hash = hashlib.sha256(b"").hexdigest()
+    payload_hash = hashlib.sha256(body).hexdigest()
     signed = "host;x-amz-content-sha256;x-amz-date"
-    canonical = f"PUT\n/{name}\n\nhost:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{timestamp}\n\n{signed}\n{payload_hash}"
+    canonical = f"{method}\n/{name}\n\nhost:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{timestamp}\n\n{signed}\n{payload_hash}"
     scope = f"{date}/us-east-1/s3/aws4_request"
     signing_input = f"AWS4-HMAC-SHA256\n{timestamp}\n{scope}\n{hashlib.sha256(canonical.encode()).hexdigest()}"
     key = ("AWS4" + secret).encode()
@@ -213,8 +219,8 @@ def create_bucket(endpoint, name, access, secret):
         "x-amz-date": timestamp,
         "Authorization": f"AWS4-HMAC-SHA256 Credential={access}/{scope}, SignedHeaders={signed}, Signature={signature}",
     }
-    with urllib.request.urlopen(urllib.request.Request(endpoint + "/" + name, data=b"", headers=headers, method="PUT"), timeout=30) as response:
-        return response.status
+    data = body if method == "PUT" else None
+    return urllib.request.urlopen(urllib.request.Request(endpoint + "/" + name, data=data, headers=headers, method=method), timeout=30)
 
 
 class Harness:

@@ -410,6 +410,10 @@ TUNING:
   CELLAR_FETCH_TIMEOUT_S           Outbound fetch timeout
   CELLAR_HANDLER_BUDGET_S          Handler response budget
   CELLAR_TOKIO_THREADS             Tokio runtime worker threads
+  CELLAR_FLEET_RECOVERY_ONLY       1 serves signed seal and tail on a frozen disk
+                                  with inbound reservations. Never takes a lease.
+  CELLAR_FLEET_POLICY              Immutable protected Fleet policy JSON. Requires
+                                  provisioned fleet-disk on every node.
   CELLAR_DURABILITY                `fleet` acks when every follower holds the
                                   write on disk, or when the bucket upload
                                   wins, and uploads behind either way; needs

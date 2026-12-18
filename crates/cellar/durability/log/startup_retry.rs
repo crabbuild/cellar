@@ -97,6 +97,7 @@ mod tests {
 
     fn record(generation: &str, expires_ms: u64) -> NodeLeaseWire {
         NodeLeaseWire {
+            profile: None,
             lineage: "11111111111111111111111111111111".into(),
             node: "witness".into(),
             addr: "127.0.0.1:1234".into(),

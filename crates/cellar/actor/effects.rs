@@ -6,7 +6,7 @@
 //! Effect dispatch keeps ordinary work off the core's lease timer thread.
 
 use super::{CompletedEffect, EffectFuture, Ownership, TimerArm, TimerSlots};
-use crate::ownership_store::now_ms;
+use crate::ownership_store::{now_ms, LeaseWritePhase};
 use cellar_logic::{CasGuard, Event, Failure, LeaseCasOutcome, NodeLeaseRecord, OpId, Timer};
 use futures_util::stream::FuturesUnordered;
 use std::future::Future;
@@ -85,11 +85,23 @@ impl StepOutput {
         let ownership = ownership.clone();
         let future: EffectFuture = match request {
             LeaseRequest::ReadSelf { op, node } => Box::pin(async move {
+                let started = crate::asyncrt::mono_ms();
                 let result = ownership.read_self_node_lease(&node).await;
+                let completed = crate::asyncrt::mono_ms();
+                let elapsed_ms = completed.saturating_sub(started);
+                if elapsed_ms >= 250 || result.is_err() {
+                    tracing::warn!(
+                        event = "node_lease_self_read",
+                        %node,
+                        elapsed_ms,
+                        failed = result.is_err(),
+                        "slow or failed node lease read"
+                    );
+                }
                 CompletedEffect::plain(Event::SelfNodeLeaseRead {
                     op,
                     now_ms: now_ms(),
-                    now_mono_ms: crate::asyncrt::mono_ms(),
+                    now_mono_ms: completed,
                     result,
                 })
             }),
@@ -124,14 +136,15 @@ impl StepOutput {
                 // brownout fenced 9 nodes whose sole hung attempt was
                 // still inside the transport's 15 s timeout when the
                 // 10 s TTL expired. Bound the attempt to half the
-                // remaining authority (capped) and map timeout
-                // to Ambiguous — the same conservative outcome a lost
-                // response already produces, so safety is unchanged.
+                // remaining authority (capped). Before submission a stalled
+                // read leaves the prior record untouched. From submission
+                // onward a timeout requires the usual ambiguity readback.
                 // The stamp survives a timed-out attempt: the backend
                 // writes it through the out-parameter synchronously at
                 // serialization, before the transport await, so even a
                 // dropped future has reported what the possibly-landed
                 // body carried.
+                let mut phase = LeaseWritePhase::Preparing;
                 let mut stamped_log_state = None;
                 let mut attempt_bound_ms = None;
                 let mut wait_elapsed_ms = None;
@@ -152,19 +165,24 @@ impl StepOutput {
                         let wait_started = crate::asyncrt::mono_ms();
                         let waited = crate::asyncrt::timeout(
                             bound,
-                            ownership.cas_node_lease(guard, record, &mut stamped_log_state),
+                            ownership.cas_node_lease(
+                                guard,
+                                record,
+                                &mut stamped_log_state,
+                                &mut phase,
+                            ),
                         )
                         .await;
                         wait_elapsed_ms =
                             Some(crate::asyncrt::mono_ms().saturating_sub(wait_started));
                         match waited {
                             Ok(result) => result,
-                            Err(_) => Err(Failure::Ambiguous),
+                            Err(_) => Err(phase.timeout_failure()),
                         }
                     }
                     None => {
                         ownership
-                            .cas_node_lease(guard, record, &mut stamped_log_state)
+                            .cas_node_lease(guard, record, &mut stamped_log_state, &mut phase)
                             .await
                     }
                 };
@@ -199,6 +217,7 @@ impl StepOutput {
                         %node,
                         attempt,
                         outcome,
+                        phase = ?phase,
                         observed_wall_ms,
                         completed_mono_ms,
                         elapsed_ms,
@@ -215,6 +234,7 @@ impl StepOutput {
                         %node,
                         attempt,
                         outcome,
+                        phase = ?phase,
                         observed_wall_ms,
                         completed_mono_ms,
                         elapsed_ms,
