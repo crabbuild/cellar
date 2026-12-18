@@ -669,7 +669,7 @@ fn a_slow_renewal_reserves_time_for_the_next_submitted_write_and_readback() {
     candidate.etag = "read-back".into();
     let effects = observed(&mut state, read_op(&effects), candidate, landed, landed);
     assert!(state.node_authoritative());
-    assert_eq!(scheduled_renewal(&effects).1, at + 200);
+    assert_eq!(scheduled_renewal(&effects).1, at + 166);
     assert!(effects.iter().any(|effect| matches!(
         effect,
         Effect::ScheduleTimer {
@@ -716,7 +716,61 @@ fn stalled_registry_consumes_retry_backoff_without_extending_the_prior_guard() {
         },
     );
     assert!(state.node_authoritative());
-    assert_eq!(scheduled_renewal(&effects).1, at + 200);
+    assert_eq!(scheduled_renewal(&effects).1, at + 166);
+    state.validate().unwrap();
+}
+
+#[test]
+fn a_fast_publication_does_not_erase_recent_store_latency() {
+    let (mut state, mut timer, _) = held_lease();
+    let mut at = 10_333;
+    // Slow store, fast write, then a 72.4% TTL tail. On the old
+    // last-sample cadence that tail would cross the second expiry.
+    for (index, delay) in [158, 39, 724].into_iter().enumerate() {
+        let (op, _) = write(&fire_renewal(&mut state, timer, at));
+        let effects = on_event(
+            &mut state,
+            Event::NodeLeaseCasCompleted {
+                op,
+                now_ms: at + delay,
+                now_mono_ms: at + delay,
+                result: Ok(LeaseCasOutcome::Applied {
+                    etag: index.to_string(),
+                }),
+                stamped_log_state: None,
+            },
+        );
+        assert!(state.node_authoritative());
+        let next = scheduled_renewal(&effects);
+        assert_eq!(next.1, at + 166);
+        timer = next.0;
+        at = next.1.max(at + delay);
+    }
+    // Maintain continuity with fast proofs until the slow sample ages out.
+    let recovered_at = at + 3_000;
+    loop {
+        let (op, _) = write(&fire_renewal(&mut state, timer, at));
+        let effects = on_event(
+            &mut state,
+            Event::NodeLeaseCasCompleted {
+                op,
+                now_ms: at,
+                now_mono_ms: at,
+                result: Ok(LeaseCasOutcome::Applied {
+                    etag: at.to_string(),
+                }),
+                stamped_log_state: None,
+            },
+        );
+        let next = scheduled_renewal(&effects);
+        if at >= recovered_at {
+            assert_eq!(next.1, at + 333);
+            break;
+        }
+        assert_eq!(next.1, at + 166);
+        timer = next.0;
+        at = next.1;
+    }
     state.validate().unwrap();
 }
 

@@ -604,6 +604,8 @@ struct HeldNodeLease {
     record: NodeLeaseRecord,
     last_ok_mono_ms: u64,
     last_attempt_mono_ms: u64,
+    /// Scheduling only. Never used to establish or extend authority.
+    slow_until_mono_ms: u64,
     timer_generation: u64,
     ambiguous: AmbiguousNodeLeases,
 }
@@ -2819,55 +2821,54 @@ impl State {
                 }
             }
         }
-        let resume_local = pending.resume_local;
-        // The first hold of a process that is not resuming a clean reload
-        // starts the inventory confirmation; a renewal never does.
-        let confirm_local = pending.prior.is_none() && !resume_local;
-        self.hold_node_lease(
-            pending.spec,
-            record,
-            pending.anchor_mono_ms,
-            resume_local,
-            confirm_local,
-            effects,
-        );
+        self.hold_node_lease(pending, record, effects);
     }
 
-    /// Install a held lease. `anchor_mono_ms` is the monotonic instant the
-    /// record's `expires_ms` was computed from -- NOT the instant the write
-    /// completed. See [`PendingNodeLease::anchor_mono_ms`].
+    /// The monotonic anchor is when the expiry was sampled, never when
+    /// the write or its readback completed.
     fn hold_node_lease(
         &mut self,
-        spec: NodeLeaseSpec,
+        pending: PendingNodeLease,
         record: NodeLeaseRecord,
-        anchor_mono_ms: u64,
-        resume_local: bool,
-        confirm_local: bool,
         effects: &mut Vec<Effect>,
     ) {
+        let PendingNodeLease {
+            spec,
+            prior,
+            anchor_mono_ms,
+            resume_local,
+            ..
+        } = pending;
+        let confirm_local = prior.is_none() && !resume_local;
         let generation = self.next_timer_generation;
         self.next_timer_generation = self
             .next_timer_generation
             .checked_add(1)
             .expect("timer generation exhausted");
-        // Aim to finish the next renewal by the ordinary one-third mark
-        // if the last round trip repeats. Include readback and time lost
-        // to either clock. Limit periodic writes to five per TTL even if
-        // a slow store would otherwise keep us continuously renewing.
-        // The published expiry and the monotonic fence never move here.
-        let remaining = record.expires_ms.saturating_sub(self.now_ms).min(
-            spec.ttl_ms
-                .saturating_sub(self.now_mono_ms.saturating_sub(anchor_mono_ms)),
-        );
-        let spent = spec.ttl_ms.saturating_sub(remaining);
+        // A fast PUT immediately after a stall does not establish that
+        // storage has recovered. After spending over 10% of the lease
+        // proving it, use half the usual cadence for three TTLs. Age
+        // this history by time, not by the number of publication nudges.
+        // This bounds periodic traffic at twice the usual rate. It never
+        // moves either expiry or grants credit to an unresolved attempt.
+        let ttl = spec.ttl_ms;
+        let remaining = record
+            .expires_ms
+            .saturating_sub(self.now_ms)
+            .min(ttl.saturating_sub(self.now_mono_ms.saturating_sub(anchor_mono_ms)));
+        let spent = ttl.saturating_sub(remaining);
+        let slow_until_mono_ms = if spent > ttl / 10 {
+            self.now_mono_ms.saturating_add(ttl.saturating_mul(3))
+        } else {
+            prior.map_or(0, |held| held.slow_until_mono_ms)
+        };
         let renew_after = if std::mem::take(&mut self.nudge_pending) {
             // A publication that arrived mid-write still needs its own CAS.
             1
+        } else if self.now_mono_ms < slow_until_mono_ms {
+            (ttl / 6).max(1)
         } else {
-            (spec.ttl_ms / 3)
-                .saturating_sub(spent)
-                .max(spec.ttl_ms / 5)
-                .max(1)
+            (ttl / 3).saturating_sub(spent).max(1)
         };
         effects.push(Effect::ScheduleTimer {
             timer: Timer::NodeLeaseRenew { generation },
@@ -2886,6 +2887,7 @@ impl State {
             record,
             last_ok_mono_ms: anchor_mono_ms,
             last_attempt_mono_ms: anchor_mono_ms,
+            slow_until_mono_ms,
             timer_generation: generation,
             ambiguous: AmbiguousNodeLeases::default(),
         });
