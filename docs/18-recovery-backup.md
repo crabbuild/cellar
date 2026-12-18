@@ -36,6 +36,16 @@ These checks cannot detect missing ownership when the only remaining evidence
 is in a follower log. They also cannot make an external deletion atomic with
 the claim.
 
+During eviction or handoff, the node can release an owner record with one
+conditional PUT using the version token returned by its successful claim.
+The token belongs to that bucket, node lineage, cell and epoch. The store
+must reject a conditional update if the record changed or disappeared.
+If the token is unavailable or the store rejects it, Cellar reads the record
+and checks the node, lineage and epoch before attempting a conditional
+release. An ambiguous write stops the attempt. The next release reads the
+record again. These in-memory tokens never authorize a write acknowledgment,
+a fresh claim or a takeover.
+
 Background cleanup for older log generations backs off to ten minutes when
 a complete sweep finds nothing safe to reclaim. A two-second pass reserves
 the final half second for deleting objects already proven safe, even if a
