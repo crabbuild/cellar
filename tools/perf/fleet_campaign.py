@@ -4,20 +4,84 @@
 """Three-process Fleet recovery controls. Only creates isolated, local RustFS labs."""
 
 import argparse
+from collections import Counter, defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
+import http.client
 import json
 from pathlib import Path
 import platform
 import secrets
 import subprocess
+import threading
 import time
 
 from faults import Ledger, LostResponse, validate_snapshot
 from fleet_cost import Meter
-from fleet_witness import Lab, request, require, save, sha, wait
+from fleet_witness import Lab, StoreProxy, request, require, save, sha, wait
 from run import shutdown_proof, validate_shutdown
 
 NODES = ("node1", "node2", "node3")
+
+
+class StoreTiming:
+    """Bounded store-side observations. Never retain keys or signed request data."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.totals = defaultdict(Counter)
+        self.slow = deque(maxlen=256)
+
+    def record(self, method, key, status, elapsed_ms):
+        family = ("lease" if key.startswith("nodes/") else
+                  "registry" if key.startswith("fleet/incoming/") else "other")
+        with self.lock:
+            stats = self.totals[family + "_" + method]
+            stats["count"] += 1
+            stats["max_ms"] = max(stats["max_ms"], elapsed_ms)
+            if not status:
+                stats["transport_errors"] += 1
+            if elapsed_ms >= 250:
+                stats["slow"] += 1
+                self.slow.append(dict(completed_ms=time.time_ns() // 1_000_000, family=family,
+                                      method=method, status=status, elapsed_ms=elapsed_ms))
+
+    def snapshot(self):
+        with self.lock:
+            return dict(totals={k: dict(v) for k, v in self.totals.items()}, slow=list(self.slow))
+
+
+class CampaignProxy(StoreProxy):
+    """One worker and one upstream connection per client connection, without replay."""
+    protocol_version = "HTTP/1.1"
+
+    def setup(self):
+        super().setup()
+        self.upstream = http.client.HTTPConnection(self.server.backend, timeout=15)
+
+    def handle_one_request(self):
+        self.raw_requestline = None
+        try:
+            super().handle_one_request()
+        except ConnectionResetError:
+            # A killed owner resets idle pooled sockets while we wait for
+            # the next request line. Propagate any in-request error.
+            if self.raw_requestline is not None:
+                raise
+            self.close_connection = True
+
+    def exchange(self, key, data):
+        started = time.monotonic_ns()
+        status = None
+        try:
+            result, body = self.send_upstream(self.upstream, data)
+            status = result.status
+            return result, body
+        finally:
+            elapsed = (time.monotonic_ns() - started) // 1_000_000
+            self.server.timing.record(self.command, key, status, elapsed)
+
+    def finish(self):
+        self.upstream.close()
+        super().finish()
 
 
 def policy_for_lab():
@@ -150,7 +214,10 @@ def main():
     binary = args.binary.resolve()
     root = args.root.resolve()
     policy = policy_for_lab() if args.mode == "protected" else None
-    lab = Lab(root, binary, "fleet" if policy else args.mode, args.transport)
+    lab = Lab(root, binary, "fleet" if policy else args.mode, args.transport, handler=CampaignProxy)
+    # Scale runs need aggregate costs and tails, not a copy of every request.
+    lab.proxy.events = None
+    lab.proxy.timing = StoreTiming()
     manifest = dict(revision=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
                     mode=args.mode, transport=args.transport, cells=args.cells, policy=policy,
                     binary=sha(binary), driver=sha(Path(__file__)), platform=platform.platform(),
@@ -160,6 +227,7 @@ def main():
         result = exercise(lab, args.cells, policy)
     finally:
         lab.close()
+        save(root / "store-timing.json", lab.proxy.timing.snapshot())
     require(sha(binary) == manifest["binary"], "binary changed during exercise")
     save(root / "result.json", result)
     print(json.dumps(result))

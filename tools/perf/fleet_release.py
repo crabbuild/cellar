@@ -62,8 +62,28 @@ def plan(spec):
         limits = spec["objectives"][scenario]
         require(all(number(limits[key]) for key in (*LIMITS, "min_ops_s")), "invalid objectives")
         require(limits["fallback_fraction"] <= 1, "invalid fallback fraction")
-    require(spec["policy"]["minimum_followers"] == spec["policy"]["target_followers"] == 2
-            and spec["policy"]["distinct_zones"] is True, "unsafe witness policy")
+    policy = spec["policy"]
+    require(policy["minimum_followers"] == policy["target_followers"] == 2
+            and policy["distinct_zones"] is True, "unsafe witness policy")
+    # A placement label must resolve to a provisioned host and one unique
+    # disk. Validate the same bounds as FleetDurabilityPolicy before launch.
+    for key, maximum in (("revision", 2**64 - 1), ("max_rows", 1_000_000), ("max_bytes", 2**63 - 1),
+                         ("max_age_ms", 86_400_000), ("observation_ms", 86_400_000)):
+        require(type(policy.get(key)) is int and 0 < policy[key] <= maximum, f"invalid policy {key}")
+    nodes = policy.get("nodes")
+    require(isinstance(nodes, dict) and len(nodes) == len(hosts), "incomplete node map")
+    zones = {h["id"]: h["zone"] for h in hosts}
+    disks, placed = set(), set()
+    for node, facts in nodes.items():
+        require(all(isinstance(s, str) and re.fullmatch(r"[a-zA-Z0-9_.-]{1,255}", s)
+                    for s in (node, facts.get("host"), facts.get("region"), facts.get("zone"))),
+                "invalid topology label")
+        host, disk = facts["host"], facts.get("disk")
+        require(host not in placed and zones.get(host) == facts["zone"], "host or zone mismatch")
+        require(isinstance(disk, str) and re.fullmatch("[0-9a-f]{32}", disk) and disk not in disks,
+                "invalid or duplicate disk")
+        placed.add(host)
+        disks.add(disk)
     attempts = []
     for transport in ("http", "stream"):
         for scenario in CUTS:
@@ -87,7 +107,7 @@ def check_placement(spec, case, report):
     require([len(step["active"]) for step in report["placement"]] == expected, "missing placement stage")
     for size, step in zip(expected, report["placement"]):
         active = set(step["active"])
-        require(len(active) == size and active <= zones.keys(), "unexpected active inventory")
+        require(active == {h["id"] for h in spec["hosts"][:size]}, "unexpected active inventory")
         if size == 6:
             require(sorted(Counter(zones[n] for n in active).values()) == [2, 2, 2], "zone imbalance")
         require({row["owner"] for row in step["assignments"]} == active, "missing mixed roles")
@@ -112,20 +132,29 @@ def check_ledger(rows, blocked):
         require(operations, "empty cell history")
         for op in operations:
             key = row["cell"], op["operation_id"]
-            require(key not in identities and key[1] and op["attempts"] == 1, "duplicate or replayed input")
+            require(key not in identities and key[1] and type(op["attempts"]) is int and op["attempts"] == 1,
+                    "duplicate or replayed input")
             identities.add(key)
             require(hashlib.sha256(op["payload"].encode()).hexdigest() == op["sha256"], "input digest")
             for receipt in (op["ack"], op["upstream_ack"]):
                 if receipt is not None:
                     require(receipt["sha256"] == op["sha256"] and type(receipt["ordinal"]) is int
                             and receipt["ordinal"] > 0, "invalid original receipt")
+            require(not op["ack"] or not op["upstream_ack"] or op["ack"] == op["upstream_ack"],
+                    "contradictory original receipts")
             successes += int(bool(op["ack"] or op["upstream_ack"]))
         if blocked:
-            require(row["before"] is None and row["replayed"] is False, "admitted destroyed history")
+            require(row["before"] is None and row["replayed"] is False and row.get("reconciled") is None,
+                    "admitted destroyed history")
         else:
             require(row["audit_before_replay"] is True, "missing pre-replay evidence")
             validate_snapshot(operations, row["before"])
             validate_snapshot(operations, row["reconciled"], final=True)
+            # A client timeout can leave an original receipt whose only
+            # witness is the pre-replay read. Replays must preserve it too.
+            for key, receipt in row["before"]["receipts"].items():
+                require(row["reconciled"]["receipts"][key] == receipt,
+                        "pre-replay receipt changed during reconciliation")
     require(successes > 0, "no original successes")
     return successes
 
@@ -139,8 +168,10 @@ def check(spec, attempt, folder, elapsed):
     check_placement(spec, case, report)
     require(all(report["faults"].get(name) is True for name in CUTS[case]), "missing injection evidence")
     require(all(type(report[k]) is int and report[k] == 0 for k in VIOLATIONS), "safety violation")
+    measured = report.get("measured_seconds")
+    require(number(measured) and 0 < measured <= elapsed, "invalid measurement interval")
     if case == "soak":
-        require(elapsed >= spec["soak_seconds"] and report["measured_seconds"] >= spec["soak_seconds"],
+        require(measured >= spec["soak_seconds"],
                 "incomplete soak")
     for name in ("ledger", "samples", "faults", "shutdown"):
         path = folder / (name + ".json")
@@ -158,12 +189,35 @@ def check(spec, attempt, folder, elapsed):
                         for key in ("rss_bytes", "disk_bytes", "fds", "workers")),
                 "invalid or understated resource samples")
     successes = check_ledger(json.loads((folder / "ledger.json").read_text()), case == "withheld")
-    require(report["successes"] == successes, "wrong receipt denominator")
+    require(type(report["successes"]) is int and report["successes"] == successes,
+            "wrong receipt denominator")
     metrics = report["metrics"]
     limits = spec["objectives"][case]
+    require(number(metrics["ops_s"]) and math.isclose(metrics["ops_s"], successes / measured),
+            "throughput differs from original receipts")
     require(all(number(metrics[k]) and metrics[k] <= limits[k] for k in LIMITS)
-            and number(metrics["ops_s"]) and metrics["ops_s"] >= limits["min_ops_s"],
+            and metrics["ops_s"] >= limits["min_ops_s"],
             "deployment objective missed")
+
+
+def audit(spec, root, digest):
+    """Replay every gate against the original inputs and independently retained index."""
+    schedule = plan(spec)
+    index = root / "sha256.json"
+    require(not index.is_symlink() and sha(index) == digest, "unrecognized evidence index")
+    require(not any(p.is_symlink() for p in root.rglob("*")), "linked evidence")
+    require(json.loads(index.read_text()) == checksum_tree(root), "changed distributed evidence")
+    require(json.loads((root / "manifest.json").read_text()) == spec
+            and json.loads((root / "schedule.json").read_text()) == schedule, "campaign identity mismatch")
+    for index, attempt in enumerate(schedule):
+        folder = root / f"{index:03}"
+        request = json.loads((folder / "input.json").read_text())
+        verified = json.loads((folder / "verified.json").read_text())
+        require(request == dict(spec=spec, attempt=attempt)
+                and verified["report"] == sha(folder / "report.json")
+                and number(verified["seconds"]), "changed attempt")
+        check(spec, attempt, folder, verified["seconds"])
+    return len(schedule)
 
 
 def run(spec, adapter, root):
@@ -194,7 +248,9 @@ def run(spec, adapter, root):
         check(spec, attempt, folder, elapsed)
         save(folder / "verified.json", dict(seconds=elapsed, report=sha(folder / "report.json")))
     save(root / "sha256.json", checksum_tree(root))
-    print("Distributed evidence collected. Review required before canary admission.")
+    digest = sha(root / "sha256.json")
+    count = audit(spec, root, digest)
+    print(f"{count} attempts verified. Retain index SHA-256 {digest} separately. Review required.")
 
 
 if __name__ == "__main__":
@@ -202,9 +258,16 @@ if __name__ == "__main__":
     parser.add_argument("manifest", type=Path)
     parser.add_argument("--adapter", type=Path)
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--audit", type=Path)
+    parser.add_argument("--index-sha256")
     args = parser.parse_args()
     spec = json.loads(args.manifest.read_text())
-    if args.adapter is None and args.output is None:
+    if args.audit or args.index_sha256 is not None:
+        if not args.audit or not args.index_sha256 or args.adapter or args.output:
+            parser.error("offline audit requires only --audit and --index-sha256")
+        count = audit(spec, args.audit.resolve(), args.index_sha256)
+        print(f"{count} attempts rechecked offline. Review required.")
+    elif args.adapter is None and args.output is None:
         print(json.dumps(plan(spec), indent=2))
     elif args.adapter and args.output:
         os.umask(0o077)

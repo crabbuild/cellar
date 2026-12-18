@@ -5,11 +5,25 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from fleet_campaign import check_owner
+from fleet_campaign import StoreTiming, check_owner
 from fleet_matrix import audit, checksum_tree, scenarios
 
 
 class CampaignTests(unittest.TestCase):
+    def test_store_timing_is_bounded_and_never_retains_resource_names(self):
+        timing = StoreTiming()
+        for _ in range(300):
+            timing.record("GET", "fleet/incoming/private", 200, 500)
+        timing.record("GET", "nodes/private", 200, 2)
+        timing.record("PUT", "nodes/private", None, 3500)
+        sample = timing.snapshot()
+        self.assertEqual(sample["totals"]["registry_GET"], dict(count=300, slow=300, max_ms=500))
+        self.assertEqual(sample["totals"]["lease_PUT"]["transport_errors"], 1)
+        self.assertEqual(sample["totals"]["lease_GET"]["max_ms"], 2)
+        self.assertEqual(len(sample["slow"]), 256)
+        self.assertIsNone(sample["slow"][-1]["status"])
+        self.assertNotIn("private", json.dumps(sample))
+
     def test_epoch_and_owner_must_be_consistent_across_ingresses(self):
         seen = {}
         for node, epoch in (("node1", 1), ("node1", 1), ("node3", 2)):
@@ -20,11 +34,13 @@ class CampaignTests(unittest.TestCase):
 
     def test_groups_are_disjoint_and_cover_both_transports(self):
         cases = {}
-        for group in ("regression", "controls", "scale", "faults"):
+        for group in ("regression", "controls", "scale", "faults", "canary", "renewal"):
             for name, driver, args in scenarios(group):
                 self.assertNotIn(name, cases)
                 cases[name] = (driver, args)
         for transport in ("stream", "http"):
+            self.assertEqual(cases["renewal-" + transport], ("lease", ["--transport", transport]))
+            self.assertEqual(cases["canary-" + transport], ("canary", ["--transport", transport]))
             self.assertIn("10000", cases["scale-" + transport][1])
             self.assertIn("--reset-cycles", cases["reset-" + transport][1])
             for mode in ("fleet", "protected", "bucket"):

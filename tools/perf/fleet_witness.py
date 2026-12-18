@@ -70,6 +70,18 @@ def replica(key):
 class StoreProxy(http.server.BaseHTTPRequestHandler):
     """Forward signed requests unmodified, except for selected data uploads."""
 
+    def exchange(self, key, data):
+        conn = http.client.HTTPConnection(self.server.backend, timeout=15)
+        try:
+            return self.send_upstream(conn, data)
+        finally:
+            conn.close()
+
+    def send_upstream(self, conn, data):
+        conn.request(self.command, self.path, data, dict(self.headers))
+        result = conn.getresponse()
+        return result, result.read()
+
     def forward(self):
         path = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path)
         key = path.lstrip("/").partition("/")[2]
@@ -111,13 +123,8 @@ class StoreProxy(http.server.BaseHTTPRequestHandler):
         if deny:
             status, headers, body = 403, [], b""
         else:
-            conn = http.client.HTTPConnection(self.server.backend, timeout=15)
-            try:
-                conn.request(self.command, self.path, data, dict(self.headers))
-                result = conn.getresponse()
-                status, headers, body = result.status, result.getheaders(), result.read()
-            finally:
-                conn.close()
+            result, body = self.exchange(key, data)
+            status, headers = result.status, result.getheaders()
         if self.server.reject_after_upload and self.command == "PUT" and "/ltx/" in key and status == 200:
             self.server.reject_after_upload = False
             self.server.reject_owner = True
@@ -170,7 +177,8 @@ class StoreProxy(http.server.BaseHTTPRequestHandler):
             self.server.stale_reads += 1
         if self.server.meter is not None:
             self.server.meter(self.command, self.path, key, status, len(data), len(body))
-        self.server.events.append(dict(method=self.command, key=key, denied=deny, status=status))
+        if self.server.events is not None:
+            self.server.events.append(dict(method=self.command, key=key, denied=deny, status=status))
         self.send_response_only(status)
         for name, value in headers:
             if name.lower() not in ("connection", "transfer-encoding", "content-length"):
@@ -191,7 +199,7 @@ class StoreProxy(http.server.BaseHTTPRequestHandler):
 
 
 class Lab:
-    def __init__(self, root, binary, mode, transport):
+    def __init__(self, root, binary, mode, transport, *, handler=StoreProxy):
         self.transport = transport
         root.mkdir()
         self.root, self.binary, self.mode = root, binary, mode
@@ -202,7 +210,7 @@ class Lab:
         self.peer = base64.b64encode(secrets.token_bytes(32)).decode()
         self.backend = address()
         self.endpoint = "http://" + self.backend
-        self.proxy = http.server.ThreadingHTTPServer(("127.0.0.1", 0), StoreProxy)
+        self.proxy = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
         # Join in-flight proxy requests before shutting down the backing
         # store, including requests abandoned by a killed process.
         self.proxy.daemon_threads = False

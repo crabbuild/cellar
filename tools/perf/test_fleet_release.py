@@ -7,7 +7,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from fleet_release import CUTS, LIMITS, VIOLATIONS, check, plan, sha
+from fleet_release import CUTS, LIMITS, VIOLATIONS, audit, check, check_ledger, plan, sha
 
 
 def manifest():
@@ -15,7 +15,10 @@ def manifest():
                 storage="object", prices="price-sheet", platform="linux", network="lab", seed="one",
                 hosts=[dict(id=str(i), zone=str(i % 3)) for i in range(10)],
                 adapter="a"*64, deadline_ms=10000, soak_seconds=86400,
-                policy=dict(minimum_followers=2, target_followers=2, distinct_zones=True),
+                policy=dict(revision=1, minimum_followers=2, target_followers=2, distinct_zones=True,
+                            observation_ms=10000, max_age_ms=30000, max_bytes=1 << 20, max_rows=1000,
+                            nodes={f"node{i}": dict(host=str(i), zone=str(i % 3), region="lab",
+                                                   disk=f"{i+1:032x}") for i in range(10)}),
                 candidate=dict(revision="c"*40, artifact="c"*64, lock="1"*64, build="candidate"),
                 reference=dict(revision="b"*40, artifact="b"*64, lock="2"*64, build="reference"),
                 objectives={case: dict.fromkeys((*LIMITS, "min_ops_s"), 1) for case in CUTS})
@@ -35,6 +38,10 @@ class ReleaseTests(unittest.TestCase):
                        lambda s: s["hosts"][0].update(zone="1"),
                        lambda s: s["hosts"][8].update(id="1"),
                        lambda s: s["policy"].update(minimum_followers=1),
+                       lambda s: s["policy"].update(max_bytes=0),
+                       lambda s: s["policy"]["nodes"]["node3"].update(host="0"),
+                       lambda s: s["policy"]["nodes"]["node1"].update(zone="2"),
+                       lambda s: s["policy"]["nodes"]["node3"].update(disk=f"{1:032x}"),
                        lambda s: s.update(disposable=False),
                        lambda s: s["objectives"]["zone"].update(p99_ms=float("nan"))):
             spec = manifest()
@@ -63,7 +70,7 @@ class ReleaseTests(unittest.TestCase):
             for name, data in files.items():
                 (root / (name + ".json")).write_text(json.dumps(data))
             report = dict(attempt=attempt, seed="one", build=spec["reference"], policy=spec["policy"],
-                          deadline_ms=10000, successes=1, faults=dict.fromkeys(CUTS["zone"], True),
+                          deadline_ms=10000, measured_seconds=1, successes=1, faults=dict.fromkeys(CUTS["zone"], True),
                           placement=[dict(active=active, assignments=assignments)], metrics=metrics,
                           files={n: sha(root / (n+".json")) for n in files}, **dict.fromkeys(VIOLATIONS, 0))
 
@@ -73,6 +80,7 @@ class ReleaseTests(unittest.TestCase):
 
             verify(report)
             for changes in (dict(deadline_ms=10001), dict(faults={}), dict(stale_outputs=1),
+                            dict(measured_seconds=31), dict(metrics=dict(metrics, ops_s=2)),
                             dict(metrics=dict(metrics, rss_bytes=0)), dict(successes=0)):
                 with self.assertRaises(RuntimeError):
                     verify(dict(report, **changes))
@@ -84,6 +92,56 @@ class ReleaseTests(unittest.TestCase):
             report["files"]["ledger"] = sha(root / "ledger.json")
             with self.assertRaisesRegex(RuntimeError, "lost acknowledged"):
                 verify(report)
+
+    def test_reconciliation_preserves_even_unacknowledged_observed_receipts(self):
+        digest = hashlib.sha256(b"value").hexdigest()
+        receipts = {k: dict(ordinal=i, sha256=digest) for i, k in enumerate("abc", 1)}
+        ops = [dict(operation_id=k, payload="value", sha256=digest, attempts=1,
+                    ack=receipts[k] if k == "a" else None, upstream_ack=None) for k in receipts]
+        snapshot = dict(writes=3, receipts=receipts)
+        row = dict(cell="one", issued=ops, before=snapshot, reconciled=deepcopy(snapshot),
+                   audit_before_replay=True)
+        self.assertEqual(check_ledger([row], False), 1)
+        replay = row["reconciled"]["receipts"]
+        replay["b"], replay["c"] = replay["c"], replay["b"]
+        with self.assertRaisesRegex(RuntimeError, "pre-replay receipt"):
+            check_ledger([row], False)
+        with self.assertRaisesRegex(RuntimeError, "admitted destroyed"):
+            check_ledger([dict(row, before=None, replayed=False)], True)
+
+    def test_offline_gate_rechecks_the_pinned_campaign_in_schedule_order(self):
+        from unittest.mock import patch
+        from fleet_matrix import checksum_tree
+        spec = manifest()
+        attempts = plan(spec)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "manifest.json").write_text(json.dumps(spec))
+            (root / "schedule.json").write_text(json.dumps(attempts))
+            for index, attempt in enumerate(attempts):
+                folder = root / f"{index:03}"
+                folder.mkdir()
+                (folder / "input.json").write_text(json.dumps(dict(spec=spec, attempt=attempt)))
+                (folder / "report.json").write_text("{}")
+                verified = dict(seconds=index + 1, report=sha(folder / "report.json"))
+                (folder / "verified.json").write_text(json.dumps(verified))
+            index_file = root / "sha256.json"
+            index_file.write_text(json.dumps(checksum_tree(root)))
+            pinned = sha(index_file)
+            with patch("fleet_release.check") as verify:
+                self.assertEqual(audit(spec, root, pinned), len(attempts))
+                self.assertEqual([call.args[1] for call in verify.call_args_list], attempts)
+                self.assertEqual([call.args[3] for call in verify.call_args_list], list(range(1, 63)))
+            with self.assertRaisesRegex(RuntimeError, "identity mismatch"):
+                audit(dict(spec, seed="two"), root, pinned)
+            (root / "000/report.json").write_text("changed")
+            with self.assertRaisesRegex(RuntimeError, "changed distributed"):
+                audit(spec, root, pinned)
+            index_file.write_text(json.dumps(checksum_tree(root)))
+            with self.assertRaisesRegex(RuntimeError, "unrecognized"):
+                audit(spec, root, pinned)
+            with self.assertRaisesRegex(RuntimeError, "changed attempt"):
+                audit(spec, root, sha(index_file))
 
     def test_failed_adapter_preserves_once_and_never_starts_next_attempt(self):
         import subprocess
