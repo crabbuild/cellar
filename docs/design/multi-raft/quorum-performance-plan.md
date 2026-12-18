@@ -1673,6 +1673,14 @@ a same-load comparison with 6 permits (revert `bf561f35d`); if 6 passes
 where 12 fails, the permit doubling caused the 600 regression and should
 be dropped.
 
+The same-load comparison was run: 6 permits at 600 ops/s also failed
+warmup (13,119 of 18,000 completed, 4,200 rejected, 48 ambiguous), so
+the failures were host contention, not the permit change. Because the
+only verified 600 ops/s pass used 6 permits, `bf561f35d` is reverted
+(`35f737992`) to return HEAD to that configuration; the 12-permit gain
+at 750 (76,784 versus 73,793 completed) stays documented for a future
+quiet-host re-test.
+
 ### P0 deliverables before independent-host qualification
 
 1. **Benchmark driver.** Reuse the [reference application](../../../tools/perf/raft_workload.rs)
