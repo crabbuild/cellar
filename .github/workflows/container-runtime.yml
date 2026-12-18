@@ -9,9 +9,6 @@ name: Container runtime qualification
 # failure, or a listed check that passes, fails its scenario.
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - claude/cg17-gvisor-linux-qualification
 
 permissions:
   contents: read
