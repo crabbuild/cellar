@@ -432,6 +432,25 @@ impl std::fmt::Display for LeaseCasError {
     }
 }
 
+/// The actor retains this phase when it cancels a bounded renewal. Only
+/// submission can leave a write behind, including a detached store request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LeaseWritePhase {
+    Preparing,
+    Predecessor,
+    Registry,
+    Submitted,
+}
+
+impl LeaseWritePhase {
+    pub(crate) fn timeout_failure(self) -> cellar_logic::Failure {
+        match self {
+            Self::Preparing | Self::Predecessor | Self::Registry => cellar_logic::Failure::Definite,
+            Self::Submitted => cellar_logic::Failure::Ambiguous,
+        }
+    }
+}
+
 struct PreparedNodeLineage {
     value: String,
     retained_root: bool,
@@ -1288,7 +1307,19 @@ impl BucketOwnership {
         record: &NodeLeaseRecord,
         stamped: &mut Option<cellar_logic::log_tier::LogState>,
     ) -> Result<LeaseCasOutcome, LeaseCasError> {
-        // Both guards below stop the attempt before the transport, so the
+        let mut phase = LeaseWritePhase::Preparing;
+        self.cas_node_lease_tracked(guard, record, stamped, &mut phase)
+            .await
+    }
+
+    pub(crate) async fn cas_node_lease_tracked(
+        &self,
+        guard: CasGuard,
+        record: &NodeLeaseRecord,
+        stamped: &mut Option<cellar_logic::log_tier::LogState>,
+        phase: &mut LeaseWritePhase,
+    ) -> Result<LeaseCasOutcome, LeaseCasError> {
+        // These guards stop the attempt before the transport, so the
         // record in the store is untouched and the core needs no readback
         // to learn that.
         if self.probe_public_key.is_empty() {
@@ -1327,15 +1358,28 @@ impl BucketOwnership {
                         "protected publication requires a predecessor"
                     )));
                 };
-                if let Some(prior) = crate::fleet_admission::predecessor(
-                    &self.bucket,
-                    &self.node,
-                    &record.generation,
-                    token,
-                    desired,
-                )
-                .await
-                .map_err(LeaseCasError::NotCommitted)?
+                // Both protected reads are part of the renewal's authority
+                // budget. Keep them and their pooled connections on the
+                // lease executor just like the write and its readback.
+                *phase = LeaseWritePhase::Predecessor;
+                let bucket = self.lease_bucket.clone();
+                let node = self.node.clone();
+                let generation = record.generation.clone();
+                let token = token.clone();
+                let desired = desired.clone();
+                if let Some(prior) = self
+                    .lease_io(async move {
+                        crate::fleet_admission::predecessor(
+                            &bucket,
+                            &node,
+                            &generation,
+                            &token,
+                            &desired,
+                        )
+                        .await
+                    })
+                    .await
+                    .map_err(LeaseCasError::NotCommitted)?
                 {
                     let mut slot = self.own_log.lock().unwrap();
                     if slot.0 != log_seq {
@@ -1350,15 +1394,24 @@ impl BucketOwnership {
         }
         let mut load = self.process_load();
         if let Some(profile) = self.profile() {
-            let (state, _) = crate::fleet_admission::Registry::read(
-                &self.lease_bucket,
-                &self.node,
-                &profile.policy.nodes[&self.node].disk,
-                &profile.digest,
-            )
-            .await
-            .map_err(LeaseCasError::NotCommitted)?;
-            if let Some(operation) = state.retirement {
+            *phase = LeaseWritePhase::Registry;
+            let bucket = self.lease_bucket.clone();
+            let node = self.node.clone();
+            let profile = profile.clone();
+            let retirement = self
+                .lease_io(async move {
+                    let (state, _) = crate::fleet_admission::Registry::read(
+                        &bucket,
+                        &node,
+                        &profile.policy.nodes[&node].disk,
+                        &profile.digest,
+                    )
+                    .await?;
+                    Ok(state.retirement)
+                })
+                .await
+                .map_err(LeaseCasError::NotCommitted)?;
+            if let Some(operation) = retirement {
                 if operation.generation != record.generation {
                     return Err(LeaseCasError::NotCommitted(anyhow::anyhow!(
                         "frozen Fleet disk cannot restart"
@@ -1371,9 +1424,8 @@ impl BucketOwnership {
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             );
         }
-        // Report the stamp through the out-parameter, synchronously,
-        // before the first await: a caller that times this future out
-        // still learns what the possibly-landed body carried.
+        // Stamp the actual body before submission so a caller timing out
+        // during the write can compare the right state on readback.
         *stamped = log_state_from_wire(&log);
         let body = serde_json::to_vec(&NodeLeaseWire {
             profile: self.profile().map(|p| p.digest.clone()),
@@ -1402,6 +1454,8 @@ impl BucketOwnership {
         let bucket = self.lease_bucket.clone();
         let request_key = key.clone();
         let span = tracing::debug_span!(target: "store", "node_lease_store", node = %self.node);
+        // Mark submission before the executor can dispatch even one byte.
+        *phase = LeaseWritePhase::Submitted;
         let written = self
             .lease_io(async move {
                 bucket

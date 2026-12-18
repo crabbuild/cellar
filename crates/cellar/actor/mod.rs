@@ -372,6 +372,7 @@ impl Ownership {
         guard: CasGuard,
         mut record: NodeLeaseRecord,
         stamped: &mut Option<cellar_logic::log_tier::LogState>,
+        phase: &mut crate::ownership_store::LeaseWritePhase,
     ) -> Result<LeaseCasOutcome, Failure> {
         match self {
             Self::Memory(memory) => {
@@ -394,7 +395,7 @@ impl Ownership {
                 Ok(LeaseCasOutcome::Applied { etag })
             }
             Self::Bucket(bucket) => bucket
-                .cas_node_lease(guard, &record, stamped)
+                .cas_node_lease_tracked(guard, &record, stamped, phase)
                 .await
                 .map_err(|error| match error {
                     // The write provably did not commit, so the record
