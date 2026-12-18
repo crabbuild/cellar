@@ -656,11 +656,11 @@ fn protected_renewal_isolates_reads_and_preserves_write_ambiguity() -> anyhow::R
         let mut stamp = None;
         let guard = CasGuard::Match(record.etag.clone());
         fixture.host.block_on(fixture.domain.run(async {
-            tokio::select! {
+            crate::asyncrt::select! {
                 thread = rx => assert_eq!(thread.unwrap(), THREAD_NAME),
                 result = owner.cas_node_lease_tracked(guard, &record, &mut stamp, &mut phase) =>
                     panic!("missed {operation} stall: {result:?}"),
-                _ = tokio::time::sleep(SATURATION) => panic!("no {operation} request"),
+                _ = crate::asyncrt::sleep(SATURATION) => panic!("no {operation} request"),
             }
         }))?;
         assert_eq!(phase, expected);
