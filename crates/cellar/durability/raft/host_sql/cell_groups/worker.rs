@@ -108,14 +108,13 @@ impl Request {
     }
 }
 
-// Pool twelve early releases per worker. A hot shard may use an idle
-// shard's credit, but each detached producer still holds its own permit
-// through resolution. Writers retaining scratch need no permit. At 600 ops/s
-// 4,459 of 33,340 commands still missed at capture (78.5 ms mean
-// retention); at 750 ops/s 15,915 misses (67.1 ms mean) and 9,831 capacity
-// waits were the saturation limit. Doubling again removes most misses
+// Pool six early releases per worker. A hot shard may use an idle shard's
+// credit, but each detached producer still holds its own permit through
+// resolution. Writers retaining scratch need no permit. At 100 ops/s a
+// capture still missed at capture time in 525 of about 5,900 commands and
+// then waited 345 ms on average; doubling the budget removes most misses
 // without changing any producer guard.
-const DETACHED_PER_WORKER: usize = 12;
+const DETACHED_PER_WORKER: usize = 6;
 
 struct CapturedWorkspace {
     slot: Option<tokio::sync::OwnedSemaphorePermit>,
