@@ -163,11 +163,23 @@ def exercise(lab, unsupported):
     require(third["minimum"] == "bucket" and third["result"]["ordinal"] == 3
             and not third["replayed"], "lost binding allowed downgrade")
     save(lab.root / "binding.json", third)
+    before_refusal = len(lab.proxy.events)
     lab.proxy.reject_after_upload = True
     unverified = dict(command, operation_id="owner-read", payload="four")
     refused(peer, unverified)
     require(lab.proxy.owner_refused, "missing post-upload owner refusal")
-    observed = json.loads(request(lab.url()))
+    # Keep the first read as an availability assertion. If it fails,
+    # preserve the store timeline and probe for recovery without replay.
+    before_read = len(lab.proxy.events)
+    try:
+        observed = json.loads(request(lab.url()))
+    except urllib.error.HTTPError as error:
+        save(lab.root / "read-failure.json", dict(
+            status=error.code, before_read=before_read - before_refusal,
+            events=lab.proxy.events[before_refusal:]))
+        recovered = json.loads(wait("read after refusal", lambda: request(lab.url()), timeout=15))
+        save(lab.root / "after-read-failure.json", recovered)
+        raise
     require(observed["writes"] == 4 and "owner-read" in observed["receipts"],
             "original commit missing before verification retry")
     fourth = invoke(peer, dict(unverified, minimum="fleet"))["receipt"]

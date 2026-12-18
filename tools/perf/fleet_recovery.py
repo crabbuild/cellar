@@ -84,16 +84,25 @@ def exercise(lab, damage):
                                "PUT", b"damaged hint") as response:
                 require(response.status == 200, "failed to damage hint")
         cut = len(lab.proxy.events)
+        cold = time.monotonic()
         lab.launch("node1", fresh=True)
-        mark("cold_restart")
+        phases["cold_restart"] = round(cold - start, 4)
         lab.ready("node1")
         mark("ready")
-        phases["cold_coverage_lists"] = sum(phase == "coverage" and t >= start + phases["cold_restart"]
-                                            for phase, t in lab.proxy.recovery_trace)
-        phases["sealed"] = round(next(t for phase, t in lab.proxy.recovery_trace
-                                      if phase == "sealed") - start, 4)
+        # A background scan after the seal can race the readiness probe.
+        # Keep charging all LISTs through readiness, but never let later
+        # traffic satisfy the damaged-hint fold assertion.
+        trace = list(lab.proxy.recovery_trace)
+        seal = next(t for phase, t in trace if phase == "sealed" and t >= cold)
+        phases["sealed"] = round(seal - start, 4)
+        listings = [t for phase, t in trace if phase == "coverage" and t >= cold]
+        phases["cold_coverage_lists"] = len(listings)
+        phases["fold_coverage_lists"] = sum(t <= seal for t in listings)
+        phases["post_seal_lists"] = sum(t > seal for t in listings)
         save(lab.root / "coverage-timing.json", dict(phases=phases, trace=[
-            (phase, round(t-start, 4)) for phase, t in lab.proxy.recovery_trace]))
+            (phase, round(t-start, 4)) for phase, t in trace]))
+        require(phases["fold_coverage_lists"] >= 4 if damage else phases["fold_coverage_lists"] == 0,
+                "unexpected pre-seal coverage listing count")
         require(phases["cold_coverage_lists"] >= 4 if damage else phases["cold_coverage_lists"] == 0,
                 "unexpected cold coverage listing count")
         reads = list(lab.proxy.events[cut:])
