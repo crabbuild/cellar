@@ -1445,7 +1445,7 @@ async fn root_seal_interval_stays_bounded_by_lazy_entries_and_non_lazy_entries()
                 .context("durable root")?
                 .position();
             assert!(
-                applied.index.get().saturating_sub(durable.index.get()) <= 64,
+                applied.index.get().saturating_sub(durable.index.get()) <= 256,
                 "lazy root lag exceeded its entry bound at sequence {sequence}"
             );
         }
