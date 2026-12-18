@@ -1533,6 +1533,12 @@ at 153% CPU of 200%. Mutation p50 67.6 ms and read p99 127 ms at 250/s
 are still far from the 10 ms and 5 ms goals; the next lever is workspace
 capacity and apply/prepare cost, not more of the same option bundle.
 
+A 500 ops/s retry with workspace limit 16 failed during warmup: 8,920
+completed of 15,000, 5,490 rejected and 2 ambiguous. More concurrent
+workspaces made contention worse, so workspace capacity is not the
+500/s limiter; the saturated two-vCPU node and per-command prepare and
+apply work are.
+
 ### P0 deliverables before independent-host qualification
 
 1. **Benchmark driver.** Reuse the [reference application](../../../tools/perf/raft_workload.rs)
