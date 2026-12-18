@@ -1630,6 +1630,13 @@ election timeouts, 467 deadline refusals, 1,747 `sql_opening_full`,
 118.1 ms, `sql_prepare` 20.5 ms. This is the closest 750 result so far
 but still fails.
 
+Two more 750 ops/s variations failed: workspace limit 24 with 12 permits
+gave 76,738 completed, 2,613 rejected and 318 ambiguous (so 16 is the
+best limit), and raising the root-seal interval to 30 s at limit 16 with
+12 permits gave 71,022 completed, 2,113 rejected and 421 ambiguous (with
+16,444 generator rejections). Keep workspace limit 16 and the 10 s
+interval.
+
 ### P0 deliverables before independent-host qualification
 
 1. **Benchmark driver.** Reuse the [reference application](../../../tools/perf/raft_workload.rs)
