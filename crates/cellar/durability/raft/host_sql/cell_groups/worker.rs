@@ -191,17 +191,20 @@ struct Evicting {
 const MAX_SPECULATIVE_OPENINGS: usize = 16;
 
 // A full shared inventory can release several workspaces in one turn.
-// Keep a single cold successor behind a blocked opener. Warm hits need no
-// new workspace, but a stale hit can fall back to a cold open, so retain
-// the absolute bound. Authority, cell and byte admission still follow.
+// Keep a bounded cold successor queue behind a blocked opener: four
+// openings per worker at 500 ops/s rejected 660 cold openers with the old
+// two-opening bound (sql_opening_full). Warm hits need no new workspace,
+// but a stale hit can fall back to a cold open, so retain the absolute
+// bound. Authority, cell and byte admission still follow.
 fn opening_full(openings: usize, waiting: bool, warm: bool) -> bool {
-    openings >= MAX_SPECULATIVE_OPENINGS || (waiting && openings >= 2 && !warm)
+    openings >= MAX_SPECULATIVE_OPENINGS || (waiting && openings >= 4 && !warm)
 }
 
 #[test]
-fn contended_openings_allow_one_successor_and_bounded_warm_hits() {
+fn contended_openings_allow_bounded_successors_and_warm_hits() {
     assert!(!opening_full(1, true, false));
-    assert!(opening_full(2, true, false));
+    assert!(!opening_full(3, true, false));
+    assert!(opening_full(4, true, false));
     assert!(!opening_full(2, true, true));
     assert!(!opening_full(MAX_SPECULATIVE_OPENINGS - 1, false, false));
     assert!(opening_full(MAX_SPECULATIVE_OPENINGS, false, true));
