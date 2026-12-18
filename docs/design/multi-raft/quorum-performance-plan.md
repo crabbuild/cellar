@@ -1665,7 +1665,13 @@ with 13,551 of 18,000 completed, 3,966 rejected and 35 ambiguous while
 the host had other cargo builds running (31 GiB used, 10 GB swap, setup
 took ~10 minutes). The earlier 600 pass used 6 permits; re-verify 600
 with 12 permits on a quiet host before keeping this as the passing
-point.
+point. A second 600 ops/s 12-permit attempt after rebuilding the image
+(the test-literal change made the old image stale) also failed warmup:
+10,155 of 18,000 completed, 6,082 rejected and 51 ambiguous, again with
+the host at 16 GB compressor / a few hundred MB free. The next step is
+a same-load comparison with 6 permits (revert `bf561f35d`); if 6 passes
+where 12 fails, the permit doubling caused the 600 regression and should
+be dropped.
 
 ### P0 deliverables before independent-host qualification
 
