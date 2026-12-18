@@ -102,11 +102,27 @@ impl RuntimeCluster {
     }
 
     async fn from_cluster(
-        mut cluster: Cluster,
+        cluster: Cluster,
         max_events: usize,
         max_requests: usize,
         max_cells_per_group: u32,
     ) -> Result<Self> {
+        Box::pin(Self::from_cluster_with(
+            cluster,
+            RaftRuntimeOptions {
+                tick_interval_ms: None,
+                election_seed: Some([71; 32]),
+                max_events,
+                max_requests,
+                max_cells_per_group,
+                ..Default::default()
+            },
+        ))
+        .await
+    }
+
+    /// Every member runs with the same runtime options.
+    async fn from_cluster_with(mut cluster: Cluster, options: RaftRuntimeOptions) -> Result<Self> {
         let mut runtimes = Vec::new();
         let mut events = Vec::new();
         let mut applied = Vec::new();
@@ -119,12 +135,7 @@ impl RuntimeCluster {
                 cluster.voters[n].log.clone(),
                 RaftRuntimeOptions {
                     max_groups: cluster.options.max_groups,
-                    tick_interval_ms: None,
-                    election_seed: Some([71; 32]),
-                    max_events,
-                    max_requests,
-                    max_cells_per_group,
-                    ..Default::default()
+                    ..options.clone()
                 },
             )
             .await?;
@@ -1157,7 +1168,7 @@ pub(super) async fn bounded_queued_submissions(rooted: bool) -> Result<()> {
 
 pub(super) use sql::{
     change_reads, coherent_reads, cohort_invalidated, cohort_reads, follower_linearizable,
-    leader_read_retry, query_lifecycle, recent_source_reads,
+    leader_read_retry, lease_reads, query_lifecycle, recent_source_reads,
 };
 
 pub(super) use sql::apply_images;
@@ -1174,6 +1185,7 @@ pub(super) use sql::registered_commands;
 
 pub(super) use sql::joined_query_capacity;
 pub(super) use sql::registered_queries;
+pub(super) use sql::warm_reader_reuse;
 
 pub(super) use sql::routed_queries;
 

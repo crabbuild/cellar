@@ -19,8 +19,7 @@ pub(super) struct SqlOpening {
     domain: crate::asyncrt::DomainToken,
     lane: Arc<Semaphore>,
     waiting: Option<BoxFuture<'static, Result<OwnedSemaphorePermit, AcquireError>>>,
-    // One lane per existing SQL worker preserves its prior maximum of one
-    // workspace preparation. It remains owned through adoption or cleanup.
+    // Each concurrent opening keeps its lane through adoption or cleanup.
     permit: Option<OwnedSemaphorePermit>,
     task: Option<crate::asyncrt::TaskHandle<Result<(), ExecutionError>>>,
     returned: Arc<Mutex<Option<RootPrivateOptions>>>,
@@ -134,8 +133,7 @@ impl SqlOpening {
         Ok(())
     }
 
-    /// This opening owns the worker's lane and is waiting for a refund.
-    /// Another speculative open cannot progress on that lane.
+    /// This opening owns one worker lane while waiting for a refund.
     pub(super) fn waiting_for_capacity(&self) -> bool {
         self.capacity_retry.is_some()
     }
@@ -199,8 +197,8 @@ impl SqlOpening {
         if now >= deadline {
             return Err(overloaded());
         }
-        // At most one entered creation per existing SQL worker retains this
-        // lane. Neither SQL nor another blocking owner waits for disk credit.
+        // The opening retains its lane. Neither SQL nor another blocking
+        // owner waits for disk credit.
         self.capacity_time = self
             .performance
             .as_ref()

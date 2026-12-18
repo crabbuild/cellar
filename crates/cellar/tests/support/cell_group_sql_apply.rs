@@ -112,6 +112,18 @@ pub(super) fn pool(fixture: &RuntimeCluster, node: usize) -> Result<CellGroupSql
     pool_with_callback_blocker(fixture, node, false)
 }
 
+/// The one-worker bounds of an ordinary fixture pool.
+pub(super) fn limits() -> CellSqlLimits {
+    CellSqlLimits {
+        workers: 1,
+        queue_per_worker: 1,
+        max_pending_cells: 1,
+        group_pending_cells: 1,
+        node_bytes: 1024 * 1024 * 1024,
+        group_bytes: 512 * 1024 * 1024,
+    }
+}
+
 pub(super) fn pool_with_callback_blocker(
     fixture: &RuntimeCluster,
     node: usize,

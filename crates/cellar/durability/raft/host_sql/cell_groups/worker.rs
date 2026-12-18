@@ -108,17 +108,20 @@ impl Request {
     }
 }
 
-// The worker may release up to three disposable workspaces before
-// settlement. A command still using scratch already occupies a physical
-// workspace and must not also consume a detached producer slot.
-const MAX_CAPTURED_WITHOUT_WORKSPACE: usize = 3;
+// Pool the existing three early releases per worker. A hot shard may use
+// an idle shard's credit, but each detached producer still holds its own
+// permit through resolution. Writers retaining scratch need no permit.
+const DETACHED_PER_WORKER: usize = 3;
 
 struct CapturedWorkspace {
-    _slot: Option<tokio::sync::OwnedSemaphorePermit>,
+    slot: Option<tokio::sync::OwnedSemaphorePermit>,
     elapsed: crate::raft::performance::Timer,
 }
 
 struct Pending {
+    // Physical scratch can finish independently of a submitted proposal.
+    // Join it before dropping the producer, lease or admission.
+    scratch: Option<super::cleanup_task::CleanupTask>,
     captured: Option<CapturedWorkspace>,
     producer: Producer,
     prepared: CellSqlPrepared,
@@ -184,6 +187,24 @@ struct Evicting {
 // speculative backlogs whose deadlines expire behind physical I/O.
 const MAX_SPECULATIVE_OPENINGS: usize = 16;
 
+// A full shared inventory can release several workspaces in one turn.
+// Keep a single cold successor behind a blocked opener. Warm hits need no
+// new workspace, but a stale hit can fall back to a cold open, so retain
+// the absolute bound. Authority, cell and byte admission still follow.
+fn opening_full(openings: usize, waiting: bool, warm: bool) -> bool {
+    openings >= MAX_SPECULATIVE_OPENINGS || (waiting && openings >= 2 && !warm)
+}
+
+#[test]
+fn contended_openings_allow_one_successor_and_bounded_warm_hits() {
+    assert!(!opening_full(1, true, false));
+    assert!(opening_full(2, true, false));
+    assert!(!opening_full(2, true, true));
+    assert!(!opening_full(MAX_SPECULATIVE_OPENINGS - 1, false, false));
+    assert!(opening_full(MAX_SPECULATIVE_OPENINGS, false, true));
+    assert!(opening_full(MAX_SPECULATIVE_OPENINGS, true, true));
+}
+
 pub(in crate::raft::host_sql) struct Cells {
     opening: VecDeque<opening::Opening>,
     detached: Arc<tokio::sync::Semaphore>,
@@ -193,8 +214,10 @@ pub(in crate::raft::host_sql) struct Cells {
     preparing: VecDeque<Preparing>,
     retiring: VecDeque<Retiring>,
     warm_writers: warm_writers::WarmWriterCache,
+    warm_readers: warm_readers::WarmReaders<super::query::ParkedReader>,
     evicting: VecDeque<Evicting>,
     seen_retired_epoch: u64,
+    seen_reader_epoch: u64,
     activations: Arc<RpcCache>,
     wake: Arc<crate::raft::host_sql::WorkerWake>,
     performance: Arc<crate::raft::performance::Registry>,
@@ -202,26 +225,44 @@ pub(in crate::raft::host_sql) struct Cells {
 }
 
 impl Cells {
+    pub(in crate::raft::host_sql) fn detached_budget(
+        workers: usize,
+    ) -> Result<Arc<tokio::sync::Semaphore>, ExecutionError> {
+        let capacity = workers
+            .checked_mul(DETACHED_PER_WORKER)
+            .filter(|n| *n <= tokio::sync::Semaphore::MAX_PERMITS)
+            .ok_or(ExecutionError::Invalid("SQL detached workspace capacity"))?;
+        Ok(Arc::new(tokio::sync::Semaphore::new(capacity)))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each worker fixes its apply limits, warm connection bounds and shared detached budget at start"
+    )]
     pub(in crate::raft::host_sql) fn new(
         activations: Arc<RpcCache>,
         wake: Arc<crate::raft::host_sql::WorkerWake>,
         performance: Arc<crate::raft::performance::Registry>,
         root_apply_limits: Option<cellar_ltx::apply::ApplyLimits>,
         warm_capacity: usize,
+        reader_capacity: usize,
         warm_tracker: Arc<warm_writers::WarmWriterTracker>,
+        detached: Arc<tokio::sync::Semaphore>,
     ) -> Self {
         let seen_retired_epoch = warm_tracker.retired_epoch();
         Self {
             opening: VecDeque::new(),
-            detached: Arc::new(tokio::sync::Semaphore::new(MAX_CAPTURED_WITHOUT_WORKSPACE)),
-            workspace_lane: Arc::new(tokio::sync::Semaphore::new(16)),
+            detached,
+            workspace_lane: Arc::new(tokio::sync::Semaphore::new(MAX_SPECULATIVE_OPENINGS)),
             pending: BTreeMap::new(),
             suspended: VecDeque::new(),
             preparing: VecDeque::new(),
             retiring: VecDeque::new(),
+            warm_readers: warm_readers::WarmReaders::new(reader_capacity, warm_tracker.clone()),
             warm_writers: warm_writers::WarmWriterCache::new(warm_capacity, warm_tracker),
             evicting: VecDeque::new(),
             seen_retired_epoch,
+            seen_reader_epoch: seen_retired_epoch,
             activations,
             wake,
             performance,
@@ -277,6 +318,17 @@ impl Cells {
             }
         }
         let retired_epoch = self.warm_writers.tracker().retired_epoch();
+        // Parked readers close in place: they own no workspace to clean up.
+        let readers = if retire_parked.load(Ordering::Acquire) {
+            self.warm_readers.drain_all()
+        } else if retired_epoch != self.seen_reader_epoch {
+            self.seen_reader_epoch = retired_epoch;
+            self.warm_readers.drain_retired()
+        } else {
+            self.warm_readers
+                .drain_expired(now, warm_readers::IDLE_TTL_MS)
+        };
+        progressed |= readers > 0;
         if retire_parked.load(Ordering::Acquire) && !self.warm_writers.is_empty() {
             for parked in self.warm_writers.drain_all() {
                 let (writer, pin) = parked.into_parts();
@@ -360,11 +412,13 @@ impl Cells {
                         if stage.incremental
                             && (stage.mode.expired(now)
                                 || (matches!(&stage.options, CellSqlOptions::Extents(_))
-                                    && (self.opening.len() >= MAX_SPECULATIVE_OPENINGS
-                                        || self
-                                            .opening
+                                    && opening_full(
+                                        self.opening.len(),
+                                        self.opening
                                             .iter()
-                                            .any(opening::Opening::waiting_for_capacity)))) =>
+                                            .any(opening::Opening::waiting_for_capacity),
+                                        self.warm_writers.contains(&cell),
+                                    ))) =>
                     {
                         performance.increment(
                             if stage.mode.expired(now) {
@@ -431,7 +485,14 @@ impl Cells {
                                 .any(|preparation| preparation.cell == cell)
                             && !self.retiring.iter().any(|frame| frame.cell == cell);
                         let writer_idle = binding_ready && !self.pending.contains_key(&cell);
-                        super::query::run(*query, domain, binding_ready, writer_idle, performance)
+                        super::query::run(
+                            *query,
+                            domain,
+                            binding_ready,
+                            writer_idle,
+                            performance,
+                            &mut self.warm_readers,
+                        )
                     }
                     action => self.run(cell, action),
                 }
@@ -519,10 +580,12 @@ impl Cells {
                     .ok_or(ExecutionError::Uncertain)?;
                 // The proof permanently seals every submission clone. Close
                 // physical SQL ownership before dropping logical-name admission.
-                pending.producer.close()?;
-                if let Some(activation) = pending.activation {
-                    activation.close()?;
-                }
+                let scratch = pending
+                    .scratch
+                    .map_or(Ok(()), super::cleanup_task::CleanupTask::join_current);
+                let closed = pending.producer.close();
+                let retired = pending.activation.map_or(Ok(()), RpcActivation::close);
+                scratch.and(closed).and(retired)?;
                 Ok(CellSqlOutcome::Rejected)
             }
             Action::Submit(proposal) => {
@@ -606,6 +669,7 @@ impl Cells {
                 self.pending.insert(
                     cell,
                     Pending {
+                        scratch: None,
                         captured,
                         producer: Producer::Command(Box::new(executor)),
                         prepared: prepared.clone(),
@@ -671,6 +735,11 @@ impl Cells {
             }
         }
         for (_, pending) in std::mem::take(&mut self.pending) {
+            if let Some(scratch) = pending.scratch {
+                if let Err(error) = scratch.join_current() {
+                    result = Err(error);
+                }
+            }
             if let Err(error) = pending.producer.close() {
                 result = Err(error);
             }
@@ -690,6 +759,7 @@ impl Cells {
                 result = Err(error);
             }
         }
+        self.warm_readers.drain_all();
         let cached = self.activations.close();
         result.and(cached)
     }

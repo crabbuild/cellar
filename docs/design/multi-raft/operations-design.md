@@ -227,6 +227,9 @@ Group detail remains separate through explicitly enabled SDK inspection and auth
 | `engine_file_write_requested_bytes` | Bytes attempted at the engine write-all API |
 | `engine_file_write_completed_bytes` | Bytes from successful write-all calls; failed partial prefixes are unknown |
 | `engine_persist_groups`, `engine_persist_entries`, `engine_persist_entry_bytes` | Groups, entries and encoded entry bytes in successful shared persistence requests |
+| `engine_group_commit_lingers`, `engine_group_commit_linger_joins` | Coalesced persistence cohorts that waited for other recently active groups, and cell-group requests that joined a cohort while it waited |
+| `cell_linearizable_read_lease_hits`, `cell_linearizable_read_lease_probes` | Linearizable cell reads a leader answered from its lease, and background ReadIndex probes that renewed a lease while reads were active |
+| `sql_query_warm_hits` | Application queries served by a parked read-only connection for the same cell, group and root, which skip `sql_query_open` |
 | `sql_stage_input_bytes` | Input bytes for executed stage attempts, including duplicate checks |
 | `sql_prepared_proposal_bytes`, `sql_prepared_ltx_bytes` | Encoded proposal and contained LTX bytes produced by successful staging, before output-budget admission |
 | `sql_query_input_bytes`, `sql_query_output_bytes` | Inputs to executed query attempts and successful query outputs before output-budget admission |

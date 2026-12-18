@@ -14,6 +14,19 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 const PARK_WAKE_BATCH: usize = 32;
 const GROUP_REQUEST_BATCH: usize = 32;
 
+fn next_tick(now: u64, deadline: u64, interval: u64) -> Option<u64> {
+    (now >= deadline).then(|| now.saturating_add(interval))
+}
+
+#[test]
+fn delayed_turn_coalesces_ticks_without_advancing_election_time_in_a_burst() {
+    assert_eq!(next_tick(99, 100, 100), None);
+    assert_eq!(next_tick(100, 100, 100), Some(200));
+    let due = next_tick(3520, 200, 100).unwrap();
+    assert_eq!(due, 3620);
+    assert_eq!(next_tick(3520, due, 100), None);
+}
+
 fn wakes_parked_peer(message: &::raft::prelude::Message, term: u64) -> bool {
     use ::raft::prelude::MessageType::*;
     message.term > term
@@ -62,6 +75,47 @@ fn admits_during_root_settlement(command: &Command) -> bool {
     )
 }
 
+// When Ready persistence stalls, a heartbeat already in the FIFO can
+// race the deferred election tick. Give one peer contact at the head of
+// the queue a turn first. Never skip the tick, overtake another request,
+// or treat admission itself as evidence of a live leader.
+fn tick_first(yielded: &mut bool, front: Option<&Command>) -> bool {
+    use ::raft::prelude::MessageType::*;
+    if !*yielded
+        && matches!(front, Some(Command::Step(message))
+        if matches!(message.get_msg_type(), MsgHeartbeat | MsgAppend | MsgHeartbeatResponse | MsgAppendResponse))
+    {
+        *yielded = true;
+        return false;
+    }
+    true
+}
+
+#[test]
+fn queued_contact_gets_one_turn_before_a_delayed_tick() {
+    use ::raft::prelude::MessageType::*;
+    for kind in [
+        MsgHeartbeat,
+        MsgAppend,
+        MsgHeartbeatResponse,
+        MsgAppendResponse,
+    ] {
+        let mut message = Message::default();
+        message.set_msg_type(kind);
+        let peer = Command::Step(message);
+        let mut yielded = false;
+        assert!(!tick_first(&mut yielded, Some(&peer)));
+        assert!(tick_first(&mut yielded, Some(&peer)));
+    }
+    let mut yielded = false;
+    assert!(tick_first(&mut yielded, None));
+    assert!(tick_first(&mut yielded, Some(&Command::Status)));
+    let mut vote = Message::default();
+    vote.set_msg_type(MsgRequestVote);
+    assert!(tick_first(&mut yielded, Some(&Command::Step(vote))));
+    assert!(!yielded);
+}
+
 struct RootSettlement {
     settle: Timer,
     append_wait: Option<Timer>,
@@ -79,10 +133,13 @@ struct Group {
     park_write: Option<Request>,
     // Root persistence requests and the applied index each must see durable.
     root_waiters: Vec<(u64, Request)>,
+    // One lazy subscription per group, shared by its accepted proposals.
+    apply_progress: Option<tokio::sync::watch::Sender<ApplyProgress>>,
     // One status per current peer, retaining node-wide hint item/byte admission.
     snapshot_hints: BTreeMap<u64, (bool, Permit)>,
     inbound: Arc<Budget>,
     tick: bool,
+    tick_yielded: bool,
     // Active read retries share one heartbeat per physical group/interval.
     read_heartbeat_at: u64,
     wake_due: bool,
@@ -216,6 +273,7 @@ impl Group {
 
     fn fail(&mut self, error: RuntimeError) {
         self.owner.revoke_execution();
+        self.apply_progress = None;
         self.failed = Some(error.clone());
         self.pending = Some(Err(error.clone()));
         self.settled = None;
@@ -312,6 +370,11 @@ pub(super) struct Worker {
     // applied root can settle without owning its group's log write slot.
     settles: FuturesUnordered<BoxFuture<'static, SettlementOutcome>>,
     settling: BTreeSet<GroupHistory>,
+    // Image syncs share four extent owners. Page stores are per group,
+    // so allow more independent packs to make progress. Each store still
+    // serializes its generations. Excess work waits off the blocking pool.
+    image_helpers: Arc<tokio::sync::Semaphore>,
+    page_helpers: Arc<tokio::sync::Semaphore>,
     replication_admissions: Vec<GroupHistory>,
     sequence: u64,
     retry_at: u64,
@@ -348,6 +411,8 @@ impl Worker {
             inflight_bytes: 0,
             settles: FuturesUnordered::new(),
             settling: BTreeSet::new(),
+            image_helpers: Arc::new(tokio::sync::Semaphore::new(4)),
+            page_helpers: Arc::new(tokio::sync::Semaphore::new(16)),
             replication_admissions: Vec::new(),
             sequence: 0,
             retry_at: 0,
@@ -365,6 +430,12 @@ impl Worker {
         if group.failed.is_some() {
             self.ticking.remove(&history);
             self.park_deadlines.remove(&history);
+        }
+        if let Some(tx) = &group.apply_progress {
+            match group.owner.apply_progress() {
+                Ok(next) if !tx.is_closed() => next.publish(tx),
+                _ => group.apply_progress = None,
+            }
         }
         let usage = group.usage();
         self.ready = self.ready - group.usage.0 + usage.0;
@@ -387,6 +458,16 @@ impl Worker {
 
     fn dispatch(&mut self, mut request: Request) {
         if matches!(request.command, Command::Tick) {
+            if self.options.lease_reads {
+                // A lease bounds elections by the scheduled tick interval.
+                reply(
+                    request,
+                    Err(RuntimeError::Invalid(
+                        "lease reads use the runtime's own clock".into(),
+                    )),
+                );
+                return;
+            }
             self.tick();
             reply(request, Ok(Response::Unit));
             return;
@@ -439,12 +520,14 @@ impl Worker {
                 completion: None,
                 park_write: None,
                 root_waiters: Vec::new(),
+                apply_progress: None,
                 snapshot_hints: BTreeMap::new(),
                 inbound: Budget::new(
                     (self.options.max_request_bytes / 4).max(self.options.max_message_bytes + 4096),
                     (self.options.max_requests / 8).clamp(1, GROUP_REQUEST_BATCH),
                 ),
                 tick: false,
+                tick_yielded: false,
                 read_heartbeat_at: 0,
                 wake_due: false,
                 write: None,
@@ -583,6 +666,19 @@ impl Worker {
                 }
                 Err(error) => reply(request, Err(error)),
             }
+            return;
+        }
+        if matches!(request.command, Command::WatchApply) {
+            // Subscribe and sample on the same owner turn. No apply can fall
+            // between the status check and registering a new waiter.
+            let result = group.owner.apply_progress().map(|current| {
+                let tx = group
+                    .apply_progress
+                    .get_or_insert_with(|| tokio::sync::watch::Sender::new(current));
+                current.publish(tx);
+                Response::ApplyProgress(tx.subscribe())
+            });
+            reply(request, result);
             return;
         }
         if matches!(request.command, Command::Status) {
@@ -848,6 +944,7 @@ impl Worker {
             return Err(error.clone());
         }
         group.retiring = true;
+        group.apply_progress = None;
         group.owner.revoke_execution();
         group.tick = false;
         group.wake_due = false;
@@ -893,6 +990,8 @@ impl Worker {
                 performance.increment(Counter::CellGroupTicksRequested, 1);
                 if group.tick {
                     performance.increment(Counter::CellGroupTicksCoalesced, 1);
+                } else {
+                    group.tick_yielded = false;
                 }
                 group.tick = true;
                 group.wake(*history, &mut self.order);
@@ -1028,7 +1127,12 @@ impl Worker {
                 }
                 if collect && group.owner.idle() && group.pending.is_none() {
                     let collecting_reads = group.read_collection_remaining != 0;
-                    if group.tick {
+                    if group.tick
+                        && tick_first(
+                            &mut group.tick_yielded,
+                            group.deferred.front().map(|request| &request.command),
+                        )
+                    {
                         match group.owner.tick() {
                             Ok(()) => {
                                 group.tick = false;
@@ -1386,35 +1490,62 @@ impl Worker {
         if !self.settling.insert(history) {
             return Err(RuntimeError::Protocol("duplicate root settlement".into()));
         }
-        // At most one extra blocking task per runtime worker. Concurrent
-        // groups already overlap their own barriers. Dispatch both before
-        // awaiting either, and always join admitted work even on failure.
-        let pages = if self.settling.len() == 1 {
-            barriers.split_pending_pages()
-        } else {
-            None
-        };
+        // Split before admission. A slow image turn must not reserve a
+        // page lane or prevent a log-only group from driving its Ready.
+        let pages = barriers.split_pending_pages();
         let launch = |part: RootBarriers| {
+            let (lane, operation) = if part.pages_pending() {
+                (self.page_helpers.clone(), Operation::CellRootPageSync)
+            } else {
+                (self.image_helpers.clone(), Operation::CellRootImageSync)
+            };
             let performance = self.log.performance();
-            let task = self
-                .domain
-                .blocking(move || part.settle_observed(Some(&performance)));
+            let domain = self.domain.clone();
             async move {
-                let task = task.map_err(|_| RuntimeError::Closed)?;
-                task.await
+                if part.settled() {
+                    return Ok(());
+                }
+                // Measure from admission through joined completion. A
+                // generation covered while queued still paid the wait.
+                let timer = performance.timer(operation);
+                let slot = lane
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| RuntimeError::Closed)?;
+                // Another owner may have covered our generation while we
+                // waited. Only the published frontier can discharge the debt.
+                if part.settled() {
+                    timer.finish(true);
+                    return Ok(());
+                }
+                let task = domain
+                    .blocking(move || {
+                        let _slot = slot;
+                        part.settle_observed(Some(&performance))
+                    })
+                    .map_err(|_| RuntimeError::Closed)?;
+                let result = task
+                    .await
                     .map_err(|error| {
                         RuntimeError::Invalid(format!("deferred apply sync: {error:?}"))
                     })?
-                    .map_err(|error| RuntimeError::Invalid(format!("deferred apply sync: {error}")))
+                    .map_err(|error| {
+                        RuntimeError::Invalid(format!("deferred apply sync: {error}"))
+                    });
+                timer.finish(result.is_ok());
+                result
             }
         };
         let primary = launch(barriers);
         let secondary = pages.map(launch);
         self.settles.push(Box::pin(async move {
-            let result = primary.await;
             let result = match secondary {
-                Some(pages) => result.and(pages.await),
-                None => result,
+                // Join both owners on every outcome, including shutdown.
+                Some(pages) => {
+                    let (image, page) = futures_util::future::join(primary, pages).await;
+                    image.and(page)
+                }
+                None => primary.await,
             };
             (history, kind, result)
         }));
@@ -1661,6 +1792,16 @@ impl Worker {
             if closing.load(Ordering::Acquire) {
                 return Ok(());
             }
+            // An always-ready mailbox or disk completion must not starve
+            // heartbeats. Check the clock once per bounded turn, coalescing
+            // missed intervals instead of replaying a burst of stale ticks.
+            if let Some(interval) = self.options.tick_interval_ms {
+                let now = self.domain.mono_ms().map_err(|_| RuntimeError::Closed)?;
+                if let Some(next) = next_tick(now, tick_at, interval) {
+                    self.tick();
+                    tick_at = next;
+                }
+            }
             let wake_at = self.schedule_park_wakes()?;
             self.wake_admitted_replication()?;
             let mut made = self.progress()?;
@@ -1732,23 +1873,35 @@ impl Worker {
                                 if term.is_none()
                                     || status.leader != Some(group.owner.membership_read_origin())
                                 {
-                                    if term.is_none()
-                                        && self.reads >= self.options.max_pending_reads
-                                    {
-                                        return Err(RuntimeError::Overloaded);
+                                    let leased = if term.is_none() {
+                                        group.owner.lease_read_index()?
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(index) = leased {
+                                        // A valid leader lease proves this
+                                        // committed index without a heartbeat.
+                                        *term = Some(status.term);
+                                        *barrier = Some(index);
+                                    } else {
+                                        if term.is_none()
+                                            && self.reads >= self.options.max_pending_reads
+                                        {
+                                            return Err(RuntimeError::Overloaded);
+                                        }
+                                        group.owner.read_forwarded_cell_index(
+                                            context.to_vec(),
+                                            term.is_none(),
+                                        )?;
+                                        // Cohorts initiate after the ordinary group
+                                        // turn. Account the actual RawNode entry
+                                        // before another group's cohort can enter.
+                                        let reads = group.owner.usage().2;
+                                        self.reads = self.reads - group.usage.2 + reads;
+                                        group.usage.2 = reads;
+                                        group.wake(history, &mut self.order);
+                                        *term = Some(status.term);
                                     }
-                                    group.owner.read_forwarded_cell_index(
-                                        context.to_vec(),
-                                        term.is_none(),
-                                    )?;
-                                    // Cohorts initiate after the ordinary group
-                                    // turn. Account the actual RawNode entry
-                                    // before another group's cohort can enter.
-                                    let reads = group.owner.usage().2;
-                                    self.reads = self.reads - group.usage.2 + reads;
-                                    group.usage.2 = reads;
-                                    group.wake(history, &mut self.order);
-                                    *term = Some(status.term);
                                 }
                             }
                             group
@@ -1839,7 +1992,11 @@ impl Worker {
                 _ = stop.notified() => return Ok(()),
                 result = io => self.finish_batch(result)?,
                 Some(outcome) = self.settles.next(), if !self.settles.is_empty() => self.finish_settle(outcome),
-                _ = timer => { let now=self.domain.mono_ms().map_err(|_| RuntimeError::Closed)?; if now>=tick_at { if self.options.tick_interval_ms.is_some() { self.tick(); } tick_at=now.saturating_add(self.options.tick_interval_ms.unwrap_or(1000)); } }
+                _ = timer => {
+                    if self.options.tick_interval_ms.is_none() {
+                        tick_at = self.domain.mono_ms().map_err(|_| RuntimeError::Closed)?.saturating_add(1000);
+                    }
+                }
                 _ = events.closed() => return Ok(()),
                 capacity = events.reserve(), if !self.outbox.is_empty() => { if capacity.is_err() { return Ok(()); } }
                 _ = output.wake.notified() => (),

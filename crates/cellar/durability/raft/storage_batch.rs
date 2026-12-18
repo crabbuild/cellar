@@ -1,10 +1,61 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! Coalesce already-queued disjoint groups on the existing engine/root fence.
-//! No fill timer, additional worker, or per-group execution owner is introduced.
+//! An optional bounded group-commit linger lets other recently active groups
+//! join the same sync. No additional worker or per-group execution owner is
+//! introduced.
 
 use super::*;
 use std::ops::Range;
+
+/// Adaptive group-commit linger state, owned by the storage worker.
+#[derive(Default)]
+pub(super) struct GroupCommit {
+    // Smoothed duration of one coalesced persistence, in microseconds.
+    persist_us: u64,
+    // Groups by the monotonic microsecond of their latest persistence.
+    recent: BTreeMap<u64, u64>,
+}
+
+impl GroupCommit {
+    /// Groups persisted within this window count as active writers.
+    fn window_us(&self, linger: u64) -> u64 {
+        self.persist_us
+            .max(linger)
+            .saturating_mul(4)
+            .clamp(1_000, 1_000_000)
+    }
+
+    /// The linger deadline for a cohort starting now and the number of active
+    /// writers it waits for, or `None` to sync at once.
+    fn linger(&mut self, options: &ReplicaLogOptions, now: u64) -> Option<(u64, usize)> {
+        let configured = options.group_commit_linger_us;
+        if configured == 0 || self.persist_us == 0 {
+            return None;
+        }
+        let window = self.window_us(configured);
+        self.recent
+            .retain(|_, at| now.saturating_sub(*at) <= window);
+        let active = self.recent.len();
+        // Few writers gain nothing from waiting, and a linger above half the
+        // observed persistence time would cost more than the sync it saves.
+        let linger = configured.min(self.persist_us / 2);
+        (active >= options.group_commit_min_writers && linger > 0)
+            .then(|| (now.saturating_add(linger), active))
+    }
+
+    fn record(&mut self, keys: &BTreeSet<u64>, now: u64, elapsed: u64) {
+        let elapsed = elapsed.max(1);
+        self.persist_us = if self.persist_us == 0 {
+            elapsed
+        } else {
+            self.persist_us - self.persist_us / 8 + elapsed / 8
+        };
+        for key in keys {
+            self.recent.insert(*key, now);
+        }
+    }
+}
 
 pub(super) struct Cells {
     pub operation: OperationId,
@@ -30,17 +81,50 @@ impl Worker {
         &mut self,
         first: Cells,
         receiver: &mpsc::Receiver<Request>,
+        domain: &crate::asyncrt::DomainToken,
     ) -> Outcome {
         let mut keys: BTreeSet<_> = first.writes.iter().map(|write| write.group.key).collect();
         let mut bytes = first.permit.bytes;
         let mut requests = vec![first];
         let mut deferred = None;
+        let lingering = self.options.group_commit_linger_us > 0;
+        let linger = match domain.mono_us() {
+            Ok(now) if lingering && !keys.is_empty() => {
+                self.group_commit.linger(&self.options, now)
+            }
+            _ => None,
+        };
+        let mut waited = false;
         // Empty writes retain their original standalone fence semantics. The
         // queue's physical item permits also cover this worker-owned cohort.
         while !keys.is_empty() && requests.len() <= self.options.queue_capacity {
             let request = match receiver.try_recv() {
                 Ok(request) => request,
-                Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected) => break,
+                Err(mpsc::TryRecvError::Disconnected) => break,
+                Err(mpsc::TryRecvError::Empty) => {
+                    // Queued work is drained. Wait only for recently active
+                    // groups that have not joined, up to the linger deadline.
+                    let Some((until, _)) = linger.filter(|(_, active)| keys.len() < *active) else {
+                        break;
+                    };
+                    let Some(left) = domain
+                        .mono_us()
+                        .ok()
+                        .and_then(|now| until.checked_sub(now))
+                        .filter(|left| *left > 0)
+                    else {
+                        break;
+                    };
+                    if !waited {
+                        waited = true;
+                        self.performance
+                            .increment(MeasuredCounter::EngineGroupCommitLingers, 1);
+                    }
+                    match receiver.recv_timeout(Duration::from_micros(left)) {
+                        Ok(request) => request,
+                        Err(_) => break,
+                    }
+                }
             };
             match request {
                 Request {
@@ -58,6 +142,10 @@ impl Worker {
                     && more.iter().all(|write| !keys.contains(&write.group.key)) =>
                 {
                     queued.finish(true);
+                    if waited {
+                        self.performance
+                            .increment(MeasuredCounter::EngineGroupCommitLingerJoins, 1);
+                    }
                     bytes += permit.bytes;
                     keys.extend(more.iter().map(|write| write.group.key));
                     requests.push(Cells {
@@ -89,11 +177,16 @@ impl Worker {
                 _permit: request.permit,
             });
         }
+        let started = domain.mono_us().ok();
         let combined = self.measured_cell_persist(completions[0].operation, &writes);
         let mut results = Vec::with_capacity(count);
         let mut fatal = None;
         match combined {
             Ok(receipt) => {
+                if let (true, Some(started), Ok(now)) = (lingering, started, domain.mono_us()) {
+                    self.group_commit
+                        .record(&keys, now, now.saturating_sub(started));
+                }
                 let sequence = receipt.sequence;
                 let mut groups = receipt.groups.into_iter();
                 for completion in &completions {

@@ -110,7 +110,8 @@ SHARDS = (
     --test=native_body --test=native_bound_websocket --test=native_call_order --test=native_cell_limits
     --test=native_cell_storage
     --test=native_cells --test=native_cli --test=native_concurrency --test=native_container_egress
-    --test=native_container_packages --test=native_containers --test=native_counter --test=native_cron
+    --test=native_container_packages --test=native_container_runtime --test=native_containers
+    --test=native_counter --test=native_cron
     --test=native_daemon --test=native_dev --test=native_domains --test=native_egress
     --test=native_event_log --test=native_event_stream --test=native_events --test=native_execution
     --test=native_execution_controller --test=native_external_ingress --test=projection_recovery

@@ -19,6 +19,7 @@ import time
 import urllib.error
 import urllib.request
 
+from raft_seed import recover_seed, seed_timeout
 from raft import captured_node_limits, port_base, wait_for_placement
 from raft_workload import DistributedLedger, Ledger, input_digest, model, run_load, reconcile, raft_position
 from raft_metrics import phases, samples
@@ -67,6 +68,9 @@ def verify_workspace_settings(rows, report):
     require(type(slots) is int and 1 <= slots <= 16 and type(reuse) is bool, 'invalid workspace settings')
     for row in rows:
         resource = row['sample']['resources']
+        if 'warm_writers' in report:
+            actual = resource.get('warm_writers')
+            require(type(actual) is int and actual == report['warm_writers'], 'warm writer budget differs from node')
         if 'workspace_limit' in report:
             actual = (resource.get('serving_images', {}).get('extents') or {}).get('max_workspaces')
             limit = report['workspace_limit']
@@ -303,6 +307,27 @@ def verify_image(image, docker, expected=None, *, binary_name='cellar-perf-raft'
             'source_manifest_sha256': input_digest(actual), 'build_profile': profile}
 
 
+QUORUM_OPTION_DEFAULTS = {'lease_reads': False, 'group_commit_linger_us': 0, 'group_commit_min_writers': 3,
+                          'warm_readers': 0}
+
+
+def quorum_options(args):
+    """Opt-in Quorum roadmap mechanisms. The defaults leave every node unchanged."""
+    options = {key: getattr(args, key, default) for key, default in QUORUM_OPTION_DEFAULTS.items()}
+    require(type(options['lease_reads']) is bool
+            and type(options['group_commit_linger_us']) is int and 0 <= options['group_commit_linger_us'] <= 100000
+            and type(options['group_commit_min_writers']) is int and 2 <= options['group_commit_min_writers'] <= 32768
+            and type(options['warm_readers']) is int and 0 <= options['warm_readers'] <= 1024,
+            'invalid Quorum roadmap options')
+    env = ['-e', 'RAFT_LEASE_READS=1'] if options['lease_reads'] else []
+    if options['group_commit_linger_us']:
+        env.extend(['-e', f"RAFT_GROUP_COMMIT_LINGER_US={options['group_commit_linger_us']}",
+                    '-e', f"RAFT_GROUP_COMMIT_MIN_WRITERS={options['group_commit_min_writers']}"])
+    if options['warm_readers']:
+        env.extend(['-e', f"RAFT_WARM_READERS={options['warm_readers']}"])
+    return options, env
+
+
 def matched_comparison(left, right):
     require(left.get('reuse_load_http', False) == right.get('reuse_load_http', False),
             'unmatched benchmark HTTP connection reuse')
@@ -318,6 +343,19 @@ def reference_read_headers(consistency, minimum=None):
     if consistency == 'at-least':
         require(isinstance(minimum, str) and bool(minimum), 'at-least read requires a minimum version')
         headers['x-min-version'] = minimum
+    return headers
+
+
+def voter_read_headers(consistency, minimum, voter, *, audit=False):
+    """Select the actual voter, not just the HTTP ingress."""
+    headers = reference_read_headers(consistency, minimum)
+    if audit or consistency != 'linearizable':
+        headers['x-query-members'] = str(voter)
+        # A member plan otherwise defaults to a 250 ms attempt. Keep that
+        # for pinned verification. Load requests retain their single 5 s
+        # invocation budget, including waiting for the minimum version.
+        if not audit:
+            headers['x-query-attempt-ms'] = '5000'
     return headers
 
 
@@ -542,6 +580,14 @@ def main():
     parser.add_argument('--workspace-limit', type=int, help='cap concurrent physical workspaces per voter independently of bytes')
     parser.add_argument('--workspace-slots', type=int, default=1, choices=range(1,17))
     parser.add_argument('--reuse-cell-writers', action='store_true')
+    parser.add_argument('--lease-reads', action='store_true',
+                        help='serve linearizable leader reads from a quorum-renewed read lease')
+    parser.add_argument('--group-commit-linger-us', type=int, default=0,
+                        help='let the log worker wait this long for recently active groups; 0 disables')
+    parser.add_argument('--group-commit-min-writers', type=int, default=3,
+                        help='recently active groups required before the log worker lingers')
+    parser.add_argument('--warm-readers', type=int, default=0,
+                        help='node-wide read-only SQLite connections parked between same-root reads; 0 disables')
     parser.add_argument('--seed-delay-ms', type=int, default=0)
     parser.add_argument('--isolated-storage', action='store_true', help='require three pre-mounted guest filesystems')
     parser.add_argument('--reuse-load-http', action='store_true',
@@ -567,6 +613,7 @@ def main():
     check_capacity(profile)
     check_arrivals(profile)
     require(0 <= args.seed_delay_ms <= 1000, 'invalid seed pacing')
+    quorum_options(args)
     if args.workspace_tmpfs:
         require(args.isolated_storage and profile.get('image_mode', 'extents') == 'extents'
                 and profile['resources']['node_memory_bytes'] >= 4 * 1024**3
@@ -733,11 +780,18 @@ def run(args, profile, build, docker, cpus, memory):
                     'SQL device cannot cover requested workspace reservations')
         if getattr(args, 'workspace_limit', None) is not None:
             report['workspace_limit'] = args.workspace_limit
-            execution_env.extend(['-e', f'RAFT_WORKSPACE_LIMIT={args.workspace_limit}'])
+            # Explicitly bounded workspace trials must not inherit the
+            # independent 512-entry writer cache. The reuse switch still
+            # enables the host's one-per-worker fallback when requested.
+            report['warm_writers'] = 0
+            execution_env.extend(['-e', f'RAFT_WORKSPACE_LIMIT={args.workspace_limit}', '-e', 'RAFT_WARM_WRITERS=0'])
         if slots != 1:
             execution_env.extend(['-e', f'RAFT_WORKSPACE_SLOTS={slots}'])
         if reuse:
             execution_env.extend(['-e','RAFT_REUSE_CELL_WRITERS=1'])
+        options, option_env = quorum_options(args)
+        report['quorum_options'] = options
+        execution_env.extend(option_env)
         report['initialization'] = json.loads(docker('run', '--rm', *runtime_bounds, '--label', owner, '--network', prefix,
             *node_flags(0, resources),
             *storage(nodes[0]), '-v', config_volume + ':/config:ro',
@@ -765,12 +819,18 @@ def run(args, profile, build, docker, cpus, memory):
         print(f'Created {prefix} in {args.context}; waiting for actual group leadership.', flush=True)
         def balance(cell):
             try:
-                code, state = request(bases[layout.members(cell, node_count)[0]-1], f'/admin/{cell}', token)
-                if code != 200:
+                assigned = layout.members(cell, node_count)
+                primary = assigned[0]
+                code, state = request(bases[primary-1], f'/admin/{cell}', token)
+                if code != 200 or state['cell'] != cell or state['node'] != primary:
                     return False
-                if state['leader'] and state['leader'] != layout.members(cell, node_count)[0]:
-                    request(bases[state['leader']-1], f'/admin/{cell}', token, method='POST')
-                return state['ready'] and state['leader'] == layout.members(cell, node_count)[0]
+                leader = state['leader']
+                if type(leader) is not int or leader not in assigned:
+                    return False
+                if leader != primary:
+                    request(bases[leader-1], f'/admin/{cell}', token, method='POST')
+                    return False
+                return state['ready'] and state['role'] == 'Leader'
             except (OSError, ValueError):
                 return False
         if isolated:
@@ -819,9 +879,8 @@ def run(args, profile, build, docker, cpus, memory):
             if operation == 'command':
                 extra = {'x-command-id': headers['command_id'], 'x-retry-until-ms': str(headers['retry_until_ms'])}
             else:
-                extra = reference_read_headers(body['consistency'], headers.get('min_version'))
-                if member is not None:
-                    extra['x-query-members'] = str(member + 1)
+                extra = voter_read_headers(body['consistency'], headers.get('min_version'), node + 1,
+                                           audit=member is not None)
             began = time.monotonic_ns()
             code, reply = request(bases[node], f'/cells/{cell}', token, method='POST' if operation == 'command' else 'GET', body=body if operation == 'command' else None, headers=extra, load_http=load_http)
             observer = getattr(args, 'archive_observer', None)
@@ -899,13 +958,21 @@ def run(args, profile, build, docker, cpus, memory):
             change = {'kind': 'initialize', 'database_bytes': profile['database_bytes'][cell % len(profile['database_bytes'])]}
             command_id = hashlib.sha256(f'{run_id}:{cell}'.encode()).hexdigest()[:32] + ':1'
             headers = {'command_id': command_id, 'retry_until_ms': int(time.time()*1000) + profile['timing']['retry_window_ms']}
-            ledger.append({'event': 'seed_invoke', 'monotonic_seconds': time.monotonic(), 'cell': cell, 'input': change, 'input_sha256': input_digest(change), **headers})
+            original = {'event': 'seed_invoke', 'monotonic_seconds': time.monotonic(), 'cell': cell,
+                        'input': change, 'input_sha256': input_digest(change), **headers}
+            ledger.append(original)
+            recovered = False
             try:
                 code, reply = send(cell, 'command', change, headers)
+                if getattr(args, 'reconcile_ambiguous', False) and seed_timeout(code, reply):
+                    reply = recover_seed(root, report, original, (code, reply), send, balance=balance)
+                    report.setdefault('recovered_seeds', []).append(cell)
+                    code, recovered = 200, True
             except Exception:
                 report['seed_failure_observations'] = observe_failed_seed(cell, bases, token, docker, nodes + [prefix + '-store'], run_id, layout)
                 raise
-            ledger.append({'event': 'seed_complete', 'monotonic_seconds': time.monotonic(), 'cell': cell, 'status': code, 'response': reply})
+            ledger.append({'event': 'seed_complete', 'monotonic_seconds': time.monotonic(), 'cell': cell,
+                           'status': code, 'response': reply, 'recovered': recovered})
             expected, changed = model(None, change)
             valid = code == 200 and reply['state'] == expected and reply['changed'] == changed and reply['durability'] == profile['durability']
             if not valid:

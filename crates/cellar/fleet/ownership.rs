@@ -386,7 +386,9 @@ pub fn now_ms() -> u64 {
     crate::asyncrt::wall_ms().max(0) as u64
 }
 
-/// Why a node-lease conditional write did not apply.
+/// Failure of a conditional write to a node lease or cell ownership record.
+/// Cell claims use the same distinction between preflight failures and
+/// possibly committed writes. Only the latter require reconciliation.
 ///
 /// The core decides from this class alone, so the class is a variant and
 /// not a flag beside one error type: every failure on this lane has to
@@ -794,6 +796,29 @@ impl BucketOwnership {
         Ok(Some(record))
     }
 
+    async fn has_cell_history(&self, cell: &str) -> anyhow::Result<bool> {
+        // Include every epoch and the permanent retirement marker. The
+        // store lists path components, so a sibling cell cannot match.
+        self.bucket.list_any(&format!("cells/{cell}/ltx/")).await
+    }
+
+    /// Only a cell with no prior history may enter the fresh-claim path.
+    /// A concurrent creator can publish both its record and LTX between our
+    /// GET and LIST. Resolve that race with a second authoritative read.
+    pub(crate) async fn read_owner_for_claim(
+        &self,
+        cell: &str,
+    ) -> anyhow::Result<Option<OwnerRecord>> {
+        let record = self.read_owner(cell).await?;
+        if record.is_some() || !self.has_cell_history(cell).await? {
+            return Ok(record);
+        }
+        let owner = self.read_owner(cell).await?.with_context(|| {
+            format!("refusing fresh claim: cells/{cell}/own.json missing with retained LTX history")
+        })?;
+        Ok(Some(owner))
+    }
+
     pub async fn read_node_lease(&self, owner: &str) -> anyhow::Result<Option<NodeLeaseRecord>> {
         load_node_lease(&self.bucket, owner).await
     }
@@ -1193,6 +1218,17 @@ impl BucketOwnership {
         guard: CasGuard,
         epoch: u64,
     ) -> anyhow::Result<CasOutcome> {
+        self.cas_owner_classified(cell, guard, epoch)
+            .await
+            .map_err(LeaseCasError::into_error)
+    }
+
+    pub(crate) async fn cas_owner_classified(
+        &self,
+        cell: &str,
+        guard: CasGuard,
+        epoch: u64,
+    ) -> Result<CasOutcome, LeaseCasError> {
         let key = format!("cells/{cell}/own.json");
         if let Some(profile) = self.profile() {
             let (state, _) = crate::fleet_admission::Registry::read(
@@ -1201,25 +1237,46 @@ impl BucketOwnership {
                 &profile.policy.nodes[&self.node].disk,
                 &profile.digest,
             )
-            .await?;
-            anyhow::ensure!(
-                state.retirement.is_none(),
-                "frozen Fleet disk cannot claim cells"
-            );
+            .await
+            .map_err(LeaseCasError::NotCommitted)?;
+            if state.retirement.is_some() {
+                return Err(LeaseCasError::NotCommitted(anyhow::anyhow!(
+                    "frozen Fleet disk cannot claim cells"
+                )));
+            }
         }
         let body = serde_json::to_vec(&OwnerWire {
             lineage: Some(
                 self.lineage()
-                    .context("owner write before node lineage preparation")?,
+                    .context("owner write before node lineage preparation")
+                    .map_err(LeaseCasError::NotCommitted)?,
             ),
             node: &self.node,
             epoch,
-        })?;
+        })
+        .map_err(|error| LeaseCasError::NotCommitted(error.into()))?;
         let etag = match &guard {
-            CasGuard::Absent => None,
+            CasGuard::Absent => {
+                // Placement can delay the claim long after the initial read.
+                // Reject before creating epoch one if history appeared. The
+                // actor rereads the owner to follow a winner or refuse loss.
+                if self
+                    .has_cell_history(cell)
+                    .await
+                    .map_err(LeaseCasError::NotCommitted)?
+                {
+                    return Ok(CasOutcome::Rejected);
+                }
+                None
+            }
             CasGuard::Match(etag) => Some(etag.as_str()),
         };
-        match self.bucket.put_cas(&key, body, etag).await? {
+        match self
+            .bucket
+            .put_cas(&key, body, etag)
+            .await
+            .map_err(LeaseCasError::Ambiguous)?
+        {
             Some(_) => Ok(CasOutcome::Applied),
             None => Ok(CasOutcome::Rejected),
         }

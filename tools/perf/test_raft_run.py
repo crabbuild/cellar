@@ -1,6 +1,7 @@
 # Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 """Refusal, arrival accounting and independent workload oracle regressions."""
+import argparse
 import contextlib
 import concurrent.futures
 import copy
@@ -14,11 +15,32 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from raft_run import (LoadHTTP, request, audit_replicas, check_replica, drain_archive, verify_workspace_settings, capacity, check_capacity, main, matched_comparison, parse_manifest, read_json, reference_read_headers,
+from raft_run import (LoadHTTP, request, audit_replicas, check_replica, drain_archive, verify_workspace_settings, capacity, check_capacity, main, matched_comparison, parse_manifest, quorum_options, read_json, reference_read_headers, voter_read_headers,
                       summarize_ledger, validate_profile, verify_image)
 from raft_groups import Layout, group_members, profile_layout
 from raft_topology import verify_traffic
 from raft_workload import BatchedLedger, Ledger, WorkloadViolation, input_digest, model, run_load
+
+
+class VoterRouting(unittest.TestCase):
+    def test_load_pins_assigned_member_without_changing_linearizable_or_audit_budgets(self):
+        for consistency in ('at-least', 'stale'):
+            headers = voter_read_headers(consistency, 'v3', 2)
+            self.assertEqual(headers, {**reference_read_headers(consistency, 'v3'),
+                                       'x-query-members': '2', 'x-query-attempt-ms': '5000'})
+        self.assertEqual(voter_read_headers('linearizable', None, 3), {'x-read-consistency': 'linearizable'})
+        self.assertEqual(voter_read_headers('at-least', 'v4', 1, audit=True),
+                         {'x-read-consistency': 'at-least', 'x-min-version': 'v4', 'x-query-members': '1'})
+
+    def test_cold_workspace_budget_cannot_silently_enable_a_writer_pool(self):
+        report = dict(workspace_slots=1, reuse_cell_writers=False, warm_writers=0)
+        resource = dict(report)
+        rows = [{'sample': {'resources': resource}}]
+        verify_workspace_settings(rows, report)
+        for value in (None, False, 512):
+            resource['warm_writers'] = value
+            with self.assertRaisesRegex(ValueError, 'warm writer'):
+                verify_workspace_settings(rows, report)
 
 
 class LoadConnections(unittest.TestCase):
@@ -407,6 +429,32 @@ class Comparison(unittest.TestCase):
         right['durability_contract']['s3_before_ack'] = True
         with self.assertRaisesRegex(ValueError, 'durability_contract'):
             matched_comparison(left, right)
+
+
+class QuorumOptions(unittest.TestCase):
+    def test_defaults_add_no_node_settings(self):
+        options, env = quorum_options(object())
+        self.assertEqual(options, {'lease_reads': False, 'group_commit_linger_us': 0, 'group_commit_min_writers': 3,
+                                   'warm_readers': 0})
+        self.assertEqual(env, [])
+
+    def test_enabled_mechanisms_reach_every_node(self):
+        args = argparse.Namespace(lease_reads=True, group_commit_linger_us=500, group_commit_min_writers=4,
+                                  warm_readers=64)
+        options, env = quorum_options(args)
+        self.assertEqual(options, {'lease_reads': True, 'group_commit_linger_us': 500, 'group_commit_min_writers': 4,
+                                   'warm_readers': 64})
+        self.assertEqual(env, ['-e', 'RAFT_LEASE_READS=1', '-e', 'RAFT_GROUP_COMMIT_LINGER_US=500',
+                               '-e', 'RAFT_GROUP_COMMIT_MIN_WRITERS=4', '-e', 'RAFT_WARM_READERS=64'])
+
+    def test_out_of_range_options_are_refused(self):
+        for changed in ({'group_commit_linger_us': 100001}, {'group_commit_linger_us': -1},
+                        {'group_commit_min_writers': 1}, {'lease_reads': 1}, {'warm_readers': 1025},
+                        {'warm_readers': -1}):
+            args = argparse.Namespace(**dict({'lease_reads': False, 'group_commit_linger_us': 0,
+                                              'group_commit_min_writers': 3, 'warm_readers': 0}, **changed))
+            with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, 'Quorum roadmap'):
+                quorum_options(args)
 
 
 class OfferedLoad(unittest.TestCase):

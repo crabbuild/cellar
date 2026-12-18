@@ -434,6 +434,8 @@ pub struct CellGroupOwner {
     // reported to the controller.
     folded_root: Option<GroupManifest>,
     persisted_root: Option<Box<GroupManifest>>,
+    // Optional time-bounded leader lease for linearizable cell reads.
+    read_lease: super::read_lease::ReadLease,
 }
 
 impl CellGroupOwner {
@@ -492,6 +494,9 @@ impl CellGroupOwner {
             &cache.conf_state,
             current.marker().position(),
         ) == Some(group.identity().member);
+        // No leader exists at genesis term 1. An acknowledgement is sent only
+        // after its leader's term is durable here.
+        let acknowledged = cache.hard_state.term > 1;
         tracing::debug!(
             target: "cellar::raft::startup_election",
             group = %hex::encode(&group.identity().scope.group.bytes()[..4]),
@@ -509,7 +514,7 @@ impl CellGroupOwner {
         let config = Config {
             id: group.identity().member.get(),
             applied: current.marker().position().index.get(),
-            election_tick: 20,
+            election_tick: super::read_lease::ELECTION_TICKS as usize,
             heartbeat_tick: 2,
             check_quorum: true,
             pre_vote: true,
@@ -533,6 +538,17 @@ impl CellGroupOwner {
         )?;
         let mut workload_owner = [0; 16];
         crate::asyncrt::rng("cell-group-workload-owner").fill_bytes(&mut workload_owner);
+        // A reopened member may have acknowledged a lease it no longer knows.
+        let read_lease = super::read_lease::ReadLease::new(
+            options.lease_reads,
+            options.tick_interval_ms,
+            permit
+                .log()
+                .domain()
+                .mono_ms()
+                .map_err(|_| RuntimeError::Closed)?,
+            acknowledged,
+        );
         Ok(Self {
             log_admission: Default::default(),
             leader_term: Arc::new(AtomicU64::new(0)),
@@ -582,6 +598,7 @@ impl CellGroupOwner {
             root_settlement: None,
             folded_root: None,
             persisted_root: None,
+            read_lease,
         })
     }
 
@@ -692,6 +709,9 @@ impl CellGroupOwner {
         if self.leader_term.swap(term, Ordering::AcqRel) != term {
             self.proposals.clear();
             self.activation_proposal = None;
+        }
+        if self.node.raft.lead_transferee.is_some() {
+            self.read_lease.poison(self.node.raft.term);
         }
     }
 
@@ -1059,6 +1079,17 @@ impl CellGroupOwner {
     pub(super) fn local_leader(&self) -> Result<bool, RuntimeError> {
         self.live()?;
         Ok(self.node.raft.state == StateRole::Leader)
+    }
+
+    // Sampled only on the owner. This deliberately omits readiness and
+    // durable state. A scheduling observation grants no execution authority.
+    pub(super) fn apply_progress(&self) -> Result<super::runtime::ApplyProgress, RuntimeError> {
+        self.live()?;
+        Ok(super::runtime::ApplyProgress {
+            term: Term::new(self.node.raft.term),
+            leader: self.node.raft.leader_id,
+            applied: self.current.marker().position().index,
+        })
     }
 
     pub fn status(&self) -> Result<CellGroupStatus, RuntimeError> {
@@ -1673,6 +1704,7 @@ impl CellGroupOwner {
             next_due_unix_millis,
             deadline_ms: request.deadline_ms,
         };
+        self.read_lease.poison(self.node.raft.term);
         self.pending_park = Some(Box::new(PendingPark {
             request,
             preparation: preparation.clone(),
@@ -1860,6 +1892,15 @@ impl CellGroupOwner {
 
     pub fn campaign(&mut self) -> Result<(), RuntimeError> {
         self.live()?;
+        if self.read_lease.enabled() {
+            let following = self.node.raft.state == StateRole::Follower
+                && self.node.raft.leader_id != 0
+                && self.node.raft.election_elapsed < self.node.raft.election_timeout();
+            if following || self.read_lease.quiet(self.mono_now()?) {
+                // A leader may still hold a lease this member's ack granted.
+                return Err(RuntimeError::NotReady);
+            }
+        }
         if !self.incoming_voter()
             || self.pending_park.is_some()
             || self.parked.is_some()
@@ -1952,6 +1993,8 @@ impl CellGroupOwner {
             return Err(RuntimeError::NotReady);
         }
         drop(cache);
+        // The target campaigns without waiting for the vote lease.
+        self.read_lease.poison(self.node.raft.term);
         self.node.transfer_leader(member);
         self.refresh_execution_fence();
         Ok(())
@@ -2010,6 +2053,20 @@ impl CellGroupOwner {
         };
         let performance = self.log.performance();
         performance.increment(Counter::CellGroupTicksExecuted, 1);
+        if protocol_leader
+            && self.lease_eligible()
+            && self.node.raft.read_only.pending_read_count() < self.options.max_pending_reads
+        {
+            let now = self.mono_now()?;
+            let term = self.node.raft.term;
+            let member = self.group.identity().member.get();
+            if let Some(context) = self.read_lease.probe_due(term, member, now) {
+                let configuration = self.lease_configuration();
+                self.read_lease.issue(term, configuration, &context, now);
+                self.node.read_index(context);
+                performance.increment(Counter::CellReadLeaseProbes, 1);
+            }
+        }
         if election_tick && ready {
             performance.increment(Counter::CellGroupElectionTimeouts, 1);
             tracing::debug!(
@@ -2224,6 +2281,24 @@ impl CellGroupOwner {
         {
             return Err(RuntimeError::NotLeader);
         }
+        if matches!(
+            message.get_msg_type(),
+            MessageType::MsgRequestVote | MessageType::MsgRequestPreVote
+        ) && message.term > self.node.raft.term
+            && message.context[..] != *::raft::CAMPAIGN_TRANSFER
+            && self.read_lease.quiet(self.mono_now()?)
+        {
+            // This member may have acknowledged a lease before it opened.
+            // Ignore the vote as Raft ignores one inside its vote lease.
+            return Ok(());
+        }
+        let leased = message.get_msg_type() == MessageType::MsgReadIndex
+            && self.lease_read_index()?.is_some();
+        if message.get_msg_type() == MessageType::MsgReadIndex && !leased {
+            if let Some(entry) = message.entries.first() {
+                self.issue_lease_read(&entry.data)?;
+            }
+        }
         let entries = if message.get_msg_type() == MessageType::MsgAppend {
             message.entries.as_slice()
         } else {
@@ -2254,7 +2329,14 @@ impl CellGroupOwner {
                 .election(&self.group, &self.node, admission)?;
         }
         let (from, term, kind) = (message.from, message.term, message.get_msg_type());
+        if leased {
+            // Raft answers with its committed index without a heartbeat.
+            self.node.raft.read_only.option = ::raft::ReadOnlyOption::LeaseBased;
+        }
         let result = self.node.step(message);
+        if leased {
+            self.node.raft.read_only.option = ::raft::ReadOnlyOption::Safe;
+        }
         self.refresh_execution_fence();
         self.finish_log_admission(admission)?;
         result?;
@@ -2396,6 +2478,7 @@ impl CellGroupOwner {
                 )
                 .ok_or(RuntimeError::NotReady)?;
                 drop(cache);
+                self.read_lease.poison(self.node.raft.term);
                 self.node.transfer_leader(target);
                 self.refresh_execution_fence();
                 tracing::info!(
@@ -2707,6 +2790,7 @@ impl CellGroupOwner {
         if self.node.raft.read_only.pending_read_count() >= self.options.max_pending_reads {
             return Err(RuntimeError::Overloaded);
         }
+        self.issue_lease_read(&context)?;
         self.node.read_index(context);
         Ok(())
     }
@@ -2729,6 +2813,7 @@ impl CellGroupOwner {
         if self.node.raft.read_only.pending_read_count() >= self.options.max_pending_reads {
             return Err(RuntimeError::Overloaded);
         }
+        self.issue_lease_read(&context)?;
         self.node.read_index(context);
         use crate::raft::performance::Counter;
         let performance = self.log.performance();
@@ -2765,6 +2850,62 @@ impl CellGroupOwner {
         self.group.identity().member.get()
     }
 
+    fn mono_now(&self) -> Result<u64, RuntimeError> {
+        self.log
+            .domain()
+            .mono_ms()
+            .map_err(|_| RuntimeError::Closed)
+    }
+
+    /// Lease proofs are bound to the configuration their quorum belonged to.
+    fn lease_configuration(&self) -> u64 {
+        self.current.marker().membership_revision()
+    }
+
+    /// A lease also needs this term's committed entry, the execution fence,
+    /// and no pending configuration change, handoff or park.
+    fn lease_eligible(&self) -> bool {
+        self.read_lease.enabled()
+            && self.node.raft.state == StateRole::Leader
+            && self.node.raft.lead_transferee.is_none()
+            && self.node.raft.pending_conf_index <= self.node.raft.raft_log.applied
+            && !self.park_fenced()
+            && self.leader_term.load(Ordering::Acquire) == self.node.raft.term
+            && self.node.raft.commit_to_current_term()
+    }
+
+    /// The committed index a valid leader lease proves for a linearizable
+    /// read. `None` falls back to a quorum ReadIndex barrier.
+    pub(super) fn lease_read_index(&mut self) -> Result<Option<LogIndex>, RuntimeError> {
+        if !self.lease_eligible() {
+            return Ok(None);
+        }
+        let now = self.mono_now()?;
+        if !self
+            .read_lease
+            .valid(self.node.raft.term, self.lease_configuration(), now)
+        {
+            return Ok(None);
+        }
+        self.read_lease.served(now);
+        self.log
+            .performance()
+            .increment(crate::raft::performance::Counter::CellReadLeaseHits, 1);
+        Ok(Some(LogIndex::new(self.node.raft.raft_log.committed)))
+    }
+
+    /// Record a quorum ReadIndex this leader submits. Its release renews the
+    /// lease from this submission time, before the heartbeat leaves.
+    fn issue_lease_read(&mut self, context: &[u8]) -> Result<(), RuntimeError> {
+        if self.read_lease.enabled() && self.node.raft.state == StateRole::Leader {
+            let now = self.mono_now()?;
+            let configuration = self.lease_configuration();
+            self.read_lease
+                .issue(self.node.raft.term, configuration, context, now);
+        }
+        Ok(())
+    }
+
     /// An admitted private request can spend the same one-shot restart hint as
     /// a strong read. Route mismatch cannot consume it; this grants no private
     /// execution or enrollment authority before the normal quorum/apply gates.
@@ -2794,6 +2935,10 @@ impl CellGroupOwner {
     /// need their fresh ReadIndex proof; private commands need current authority.
     pub(super) fn begin_startup_election(&mut self) -> Result<bool, RuntimeError> {
         if !self.startup_candidate {
+            return Ok(false);
+        }
+        if self.read_lease.quiet(self.mono_now()?) {
+            // Keep the one-shot hint until this member's quiet period ends.
             return Ok(false);
         }
         if self.node.raft.leader_id != 0
@@ -3643,6 +3788,17 @@ impl CellGroupOwner {
         if existing.saturating_add(added) > self.options.max_event_bytes {
             return Err(RuntimeError::Overloaded);
         }
+        if self.read_lease.enabled() {
+            let configuration = self.lease_configuration();
+            for message in &messages {
+                if message.get_msg_type() == MessageType::MsgReadIndexResp {
+                    if let Some(entry) = message.entries.first() {
+                        self.read_lease
+                            .confirm(message.term, configuration, &entry.data);
+                    }
+                }
+            }
+        }
         self.effects
             .extend(messages.into_iter().map(CellGroupEffect::Message));
         Ok(())
@@ -3781,7 +3937,15 @@ impl CellGroupOwner {
                     {
                         return Err(RuntimeError::Overloaded);
                     }
+                    let configuration = self.lease_configuration();
                     for read in reads {
+                        if self
+                            .read_lease
+                            .confirm(term.get(), configuration, &read.request_ctx)
+                            == super::read_lease::Confirmation::Probe
+                        {
+                            continue;
+                        }
                         self.effects.push_back(CellGroupEffect::ReadIndex {
                             term,
                             index: LogIndex::new(read.index),

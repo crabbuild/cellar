@@ -311,10 +311,51 @@ pub(super) async fn setup_in_with_callback_blocker(
     filesystem: Arc<dyn cellar_ltx::FileSystem>,
     callback_blocker: bool,
 ) -> Result<(RuntimeCluster, GroupRoute, CellHistory, CellHistory)> {
-    let cluster = Cluster::with_store_birth(
+    let cluster = birth(rooted, class, root, filesystem.clone()).await?;
+    setup_cluster_named_with_callback_blocker(
+        rooted,
+        cluster,
+        filesystem,
+        ["registered-a", "registered-b"],
+        callback_blocker,
+    )
+    .await
+}
+
+/// A rooted fixture whose SQL pools park up to `warm_readers` read-only
+/// connections per node.
+pub(super) async fn setup_with_warm_readers(
+    class: &RaftClass,
+    warm_readers: usize,
+) -> Result<(RuntimeCluster, GroupRoute, CellHistory, CellHistory)> {
+    let filesystem: Arc<dyn cellar_ltx::FileSystem> = Arc::new(DirectFileSystem);
+    let cluster = birth(true, class, tempfile::tempdir()?, filesystem.clone()).await?;
+    setup_cluster_with_pools(
+        true,
+        cluster,
+        filesystem,
+        ["registered-a", "registered-b"],
+        |fixture, node| {
+            Ok(CellGroupSqlPool::start_with_warm_readers(
+                &fixture.cluster.voters[node].log,
+                apply::limits(),
+                warm_readers,
+            )?)
+        },
+    )
+    .await
+}
+
+async fn birth(
+    rooted: bool,
+    class: &RaftClass,
+    root: tempfile::TempDir,
+    filesystem: Arc<dyn cellar_ltx::FileSystem>,
+) -> Result<Cluster> {
+    Cluster::with_store_birth(
         RaftRuntimeOptions::default(),
         root,
-        filesystem.clone(),
+        filesystem,
         class.schema_digest(),
         Arc::new(object_store::memory::InMemory::new()),
         ClusterBirthOptions {
@@ -327,14 +368,6 @@ pub(super) async fn setup_in_with_callback_blocker(
             minimum: Durability::Quorum,
             log: ClusterLogLimits::default(),
         },
-    )
-    .await?;
-    setup_cluster_named_with_callback_blocker(
-        rooted,
-        cluster,
-        filesystem,
-        ["registered-a", "registered-b"],
-        callback_blocker,
     )
     .await
 }
@@ -405,6 +438,19 @@ async fn setup_cluster_named_with_callback_blocker(
     names: [&str; 2],
     callback_blocker: bool,
 ) -> Result<(RuntimeCluster, GroupRoute, CellHistory, CellHistory)> {
+    setup_cluster_with_pools(rooted, cluster, filesystem, names, |fixture, node| {
+        apply::pool_with_callback_blocker(fixture, node, node == 0 && callback_blocker)
+    })
+    .await
+}
+
+async fn setup_cluster_with_pools(
+    rooted: bool,
+    cluster: Cluster,
+    filesystem: Arc<dyn cellar_ltx::FileSystem>,
+    names: [&str; 2],
+    start_pool: impl Fn(&RuntimeCluster, usize) -> Result<CellGroupSqlPool>,
+) -> Result<(RuntimeCluster, GroupRoute, CellHistory, CellHistory)> {
     assert_eq!(
         cluster.directory.namespace_config().image_storage,
         if rooted {
@@ -428,8 +474,7 @@ async fn setup_cluster_named_with_callback_blocker(
     let a = history(&route, names[0])?;
     let b = history(&route, names[1])?;
     for node in 0..3 {
-        let pool =
-            apply::pool_with_callback_blocker(&fixture, node, node == 0 && callback_blocker)?;
+        let pool = start_pool(&fixture, node)?;
         apply::install_with_pool(&mut fixture, &a, node, pool).await?;
     }
     fixture.runtimes[0].campaign(route.history).await?;

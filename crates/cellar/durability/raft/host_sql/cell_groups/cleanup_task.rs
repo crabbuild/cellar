@@ -155,6 +155,52 @@ impl<T: CleanupWork> CleanupTask<T> {
     }
 }
 
+impl CleanupTask {
+    pub(super) fn join_current(mut self) -> Result<(), ExecutionError> {
+        self.join(&Waker::from(Arc::new(ThreadWake(std::thread::current()))))
+    }
+}
+
+/// Both physical owners start independently. Join both even if the earlier
+/// scratch release failed. The SQL worker keeps custody until both complete.
+pub(super) struct WriterCleanup {
+    scratch: Option<CleanupTask>,
+    writer: CleanupTask,
+    released: Result<(), ExecutionError>,
+}
+
+impl WriterCleanup {
+    pub(super) fn new(scratch: Option<CleanupTask>, writer: CleanupTask) -> Self {
+        Self {
+            scratch,
+            writer,
+            released: Ok(()),
+        }
+    }
+
+    pub(super) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), ExecutionError>> {
+        if let Some(scratch) = self.scratch.as_mut() {
+            self.released = std::task::ready!(scratch.poll(cx));
+            self.scratch = None;
+        }
+        let closed = std::task::ready!(self.writer.poll(cx));
+        if matches!(&closed, Err(error) if super::preparation::task_failed(error)) {
+            return Poll::Ready(closed);
+        }
+        Poll::Ready(std::mem::replace(&mut self.released, Ok(())).and(closed))
+    }
+
+    pub(super) fn join(&mut self, waker: &Waker) -> Result<(), ExecutionError> {
+        let mut cx = Context::from_waker(waker);
+        loop {
+            match self.poll(&mut cx) {
+                Poll::Pending => std::thread::park(),
+                Poll::Ready(result) => return result,
+            }
+        }
+    }
+}
+
 struct ThreadWake(std::thread::Thread);
 
 impl Wake for ThreadWake {

@@ -482,9 +482,14 @@ pub(crate) enum Counter {
     ObjectForegroundStarts,
     SqlOpeningFull,
     SqlOpeningExpired,
+    CellReadLeaseHits,
+    CellReadLeaseProbes,
+    EngineGroupCommitLingers,
+    EngineGroupCommitLingerJoins,
+    SqlQueryWarmHits,
 }
 
-const COUNTERS: [Counter; 129] = [
+const COUNTERS: [Counter; 134] = [
     Counter::EngineReadBytes,
     Counter::EngineWriteRequestedBytes,
     Counter::EngineWriteCompletedBytes,
@@ -614,6 +619,11 @@ const COUNTERS: [Counter; 129] = [
     Counter::ObjectForegroundStarts,
     Counter::SqlOpeningFull,
     Counter::SqlOpeningExpired,
+    Counter::CellReadLeaseHits,
+    Counter::CellReadLeaseProbes,
+    Counter::EngineGroupCommitLingers,
+    Counter::EngineGroupCommitLingerJoins,
+    Counter::SqlQueryWarmHits,
 ];
 
 impl Counter {
@@ -696,6 +706,11 @@ impl Counter {
             Self::CellMembershipDiscoveryOwners => "cell_membership_discovery_owners",
             Self::CellMembershipRefreshJoins => "cell_membership_refresh_joins",
             Self::CellReadBarriers => "cell_linearizable_read_barriers",
+            Self::CellReadLeaseHits => "cell_linearizable_read_lease_hits",
+            Self::CellReadLeaseProbes => "cell_linearizable_read_lease_probes",
+            Self::EngineGroupCommitLingers => "engine_group_commit_lingers",
+            Self::EngineGroupCommitLingerJoins => "engine_group_commit_linger_joins",
+            Self::SqlQueryWarmHits => "sql_query_warm_hits",
             Self::CellReadCohortJoins => "cell_linearizable_read_cohort_joins",
             Self::CellReadCohortsStarted => "cell_linearizable_read_cohorts_started",
             Self::CellCommandDirectoryLookups => "cell_command_directory_lookups",

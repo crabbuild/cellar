@@ -44,6 +44,12 @@ for receipts. Commit the receipt and its business effect in the same checked
 batch, retaining the identity through retries. A delivery timestamp alone does
 not identify an immutable business occurrence.
 
+The actor's operation deadline can expire while an alarm handler is still
+running. The same dispatch stays active until the runtime reports an outcome
+or the activation is retired. The handler budget and shutdown cancellation
+still apply. If dispatch fails after a newer alarm was installed, the earlier
+wake entry cannot authorize eviction while the newer alarm lacks coverage.
+
 An alarm is not a hard real-time SLA. Delays can include ownership recovery,
 load and dependency outages. Define overdue-work metrics and reconciliation.
 Alarm/wake coverage must survive eviction and shutdown; do not discard the

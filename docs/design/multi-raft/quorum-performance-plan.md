@@ -1217,6 +1217,213 @@ quiet host. Investigate the remaining image and page sync stalls before
 changing producer limits. The 750 and 1,020/s steps, 30-minute run
 and Raft batching remain on hold.
 
+### Follower routing and settlement sweep on 2026-12-17
+
+The previous run sent reads to the assigned HTTP endpoint, but automatic
+routing could execute them elsewhere. The local reference driver now
+selects that voter explicitly for non-linearizable reads, with one attempt
+within the existing five-second request budget. The separate pinned
+replica audit retains its 250 ms attempt. Linearizable reads keep their
+normal routing.
+
+An accepted proposal now subscribes to its group's term, leader and applied
+index. Unrelated controller events no longer enqueue repeated status
+requests. The subscription only schedules reconciliation. Acknowledgement
+still requires the original authority and receipt checks. During capacity
+contention a worker allows one additional cold opener behind a blocked
+opener. Warm hits can bypass that restriction within the existing limit
+of 16 speculative openings. Explicit workspace-limit experiments disable
+the separate 512-entry cache and check the live budget.
+
+**Setup recovery.** Only short, balanced, healthy Quorum diagnostics using
+`--reconcile-ambiguous` can resolve an ambiguous initialization deadline
+before load. The [seed journal](../../../tools/perf/raft_seed.py) retains
+the failure and both attempts under the original command ID, input and
+expiry. Require matching receipts and an assigned-voter read with the
+first token before advancing. The offline analyzer cross-checks each
+declared resolution against the main ledger. A retry may execute an absent
+command. Warmup and measurement ambiguity still fail the run.
+
+**Results.** Three Colima voters each had two vCPUs, 4 GiB, two SQL
+workers and four single-slot workspaces. RF3 covered 1,000 cells across
+50 groups. The 50/50 open-loop schedule used pooled HTTP connections,
+500 ms seed pacing, 30 s warmup and 120 s measurement. The separate
+guest disks shared one physical device. Only scratch used tmpfs.
+Concurrent host compilation and swapping varied between runs. These
+single-order measurements include upstream changes and a routing change.
+They do not establish a repeatable speedup.
+
+| Offered/s | In-window reads/s | In-window commands/s | Read p99 ms | Command p99 ms | Mean settle ms | Overloads | Opening full | Generator skips | Final placement |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 100 | 50.00 | 41.18 | 363 | 1,886 | 366 | 1,041 | 997 | 0 | Passed |
+| 250 | 124.95 | 42.97 | 439 | 2,340 | 500 | 9,802 | 9,424 | 2 | Passed |
+| 500 | 227.98 | 39.90 | 652 | 2,744 | 545 | 23,122 | 23,545 | 4,686 | Failed |
+| 500 after seed guard | 222.43 | 39.69 | 612 | 2,901 | 545 | 22,430 | 21,718 | 6,025 | Failed |
+
+Rates and percentiles exclude late completions. Opening counters count
+internal attempts and can exceed client refusals. At 100 and 250/s
+overloads fell 30.2% and 8.0% from the preceding sweep. The extra waiting
+has a cost. Mean private opening rose from 34 to 63 ms and 109 to 184 ms
+respectively. All four workspaces were occupied in 35/114, 88/114,
+106/111 and 97/108 voter samples. Peak voter memory was 557 MiB or less
+in each run. Mean SQL queue time stayed below 1 ms. At the final 500/s
+step, image and page sync averaged 445 and 383 ms. These stages overlap.
+
+**Failures and verification.** A separate first 100/s warmup stopped with
+21 ambiguous commands during host compilation. Recovery confirmed one
+receipt and hit `NotLeader` on the next identity. Keep this failed ledger
+separate. The fresh 250/s run recovered a seed deadline on cell 36 with
+matching term 3, index 24, sequence 2 receipts and confirmation by voter 1.
+Between the two 500/s windows, a fresh setup failed on cell 737. All three
+voters reported no leader in term 4 and the recovery request returned
+`NotLeader`. That ledger remains unresolved. The last build now checks
+startup placement before each recovery request with a 30 s polling budget
+and the original expiry. The last run needed no seed retries, so only
+focused tests exercised the new election wait.
+
+All four measured windows had zero ambiguous commands and zero wrong-voter
+reads, including their warmups. Independent checks matched the reference
+model, all 3,000 pinned reads per run and archive coverage for every cell
+in 22.08, 18.74, 23.53 and 21.01 seconds. In both 500/s runs, all three
+voters agreed on a leader change from node 1 to node 3 for one group of
+20 cells. Group 24 changed from term 3 to 4 during warmup. Group 27
+changed from term 2 to 3 during measurement on the last build. The final
+placement assertion correctly failed both runs.
+
+No step met the traffic objectives. Capture heartbeat delays and Raft
+persistence stalls around elections, then reduce workspace retention
+before repeating 500/s. Keep 750/s, 1,020/s, the sustained run and Raft
+batching on hold.
+
+### Storage pressure and election diagnostics on 2026-12-17
+
+**Candidate `e3b708503`.** A tick can yield once to a heartbeat, append
+or corresponding response already at the head of the group queue. Only
+Raft processing can refresh leader contact. The pending tick remains
+due even if more messages arrive. Election and heartbeat intervals are
+unchanged.
+
+SQL workers share the existing three early releases per worker across
+the pool. A captured producer keeps its permit through resolution.
+An image sync owner can claim later files while the last current files
+are syncing. Each generation still requires its own directory proof.
+The four-owner bound remains. The single page helper becomes available
+when its blocking I/O ends, even if its paired image barrier is pending.
+
+**Colima rerun.** The preceding RF3 topology, worker budgets, arrival
+schedule and verification gates stayed fixed. All runs used fresh data.
+Concurrent host builds continued through portions of the trials. The
+guest's three ext4 volumes share one physical drive. These results are
+diagnostic. They do not isolate the cost of any one change.
+
+| Trial | Window | Reads/s | Commands/s | Command p99 ms | Rejected | Ambiguous | Election timeouts |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100/s | 120 s measurement | 50.00 | 34.36 | 2,449 | 1,838 | 0 | 0 |
+| 250/s | 30 s warmup | 118.43 | 29.40 | 3,185 | 2,679 | 22 | 0 |
+| 250/s repeat | 30 s warmup | 116.10 | 28.73 | 3,640 | 2,621 | 1 | 0 |
+| 100/s repeat | 30 s warmup | 49.47 | 15.83 | 4,603 | 984 | 34 | 4 |
+
+Rates and p99 include only successes inside each window. Rejections
+exclude generator skips. The three failed warmups skipped 361, 503
+and 10 arrivals respectively. All successful reads used the assigned
+voter. The completed 100/s window had no skips, 740 ms read p99,
+1,757 full-opening events, 498 ms mean mutation settlement and 510 MiB
+or less peak voter memory. The model, final placement, all 3,000 pinned
+replica reads and archive coverage in 22.48 seconds passed.
+
+Compared with the previous 100/s window, mean retained workspace time
+rose from 527 to 705 ms, and full occupancy rose from 35/114 to 82/108
+voter samples. Mean image sync was 427 ms versus 424 ms. Mean page sync
+rose from 300 to 390 ms and engine sync from 38 to 61 ms. Neither
+retention nor latency improved in this comparison.
+
+The 250/s setups recovered two seed deadlines and the final 100/s setup
+recovered one. All three seed journals passed offline verification.
+During the first 250/s warmup all three voters made little storage
+progress for several seconds. Three recovery receipt pairs matched
+before overload stopped recovery. The repeat verified the single
+ambiguous identity with both receipts and its follower read. That
+warmup still failed. The final 100/s warmup recorded responses from
+group 12 in term 4 after starting in term 3, with mean engine sync
+of 169 ms and mean root settlement of 2,168 ms. Two receipt pairs
+matched before another overload. Neither partial recovery reached
+follower verification. Preserve both ledgers without replaying expired
+identities.
+
+Stop before 500/s. The traffic and leadership goals remain open.
+Next, correlate per-group missed heartbeats with the time spent waiting
+for a log write, a root barrier or transport delivery. Rerun on isolated
+storage with no competing builds before assessing Raft batching.
+
+### Workspace retention and Raft persistence on 2026-12-17
+
+**Candidate `c33b88fc6`.** An eligible disposable public command can take
+a returned cleanup slot between joined inventory attempts or after its
+image is verified. When an opening is waiting, a resolving command can
+also free a slot for a frozen submitted writer on its SQL worker. The
+original proposal, preview, cell lease, bytes and receipt checks remain.
+Retirement joins any outstanding scratch cleanup before replying. A
+producer can now contribute a retained interval followed by a detached
+interval. Do not add the two timer counts to count commands.
+
+The worker checks the clock on each bounded turn and coalesces overdue
+ticks. No change to the election timeout, heartbeat interval, persistence
+proofs or Raft batching. The existing log worker remains separate. Up to
+four image and sixteen page sync tasks per runtime can enter blocking
+work. Other groups wait asynchronously. Each group's page store orders
+its own generations. Both required barriers must finish before the root
+can be selected. Image and page timers include lane waits and overlap.
+
+**Diagnostic sweep.** Three Colima voters with two CPUs and 4 GiB each,
+RF3, 1,000 cells in 50 groups, equal reads and mutations, two SQL workers,
+four single-slot workspaces and six shared early releases per voter.
+Each run used fresh data and a restarted guest. The three guest storage
+volumes share an external drive. Other host builds and variable swapping
+prevent attributing differences to the code alone.
+
+| Offered/s | Window | Reads/s | Commands/s | Command p99 ms | Rejected | Generator skips | Ambiguous | Election timeouts |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | 120 s measurement | 49.96 | 35.28 | 2,459 | 1,725 | 0 | 0 | 0 |
+| 250 | 30 s warmup | 124.33 | 24.07 | 3,122 | 2,980 | 22 | 4 | 0 |
+| 250 repeat | 30 s warmup | 120.63 | 20.23 | 4,377 | 3,054 | 145 | 3 | 4 |
+
+Only in-window successes contribute to rates and p99. At 100/s the
+runner confirmed the model, placement, all 3,000 pinned replica reads
+(11.73 ms p99, 81.32 ms maximum) and archive coverage in 26.12 s. All
+6,000 reads used their assigned voter. Of 6,000 commands, 4,275 succeeded
+including 41 late completions. There were 1,593 full-opening events and
+107 command deadline refusals. No sampled store was quarantined.
+
+| 100/s observation | Preceding storage pressure run | Current |
+| --- | ---: | ---: |
+| Mean retained interval | 705 ms | 454 ms |
+| Mean workspace capacity wait | 166 ms | 139 ms |
+| Mean occupied workspaces per voter | 3.45 | 2.72 |
+| Samples with all four occupied | 82/108 | 50/105 |
+| Mean command settlement | 498 ms | 538 ms |
+| Command p99 | 2,449 ms | 2,459 ms |
+| Server rejections | 1,838 | 1,725 |
+
+Both 250/s attempts failed before measurement. All seven ambiguous
+identities subsequently passed receipt and follower verification. The
+repeat returned higher terms in groups 13, 30 and 32. The first attempt
+had ambiguous writes in four groups despite no observed term change.
+Mean engine sync was 86 and 94 ms. Mean image sync including queueing
+was 1,324 and 1,532 ms, nearly the entire root settlement interval in
+each trial. This identifies a storage delay but does not prove which
+heartbeat was delayed. Separate image queue and device time and correlate
+per-group Ready persistence with peer delivery before retrying. Hold
+500/s and above, sustained qualification and Raft batching.
+
+**Intermediate results.** One page slot per voter in `1f56e832c`
+serialized unrelated stores. The 100/s warmup saw 1,654 ms mean root
+settlement, two ambiguous mutations and one election timeout. Four page
+slots in `0e5835006` yielded 38 ambiguous mutations and one election
+timeout in the 100/s measurement. All 40 identities across these two
+runs reconciled. A fresh repeat of the four-slot candidate verified
+3,000 replicas without ambiguity but rejected 2,153 commands. Mean page
+sync including queueing reached 1,278 ms versus 353 ms in the final run.
+
 ### P0 deliverables before independent-host qualification
 
 1. **Benchmark driver.** Reuse the [reference application](../../../tools/perf/raft_workload.rs)
@@ -1554,3 +1761,21 @@ safety/crash-recovery tests passing at every step):
 Every phase must pass full 3-replica verification, SIGKILL failover + rejoin
 catch-up, Raft log replay from the last sealed extent root after abrupt crash,
 and S3 archive coverage gates before enabling by default.
+
+### Roadmap implementation status
+
+The first mechanisms are implemented behind explicit options that default to
+off. They change no acknowledgement or durability rule, and every format
+marker stays at 1. Lab measurements on the 4-node profile are still pending,
+so the projected targets above are not yet evidence.
+
+| Mechanism | Status | Option | Contract |
+| --- | --- | --- | --- |
+| M4a leader lease reads | Implemented | `RaftRuntimeOptions::lease_reads` | A quorum `ReadIndex` grants a lease from its submission time for `(election_tick - 3) * tick * 0.9`. That is below the time a follower that acknowledged the heartbeat needs before it may vote for anyone else. A lease ends on a term, role or membership change, a pending configuration change, a park or a leadership transfer. A member that opens with a durable term above genesis refuses non-transfer votes and explicit campaigns for one election timeout less two ticks, so a lease it acknowledged before a restart stays exclusive. It needs automatic ticks, so manual ticks are refused. Every member must use the same setting and tick interval. Background probes renew a lease only while reads keep using it. |
+| M3 adaptive group commit | Implemented | `ReplicaLogOptions::group_commit_linger_us`, `group_commit_min_writers` | After draining queued disjoint writes, the storage worker waits up to the linger for groups that persisted recently. It waits only while at least `group_commit_min_writers` groups are active, for at most half the observed persistence time, and stops as soon as every active group has joined. A same-group write ends the wait and keeps its order. Replies still follow the sync that contains their writes. |
+| M4b warm read-only connections | Implemented | `RaftHostOptions::warm_readers` | After an application query over an extent root succeeds, its SQL worker parks the read-only connection, keyed by cell. A later query reuses it only for the same cell, group and root, with the same clock and randomness services and extent cache. A newer root drops the stale reader, so a reader never serves an older version than its authority. Parking restores the read-only authorizer, clears the progress handler and result limit, and releases SQLite's page cache and the image's cached extents. A parked reader keeps only its parsed schema and holds no scratch that apply, writers and active reads share. It keeps its own root pin and a group pin, so group retirement waits for it as it waits for parked writers. Parked readers close on retirement, handoff, shutdown, LRU displacement and ten idle seconds. A callback that fails or unwinds closes the connection it used. Framework reads still open a fresh connection. |
+| M6a per-peer control batching | Not started | — | Each control frame carries one authenticated route and receives one response. Batching needs a multi-route frame with a disposition per group, per-group admission and flow control, and a hard cutover in sender and receiver. |
+| M6b isolated tick and I/O lanes | Not started | — | The consensus worker could run on a caller-owned executor (`ExecutionDomain::spawn_on`). Its tick timer still binds to the domain's host runtime, and the simulated runtime has no lane-bound timer. Isolation on 2-vCPU nodes also needs OS thread priority for the blocking SQL and extent pools, which must be measured. |
+| M1 deferred extent-root materialization | Not started | — | Acknowledging before `cell_root_settle` moves the durable restart point to the last sealed root. The log purge floor must follow it, and restart must replay the committed suffix before serving. |
+| M5 delta-only staging | Not started | — | This depends on M1 promoting the warm writer's working state at commit. |
+| M2 multi-entry apply | Not started | — | Cells in a group already pipeline proposals up to `CellSqlLimits::group_pending_cells`. Applying several committed entries in one turn changes the one-entry `CellGroupApply` handoff between the runtime, the applier and the SQL host. |

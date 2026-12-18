@@ -645,12 +645,14 @@ impl RootBarriers {
                 .is_none_or(cellar_ltx::internal::ExtentBarrier::settled)
     }
 
+    pub(super) fn pages_pending(&self) -> bool {
+        self.pages.as_ref().is_some_and(|b| !b.settled())
+    }
+
     /// The two stores own independent files and barriers. A live worker
     /// can overlap the syncs, but must join both before selecting the root.
     pub(super) fn split_pending_pages(&mut self) -> Option<Self> {
-        if self.images.as_ref().is_some_and(|b| !b.settled())
-            && self.pages.as_ref().is_some_and(|b| !b.settled())
-        {
+        if self.images.as_ref().is_some_and(|b| !b.settled()) && self.pages_pending() {
             Some(Self {
                 pages: self.pages.take(),
                 images: None,
@@ -673,12 +675,7 @@ impl RootBarriers {
         use crate::raft::performance::Operation;
         let settle_pages = || -> Result<(), ManifestError> {
             if let Some(pages) = self.pages.as_ref().filter(|b| !b.settled()) {
-                let timer = performance.map(|p| p.timer(Operation::CellRootPageSync));
-                let result = pages.settle();
-                if let Some(timer) = timer {
-                    timer.finish(result.is_ok());
-                }
-                result?;
+                pages.settle()?;
             }
             Ok(())
         };
@@ -694,7 +691,6 @@ impl RootBarriers {
             settle_pages()?;
         }
         if let Some(images) = self.images.as_ref().filter(|b| !b.settled()) {
-            let timer = performance.map(|p| p.timer(Operation::CellRootImageSync));
             use cellar_ltx::internal::ExtentSync;
             let mut physical = None;
             let result = images.settle_observed(|event| match event {
@@ -710,9 +706,6 @@ impl RootBarriers {
                     }
                 }
             });
-            if let Some(timer) = timer {
-                timer.finish(result.is_ok());
-            }
             result.map_err(|_| ManifestError::Invalid("deferred image sync failed"))?;
         }
         if !pages_first {

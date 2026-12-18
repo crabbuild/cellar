@@ -134,6 +134,7 @@ pub use log_retention::{
     CellGroupLogCapacity, CellGroupLogRetentionLimits, CellGroupLogRetentionUsage,
 };
 mod read_authority;
+mod read_lease;
 mod recovery;
 pub(crate) use recovery::StagedCellGroupPartition;
 pub use recovery::{
