@@ -54,6 +54,7 @@ mod bundle_index_tests;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod bundle_scan_tests;
 mod bundle_snapshot;
+mod command;
 #[cfg(test)]
 mod follower_batch_tests;
 mod follower_file;
@@ -4484,6 +4485,14 @@ impl DurabilityOwner {
                 .expect("a new durability owner cannot install on a stopped LTX service")
         });
         let _ = manager.fleet_requested.set(fleet);
+        if fleet && manager.exposure.is_some() {
+            // The execution domain owns admission. Never keep a stopped
+            // replication stack alive through an application handle.
+            let _ = crate::asyncrt::services()
+                .gates()
+                .command_log
+                .set(Arc::downgrade(&manager));
+        }
         Self::from_claimed_registration(manager, fleet, ltx, ltx_tasks, registration)
     }
 

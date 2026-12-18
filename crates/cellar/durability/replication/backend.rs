@@ -3427,6 +3427,10 @@ impl LtxRepl {
         }
     }
 
+    pub(crate) fn command_timeout_ms(&self) -> u64 {
+        self.durability_timeout_ms
+    }
+
     /// A direct, synchronous durability pass for the rare eviction
     /// gates (not the hot write path). Also advances the cell's durable position
     /// so any output-gate waiters ride it.

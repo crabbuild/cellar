@@ -423,6 +423,7 @@ pub(crate) async fn gated_channel_send<T>(
 /// Input gates and request cancellation belong to one execution domain.
 /// Identical cell scopes in separate hosts must never share a holder or waiter.
 pub(crate) struct GateService {
+    pub(crate) command_log: std::sync::OnceLock<std::sync::Weak<crate::node_log::NodeLogManager>>,
     pub(crate) cells: Mutex<HashMap<String, CellGate>>,
     waiters: Mutex<HashMap<String, Vec<GateWake>>>,
     pub(crate) engagements: Arc<AtomicUsize>,
@@ -436,6 +437,7 @@ pub(crate) struct GateService {
 impl Default for GateService {
     fn default() -> Self {
         Self {
+            command_log: Default::default(),
             cells: Mutex::new(HashMap::new()),
             waiters: Mutex::new(HashMap::new()),
             engagements: Arc::new(AtomicUsize::new(0)),

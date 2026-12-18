@@ -118,8 +118,21 @@ class StoreProxy(http.server.BaseHTTPRequestHandler):
                 status, headers, body = result.status, result.getheaders(), result.read()
             finally:
                 conn.close()
+        if self.server.reject_after_upload and self.command == "PUT" and "/ltx/" in key and status == 200:
+            self.server.reject_after_upload = False
+            self.server.reject_owner = True
+        if self.server.reject_owner and self.command == "GET" and key.endswith("/own.json"):
+            self.server.reject_owner = False
+            self.server.owner_refused = True
+            status, headers, body = 403, [], b""
         if self.command == "GET" and key == self.server.transient_read:
             self.server.transient_read = None
+            status, headers, body = 503, [], b""
+        if (self.server.drop_command_binding and self.command == "PUT"
+                and key.startswith("fleet/commands/") and status == 200):
+            # Storage committed the intent. Hide the reply from its writer.
+            self.server.drop_command_binding = False
+            self.server.binding_lost = True
             status, headers, body = 503, [], b""
         if self.server.recovery_trace is not None and status == 200:
             if self.command == "PUT" and key == "nodes/node1.json":
@@ -209,7 +222,10 @@ class Lab:
         self.proxy.stale_sample, self.proxy.stale_reads = None, 0
         self.proxy.pressure = {}
         self.proxy.counts_only = False
+        self.proxy.reject_after_upload = self.proxy.reject_owner = self.proxy.owner_refused = False
         self.proxy.transient_read = None
+        self.proxy.drop_command_binding = False
+        self.proxy.binding_lost = False
         self.proxy.meter = None
         self.proxy.delay_list_ms = 0
         self.proxy.recovery_trace = None
