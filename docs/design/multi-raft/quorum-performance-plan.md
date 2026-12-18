@@ -1574,6 +1574,11 @@ With `tick_ms` 200 instead of 100 at 500 ops/s, warmup passed (15,000 of
 keeps the 60 s interval authoritative while a restarted follower replays
 from its durable root to the same applied root.
 
+Disabling the 500 µs group-commit linger at 500 ops/s failed: 58,095
+completed, 959 rejected and 3 ambiguous (all reconciled) versus 59,016
+completed, 852 rejected and none ambiguous with the linger. The linger
+contributes; keep it.
+
 ### P0 deliverables before independent-host qualification
 
 1. **Benchmark driver.** Reuse the [reference application](../../../tools/perf/raft_workload.rs)
