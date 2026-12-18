@@ -119,7 +119,7 @@ SHARDS = (
     --test=native_facets --test=native_filesystem --test=native_html_rewriter --test=native_http_buffer
     --test=native_identifiers --test=native_kv --test=native_loader --test=native_loader_policy
     --test=native_local_store --test=native_log --test=native_log_protocol --test=native_loopback
-    --test=native_node --test=native_outbound_websocket --test=native_outbox --test=native_queue
+    --test=native_node --test=workerd_native --test=native_outbound_websocket --test=native_outbox --test=native_queue
     --test=native_replication --test=native_replication_reload --test=native_rpc_check
     --test=native_rpc_decode_allocation --test=native_rpc_failure_provenance
     --test=native_rpc_reply_allocation --test=native_rpc_response --test=native_runtime

@@ -79,6 +79,14 @@ jobs:
           node tools/sandbox/compat/build.mjs
           npm test --prefix tools/sandbox/cloudflare-v1
           npm run build --prefix tools/sandbox/cloudflare-v1
+      - name: Pinned Workers reference and S3 meter checks
+        if: matrix.profile == 'adapters'
+        run: |
+          npm ci --ignore-scripts --prefix tools/qualification/workerd
+          npm test --prefix tools/qualification/workerd
+          npm run check --prefix tools/qualification/workerd
+          npm run build --prefix tools/qualification/workerd
+          node --test tools/perf/s3_proxy.test.mjs
       - name: Chat UI desktop and mobile behavior
         if: matrix.profile == 'adapters'
         run: |
@@ -91,6 +99,9 @@ jobs:
           CELLAR_FS_CONCURRENCY_REPORT_DIR: ${{ runner.temp }}/filesystem-concurrency-combined
         # Independent native fixtures own short leases and concurrent runtimes.
         run: cargo test --locked -p cellar-container -p cellar-guest -p cellar-javascript --features cellar-javascript/embed,cellar-javascript/node -- --test-threads=1
+      - name: Compare embedded V8 and Node with workerd
+        if: matrix.profile == 'adapters'
+        run: cargo test --locked -p cellar-javascript --features embed,node --test workerd_profiles -- --ignored --nocapture --test-threads=1
       - name: Node-only feature
         if: matrix.profile == 'node-only'
         env:
