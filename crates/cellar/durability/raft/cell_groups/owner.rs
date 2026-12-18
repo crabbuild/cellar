@@ -525,7 +525,10 @@ impl CellGroupOwner {
             id: group.identity().member.get(),
             applied: current.marker().position().index.get(),
             election_tick: super::read_lease::ELECTION_TICKS as usize,
-            heartbeat_tick: 2,
+            // 400 ms heartbeats: at 600 ops/s the 200 ms cadence produced
+            // 324,563 control exchanges (367 s cumulative, 1.13 ms mean) and
+            // was a large share of runtime-worker wakeups. Election is 2 s.
+            heartbeat_tick: 4,
             check_quorum: true,
             pre_vote: true,
             read_only_option: ::raft::ReadOnlyOption::Safe,
