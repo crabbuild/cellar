@@ -29,6 +29,8 @@ mod node_http;
 mod node_preserve;
 #[path = "support/node_retirement.rs"]
 mod node_retirement;
+#[path = "support/node_s3bench.rs"]
+mod node_s3bench;
 use anyhow::{ensure, Context as _, Result};
 use cellar::bucket::Bucket;
 use cellar::engine_api::HttpResponse;

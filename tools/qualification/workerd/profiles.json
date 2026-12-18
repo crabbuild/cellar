@@ -1,0 +1,8 @@
+{
+  "kv-roundtrip": ["rust", "python", "node", "v8"],
+  "sql-order": ["rust", "python", "node", "v8"],
+  "transaction-nesting": ["rust", "node", "v8"],
+  "socket-close": ["node"],
+  "stream-cancel": ["node"],
+  "rpc-disposal": ["node", "v8"]
+}
