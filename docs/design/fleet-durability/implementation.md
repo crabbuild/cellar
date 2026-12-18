@@ -15,8 +15,10 @@ failed availability attempts. The [placement, retirement and recovery
 report](fd-07-10.md) records local acceptance for FD-07 through FD-10.
 The [ownership, cost and command report](fd-11-13.md) records local acceptance
 for FD-11 through FD-13.
-Keep the protected profile opt-in on disposable deployments. Independent-host qualification and
-the [deployment campaign](qualification.md#deployment-campaign) remain open.
+[FD-14 and FD-15](fd-14-15.md) remain blocked. The release decision is
+**hold**. Keep the protected profile opt-in on disposable deployments.
+Use the [release runbook](release-runbook.md) for the outstanding
+[deployment campaign](qualification.md#deployment-campaign).
 FD-01 through FD-15 form
 the protected Fleet release. FD-16 and FD-17 are separate decisions that
 can finish with a documented rejection.

@@ -231,7 +231,7 @@
       "id": "FD-14",
       "title": "Run distributed release qualification",
       "owner": "Qualification and operations",
-      "status": "TODO",
+      "status": "BLOCKED",
       "depends_on": [
         "FD-09",
         "FD-10",
@@ -257,13 +257,15 @@
         "F15",
         "F16"
       ],
-      "evidence": []
+      "evidence": [
+        "fd-14-15.md"
+      ]
     },
     {
       "id": "FD-15",
       "title": "Verify canary and safe recovery",
       "owner": "Operations and release",
-      "status": "TODO",
+      "status": "BLOCKED",
       "depends_on": [
         "FD-14"
       ],
@@ -271,7 +273,9 @@
         "F16",
         "F17"
       ],
-      "evidence": []
+      "evidence": [
+        "fd-14-15.md"
+      ]
     },
     {
       "id": "FD-16",

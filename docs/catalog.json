@@ -710,6 +710,18 @@
       "category": "Design and evidence"
     },
     {
+      "path": "design/fleet-durability/fd-14-15.md",
+      "title": "Fleet release decision and failure evidence",
+      "summary": "Record FD-14 qualification, the two intermittent regressions and the isolated FD-15 rehearsal.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
       "path": "design/fleet-durability/implementation.md",
       "title": "Fleet durability implementation plan",
       "summary": "Deliver stronger ordinary Fleet durability in dependency order, from reproducible failure traces through controlled deployment and safe disk retirement.",
@@ -725,6 +737,18 @@
       "path": "design/fleet-durability/qualification.md",
       "title": "Fleet durability acceptance and rollout",
       "summary": "Define the tests, failure evidence, deployment decisions and recovery actions required to ship protected Fleet durability.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/fleet-durability/release-runbook.md",
+      "title": "Protected Fleet qualification and canary runbook",
+      "summary": "Collect deployment evidence and rehearse a failed rollout without weakening an existing fleet.",
       "roles": [
         "builder",
         "platform",

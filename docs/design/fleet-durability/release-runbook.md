@@ -1,0 +1,165 @@
+<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+
+# Protected Fleet qualification and canary runbook
+
+Purpose: Collect deployment evidence and rehearse a failed rollout without weakening an existing fleet.
+
+[Acceptance gates](qualification.md) · [Task inventory](tasks.json) · [Recovery](../../18-recovery-backup.md)
+
+## Local controls
+
+Use a private directory outside the checkout on the build volume. Keep
+raw journals, disk IDs, topology, provider logs and credentials private.
+Use the pinned toolchain, lockfile and the same executables throughout.
+The [local runner](../../../tools/perf/fleet_matrix.py) records hashes of
+the inputs, subprocess outcomes and evidence. It rejects a changed input,
+a failed attempt, an incomplete group or modified results. An interrupted
+run without the final index is incomplete. Never edit it into a pass.
+
+```sh
+umask 077
+RUN=$(mktemp -d "$HOME/Workspace/CrabBuild/fleet-release-XXXXXX")
+nice cargo build --locked --all-features -j 2 -p cellar-main --bin cellar-perf-fault-cells --bin cellar-native-counter
+nice cargo build --locked --all-features -j 2 -p cellar-admin --bin cellar-dashboard
+python3 tools/perf/fleet_matrix.py "$RUN/local" --groups regression controls faults scale
+python3 tools/perf/fleet_matrix.py "$RUN/local" --audit
+```
+
+Use one group at a time for diagnosis. Keep failed directories and repeat
+the whole campaign for a release candidate. A local pass is insufficient
+for release. Local host names and zone labels share one failure domain.
+Run the [deterministic and container checks](qualification.md#reproduction-path)
+separately. The same candidate must pass all [cases](qualification.md#acceptance-cases).
+
+The [mixed-owner driver](../../../tools/perf/fleet_campaign.py) journals
+one write per cell, then consumes and drops a response. It kills one
+owner or withholds all three original directories for the Bucket control.
+It audits the original ledger before reconciling the lost response. It
+then verifies a new write, checks observations through alternate ingresses,
+requires joined preserving shutdown, restarts from the retained disks,
+audits again and requires a second joined shutdown. Check that each
+ingress sees at most one owner at a given epoch. In the 10,000-cell
+exercise the resident limit remains 256 per process, so this includes
+eviction and hydration work. Report all failures separately from latency.
+
+## Independent hosts
+
+The [distributed coordinator](../../../tools/perf/fleet_release.py) runs
+against a deployment owner's **disposable** infrastructure adapter. It
+does not provision an account, authorize a deployment, or grant traffic.
+Obtain the approved inventory, provider pricing, workload objectives and
+adapter from the infrastructure owner. No credentials belong in the plan.
+Use one manifest per provider. Verify its digest with the reviewer before
+running. Invoking the schedule without execution arguments has no effects.
+
+```sh
+python3 tools/perf/fleet_release.py "$MANIFEST"
+python3 tools/perf/fleet_release.py "$MANIFEST" --adapter "$LAB_ADAPTER" --output "$RUN/hosts"
+```
+
+### Manifest and adapter contract
+
+Supply JSON with the following fields. The
+[test fixture](../../../tools/perf/test_fleet_release.py) shows the shape
+using synthetic thresholds. These values have no deployment approval.
+
+| Field | Required content |
+| --- | --- |
+| `version`, `disposable`, `run` | 1, true and a fresh isolated run identifier |
+| `provider`, `reviewer`, `network`, `platform`, `storage`, `prices` | Approved scope and immutable spec or price references |
+| `hosts` | Ten distinct host IDs with zones, each as an object with `id` and `zone`. First five span all three zones, first six have two per zone. |
+| `reference`, `candidate` | Each has full Git `revision`, lockfile SHA-256 `lock`, executable SHA-256 `artifact` and `build` command |
+| `adapter` | SHA-256 of the approved provider executable |
+| `policy` | Effective protected node map and budgets with two required followers, target two, distinct zones. The separate Bucket control must have no outstanding witness debt. |
+| `seed`, `deadline_ms`, `soak_seconds` | Fixed workload seed, original positive request deadline, at least 86,400 seconds per transport |
+| `objectives` | Per-case maximums for the coordinator's `LIMITS`, plus minimum `min_ops_s`. Include declared idle cost and successful write cost in the same currency. |
+
+For each transport the coordinator alternates reference and candidate
+order across three pairs for zone loss, owner plus follower loss, all
+witnesses withheld, Bucket restore and 5→10→5 elasticity. The separate
+candidate soak uses absolute limits. Each attempt gets a unique prefix.
+Start with an empty disposable bucket namespace. The adapter must refuse
+an existing prefix, shared host identity, wrong executable or ambiguous
+resource ownership. It must independently verify the actual provider
+inventory and report the measured placement. Respect the frozen seed,
+fault schedule, resource limits and request deadlines.
+
+The adapter receives one argument and runs in a new attempt directory.
+Read `input.json` with `spec` and `attempt`. For `exercise`, launch the
+selected artifact, inject that case's faults, save evidence and close
+admission. For `preserve`, join work and retain all disks, identities,
+reservations and evidence, even following a partial failure. Preserve is
+called from a finally block. If the adapter changes or the controller
+is interrupted, close admission and preserve through the approved
+operator interface before proceeding. No automatic retry or deletion.
+
+Write `report.json` containing the exact attempt, build, seed, deadline
+and policy, actual `placement` stages with `active` IDs and `assignments`
+of owner and followers, observed `faults` keyed by the case's required
+events, measured seconds, success count, metrics and explicit zero
+counts for every safety violation. Supply `files` mapping the following
+base names to the SHA-256 of each JSON file.
+
+- `ledger.json` contains one record per cell. Include the cell ID,
+  original `issued` operations in the [receipt format](../../../tools/perf/faults.py),
+  `audit_before_replay`, `before` and `reconciled` snapshots. Record
+  definite refusals and ambiguous-absent operations separately in the raw
+  trace. With all witnesses withheld, require null `before`, false
+  `replayed` and actual startup refusal.
+- `faults.json` contains independent observations for every injection.
+- `samples.json` contains per-window resource, cost and latency metrics.
+  Retain original timestamped samples including p50, p95, p99, denominators,
+  pool caps, exposure, request counts, stored byte-hours and traffic.
+- `shutdown.json` contains joined stop reports and `joined` and
+  `preserved` booleans.
+
+The coordinator checks consistency, objectives, witnessed faults and
+receipt contents. An independent reviewer must still verify physical
+placement, provider events, fault timing, raw metrics, complete ledgers,
+pricing, denominators and the deterministic and local results against the
+same artifact. Archive the resulting checksums separately. Missing or
+failed evidence blocks FD-14. Do not advance to FD-15 on a partial run.
+
+## Canary and stop procedure
+
+The [isolated rehearsal](../../../tools/perf/fleet_canary.py) uses a new
+loopback-only RustFS store. It cannot target a deployed fleet or reopen
+traffic. It can be exercised while the distributed gate remains closed.
+
+```sh
+python3 tools/perf/fleet_canary.py "$RUN/drill-http" --transport http
+python3 tools/perf/fleet_canary.py "$RUN/drill-stream" --transport stream
+```
+
+For deployment, require completed FD-14 and operator sign-off first.
+Use the exact approved build and fresh prefix with independent disk
+identities. Provision the immutable authority once using the
+[protected profile](fd-03.md). Set `CELLAR_DURABILITY=fleet` and
+`CELLAR_FLEET_POLICY` consistently across the CLI nodes. In an embedded
+application use `FleetDurabilityPolicy::provision` on fresh storage and
+`Node::start_with_fleet_policy`. Keep current defaults elsewhere.
+Route only a bounded, new workload. Use the
+[SDK command](../../../crates/cellar/application/README.md#require-per-cell-bucket-coverage)
+when the client requires direct Bucket proof. Retain bindings and
+application receipts together. Neither expires automatically.
+
+| Alert or failed check | Operator action |
+| --- | --- |
+| Missing samples, unsigned or incompatible build, changed profile, reused disk, contradictory owner at one epoch | Stop admission and preserve the evidence. Check actual topology, pinned policy digest, generation and lease. |
+| Fewer than two independent eligible witnesses, increasing churn, sustained fallback or blown latency or cost objective | Freeze expansion. Inspect internal state and the [proof observations](fd-02.md). Require verified Bucket fallback, then repair placement. |
+| Exposure trip, oldest uncovered work past policy, peak above a pool limit or absent resource data | Stop expansion. Close writes if proof is uncertain. Check follower disks, upload headroom and store health. Never refund unproven work. |
+| Blocked predecessor, missing receipt, conflicting result or uncertain stop | Close traffic. Restore the exact witness and retained history. Never erase a prefix, reset the minimum, or retry before audit. |
+
+Pause optional rebalance with `CELLAR_REBALANCE_INTERVAL_MS=0` on a
+compatible restart or disable embedded maintenance rebalancing. Fixed
+batching remains the production policy. Preserve mandatory flushes and
+proof deadlines. Follow the [retirement CLI procedure](fd-07-10.md)
+for an excluded disk. Retain every nonterminal operation and resume
+using its original identity. No release decision authorizes deletion.
+
+After an interrupted rollout, repair forward with the same protocol and
+record shapes. Recheck policy and original disk identity, restore the
+predecessor, compare original receipts and owner epochs through each
+ingress, then replay the ambiguous ID and prove a new write. Require
+healthy budgets and a complete joined shutdown drill. Only the deployment
+owner can resume canary traffic after reviewing those results.

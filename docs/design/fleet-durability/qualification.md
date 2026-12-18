@@ -41,7 +41,9 @@ language and feature configurations as those surfaces change.
 Use the [existing disposable Fleet harness](../../../tools/perf/README.md#writes-in-flight-and-ambiguous-responses)
 with a fresh candidate image from that guide and isolated storage. This
 is the container control run. The [native fault cuts](../../../tools/perf/README.md#native-follower-recovery-cuts)
-cover local recovery before replay. The multi-host driver belongs to FD-14.
+cover local recovery before replay. Follow the [release runbook](release-runbook.md)
+for the local matrix, provider adapter and isolated canary rehearsal.
+See the [current release decision](fd-14-15.md) before scheduling a rollout.
 
 ```sh
 python3 -m unittest discover -s tools/perf -p 'test_faults.py'
