@@ -21,7 +21,7 @@ umask 077
 RUN=$(mktemp -d "$HOME/Workspace/CrabBuild/fleet-release-XXXXXX")
 nice cargo build --locked --all-features -j 2 -p cellar-main --bin cellar-perf-fault-cells --bin cellar-native-counter
 nice cargo build --locked --all-features -j 2 -p cellar-admin --bin cellar-dashboard
-python3 tools/perf/fleet_matrix.py "$RUN/local" --groups renewal expiry regression controls faults scale
+python3 tools/perf/fleet_matrix.py "$RUN/local" --groups renewal tail expiry regression controls faults scale
 python3 tools/perf/fleet_matrix.py "$RUN/local" --audit
 ```
 
@@ -37,6 +37,17 @@ a definite failure for the read and an ambiguous outcome for the write.
 The same process must publish an expiry beyond the stalled candidate,
 return the original receipt and grant fresh Fleet credit with uploads
 blocked. The test preserves the original renewal timer and watchdog.
+
+The `tail` cases serialize reads and writes to the first owner's lease
+key in the local proxy. Delay one conditional PUT by 1.2 seconds and
+the next by 6.838 seconds. Check both actual store responses and the
+owner's ambiguous completion. The second candidate must be issued
+before the usual one-third interval. Require a later expiry in the
+same generation, the original receipt, a fresh peer-proven write with
+data uploads denied and joined shutdown. Inspect `tail.json` for the
+two expiry samples and measured delays. This is a repeatable storage
+fault derived from the slowest observed write. The preceding delay is
+a test input. It does not reconstruct a particular owner's history.
 
 The separate expiry case runs on a fresh prefix. It blocks data uploads
 after the first write and verifies a second receipt with peer credit.
@@ -70,6 +81,11 @@ time and monotonic duration. A null status means transport failure.
 These intervals cover the proxy's request through receipt of the RustFS
 body. They exclude time waiting for the actor and downstream delivery.
 Lease and registry categories include other readers of the same keys.
+The `lease_writes` field separately retains the last 256 PUTs for each
+lab lease key, including fast completions and transport failures. A key
+identifies the record being written. A recovery claimant may also write
+that record. Compare the timestamps with `node_lease_self_read` warnings
+for failed reads and reads taking at least 250 ms.
 
 Correlate slow calls with `node_lease_attempt` in each node log. A renewal
 timeout in `Predecessor` or `Registry` occurred before write submission.
@@ -79,6 +95,16 @@ result requires readback. Compare `wait_overrun_ms` and
 `prior_authority_headroom_ms` with the watchdog event before drawing
 conclusions about store latency or scheduling. Never widen the lease to
 turn a failed trial into a pass.
+
+The usual renewal starts one third of a TTL after the sample that set
+the expiry. The scheduler subtracts the time already consumed by the
+previous acquisition or renewal, including any readback. Periodic
+renewals are spaced at least one fifth of a TTL apart. Publication
+nudges still run immediately. After failure the scheduler deducts
+time spent waiting from the retry delay and keeps a short backoff
+bounded by the remaining authority on both clocks. Earlier attempts
+can increase store request counts. Neither an attempt nor an expired
+response grants authority.
 
 ## Independent hosts
 

@@ -28,11 +28,20 @@ class StoreTiming:
         self.lock = threading.Lock()
         self.totals = defaultdict(Counter)
         self.slow = deque(maxlen=256)
+        # A burst of data writes or fleet-wide lease GETs must not displace
+        # the renewal history needed to explain a particular node's fence.
+        self.lease_writes = {node: deque(maxlen=256) for node in NODES}
 
     def record(self, method, key, status, elapsed_ms):
         family = ("lease" if key.startswith("nodes/") else
                   "registry" if key.startswith("fleet/incoming/") else "other")
+        completed_ms = time.time_ns() // 1_000_000
         with self.lock:
+            if family == "lease" and method == "PUT":
+                for node, history in self.lease_writes.items():
+                    if key == f"nodes/{node}.json":
+                        history.append(dict(completed_ms=completed_ms, status=status, elapsed_ms=elapsed_ms))
+                        break
             stats = self.totals[family + "_" + method]
             stats["count"] += 1
             stats["max_ms"] = max(stats["max_ms"], elapsed_ms)
@@ -40,12 +49,13 @@ class StoreTiming:
                 stats["transport_errors"] += 1
             if elapsed_ms >= 250:
                 stats["slow"] += 1
-                self.slow.append(dict(completed_ms=time.time_ns() // 1_000_000, family=family,
+                self.slow.append(dict(completed_ms=completed_ms, family=family,
                                       method=method, status=status, elapsed_ms=elapsed_ms))
 
     def snapshot(self):
         with self.lock:
-            return dict(totals={k: dict(v) for k, v in self.totals.items()}, slow=list(self.slow))
+            return dict(totals={k: dict(v) for k, v in self.totals.items()}, slow=list(self.slow),
+                        lease_writes={node: list(rows) for node, rows in self.lease_writes.items()})
 
 
 class CampaignProxy(StoreProxy):

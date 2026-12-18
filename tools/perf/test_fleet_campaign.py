@@ -49,6 +49,21 @@ class CampaignTests(unittest.TestCase):
         self.assertIsNone(sample["slow"][-1]["status"])
         self.assertNotIn("private", json.dumps(sample))
 
+    def test_per_node_lease_history_survives_unrelated_store_traffic(self):
+        timing = StoreTiming()
+        timing.record("PUT", "nodes/node1.json", None, 71)
+        for i in range(300):
+            timing.record("PUT", "nodes/node2.json", 200, i)
+            timing.record("GET", "nodes/node1.json", 200, 500)
+            timing.record("PUT", "nodes/private.json", 200, 7000)
+        rows = timing.snapshot()["lease_writes"]
+        self.assertEqual(set(rows), {"node1", "node2", "node3"})
+        self.assertEqual([r["elapsed_ms"] for r in rows["node2"]], list(range(44, 300)))
+        self.assertEqual(len(rows["node1"]), 1)
+        self.assertIsNone(rows["node1"][0]["status"])
+        self.assertEqual(rows["node1"][0]["elapsed_ms"], 71)
+        self.assertEqual(rows["node3"], [])
+
     def test_proxy_uses_fresh_upstream_connections_without_retrying_lost_writes(self):
         handler = object.__new__(CampaignProxy)
         handler.command, handler.path, handler.headers = "PUT", "/lab/nodes/n.json", {}
@@ -77,12 +92,13 @@ class CampaignTests(unittest.TestCase):
 
     def test_groups_are_disjoint_and_cover_both_transports(self):
         cases = {}
-        for group in ("regression", "controls", "scale", "faults", "canary", "renewal", "expiry"):
+        for group in ("regression", "controls", "scale", "faults", "canary", "renewal", "expiry", "tail"):
             for name, driver, args in scenarios(group):
                 self.assertNotIn(name, cases)
                 cases[name] = (driver, args)
         for transport in ("stream", "http"):
             self.assertEqual(cases["renewal-" + transport], ("lease", ["--transport", transport]))
+            self.assertEqual(cases["tail-" + transport], ("lease", ["--transport", transport, "--tail"]))
             self.assertEqual(cases["expiry-" + transport], ("lease", ["--transport", transport, "--outage"]))
             self.assertEqual(cases["canary-" + transport], ("canary", ["--transport", transport]))
             self.assertIn("10000", cases["scale-" + transport][1])

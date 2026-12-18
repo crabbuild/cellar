@@ -7,6 +7,7 @@ import argparse
 import json
 from pathlib import Path
 import threading
+import time
 
 from faults import Ledger, validate_snapshot
 from fleet_campaign import NODES, check_owner, policy_for_lab, state, stop
@@ -14,8 +15,34 @@ from fleet_witness import Lab, StoreProxy, request, require, save, wait
 from run import shutdown_proof
 
 
+class LeaseTail:
+    """Serialize one lab lease key through two slow conditional writes."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.done = threading.Event()
+        self.writes = []
+
+    def exchange(self, forward, method, key, data):
+        # A GET queued behind the delayed PUT must observe the real CAS
+        # outcome. Never manufacture a record or replay a cancelled write.
+        with self.lock:
+            if method != "PUT" or len(self.writes) >= 2:
+                return forward(key, data)
+            started = time.monotonic_ns()
+            time.sleep((1.2, 6.838)[len(self.writes)])
+            result, body = forward(key, data)
+            self.writes.append(dict(expires_ms=json.loads(data)["expires_ms"], status=result.status,
+                                    elapsed_ms=(time.monotonic_ns() - started) // 1_000_000))
+            if len(self.writes) == 2:
+                self.done.set()
+            return result, body
+
+
 class RenewalProxy(StoreProxy):
     def exchange(self, key, data):
+        tail = self.server.tail
+        if tail is not None and key == "nodes/node1.json":
+            return tail.exchange(super().exchange, self.command, key, data)
         cut = self.server.cut
         if cut is not None and (self.command, key) == cut[:2]:
             _, _, entered, release = cut
@@ -111,7 +138,37 @@ def expire(lab, policy, registry):
     verify_late_write(late)
 
 
-def exercise(lab, *, outage=False):
+def slow_renewals(lab, generation):
+    tail = LeaseTail()
+    log = lab.root / "node1.log"
+    start = log.stat().st_size
+    lab.proxy.tail = tail
+    try:
+        require(tail.done.wait(25), "missing delayed lease writes")
+    finally:
+        lab.proxy.tail = None
+        save(lab.root / "tail.json", tail.writes)
+    require(all(row["status"] == 200 for row in tail.writes), "delayed CAS did not land")
+    first, second = tail.writes
+
+    def renewed():
+        require(lab.nodes["node1"].poll() is None, "owner stopped during delayed renewal")
+        lease = lab.lease()
+        require(lease["generation"] == generation, "unexpected replacement")
+        return lease["expires_ms"] > second["expires_ms"]
+
+    wait("same owner renewed past delayed write", renewed, 12)
+    with log.open("rb") as stream:
+        stream.seek(start)
+        lines = stream.read().decode().splitlines()
+    require(any('event="node_lease_attempt"' in line and 'outcome="ambiguous"' in line
+                and 'phase=Submitted' in line for line in lines), "no ambiguous submitted renewal")
+    require(0 < second["expires_ms"] - first["expires_ms"] < 3_333,
+            "renewal did not move ahead of the normal cadence")
+
+
+def exercise(lab, *, outage=False, tail=False):
+    lab.proxy.tail = None
     lab.proxy.cut = None
     lab.start()
     policy = policy_for_lab()
@@ -125,7 +182,9 @@ def exercise(lab, *, outage=False):
         require(ledger.attempt(first, lab.url()), "original write failed")
         before = state(lab, "node1")
         registry = "fleet/incoming/" + policy["nodes"]["node1"]["disk"] + ".json"
-        if not outage:
+        if tail:
+            slow_renewals(lab, before["generation"])
+        elif not outage:
             interrupt(lab, "Registry", "GET", registry, "definite_failure")
             interrupt(lab, "Submitted", "PUT", "nodes/node1.json", "ambiguous")
         validate_snapshot([first], json.loads(request(lab.url())), final=True)
@@ -162,10 +221,12 @@ if __name__ == "__main__":
     parser.add_argument("root", type=Path)
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--transport", choices=("http", "stream"), required=True)
-    parser.add_argument("--outage", action="store_true", help="hold a lease write through expiry and replacement")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--tail", action="store_true", help="delay two lease writes and queue reads behind them")
+    mode.add_argument("--outage", action="store_true", help="hold a lease write through expiry and replacement")
     args = parser.parse_args()
     lab = Lab(args.root.resolve(), args.binary.resolve(), "fleet", args.transport, handler=RenewalProxy)
     try:
-        exercise(lab, outage=args.outage)
+        exercise(lab, outage=args.outage, tail=args.tail)
     finally:
         lab.close()

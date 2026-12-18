@@ -32,6 +32,8 @@ def scenarios(group):
                 yield f"{mode}-{transport}", "campaign", [*flags, "--mode", mode, "--cells", "128"]
         elif group == "renewal":
             yield "renewal-" + transport, "lease", flags
+        elif group == "tail":
+            yield "tail-" + transport, "lease", [*flags, "--tail"]
         elif group == "expiry":
             yield "expiry-" + transport, "lease", [*flags, "--outage"]
         elif group == "canary":
@@ -62,7 +64,7 @@ def scenarios(group):
 def freeze(binaries, groups):
     scripts = {Path(__file__).resolve(), HERE / "fleet_witness.py", HERE / "fleet_cost.py",
                HERE / "faults.py", HERE / "run.py", HERE.parent / "fleet_retire.py"}
-    if set(groups) & {"canary", "renewal", "expiry"}:
+    if set(groups) & {"canary", "renewal", "expiry", "tail"}:
         scripts.add(HERE / "fleet_campaign.py")
     scripts.update(HERE / f"fleet_{script}.py" for group in groups for _, script, _ in scenarios(group))
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO, text=True).strip()
@@ -122,7 +124,7 @@ def main():
     parser.add_argument("--dashboard", type=Path, default=Path("target/debug/cellar-dashboard"))
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--audit", action="store_true")
-    mode.add_argument("--groups", choices=("regression", "controls", "scale", "faults", "canary", "renewal", "expiry"), nargs="+")
+    mode.add_argument("--groups", choices=("regression", "controls", "scale", "faults", "canary", "renewal", "expiry", "tail"), nargs="+")
     args = parser.parse_args()
     root = args.root.resolve()
     if not args.audit:
