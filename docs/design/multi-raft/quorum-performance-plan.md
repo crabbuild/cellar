@@ -1687,7 +1687,20 @@ measurement failed: 67,662 completed, 1,456 rejected and 160 ambiguous
 with 27 elections and 275 deadline refusals, against the 6-permit pass
 (69,258 completed, 1,390 rejected, no ambiguous). Load average rose to
 14 during the run, so this is not a clean comparison; 12 permits are
-reverted again (`0cd8d2bbb`) to the verified 6-permit pass.
+reverted again (`0cd8d2bbb`) to the verified 6-permit pass. A later
+pre-change baseline run re-passed 600 ops/s on the quiet host: 578.3
+in-window ops/s, 69,483 completed, 1,580 rejected, 0 ambiguous, 0
+elections, command p50/p99 57.5/921.9 ms, read p50/p99 9.3/543.1 ms.
+
+**Dispatch-turn independent authority fast path (rejected).**
+`386c089a8` answered an `IndependentCell` authority on the dispatch turn
+when the group was already admissible (no queued request, owner idle, no
+pending effect/completion/tick/park, byte budget available), mirroring
+the at-least read dispatch fast path. At 600 ops/s it failed: 67,542
+completed, 1,660 rejected, 42 ambiguous, 29 elections,
+`cell_command_authority` 26.4 ms mean. A paired pre-change baseline run
+immediately after passed on the same host (above), with
+`cell_command_authority` 19.1 ms. Reverted by `ef7ef9574`.
 
 ### P0 deliverables before independent-host qualification
 
