@@ -1,0 +1,69 @@
+{
+  "pin": "1.20261216.1",
+  "version": "workerd 2026-12-16\nv8 16.0.141.12",
+  "digest": "9a6a4f750353f1ba90ee1c2dbbb49f7236d2160449c3b2083e02f3a502031b3d",
+  "cases": {
+    "kv-roundtrip": [
+      "missing",
+      {
+        "version": 1,
+        "values": [
+          false,
+          null,
+          "雪"
+        ]
+      },
+      0,
+      "missing"
+    ],
+    "sql-order": [
+      [
+        1,
+        "a'b"
+      ],
+      [
+        2,
+        null
+      ]
+    ],
+    "transaction-nesting": [
+      3,
+      3,
+      5
+    ],
+    "socket-close": [
+      [
+        "message",
+        "last"
+      ],
+      [
+        "close",
+        1000,
+        "complete"
+      ]
+    ],
+    "stream-cancel": [
+      [
+        "read",
+        7
+      ],
+      [
+        "cancel",
+        "stop"
+      ],
+      [
+        "done",
+        true
+      ],
+      [
+        "locked",
+        false
+      ]
+    ],
+    "rpc-disposal": [
+      3,
+      true,
+      9
+    ]
+  }
+}

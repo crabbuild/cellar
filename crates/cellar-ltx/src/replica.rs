@@ -686,27 +686,10 @@ pub async fn calc_restore_plan_with_slots<C: ReplicaClient>(
 ) -> Result<Vec<FileInfo>> {
     let mut infos: Vec<FileInfo> = Vec::new();
 
-    // Every level is independent. List them together instead of paying ten
-    // object-store round trips in series. The shared request slots keep a cold
-    // cohort from multiplying this fan-out by its activation count.
-    let levels: Vec<(i32, Vec<FileInfo>)> = stream::iter((0..=SNAPSHOT_LEVEL).rev())
-        .map(|level| {
-            let request_slots = request_slots.clone();
-            async move {
-                let _permit = request_slots
-                    .acquire_owned()
-                    .await
-                    .expect("restore request semaphore closed");
-                Ok::<_, Error>((level, client.ltx_files(level, TXID(0)).await?))
-            }
-        })
-        .buffered(RESTORE_PLAN_CONCURRENCY)
-        .try_collect()
-        .await?;
-    let mut levels = levels.into_iter().collect::<BTreeMap<_, _>>();
+    let mut levels = client.ltx_levels(&request_slots).await?;
 
     // Start with the latest snapshot before the target TXID (replica.go:1430-1452).
-    let snapshot_files = levels.remove(&SNAPSHOT_LEVEL).unwrap_or_default();
+    let snapshot_files = std::mem::take(&mut levels[SNAPSHOT_LEVEL as usize]);
     let mut snapshot: Option<FileInfo> = None;
     for info in snapshot_files {
         if txid != TXID(0) && info.max_txid > txid {
@@ -731,7 +714,7 @@ pub async fn calc_restore_plan_with_slots<C: ReplicaClient>(
     // Build a cursor per level, highest level first (replica.go:1463-1473).
     let mut cursors: Vec<RestoreLevelCursor> = Vec::with_capacity((max_level + 1) as usize);
     for level in (0..=max_level).rev() {
-        let files = levels.remove(&level).unwrap_or_default();
+        let files = std::mem::take(&mut levels[level as usize]);
         cursors.push(RestoreLevelCursor::new(files));
     }
 

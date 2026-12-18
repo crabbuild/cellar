@@ -284,6 +284,7 @@ impl State {
                 cell: cell.clone(),
                 epoch,
                 position,
+                verification: None,
                 followers: Vec::new(),
             },
         );
@@ -356,7 +357,7 @@ impl State {
         // On error the adapter sends a placeholder source. Preserve unknown.
         // A deadline during ownership verification retains the bucket
         // observation that started the check.
-        if result.is_ok() {
+        if result.is_ok() && gate.verification.is_none() {
             gate.source = Some(source);
         }
         let proven = matches!(result, Ok(durable) if durable >= gate.position);
@@ -366,10 +367,46 @@ impl State {
         // stale writer. A fleet proof needs no read — the ensemble
         // arbitrated it: a takeover seals a member before restoring, so a
         // stale owner's ack-all fails closed.
-        if proven && source == ProofSource::Bucket {
-            let (cell, epoch) = (gate.cell.clone(), gate.epoch);
-            effects.push(Effect::VerifyOwnership { op, cell, epoch });
+        if proven && gate.verification.is_some() {
+            // A repeated success cannot bypass the pending read. A deadline
+            // or failed proof must still take the ordinary reset path.
             return;
+        }
+        if let (ProofSource::Bucket, Ok(durable)) = (source, result) {
+            if durable >= gate.position {
+                // A later proof cannot extend the position covered by a GET
+                // already in flight. Index reads per residency so unrelated
+                // cells never scan one another's open output gates.
+                let Some(cell) = self.cells.get_mut(&gate.cell) else {
+                    self.settle_gate(op, false, effects);
+                    return;
+                };
+                let shared = cell.pending_verification.filter(|id| {
+                    self.bucket_verifications.get(id).is_some_and(|group| {
+                        group.epoch == gate.epoch && group.through >= gate.position
+                    })
+                });
+                let read = shared.unwrap_or(op);
+                if shared.is_none() {
+                    cell.pending_verification = Some(op);
+                    effects.push(Effect::VerifyOwnership {
+                        op,
+                        cell: gate.cell.clone(),
+                        epoch: gate.epoch,
+                    });
+                }
+                self.bucket_verifications
+                    .entry(read)
+                    .or_insert_with(|| BucketVerification {
+                        epoch: gate.epoch,
+                        through: durable,
+                        gates: BTreeSet::new(),
+                    })
+                    .gates
+                    .insert(op);
+                self.barriers.get_mut(&op).expect("live gate").verification = Some(read);
+                return;
+            }
         }
         self.settle_gate(op, proven, effects);
     }
@@ -384,10 +421,36 @@ impl State {
         result: Result<(), Failure>,
         effects: &mut Vec<Effect>,
     ) {
-        if !self.barriers.contains_key(&op) {
+        // An output may be cancelled during handoff while an alarm still
+        // waits on its read. Match by read id even if the initiator is gone.
+        // Settlement may reset the whole cell, so recheck each live gate.
+        let Some(group) = self.bucket_verifications.remove(&op) else {
             return;
+        };
+        for id in group.gates {
+            self.settle_gate(id, result.is_ok(), effects);
         }
-        self.settle_gate(op, result.is_ok(), effects);
+    }
+
+    /// Cancellation, timeout and reset retire their own membership. A
+    /// cancelled initiator cannot orphan a remaining alarm waiter.
+    pub(crate) fn remove_barrier(&mut self, op: OpId) -> Option<Barrier> {
+        let gate = self.barriers.remove(&op)?;
+        if let Some(read) = gate.verification {
+            if let Some(group) = self.bucket_verifications.get_mut(&read) {
+                group.gates.remove(&op);
+                if !group.gates.is_empty() {
+                    return Some(gate);
+                }
+                self.bucket_verifications.remove(&read);
+            }
+            if let Some(cell) = self.cells.get_mut(&gate.cell) {
+                if cell.pending_verification == Some(read) {
+                    cell.pending_verification = None;
+                }
+            }
+        }
+        Some(gate)
     }
 
     /// Release one withheld output, unpinning it first so the cleanup that
@@ -409,7 +472,7 @@ impl State {
     }
 
     fn settle_gate(&mut self, op: OpId, proven: bool, effects: &mut Vec<Effect>) {
-        let Some(gate) = self.barriers.remove(&op) else {
+        let Some(gate) = self.remove_barrier(op) else {
             return;
         };
         self.gate_outcomes.record(op, &gate, proven);

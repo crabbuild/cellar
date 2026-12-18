@@ -14,6 +14,11 @@ use crate::error::Result;
 use crate::ltx::FileInfo;
 use crate::TXID;
 use async_trait::async_trait;
+use futures_util::{StreamExt, TryStreamExt};
+use tokio::sync::Semaphore;
+
+/// Files indexed by compaction level, including the snapshot level.
+pub type LtxLevels = [Vec<FileInfo>; crate::compaction_level::SNAPSHOT_LEVEL as usize + 1];
 
 pub mod bundle;
 pub mod epochs;
@@ -48,6 +53,28 @@ pub trait ReplicaClient: Send + Sync {
     /// Returns all LTX files for `level`, sorted ascending by `min_txid`, that
     /// start at or after `seek`.
     async fn ltx_files(&self, level: i32, seek: TXID) -> Result<Vec<FileInfo>>;
+
+    /// Restore inventory, sorted by transaction range within each level.
+    /// Hold one shared request permit per concurrent listing. Backends with
+    /// hierarchical object names can fill every level in one paginated scan.
+    async fn ltx_levels(&self, slots: &Semaphore) -> Result<LtxLevels> {
+        let mut levels = LtxLevels::default();
+        let count = levels.len();
+        let mut listings = futures_util::stream::iter(0..count)
+            .map(|level| async move {
+                let _permit = slots
+                    .acquire()
+                    .await
+                    .map_err(|e| crate::error::Error::Other(e.into()))?;
+                let files = self.ltx_files(level as i32, TXID(0)).await?;
+                Ok::<_, crate::error::Error>((level, files))
+            })
+            .buffer_unordered(count);
+        while let Some((level, files)) = listings.try_next().await? {
+            levels[level] = files;
+        }
+        Ok(levels)
+    }
 
     /// Returns at most `limit` LTX files at or after `seek`.
     ///

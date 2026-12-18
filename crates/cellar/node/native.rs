@@ -175,6 +175,18 @@ impl NativeDaemon {
         }
         if arguments
             .first()
+            .is_some_and(|arg| arg == crate::native_deploy::candidate::FLAG)
+        {
+            anyhow::ensure!(arguments.len() == 2, "candidate check requires one package");
+            let (package, digest) =
+                crate::native_deploy::candidate::read_package(std::path::Path::new(&arguments[1]))?;
+            package.validate()?;
+            self.applications.check_registrations(&package)?;
+            return crate::cli_output::Output::new(crate::cli_output::Format::Text)
+                .line(format_args!("cellar-candidate-v1 {digest}"));
+        }
+        if arguments
+            .first()
             .is_some_and(|arg| arg == "--check-native-package")
         {
             anyhow::ensure!(
@@ -470,7 +482,7 @@ impl CompiledApplications {
         Ok(definition)
     }
 
-    fn check_package(&self, package: &crate::native_deploy::Package) -> anyhow::Result<()> {
+    fn check_registrations(&self, package: &crate::native_deploy::Package) -> anyhow::Result<()> {
         let executable = crate::native_deploy::current_executable_identity()?;
         // Validate every registration before invoking any application factory.
         for manifest in std::iter::once(&package.primary).chain(&package.cohosted) {
@@ -494,6 +506,11 @@ impl CompiledApplications {
                 native.application_version
             );
         }
+        Ok(())
+    }
+
+    fn check_package(&self, package: &crate::native_deploy::Package) -> anyhow::Result<()> {
+        self.check_registrations(package)?;
         for manifest in std::iter::once(&package.primary).chain(&package.cohosted) {
             let native = manifest.native.as_ref().unwrap();
             let application = self.factories[&(

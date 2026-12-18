@@ -34,6 +34,11 @@ Run independent test cases serially, as CI does. Node fixtures own several
 concurrent runtimes and short leases; unrelated fixtures competing for the
 runner can expire those leases. Concurrency inside each fixture stays enabled.
 
+Use the [pinned workerd comparison](../tools/qualification/workerd/README.md)
+for cross-adapter storage and Workers behavior. The
+[S3 benchmark](../tools/perf/README.md#physical-s3-requests) runs a disposable
+fleet against RustFS to measure request traffic and acknowledgment latency.
+
 The [PR workflow](../.github/workflows/ci.yml) runs one Linux job for formatting,
 module layout, documentation, native dependency policy, native test assignments,
 CLI and host Clippy, and the decision-core and native-values unit tests. Console

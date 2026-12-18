@@ -792,6 +792,49 @@ impl ReplicaClient for ObjectStoreClient {
         self.ltx_files_bounded(level, seek, usize::MAX).await
     }
 
+    async fn ltx_levels(&self, slots: &tokio::sync::Semaphore) -> Result<super::LtxLevels> {
+        let mut levels = super::LtxLevels::default();
+        let _permit = slots.acquire().await.map_err(|e| Error::Other(e.into()))?;
+        let store = self.store().await?;
+        let root = ObjPath::from(self.root_prefix());
+        let mut listed = store.list(Some(&root));
+        while let Some(meta) = listed.try_next().await.map_err(map_os_error)? {
+            // Match exactly <root>/<four hex digits>/<filename>. In
+            // particular, never restore a backup nested below a level.
+            let Some(mut parts) = meta.location.prefix_match(&root) else {
+                continue;
+            };
+            let (Some(level), Some(name), None) = (parts.next(), parts.next(), parts.next()) else {
+                continue;
+            };
+            let level = level.as_ref();
+            if level.len() != 4 || !level.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            let Ok(level) = usize::from_str_radix(level, 16) else {
+                continue;
+            };
+            let Some(files) = levels.get_mut(level) else {
+                continue;
+            };
+            let Ok((min_txid, max_txid)) = ltx::parse_filename(name.as_ref()) else {
+                continue;
+            };
+            files.push(FileInfo {
+                level: level as i32,
+                min_txid,
+                max_txid,
+                size: meta.size as i64,
+                created_at: Some(std::time::SystemTime::from(meta.last_modified)),
+                ..Default::default()
+            });
+        }
+        for files in &mut levels {
+            files.sort_unstable_by_key(|file| (file.min_txid, file.max_txid));
+        }
+        Ok(levels)
+    }
+
     async fn ltx_files_bounded(
         &self,
         level: i32,

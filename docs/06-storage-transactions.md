@@ -233,6 +233,14 @@ required write position and ownership. Never bypass framework egress or return
 a fabricated success when a gate/proof fails. Explore
 [write durability](diagrams/write-flow.svg).
 
+When several bucket proofs are ready, the actor handles higher durable
+positions first in bounded batches. Writes in the same cell residency and
+epoch can share an in-flight ownership read only up to the position already
+durable when that read started. Each write keeps its own durability check
+and deadline. A later proof cannot extend an earlier read, and a failed
+verification still refuses the pending writes and resets the runtime.
+Fleet proofs continue to use follower arbitration.
+
 For an arbitrary external service, persist a uniquely identified intent with
 the state mutation and preserve its idempotency key through delivery/recovery.
 No atomic transaction spanning SQLite and an arbitrary external service is

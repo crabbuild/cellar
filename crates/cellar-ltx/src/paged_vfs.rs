@@ -46,12 +46,58 @@ use crate::extent::working::{MainFile, MainWorkspace};
 use crate::ltx::lock_pgno;
 use crate::paged::PageSource;
 use rusqlite::ffi;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::ffi::{c_void, CStr, CString};
 use std::os::raw::{c_char, c_int};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
+
+/// Allocate one bit per page in populated 64-page ranges. A sparse cut
+/// or a high SQLite lock page must not allocate up to the highest page.
+/// Track writes beyond the cut too, but never count them toward hydration.
+#[derive(Default)]
+struct Hydrated {
+    words: HashMap<u32, u64>,
+    commit: u32,
+    count: u32,
+}
+
+impl Hydrated {
+    fn contains(&self, page: &u32) -> bool {
+        self.words
+            .get(&(page / 64))
+            .is_some_and(|word| word & (1 << (page % 64)) != 0)
+    }
+
+    fn insert(&mut self, page: u32) {
+        let word = self.words.entry(page / 64).or_default();
+        let mask = 1 << (page % 64);
+        if *word & mask == 0 {
+            *word |= mask;
+            self.count += u32::from(page != 0 && page <= self.commit);
+        }
+    }
+
+    fn truncate(&mut self, keep: u32) {
+        // A truncation above the cut leaves the cached count unchanged.
+        let last = keep / 64;
+        self.words.retain(|&index, word| {
+            if index == last {
+                *word &= u64::MAX >> (63 - keep % 64);
+            }
+            index <= last && *word != 0
+        });
+        if keep < self.commit {
+            self.count = self
+                .words
+                .values()
+                .map(|word| word.count_ones())
+                .sum::<u32>()
+                - u32::from(self.contains(&0));
+        }
+    }
+}
 
 /// Type-erased page reader so one VFS registration can serve any client type.
 pub trait PageReader: Send + Sync {
@@ -131,7 +177,7 @@ struct VfsAppData {
     /// page another connection already checkpointed — silent data rollback.
     /// One registration serves one database, so registration scope is
     /// database scope.
-    hydrated: Arc<Mutex<HashSet<u32>>>,
+    hydrated: Arc<Mutex<Hydrated>>,
 }
 
 /// Our `sqlite3_file` subclass: SQLite reads `methods` (first field); the rest is
@@ -150,7 +196,7 @@ struct FileState {
     backing: Option<Backing>,
     wal: Option<Arc<MainWorkspace>>,
     /// The registration's shared hydration set (see [`VfsAppData::hydrated`]).
-    hydrated: Arc<Mutex<HashSet<u32>>>,
+    hydrated: Arc<Mutex<Hydrated>>,
     page_size: u32,
 }
 
@@ -372,7 +418,9 @@ unsafe extern "C" fn x_write(
         // Only bytes that landed count: a mark on a failed write would turn
         // the page into a hole the fault path never fills.
         if rc == ffi::SQLITE_OK {
-            hydrated.extend(first..=last);
+            for page in first..=last {
+                hydrated.insert(page);
+            }
         }
         return rc;
     }
@@ -448,7 +496,7 @@ unsafe extern "C" fn x_truncate(file: *mut ffi::sqlite3_file, size: ffi::sqlite3
     if state.backing.as_ref().and_then(Backing::pages).is_some() {
         let ps = state.page_size.max(1) as i64;
         let keep = ((size + ps - 1) / ps).max(0) as u32;
-        state.hydrated.lock().unwrap().retain(|pgno| *pgno <= keep);
+        state.hydrated.lock().unwrap().truncate(keep);
     }
     let truncate = (*base_methods(file)).xTruncate.unwrap();
     truncate((*paged).base, size)
@@ -747,8 +795,11 @@ fn register(name: &str, base: Option<&str>, path: &Path, backing: Backing) -> cr
             base,
             path,
             wal_path,
+            hydrated: Arc::new(Mutex::new(Hydrated {
+                commit: backing.pages().map_or(0, |reader| reader.commit()),
+                ..Hydrated::default()
+            })),
             backing,
-            hydrated: Arc::new(Mutex::new(HashSet::new())),
             open_files: std::sync::atomic::AtomicUsize::new(0),
             retired: std::sync::atomic::AtomicBool::new(false),
         }));
@@ -820,9 +871,7 @@ pub fn hydration(name: &str) -> Option<Hydration> {
         let lock = lock_pgno(reader.page_size());
         let hydrated = app.hydrated.lock().unwrap();
         Some(Hydration {
-            hydrated: (1..=commit)
-                .filter(|p| *p != lock && hydrated.contains(p))
-                .count() as u32,
+            hydrated: hydrated.count - u32::from(lock <= commit && hydrated.contains(&lock)),
             total: commit - u32::from(lock <= commit),
             faults: reader.faults(),
         })
@@ -891,10 +940,8 @@ impl Hydrator {
         let mut page = vec![0u8; page_size as usize];
         let gone = || crate::error::Error::Other("hydrator: vfs is gone".into());
         let start = hydration(&self.name).ok_or_else(gone)?.hydrated;
-        // The count is recomputed only after a read that faulted: a page the
-        // file already holds costs one set lookup, never a walk of the cut,
-        // or a whale's step would be quadratic in its pages (the fleet's fill
-        // made no progress in ten minutes).
+        // The shared bitset maintains its count as pages land. Neither a
+        // mark lookup nor a progress check needs to walk the whole cut.
         while self.cursor <= commit {
             let pgno = self.cursor;
             self.cursor += 1;
@@ -924,7 +971,12 @@ impl Hydrator {
                     format!("hydrate page {pgno}: sqlite rc {rc}").into(),
                 ));
             }
-            if hydration(&self.name).ok_or_else(gone)?.hydrated - start >= pages {
+            if hydration(&self.name)
+                .ok_or_else(gone)?
+                .hydrated
+                .saturating_sub(start)
+                >= pages
+            {
                 break;
             }
         }

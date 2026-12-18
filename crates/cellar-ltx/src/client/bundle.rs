@@ -74,6 +74,30 @@ impl<C: ReplicaClient> BundleOverlayClient<C> {
         Self { inner, fetcher }
     }
 
+    async fn merge_rows(&self, files: &mut Vec<FileInfo>, seek: TXID) -> Result<()> {
+        for located in self.overlay_rows().await? {
+            let txid = located.row.txid();
+            if txid < seek {
+                continue;
+            }
+            files.push(FileInfo {
+                level: 0,
+                min_txid: txid,
+                max_txid: txid,
+                pre_apply_checksum: Default::default(),
+                post_apply_checksum: Default::default(),
+                size: located.row.len as i64,
+                created_at: None,
+            });
+        }
+        // A single row and a later direct drain can share a minimum txid.
+        // Only identical ranges are duplicates; hiding the wider range
+        // loses its tail when the individual bundle rows leave the index.
+        files.sort_by_key(|f| (f.min_txid, f.max_txid));
+        files.dedup_by_key(|f| (f.min_txid, f.max_txid));
+        Ok(())
+    }
+
     async fn overlay_rows(&self) -> Result<Vec<LocatedRow>> {
         match &self.fetcher {
             Some(fetcher) => fetcher.rows().await,
@@ -87,32 +111,21 @@ impl<C: ReplicaClient> ReplicaClient for BundleOverlayClient<C> {
     async fn ltx_files(&self, level: i32, seek: TXID) -> Result<Vec<FileInfo>> {
         let mut files = self.inner.ltx_files(level, seek).await?;
         if level == 0 {
-            for located in self.overlay_rows().await? {
-                let txid = located.row.txid();
-                if txid < seek
-                    || files
-                        .iter()
-                        .any(|f| f.min_txid == txid && f.max_txid == txid)
-                {
-                    continue;
-                }
-                files.push(FileInfo {
-                    level: 0,
-                    min_txid: txid,
-                    max_txid: txid,
-                    pre_apply_checksum: Default::default(),
-                    post_apply_checksum: Default::default(),
-                    size: located.row.len as i64,
-                    created_at: None,
-                });
-            }
-            // A single row and a later direct drain can share a minimum txid.
-            // Only identical ranges are duplicates; hiding the wider range
-            // loses its tail when the individual bundle rows leave the index.
-            files.sort_by_key(|f| (f.min_txid, f.max_txid));
-            files.dedup_by_key(|f| (f.min_txid, f.max_txid));
+            self.merge_rows(&mut files, seek).await?;
         }
         Ok(files)
+    }
+
+    async fn ltx_levels(&self, slots: &tokio::sync::Semaphore) -> Result<super::LtxLevels> {
+        let mut levels = self.inner.ltx_levels(slots).await?;
+        if self.fetcher.is_some() {
+            let _permit = slots
+                .acquire()
+                .await
+                .map_err(|e| crate::error::Error::Other(e.into()))?;
+            self.merge_rows(&mut levels[0], TXID(0)).await?;
+        }
+        Ok(levels)
     }
 
     async fn open_ltx_file(&self, level: i32, min_txid: TXID, max_txid: TXID) -> Result<Vec<u8>> {

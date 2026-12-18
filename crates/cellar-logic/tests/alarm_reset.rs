@@ -606,3 +606,203 @@ fn demand_during_reset_rechecks_ownership_without_reviving_the_old_gate() {
     }
     state.validate().unwrap();
 }
+
+fn write_gate(state: &mut State, request: u64, position: u64) -> cellar_logic::OpId {
+    if request != 1 {
+        on_event(
+            state,
+            Event::Request {
+                request,
+                cell: CELL.into(),
+            },
+        );
+    }
+    on_event(
+        state,
+        Event::Output {
+            request,
+            channel: Channel::Response,
+            position: Some(position),
+            observed: None,
+            epoch: Some(8),
+        },
+    )
+    .into_iter()
+    .find_map(|effect| match effect {
+        Effect::AwaitDurable { op, .. } => Some(op),
+        _ => None,
+    })
+    .unwrap()
+}
+
+fn bucket(state: &mut State, op: cellar_logic::OpId, position: u64) -> Vec<Effect> {
+    on_event(
+        state,
+        Event::DurableReached {
+            op,
+            result: Ok(position),
+            source: ProofSource::Bucket,
+        },
+    )
+}
+
+#[test]
+fn concurrent_bucket_proofs_share_only_the_pre_read_position() {
+    let mut state = resident();
+    let high = write_gate(&mut state, 1, 8);
+    let low = write_gate(&mut state, 2, 7);
+    let new = write_gate(&mut state, 3, 10);
+    let equal = write_gate(&mut state, 4, 9);
+    assert!(
+        matches!(bucket(&mut state, high, 9).as_slice(), [Effect::VerifyOwnership { op, .. }] if *op == high)
+    );
+    // A follower's higher proof arrived after the first GET started.
+    assert!(bucket(&mut state, low, 10).is_empty());
+    // A duplicate completion cannot release a waiter or relabel its proof.
+    assert!(on_event(
+        &mut state,
+        Event::DurableReached {
+            op: low,
+            result: Ok(10),
+            source: ProofSource::Fleet,
+        },
+    )
+    .is_empty());
+    assert_eq!(state.gate_outcomes(), Default::default());
+    assert!(bucket(&mut state, equal, 9).is_empty());
+    assert!(
+        matches!(bucket(&mut state, new, 10).as_slice(), [Effect::VerifyOwnership { op, .. }] if *op == new)
+    );
+    assert!(on_event(
+        &mut state,
+        Event::OwnershipVerified {
+            op: low,
+            result: Ok(())
+        }
+    )
+    .is_empty());
+    let releases = on_event(
+        &mut state,
+        Event::OwnershipVerified {
+            op: high,
+            result: Ok(()),
+        },
+    );
+    assert_eq!(
+        releases
+            .into_iter()
+            .filter_map(|effect| match effect {
+                Effect::Release {
+                    request,
+                    result: Ok(()),
+                    ..
+                } => Some(request),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        vec![1, 2, 4]
+    );
+    let outcomes = state.gate_outcomes();
+    assert_eq!(outcomes.bucket.accepted, 3);
+    assert_eq!(outcomes.bucket.released_outputs, 3);
+    assert_eq!(outcomes.fleet, Default::default());
+    assert!(on_event(
+        &mut state,
+        Event::OwnershipVerified {
+            op: high,
+            result: Ok(())
+        }
+    )
+    .is_empty());
+    assert!(matches!(
+        on_event(
+            &mut state,
+            Event::OwnershipVerified {
+                op: new,
+                result: Ok(())
+            }
+        )
+        .as_slice(),
+        [Effect::Release {
+            request: 3,
+            result: Ok(()),
+            ..
+        }]
+    ));
+    assert_eq!(state.gate_outcomes().bucket.accepted, 4);
+    state.validate().unwrap();
+}
+
+#[test]
+fn shared_verification_failure_or_waiter_deadline_resets_alarm_and_output() {
+    for timeout in [false, true] {
+        let (mut state, alarm) = firing(installation(1, 1_000));
+        let gate = on_event(
+            &mut state,
+            Event::AlarmFinished {
+                op: alarm,
+                cell: CELL.into(),
+                epoch: 8,
+                now_ms: 1_001,
+                now_mono_ms: 1_001,
+                result: Ok((AlarmSnapshot::without_wake(None), true, Some(4))),
+            },
+        )
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::AwaitDurable { op, .. } => Some(op),
+            _ => None,
+        })
+        .unwrap();
+        let output = write_gate(&mut state, 1, 5);
+        assert!(matches!(
+            bucket(&mut state, output, 5).as_slice(),
+            [Effect::VerifyOwnership { .. }]
+        ));
+        assert!(bucket(&mut state, gate, 4).is_empty());
+        let event = if timeout {
+            Event::TimerFired {
+                timer: Timer::OperationDeadline { op: gate },
+                now_ms: 31_001,
+                now_mono_ms: 31_001,
+            }
+        } else {
+            Event::OwnershipVerified {
+                op: output,
+                result: Err(Failure::Definite),
+            }
+        };
+        let effects = on_event(&mut state, event);
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            Effect::Release {
+                request: 1,
+                result: Err(RequestError::DurabilityUnproven),
+                ..
+            }
+        )));
+        assert!(!effects
+            .iter()
+            .any(|e| matches!(e, Effect::ReconcileWakeEntry { .. })));
+        assert!(matches!(
+            state.phase(CELL),
+            Some(Phase::Cleaning {
+                cause: StopCause::Reset,
+                ..
+            })
+        ));
+        assert!(on_event(
+            &mut state,
+            Event::OwnershipVerified {
+                op: output,
+                result: Ok(())
+            }
+        )
+        .is_empty());
+        let outcomes = state.gate_outcomes();
+        assert_eq!(outcomes.bucket.rejected, 2);
+        assert_eq!(outcomes.bucket.refused_outputs, 1);
+        assert_eq!(outcomes.unknown, Default::default());
+        state.validate().unwrap();
+    }
+}

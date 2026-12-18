@@ -209,3 +209,9 @@ name = "shared_filesystem"
 path = "tests/shared_filesystem.rs"
 harness = false
 required-features = ["embed"]
+
+[[test]]
+name = "workerd_python"
+path = "tests/workerd_python.rs"
+harness = false
+required-features = ["embed"]

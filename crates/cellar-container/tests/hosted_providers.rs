@@ -26,6 +26,8 @@ use tokio::{net::TcpListener, process::Command, task::JoinSet};
 
 #[path = "../../cellar-javascript/tests/support/native.rs"]
 mod native;
+#[path = "../../../tools/qualification/provider_contract.rs"]
+mod provider_contract;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Vendor {
@@ -54,6 +56,7 @@ struct Remote {
 }
 
 struct Peer {
+    contract: Mutex<provider_contract::Contract>,
     vendor: Vendor,
     state: Mutex<Remote>,
     toolbox: String,
@@ -117,6 +120,37 @@ impl Peer {
             .headers()
             .get("x-cellar-resource")
             .map(|value| value.to_str().unwrap().to_owned());
+        let headers = request.headers().clone();
+        let body = request.into_body().collect().await?.to_bytes();
+        let input: Value = if body.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&body)?
+        };
+        self.contract.lock().unwrap().observe(
+            method.as_str(),
+            path,
+            uri.query().unwrap_or_default(),
+            &headers,
+            &input,
+        );
+        if let ["v1", "sandboxes", id, action @ ..] = segments.as_slice() {
+            if matches!(action, ["ports", "8080", "wait"] | ["snapshots"]) {
+                ensure!(self.vendor == Vendor::Cloudflare && method == "POST");
+                let state = self.state.lock().unwrap();
+                let record = state.record.as_ref().context("no sandbox")?;
+                ensure!(record["id"] == *id && record["proof"].as_str() == proof.as_deref());
+                if action == ["snapshots"] {
+                    ensure!(input["name"] == "qualification");
+                    return Ok(response(
+                        201,
+                        json!({"name":input["name"],"size":42,"id":"snapshot-1"}).to_string(),
+                    ));
+                }
+                ensure!(input["wait_ms"].is_u64());
+                return Ok(response(200, json!({"ready":true}).to_string()));
+            }
+        }
         if path == "/v1/network-policies/np_test" {
             ensure!(self.vendor == Vendor::Runloop && method == "GET");
             let mismatch = self.state.lock().unwrap().mismatch;
@@ -150,12 +184,6 @@ impl Peer {
                 json!({"devboxes":devboxes,"has_more":false}).to_string(),
             ));
         }
-        let body = request.into_body().collect().await?.to_bytes();
-        let input: Value = if body.is_empty() {
-            Value::Null
-        } else {
-            serde_json::from_slice(&body)?
-        };
         let (create, id, exec, read) = match segments.as_slice() {
             ["v1", "devboxes"] => (true, "", false, false),
             ["v1", "devboxes", id, "execute_sync"] => (false, *id, true, false),
@@ -371,6 +399,8 @@ impl Cell for Root {
                     }
                     json!(true)
                 }
+                "port" => run(Operation::WaitPort, json!({"port":8080,"timeout_ms":5000})).await?,
+                "snapshot" => run(Operation::Snapshot, json!({"name":"qualification"})).await?,
                 "start" => run(Operation::Start, json!({"options":{}})).await?,
                 "reconcile" => run(Operation::Reconcile, json!({})).await?,
                 "destroy" => run(Operation::Destroy, json!({})).await?,
@@ -440,6 +470,7 @@ async fn exercise(vendor: Vendor) -> Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let base = format!("http://{}/", listener.local_addr()?);
     let peer = Arc::new(Peer {
+        contract: Mutex::default(),
         vendor,
         state: Mutex::new(Remote::default()),
         toolbox: format!("{base}toolbox/"),
@@ -544,6 +575,13 @@ async fn exercise(vendor: Vendor) -> Result<()> {
                 })
         );
         ensure!(call(&http, &address, "too-small").await.is_err());
+        if interactive {
+            call(&http, &address, "port").await?;
+            ensure!(
+                call(&http, &address, "snapshot").await?
+                    == json!({"id":"snapshot-1","size":42,"name":"qualification"})
+            );
+        }
         peer.state.lock().unwrap().lost_delete = true;
         ensure!(call(&http, &address, "destroy").await.is_err());
         ensure!(
@@ -560,7 +598,15 @@ async fn exercise(vendor: Vendor) -> Result<()> {
     node.shutdown(ShutdownMode::Preserve).await?;
     let _ = stop.send(());
     service.await??;
-    result
+    result?;
+    let profile = match vendor {
+        Vendor::Cloudflare => "cloudflare",
+        Vendor::Modal => "modal",
+        Vendor::Runloop => "runloop",
+        Vendor::Daytona => "daytona",
+    };
+    let checked = peer.contract.lock().unwrap().verify(profile);
+    checked
 }
 
 async fn call(client: &reqwest::Client, address: &str, route: &str) -> Result<Value> {
@@ -589,4 +635,45 @@ async fn modal_binding_recovery_and_bounded_io() -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn runloop_binding_recovery_and_bounded_io() -> Result<()> {
     exercise(Vendor::Runloop).await
+}
+
+#[test]
+fn provider_contract_redacts_values_and_detects_policy_drift() -> Result<()> {
+    let capture = |id: &str, token: &str, internet: bool| {
+        let mut contract = provider_contract::Contract::default();
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert("authorization", token.parse().unwrap());
+        headers.insert("x-cellar-proof", token.parse().unwrap());
+        let body = json!({
+            "internet":internet, "cmd":["sh",token], "envVars":{(token):token},
+            "tags":{(token):token}, "environment_variables":{(token):token}
+        });
+        for _ in 0..2 {
+            contract.observe(
+                "POST",
+                &format!("/v1/sandboxes/{id}/exec"),
+                &format!("cursor={token}"),
+                &headers,
+                &body,
+            );
+        }
+        contract.canonical()
+    };
+    let observed = capture("private-id", "secret-sentinel", false);
+    ensure!(!observed.contains("private-id") && !observed.contains("secret-sentinel"));
+    ensure!(observed.lines().count() == 1);
+    ensure!(observed == capture("different", "another", false));
+    ensure!(observed != capture("different", "another", true));
+    let mut contract = provider_contract::Contract::default();
+    contract.observe(
+        "POST",
+        "/unknown/secret-sentinel",
+        "",
+        &hyper::HeaderMap::new(),
+        &Value::Null,
+    );
+    let failure = contract.verify("unrecognized").unwrap_err();
+    ensure!(failure.to_string().contains("unrecognized request route"));
+    ensure!(!failure.to_string().contains("secret-sentinel"));
+    Ok(())
 }

@@ -85,7 +85,7 @@ fn sync_concurrency() -> usize {
 /// `ReplicaClient for Arc<_>` implementation to the public LTX crate.
 ///
 /// The implementation below must forward every method of `ReplicaClient`,
-/// including the three that the trait provides a default for. A method that
+/// including all methods with trait defaults. A method that
 /// this wrapper does not forward still compiles, and it then silently replaces
 /// the object store behavior with the default: `write_ltx_file_from_file`
 /// refuses every oversized compaction, `read_range` downloads a whole object
@@ -102,6 +102,13 @@ impl ReplicaClient for SharedObjectStoreClient {
         seek: TXID,
     ) -> cellar_ltx::Result<Vec<cellar_ltx::FileInfo>> {
         self.0.ltx_files(level, seek).await
+    }
+
+    async fn ltx_levels(
+        &self,
+        slots: &tokio::sync::Semaphore,
+    ) -> cellar_ltx::Result<cellar_ltx::client::LtxLevels> {
+        self.0.ltx_levels(slots).await
     }
 
     async fn ltx_files_bounded(
@@ -2677,13 +2684,6 @@ impl LtxRepl {
                     }
                 }
                 if let Some((plan, plan_us)) = paged_plan {
-                    let map_started = asyncrt::mono_ms();
-                    let map = cellar_ltx::paged::build_page_map(&chain, &plan)
-                        .await
-                        .map_err(|error| anyhow!("paged map {cell} e{from}: {error}"))?;
-                    let map_us = asyncrt::mono_ms()
-                        .saturating_sub(map_started)
-                        .saturating_mul(1_000);
                     let mut readers: Vec<(TXID, Box<dyn cellar_ltx::paged::RangeReader>)> =
                         Vec::with_capacity(spans.len());
                     for (span_epoch, lo) in &spans {
@@ -2692,15 +2692,22 @@ impl LtxRepl {
                         )?;
                         readers.push((*lo, reader));
                     }
+                    let reader = cellar_ltx::paged::EpochChainReader::new(readers);
+                    let map_started = asyncrt::mono_ms();
+                    let source =
+                        cellar_ltx::paged::PageSource::from_plan(&chain, &plan, Box::new(reader))
+                            .await
+                            .map_err(|error| anyhow!("paged map {cell} e{from}: {error}"))?;
+                    let map_us = asyncrt::mono_ms()
+                        .saturating_sub(map_started)
+                        .saturating_mul(1_000);
                     // The epoch continues at the txid after the cut. Its
                     // marker, a zero-page object at that txid, is uploaded
                     // before the cell serves: an empty epoch could not pass
                     // the eviction barrier, and a fenced owner's late
                     // snapshot in a lower epoch would outrank its chain
                     // (CellarPersistencePaged.tla, `BreakNoMarker`).
-                    continuation = Some((TXID(chain.max_txid().0 + 1), map.commit));
-                    let reader = cellar_ltx::paged::EpochChainReader::new(readers);
-                    let source = cellar_ltx::paged::PageSource::new(map, Box::new(reader));
+                    continuation = Some((TXID(chain.max_txid().0 + 1), source.commit()));
                     let name = cellar_ltx::paged_vfs::next_registration_name();
                     cellar_ltx::paged_vfs::register_paged_vfs(
                         &name,

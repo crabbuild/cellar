@@ -758,6 +758,18 @@
       "category": "Design and evidence"
     },
     {
+      "path": "design/follower-io.md",
+      "title": "Follower transport and storage experiments",
+      "summary": "Compare ordered replication streams and preallocated follower storage while keeping the acknowledgement and recovery requirements explicit.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
       "path": "design/javascript-bridge-performance-2026-10-22.md",
       "title": "JS/TS bridge performance — 2026-10-22",
       "summary": "Compare recorded V8 and Node bridge measurements, failure cases, workload assumptions, and reproduction inputs.",
