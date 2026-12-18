@@ -1605,6 +1605,15 @@ timeouts, 82 deadline refusals, 1,390 rejected and 1,081
 256 cached entries; the deferred-suffix restart test remains the
 recovery gate.
 
+**750 ops/s with lazy 256.** Warmup nearly passed (22,482 of 22,500, 18
+rejected, 0 ambiguous) but the measurement failed: 73,793 completed,
+5,199 rejected, 309 ambiguous (all reconciled), zero election timeouts,
+516 deadline refusals, 4,220 `sql_opening_full`, 9,831 capacity waits
+(19.1 ms) and 15,915 retentions (67.1 ms). With workspace limit 16:
+75,765 completed, 2,857 rejected and 377 ambiguous. More capacity cut
+rejections but ambiguity rose; 600 ops/s stays the passing point. At
+750 the limit is workspace contention rather than elections.
+
 ### P0 deliverables before independent-host qualification
 
 1. **Benchmark driver.** Reuse the [reference application](../../../tools/perf/raft_workload.rs)
