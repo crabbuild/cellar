@@ -1,0 +1,309 @@
+{
+  "baseline": "fd65e2e3e9fe2d2e2be24a4e7913c010331d2e0c",
+  "tasks": [
+    {
+      "id": "FD-01",
+      "title": "Reproduce follower loss and preserve pre-replay evidence",
+      "owner": "Qualification",
+      "status": "DONE",
+      "depends_on": [],
+      "cases": [
+        "F01",
+        "F02"
+      ],
+      "evidence": [
+        "fd-01.md"
+      ]
+    },
+    {
+      "id": "FD-02",
+      "title": "Expose proof decisions and recovery risk",
+      "owner": "Actor, admin and console",
+      "status": "DONE",
+      "depends_on": [
+        "FD-01"
+      ],
+      "cases": [
+        "F03"
+      ],
+      "evidence": [
+        "fd-02.md"
+      ]
+    },
+    {
+      "id": "FD-03",
+      "title": "Validate the deployment policy and enforce minimum width",
+      "owner": "Logic and node startup",
+      "status": "DONE",
+      "depends_on": [
+        "FD-01"
+      ],
+      "cases": [
+        "F04",
+        "F05"
+      ],
+      "evidence": [
+        "fd-03.md",
+        "fd-05.md",
+        "fd-06.md"
+      ]
+    },
+    {
+      "id": "FD-04",
+      "title": "Require independent failure domains",
+      "owner": "Fleet ownership and log manager",
+      "status": "DONE",
+      "depends_on": [
+        "FD-03"
+      ],
+      "cases": [
+        "F04",
+        "F05"
+      ],
+      "evidence": [
+        "fd-04.md",
+        "fd-05.md",
+        "fd-06.md"
+      ]
+    },
+    {
+      "id": "FD-05",
+      "title": "Bound capture, transport, bundle and disk work",
+      "owner": "Replication and LTX",
+      "status": "DONE",
+      "depends_on": [
+        "FD-01"
+      ],
+      "cases": [
+        "F06"
+      ],
+      "evidence": [
+        "fd-05.md",
+        "fd-06.md"
+      ]
+    },
+    {
+      "id": "FD-06",
+      "title": "Enforce outstanding history and age limits",
+      "owner": "Logic, actor and replication",
+      "status": "DONE",
+      "depends_on": [
+        "FD-02",
+        "FD-03",
+        "FD-05"
+      ],
+      "cases": [
+        "F04",
+        "F06",
+        "F07",
+        "F08"
+      ],
+      "evidence": [
+        "fd-06.md",
+        "fd-05.md"
+      ]
+    },
+    {
+      "id": "FD-07",
+      "title": "Balance incoming follower load",
+      "owner": "Fleet placement",
+      "status": "DONE",
+      "depends_on": [
+        "FD-04",
+        "FD-05",
+        "FD-06"
+      ],
+      "cases": [
+        "F05",
+        "F09"
+      ],
+      "evidence": [
+        "fd-07-10.md"
+      ]
+    },
+    {
+      "id": "FD-08",
+      "title": "Protect incoming assignments against concurrent freeze",
+      "owner": "Logic, lease writer and log manager",
+      "status": "DONE",
+      "depends_on": [
+        "FD-04",
+        "FD-06"
+      ],
+      "cases": [
+        "F02",
+        "F04",
+        "F10"
+      ],
+      "evidence": [
+        "fd-07-10.md"
+      ]
+    },
+    {
+      "id": "FD-09",
+      "title": "Retire nodes with resumable evidence and exclusion",
+      "owner": "Lifecycle, management and infrastructure",
+      "status": "DONE",
+      "depends_on": [
+        "FD-07",
+        "FD-08"
+      ],
+      "cases": [
+        "F02",
+        "F10",
+        "F11"
+      ],
+      "evidence": [
+        "fd-07-10.md"
+      ]
+    },
+    {
+      "id": "FD-10",
+      "title": "Reduce recovery work while preserving the takeover barrier",
+      "owner": "Log recovery",
+      "status": "DONE",
+      "depends_on": [
+        "FD-02",
+        "FD-05",
+        "FD-06"
+      ],
+      "cases": [
+        "F02",
+        "F12"
+      ],
+      "evidence": [
+        "fd-07-10.md"
+      ]
+    },
+    {
+      "id": "FD-11",
+      "title": "Balance dormant ownership by measured pressure",
+      "owner": "Actor and ownership",
+      "status": "DONE",
+      "depends_on": [
+        "FD-07"
+      ],
+      "cases": [
+        "F09",
+        "F13"
+      ],
+      "evidence": [
+        "fd-11-13.md"
+      ]
+    },
+    {
+      "id": "FD-12",
+      "title": "Attribute store costs and adapt bounded batches",
+      "owner": "Object storage and replication",
+      "status": "DONE",
+      "depends_on": [
+        "FD-06",
+        "FD-10"
+      ],
+      "cases": [
+        "F06",
+        "F07",
+        "F14"
+      ],
+      "evidence": [
+        "fd-11-13.md"
+      ]
+    },
+    {
+      "id": "FD-13",
+      "title": "Support explicit per-invocation bucket coverage",
+      "owner": "SDK, routing and output gate",
+      "status": "DONE",
+      "depends_on": [
+        "FD-06",
+        "FD-08"
+      ],
+      "cases": [
+        "F03",
+        "F04",
+        "F15"
+      ],
+      "evidence": [
+        "fd-11-13.md"
+      ]
+    },
+    {
+      "id": "FD-14",
+      "title": "Run distributed release qualification",
+      "owner": "Qualification and operations",
+      "status": "BLOCKED",
+      "depends_on": [
+        "FD-09",
+        "FD-10",
+        "FD-11",
+        "FD-12",
+        "FD-13"
+      ],
+      "cases": [
+        "F01",
+        "F02",
+        "F03",
+        "F04",
+        "F05",
+        "F06",
+        "F07",
+        "F08",
+        "F09",
+        "F10",
+        "F11",
+        "F12",
+        "F13",
+        "F14",
+        "F15",
+        "F16"
+      ],
+      "evidence": [
+        "fd-14-15.md"
+      ]
+    },
+    {
+      "id": "FD-15",
+      "title": "Verify canary and safe recovery",
+      "owner": "Operations and release",
+      "status": "BLOCKED",
+      "depends_on": [
+        "FD-14"
+      ],
+      "cases": [
+        "F16",
+        "F17"
+      ],
+      "evidence": [
+        "fd-14-15.md"
+      ]
+    },
+    {
+      "id": "FD-16",
+      "title": "Evaluate warm standby for hot cells",
+      "owner": "Storage and recovery",
+      "status": "TODO",
+      "depends_on": [
+        "FD-10",
+        "FD-14"
+      ],
+      "cases": [
+        "F18"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "FD-17",
+      "title": "Review cross-mode transfer authority",
+      "owner": "Architecture and SDK",
+      "status": "TODO",
+      "depends_on": [
+        "FD-13",
+        "FD-14"
+      ],
+      "cases": [
+        "F19"
+      ],
+      "evidence": []
+    }
+  ]
+}

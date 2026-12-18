@@ -31,8 +31,10 @@ pub(crate) async fn read_upload_chunk(
     host: &crate::LtxHost,
     offset: u64,
     limit: usize,
+    retention: impl Send + 'static,
 ) -> Result<(crate::host::HostFile, Vec<u8>, u64)> {
     host.run_blocking(move || {
+        let _retention = retention;
         let size = file.file_len()?;
         let len = size.saturating_sub(offset).min(limit as u64) as usize;
         let bytes = file.read_exact_at(offset, len)?;

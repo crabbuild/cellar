@@ -1029,7 +1029,9 @@ impl ReplicaClient for ObjectStoreClient {
         host: crate::LtxHost,
     ) -> Result<FileInfo> {
         let part_size = self.config.effective_part_size().max(MULTIPART_THRESHOLD);
-        let (mut file, first, size) = super::read_upload_chunk(file, &host, 0, part_size).await?;
+        let (mut file, first, size) =
+            super::read_upload_chunk(file, &host, 0, part_size, self.upload_extensions.clone())
+                .await?;
         if size < MULTIPART_THRESHOLD as u64 {
             return self.write_ltx_file(level, min_txid, max_txid, &first).await;
         }
@@ -1059,8 +1061,14 @@ impl ReplicaClient for ObjectStoreClient {
                 .await
                 .map_err(map_os_error)?;
             while offset < size {
-                let (next_file, bytes, _) =
-                    super::read_upload_chunk(file, &host, offset, part_size).await?;
+                let (next_file, bytes, _) = super::read_upload_chunk(
+                    file,
+                    &host,
+                    offset,
+                    part_size,
+                    self.upload_extensions.clone(),
+                )
+                .await?;
                 file = next_file;
                 offset += bytes.len() as u64;
                 upload

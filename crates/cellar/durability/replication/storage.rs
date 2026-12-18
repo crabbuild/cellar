@@ -123,6 +123,13 @@ impl ReplicaStorage {
         &self.config.path
     }
 
+    // Direct fallback has a fixed, independently reserved multipart window.
+    pub(crate) fn direct_uploads(&self) -> Self {
+        let mut storage = self.clone();
+        storage.config.part_size = 5 << 20;
+        storage
+    }
+
     pub(crate) fn client_for(&self, cell: &str, epoch: u64) -> ObjectStoreClient {
         let mut config = self.config.clone();
         config.path = format!("{}cells/{cell}/ltx/e{epoch}", self.config.path);

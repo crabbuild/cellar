@@ -2,12 +2,11 @@
 
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
-//! Decision core for the in-fleet replicated log tier (design stage; not
-//! yet wired into the engine).
+//! Decision core for the in-fleet replicated log tier.
 //!
 //! One write-ahead log per node, streamed to a small follower ensemble. A
 //! durable write acknowledges when every member holds it — write-all,
-//! ack-all — and the bucket record `log/<node>.json` is the CAS-guarded
+//! ack-all — and the log in `nodes/<node>.json` is the CAS-guarded
 //! root of truth for membership, epoch, and the tiered-through offset.
 //! Nothing here performs I/O: the executor feeds these decisions facts and
 //! performs the returned intents.
@@ -135,6 +134,57 @@ impl FollowerLog {
 pub struct LeaderView {
     pub epoch: Epoch,
     pub ensemble: BTreeSet<NodeId>,
+}
+
+/// Remote follower counts. The owner never contributes to either number.
+/// The floor controls which sets may be installed. Every installed member
+/// must still confirm each write, even when the floor is lower.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FollowerPolicy {
+    minimum: usize,
+    target: usize,
+}
+
+impl FollowerPolicy {
+    pub const ORDINARY: Self = Self {
+        minimum: 1,
+        target: 2,
+    };
+
+    pub const fn new(minimum: usize, target: usize) -> Option<Self> {
+        if minimum == 0 || minimum > target || target > 2 {
+            None
+        } else {
+            Some(Self { minimum, target })
+        }
+    }
+
+    pub const fn minimum(self) -> usize {
+        self.minimum
+    }
+
+    pub const fn target(self) -> usize {
+        self.target
+    }
+
+    pub const fn permits(self, width: usize) -> bool {
+        self.minimum <= width && width <= self.target
+    }
+
+    /// Only grant credit after publication of the marker for the same
+    /// active epoch. A complete response from a retired lane has no weight.
+    pub fn allows_credit(
+        self,
+        view: &LeaderView,
+        ends: &BTreeMap<NodeId, Offset>,
+        next: Offset,
+        activated_epoch: Option<Epoch>,
+    ) -> bool {
+        view.epoch > 0
+            && activated_epoch == Some(view.epoch)
+            && self.permits(view.ensemble.len())
+            && ack_fleet_allowed(view, ends, next)
+    }
 }
 
 /// Write-all, ack-all: `next` may acknowledge only when every ensemble
@@ -468,4 +518,73 @@ pub fn fleet_shortfall(
     } else {
         Shortfall::NoEligiblePeer
     })
+}
+
+type CaptureKey = (String, Epoch);
+type CaptureBound<'a> = std::ops::Bound<&'a CaptureKey>;
+
+/// Resumable selection of dirty cell epochs. The two capture loops each own
+/// one cursor. Pin the high key for a pass so newly appended keys cannot
+/// keep the scan from returning to the beginning under steady churn.
+#[derive(Default)]
+pub struct CaptureScan {
+    remaining: Option<(CaptureKey, CaptureKey)>,
+}
+
+impl CaptureScan {
+    /// Limits on inspected keys and cloned work descriptors per lock hold.
+    pub const VISITS: usize = 4096;
+    pub const CELLS: usize = 1024;
+
+    pub fn pending(&self) -> bool {
+        self.remaining.is_some()
+    }
+
+    fn bounds(&self) -> (CaptureBound<'_>, CaptureBound<'_>) {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        match &self.remaining {
+            Some((after, through)) => (Excluded(after), Included(through)),
+            None => (Unbounded, Unbounded),
+        }
+    }
+
+    /// Preview the next bounded window for the queue group-commit delay.
+    /// Always recheck eligibility when actually collecting handles.
+    pub fn any<T>(
+        &self,
+        cells: &BTreeMap<(String, Epoch), T>,
+        predicate: impl FnMut((&(String, Epoch), &T)) -> bool,
+    ) -> bool {
+        cells
+            .range::<(String, Epoch), _>(self.bounds())
+            .take(Self::VISITS)
+            .any(predicate)
+    }
+
+    pub fn next_page<T: Clone>(
+        &mut self,
+        cells: &BTreeMap<(String, Epoch), T>,
+        mut dirty: impl FnMut(&T) -> bool,
+    ) -> Vec<((String, Epoch), T)> {
+        let mut work = Vec::new();
+        let mut page = cells.range::<(String, Epoch), _>(self.bounds()).peekable();
+        let mut last = None;
+        for (key, value) in page.by_ref().take(Self::VISITS) {
+            last = Some(key);
+            if dirty(value) {
+                work.push((key.clone(), value.clone()));
+                if work.len() == Self::CELLS {
+                    break;
+                }
+            }
+        }
+        self.remaining = match (last, page.peek(), cells.last_key_value()) {
+            (Some(after), Some(_), Some((end, _))) => {
+                let through = self.remaining.as_ref().map_or(end, |(_, limit)| limit);
+                Some((after.clone(), through.clone()))
+            }
+            _ => None,
+        };
+        work
+    }
 }

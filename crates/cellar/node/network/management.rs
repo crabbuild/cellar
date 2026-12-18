@@ -156,6 +156,7 @@ pub(super) async fn handle(
                     "authoritative":app.healthy().await,"fleet_ready":app.fleet_ready.load(std::sync::atomic::Ordering::Acquire),
                     "draining":app.is_draining(),"public_in_flight":app.public_in_flight(),
                     "deployment":deployment,"observed_at":now_ms(),
+                    "durability":app.durability_sample().await.ok(),
                     "capabilities":{"balancing":services.node_load().is_some(),"reload":!app.reload.is_closed(),"stop":services.node_operations().is_some() && !managed,"fleet_stop":managed}
                 }}),
             )

@@ -120,6 +120,7 @@ pub(super) fn run_observed(
     let node: Arc<str> = std::env::var("CELLAR_PERF_NODE")?.into();
     let directory = PathBuf::from(std::env::var("CELLAR_PERF_DATA_DIR")?);
     let threads = setting("CELLAR_PERF_THREADS", 1usize)?;
+    let rebalance = setting("CELLAR_PERF_REBALANCE", false)?;
     let resident = setting("CELLAR_PERF_MAX_RESIDENT", 256usize)?;
     let cached_routes = setting("CELLAR_PERF_MAX_CACHED_ROUTES", 2_048usize)?;
     let requests = setting("CELLAR_PERF_MAX_REQUESTS", 512usize)?;
@@ -132,6 +133,12 @@ pub(super) fn run_observed(
         threads > 0 && resident > 0 && requests > 0 && shutdown_ms > 0,
         "invalid node limits"
     );
+    let transport = setting("CELLAR_PERF_LOG_TRANSPORT", String::from("http"))?;
+    let ordered_streams = match transport.as_str() {
+        "http" => false,
+        "stream" => true,
+        _ => anyhow::bail!("CELLAR_PERF_LOG_TRANSPORT must be http or stream"),
+    };
     let fleet_durability = match std::env::var("CELLAR_PERF_DURABILITY")?.as_str() {
         "fleet" => true,
         "bucket" => false,
@@ -208,7 +215,10 @@ pub(super) fn run_observed(
             log_transport: Arc::new(cellar::sdk::SignedPeerTransport::from_clients(
                 peer_http.clone(), stream_http, auth.clone(),
             )),
-            log: LogOptions::default(),
+            log: LogOptions {
+                ordered_streams,
+                ..LogOptions::default()
+            },
             fleet_durability,
         };
         let actor = ActorOptions {
@@ -226,7 +236,7 @@ pub(super) fn run_observed(
                 owner_log_recovery_backoff_ms: 1_000,
                 owner_log_recovery_attempts: 240,
                 alarm_resident_ms: 3_600_000,
-                idle_evict_ms: None,
+                idle_evict_ms: rebalance.then_some(2000),
                 pressure: Default::default(),
             },
             lease_ttl_ms: lease_ms,
@@ -239,7 +249,7 @@ pub(super) fn run_observed(
             actor,
             directory,
         );
-        config.maintenance.rebalance = false;
+        config.maintenance.rebalance = rebalance;
         // Root requests retain admission while nested cell calls settle. Size
         // this finite application limit for the offered benchmark concurrency.
         config.runtime.max_stateless_requests = Some(requests);
@@ -268,12 +278,19 @@ pub(super) fn run_observed(
         // also completes run_until through the returned node outcome.
         #[cfg(unix)]
         let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        let node = Node::start(config, services, graph, applications).await?;
+        let node = match std::env::var_os("CELLAR_PERF_FLEET_POLICY") {
+            Some(value) => {
+                let policy:cellar::sdk::FleetDurabilityPolicy=serde_json::from_str(value.to_str().context("invalid Fleet policy encoding")?)?;
+                policy.provision(&services.fleet.as_ref().context("missing lab fleet")?.bucket).await?;
+                Node::start_with_fleet_policy(config,services,graph,applications,policy).await?
+            }
+            None => Node::start(config,services,graph,applications).await?,
+        };
         report(serde_json::json!({
             "event": "embedded_node_started", "executors": "caller_owned",
             "max_resident": resident, "max_cached_routes": cached_routes,
             "max_requests": requests,
-            "lease_ttl_ms": lease_ms,
+            "lease_ttl_ms": lease_ms, "log_transport": transport,
             "operation_deadline_ms": operation_ms,
             "lease_generation": node.info().lease_generation,
             "log_level": log_level.to_string(),

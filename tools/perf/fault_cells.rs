@@ -76,6 +76,20 @@ struct Write {
     hold_ms: u64,
 }
 
+fn apply_command(
+    original: Option<serde_json::Value>,
+    operation_id: &str,
+    payload: &str,
+) -> Result<(serde_json::Value, serde_json::Value)> {
+    let mut state: State = original
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or_default();
+    let (receipt, inserted) = state.apply(operation_id, payload)?;
+    ensure!(inserted, "command mutation was executed twice");
+    Ok((serde_json::to_value(state)?, serde_json::to_value(receipt)?))
+}
+
 struct Entity {
     node: Arc<str>,
 }
@@ -88,6 +102,14 @@ impl Cell for Entity {
             };
             let storage = context.storage()?;
             let value = match request.method.as_str() {
+                "PUT" => {
+                    let body = request.into_body_reader(&context)?.bytes(&context).await?;
+                    let command = serde_json::from_slice(&body)?;
+                    let receipt = context
+                        .fleet_command("state", command, apply_command)
+                        .await?;
+                    serde_json::json!({"receipt":receipt,"node":self.node.as_ref()})
+                }
                 "POST" => {
                     let body = request.into_body_reader(&context)?.bytes(&context).await?;
                     let write: Write = serde_json::from_slice(&body)?;
@@ -127,7 +149,7 @@ impl Cell for Entity {
                                       "node": self.node.as_ref(),
                                       "epoch": context.identity().ok_or_else(|| anyhow::anyhow!("missing cell identity"))?.epoch})
                 }
-                _ => anyhow::bail!("expected GET or POST"),
+                _ => anyhow::bail!("expected GET, PUT or POST"),
             };
             Ok(Output::Http(
                 Response::from_json(&value)?.into_http(&context)?,

@@ -35,6 +35,7 @@ pub mod event_stream;
 pub mod events;
 pub mod facets;
 pub mod filesystem;
+pub mod fleet_command;
 pub mod html_rewriter;
 pub mod http;
 pub mod kv;

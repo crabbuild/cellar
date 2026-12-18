@@ -244,12 +244,12 @@ impl Ownership {
         }
     }
 
-    async fn read_capacity_peers(&self) -> Result<Vec<cellar_logic::CapacityPeer>, Failure> {
+    async fn handoff_view(&self) -> Result<crate::ownership_store::BalanceView, Failure> {
         match self {
             // The in-memory adapter is a single-node development mode. It has
             // no external membership enumeration to offer.
-            Self::Memory(_) => Ok(Vec::new()),
-            Self::Bucket(bucket) => bucket.read_capacity_peers().await.map_err(|error| {
+            Self::Memory(_) => Ok(Default::default()),
+            Self::Bucket(bucket) => bucket.handoff_view().await.map_err(|error| {
                 eprintln!("cellar capacity peer read failed: {error:#}");
                 Failure::Definite
             }),
@@ -372,6 +372,7 @@ impl Ownership {
         guard: CasGuard,
         mut record: NodeLeaseRecord,
         stamped: &mut Option<cellar_logic::log_tier::LogState>,
+        phase: &mut crate::ownership_store::LeaseWritePhase,
     ) -> Result<LeaseCasOutcome, Failure> {
         match self {
             Self::Memory(memory) => {
@@ -394,7 +395,7 @@ impl Ownership {
                 Ok(LeaseCasOutcome::Applied { etag })
             }
             Self::Bucket(bucket) => bucket
-                .cas_node_lease(guard, &record, stamped)
+                .cas_node_lease_tracked(guard, &record, stamped, phase)
                 .await
                 .map_err(|error| match error {
                     // The write provably did not commit, so the record
@@ -437,6 +438,7 @@ pub enum Message {
     /// A periodic resource sample. The measuring is the shell's job; every
     /// decision that follows belongs to the core.
     SampleLoad(crate::host_services::HostMetricsSample),
+    ObservedLoad(crate::host_services::HostMetricsSample, u64),
     /// The log tier changed the folded log object the next lease write
     /// must carry (lease-fold): renew now so the change becomes durable.
     NudgeNodeLease,
@@ -572,6 +574,9 @@ pub enum Message {
     },
     Snapshot {
         reply: oneshot::Sender<(String, Vec<cellar_logic::DrainPin>, SwapCensus)>,
+    },
+    DurabilitySample {
+        reply: oneshot::Sender<serde_json::Value>,
     },
     Health {
         reply: oneshot::Sender<bool>,
@@ -1093,6 +1098,7 @@ struct EffectTiming {
 }
 
 pub struct CompletedEffect {
+    pending_proof: Option<Box<(crate::ltx_repl::PendingProof, u64)>>,
     event: Event,
     timing: Option<EffectTiming>,
 }
@@ -1101,6 +1107,7 @@ impl CompletedEffect {
     fn plain(event: Event) -> Self {
         Self {
             event,
+            pending_proof: None,
             timing: None,
         }
     }
@@ -1108,6 +1115,7 @@ impl CompletedEffect {
     fn timed(event: Event, cell: String, stage: RouteStage, started_mono_ms: u64) -> Self {
         Self {
             event,
+            pending_proof: None,
             timing: Some(EffectTiming {
                 cell,
                 stage,
@@ -1826,6 +1834,16 @@ impl AppHandle {
             .context("actor stopped before observing owned cells")
     }
 
+    pub(crate) async fn durability_sample(&self) -> anyhow::Result<serde_json::Value> {
+        let (reply, receive) = oneshot::channel();
+        self.tx
+            .send(Message::DurabilitySample { reply })
+            .map_err(|_| anyhow::anyhow!("actor stopped"))?;
+        receive
+            .await
+            .context("actor stopped before sampling durability")
+    }
+
     pub async fn snapshot(&self) -> String {
         let (reply, receive) = oneshot::channel();
         if self.tx.send(Message::Snapshot { reply }).is_err() {
@@ -2154,6 +2172,7 @@ struct HandoffCellTiming {
 struct HandoffDirectory {
     sampled_at_mono_ms: Option<u64>,
     peers: Vec<CapacityPeer>,
+    pressure: cellar_logic::rebalance::Observations,
 }
 
 const HANDOFF_DIRECTORY_MAX_AGE_MS: u64 = 500;
@@ -2189,7 +2208,9 @@ async fn handoff_candidates(
         .sampled_at_mono_ms
         .is_none_or(|sampled| now_mono_ms.saturating_sub(sampled) >= HANDOFF_DIRECTORY_MAX_AGE_MS);
     if stale {
-        directory.peers = ownership.read_capacity_peers().await?;
+        let (_, peers, pressure) = ownership.handoff_view().await?;
+        directory.peers = peers;
+        directory.pressure = pressure;
         directory.sampled_at_mono_ms = Some(now_mono_ms);
     }
     let peers = directory.peers.clone();
@@ -2222,8 +2243,29 @@ async fn handoff_candidates(
         // A drain takes any peer with room. A balancing move takes only a
         // peer below its ownership target, least dense first; a fuller peer
         // would hand the cell straight back on its own next sample.
-        let receivers =
-            cellar_logic::rebalance::receivers(&directory.peers, source, now_ms(), lease_ttl_ms);
+        let mut receivers =
+            cellar_logic::rebalance::receivers(&directory.peers, source, current_ms, lease_ttl_ms);
+        if let Ownership::Bucket(bucket) = ownership {
+            if let Some((node, until)) = bucket.live().nominated.lock().unwrap().as_ref() {
+                if *until > current_ms {
+                    receivers.clear();
+                    if directory
+                        .peers
+                        .iter()
+                        .all(|p| p.expires_ms <= current_ms || !p.rebalance_paused)
+                        && directory
+                            .pressure
+                            .get(node)
+                            .is_some_and(|p| p.accepts(current_ms, lease_ttl_ms))
+                        && ranked.iter().any(|p| {
+                            &p.node == node && p.restoring == 0 && p.memory_headroom == Some(true)
+                        })
+                    {
+                        receivers.push(node.clone());
+                    }
+                }
+            }
+        }
         ranked.retain(|peer| receivers.contains(&peer.node));
         ranked.sort_by_key(|peer| receivers.iter().position(|node| *node == peer.node));
         if ranked.is_empty() {
@@ -2854,6 +2896,38 @@ impl Actor {
         match input {
             ActorInput::Message(message) => self.handle_message(message, out),
             ActorInput::Completed(completed) => {
+                if let Some(pending) = completed.pending_proof {
+                    let (proof, started) = *pending;
+                    if !proof.valid() {
+                        // The grant changed while the completion was in the
+                        // mailbox. Reuse its original deadline and ticket.
+                        let Event::DurableReached { op, result, .. } = completed.event else {
+                            unreachable!("pending durability proof on a different effect")
+                        };
+                        let proofs = self.output_proofs.clone();
+                        out.spawn_scoped(async move {
+                            let covered = proof.bucket().await;
+                            proofs.finish(
+                                covered.then_some(cellar_logic::ProofSource::Bucket),
+                                crate::asyncrt::mono_us().saturating_sub(started),
+                            );
+                            CompletedEffect::plain(Event::DurableReached {
+                                op,
+                                result: if covered {
+                                    result
+                                } else {
+                                    Err(Failure::Ambiguous)
+                                },
+                                source: cellar_logic::ProofSource::Bucket,
+                            })
+                        });
+                        return;
+                    }
+                    self.output_proofs.finish(
+                        Some(cellar_logic::ProofSource::Fleet),
+                        crate::asyncrt::mono_us().saturating_sub(started),
+                    );
+                }
                 let route_cell = completed.timing.as_ref().map(|timing| timing.cell.clone());
                 if let Some(timing) = completed.timing {
                     self.record_effect_timing(timing);
@@ -3015,6 +3089,48 @@ impl Actor {
                 };
                 let _ = reply.send(epoch);
             }
+            Message::ObservedLoad(metrics, observed_ms) if !self.preserving => {
+                let queue_ms = now_ms().saturating_sub(observed_ms);
+                self.sample_load(metrics, out);
+                if !matches!(&self.ownership, Ownership::Bucket(bucket) if bucket.profile().is_some())
+                {
+                    return;
+                }
+                let memory = self.state.pressure_config();
+                let ratio = |n: u64, d: u64| n.saturating_mul(10000) / d.max(1);
+                let memory_bp = memory
+                    .high_bytes
+                    .map(|cap| {
+                        ratio(
+                            metrics
+                                .in_use_bytes
+                                .max(metrics.cgroup_working_set_bytes.unwrap_or_default()),
+                            cap,
+                        )
+                    })
+                    .or_else(|| {
+                        memory.rss_hard_bytes.map(|cap| {
+                            ratio(
+                                metrics.cgroup_current_bytes.unwrap_or(metrics.rss_bytes),
+                                cap,
+                            )
+                        })
+                    })
+                    .unwrap_or(if self.state.memory_headroom() {
+                        0
+                    } else {
+                        10000
+                    });
+                *self.live_load.owner_load.lock().unwrap() =
+                    Some(crate::ownership_store::OwnerLoad {
+                        observed_ms,
+                        queue_ms,
+                        memory_bp,
+                        movable: self.state.movable_cells(),
+                        cooldown_until_ms: 0,
+                    });
+            }
+            Message::ObservedLoad(metrics, _) => self.live_load.store_sample(metrics),
             Message::SampleLoad(metrics) if self.preserving => self.live_load.store_sample(metrics),
             Message::SampleLoad(metrics) => self.sample_load(metrics, out),
             Message::Output {
@@ -3257,6 +3373,9 @@ impl Actor {
                     generations,
                 };
                 let _ = reply.send((self.state_json(), self.state.drain_pins(), census));
+            }
+            Message::DurabilitySample { reply } => {
+                let _ = reply.send(self.durability_sample());
             }
             Message::Health { reply } => {
                 let _ = reply.send(self.state.ready_to_serve());
@@ -4063,6 +4182,12 @@ impl Actor {
                 if let Some(runtime) = self.host.clone() {
                     let proofs = self.output_proofs.clone();
                     proofs.start();
+                    let protected = self
+                        .node_log
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .filter(|manager| manager.exposure.is_some());
                     out.spawn_scoped(async move {
                         let started = crate::asyncrt::mono_us();
                         // The replicator reports the position it actually
@@ -4070,17 +4195,37 @@ impl Actor {
                         // core acks only if the position covers this write,
                         // and decides per source whether ownership
                         // verification must run first (Effect::VerifyOwnership).
-                        let (result, source) =
-                            match runtime.await_durable(&cell, epoch, position).await {
-                                Ok((durable, source)) => (Ok(durable), source),
-                                Err(error) => {
-                                    eprintln!(
-                                        "cellar output-gate durability proof failed for {cell} \
+                        let reached = match protected {
+                            Some(manager) => {
+                                manager
+                                    .replication()
+                                    .protected_output(manager.clone(), &cell, epoch, position)
+                                    .await
+                            }
+                            None => runtime
+                                .await_durable(&cell, epoch, position)
+                                .await
+                                .map(|(value, source)| (value, source, None)),
+                        };
+                        let (result, source) = match reached {
+                            Ok((durable, source, Some(proof))) => {
+                                let mut completed = CompletedEffect::plain(Event::DurableReached {
+                                    op,
+                                    result: Ok(durable),
+                                    source,
+                                });
+                                completed.pending_proof = Some(Box::new((proof, started)));
+                                return completed;
+                            }
+                            Ok((durable, source, None)) => (Ok(durable), source),
+                            Err(error) => {
+                                eprintln!(
+                                    "cellar output-gate durability proof failed for {cell} \
                                          epoch {epoch}: {error:#}"
-                                    );
-                                    (Err(Failure::Ambiguous), cellar_logic::ProofSource::Bucket)
-                                }
-                            };
+                                );
+                                (Err(Failure::Ambiguous), cellar_logic::ProofSource::Bucket)
+                            }
+                        };
                         proofs.finish(
                             result.is_ok().then_some(source),
                             crate::asyncrt::mono_us().saturating_sub(started),
@@ -4419,6 +4564,20 @@ impl Actor {
         }
     }
 
+    fn durability_sample(&self) -> serde_json::Value {
+        let manager = self.node_log.lock().unwrap().clone();
+        let owner = manager.and_then(|manager| manager.owner_observation());
+        serde_json::json!({
+            "generation": self.lease_spec.generation,
+            "sampled_ms": now_ms(),
+            "completeness": "partial",
+            "authoritative": self.state.ready_to_serve(),
+            "owner": owner,
+            "adapter": self.output_proofs.snapshot(),
+            "decisions": output_proofs::decisions(self.state.gate_outcomes())
+        })
+    }
+
     fn state_json(&self) -> String {
         // The lease sample reads counts the load tick last stored. Store them
         // now, so the sample below agrees with the state beside it.
@@ -4466,7 +4625,7 @@ impl Actor {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            "{{\"ownership\":{:?},\"owned_cells\":{},\"occupied\":{},\"cached_routes\":{},\"quiescing\":{},\"evicting\":{},\"releasing\":{},\"adopting\":{},\"restoring\":{},\"activating\":{},\"activation_waiting\":{},\"capacity_waiting\":{},\"phases\":{{{}}},\"handed_off\":{},\"handoff_failed\":{},\"rebalanced\":{},\"rebalance_failed\":{},\"remote_route_refreshes\":{},\"shedding\":{},\"rss_bytes\":{},\"in_use_bytes\":{},\"allocator\":{},\"libc_malloc\":{},\"cgroup_working_set_bytes\":{},\"cgroup_current_bytes\":{},\"node_load\":{},\"residents\":[{}],\"published\":[{}],\"publishes\":{},\"stops\":{},\"output_proofs\":{},\"pressure_config\":{}}}",
+            "{{\"ownership\":{:?},\"owned_cells\":{},\"occupied\":{},\"cached_routes\":{},\"quiescing\":{},\"evicting\":{},\"releasing\":{},\"adopting\":{},\"restoring\":{},\"activating\":{},\"activation_waiting\":{},\"capacity_waiting\":{},\"phases\":{{{}}},\"handed_off\":{},\"handoff_failed\":{},\"rebalanced\":{},\"rebalance_failed\":{},\"remote_route_refreshes\":{},\"shedding\":{},\"rss_bytes\":{},\"in_use_bytes\":{},\"allocator\":{},\"libc_malloc\":{},\"cgroup_working_set_bytes\":{},\"cgroup_current_bytes\":{},\"node_load\":{},\"residents\":[{}],\"published\":[{}],\"publishes\":{},\"stops\":{},\"output_proofs\":{},\"durability\":{},\"pressure_config\":{}}}",
             self.ownership.name(),
             self.state.owned_cells(),
             self.state.occupied(),
@@ -4508,6 +4667,7 @@ impl Actor {
             self.publishes,
             self.stops,
             self.output_proofs.snapshot(),
+            self.durability_sample(),
             serde_json::json!({"high_bytes":self.state.pressure_config().high_bytes,
                                "rss_hard_bytes":self.state.pressure_config().rss_hard_bytes})
         )

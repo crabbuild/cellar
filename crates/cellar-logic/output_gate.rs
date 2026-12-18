@@ -72,7 +72,67 @@
 
 use crate::*;
 
+/// Terminal decisions for a single adapter source. One barrier may have
+/// several waiting outputs, or no outputs when an alarm owns it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BarrierOutcomes {
+    pub accepted: u64,
+    pub rejected: u64,
+    pub released_outputs: u64,
+    pub refused_outputs: u64,
+}
+
+/// The latest decision is available to a private observer keyed by the
+/// original AwaitDurable operation. It is never a metric dimension.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BarrierDecision {
+    pub op: OpId,
+    pub source: Option<ProofSource>,
+    pub accepted: bool,
+    pub outputs: u64,
+}
+
+/// Cumulative observations for the current ordinary output requirement.
+/// The core never consults observations when deciding whether to release.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GateOutcomes {
+    pub bucket: BarrierOutcomes,
+    pub fleet: BarrierOutcomes,
+    pub unknown: BarrierOutcomes,
+    pub last: Option<BarrierDecision>,
+}
+
+impl GateOutcomes {
+    pub(super) fn record(&mut self, op: OpId, gate: &Barrier, accepted: bool) {
+        let counters = match gate.source {
+            Some(ProofSource::Bucket) => &mut self.bucket,
+            Some(ProofSource::Fleet) => &mut self.fleet,
+            None => &mut self.unknown,
+        };
+        let outputs = (gate.followers.len() as u64)
+            .saturating_add(u64::from(matches!(gate.owner, GateOwner::Output(_))));
+        if accepted {
+            counters.accepted = counters.accepted.saturating_add(1);
+            counters.released_outputs = counters.released_outputs.saturating_add(outputs);
+        } else {
+            counters.rejected = counters.rejected.saturating_add(1);
+            counters.refused_outputs = counters.refused_outputs.saturating_add(outputs);
+        }
+        self.last = Some(BarrierDecision {
+            op,
+            source: gate.source,
+            accepted,
+            outputs,
+        });
+    }
+}
+
 impl State {
+    /// A bounded observation of settled barriers since this actor started.
+    pub fn gate_outcomes(&self) -> GateOutcomes {
+        self.gate_outcomes
+    }
+
     /// **The output gate. Every channel passes through here.**
     ///
     /// The implementation contract is meant to be checked line by line:
@@ -219,6 +279,7 @@ impl State {
         self.barriers.insert(
             op,
             Barrier {
+                source: None,
                 owner: GateOwner::Output(held),
                 cell: cell.clone(),
                 epoch,
@@ -290,9 +351,15 @@ impl State {
         source: ProofSource,
         effects: &mut Vec<Effect>,
     ) {
-        let Some(gate) = self.barriers.get(&op) else {
+        let Some(gate) = self.barriers.get_mut(&op) else {
             return;
         };
+        // On error the adapter sends a placeholder source. Preserve unknown.
+        // A deadline during ownership verification retains the bucket
+        // observation that started the check.
+        if result.is_ok() && gate.verification.is_none() {
+            gate.source = Some(source);
+        }
         let proven = matches!(result, Ok(durable) if durable >= gate.position);
         // A bucket proof reveals nothing until an ownership read confirms the
         // record still names this node at this epoch: "durable in `e<epoch>/`" is not
@@ -408,6 +475,7 @@ impl State {
         let Some(gate) = self.remove_barrier(op) else {
             return;
         };
+        self.gate_outcomes.record(op, &gate, proven);
         let result = if proven {
             self.note_proven(&gate.cell, gate.epoch, gate.position);
             Ok(())

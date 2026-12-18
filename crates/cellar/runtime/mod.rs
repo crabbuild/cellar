@@ -1423,12 +1423,14 @@ impl RuntimeManager {
                     anyhow::Ok(())
                 }
             })
-            .buffer_unordered(128);
+            // Do not start a second wave of per-cell deadlines while
+            // the first wave can occupy every direct upload slot. The
+            // process deadline still bounds the entire preserving stop.
+            .buffer_unordered(replication.options().direct_concurrency());
         while let Some(result) = closes.next().await {
             result?;
         }
-        let pruned = replication.prune_stale_live(&keep)?;
-        Ok(pruned)
+        replication.prepare_reload_inventory(keep).await
     }
 
     /// Take a cell out of its isolate for a generation swap.

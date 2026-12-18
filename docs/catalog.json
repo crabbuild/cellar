@@ -602,6 +602,162 @@
       "category": "Design and evidence"
     },
     {
+      "path": "design/fleet-durability/README.md",
+      "title": "Fleet durability and safe node removal",
+      "summary": "Specify when ordinary Fleet can acknowledge from peer disks, how to bound pending uploads, and how to retire a disk without losing another owner's recovery log.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/fleet-durability/fd-01.md",
+      "title": "FD-01 · Recovery before replay",
+      "summary": "Record the local F01 and F02 evidence for the implementation plan before changing Fleet behavior.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/fleet-durability/fd-02.md",
+      "title": "FD-02 · Observing final output decisions",
+      "summary": "Track F03 evidence for the Fleet durability plan and the operator view.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/fleet-durability/fd-03.md",
+      "title": "FD-03 · Follower eligibility",
+      "summary": "Track the width and activation portion of FD-03 against F04 and F05.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/fleet-durability/fd-04.md",
+      "title": "FD-04 · Independent follower placement",
+      "summary": "Record the experimental placement changes and the local qualification boundary.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/fleet-durability/fd-05.md",
+      "title": "FD-05 · Bounded dirty-cell selection",
+      "summary": "Track the first F06 work on capture and physical resources.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/fleet-durability/fd-06.md",
+      "title": "FD-06 · Outstanding history and age",
+      "summary": "Record the exposure limit implementation and its qualification boundary.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/fleet-durability/fd-07-10.md",
+      "title": "Fleet receiver placement, disk retirement and cold recovery",
+      "summary": "Describe the FD-07 through FD-10 implementation, operator workflow and acceptance evidence.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/fleet-durability/fd-11-13.md",
+      "title": "Fleet ownership pressure, request costs and command receipts",
+      "summary": "Record FD-11 through FD-13 behavior, controls and acceptance evidence.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/fleet-durability/fd-14-15.md",
+      "title": "Fleet release decision and failure evidence",
+      "summary": "Record FD-14 qualification, the two intermittent regressions and the isolated FD-15 rehearsal.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/fleet-durability/implementation.md",
+      "title": "Fleet durability implementation plan",
+      "summary": "Deliver stronger ordinary Fleet durability in dependency order, from reproducible failure traces through controlled deployment and safe disk retirement.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/fleet-durability/qualification.md",
+      "title": "Fleet durability acceptance and rollout",
+      "summary": "Define the tests, failure evidence, deployment decisions and recovery actions required to ship protected Fleet durability.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
+      "path": "design/fleet-durability/release-runbook.md",
+      "title": "Protected Fleet qualification and canary runbook",
+      "summary": "Collect deployment evidence and rehearse a failed rollout without weakening an existing fleet.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design and evidence"
+    },
+    {
       "path": "design/follower-io.md",
       "title": "Follower transport and storage experiments",
       "summary": "Compare ordered replication streams and preallocated follower storage while keeping the acknowledgement and recovery requirements explicit.",

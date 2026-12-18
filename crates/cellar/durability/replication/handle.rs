@@ -142,6 +142,13 @@ impl Replication {
         self.ltx.local_cells()
     }
 
+    pub(crate) async fn prepare_reload_inventory(
+        &self,
+        keep: BTreeSet<(String, u64)>,
+    ) -> anyhow::Result<usize> {
+        self.ltx.prepare_reload_inventory(keep).await
+    }
+
     pub fn prune_stale_live(&self, keep: &BTreeSet<(String, u64)>) -> anyhow::Result<usize> {
         self.ltx.prune_stale_live(keep)
     }

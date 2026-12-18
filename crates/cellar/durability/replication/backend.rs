@@ -868,6 +868,8 @@ struct HandoffSnapshot {
 /// and, because a sync credits only tickets whose writes committed before it
 /// started (which the sync's `db.sync` captures), never one it did not upload.
 struct Cell {
+    identity: (String, u64),
+    peer_prefix: Mutex<Option<(PeerGrant, u64)>>,
     /// A handoff snapshot of this cell did not publish inside the durability
     /// deadline, or its size showed that it cannot. Every later eviction of
     /// this epoch proves durability through the L0 chain instead of building
@@ -883,15 +885,17 @@ struct Cell {
     // A checkpoint can stage another LTX after a final capture releases the
     // replica mutex for upload. Reload must retain only that uploaded position.
     checkpoint_gate: Arc<tokio::sync::Mutex<()>>,
-    /// The same epoch-prefix client the replica holds, for uploads that run
-    /// off the replica mutex.
-    client: SharedObjectStoreClient,
+    direct: Arc<DirectUploads>,
+    direct_gate: tokio::sync::Mutex<()>,
     req_seq: AtomicU64,
     synced_seq: AtomicU64,
     /// Highest ticket whose write is fsync'd on every ensemble member —
     /// the log tier's proof. The gate accepts either proof, so this stays 0
     /// forever when no shipper is installed.
     shipped_seq: AtomicU64,
+    // Direct coverage is irrevocable through this ticket, even when a
+    // later capture can use the peer path again.
+    bucket_through: AtomicU64,
     /// Highest ticket included in a submitted fleet round. It can run ahead
     /// of `shipped_seq` while the pipeline is in flight, so the next capture
     /// does not submit the same write again.
@@ -918,6 +922,7 @@ struct Cell {
     /// Set while a sync for this cell is in flight, so the loop never runs two
     /// at once for one cell (they would serialize on the mutex and waste work).
     syncing: AtomicBool,
+    retry_after_ms: AtomicU64,
     /// Wall-clock ms of the last completed sync, the pacing anchor: with a
     /// healthy shipper the bucket runs at most one upload per flush interval
     /// behind, which is the tier's stated lag budget.
@@ -955,6 +960,65 @@ struct Cell {
 }
 
 type CellHandle = Arc<Cell>;
+pub(crate) type Exposure = cellar_logic::exposure::Ledger<Arc<AtomicU64>>;
+type PeerGrant = (u64, cellar_logic::exposure::Grant);
+
+fn peer_prefix_allowed(
+    eligible: bool,
+    grant: PeerGrant,
+    appended: bool,
+    prior: Option<(PeerGrant, u64)>,
+    position: u64,
+) -> bool {
+    eligible && (appended || prior == Some((grant, position)))
+}
+
+/// The actor checks the original permission after its mailbox delay. Keep
+/// the same ticket and deadline for a compulsory bucket fallback.
+pub(crate) struct PendingProof {
+    handle: CellHandle,
+    manager: Arc<crate::node_log::NodeLogManager>,
+    ticket: u64,
+    deadline: u64,
+    permission: PeerGrant,
+}
+
+fn settlement_allowed(
+    ticket: u64,
+    bucket_through: u64,
+    original: PeerGrant,
+    current: Option<PeerGrant>,
+) -> bool {
+    ticket > bucket_through && current == Some(original)
+}
+
+impl PendingProof {
+    pub(crate) fn valid(&self) -> bool {
+        settlement_allowed(
+            self.ticket,
+            self.handle.bucket_through.load(Ordering::Acquire),
+            self.permission,
+            self.manager.proof_grant(true),
+        )
+    }
+
+    pub(crate) async fn bucket(self) -> bool {
+        self.handle
+            .bucket_through
+            .fetch_max(self.ticket, Ordering::SeqCst);
+        self.manager.replication().wake_bucket();
+        loop {
+            let ready = self.handle.ready.notified();
+            if self.handle.synced_seq.load(Ordering::Acquire) >= self.ticket {
+                return true;
+            }
+            if asyncrt::mono_ms() >= self.deadline {
+                return false;
+            }
+            let _ = asyncrt::timeout_at(self.deadline, ready).await;
+        }
+    }
+}
 
 /// The successor still needs a per-cell fold, but epoch replacement needs
 /// only bucket coverage. Keep the ending bound and both live proofs together:
@@ -1277,6 +1341,7 @@ pub struct LtxRepl {
     dirty: Arc<Notify>,
     /// Shared by every activation, so the restore bound is per node, not per
     /// cell. The generic LTX restore keeps its sequential compatibility path.
+    direct: Arc<DirectUploads>,
     restore_slots: Arc<Semaphore>,
     compaction_queue: Option<mpsc::UnboundedSender<CompactionWork>>,
     compaction_min_txids: u64,
@@ -1573,12 +1638,20 @@ impl LtxRepl {
         // Retain every root until the unique durability owner claims them.
         // Dropping a task handle detaches the task, so a cloneable replicator
         // cannot be the final lifecycle capability.
+        let concurrency = options.direct_concurrency();
+        let direct = Arc::new(DirectUploads {
+            slots: Arc::new(Semaphore::new(concurrency)),
+            windows: crate::replication_work::Pool::new((concurrency * 3 * DIRECT_WINDOW) as u64),
+            streams: crate::replication_work::Pool::new(2 * STREAM_WINDOW),
+            host: ltx_host.clone(),
+            storage: storage.direct_uploads(),
+        });
         tasks.spawn_owned(
             "ltx_sync",
             sync_loop(
                 cells.clone(),
                 dirty.clone(),
-                Arc::new(Semaphore::new(options.sync_concurrency)),
+                direct.slots.clone(),
                 registration.clone(),
                 stop.clone(),
                 tasks.clone(),
@@ -1622,6 +1695,7 @@ impl LtxRepl {
             replica_close_tasks: replica_close_tasks.clone(),
             tasks: tasks.clone(),
             dirty,
+            direct,
             restore_slots: Arc::new(Semaphore::new(options.restore_concurrency)),
             compaction_queue,
             compaction_min_txids: compaction.map_or(0, |config| config.min_txids),
@@ -1773,6 +1847,10 @@ impl LtxRepl {
             generation,
             _targets: targets,
         })
+    }
+
+    pub(crate) fn wake_bucket(&self) {
+        self.dirty.notify_one();
     }
 
     /// Wait for the active replicas' shipped frames to reach the bucket.
@@ -2366,6 +2444,10 @@ impl LtxRepl {
         }
     }
 
+    pub(crate) fn direct_usage(&self) -> serde_json::Value {
+        serde_json::json!({"windows": self.direct.windows.sample(), "streams":self.direct.streams.sample()})
+    }
+
     /// A per-cell client over the shared store, keyed to the cell's epoch
     /// prefix. `cells/<cell>/ltx/e<epoch>` matches [`Self::db_path`]'s remote
     /// twin so the same coordinates address local and replica state.
@@ -2445,6 +2527,7 @@ impl LtxRepl {
             !self.stop.is_stopped(),
             "LTX replication stopped before activation started"
         );
+        let activation_started = asyncrt::mono_ms();
         let ActivationOptions {
             cell,
             epoch,
@@ -2795,15 +2878,19 @@ impl LtxRepl {
                 })
             });
         let handle = Arc::new(Cell {
+            identity: (cell.to_owned(), epoch),
+            peer_prefix: Mutex::new(None),
             snapshot_declined: AtomicBool::new(false),
             paged_vfs: paged_vfs_name.clone(),
             hydration: hydration.clone(),
             replica: Mutex::new(Some(replica)),
             checkpoint_gate: Arc::new(tokio::sync::Mutex::new(())),
-            client: client.clone(),
+            direct: self.direct.clone(),
+            direct_gate: tokio::sync::Mutex::new(()),
             req_seq: AtomicU64::new(0),
             synced_seq: AtomicU64::new(0),
             shipped_seq: AtomicU64::new(0),
+            bucket_through: AtomicU64::new(0),
             submitted_seq: AtomicU64::new(0),
             // Frames at or below the seed came from the bucket (or a proven
             // snapshot); the followers only ever need what follows.
@@ -2818,6 +2905,7 @@ impl LtxRepl {
             // per-cell coverage at open.
             percell_txid: AtomicU64::new(seed.map_or(0, |pos| pos.txid.0)),
             syncing: AtomicBool::new(false),
+            retry_after_ms: AtomicU64::new(0),
             ready: Notify::new(),
             #[cfg(all(test, cellar_internal_tests))]
             sync_credit_pause: Mutex::new(None),
@@ -2914,6 +3002,15 @@ impl LtxRepl {
             self.spawn_hydration(cell, epoch, name.clone(), dst.clone(), hydration);
         }
 
+        if took_over {
+            info!(
+                event = "ltx_takeover_activation",
+                cell,
+                epoch,
+                elapsed_ms = asyncrt::mono_ms().saturating_sub(activation_started),
+                "takeover activation complete"
+            );
+        }
         Ok(ActivationResult {
             path: dst,
             restored,
@@ -3179,15 +3276,11 @@ impl LtxRepl {
     /// cell that traffic made live again. A revocable eviction therefore does
     /// the remote work it can do here, where the answer can still be acted on.
     ///
-    /// `handoff_wait` reports which mechanism proved the cell durable, and
-    /// that names the successor's restore source. A bucket proof means the
-    /// per-cell tiering is the acknowledgement path, so the objects under
-    /// `cells/<cell>/ltx/e<epoch>` are already there. Ask the bucket whether
-    /// they survived: an upload this process completed does not prove that
-    /// they did. A fleet proof means the paced shipper is active, and
-    /// `bundle_loop` then leaves the per-cell prefix untouched by design, so
-    /// that prefix is legitimately empty and an unconditional question here
-    /// would refuse every fleet-posture eviction.
+    /// A bucket ticket can come from a shared bundle, even when this
+    /// epoch has never published an individual cell object. Materialize
+    /// that prefix before checking visibility. A prior per-cell upload
+    /// still has to be visible. Fleet proofs may leave the prefix empty
+    /// until the closed snapshot is published by `evict` below.
     ///
     /// The fleet proof therefore keeps the window this closes for the bucket
     /// proof. Moving the handoff snapshot forward would not close it: the
@@ -3210,17 +3303,80 @@ impl LtxRepl {
         epoch: u64,
         revocable: bool,
     ) -> anyhow::Result<()> {
+        let deadline = asyncrt::mono_ms().saturating_add(self.durability_timeout_ms);
         let proof = self.handoff_wait(cell, epoch).await?;
-        if revocable
-            && matches!(proof, cellar_logic::ProofSource::Bucket)
-            && !self.epoch_replicated(cell, epoch).await
-        {
+        if !revocable || !matches!(proof, cellar_logic::ProofSource::Bucket) {
+            return Ok(());
+        }
+        let bundle_only = self
+            .cells
+            .lock()
+            .unwrap()
+            .get(&(cell.to_owned(), epoch))
+            .is_some_and(|handle| {
+                handle.durable_txid.load(Ordering::SeqCst) > 0
+                    && handle.percell_txid.load(Ordering::SeqCst) == 0
+            });
+        if bundle_only {
+            // Use the normal serialized direct path. Never promote a bundle
+            // watermark to per-cell coverage, even if the checkpoint is fresh.
+            let remaining = deadline.saturating_sub(asyncrt::mono_ms());
+            anyhow::ensure!(
+                remaining > 0
+                    && matches!(
+                        self.sync_wait(cell, epoch, Duration::from_millis(remaining))
+                            .await,
+                        SyncWait::Durable
+                    ),
+                "could not publish bundle-only prefix for {cell} epoch {epoch}"
+            );
+        }
+        if !self.epoch_replicated(cell, epoch).await {
             return Err(anyhow!(
                 "no replica objects for {cell} epoch {epoch}; refusing to \
                  evict state the bucket cannot restore"
             ));
         }
         Ok(())
+    }
+
+    pub(crate) async fn protected_output(
+        &self,
+        manager: Arc<crate::node_log::NodeLogManager>,
+        cell: &str,
+        epoch: u64,
+        position: u64,
+    ) -> anyhow::Result<(u64, cellar_logic::ProofSource, Option<PendingProof>)> {
+        let handle = self
+            .cells
+            .lock()
+            .unwrap()
+            .get(&(cell.to_owned(), epoch))
+            .cloned()
+            .ok_or_else(|| anyhow!("cell is not resident"))?;
+        let deadline = asyncrt::mono_ms().saturating_add(self.durability_timeout_ms);
+        let permission = manager.proof_grant(false);
+        let ticket = handle.req_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        if permission.is_none() {
+            handle.bucket_through.fetch_max(ticket, Ordering::SeqCst);
+        }
+        self.dirty.notify_one();
+        self.dirty_ship.notify_one();
+        let source = self
+            .wait_for_durability_ticket(&handle, cell, epoch, ticket)
+            .await?;
+        let pending = if source == cellar_logic::ProofSource::Fleet {
+            Some(PendingProof {
+                handle,
+                manager,
+                ticket,
+                deadline,
+                permission: permission.ok_or_else(|| anyhow!("missing Fleet permission"))?,
+            })
+        } else {
+            None
+        };
+        Ok((position, source, pending))
     }
 
     async fn wait_for_durability_ticket(
@@ -3236,6 +3392,11 @@ impl LtxRepl {
             budget_ms: self.durability_timeout_ms,
         };
         let started = wait.started_ms;
+        let protected =
+            registered_durability(&self.registration).filter(|t| t.manager.exposure.is_some());
+        let admission = protected
+            .as_ref()
+            .and_then(|t| t.manager.proof_grant(false));
         loop {
             // Register the waiter before checking, so a sync that completes
             // between the check and the await is not missed. Either proof
@@ -3244,7 +3405,14 @@ impl LtxRepl {
             let ready = handle.ready.notified();
             // Prefer the fleet proof when both hold: it is the arbitrated
             // one, and it spares the caller an ownership read.
-            let shipped = handle.shipped_seq.load(Ordering::SeqCst) >= ticket;
+            let has_credit = handle.shipped_seq.load(Ordering::SeqCst) >= ticket;
+            if let Some(targets) = &protected {
+                if admission.is_none() || admission != targets.manager.proof_grant(has_credit) {
+                    handle.bucket_through.fetch_max(ticket, Ordering::SeqCst);
+                    self.wake_bucket();
+                }
+            }
+            let shipped = has_credit && ticket > handle.bucket_through.load(Ordering::SeqCst);
             if handle.synced_seq.load(Ordering::SeqCst) >= ticket || shipped {
                 let source = if shipped {
                     cellar_logic::ProofSource::Fleet
@@ -3274,11 +3442,20 @@ impl LtxRepl {
                     capture_started_ms: handle.capture_started_ms.load(Ordering::SeqCst),
                 },
             );
+            let deadline = if protected.is_some() {
+                deadline.min(started.saturating_add(self.durability_timeout_ms))
+            } else {
+                deadline
+            };
             if asyncrt::mono_ms() >= deadline {
                 anyhow::bail!("ltx durability timed out for {cell} epoch {epoch}");
             }
             let _ = asyncrt::timeout_at(deadline, ready).await;
         }
+    }
+
+    pub(crate) fn command_timeout_ms(&self) -> u64 {
+        self.durability_timeout_ms
     }
 
     /// A direct, synchronous durability pass for the rare eviction
@@ -3294,7 +3471,12 @@ impl LtxRepl {
         else {
             return SyncWait::Unsupported;
         };
-        match asyncrt::timeout(timeout, sync_cell(handle.clone())).await {
+        match asyncrt::timeout(timeout, async {
+            let slot = self.direct.slots.clone().acquire_owned().await.ok()?;
+            sync_cell(handle.clone(), slot).await
+        })
+        .await
+        {
             Ok(Some(true)) => SyncWait::Durable,
             Ok(Some(false)) | Err(_) => SyncWait::Failed,
             Ok(None) => SyncWait::Unsupported,
@@ -4272,39 +4454,122 @@ impl LtxRepl {
         cells
     }
 
+    /// Only live databases can be certified. Unlike best-effort discovery,
+    /// an unreadable directory must fail the preserving stop.
+    fn live_inventory(
+        filesystem: &dyn cellar_ltx::FileSystem,
+        dirs: Vec<cellar_ltx::HostDirEntry>,
+    ) -> anyhow::Result<BTreeSet<(String, u64)>> {
+        let mut live = BTreeSet::new();
+        for dir in dirs.into_iter().filter(|dir| dir.is_dir) {
+            let epochs = match filesystem.read_dir(&dir.path.join("ltx")) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            for entry in epochs {
+                let Some(epoch) = entry
+                    .file_name
+                    .to_str()
+                    .and_then(|name| name.strip_prefix('e'))
+                    .and_then(|name| name.parse::<u64>().ok())
+                else {
+                    continue;
+                };
+                match filesystem.metadata(&entry.path.join("db.sqlite")) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error.into()),
+                    Ok(metadata) => anyhow::ensure!(metadata.is_file, "invalid live database"),
+                }
+                let cell = dir
+                    .file_name
+                    .to_str()
+                    .ok_or_else(|| anyhow!("invalid live cell name"))?;
+                anyhow::ensure!(
+                    entry.file_name == std::ffi::OsStr::new(&format!("e{epoch}")),
+                    "noncanonical live epoch"
+                );
+                live.insert((cell.to_owned(), epoch));
+            }
+        }
+        Ok(live)
+    }
+
+    /// Cell admission is closed and the last database handles have been
+    /// released. Bound the metadata fan-out even when a small resident set
+    /// has cycled through thousands of now-empty epoch directories.
+    pub(crate) async fn prepare_reload_inventory(
+        self: &Arc<Self>,
+        keep: BTreeSet<(String, u64)>,
+    ) -> anyhow::Result<usize> {
+        use futures_util::StreamExt as _;
+        let host = self.ltx_host.clone();
+        let watch = self.watch.clone();
+        let dirs = asyncrt::try_blocking(move || host.read_dir(&watch))?.await??;
+        let mut scans = futures_util::stream::iter(dirs)
+            .chunks(128)
+            .map(|chunk| {
+                let filesystem = self.ltx_host.filesystem();
+                async move {
+                    asyncrt::try_blocking(move || Self::live_inventory(&*filesystem, chunk))?
+                        .await?
+                }
+            })
+            .buffer_unordered(8);
+        let mut live = BTreeSet::new();
+        while let Some(part) = scans.next().await {
+            live.extend(part?);
+        }
+        if live == keep {
+            return Ok(0);
+        }
+        let replica = self.clone();
+        asyncrt::try_blocking(move || replica.prune_inventory(live, &keep))?.await?
+    }
+
     /// Delete stale live-named epochs after the runtime has identified and
     /// closed its exact resident set. Remote replicas remain authoritative.
-    pub fn prune_stale_live(
+    pub fn prune_stale_live(&self, keep: &BTreeSet<(String, u64)>) -> anyhow::Result<usize> {
+        self.prune_inventory(self.reload_inventory()?, keep)
+    }
+
+    fn reload_inventory(&self) -> anyhow::Result<BTreeSet<(String, u64)>> {
+        let filesystem = self.ltx_host.filesystem();
+        Self::live_inventory(&*filesystem, filesystem.read_dir(&self.watch)?)
+    }
+
+    fn prune_inventory(
         &self,
-        keep: &std::collections::BTreeSet<(String, u64)>,
+        live: BTreeSet<(String, u64)>,
+        keep: &BTreeSet<(String, u64)>,
     ) -> anyhow::Result<usize> {
-        let stale: Vec<_> = self
-            .local_cells()
-            .into_iter()
-            .filter(|cell| cell.live && !keep.contains(&(cell.id.clone(), cell.epoch)))
-            .collect();
-        for cell in &stale {
-            let db = self.db_path(&cell.id, cell.epoch);
+        anyhow::ensure!(
+            keep.is_subset(&live),
+            "clean reload inventory missing a resident database"
+        );
+        let mut pruned = 0;
+        for (cell, epoch) in live.difference(keep) {
+            let db = self.db_path(cell, *epoch);
             if let Some(parent) = db.parent() {
                 self.ltx_host.remove_dir_all(parent)?;
                 let mut preserved = self.preserved.lock().expect("preserved cache poisoned");
                 preserved.forget(&db.with_extension("evicted"));
                 preserved.forget(&db.with_extension("hibernated"));
+                pruned += 1;
             }
         }
-        let remaining: std::collections::BTreeSet<_> = self
-            .local_cells()
-            .into_iter()
-            .filter(|cell| cell.live)
-            .map(|cell| (cell.id, cell.epoch))
-            .collect();
-        anyhow::ensure!(
-            &remaining == keep,
-            "clean reload inventory mismatch after pruning: expected {}, found {}",
-            keep.len(),
-            remaining.len()
-        );
-        Ok(stale.len())
+        // A mutation requires a fresh proof. For an exact first inventory
+        // the unchanged, quiesced tree has already supplied that proof.
+        if pruned != 0 {
+            let remaining = self.reload_inventory()?;
+            anyhow::ensure!(
+                &remaining == keep,
+                "clean reload inventory mismatch after pruning: expected {}, found {}",
+                keep.len(),
+                remaining.len()
+            );
+        }
+        Ok(pruned)
     }
 
     /// There is no external process, so the in-process replicator is healthy while cellar runs.
@@ -4313,131 +4578,236 @@ impl LtxRepl {
     }
 }
 
-/// One capture+upload for a cell: advance its durable position on success and
-/// wake its waiters. Everything committed before the capture is durable once
-/// uploaded, so the target is read before `db.sync`.
-///
-/// The capture runs under the replica mutex on a blocking thread; the upload
-/// runs OFF the mutex. A slow bucket PUT held the lock for its whole round
-/// trip, and the log tier's ship capture queued behind it — the lab measured
-/// 4-6 s ack spikes at every flush collision. Uploads are idempotent
-/// overwrites keyed by TXID, and `syncing` already guarantees one pass per
-/// cell, so staging then uploading lock-free is the same protocol
-/// `Replica::sync` runs, minus the contention.
-///
-/// `Some(true)` means success, `Some(false)` means failure, and `None` means
-/// that the replica lost its database.
-async fn sync_cell(handle: CellHandle) -> Option<bool> {
-    // Tickets taken before the capture: their writes committed before
-    // `db.sync` runs, so it captures them. Read before the capture so a
-    // ticket taken during the sync is credited by the next one, not this.
-    type Staged = (u64, Vec<(u64, Vec<u8>)>);
-    let handle_ = handle.clone();
-    let staged: Option<Result<Staged, ()>> = asyncrt::blocking(move || {
-        let captured = handle_.req_seq.load(Ordering::SeqCst);
-        note_capture(&handle_, captured);
-        let mut replica = handle_.replica.lock().unwrap();
-        let from = replica.as_mut()?.pos().txid.0 + 1;
-        let db = replica.as_mut()?.db_mut()?;
-        if let Err(error) = db.capture() {
-            warn!(%error, "ltx wal capture failed");
-            return Some(Err(()));
-        }
-        let dpos = match db.pos() {
-            Ok(pos) => pos,
-            Err(error) => {
-                warn!(%error, "ltx position read failed");
-                return Some(Err(()));
+const DIRECT_WINDOW: usize = 512 << 10;
+const STREAM_WINDOW: u64 = 10 << 20;
+
+struct DirectUploads {
+    slots: Arc<Semaphore>,
+    windows: Arc<crate::replication_work::Pool>,
+    streams: Arc<crate::replication_work::Pool>,
+    host: LtxHost,
+    storage: ReplicaStorage,
+}
+
+enum DirectBatch {
+    Rows(Vec<(u64, Vec<u8>)>),
+    File(
+        cellar_ltx::HostFile,
+        u64,
+        Arc<crate::replication_work::Lease>,
+    ),
+}
+
+type DirectPermit = Arc<(
+    Arc<crate::replication_work::Lease>,
+    tokio::sync::OwnedSemaphorePermit,
+)>;
+
+/// Stage one contiguous prefix. A large first row is streamed from its
+/// open inode, so it never consumes the small-cell buffer allowance.
+fn direct_batch(handle: &Cell, from: u64, end: u64) -> anyhow::Result<Option<DirectBatch>> {
+    let mut replica = handle.replica.lock().unwrap();
+    let Some(db) = managed_db_mut(&mut replica) else {
+        return Ok(None);
+    };
+    let mut remaining = DIRECT_WINDOW as u64;
+    let mut files = Vec::new();
+    for txid in (from..=end).take(32) {
+        match db.read_l0_if(TXID(txid), |size| size <= remaining)? {
+            Some(bytes) => {
+                remaining -= bytes.len() as u64;
+                files.push((txid, bytes));
             }
-        };
-        let mut files = Vec::new();
-        for txid in from..=dpos.txid.0 {
-            match db.read_ltx_file(0, TXID(txid), TXID(txid)) {
-                Ok(bytes) => files.push((txid, bytes)),
-                Err(error) => {
-                    warn!(%error, txid, "read staged l0 failed");
-                    return Some(Err(()));
-                }
+            None if files.is_empty() => {
+                let reservation = handle
+                    .direct
+                    .streams
+                    .reserve(STREAM_WINDOW)
+                    .ok_or_else(|| anyhow!("direct multipart capacity exhausted"))?;
+                let path = db.ltx_path(0, TXID(txid), TXID(txid));
+                let mut file = handle.direct.host.open(Path::new(&path))?;
+                let length = file.file_len()?;
+                anyhow::ensure!(length > 0, "empty staged L0");
+                return Ok(Some(DirectBatch::File(file, length, reservation)));
             }
+            None => break,
         }
-        Some(Ok((captured, files)))
+    }
+    Ok(Some(DirectBatch::Rows(files)))
+}
+
+/// Limit the fold output as well as its inputs. Incompressible output
+/// that cannot fit uses the original contiguous rows without a copy.
+fn direct_fold(rows: &[(u64, Vec<u8>)]) -> Option<Vec<u8>> {
+    if rows.len() < 2 {
+        return None;
+    }
+    let mut output = vec![0; DIRECT_WINDOW];
+    let readers = rows
+        .iter()
+        .map(|(_, b)| std::io::Cursor::new(b.as_slice()))
+        .collect();
+    let mut fold =
+        cellar_ltx::compactor::Compactor::new(std::io::Cursor::new(output.as_mut_slice()), readers);
+    fold.header_flags = cellar_ltx::ltx::HEADER_FLAG_NO_CHECKSUM;
+    fold.compact().ok()?;
+    let used = fold.into_writer().position();
+    output.truncate(used as usize);
+    Some(output)
+}
+
+/// Both explicit drains and scheduled syncs use the same node allowance
+/// and cell gate. Never hold the SQLite mutex across a remote operation.
+async fn sync_cell(handle: CellHandle, slot: tokio::sync::OwnedSemaphorePermit) -> Option<bool> {
+    let _serial = handle.direct_gate.lock().await;
+    let charge = handle
+        .direct
+        .windows
+        .reserve(3 * DIRECT_WINDOW as u64)
+        .expect("each slot funds a source, fold and upload window");
+    let permit = Arc::new((charge, slot));
+    let result = sync_prefix(&handle, permit).await;
+    if result == Some(false) {
+        handle
+            .last_sync_ms
+            .store(asyncrt::wall_ms().max(0) as u64, Ordering::SeqCst);
+        handle.ready.notify_waiters();
+    }
+    result
+}
+
+async fn sync_prefix(handle: &CellHandle, permit: DirectPermit) -> Option<bool> {
+    let staged = handle.clone();
+    let entered = permit.clone();
+    let start = asyncrt::blocking(move || {
+        let _entered = entered;
+        let captured = staged.req_seq.load(Ordering::SeqCst);
+        note_capture(&staged, captured);
+        let mut replica = staged.replica.lock().unwrap();
+        let replica = replica.as_mut()?;
+        let previous = replica.pos().txid.0;
+        let db = replica.db_mut()?;
+        Some(
+            db.capture()
+                .and_then(|_| db.pos())
+                .map(|pos| (captured, previous, pos.txid.0)),
+        )
     })
-    .await
-    .unwrap_or(Some(Err(())));
-    let (captured, files) = match staged {
-        None => return None,
-        Some(Err(())) => {
-            handle.ready.notify_waiters();
+    .await;
+    let (captured, mut previous, end) = match start {
+        Ok(Some(Ok(cut))) => cut,
+        Ok(None) => return None,
+        Ok(Some(Err(error))) => {
+            warn!(%error,"ltx capture failed");
             return Some(false);
         }
-        Some(Ok(staged)) => staged,
+        Err(_) => return Some(false),
     };
-    let last = files.last().map(|(txid, _)| *txid);
-    // A paced fleet normally keeps this tail in node bundles instead of the
-    // per-cell prefix. A handoff must materialize that prefix before it can
-    // delete the local copy, but one PUT per transaction makes the drain cost
-    // grow with the hot cell's lifetime. Fold the contiguous tail exactly as
-    // dead-node recovery does, so the durability cut has one remote write.
-    // A malformed or discontinuous tail keeps the conservative per-row path.
-    let merged = LtxRepl::merge_l0_rows(&files);
-    let uploads: Vec<(u64, u64, &[u8])> = match (files.first(), files.last(), merged.as_ref()) {
-        (Some((min_txid, _)), Some((max_txid, _)), Some(bytes)) => {
-            vec![(*min_txid, *max_txid, bytes.as_slice())]
-        }
-        _ => files
-            .iter()
-            .map(|(txid, bytes)| (*txid, *txid, bytes.as_slice()))
-            .collect(),
-    };
-    for (min_txid, max_txid, bytes) in &uploads {
-        if let Some(compaction) = &handle.compaction {
-            compaction
-                .pending_bytes
-                .fetch_add(bytes.len() as u64, Ordering::SeqCst);
-        }
-        #[cfg(all(test, cellar_internal_tests))]
-        let round_ordinal = handle.begin_upload_round_for_world(captured, *min_txid, *max_txid);
-        if let Err(error) = handle
-            .client
-            .write_ltx_file(0, TXID(*min_txid), TXID(*max_txid), bytes)
-            .await
+    while previous < end {
+        let from = previous + 1;
+        let staged = handle.clone();
+        let entered = permit.clone();
+        let batch = match asyncrt::blocking(move || {
+            let _entered = entered;
+            direct_batch(&staged, from, end)
+        })
+        .await
         {
+            Ok(Ok(Some(batch))) => batch,
+            Ok(Ok(None)) => return None,
+            Ok(Err(error)) => {
+                warn!(%error, from, "direct staging failed");
+                return Some(false);
+            }
+            Err(_) => return Some(false),
+        };
+        let mut extensions = object_store::Extensions::default();
+        let mut stream = None;
+        let mut rows = Vec::new();
+        let mut length = 0;
+        let mut extra = None;
+        match batch {
+            DirectBatch::Rows(files) => rows = files,
+            DirectBatch::File(file, bytes, reservation) => {
+                stream = Some(file);
+                length = bytes;
+                extra = Some(reservation);
+            }
+        }
+        extensions.insert(crate::bucket::IoGuard::new(Arc::new((
+            permit.clone(),
+            extra,
+        ))));
+        let client = handle
+            .direct
+            .storage
+            .client_for(&handle.identity.0, handle.identity.1)
+            .with_upload_extensions(extensions);
+        let merged = direct_fold(&rows);
+        let count = if stream.is_some() || merged.is_some() {
+            1
+        } else {
+            rows.len()
+        };
+        for index in 0..count {
+            let min_txid = previous + 1;
+            let max_txid = if merged.is_some() {
+                from + rows.len() as u64 - 1
+            } else {
+                min_txid
+            };
+            #[cfg(all(test, cellar_internal_tests))]
+            let round_ordinal = handle.begin_upload_round_for_world(captured, min_txid, max_txid);
+            let result = if let Some(file) = stream.take() {
+                client
+                    .write_ltx_file_from_file(
+                        0,
+                        TXID(min_txid),
+                        TXID(max_txid),
+                        file,
+                        handle.direct.host.clone(),
+                    )
+                    .await
+            } else {
+                let bytes = merged.as_deref().unwrap_or_else(|| &rows[index].1);
+                length = bytes.len() as u64;
+                client
+                    .write_ltx_file(0, TXID(min_txid), TXID(max_txid), bytes)
+                    .await
+            };
+            if let Err(error) = result {
+                #[cfg(all(test, cellar_internal_tests))]
+                handle.finish_upload_round_for_world(
+                    round_ordinal,
+                    LtxUploadRoundStatusForWorldV1::Failed,
+                );
+                warn!(%error, min_txid, max_txid, "ltx upload failed");
+                return Some(false);
+            }
             #[cfg(all(test, cellar_internal_tests))]
             handle.finish_upload_round_for_world(
                 round_ordinal,
-                LtxUploadRoundStatusForWorldV1::Failed,
+                LtxUploadRoundStatusForWorldV1::Completed,
             );
-            warn!(%error, min_txid, max_txid, "ltx upload failed");
-            handle
-                .last_sync_ms
-                .store(asyncrt::wall_ms().max(0) as u64, Ordering::SeqCst);
-            handle.ready.notify_waiters();
-            return Some(false);
+            if let Some(compaction) = &handle.compaction {
+                compaction.pending_bytes.fetch_add(length, Ordering::SeqCst);
+            }
+            previous = max_txid;
+            if let Some(replica) = handle.replica.lock().unwrap().as_mut() {
+                replica.seed_pos(Pos::new(TXID(previous), 0));
+            }
+            credit_percell_upload(handle, previous);
+            #[cfg(all(test, cellar_internal_tests))]
+            handle.pause_after_sync_credit_for_world().await;
         }
-        #[cfg(all(test, cellar_internal_tests))]
-        handle.finish_upload_round_for_world(
-            round_ordinal,
-            LtxUploadRoundStatusForWorldV1::Completed,
-        );
     }
-    if let Some(last) = last {
-        // Advance the replica's uploaded watermark; `syncing` serializes
-        // passes, so nothing else moved it meanwhile.
-        // A close can win after staging, so credit only a still-open replica.
-        // The durable watermark remains valid when the replica is closed.
-        if let Some(replica) = handle.replica.lock().unwrap().as_mut() {
-            replica.seed_pos(Pos::new(TXID(last), 0));
-        }
-        credit_percell_upload(&handle, last);
-        #[cfg(all(test, cellar_internal_tests))]
-        handle.pause_after_sync_credit_for_world().await;
-    }
+    // Publishing a prefix must never release the ticket for the entire cut.
     handle.synced_seq.fetch_max(captured, Ordering::SeqCst);
-    maybe_queue_compaction(&handle, handle.durable_txid.load(Ordering::SeqCst));
+    maybe_queue_compaction(handle, handle.durable_txid.load(Ordering::SeqCst));
     handle
         .last_sync_ms
         .store(asyncrt::wall_ms().max(0) as u64, Ordering::SeqCst);
-    note_proof(&handle);
+    note_proof(handle);
     handle.ready.notify_waiters();
     Some(true)
 }
@@ -4801,6 +5171,7 @@ async fn sync_loop(
     sync_tasks: TaskGroup,
     flush_ms: u64,
 ) {
+    let mut scan = cellar_logic::log_tier::CaptureScan::default();
     loop {
         asyncrt::select_biased! {
             "a stop signal that ties a sync-loop wake prevents another cell scan";
@@ -4824,6 +5195,21 @@ async fn sync_loop(
         // Without a shipper (or degraded), uploads run immediately: they
         // are the ack path again.
         let registered = registered_durability(&registration);
+        // Both direct sync and bundle upload advance these same contiguous
+        // watermarks. Poll retained handles even after a cell has stopped.
+        if let Some(state) = registered
+            .as_ref()
+            .and_then(|t| t.manager.exposure.as_ref())
+        {
+            let mut ledger = state.lock().unwrap();
+            let was = ledger.trip();
+            ledger.refresh(asyncrt::mono_ms(), |watermark| {
+                watermark.load(Ordering::Acquire)
+            });
+            if was != ledger.trip() {
+                info!(event="fleet_exposure_transition",trip=?ledger.trip(),rows=ledger.rows(),bytes=ledger.bytes(),"Fleet coverage changed admission");
+            }
+        }
         let paced = flush_ms > 0
             && registered
                 .as_ref()
@@ -4837,74 +5223,50 @@ async fn sync_loop(
                 .as_ref()
                 .is_some_and(|targets| targets.manager.bundle_active());
         let now = asyncrt::wall_ms().max(0) as u64;
-        let work: Vec<CellHandle> = {
+        let monotonic = asyncrt::mono_ms();
+        let work = {
             let map = cells.lock().unwrap();
-            map.values()
-                .filter(|c| {
-                    c.req_seq.load(Ordering::SeqCst) > c.synced_seq.load(Ordering::SeqCst)
-                        && !bundling
-                        && (!paced
-                            || now.saturating_sub(c.last_sync_ms.load(Ordering::SeqCst))
-                                >= flush_ms)
-                })
-                .cloned()
-                .collect()
+            scan.next_page(&map, |c| {
+                c.retry_after_ms.load(Ordering::Acquire) <= monotonic
+                    && !c.syncing.load(Ordering::SeqCst)
+                    && c.req_seq.load(Ordering::SeqCst) > c.synced_seq.load(Ordering::SeqCst)
+                    && (c.bucket_through.load(Ordering::SeqCst)
+                        > c.synced_seq.load(Ordering::SeqCst)
+                        || (!bundling
+                            && (!paced
+                                || now.saturating_sub(c.last_sync_ms.load(Ordering::SeqCst))
+                                    >= flush_ms)))
+            })
         };
-        for cell in work {
-            // Claim the cell; skip if a sync is already in flight for it.
-            if cell
-                .syncing
-                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                .is_err()
+        if scan.pending() {
+            dirty.notify_one();
+        }
+        for (_, cell) in work {
+            let slot = asyncrt::select_biased! {
+                "stop cancels admission before spawning any more uploads";
+                _ = stop.stopped() => return,
+                slot = slots.clone().acquire_owned() => slot,
+            };
+            let Ok(slot) = slot else { return };
+            if cell.req_seq.load(Ordering::SeqCst) <= cell.synced_seq.load(Ordering::SeqCst)
+                || cell.syncing.swap(true, Ordering::SeqCst)
             {
                 continue;
             }
-            let slots = slots.clone();
             let dirty = dirty.clone();
             let worker_stop = stop.clone();
             sync_tasks.spawn_owned("ltx_cell_sync", async move {
-                // Keep syncing this cell while it stays dirty, rather than
-                // notifying the main loop to re-scan every completion — that made
-                // the loop wake O(cells) times and starved throughput as cells
-                // accumulated. This is not a busy loop: each iteration awaits an
-                // object-store upload (~one round-trip). A *failed* sync would
-                // not, so it backs off, keeping the only tight iterations the
-                // ones that actually uploaded.
-                loop {
-                    if worker_stop.is_stopped() {
-                        break;
-                    }
-                    let ok = {
-                        let _permit = slots.acquire().await;
-                        sync_cell(cell.clone()).await
-                    };
-                    // Registry removal closes the replica while this owned
-                    // task can still own the Cell. A closed slot cannot become
-                    // dirty again, so stop instead of retrying it forever.
-                    if ok.is_none() {
-                        break;
-                    }
-                    if cell.req_seq.load(Ordering::SeqCst) <= cell.synced_seq.load(Ordering::SeqCst)
-                    {
-                        break;
-                    }
-                    // Under pacing, one upload per wake: the next round waits
-                    // for the flush interval instead of re-syncing here.
-                    if paced {
-                        break;
-                    }
-                    if ok != Some(true) {
-                        asyncrt::select_biased! {
-                            "a stop signal that ties retry backoff prevents another sync attempt";
-                            _ = worker_stop.stopped() => break,
-                            _ = asyncrt::sleep(Duration::from_millis(50)) => {},
-                        }
-                    }
+                // Yield to the rest of the page even when this cell stays hot.
+                let ok = sync_cell(cell.clone(), slot).await;
+                if ok == Some(false) {
+                    // Back off on the scanner tick. A failed store must not
+                    // leave a sleeping task behind for every resident cell.
+                    cell.retry_after_ms
+                        .store(asyncrt::mono_ms().saturating_add(50), Ordering::Release);
                 }
                 cell.syncing.store(false, Ordering::SeqCst);
-                // A write landing in the clear window is picked up next tick;
-                // nudge the loop so it does not wait the full interval.
                 if !worker_stop.is_stopped()
+                    && ok == Some(true)
                     && cell.req_seq.load(Ordering::SeqCst) > cell.synced_seq.load(Ordering::SeqCst)
                 {
                     dirty.notify_one();
@@ -4964,6 +5326,50 @@ async fn maintenance_loop(cells: Arc<Mutex<BTreeMap<(String, u64), CellHandle>>>
     }
 }
 
+/// A round has one shared allowance across every blocking capture worker.
+/// Include the encoded bundle footer, framing and cell identity. The ship
+/// pipeline and bundle uploader own independent rounds.
+#[derive(Default)]
+struct CaptureBudget {
+    bytes: u64,
+    rows: usize,
+    full: bool,
+}
+
+enum CaptureResult {
+    Reserved,
+    Full,
+    Oversized,
+}
+
+impl CaptureBudget {
+    fn reserve(&mut self, cell_bytes: usize, size: u64) -> CaptureResult {
+        const LIMIT: u64 = (8 << 20) - 16;
+        let charge = size.saturating_add(34).saturating_add(cell_bytes as u64);
+        if charge > LIMIT || cell_bytes > u16::MAX as usize || size == 0 {
+            return CaptureResult::Oversized;
+        }
+        if self.rows == 4096 || self.bytes > LIMIT - charge {
+            self.full = true;
+            return CaptureResult::Full;
+        }
+        self.bytes += charge;
+        self.rows += 1;
+        CaptureResult::Reserved
+    }
+}
+
+/// Each pass gives a different key first use of the byte allowance, even
+/// when a hot first cell could fill the entire page on every pass.
+fn rotate_page<T>(page: &mut [T], turn: &mut usize, more: bool) {
+    if !page.is_empty() {
+        page.rotate_left(*turn % page.len());
+    }
+    if !more {
+        *turn = turn.wrapping_add(1);
+    }
+}
+
 /// The bundle loop: paced like the per-cell tiering it replaces, but the
 /// unit is the node, not the cell. Every dirty cell's captured L0 segments
 /// go up as ONE object per flush interval — the Class A collapse — and the
@@ -4981,32 +5387,41 @@ async fn bundle_loop(
     if flush_ms == 0 {
         return;
     }
+    let mut scan = cellar_logic::log_tier::CaptureScan::default();
+    let mut turn = 0;
     let mut tick = asyncrt::interval(Duration::from_millis(flush_ms));
     tick.set_missed_tick_behavior(asyncrt::MissedTickBehavior::Delay);
     loop {
         asyncrt::select_biased! {
             "a stop signal that ties the bundle tick prevents another bucket flush";
             _ = stop.stopped() => break,
-            _ = tick.tick() => {},
+            _ = async {
+                if scan.pending() {
+                    // Continue this flush without waiting another full interval.
+                    asyncrt::sleep(Duration::from_millis(1)).await;
+                } else {
+                    tick.tick().await;
+                }
+            } => {},
         }
         let installed = registered_durability(&registration).map(|targets| targets.manager.clone());
         let Some(active) = installed.filter(|sink| sink.bundle_active()) else {
+            scan = Default::default();
             continue;
         };
-        let work: Vec<((String, u64), CellHandle)> = {
+        let mut work = {
             let map = cells.lock().unwrap();
-            map.iter()
-                .filter(|(_, cell)| {
-                    cell.req_seq.load(Ordering::SeqCst) > cell.synced_seq.load(Ordering::SeqCst)
-                })
-                .map(|(key, cell)| (key.clone(), cell.clone()))
-                .collect()
+            scan.next_page(&map, |cell| {
+                cell.req_seq.load(Ordering::SeqCst) > cell.synced_seq.load(Ordering::SeqCst)
+            })
         };
+        rotate_page(&mut work, &mut turn, scan.pending());
         if work.is_empty() {
             continue;
         }
 
         type Credits = Vec<(CellHandle, u64, u64)>;
+        let budget = Mutex::new(CaptureBudget::default());
         let (entries, credits): (Vec<cellar_ltx::bundle::BundleEntry>, Credits) =
             asyncrt::blocking(move || {
                 let mut entries = Vec::new();
@@ -5023,10 +5438,25 @@ async fn bundle_loop(
                     }
                     let Ok(pos) = db.pos() else { continue };
                     let from = handle.durable_txid.load(Ordering::SeqCst) + 1;
-                    let mut complete = true;
+                    let mut through = pos.txid.0;
+                    let first_entry = entries.len();
                     for txid in from..=pos.txid.0 {
-                        match db.read_ltx_file(0, TXID(txid), TXID(txid)) {
-                            Ok(bytes) => entries.push(cellar_ltx::bundle::BundleEntry {
+                        match db.read_l0_if(TXID(txid), |size| {
+                            let mut budget = budget.lock().unwrap();
+                            match budget.reserve(cell.len(), size) {
+                                CaptureResult::Reserved => true,
+                                CaptureResult::Full => false,
+                                CaptureResult::Oversized => {
+                                    handle.bucket_through.fetch_max(tickets, Ordering::SeqCst);
+                                    false
+                                }
+                            }
+                        }) {
+                            Ok(None) => {
+                                through = txid - 1;
+                                break;
+                            }
+                            Ok(Some(bytes)) => entries.push(cellar_ltx::bundle::BundleEntry {
                                 cell: cell.clone(),
                                 cell_epoch: epoch,
                                 txid,
@@ -5034,14 +5464,18 @@ async fn bundle_loop(
                             }),
                             Err(error) => {
                                 warn!(%error, txid, "read staged l0 for bundle failed");
-                                complete = false;
+                                through = txid - 1;
+                                handle.bucket_through.fetch_max(tickets, Ordering::SeqCst);
                                 break;
                             }
                         }
                     }
                     drop(replica);
-                    if complete {
-                        credits.push((handle, tickets, pos.txid.0));
+                    if through == pos.txid.0 {
+                        credits.push((handle, tickets, through));
+                    } else if entries.len() > first_entry {
+                        // Position only. A prefix never proves the snapshot ticket.
+                        credits.push((handle, 0, through));
                     }
                 }
                 (entries, credits)
@@ -5052,26 +5486,42 @@ async fn bundle_loop(
             continue;
         }
         let count = entries.len();
-        if entries.is_empty() || active.put_bundle(entries).await {
-            if count > 0 {
-                info!(
-                    event = "log_bundle_flush",
-                    entries = count,
-                    cells = credits.len(),
-                    "flushed a bundle"
-                );
+        if !entries.is_empty() {
+            use crate::node_log::BundleOutcome;
+            match active.put_bundle(entries).await {
+                BundleOutcome::Credited => {}
+                // A failed data PUT alone must not revoke eligible peer
+                // proof while the protected exposure budget still permits it.
+                BundleOutcome::Retry => continue,
+                BundleOutcome::Capacity => {
+                    for (handle, _, _) in credits {
+                        handle
+                            .bucket_through
+                            .fetch_max(handle.req_seq.load(Ordering::SeqCst), Ordering::SeqCst);
+                    }
+                    active.replication().wake_bucket();
+                    continue;
+                }
             }
-            for (handle, tickets, position) in credits {
-                handle.durable_txid.fetch_max(position, Ordering::SeqCst);
-                handle.synced_seq.fetch_max(tickets, Ordering::SeqCst);
-                handle
-                    .last_sync_ms
-                    .store(asyncrt::wall_ms().max(0) as u64, Ordering::SeqCst);
-                // Bundle credits also queue the overlay compactor.
-                maybe_queue_compaction(&handle, position);
-                note_proof(&handle);
-                handle.ready.notify_waiters();
-            }
+        }
+        if count > 0 {
+            info!(
+                event = "log_bundle_flush",
+                entries = count,
+                cells = credits.len(),
+                "flushed a bundle"
+            );
+        }
+        for (handle, tickets, position) in credits {
+            handle.durable_txid.fetch_max(position, Ordering::SeqCst);
+            handle.synced_seq.fetch_max(tickets, Ordering::SeqCst);
+            handle
+                .last_sync_ms
+                .store(asyncrt::wall_ms().max(0) as u64, Ordering::SeqCst);
+            // Bundle credits also queue the overlay compactor.
+            maybe_queue_compaction(&handle, position);
+            note_proof(&handle);
+            handle.ready.notify_waiters();
         }
     }
 }
@@ -5107,14 +5557,14 @@ async fn ship_loop(
     // the followers' truncate_to. This is what bounds follower disks, and
     // the ledger's epoch reset is what keeps a stale watermark from
     // truncating a fresh fragment.
+    let mut scan = cellar_logic::log_tier::CaptureScan::default();
+    let mut turn = 0;
     let mut ledger: cellar_logic::log_tier::ShipLedger<Vec<(CellHandle, u64)>> =
         cellar_logic::log_tier::ShipLedger::default();
     // Rounds in flight, completed strictly in submission order. A later
     // round's ack waits here until every earlier round has credited or
     // failed, so a gate never releases past an unresolved earlier round.
-    let mut inflight: futures_util::stream::FuturesOrdered<
-        std::pin::Pin<Box<dyn std::future::Future<Output = ShipRound> + Send>>,
-    > = futures_util::stream::FuturesOrdered::new();
+    let mut inflight = ShipQueue::new();
     let mut current: Option<Arc<dyn Shipper>> = None;
     let mut current_epoch = None;
     let mut last_submit = asyncrt::mono_ms();
@@ -5182,10 +5632,7 @@ async fn ship_loop(
                 };
                 stall_us += lap_us(&mut lap);
                 if let Some(round) = round {
-                    if !apply_round(&mut ledger, round) {
-                        inflight = futures_util::stream::FuturesOrdered::new();
-                        reset_submitted(&cells);
-                    }
+                    apply_ordered(&mut ledger, &mut inflight, &cells, round);
                 }
                 apply_us += lap_us(&mut lap);
                 continue;
@@ -5213,10 +5660,7 @@ async fn ship_loop(
             idle_us += lap_us(&mut lap);
             if let futures_util::future::Either::Left(round) = event {
                 if let Some(round) = round {
-                    if !apply_round(&mut ledger, round) {
-                        inflight = futures_util::stream::FuturesOrdered::new();
-                        reset_submitted(&cells);
-                    }
+                    apply_ordered(&mut ledger, &mut inflight, &cells, round);
                 }
                 apply_us += lap_us(&mut lap);
                 continue;
@@ -5231,7 +5675,7 @@ async fn ship_loop(
             false
         } else {
             let map = cells.lock().unwrap();
-            map.iter().any(|((cell, _), handle)| {
+            scan.any(&map, |((cell, _), handle)| {
                 cell.split_once(':')
                     .is_some_and(|(class, _)| class == crate::deploy::QUEUE_CLASS)
                     && {
@@ -5250,7 +5694,8 @@ async fn ship_loop(
             }
             group_us += lap_us(&mut lap);
         }
-        let installed = registered_durability(&registration).map(|targets| targets.shipper.clone());
+        let targets = registered_durability(&registration);
+        let installed = targets.as_ref().map(|targets| targets.shipper.clone());
         let Some(active) = installed.filter(|shipper| shipper.active()) else {
             // The shipper is gone or degraded: outstanding rounds can never
             // credit under it, so they die uncredited — conservative, the
@@ -5275,18 +5720,20 @@ async fn ship_loop(
             current_epoch = Some(capture_epoch);
         }
         ledger.observe_epoch(capture_epoch);
-        let work: Vec<((String, u64), CellHandle)> = {
+        let mut work = {
             let map = cells.lock().unwrap();
-            map.iter()
-                .filter(|(_, cell)| {
-                    let req = cell.req_seq.load(Ordering::SeqCst);
-                    req > cell.submitted_seq.load(Ordering::SeqCst)
-                        && req > cell.synced_seq.load(Ordering::SeqCst)
-                })
-                .map(|(key, cell)| (key.clone(), cell.clone()))
-                .collect()
+            scan.next_page(&map, |cell| {
+                let req = cell.req_seq.load(Ordering::SeqCst);
+                req > cell.submitted_seq.load(Ordering::SeqCst)
+                    && req > cell.bucket_through.load(Ordering::SeqCst)
+                    && req > cell.synced_seq.load(Ordering::SeqCst)
+            })
         };
+        if scan.pending() {
+            dirty_ship.notify_one();
+        }
         scan_us += lap_us(&mut lap);
+        rotate_page(&mut work, &mut turn, scan.pending());
         if work.is_empty() {
             continue;
         }
@@ -5305,7 +5752,9 @@ async fn ship_loop(
 
         type Credits = Vec<(CellHandle, u64, u64)>;
         let spawned = asyncrt::mono_us();
+        let budget = Arc::new(Mutex::new(CaptureBudget::default()));
         let captures = futures_util::future::join_all(chunks.into_iter().map(|chunk| {
+            let budget = budget.clone();
             asyncrt::blocking(move || {
                 // The closed-book ledger: pool_wait is the blocking-pool
                 // queue delay before this chunk ran at all; phases below
@@ -5372,12 +5821,31 @@ async fn ship_loop(
                         continue;
                     }
                     let Ok(pos) = db.pos() else { continue };
-                    let from = handle.submitted_txid.load(Ordering::SeqCst) + 1;
-                    let mut complete = true;
+                    let from = handle
+                        .submitted_txid
+                        .load(Ordering::SeqCst)
+                        .max(handle.durable_txid.load(Ordering::SeqCst))
+                        + 1;
+                    let mut through = pos.txid.0;
+                    let first_entry = entries.len();
                     let read_started = asyncrt::mono_us();
                     for txid in from..=pos.txid.0 {
-                        match db.read_ltx_file(0, TXID(txid), TXID(txid)) {
-                            Ok(bytes) => entries.push(ShipEntry {
+                        match db.read_l0_if(TXID(txid), |size| {
+                            let mut budget = budget.lock().unwrap();
+                            match budget.reserve(cell.len(), size) {
+                                CaptureResult::Reserved => true,
+                                CaptureResult::Full => false,
+                                CaptureResult::Oversized => {
+                                    handle.bucket_through.fetch_max(tickets, Ordering::SeqCst);
+                                    false
+                                }
+                            }
+                        }) {
+                            Ok(None) => {
+                                through = txid - 1;
+                                break;
+                            }
+                            Ok(Some(bytes)) => entries.push(ShipEntry {
                                 cell: cell.clone(),
                                 epoch,
                                 txid,
@@ -5388,15 +5856,19 @@ async fn ship_loop(
                             // leaves the cell uncredited for this round.
                             Err(_) if txid <= handle.durable_txid.load(Ordering::SeqCst) => {}
                             Err(_) => {
-                                complete = false;
+                                through = txid - 1;
+                                handle.bucket_through.fetch_max(tickets, Ordering::SeqCst);
                                 break;
                             }
                         }
                     }
                     read_us += asyncrt::mono_us().saturating_sub(read_started);
                     drop(replica);
-                    if complete {
-                        credits.push((handle, tickets, pos.txid.0));
+                    if through == pos.txid.0 {
+                        credits.push((handle, tickets, through));
+                    } else if entries.len() > first_entry {
+                        // Position only. A prefix never proves the snapshot ticket.
+                        credits.push((handle, 0, through));
                     }
                 }
                 (
@@ -5478,6 +5950,9 @@ async fn ship_loop(
         if credits.is_empty() {
             continue;
         }
+        if budget.lock().unwrap().full {
+            dirty_ship.notify_one();
+        }
         ledger.advance(|cells| ship_batch_covered(cells));
         let covered_seq = ledger.covered_seq();
         let captured_ms = asyncrt::mono_ms().saturating_sub(round);
@@ -5502,6 +5977,49 @@ async fn ship_loop(
                 handle.begin_fleet_capture_for_world(*tickets, *position, count, capture_epoch)
             })
             .collect::<Vec<_>>();
+        let mut permission = None;
+        let mut appended = BTreeSet::new();
+        if let Some(manager) = targets
+            .as_ref()
+            .map(|t| &t.manager)
+            .filter(|m| m.exposure.is_some())
+        {
+            let by_identity = credits
+                .iter()
+                .map(|(h, _, _)| ((&*h.identity.0, h.identity.1), h))
+                .collect::<BTreeMap<_, _>>();
+            let allowed = {
+                let mut ledger = manager.exposure.as_ref().unwrap().lock().unwrap();
+                let now = asyncrt::mono_ms();
+                let reserved = entries.iter().all(|entry| {
+                    let Some(handle) = by_identity.get(&(entry.cell.as_str(), entry.epoch)) else {
+                        return false;
+                    };
+                    appended.insert((entry.cell.clone(), entry.epoch, entry.txid));
+                    handle.durable_txid.load(Ordering::Acquire) >= entry.txid
+                        || ledger.reserve(
+                            cellar_logic::exposure::Row {
+                                log_epoch: capture_epoch,
+                                cell: entry.cell.clone(),
+                                cell_epoch: entry.epoch,
+                                txid: entry.txid,
+                            },
+                            entry.bytes.len() as u64,
+                            handle.durable_txid.clone(),
+                            now,
+                        )
+                });
+                ledger.grant(now).filter(|_| reserved)
+            };
+            let Some(grant) = allowed else {
+                for (handle, ticket, _) in &credits {
+                    handle.bucket_through.fetch_max(*ticket, Ordering::SeqCst);
+                }
+                manager.replication().wake_bucket();
+                continue;
+            };
+            permission = Some((manager.clone(), (capture_epoch, grant)));
+        }
         let append = if entries.is_empty() {
             None
         } else {
@@ -5518,6 +6036,8 @@ async fn ship_loop(
         let submitted = asyncrt::mono_ms();
         inflight.push_back(Box::pin(async move {
             ShipRound {
+                permission,
+                appended,
                 #[cfg(all(test, cellar_internal_tests))]
                 observer_rounds,
                 completion: match append {
@@ -5557,6 +6077,8 @@ enum ShipRoundCompletion {
 
 /// One pipelined round's completion, applied strictly in submission order.
 struct ShipRound {
+    appended: BTreeSet<(String, u64, u64)>,
+    permission: Option<(Arc<crate::node_log::NodeLogManager>, PeerGrant)>,
     #[cfg(all(test, cellar_internal_tests))]
     observer_rounds: Vec<LtxFleetCaptureForWorld>,
     completion: ShipRoundCompletion,
@@ -5583,6 +6105,21 @@ struct ShipRound {
     read_kinds: [u32; 4],
     read_bytes: u64,
     probe_us: u64,
+}
+
+type ShipQueue =
+    futures_util::stream::FuturesOrdered<futures_util::future::BoxFuture<'static, ShipRound>>;
+
+fn apply_ordered(
+    ledger: &mut cellar_logic::log_tier::ShipLedger<Vec<(CellHandle, u64)>>,
+    inflight: &mut ShipQueue,
+    cells: &Arc<Mutex<BTreeMap<(String, u64), CellHandle>>>,
+    round: ShipRound,
+) {
+    if !apply_round(ledger, round) {
+        *inflight = ShipQueue::new();
+        reset_submitted(cells);
+    }
 }
 
 /// Apply one completed round. `false` means the round failed: the caller
@@ -5671,7 +6208,30 @@ fn apply_round(
     for observer in &round.observer_rounds {
         observer.finish(LtxFleetCaptureStatusForWorld::Applied);
     }
+    let eligible = round
+        .permission
+        .as_ref()
+        .is_none_or(|(manager, permission)| manager.proof_grant(true) == Some(*permission));
     for (handle, tickets, position) in round.credits {
+        if let Some((manager, grant)) = &round.permission {
+            // An empty or mixed round can only inherit real peer evidence
+            // for this cell in the same uninterrupted grant interval.
+            let appended =
+                round
+                    .appended
+                    .contains(&(handle.identity.0.clone(), handle.identity.1, position));
+            let prior = *handle.peer_prefix.lock().unwrap();
+            if !peer_prefix_allowed(eligible, *grant, appended, prior, position) {
+                if appended {
+                    handle.shipped_txid.fetch_max(position, Ordering::SeqCst);
+                }
+                handle.bucket_through.fetch_max(tickets, Ordering::SeqCst);
+                manager.replication().wake_bucket();
+                handle.ready.notify_waiters();
+                continue;
+            }
+            *handle.peer_prefix.lock().unwrap() = Some((*grant, position));
+        }
         #[cfg(all(test, cellar_internal_tests))]
         handle.record_fleet_credit_for_world(tickets, position, proof_last_seq);
         handle.shipped_txid.fetch_max(position, Ordering::SeqCst);
@@ -6011,3 +6571,7 @@ mod coverage_tests;
 #[cfg(test)]
 #[path = "backend_erasure_tests.rs"]
 mod erasure_tests;
+
+#[cfg(test)]
+#[path = "backend_fleet_tests.rs"]
+mod fleet_work_tests;

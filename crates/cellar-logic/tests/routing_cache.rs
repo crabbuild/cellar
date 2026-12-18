@@ -694,8 +694,7 @@ fn cancelled_queued_requests_do_not_leave_idle_routing_history() {
     );
 }
 
-#[test]
-fn a_zero_route_cache_retains_authority_for_resident_and_dormant_cells() {
+fn sticky_owner() -> State {
     let mut limits = config();
     limits.max_cached_routes = 0;
     limits.ownership_on_evict = OwnershipOnEvict::Sticky;
@@ -741,6 +740,13 @@ fn a_zero_route_cache_retains_authority_for_resident_and_dormant_cells() {
         assert_eq!(state.cached_routes(), 0);
     }
     assert_eq!(state.phase(cell), Some(&Phase::Resident { epoch: 8 }));
+    state
+}
+
+#[test]
+fn a_zero_route_cache_retains_authority_for_resident_and_dormant_cells() {
+    let mut state = sticky_owner();
+    let cell = "Account:owned";
     let observed = state.owned_cell_page(None, 1);
     assert_eq!(observed.items.len(), 1);
     assert_eq!(observed.items[0].scope, cell);
@@ -791,6 +797,7 @@ fn a_zero_route_cache_retains_authority_for_resident_and_dormant_cells() {
         result: Ok(cellar_logic::EvictSuccess::Evicted),
     }));
     assert_eq!(state.phase(cell), Some(&Phase::Dormant { epoch: 8 }));
+    assert_eq!(state.movable_cells(), 1);
     for id in 2..=202 {
         let op = request(&mut state, id, &format!("Account:failed-{id}"));
         fail(&mut state, id, op);
@@ -1438,4 +1445,114 @@ fn native_capacity_handoff_refuses_before_claim_and_cleanup_can_join_a_start() {
         "creation capacity must not strand cleanup"
     );
     state.validate().unwrap();
+}
+
+#[test]
+fn hot_owner_transfers_only_with_independent_headroom_and_respects_pins() {
+    use cellar_logic::rebalance::{surplus, Decision::*, Observations, Planner, Pressure};
+    let mut peers = [capacity_peer(1000), capacity_peer(1000)];
+    peers[0].node = "hot".into();
+    for p in &mut peers {
+        p.owned_cells = Some(10);
+        p.expires_ms = 200000;
+    }
+    let sample = Pressure {
+        observed_ms: 1000,
+        cpu: 9200,
+        queue: 0,
+        memory: 0,
+        disk: 0,
+        follower: 0,
+        movable: 9,
+        cooldown_until_ms: 0,
+    };
+    let mut load = Observations::from([
+        ("hot".into(), sample),
+        (
+            "peer".into(),
+            Pressure {
+                cpu: 1200,
+                ..sample
+            },
+        ),
+    ]);
+    let mut planner = Planner::default();
+    let decide = |planner: &mut Planner,
+                  peers: &[cellar_logic::CapacityPeer],
+                  load: &Observations,
+                  t| planner.plan(peers, load, "hot", t, 15000, 32);
+    assert_eq!(surplus(&peers, "hot", 1000, 15000, 0, 32), None);
+    for t in [1000, 6000, 11000] {
+        assert_eq!(
+            decide(&mut planner, &peers, &load, t),
+            Recommend("peer".into(), 8000)
+        );
+    }
+    peers[1].rebalance_paused = true;
+    assert_eq!(decide(&mut planner, &peers, &load, 11000), Hold);
+    peers[1].rebalance_paused = false;
+    load.get_mut("hot").unwrap().movable = 0;
+    assert_eq!(decide(&mut planner, &peers, &load, 11000), Pinned(8000));
+    load.get_mut("hot").unwrap().movable = 9;
+    load.get_mut("peer").unwrap().disk = 8300;
+    assert_eq!(decide(&mut planner, &peers, &load, 11000), Hold);
+    load.get_mut("peer").unwrap().disk = 0;
+    for t in [20000, 25000, 30000, 35000] {
+        for p in &mut peers {
+            p.sampled_ms = t;
+        }
+        if t == 20000 {
+            assert_eq!(decide(&mut planner, &peers, &load, t), Hold);
+        }
+        for p in load.values_mut() {
+            p.observed_ms = t;
+        }
+        let expected = match t {
+            30000 => Transfer("peer".into(), 8000),
+            35000 => Hold,
+            _ => Recommend("peer".into(), 8000),
+        };
+        assert_eq!(decide(&mut planner, &peers, &load, t), expected);
+    }
+    peers[0].owned_cells = Some(20);
+    assert_eq!(
+        decide(&mut Planner::default(), &peers, &Observations::new(), 35000),
+        Weighted(4)
+    );
+
+    let mut state = sticky_owner();
+    assert_eq!(state.movable_cells(), 0);
+    assert!(on_event(&mut state, Event::Rebalance { cells: 1 }).is_empty());
+    on_event(&mut state, Event::ActivityFinished { request: 1 });
+    let cell = "Account:owned";
+    on_event(
+        &mut state,
+        Event::EvictRequestedAtEpoch {
+            request: 901,
+            cell: cell.into(),
+            epoch: 8,
+            now_mono_ms: 2,
+        },
+    );
+    let Phase::EnsuringDurability { op, .. } = state.phase(cell).cloned().unwrap() else {
+        panic!()
+    };
+    on_event(&mut state, Event::DurabilityChecked { op, result: Ok(()) });
+    let Phase::Cleaning { op, .. } = state.phase(cell).cloned().unwrap() else {
+        panic!()
+    };
+    on_event(
+        &mut state,
+        Event::AlarmObserved {
+            cell: cell.into(),
+            alarm: cellar_logic::wake::AlarmSnapshot::without_wake(Some(900)),
+            covered: true,
+            now_ms: 10,
+            now_mono_ms: 10,
+        },
+    );
+    on_event(&mut state, Event::RuntimeStopped { op });
+    assert_eq!(state.phase(cell), Some(&Phase::Dormant { epoch: 8 }));
+    assert_eq!(state.movable_cells(), 0);
+    assert!(on_event(&mut state, Event::Rebalance { cells: 1 }).is_empty());
 }

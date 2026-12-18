@@ -75,6 +75,16 @@ for your store, durability posture and retention policy:
    matching application versions and credentials. Verify through owner-routed
    reads, then exercise new writes, async work and a complete stop.
 
+For [protected Fleet commands](design/fleet-durability/fd-11-13.md),
+keep the entire `fleet/commands/` prefix with the corresponding cell
+receipts and LTX history. These objects bind the minimum before execution
+and cannot tell you whether a mutation committed. For example, after a
+lost bucket-required reply, restore the predecessor witness, finish the
+session fold and retry the original ID and payload. Even a verified
+per-cell upload cannot replace a missing session witness. Keep both the
+binding and the receipt for the full retry lifetime. There is no automatic
+expiry.
+
 Never copy live SQLite files and assume that is a fleet-consistent backup.
 Do not run a drill against the live production prefix, reuse production node
 identity while active, or mutate a recovered database behind its owner.

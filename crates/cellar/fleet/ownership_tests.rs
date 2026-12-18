@@ -33,9 +33,21 @@ struct PinnedStore {
     served_on: Arc<Mutex<Vec<Option<String>>>>,
     miss_next_read: AtomicBool,
     refuse_listing: AtomicBool,
+    stall: Mutex<Option<(&'static str, tokio::sync::oneshot::Sender<String>)>>,
 }
 
 impl PinnedStore {
+    async fn stall_at(&self, operation: &str) {
+        let signal = {
+            let mut stall = self.stall.lock().unwrap();
+            stall.take_if(|(target, _)| *target == operation)
+        };
+        if let Some((_, signal)) = signal {
+            let _ = signal.send(std::thread::current().name().unwrap_or_default().to_owned());
+            std::future::pending::<()>().await;
+        }
+    }
+
     async fn drive<T: Send + 'static>(
         &self,
         request: impl Future<Output = T> + Send + 'static,
@@ -76,12 +88,19 @@ impl ObjectStore for PinnedStore {
         payload: PutPayload,
         options: PutOptions,
     ) -> object_store::Result<PutResult> {
+        self.stall_at("write").await;
         let (inner, path) = (self.inner.clone(), path.clone());
         self.drive(async move { inner.put_opts(&path, payload, options).await })
             .await
     }
 
     async fn get_opts(&self, path: &Path, options: GetOptions) -> object_store::Result<GetResult> {
+        self.stall_at(if path.as_ref().starts_with("fleet/incoming/") {
+            "registry"
+        } else {
+            "root"
+        })
+        .await;
         if self.miss_next_read.swap(false, Ordering::SeqCst) {
             return Err(object_store::Error::NotFound {
                 path: path.to_string(),
@@ -253,7 +272,9 @@ impl Fixture {
         let host = runtime("test-host");
         let core = runtime("test-core");
         let domain = crate::asyncrt::ExecutionDomain::new(host.handle().clone());
-        let data = Arc::new(object_store::memory::InMemory::new());
+        // Two client pools addressing the same backing objects.
+        let store = Arc::new(PinnedStore::default());
+        let data = store.inner.clone();
         let bucket = Bucket::from_clients(
             data.clone(),
             data,
@@ -262,7 +283,6 @@ impl Fixture {
             "data".into(),
             String::new(),
         )?;
-        let store = Arc::new(PinnedStore::default());
         let lease_bucket = Bucket::from_clients(
             store.clone(),
             store.clone(),
@@ -372,6 +392,86 @@ fn every_lease_request_runs_on_the_lease_thread() -> anyhow::Result<()> {
             .all(|name| name.as_deref() == Some(THREAD_NAME)),
         "{served_on:?}"
     );
+    fixture.close();
+    Ok(())
+}
+
+#[test]
+fn protected_renewal_isolates_reads_and_preserves_write_ambiguity() -> anyhow::Result<()> {
+    use crate::node_log::{FleetDisk, FleetDurabilityPolicy};
+    use cellar_logic::Failure;
+
+    let lease = LeaseRuntime::start()?;
+    let fixture = Fixture::new(Some(&lease))?;
+    let dir = tempfile::tempdir()?;
+    let owner = &fixture.ownership;
+    let policy = FleetDurabilityPolicy {
+        revision: 1,
+        minimum_followers: 1,
+        target_followers: 1,
+        distinct_zones: true,
+        observation_ms: 30_000,
+        max_rows: 100,
+        max_bytes: 1 << 20,
+        max_age_ms: 30_000,
+        nodes: [NODE, "node-b"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| {
+                (
+                    name.into(),
+                    FleetDisk {
+                        disk: format!("{:032x}", i + 1),
+                        host: name.into(),
+                        region: "test".into(),
+                        zone: name.into(),
+                    },
+                )
+            })
+            .collect(),
+    };
+    std::fs::write(dir.path().join("fleet-disk"), &policy.nodes[NODE].disk)?;
+    fixture.host.block_on(fixture.domain.run(async {
+        policy.provision(&owner.bucket).await?;
+        owner.bind_profile(dir.path(), Some(policy), false).await
+    }))??;
+    fixture.prepare_lineage()?;
+    assert!(matches!(
+        fixture.renew()?,
+        Ok(Ok(LeaseCasOutcome::Applied { .. }))
+    ));
+    let record = fixture.read_back()?.expect("installed protected lease");
+    for (operation, expected, failure) in [
+        ("registry", LeaseWritePhase::Registry, Failure::Definite),
+        ("write", LeaseWritePhase::Submitted, Failure::Ambiguous),
+        ("root", LeaseWritePhase::Predecessor, Failure::Definite),
+    ] {
+        if operation == "root" {
+            // A pending marker requires a fresh predecessor read.
+            let log = serde_json::from_value(serde_json::json!({
+                "state": "open", "epoch": 1, "ensemble": ["node-b"],
+                "tiered": 0, "may_have_fleet_acks": true,
+                "binding": {"guard": "prior", "intent": "pending", "targets": {}}
+            }))?;
+            *owner.own_log.lock().unwrap() = (1, Some(log));
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        *fixture.store.stall.lock().unwrap() = Some((operation, tx));
+        let mut phase = LeaseWritePhase::Preparing;
+        let mut stamp = None;
+        let guard = CasGuard::Match(record.etag.clone());
+        fixture.host.block_on(fixture.domain.run(async {
+            tokio::select! {
+                thread = rx => assert_eq!(thread.unwrap(), THREAD_NAME),
+                result = owner.cas_node_lease_tracked(guard, &record, &mut stamp, &mut phase) =>
+                    panic!("missed {operation} stall: {result:?}"),
+                _ = tokio::time::sleep(SATURATION) => panic!("no {operation} request"),
+            }
+        }))?;
+        assert_eq!(phase, expected);
+        assert_eq!(phase.timeout_failure(), failure);
+        assert_eq!(fixture.read_back()?.unwrap().etag, record.etag);
+    }
     fixture.close();
     Ok(())
 }

@@ -55,12 +55,15 @@ SHARDS = (
     --bin=cellar-streaming-example --bin=cellar-xtask --bin=export-openapi --bin=fleetcare-daemon
     --bin=fleetcare-embedded --bin=fleetcare-load --bin=fleetcare-publish --bin=fleetcare-raft
     --test=alarm_reset --test=application --test=bindings --test=body --test=builder --test=call_order
+    --test=capture_scan
     --test=cell_id --test=checkpoint_scheduling --test=child_execution --test=clone --test=cloudflare_live
     --test=committed_image --test=console --test=descriptor_admission --test=disposable_capture
     --test=durability --test=e2b --test=errors --test=event_context --test=event_interleavings
-    --test=events --test=extent_apply --test=extent_file --test=extent_image --test=extent_observer
+    --test=events --test=exposure
+    --test=extent_apply --test=extent_file --test=extent_image --test=extent_observer
     --test=extent_remote_workspace --test=extent_store --test=extent_tree --test=extent_workspace
-    --test=extent_workspace_admission --test=extractors --test=file_lock --test=generated_client
+    --test=extent_workspace_admission --test=extractors --test=file_lock
+    --test=fleet_placement --test=follower_policy --test=generated_client
     --test=generation_receive --test=host_activity --test=host_parity --test=host_windows
     --test=hosted_providers --test=json --test=lifecycle --test=named_allocations
     --test=node_lease_readback --test=openapi --test=pattern --test=primitives --test=private_clone

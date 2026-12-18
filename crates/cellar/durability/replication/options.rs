@@ -69,6 +69,12 @@ pub(crate) fn duration_ms(duration: Duration) -> u64 {
 }
 
 impl ReplicationOptions {
+    /// The same admission width funds the upload windows and bounds the
+    /// cells beginning a final durability pass during a preserving stop.
+    pub(crate) fn direct_concurrency(&self) -> usize {
+        self.sync_concurrency.min(64)
+    }
+
     pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             !self.durability_timeout.is_zero(),

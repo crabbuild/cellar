@@ -241,6 +241,7 @@ pub(super) struct Rows {
     ordinal: u64,
     buffers: Arc<BufferPool>,
     guards: Vec<Arc<dyn Send + Sync>>,
+    budget: Option<Arc<super::WorkLease>>,
 }
 
 impl Rows {
@@ -259,7 +260,15 @@ impl Rows {
             ordinal: 0,
             buffers: Arc::default(),
             guards: Vec::new(),
+            budget: None,
         }
+    }
+
+    pub(super) fn with_budget(mut self, pool: &Arc<super::WorkPool>) -> Self {
+        let budget = pool.reserve(0).expect("empty spool always fits");
+        self.keep_alive(budget.clone());
+        self.budget = Some(budget);
+        self
     }
 
     /// Reservations only retain resources; they grant no proof or authority.
@@ -390,6 +399,19 @@ impl Rows {
             .ordinal
             .checked_add(1)
             .context("gather count overflow")?;
+        if let Some(budget) = &self.budget {
+            // Pairwise merging can retain both index generations. Charge
+            // a run header per row, even when a run actually holds many.
+            let overhead = DESCRIPTOR_TAG_BYTES + 2 * (HEADER_BYTES + 4 + META_FIXED + key.0.len());
+            ensure!(
+                budget.grow(
+                    length
+                        .checked_add(overhead as u64)
+                        .context("spool size overflow")?
+                ),
+                "recovery scratch capacity exhausted"
+            );
+        }
         if self.payload.is_none() {
             self.payload = Some(self.scratch()?);
         }

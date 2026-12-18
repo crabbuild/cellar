@@ -22,6 +22,9 @@ pub mod drain;
 pub mod durability;
 pub mod epoch_gc;
 pub mod event_stream;
+pub mod exposure;
+pub mod fleet_admission;
+pub mod fleet_placement;
 pub mod format;
 pub mod gate;
 pub mod http;
@@ -30,6 +33,7 @@ pub mod kv;
 pub mod log_evict;
 pub mod log_tier;
 mod output_gate;
+pub use output_gate::{BarrierDecision, BarrierOutcomes, GateOutcomes};
 pub mod peer;
 pub mod pressure;
 pub mod queue;
@@ -416,6 +420,7 @@ enum GateOwner {
 /// One local write held open by the output gate.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Barrier {
+    source: Option<ProofSource>,
     /// What opened it. An output's `channel` is returned verbatim in the
     /// release effect; nothing in the core reads it.
     owner: GateOwner,
@@ -599,6 +604,8 @@ struct HeldNodeLease {
     record: NodeLeaseRecord,
     last_ok_mono_ms: u64,
     last_attempt_mono_ms: u64,
+    /// Scheduling only. Never used to establish or extend authority.
+    slow_until_mono_ms: u64,
     timer_generation: u64,
     ambiguous: AmbiguousNodeLeases,
 }
@@ -847,6 +854,7 @@ pub struct State {
     /// underneath it; a fence drains these to a failed response so a write is
     /// never acknowledged after the node loses authority.
     barriers: BTreeMap<OpId, Barrier>,
+    gate_outcomes: GateOutcomes,
     bucket_verifications: BTreeMap<OpId, BucketVerification>,
     /// Requests whose activity ended while a write of theirs was still on the
     /// output gate. The pin outlives the activity: it keeps the cell from being
@@ -1033,6 +1041,7 @@ impl State {
             admitted_gates: BTreeSet::new(),
             admitted_gate_cells: BTreeMap::new(),
             barriers: BTreeMap::new(),
+            gate_outcomes: GateOutcomes::default(),
             bucket_verifications: BTreeMap::new(),
             gate_pinned: BTreeSet::new(),
             worker_cursor: None,
@@ -1332,6 +1341,19 @@ impl State {
             .values()
             .filter(|cell| cell.held_epoch.is_some())
             .count()
+    }
+
+    /// Count the same cells eligible at release time. The recommendation
+    /// never confers permission to skip a changed pin.
+    pub fn movable_cells(&self) -> usize {
+        self.cells
+            .values()
+            .filter(|cell| matches!(cell.phase, Phase::Dormant { .. }) && self.movable(cell))
+            .count()
+    }
+
+    fn movable(&self, cell: &Cell) -> bool {
+        cell.releasing.is_none() && cell.requests.is_empty() && !self.alarm_is_imminent(cell)
     }
 
     /// Are fewer than `ceiling` cells occupying capacity?
@@ -2799,43 +2821,54 @@ impl State {
                 }
             }
         }
-        let resume_local = pending.resume_local;
-        // The first hold of a process that is not resuming a clean reload
-        // starts the inventory confirmation; a renewal never does.
-        let confirm_local = pending.prior.is_none() && !resume_local;
-        self.hold_node_lease(
-            pending.spec,
-            record,
-            pending.anchor_mono_ms,
-            resume_local,
-            confirm_local,
-            effects,
-        );
+        self.hold_node_lease(pending, record, effects);
     }
 
-    /// Install a held lease. `anchor_mono_ms` is the monotonic instant the
-    /// record's `expires_ms` was computed from -- NOT the instant the write
-    /// completed. See [`PendingNodeLease::anchor_mono_ms`].
+    /// The monotonic anchor is when the expiry was sampled, never when
+    /// the write or its readback completed.
     fn hold_node_lease(
         &mut self,
-        spec: NodeLeaseSpec,
+        pending: PendingNodeLease,
         record: NodeLeaseRecord,
-        anchor_mono_ms: u64,
-        resume_local: bool,
-        confirm_local: bool,
         effects: &mut Vec<Effect>,
     ) {
+        let PendingNodeLease {
+            spec,
+            prior,
+            anchor_mono_ms,
+            resume_local,
+            ..
+        } = pending;
+        let confirm_local = prior.is_none() && !resume_local;
         let generation = self.next_timer_generation;
         self.next_timer_generation = self
             .next_timer_generation
             .checked_add(1)
             .expect("timer generation exhausted");
-        // A nudge that arrived mid-write could not ride the write that
-        // just landed (its body predates the publish): renew again NOW.
-        let renew_after = if std::mem::take(&mut self.nudge_pending) {
-            1
+        // A fast PUT immediately after a stall does not establish that
+        // storage has recovered. After spending over 10% of the lease
+        // proving it, use half the usual cadence for three TTLs. Age
+        // this history by time, not by the number of publication nudges.
+        // This bounds periodic traffic at twice the usual rate. It never
+        // moves either expiry or grants credit to an unresolved attempt.
+        let ttl = spec.ttl_ms;
+        let remaining = record
+            .expires_ms
+            .saturating_sub(self.now_ms)
+            .min(ttl.saturating_sub(self.now_mono_ms.saturating_sub(anchor_mono_ms)));
+        let spent = ttl.saturating_sub(remaining);
+        let slow_until_mono_ms = if spent > ttl / 10 {
+            self.now_mono_ms.saturating_add(ttl.saturating_mul(3))
         } else {
-            (spec.ttl_ms / 3).max(1)
+            prior.map_or(0, |held| held.slow_until_mono_ms)
+        };
+        let renew_after = if std::mem::take(&mut self.nudge_pending) {
+            // A publication that arrived mid-write still needs its own CAS.
+            1
+        } else if self.now_mono_ms < slow_until_mono_ms {
+            (ttl / 6).max(1)
+        } else {
+            (ttl / 3).saturating_sub(spent).max(1)
         };
         effects.push(Effect::ScheduleTimer {
             timer: Timer::NodeLeaseRenew { generation },
@@ -2854,6 +2887,7 @@ impl State {
             record,
             last_ok_mono_ms: anchor_mono_ms,
             last_attempt_mono_ms: anchor_mono_ms,
+            slow_until_mono_ms,
             timer_generation: generation,
             ambiguous: AmbiguousNodeLeases::default(),
         });
@@ -2872,32 +2906,35 @@ impl State {
         now_mono_ms: u64,
         effects: &mut Vec<Effect>,
     ) {
-        // A publish that arrived mid-write must not wait a full ttl/3
-        // behind a transient failure: the
-        // OwnLog waiter's deadline is shorter than that.
+        let now_mono_ms = self.now_mono_ms.max(now_mono_ms);
+        if !prior.live(self.now_ms, now_mono_ms) {
+            self.fence_node(HaltReason::NodeLeaseExpired, effects);
+            return;
+        }
         let retry_after = if std::mem::take(&mut self.nudge_pending) {
             1
         } else {
-            // A failed CAS and its readback consume authority without moving
-            // the published expiry. Waiting another full cadence can put the
-            // retry at or beyond that expiry, so a recovered store gets no
-            // further attempt and the node fences. Keep the normal cadence
-            // only while it leaves at least half of the remaining window
-            // for the retry's CAS and readback; the attempt that just
-            // failed shows how long an attempt can take. Otherwise retry
-            // after a quarter of the window, so a store that answers as
-            // slowly as it just did still lands the retry before the
-            // expiry. On 2026-09-03 a fleet kept the full cadence with
-            // 4.4 s left after a 2.5 s ambiguous write and every node
-            // fenced in the same second.
-            let authority_deadline = prior.last_ok_mono_ms.saturating_add(prior.spec.ttl_ms);
-            let remaining = authority_deadline.saturating_sub(now_mono_ms);
-            let cadence = (prior.spec.ttl_ms / 3).max(1);
-            if cadence <= remaining / 2 {
+            // Count the failed attempt and its readback against the backoff.
+            // A 2.5s registry stall with 3.4s left must not cost another
+            // 850ms before the next guarded attempt. Retain a short delay
+            // after slow failures and the ordinary spacing for fast errors.
+            let ttl = prior.spec.ttl_ms;
+            let remaining = prior
+                .record
+                .expires_ms
+                .saturating_sub(self.now_ms)
+                .min(ttl.saturating_sub(now_mono_ms.saturating_sub(prior.last_ok_mono_ms)));
+            let cadence = ttl / 3;
+            let budget = if cadence <= remaining / 2 {
                 cadence
             } else {
-                (remaining / 4).max(1)
-            }
+                remaining / 4
+            };
+            let elapsed = now_mono_ms.saturating_sub(prior.last_attempt_mono_ms);
+            budget
+                .saturating_sub(elapsed)
+                .max((ttl / 40).min(budget))
+                .max(1)
         };
         effects.push(Effect::ScheduleTimer {
             timer: Timer::NodeLeaseRenew {
@@ -3857,6 +3894,7 @@ impl State {
                 self.barriers.insert(
                     gate,
                     Barrier {
+                        source: None,
                         owner: GateOwner::Alarm {
                             alarm: op,
                             snapshot,
@@ -4039,6 +4077,18 @@ impl State {
     /// no longer bound it. The cancelled handler fails anyway, so its queued
     /// gate costs nothing.
     fn gate_request(&mut self, request: RequestId, id: CellId, effects: &mut Vec<Effect>) {
+        // A late gate belongs to the discarded activation. It must never
+        // join fresh demand that will be routed after reset.
+        if matches!(
+            self.phase(&id),
+            Some(Phase::Cleaning {
+                cause: StopCause::Reset,
+                ..
+            })
+        ) {
+            self.complete_request(&id, request, Err(RequestError::DurabilityUnproven), effects);
+            return;
+        }
         let admitted = self.node_authoritative()
             && !self.draining
             && self.cells.get(&id).is_some_and(|cell| {
@@ -5685,12 +5735,26 @@ impl State {
                 cell.alarm = None;
                 cell.alarm_wake = false;
                 cell.websockets.clear();
-                self.finish_requests(
-                    &id,
-                    &mut cell,
-                    Err(RequestError::DurabilityUnproven),
-                    effects,
-                );
+                // Only unstarted demand arriving during the stop remains.
+                // Re-enter normal cold admission, including the ownership
+                // read and restore. Never dispatch on the retired runtime.
+                if !cell.requests.is_empty() {
+                    if self.draining || !self.node_authoritative() {
+                        self.finish_requests(
+                            &id,
+                            &mut cell,
+                            Err(RequestError::NodeUnavailable),
+                            effects,
+                        );
+                    } else {
+                        self.admit_or_queue_activation(
+                            &id,
+                            &mut cell,
+                            ColdStart::ReadOwner { reconciles: 0 },
+                            effects,
+                        );
+                    }
+                }
             }
             StopCause::Evict { rebalance }
                 if cell.requests.is_empty() || (self.draining && rebalance) =>
@@ -6173,6 +6237,7 @@ impl State {
             let Some(gate) = self.remove_barrier(op) else {
                 continue;
             };
+            self.gate_outcomes.record(op, &gate, false);
             let GateOwner::Output(owner) = gate.owner else {
                 unreachable!("only output gates were selected")
             };
@@ -6393,11 +6458,7 @@ impl State {
             .cells
             .iter()
             .filter_map(|(id, cell)| match cell.phase {
-                Phase::Dormant { epoch }
-                    if cell.releasing.is_none()
-                        && cell.requests.is_empty()
-                        && !self.alarm_is_imminent(cell) =>
-                {
+                Phase::Dormant { epoch } if self.movable(cell) => {
                     Some((id.clone(), epoch, cell.last_used_mono_ms))
                 }
                 _ => None,
@@ -6965,6 +7026,7 @@ impl State {
             let Some(gate) = self.remove_barrier(op) else {
                 continue;
             };
+            self.gate_outcomes.record(op, &gate, false);
             match gate.owner {
                 GateOwner::Output(held) => {
                     self.gate_pinned.remove(&held.request);
@@ -7031,7 +7093,15 @@ impl State {
             self.gate_pinned.remove(&request);
         }
         let op = self.cell_op(id);
-        if let Some(cell) = self.cells.get_mut(id) {
+        if let Some(mut cell) = self.cells.remove(id) {
+            // Fail pre-reset requests here, keeping them separate from
+            // incoming routes that have never touched this activation.
+            self.finish_requests(
+                id,
+                &mut cell,
+                Err(RequestError::DurabilityUnproven),
+                effects,
+            );
             // The phase being replaced may hold an op that will now never
             // complete against it; its index entry must not outlive it.
             if let Some(stale) = phase_op(&cell.phase) {
@@ -7043,13 +7113,14 @@ impl State {
             self.quiescing_cells.remove(id);
             set_phase(
                 &mut self.occupied,
-                cell,
+                &mut cell,
                 Phase::Cleaning {
                     op,
                     epoch,
                     cause: StopCause::Reset,
                 },
             );
+            self.put_cell(id.to_string(), cell);
         }
         effects.push(Effect::StopRuntime {
             op,
@@ -7213,7 +7284,8 @@ impl State {
         // atomic. A late DurableReached for a drained op is ignored.
         self.gate_pinned.clear();
         self.bucket_verifications.clear();
-        for (_, gate) in std::mem::take(&mut self.barriers) {
+        for (op, gate) in std::mem::take(&mut self.barriers) {
+            self.gate_outcomes.record(op, &gate, false);
             // An alarm has no output to fail, and unlike `reset_cell` it is not
             // replayed either. The per-cell teardown below retires its firing
             // op and clears the alarm, and the wake entry is left where it is,

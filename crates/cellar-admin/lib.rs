@@ -260,6 +260,7 @@ pub fn router(console: Console) -> Result<Router> {
         .route("/fleets/{fleet}/nodes", get(api::nodes))
         .route("/fleets/{fleet}/nodes/{node}", get(api::node))
         .route("/fleets/{fleet}/nodes/{node}/probe", post(api::probe))
+        .route("/fleets/{fleet}/nodes/{node}/retirement",post(nodes::retirement))
         .route("/fleets/{fleet}/nodes/{node}/action", post(nodes::action))
         .route(
             "/fleets/{fleet}/nodes/{node}/stops/{generation}/{actor}/{operation}",

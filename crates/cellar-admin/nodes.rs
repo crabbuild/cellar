@@ -155,3 +155,63 @@ pub(crate) async fn receipt(
     }
     Ok(Json(json!({"receipt":receipt})))
 }
+
+pub(crate) async fn retirement(
+    State(console): State<Arc<Console>>,
+    Extension(principal): Extension<Principal>,
+    Path((fleet, node)): Path<(String, String)>,
+    Json(request): Json<cellar::fleet::management::RetirementRequest>,
+) -> Result<Json<Value>, ApiError> {
+    use cellar::fleet::management::RetirementRequest::*;
+    let mutation = matches!(request, Begin { .. } | Resume { .. });
+    principal.require(
+        &fleet,
+        if mutation {
+            Permission::FleetRetire
+        } else {
+            Permission::MetadataRead
+        },
+    )?;
+    let client = &console
+        .fleets
+        .get(&fleet)
+        .ok_or_else(ApiError::forbidden)?
+        .client;
+    // Each attempt is audited separately. The durable receipt owns replay
+    // semantics, including a retry after an ambiguous management response.
+    let mut audit = None;
+    if mutation {
+        let digest = hex_digest(&serde_json::to_vec(&request).map_err(anyhow::Error::from)?);
+        let mut attempt = [0; 16];
+        getrandom::fill(&mut attempt).map_err(|_| anyhow::anyhow!("audit ID unavailable"))?;
+        let id = hex_digest(&attempt);
+        let crate::audit::Begin::Started(operation) = console.audit.begin(
+            &id,
+            &fleet,
+            &principal.id,
+            &format!("node/{node}"),
+            "fleet_retire",
+            &digest,
+        )?
+        else {
+            return Err(anyhow::anyhow!("audit ID collision").into());
+        };
+        audit = Some(operation);
+    }
+    let result = client.retirement(&node, &principal.id, request).await;
+    if let Some(operation) = &mut audit {
+        console.audit.finish(
+            operation,
+            if result.is_ok() {
+                "succeeded"
+            } else {
+                "outcome_unknown"
+            },
+        )?;
+    }
+    Ok(Json(result?))
+}
+
+fn hex_digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
