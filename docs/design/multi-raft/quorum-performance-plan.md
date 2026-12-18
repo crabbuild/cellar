@@ -1643,6 +1643,12 @@ with limit 16 and 12 permits gave 78,654 completed, 2,465 rejected and
 refusals rose to 722 and ambiguous commands rose from 161. Reverted by
 `1633ad19d`; the heartbeat cadence stays at 200 ms.
 
+**Default warm writers (no workspace limit) at 750 ops/s.** Dropping the
+explicit 16-workspace limit, so the warm-writer default (512 entries)
+applies, gave 72,175 completed, 1,309 rejected and 276 ambiguous with
+16,240 generator rejections — worse than limit 16 (78,631 / 2,533 /
+161). Keep the bounded workspace limit.
+
 ### P0 deliverables before independent-host qualification
 
 1. **Benchmark driver.** Reuse the [reference application](../../../tools/perf/raft_workload.rs)
