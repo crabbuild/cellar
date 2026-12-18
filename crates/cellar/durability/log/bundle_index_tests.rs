@@ -230,6 +230,19 @@ async fn evicted_row_metadata_reloads_persisted_rows_and_rejects_corruption() ->
 }
 
 #[test]
+fn historical_scan_skips_immediate_tick_without_shortening_backoff() {
+    let mut sweep = IdleSweep::default();
+    sweep.defer_history_scan(250);
+    assert!(!sweep.due(250));
+    assert!(!sweep.due(249 + LOG_MAINTENANCE_TICK_MS));
+    assert!(sweep.due(250 + LOG_MAINTENANCE_TICK_MS));
+    sweep.cycle_ended(1000, 120_000, 600_000);
+    sweep.defer_history_scan(2000);
+    assert!(!sweep.due(120_999));
+    assert!(sweep.due(121_000));
+}
+
+#[test]
 fn idle_sweep_widens_only_after_cycles_without_work() {
     let mut sweep = IdleSweep::default();
     assert!(sweep.due(0));

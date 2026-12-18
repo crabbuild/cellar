@@ -68,7 +68,37 @@ def refused(url, body):
     raise RuntimeError("unsupported command accepted")
 
 
-def exercise(lab, unsupported):
+def check_refusals(lab, peer, cycles):
+    """Force Bucket on a lone owner and race each reset with its next read."""
+    expected = {}
+    resets = 0
+    for i in range(cycles):
+        operation = f"refusal-{i}"
+        payload = f"value-{i}"
+        command = dict(operation_id=operation, minimum="bucket", payload=payload)
+        save(lab.root / f"issued-{i}.json", command)
+        lab.proxy.owner_refused = False
+        lab.proxy.reject_after_upload = True
+        try:
+            invoke(peer, command)
+        except urllib.error.HTTPError as error:
+            require(error.code >= 400 and lab.proxy.owner_refused, "missed post-upload ownership cut")
+            resets += int(b"DurabilityUnproven" in error.read())
+        else:
+            raise RuntimeError("released an unverified response")
+        # Never retry the first read or the mutation before the complete audit.
+        snapshot = json.loads(request(lab.url()))
+        expected[operation] = dict(sha256=hashlib.sha256(payload.encode()).hexdigest(), ordinal=i+1)
+        require(snapshot["writes"] == i+1 and snapshot["receipts"] == expected, "lost original commit")
+        replay = invoke(peer, dict(command, minimum="fleet"))["receipt"]
+        require(replay == dict(result=expected[operation], minimum="bucket", replayed=True),
+                "retry changed proof or result")
+    require(resets > 0, "no actor reset witnessed")
+    save(lab.root / "refusals.json", dict(cycles=cycles, resets=resets, receipts=expected))
+    print(f"Verified {cycles} refused writes, {resets} reset responses and every first read")
+
+
+def exercise(lab, unsupported, cycles=0):
     lab.start()
     lab.proxy.meter = Meter()
     command = dict(operation_id="original", payload="receipt-one", minimum="bucket")
@@ -87,6 +117,11 @@ def exercise(lab, unsupported):
     policy = dict(revision=1, nodes=nodes, minimum_followers=1, target_followers=1,
                   distinct_zones=True, observation_ms=30000, max_bytes=256 << 20,
                   max_rows=100000, max_age_ms=30000)
+    if cycles:
+        lab.launch("node1", policy=policy)
+        lab.ready("node1")
+        require(json.loads(request(lab.url()))["writes"] == 0, "nonempty initial state")
+        return check_refusals(lab, lab.url(), cycles)
     for node in ("node2", "node1"):
         lab.launch(node, policy=policy)
         lab.ready(node)
@@ -195,10 +230,13 @@ if __name__ == "__main__":
     parser.add_argument("root", type=Path)
     parser.add_argument("--binary", type=Path, default=Path("target/debug/cellar-perf-fault-cells"))
     parser.add_argument("--transport", choices=("http", "stream"), default="http")
-    parser.add_argument("--unsupported", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--unsupported", action="store_true")
+    mode.add_argument("--reset-cycles", type=int, default=0)
     args = parser.parse_args()
+    require(0 <= args.reset_cycles <= 4096, "invalid refusal count")
     instance = Lab(args.root.resolve(), args.binary.resolve(), "bucket" if args.unsupported else "fleet", args.transport)
     try:
-        exercise(instance, args.unsupported)
+        exercise(instance, args.unsupported, args.reset_cycles)
     finally:
         instance.close()

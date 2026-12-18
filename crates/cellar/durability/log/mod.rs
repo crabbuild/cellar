@@ -370,6 +370,15 @@ struct IdleSweep {
 }
 
 impl IdleSweep {
+    // The maintenance interval has an immediate first tick for recruitment.
+    // Historical GC scans every previous session and independently verifies
+    // cell coverage. Keep that optional work off the cold startup path.
+    fn defer_history_scan(&mut self, now_ms: u64) {
+        self.resume_at_ms = self
+            .resume_at_ms
+            .max(now_ms.saturating_add(LOG_MAINTENANCE_TICK_MS));
+    }
+
     fn due(&self, now_ms: u64) -> bool {
         now_ms >= self.resume_at_ms
     }
@@ -7735,6 +7744,11 @@ fn spawn_maintenance(
     roots: &crate::ltx_repl::TaskGroup,
     fleet: bool,
 ) {
+    manager
+        .other_generation_gc_idle
+        .lock()
+        .unwrap()
+        .defer_history_scan(mono_ms());
     let maintenance_manager = Arc::downgrade(&manager);
     let watcher = Arc::downgrade(&manager);
     let maintenance_stop = stop.clone();

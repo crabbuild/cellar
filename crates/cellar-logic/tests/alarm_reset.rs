@@ -378,3 +378,105 @@ fn fence_after_adapter_success_refuses_the_gate_before_a_late_ownership_reply() 
     assert_eq!(state.gate_outcomes(), outcomes);
     assert_eq!(resident().gate_outcomes(), Default::default());
 }
+
+#[test]
+fn demand_during_reset_rechecks_ownership_without_reviving_the_old_gate() {
+    let mut state = resident();
+    let output = on_event(
+        &mut state,
+        Event::Output {
+            request: 1,
+            channel: Channel::Response,
+            position: Some(5),
+            observed: None,
+            epoch: Some(8),
+        },
+    );
+    let op = output
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::AwaitDurable { op, .. } => Some(*op),
+            _ => None,
+        })
+        .unwrap();
+    on_event(
+        &mut state,
+        Event::DurableReached {
+            op,
+            source: ProofSource::Bucket,
+            result: Ok(5),
+        },
+    );
+    let failed = on_event(
+        &mut state,
+        Event::OwnershipVerified {
+            op,
+            result: Err(Failure::Definite),
+        },
+    );
+    let stop = failed
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::StopRuntime {
+                op,
+                cause: StopCause::Reset,
+                ..
+            } => Some(*op),
+            _ => None,
+        })
+        .unwrap();
+    assert!(failed.iter().any(|effect| matches!(
+        effect,
+        Effect::Release {
+            request: 1,
+            result: Err(RequestError::DurabilityUnproven),
+            ..
+        }
+    )));
+    let late = on_event(
+        &mut state,
+        Event::GateRequestAt {
+            request: 2,
+            cell: CELL.into(),
+            now_mono_ms: 1,
+        },
+    );
+    assert!(late.iter().any(|effect| matches!(
+        effect,
+        Effect::Complete {
+            request: 2,
+            result: Err(RequestError::DurabilityUnproven)
+        }
+    )));
+    for request in [3, 4] {
+        let queued = on_event(
+            &mut state,
+            Event::Request {
+                request,
+                cell: CELL.into(),
+            },
+        );
+        assert!(!queued
+            .iter()
+            .any(|effect| matches!(effect, Effect::Complete { .. } | Effect::ReadOwner { .. })));
+    }
+    state.validate().unwrap();
+    let restarted = on_event(&mut state, Event::RuntimeStopped { op: stop });
+    assert_eq!(
+        restarted
+            .iter()
+            .filter(|effect| matches!(effect, Effect::ReadOwner { .. }))
+            .count(),
+        1
+    );
+    assert!(!restarted.iter().any(|effect| matches!(
+        effect,
+        Effect::Complete { .. } | Effect::StartRuntime { .. }
+    )));
+    state.validate().unwrap();
+    let fenced = on_event(&mut state, Event::NodeFenced);
+    for pending in [3, 4] {
+        assert!(fenced.iter().any(|effect| matches!(effect, Effect::Complete {request, result:Err(RequestError::NodeFenced)} if *request == pending)));
+    }
+    state.validate().unwrap();
+}

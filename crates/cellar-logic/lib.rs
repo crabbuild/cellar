@@ -4020,6 +4020,18 @@ impl State {
     /// no longer bound it. The cancelled handler fails anyway, so its queued
     /// gate costs nothing.
     fn gate_request(&mut self, request: RequestId, id: CellId, effects: &mut Vec<Effect>) {
+        // A late gate belongs to the discarded activation. It must never
+        // join fresh demand that will be routed after reset.
+        if matches!(
+            self.phase(&id),
+            Some(Phase::Cleaning {
+                cause: StopCause::Reset,
+                ..
+            })
+        ) {
+            self.complete_request(&id, request, Err(RequestError::DurabilityUnproven), effects);
+            return;
+        }
         let admitted = self.node_authoritative()
             && !self.draining
             && self.cells.get(&id).is_some_and(|cell| {
@@ -5666,12 +5678,26 @@ impl State {
                 cell.alarm = None;
                 cell.alarm_wake = false;
                 cell.websockets.clear();
-                self.finish_requests(
-                    &id,
-                    &mut cell,
-                    Err(RequestError::DurabilityUnproven),
-                    effects,
-                );
+                // Only unstarted demand arriving during the stop remains.
+                // Re-enter normal cold admission, including the ownership
+                // read and restore. Never dispatch on the retired runtime.
+                if !cell.requests.is_empty() {
+                    if self.draining || !self.node_authoritative() {
+                        self.finish_requests(
+                            &id,
+                            &mut cell,
+                            Err(RequestError::NodeUnavailable),
+                            effects,
+                        );
+                    } else {
+                        self.admit_or_queue_activation(
+                            &id,
+                            &mut cell,
+                            ColdStart::ReadOwner { reconciles: 0 },
+                            effects,
+                        );
+                    }
+                }
             }
             StopCause::Evict { rebalance }
                 if cell.requests.is_empty() || (self.draining && rebalance) =>
@@ -7010,7 +7036,15 @@ impl State {
             self.gate_pinned.remove(&request);
         }
         let op = self.cell_op(id);
-        if let Some(cell) = self.cells.get_mut(id) {
+        if let Some(mut cell) = self.cells.remove(id) {
+            // Fail pre-reset requests here, keeping them separate from
+            // incoming routes that have never touched this activation.
+            self.finish_requests(
+                id,
+                &mut cell,
+                Err(RequestError::DurabilityUnproven),
+                effects,
+            );
             // The phase being replaced may hold an op that will now never
             // complete against it; its index entry must not outlive it.
             if let Some(stale) = phase_op(&cell.phase) {
@@ -7022,13 +7056,14 @@ impl State {
             self.quiescing_cells.remove(id);
             set_phase(
                 &mut self.occupied,
-                cell,
+                &mut cell,
                 Phase::Cleaning {
                     op,
                     epoch,
                     cause: StopCause::Reset,
                 },
             );
+            self.put_cell(id.to_string(), cell);
         }
         effects.push(Effect::StopRuntime {
             op,
