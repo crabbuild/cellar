@@ -1555,7 +1555,15 @@ rejected, 125 ambiguous (identity recovery unresolved).
 
 At 750 ops/s the same configuration failed during warmup: 17,014
 completed of 22,500, 5,295 rejected and 5 ambiguous (all reconciled).
-The next ceiling is between 500 and 750 ops/s.
+The next ceiling is between 500 and 750 ops/s. A 600 ops/s run failed in
+warmup too: 15,943 completed of 18,000, 1,932 rejected and 1 ambiguous
+(reconciled).
+
+Loosening the cold-opening bound from two to four per worker
+(`677e4952f`, reverted by `e84531e05`) did not help: at 500 ops/s,
+58,114 completed, 968 rejected and 2 ambiguous (both reconciled), versus
+852 rejected and none ambiguous with the two-opening bound. The
+rejection gate is not simply an opening-queue limit.
 
 ### P0 deliverables before independent-host qualification
 
