@@ -1732,6 +1732,21 @@ structural analogues to the remaining gaps:
 5. **M6a per-peer control batching** (TiKV batch-raft-message): 324,563
    control exchanges at 600 ops/s.
 
+**Consensus worker lanes — implemented (`07adc3632`).**
+`RaftRuntimeOptions::consensus_lanes` (default 1; `RAFT_CONSENSUS_LANES` /
+`--consensus-lanes`) hashes `GroupHistory` (FNV-1a) across N mailboxes and
+`worker::Worker` instances sharing node budgets, events and the log. Tick
+broadcasts to every lane, leadership samples merge per lane, and shutdown
+wakes every lane through Semaphore permits (notify_one was single-waiter).
+`leadership` (14) and `read_lease` + `hibernate` (17) tests pass. At 600
+ops/s under host load ~10 both lanes=1 and lanes=4 failed: lanes=4 vs
+lanes=1 gave command settle 82.9 vs 101.5 ms, prepare 53.1 vs 63.6 ms,
+`sql_prepare` 18.3 vs 22.1 ms, `cell_command_local` 136.1 vs 165.8 ms,
+but `cell_read_authority` 27.1 vs 19.8 ms and `cell_command_authority`
+27.1 vs 28.6 ms. Sharding shortened some waits but did not clearly cut
+the authority round-trip; re-measure on a quiet host before keeping or
+reverting.
+
 ### P0 deliverables before independent-host qualification
 
 1. **Benchmark driver.** Reuse the [reference application](../../../tools/perf/raft_workload.rs)
