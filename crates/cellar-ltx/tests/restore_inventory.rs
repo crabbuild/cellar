@@ -1,0 +1,316 @@
+// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+//! Restore inventories and VFS hydration use the same cut as the full map.
+#![cfg(feature = "s3")]
+#![allow(clippy::disallowed_methods)]
+
+use cellar_ltx::{
+    bundle::BundleRow,
+    client::{
+        bundle::{BundleFetcher, BundleOverlayClient, LocatedRow},
+        epochs::EpochChain,
+        object_store::{ObjectStoreClient, ObjectStoreConfig},
+        ReplicaClient,
+    },
+    ltx,
+    paged::{build_page_map, PageSource, RangeReader},
+    paged_vfs,
+    replica::calc_restore_plan,
+    FileInfo, TXID,
+};
+use futures_util::stream::BoxStream;
+use object_store::{
+    path::Path, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult,
+};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Mutex},
+};
+use tokio::sync::Semaphore;
+
+#[derive(Debug, Default)]
+struct Counted {
+    inner: object_store::memory::InMemory,
+    prefixes: Mutex<Vec<String>>,
+}
+
+impl std::fmt::Display for Counted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("restore fixture")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for Counted {
+    async fn put_opts(
+        &self,
+        path: &Path,
+        body: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        self.inner.put_opts(path, body, opts).await
+    }
+
+    async fn get_opts(&self, path: &Path, opts: GetOptions) -> object_store::Result<GetResult> {
+        self.inner.get_opts(path, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        path: &Path,
+        opts: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(path, opts).await
+    }
+
+    async fn delete(&self, path: &Path) -> object_store::Result<()> {
+        self.inner.delete(path).await
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.prefixes
+            .lock()
+            .unwrap()
+            .push(prefix.unwrap().to_string());
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy(&self, from: &Path, to: &Path) -> object_store::Result<()> {
+        self.inner.copy(from, to).await
+    }
+
+    async fn copy_if_not_exists(&self, from: &Path, to: &Path) -> object_store::Result<()> {
+        self.inner.copy_if_not_exists(from, to).await
+    }
+}
+
+fn client(store: Arc<Counted>, epoch: u64) -> ObjectStoreClient {
+    ObjectStoreClient::with_store(
+        ObjectStoreConfig {
+            path: format!("restore/e{epoch}"),
+            ..Default::default()
+        },
+        store,
+    )
+}
+
+struct Rows;
+
+impl BundleFetcher for Rows {
+    fn rows<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = cellar_ltx::Result<Vec<LocatedRow>>> + Send + 'a>> {
+        Box::pin(async {
+            Ok([3, 4, 4]
+                .into_iter()
+                .map(|txid| LocatedRow {
+                    source: "bundle".into(),
+                    row: BundleRow {
+                        cell: "test".into(),
+                        cell_epoch: 2,
+                        txid,
+                        offset: 0,
+                        len: 99,
+                    },
+                })
+                .collect())
+        })
+    }
+
+    fn fetch<'a>(
+        &'a self,
+        _: &'a LocatedRow,
+    ) -> Pin<Box<dyn Future<Output = cellar_ltx::Result<Vec<u8>>> + Send + 'a>> {
+        panic!("planning must not download a bundle")
+    }
+}
+
+#[tokio::test]
+async fn one_scan_per_epoch_preserves_snapshots_overlays_and_cutoffs() {
+    let store = Arc::new(Counted::default());
+    let first = client(store.clone(), 1);
+    let second = client(store.clone(), 2);
+    // The inventory reads metadata only, including for bundled rows.
+    for (epoch, level, txid) in [(1, 9, 1), (1, 1, 2), (2, 0, 3)] {
+        let key = format!(
+            "restore/e{epoch}/{level:04x}/{}",
+            ltx::format_filename(TXID(txid), TXID(txid))
+        );
+        store.put(&Path::from(key), vec![0].into()).await.unwrap();
+    }
+    for key in [
+        "e2/0000/extra",
+        "e2/000a",
+        "e2/0001/archive",
+        "e2/1",
+        "e20/0000",
+    ] {
+        let path = Path::from(format!(
+            "restore/{key}/{}",
+            ltx::format_filename(TXID(5), TXID(5))
+        ));
+        store.put(&path, vec![0].into()).await.unwrap();
+    }
+    let second = BundleOverlayClient::new(second, Some(Arc::new(Rows)));
+    let slots = Semaphore::new(1);
+    let inventory = second.ltx_levels(&slots).await.unwrap();
+    assert_eq!(
+        inventory[0]
+            .iter()
+            .map(|file| (file.min_txid.0, file.size))
+            .collect::<Vec<_>>(),
+        vec![(3, 1), (4, 99)]
+    );
+    assert_eq!(inventory.iter().flatten().count(), 2);
+    assert_eq!(slots.available_permits(), 1);
+    assert_eq!(
+        store.prefixes.lock().unwrap().drain(..).collect::<Vec<_>>(),
+        ["restore/e2"]
+    );
+    let chain = EpochChain::build(vec![
+        (1, BundleOverlayClient::new(first, None)),
+        (2, second),
+    ])
+    .await
+    .unwrap();
+    assert_eq!(chain.max_txid(), TXID(4));
+    for (target, end) in [(0, 4), (2, 2)] {
+        let plan = calc_restore_plan(&chain, TXID(target)).await.unwrap();
+        assert_eq!(plan.first().unwrap().level, 9);
+        assert_eq!(plan.last().unwrap().max_txid, TXID(end));
+    }
+    assert_eq!(
+        *store.prefixes.lock().unwrap(),
+        ["restore/e2", "restore/e1"]
+    );
+    slots.close();
+    assert!(client(store, 1).ltx_levels(&slots).await.is_err());
+}
+
+#[derive(Clone)]
+struct Ranges(Vec<Vec<u8>>);
+
+impl RangeReader for Ranges {
+    fn read_range(&self, info: &FileInfo, offset: u64, len: u64) -> cellar_ltx::Result<Vec<u8>> {
+        Ok(self.0[info.min_txid.0 as usize - 1][offset as usize..(offset + len) as usize].to_vec())
+    }
+}
+
+#[tokio::test]
+async fn compact_reader_matches_the_full_map_after_shrink_and_overwrite() {
+    let client = client(Arc::new(Counted::default()), 1);
+    let mut plan = Vec::new();
+    let mut files = Vec::new();
+    for (txid, commit, pages) in [
+        (1, 131, (1..=131).collect::<Vec<_>>()),
+        (2, 130, vec![64, 65, 129]),
+    ] {
+        let header = ltx::Header {
+            version: ltx::VERSION,
+            flags: ltx::HEADER_FLAG_NO_CHECKSUM,
+            page_size: 4096,
+            commit,
+            min_txid: TXID(txid),
+            max_txid: TXID(txid),
+            ..Default::default()
+        };
+        let pages: Vec<_> = pages
+            .into_iter()
+            .map(|pg| (pg, vec![txid as u8; 4096]))
+            .collect();
+        let encoded = ltx::encode_file_v0_5_2(&header, &pages, 0).unwrap();
+        plan.push(
+            client
+                .write_ltx_file(0, TXID(txid), TXID(txid), &encoded)
+                .await
+                .unwrap(),
+        );
+        files.push(encoded);
+    }
+    let reader = Ranges(files);
+    let full = build_page_map(&client, &plan).await.unwrap();
+    let compact = PageSource::from_plan(&client, &plan, Box::new(reader.clone()))
+        .await
+        .unwrap();
+    assert_eq!(compact.commit(), 130);
+    for pgno in [1, 63, 64, 65, 66, 128, 129, 130, 131] {
+        let expected = full
+            .read_run_sync(&reader, pgno, cellar_ltx::paged::READAHEAD_BYTES)
+            .unwrap();
+        assert_eq!(compact.read_run_blocking(pgno).unwrap(), expected);
+    }
+    assert_eq!(compact.read_page_blocking(65).unwrap().unwrap()[0], 2);
+    assert!(compact.read_page_blocking(131).unwrap().is_none());
+}
+
+struct ZeroPages;
+
+impl paged_vfs::PageReader for ZeroPages {
+    fn page_size(&self) -> u32 {
+        4096
+    }
+
+    fn commit(&self) -> u32 {
+        130
+    }
+
+    fn read_run(&self, pgno: u32) -> cellar_ltx::Result<Vec<(u32, Vec<u8>)>> {
+        Ok(vec![(pgno, vec![0; 4096])])
+    }
+}
+
+#[test]
+fn hydration_marks_survive_reopen_and_clear_across_word_boundaries() {
+    use rusqlite::{ffi, Connection, OpenFlags};
+    let file = tempfile::NamedTempFile::new().unwrap();
+    file.as_file().set_len(130 * 4096).unwrap();
+    let name = paged_vfs::next_registration_name();
+    paged_vfs::register_paged_vfs(&name, None, file.path(), Arc::new(ZeroPages)).unwrap();
+    {
+        let mut reader = paged_vfs::Hydrator::open(&name, file.path()).unwrap();
+        assert!(reader.step(130).unwrap().complete());
+    }
+    let conn = Connection::open_with_flags_and_vfs(
+        file.path(),
+        OpenFlags::SQLITE_OPEN_READ_WRITE,
+        name.as_str(),
+    )
+    .unwrap();
+    assert_eq!(paged_vfs::hydration(&name).unwrap().hydrated, 130);
+    let mut main: *mut ffi::sqlite3_file = std::ptr::null_mut();
+    // SAFETY: The open connection owns the main file throughout these calls.
+    // SQLite supplies its methods and each write uses one full page.
+    unsafe {
+        assert_eq!(
+            ffi::sqlite3_file_control(
+                conn.handle(),
+                c"main".as_ptr(),
+                ffi::SQLITE_FCNTL_FILE_POINTER,
+                (&mut main as *mut *mut ffi::sqlite3_file).cast()
+            ),
+            ffi::SQLITE_OK
+        );
+        assert!(!main.is_null());
+        let methods = &*(*main).pMethods;
+        assert_eq!(methods.xTruncate.unwrap()(main, 63 * 4096), ffi::SQLITE_OK);
+        assert_eq!(paged_vfs::hydration(&name).unwrap().hydrated, 63);
+        let page = [1u8; 4096];
+        for pgno in [64, 64, 65, 131] {
+            assert_eq!(
+                methods.xWrite.unwrap()(main, page.as_ptr().cast(), 4096, (pgno - 1) * 4096),
+                ffi::SQLITE_OK
+            );
+        }
+        assert_eq!(paged_vfs::hydration(&name).unwrap().hydrated, 65);
+        assert_eq!(methods.xTruncate.unwrap()(main, 64 * 4096), ffi::SQLITE_OK);
+        assert_eq!(paged_vfs::hydration(&name).unwrap().hydrated, 64);
+    }
+    drop(conn);
+    paged_vfs::unregister_paged_vfs(&name).unwrap();
+}

@@ -12,16 +12,14 @@
 //! next epoch's first (a fold that landed after the cut was never part of
 //! it), and routes every read by txid. The planner and the page map then
 //! run over it unchanged.
+use crate::client::LtxLevels;
 use crate::client::ReplicaClient;
-use crate::compaction_level::SNAPSHOT_LEVEL;
 use crate::error::Error;
 use crate::error::Result;
 use crate::ltx::FileInfo;
 use crate::TXID;
 use async_trait::async_trait;
-use futures_util::stream;
-use futures_util::StreamExt;
-use futures_util::TryStreamExt;
+use tokio::sync::Semaphore;
 
 /// Listings per epoch in flight while a chain builds.
 const LIST_CONCURRENCY: usize = 4;
@@ -32,7 +30,7 @@ struct Span<C> {
     /// The first txid this epoch serves; the span before it ends just short.
     lo: TXID,
     /// Files by level, clipped to this span.
-    levels: Vec<Vec<FileInfo>>,
+    levels: LtxLevels,
 }
 
 pub struct EpochChain<C> {
@@ -51,8 +49,9 @@ impl<C: ReplicaClient> EpochChain<C> {
     /// objects contributes nothing; no chain at all is `TxNotAvailable`.
     pub async fn build(mut epochs: Vec<(u64, C)>) -> Result<Self> {
         let mut spans: Vec<Span<C>> = Vec::new();
+        let slots = Semaphore::new(LIST_CONCURRENCY);
         while let Some((epoch, client)) = epochs.pop() {
-            let mut levels = list_levels(&client).await?;
+            let mut levels = client.ltx_levels(&slots).await?;
             if let Some(above) = spans.last() {
                 // Clip to the txids before the continuation's first, then
                 // the link must end at the cut.
@@ -107,14 +106,6 @@ impl<C: ReplicaClient> EpochChain<C> {
             .find(|s| s.lo <= txid)
             .unwrap_or(&self.spans[0])
     }
-}
-
-async fn list_levels<C: ReplicaClient>(client: &C) -> Result<Vec<Vec<FileInfo>>> {
-    stream::iter(0..=SNAPSHOT_LEVEL)
-        .map(|level| async move { client.ltx_files(level, TXID(0)).await })
-        .buffered(LIST_CONCURRENCY)
-        .try_collect()
-        .await
 }
 
 #[async_trait]

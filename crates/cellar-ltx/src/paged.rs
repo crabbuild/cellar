@@ -140,8 +140,32 @@ pub struct PageMap {
 /// chain overrides an earlier one — last-writer-wins, the newest version of
 /// each page. The page size and commit come from the newest object's header.
 pub async fn build_page_map<C: ReplicaClient>(client: &C, plan: &[FileInfo]) -> Result<PageMap> {
+    let mut pages = HashMap::new();
+    let header = visit_frames(client, plan, |object, pgno, offset, size| {
+        pages.insert(
+            pgno,
+            PageLocator {
+                info: plan[object].clone(),
+                offset,
+                size,
+            },
+        );
+        Ok(())
+    })
+    .await?;
+    Ok(PageMap {
+        page_size: header.page_size,
+        commit: header.commit,
+        pages,
+    })
+}
+
+async fn visit_frames<C: ReplicaClient>(
+    client: &C,
+    plan: &[FileInfo],
+    mut insert: impl FnMut(usize, u32, u64, u64) -> Result<()>,
+) -> Result<Header> {
     let newest = plan.last().ok_or(Error::TxNotAvailable)?;
-    let mut pages: HashMap<u32, PageLocator> = HashMap::new();
     // The indexes are independent reads, so fetch them concurrently; a whale's
     // plan of two dozen objects otherwise costs two round-trips each, in
     // series, on the activation path. `buffered` keeps plan order for the
@@ -162,29 +186,16 @@ pub async fn build_page_map<C: ReplicaClient>(client: &C, plan: &[FileInfo]) -> 
         .iter()
         .map(|info| fetch_page_index(client, info))
         .collect();
-    let mut indexes = futures_util::stream::iter(fetches).buffered(INDEX_FETCH_CONCURRENCY);
-    let mut planned = plan.iter();
-    while let Some(index) = indexes.next().await {
-        let info = planned.next().expect("one index per planned object");
-        let index = index?;
-        // An older object can hold pages past the newest commit (the
-        // database shrank since); they are not part of the cut.
-        for (pgno, offset, size) in index.into_iter().filter(|(p, _, _)| *p <= header.commit) {
-            pages.insert(
-                pgno,
-                PageLocator {
-                    info: info.clone(),
-                    offset,
-                    size,
-                },
-            );
+    let mut indexes = futures_util::stream::iter(fetches)
+        .buffered(INDEX_FETCH_CONCURRENCY)
+        .enumerate();
+    while let Some((object, index)) = indexes.next().await {
+        // Older objects can hold pages past the newest commit after shrink.
+        for (pgno, offset, size) in index?.into_iter().filter(|(p, _, _)| *p <= header.commit) {
+            insert(object, pgno, offset, size)?;
         }
     }
-    Ok(PageMap {
-        page_size: header.page_size,
-        commit: header.commit,
-        pages,
-    })
+    Ok(header)
 }
 
 impl PageMap {
@@ -225,37 +236,95 @@ impl PageMap {
         pgno: u32,
         max_bytes: u64,
     ) -> Result<Vec<(u32, Vec<u8>)>> {
-        let Some(first) = self.pages.get(&pgno) else {
-            return Ok(Vec::new());
-        };
-        // The cap is in decoded page bytes: frames are LZ4-compressed, and a
-        // cap on frame bytes let one fault of a compressible file bring the
-        // whole database (a 13MB fixture in a single 1MiB "run").
-        let max_pages = (max_bytes / u64::from(self.page_size)).max(1) as u32;
-        let mut end = first.offset + first.size;
-        let mut last = pgno;
-        while let Some(next) = self.pages.get(&(last + 1)) {
-            let adjacent = next.info == first.info && next.offset == end;
-            if !adjacent || last + 1 - pgno >= max_pages {
-                break;
-            }
-            end += next.size;
-            last += 1;
-        }
-        let bytes = reader.read_range(&first.info, first.offset, end - first.offset)?;
-        let mut run = Vec::with_capacity((last - pgno + 1) as usize);
-        let mut at = 0;
-        if (bytes.len() as u64) < end - first.offset {
-            return Err(Error::LTXCorrupted);
-        }
-        for pgno_ in pgno..=last {
-            let size = self.pages[&pgno_].size as usize;
-            let page = decode_page_frame_of(&bytes[at..at + size], self.page_size as usize, pgno_)?;
-            run.push((pgno_, page));
-            at += size;
-        }
-        Ok(run)
+        read_run(reader, pgno, max_bytes, self.page_size, |number| {
+            self.pages
+                .get(&number)
+                .map(|loc| (&loc.info, loc.offset, loc.size))
+        })
     }
+}
+
+// Keep one FileInfo per planned object. The sparse table grows only with
+// indexed pages, never with an untrusted commit or maximum page number.
+struct Frame {
+    offset: u64,
+    size: u32,
+    object: u32,
+}
+
+enum SourcePages {
+    Owned(HashMap<u32, PageLocator>),
+    Indexed {
+        plan: Vec<FileInfo>,
+        frames: HashMap<u32, Frame>,
+    },
+}
+
+impl SourcePages {
+    fn lookup(&self, pgno: u32) -> Option<(&FileInfo, u64, u64)> {
+        match self {
+            Self::Owned(pages) => pages
+                .get(&pgno)
+                .map(|loc| (&loc.info, loc.offset, loc.size)),
+            Self::Indexed { plan, frames } => {
+                let frame = frames.get(&pgno)?;
+                Some((
+                    &plan[frame.object as usize],
+                    frame.offset,
+                    u64::from(frame.size),
+                ))
+            }
+        }
+    }
+}
+
+fn read_run<'a>(
+    reader: &dyn RangeReader,
+    pgno: u32,
+    max_bytes: u64,
+    page_size: u32,
+    lookup: impl Fn(u32) -> Option<(&'a FileInfo, u64, u64)>,
+) -> Result<Vec<(u32, Vec<u8>)>> {
+    let Some((info, start, size)) = lookup(pgno) else {
+        return Ok(Vec::new());
+    };
+    // Limit decoded bytes so highly compressible pages cannot inflate a
+    // single read into the entire database.
+    let max_pages = max_bytes
+        .checked_div(u64::from(page_size))
+        .ok_or(Error::LTXCorrupted)?
+        .max(1);
+    let mut end = start.checked_add(size).ok_or(Error::LTXCorrupted)?;
+    let mut last = pgno;
+    while u64::from(last - pgno) + 1 < max_pages {
+        let Some(next) = last.checked_add(1) else {
+            break;
+        };
+        let Some((object, offset, size)) = lookup(next) else {
+            break;
+        };
+        if object != info || offset != end {
+            break;
+        }
+        end = end.checked_add(size).ok_or(Error::LTXCorrupted)?;
+        last = next;
+    }
+    let bytes = reader.read_range(info, start, end - start)?;
+    if (bytes.len() as u64) < end - start {
+        return Err(Error::LTXCorrupted);
+    }
+    let mut run = Vec::new();
+    let mut at = 0;
+    for page in pgno..=last {
+        let (_, _, size) = lookup(page).ok_or(Error::LTXCorrupted)?;
+        let size = usize::try_from(size).map_err(|_| Error::LTXCorrupted)?;
+        run.push((
+            page,
+            decode_page_frame_of(&bytes[at..at + size], page_size as usize, page)?,
+        ));
+        at += size;
+    }
+    Ok(run)
 }
 
 /// A blocking ranged read of one replica object: the fault path's I/O.
@@ -364,7 +433,9 @@ pub fn prefetch_plan(pgno: u32, page: &[u8]) -> Prefetch {
 /// cache and does not rewrite page 1: it just serves the pinned cut's bytes for
 /// a page the local file does not have yet.
 pub struct PageSource {
-    map: PageMap,
+    page_size: u32,
+    commit: u32,
+    pages: SourcePages,
     reader: Box<dyn RangeReader>,
     /// B-tree child pages named by an interior page this source has decoded
     /// and not yet delivered, and the last one that faulted: a fault on one
@@ -383,8 +454,67 @@ struct Scan {
 
 impl PageSource {
     pub fn new(map: PageMap, reader: Box<dyn RangeReader>) -> Self {
+        Self::with_pages(
+            map.page_size,
+            map.commit,
+            SourcePages::Owned(map.pages),
+            reader,
+        )
+    }
+
+    /// Build a VFS reader without materializing a full FileInfo for every page.
+    pub async fn from_plan<C: ReplicaClient>(
+        client: &C,
+        plan: &[FileInfo],
+        reader: Box<dyn RangeReader>,
+    ) -> Result<Self> {
+        let mut frames = HashMap::new();
+        let header = visit_frames(client, plan, |object, pgno, offset, size| {
+            let size = u32::try_from(size).map_err(|_| Error::LTXCorrupted)?;
+            let object = u32::try_from(object).map_err(|_| Error::LTXCorrupted)?;
+            frames.insert(
+                pgno,
+                Frame {
+                    offset,
+                    size,
+                    object,
+                },
+            );
+            Ok(())
+        })
+        .await?;
+        Ok(Self::with_pages(
+            header.page_size,
+            header.commit,
+            SourcePages::Indexed {
+                plan: plan.to_vec(),
+                frames,
+            },
+            reader,
+        ))
+    }
+
+    fn read_run_sync(
+        &self,
+        reader: &dyn RangeReader,
+        pgno: u32,
+        max_bytes: u64,
+    ) -> Result<Vec<(u32, Vec<u8>)>> {
+        read_run(reader, pgno, max_bytes, self.page_size, |page| {
+            self.pages.lookup(page)
+        })
+    }
+
+    fn with_pages(
+        page_size: u32,
+        commit: u32,
+        pages: SourcePages,
+        reader: Box<dyn RangeReader>,
+    ) -> Self {
         Self {
-            map,
+            page_size,
+            commit,
+            pages,
             reader,
             scan: Mutex::new(Scan::default()),
             faults: std::sync::atomic::AtomicU64::new(0),
@@ -398,13 +528,13 @@ impl PageSource {
 
     /// The database page size at the pinned cut.
     pub fn page_size(&self) -> u32 {
-        self.map.page_size
+        self.page_size
     }
 
     /// The database's page count at the pinned cut. The VFS sizes the local file
     /// to `page_size * commit`.
     pub fn commit(&self) -> u32 {
-        self.map.commit
+        self.commit
     }
 
     /// Reads `pgno`'s run on the calling thread ([`PageMap::read_run_sync`]),
@@ -444,8 +574,8 @@ impl PageSource {
                 next
             })
         };
-        let page = u64::from(self.map.page_size);
-        let mut run = self.map.read_run_sync(
+        let page = u64::from(self.page_size);
+        let mut run = self.read_run_sync(
             &*self.reader,
             pgno,
             if ahead.is_some() {
@@ -475,7 +605,6 @@ impl PageSource {
                                     len += 1;
                                 }
                                 let got = self
-                                    .map
                                     .read_run_sync(&*self.reader, first, len as u64 * page)
                                     .unwrap_or_default();
                                 i += got.len().max(1);
