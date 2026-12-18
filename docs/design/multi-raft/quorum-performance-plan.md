@@ -1622,6 +1622,14 @@ completed, 5,199 rejected and 309 ambiguous. Raising it to 12
 750 — an improvement, but the 750 measurement still fails. 600 remains
 the passing point.
 
+**Combining workspace limit 16 with 12 permits at 750 ops/s.** Warmup
+passed exactly (22,500 of 22,500); the measurement reached 78,631
+completed, 2,533 rejected and 161 ambiguous (all reconciled), with 35
+election timeouts, 467 deadline refusals, 1,747 `sql_opening_full`,
+3,135 capacity waits (16.5 ms) and 9,085 retentions (91.6 ms); settle
+118.1 ms, `sql_prepare` 20.5 ms. This is the closest 750 result so far
+but still fails.
+
 ### P0 deliverables before independent-host qualification
 
 1. **Benchmark driver.** Reuse the [reference application](../../../tools/perf/raft_workload.rs)
