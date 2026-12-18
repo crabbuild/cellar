@@ -350,13 +350,14 @@ can consume a matching terminal receipt after rechecking exclusion.
   folds and cleanup. Batch within time, memory and exposure budgets. Reuse
   immutable observations only with a matching storage token. Keep fresh
   reads for authority. Preserve the [current cleanup safeguards](../../18-recovery-backup.md#framework-recovery-contract).
-- **Stronger individual writes.** A proposed bucket requirement travels
-  with the invocation and its barriers. Coalescing takes the strongest
-  requirement. Require a verified per-cell prefix through the position and
-  current owner verification, even if a faster peer proof exists. This
-  adds bucket coverage. Existing session recovery can still require a
-  witness. Do not advertise independent whole-fleet recovery without a
-  separate protocol closing that dependency.
+  The [local batching comparison](fd-11-13.md#batching-decision) retained
+  fixed batching because the adaptive candidate increased saturated PUTs.
+- **Stronger individual writes.** A protected root cell can use
+  [a native command](../../../crates/cellar/application/README.md#require-per-cell-bucket-coverage)
+  with a Bucket minimum. Forward the complete command. A coalesced
+  peer proof cannot release the result until the direct per-cell prefix
+  and current ownership are verified. A weaker retry keeps the original
+  minimum. Session recovery can still require a predecessor witness.
 - **Warm replicas and mode changes.** Keep both as gated investigations.
   A materialized standby can accelerate hydration only after normal recovery
   and ownership fencing. Moving between Fleet and Raft requires a separately
