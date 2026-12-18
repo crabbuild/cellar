@@ -1637,6 +1637,12 @@ best limit), and raising the root-seal interval to 30 s at limit 16 with
 16,444 generator rejections). Keep workspace limit 16 and the 10 s
 interval.
 
+Halving heartbeat frequency (`heartbeat_tick` 2 → 4, 400 ms) at 750 ops/s
+with limit 16 and 12 permits gave 78,654 completed, 2,465 rejected and
+492 ambiguous; election timeouts fell to 1 (from 35) but deadline
+refusals rose to 722 and ambiguous commands rose from 161. Reverted by
+`1633ad19d`; the heartbeat cadence stays at 200 ms.
+
 ### P0 deliverables before independent-host qualification
 
 1. **Benchmark driver.** Reuse the [reference application](../../../tools/perf/raft_workload.rs)
