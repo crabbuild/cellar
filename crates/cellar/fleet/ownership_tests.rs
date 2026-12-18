@@ -34,6 +34,9 @@ struct PinnedStore {
     miss_next_read: AtomicBool,
     refuse_listing: AtomicBool,
     stall: Mutex<Option<(&'static str, tokio::sync::oneshot::Sender<String>)>>,
+    reads: AtomicUsize,
+    writes: AtomicUsize,
+    omit_next_token: AtomicBool,
 }
 
 impl PinnedStore {
@@ -72,6 +75,13 @@ impl PinnedStore {
     fn served_on(&self) -> Vec<Option<String>> {
         self.served_on.lock().unwrap().clone()
     }
+
+    fn take_requests(&self) -> (usize, usize) {
+        (
+            self.reads.swap(0, Ordering::SeqCst),
+            self.writes.swap(0, Ordering::SeqCst),
+        )
+    }
 }
 
 impl std::fmt::Display for PinnedStore {
@@ -88,10 +98,17 @@ impl ObjectStore for PinnedStore {
         payload: PutPayload,
         options: PutOptions,
     ) -> object_store::Result<PutResult> {
+        self.writes.fetch_add(1, Ordering::SeqCst);
         self.stall_at("write").await;
         let (inner, path) = (self.inner.clone(), path.clone());
-        self.drive(async move { inner.put_opts(&path, payload, options).await })
-            .await
+        let mut result = self
+            .drive(async move { inner.put_opts(&path, payload, options).await })
+            .await?;
+        if self.omit_next_token.swap(false, Ordering::SeqCst) {
+            result.e_tag = None;
+            result.version = None;
+        }
+        Ok(result)
     }
 
     async fn get_opts(&self, path: &Path, options: GetOptions) -> object_store::Result<GetResult> {
@@ -101,6 +118,7 @@ impl ObjectStore for PinnedStore {
             "root"
         })
         .await;
+        self.reads.fetch_add(1, Ordering::SeqCst);
         if self.miss_next_read.swap(false, Ordering::SeqCst) {
             return Err(object_store::Error::NotFound {
                 path: path.to_string(),
@@ -165,8 +183,9 @@ impl PaginatedListStore for NoListing {
     }
 }
 
-#[tokio::test]
-async fn fresh_claim_checks_history_at_lookup_and_again_before_creation() -> anyhow::Result<()> {
+async fn with_owner<F: Future<Output = anyhow::Result<()>>>(
+    check: impl FnOnce(Arc<PinnedStore>, Bucket, BucketOwnership) -> F,
+) -> anyhow::Result<()> {
     let domain = crate::asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
     let result = domain
         .run(async {
@@ -186,66 +205,242 @@ async fn fresh_claim_checks_history_at_lookup_and_again_before_creation() -> any
                 PROBE_KEY.into(),
             );
             owner.prepare_lineage().await?;
-            let cell = "Account:abc";
-            let key = "cells/Account:abc/own.json";
-            bucket
-                .put("cells/Account:abcd/ltx/e2/entry", vec![1])
-                .await?;
-            assert!(owner.read_owner_for_claim(cell).await?.is_none());
-
-            store.refuse_listing.store(true, Ordering::SeqCst);
-            assert!(owner.read_owner_for_claim(cell).await.is_err());
-            assert!(matches!(
-                owner.cas_owner_classified(cell, CasGuard::Absent, 1).await,
-                Err(LeaseCasError::NotCommitted(_))
-            ));
-            assert!(bucket.get(key).await?.is_none());
-            store.refuse_listing.store(false, Ordering::SeqCst);
-
-            for suffix in ["e17/0000/entry.ltx", "retired.json"] {
-                let history = format!("cells/{cell}/ltx/{suffix}");
-                assert!(owner.read_owner_for_claim(cell).await?.is_none());
-                bucket.put(&history, vec![1]).await?;
-                assert_eq!(
-                    owner.cas_owner(cell, CasGuard::Absent, 1).await?,
-                    CasOutcome::Rejected
-                );
-                assert!(owner.read_owner_for_claim(cell).await.is_err());
-                assert!(bucket.get(key).await?.is_none());
-                bucket.delete(&history).await?;
-            }
-
-            // The initial GET missed a concurrent winner. Its LTX and ownership
-            // record are both visible by the time the listing returns.
-            assert_eq!(
-                owner.cas_owner(cell, CasGuard::Absent, 1).await?,
-                CasOutcome::Applied
-            );
-            bucket
-                .put("cells/Account:abc/ltx/e1/0000/entry.ltx", vec![1])
-                .await?;
-            let record = owner.read_owner(cell).await?.unwrap();
-            store.miss_next_read.store(true, Ordering::SeqCst);
-            assert_eq!(
-                owner.read_owner_for_claim(cell).await?,
-                Some(record.clone())
-            );
-            store.refuse_listing.store(true, Ordering::SeqCst);
-            assert_eq!(
-                owner.read_owner_for_claim(cell).await?,
-                Some(record.clone())
-            );
-            assert_eq!(
-                owner
-                    .cas_owner(cell, CasGuard::Match(record.etag), 2)
-                    .await?,
-                CasOutcome::Applied
-            );
-            Ok::<_, anyhow::Error>(())
+            store.take_requests();
+            check(store, bucket, owner).await
         })
         .await;
     domain.shutdown().await;
     result?
+}
+
+#[tokio::test]
+async fn fresh_claim_checks_history_at_lookup_and_again_before_creation() -> anyhow::Result<()> {
+    with_owner(|store, bucket, owner| async move {
+        let cell = "Account:abc";
+        let key = "cells/Account:abc/own.json";
+        bucket
+            .put("cells/Account:abcd/ltx/e2/entry", vec![1])
+            .await?;
+        assert!(owner.read_owner_for_claim(cell).await?.is_none());
+
+        store.refuse_listing.store(true, Ordering::SeqCst);
+        assert!(owner.read_owner_for_claim(cell).await.is_err());
+        assert!(matches!(
+            owner.cas_owner_classified(cell, CasGuard::Absent, 1).await,
+            Err(LeaseCasError::NotCommitted(_))
+        ));
+        assert!(bucket.get(key).await?.is_none());
+        store.refuse_listing.store(false, Ordering::SeqCst);
+
+        for suffix in ["e17/0000/entry.ltx", "retired.json"] {
+            let history = format!("cells/{cell}/ltx/{suffix}");
+            assert!(owner.read_owner_for_claim(cell).await?.is_none());
+            bucket.put(&history, vec![1]).await?;
+            assert_eq!(
+                owner.cas_owner(cell, CasGuard::Absent, 1).await?,
+                CasOutcome::Rejected
+            );
+            assert!(owner.read_owner_for_claim(cell).await.is_err());
+            assert!(bucket.get(key).await?.is_none());
+            bucket.delete(&history).await?;
+        }
+
+        // The initial GET missed a concurrent winner. Its LTX and ownership
+        // record are both visible by the time the listing returns.
+        assert_eq!(
+            owner.cas_owner(cell, CasGuard::Absent, 1).await?,
+            CasOutcome::Applied
+        );
+        bucket
+            .put("cells/Account:abc/ltx/e1/0000/entry.ltx", vec![1])
+            .await?;
+        let record = owner.read_owner(cell).await?.unwrap();
+        store.miss_next_read.store(true, Ordering::SeqCst);
+        assert_eq!(
+            owner.read_owner_for_claim(cell).await?,
+            Some(record.clone())
+        );
+        store.refuse_listing.store(true, Ordering::SeqCst);
+        assert_eq!(
+            owner.read_owner_for_claim(cell).await?,
+            Some(record.clone())
+        );
+        assert_eq!(
+            owner
+                .cas_owner(cell, CasGuard::Match(record.etag), 2)
+                .await?,
+            CasOutcome::Applied
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn release_uses_one_conditional_write_for_each_exact_claim() -> anyhow::Result<()> {
+    with_owner(|store, _, owner| async move {
+        let cell = "Account:hot";
+        let mut guard = CasGuard::Absent;
+        for epoch in 1..=8 {
+            assert_eq!(
+                owner.cas_owner(cell, guard, epoch).await?,
+                CasOutcome::Applied
+            );
+            store.take_requests();
+            if epoch == 2 {
+                // A delayed release must not spend the current epoch's token.
+                assert_eq!(owner.release_owner(cell, 1).await?, CasOutcome::Rejected);
+                assert_eq!(store.take_requests(), (1, 0));
+            }
+            assert_eq!(owner.release_owner(cell, epoch).await?, CasOutcome::Applied);
+            assert_eq!(store.take_requests(), (0, 1));
+            let released = owner.read_owner(cell).await?.unwrap();
+            assert_eq!(released.epoch, epoch);
+            assert_eq!(released.node, None);
+            assert_eq!(released.lineage, None);
+            guard = CasGuard::Match(released.etag);
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn stale_release_checks_the_current_node_lineage_and_epoch() -> anyhow::Result<()> {
+    with_owner(|store, bucket, owner| async move {
+        let lineage = owner.lineage().unwrap();
+        let foreign = if lineage.starts_with('f') {
+            "0".repeat(32)
+        } else {
+            "f".repeat(32)
+        };
+        for (cell, node, root, epoch) in [
+            ("Account:node", "other", lineage, 1),
+            ("Account:lineage", NODE, foreign.as_str(), 1),
+            ("Account:epoch", NODE, lineage, 2),
+            ("Account:rewrite", NODE, lineage, 1),
+        ] {
+            assert_eq!(
+                owner.cas_owner(cell, CasGuard::Absent, 1).await?,
+                CasOutcome::Applied
+            );
+            let key = format!("cells/{cell}/own.json");
+            let replacement = serde_json::to_vec(&OwnerWire {
+                node,
+                lineage: Some(root),
+                epoch,
+            })?;
+            bucket.put(&key, replacement.clone()).await?;
+            store.take_requests();
+            let outcome = owner.release_owner(cell, 1).await?;
+            if cell == "Account:rewrite" {
+                // A rewrite changed the token, but the complete identity still matches.
+                assert_eq!(outcome, CasOutcome::Applied);
+                assert_eq!(store.take_requests(), (1, 2));
+                assert_eq!(owner.read_owner(cell).await?.unwrap().node, None);
+            } else {
+                assert_eq!(outcome, CasOutcome::Rejected);
+                assert_eq!(store.take_requests(), (1, 1));
+                assert_eq!(
+                    bucket.get(&key).await?.unwrap().0.as_ref(),
+                    replacement.as_slice()
+                );
+            }
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn release_cannot_recreate_a_missing_owner_with_retained_history() -> anyhow::Result<()> {
+    with_owner(|_, bucket, owner| async move {
+        let cell = "Account:lost";
+        assert_eq!(
+            owner.cas_owner(cell, CasGuard::Absent, 1).await?,
+            CasOutcome::Applied
+        );
+        bucket
+            .put("cells/Account:lost/ltx/retired.json", vec![1])
+            .await?;
+        bucket.delete("cells/Account:lost/own.json").await?;
+        assert_eq!(owner.release_owner(cell, 1).await?, CasOutcome::Rejected);
+        assert!(owner.read_owner(cell).await?.is_none());
+        assert!(owner.read_owner_for_claim(cell).await.is_err());
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn ambiguous_claim_or_release_forces_the_next_release_to_read() -> anyhow::Result<()> {
+    with_owner(|store, _, owner| async move {
+        let cell = "Account:ambiguous";
+        // The write landed, but the provider omitted the version token.
+        store.omit_next_token.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            owner.cas_owner_classified(cell, CasGuard::Absent, 1).await,
+            Err(LeaseCasError::Ambiguous(_))
+        ));
+        assert_eq!(store.take_requests(), (0, 1));
+        assert_eq!(owner.release_owner(cell, 1).await?, CasOutcome::Applied);
+        assert_eq!(store.take_requests(), (1, 1));
+        let released = owner.read_owner(cell).await?.unwrap();
+        assert_eq!(
+            owner
+                .cas_owner(cell, CasGuard::Match(released.etag), 2)
+                .await?,
+            CasOutcome::Applied
+        );
+        store.take_requests();
+        store.omit_next_token.store(true, Ordering::SeqCst);
+        assert!(owner.release_owner(cell, 2).await.is_err());
+        assert_eq!(store.take_requests(), (0, 1));
+        assert_eq!(owner.release_owner(cell, 2).await?, CasOutcome::Rejected);
+        assert_eq!(store.take_requests(), (1, 0));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn cancelled_release_spends_its_token_before_the_write_completes() -> anyhow::Result<()> {
+    use futures_util::FutureExt;
+
+    with_owner(|store, _, owner| async move {
+        let cell = "Account:cancelled";
+        assert_eq!(
+            owner.cas_owner(cell, CasGuard::Absent, 1).await?,
+            CasOutcome::Applied
+        );
+        store.take_requests();
+        let (tx, mut entered) = tokio::sync::oneshot::channel();
+        *store.stall.lock().unwrap() = Some(("write", tx));
+        assert!(owner.release_owner(cell, 1).now_or_never().is_none());
+        entered.try_recv()?;
+        assert_eq!(store.take_requests(), (0, 1));
+        assert_eq!(owner.release_owner(cell, 1).await?, CasOutcome::Applied);
+        assert_eq!(store.take_requests(), (1, 1));
+        Ok(())
+    })
+    .await
+}
+
+#[test]
+fn release_tokens_bound_churn_and_ignore_late_claim_responses() {
+    let mut tokens = ReleaseTokens::default();
+    for i in 0..=ReleaseTokens::CAPACITY {
+        tokens.remember(&i.to_string(), 1, "token".into());
+    }
+    assert_eq!(tokens.claims.len(), ReleaseTokens::CAPACITY);
+    assert_eq!(tokens.take("0", 1), None);
+    tokens.remember("hot", 8, "new".into());
+    tokens.remember("hot", 7, "old".into());
+    assert_eq!(tokens.take("hot", 7), None);
+    assert_eq!(tokens.take("hot", 8).as_deref(), Some("new"));
+    assert_eq!(tokens.take("hot", 8), None);
+    tokens.remember("huge", 1, "x".repeat(ReleaseTokens::MAX_ENTRY_BYTES));
+    assert_eq!(tokens.take("huge", 1), None);
 }
 
 /// A host runtime with one worker, as on a 1-vCPU node, a core runtime that
@@ -461,11 +656,11 @@ fn protected_renewal_isolates_reads_and_preserves_write_ambiguity() -> anyhow::R
         let mut stamp = None;
         let guard = CasGuard::Match(record.etag.clone());
         fixture.host.block_on(fixture.domain.run(async {
-            tokio::select! {
+            crate::asyncrt::select! {
                 thread = rx => assert_eq!(thread.unwrap(), THREAD_NAME),
                 result = owner.cas_node_lease_tracked(guard, &record, &mut stamp, &mut phase) =>
                     panic!("missed {operation} stall: {result:?}"),
-                _ = tokio::time::sleep(SATURATION) => panic!("no {operation} request"),
+                _ = crate::asyncrt::sleep(SATURATION) => panic!("no {operation} request"),
             }
         }))?;
         assert_eq!(phase, expected);

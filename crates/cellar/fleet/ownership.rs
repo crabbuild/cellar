@@ -456,6 +456,49 @@ struct PreparedNodeLineage {
     retained_root: bool,
 }
 
+/// Only a successful owner CAS supplies a release precondition. Each adapter
+/// has a fixed bucket, node and write-once lineage, so the cell and epoch
+/// identify the rest of the claim. No read or ownership decision uses this.
+#[derive(Default)]
+struct ReleaseTokens {
+    claims: indexmap::IndexMap<String, (u64, String)>,
+    victim: usize,
+}
+
+impl ReleaseTokens {
+    // A node may lose cells without ever releasing them. Bound both the
+    // number of retained entries and the size of opaque provider tokens.
+    const CAPACITY: usize = 16_384;
+    const MAX_ENTRY_BYTES: usize = 1024;
+
+    fn remember(&mut self, cell: &str, epoch: u64, token: String) {
+        if cell.len().saturating_add(token.capacity()) > Self::MAX_ENTRY_BYTES {
+            return;
+        }
+        if let Some(previous) = self.claims.get_mut(cell) {
+            // An older CAS response can arrive after a newer acquisition.
+            if previous.0 <= epoch {
+                *previous = (epoch, token);
+            }
+            return;
+        }
+        if self.claims.len() == Self::CAPACITY {
+            // Rotate through slots without shifting the table or keeping
+            // another queue of the cells that have already been released.
+            self.claims.swap_remove_index(self.victim);
+            self.victim = (self.victim + 1) % Self::CAPACITY;
+        }
+        self.claims.insert(cell.to_owned(), (epoch, token));
+    }
+
+    fn take(&mut self, cell: &str, epoch: u64) -> Option<String> {
+        if self.claims.get(cell)?.0 != epoch {
+            return None;
+        }
+        self.claims.swap_remove(cell).map(|(_, token)| token)
+    }
+}
+
 /// The production-compatible conditional object store used by ownership
 /// effects. A failed write is reported to the core as ambiguous unless the
 /// store definitively returned HTTP 412, or the attempt provably wrote no
@@ -470,6 +513,7 @@ pub struct BucketOwnership {
     node: String,
     probe_public_key: String,
     lineage: std::sync::OnceLock<PreparedNodeLineage>,
+    release_tokens: Mutex<ReleaseTokens>,
     live: Arc<LiveLoad>,
     lease_ttl_ms: u64,
     /// The shared fleet sample's interval and maximum age, the balancing
@@ -590,6 +634,7 @@ impl BucketOwnership {
             probe_public_key,
             profile: std::sync::OnceLock::new(),
             lineage: std::sync::OnceLock::new(),
+            release_tokens: Mutex::default(),
             live: Arc::new(LiveLoad::default()),
             lease_ttl_ms: 0,
             fleet_sample_ms: 5_000,
@@ -1204,12 +1249,29 @@ impl BucketOwnership {
 
     /// Publish a cell as unowned, keeping its epoch.
     ///
-    /// Read-then-conditional-write, because the release is only safe against
-    /// the exact record this node wrote: a takeover in the meantime means the
-    /// cell is someone else's now, and blanking it would strip a live owner's
-    /// claim. Rejection is an ordinary outcome, not an error -- the record
-    /// keeps naming whoever it names, and nothing was lost.
+    /// A known claim token saves a GET. The store still checks the exact
+    /// version at the write. A missing token or a clean rejection requires
+    /// a full identity check, including after a same-owner rewrite.
     pub async fn release_owner(&self, cell: &str, epoch: u64) -> anyhow::Result<CasOutcome> {
+        let key = format!("cells/{cell}/own.json");
+        let body = bytes::Bytes::from(serde_json::to_vec(&OwnerWire {
+            lineage: None,
+            node: "",
+            epoch,
+        })?);
+        let claimed = self.release_tokens.lock().unwrap().take(cell, epoch);
+        if let Some(token) = claimed {
+            // Consume the hint before I/O. Cancellation or an ambiguous PUT
+            // must leave the next attempt on the authoritative read path.
+            if self
+                .bucket
+                .put_cas(&key, body.clone(), Some(&token))
+                .await?
+                .is_some()
+            {
+                return Ok(CasOutcome::Applied);
+            }
+        }
         let Some(current) = self.read_owner(cell).await? else {
             return Ok(CasOutcome::Rejected);
         };
@@ -1219,12 +1281,6 @@ impl BucketOwnership {
         {
             return Ok(CasOutcome::Rejected);
         }
-        let key = format!("cells/{cell}/own.json");
-        let body = serde_json::to_vec(&OwnerWire {
-            lineage: None,
-            node: "",
-            epoch,
-        })?;
         match self.bucket.put_cas(&key, body, Some(&current.etag)).await? {
             Some(_) => Ok(CasOutcome::Applied),
             None => Ok(CasOutcome::Rejected),
@@ -1248,6 +1304,8 @@ impl BucketOwnership {
         guard: CasGuard,
         epoch: u64,
     ) -> Result<CasOutcome, LeaseCasError> {
+        // A release can now skip the decoder's node-name check.
+        crate::machine::validate_node_name(&self.node).map_err(LeaseCasError::NotCommitted)?;
         let key = format!("cells/{cell}/own.json");
         if let Some(profile) = self.profile() {
             let (state, _) = crate::fleet_admission::Registry::read(
@@ -1296,7 +1354,13 @@ impl BucketOwnership {
             .await
             .map_err(LeaseCasError::Ambiguous)?
         {
-            Some(_) => Ok(CasOutcome::Applied),
+            Some(token) => {
+                self.release_tokens
+                    .lock()
+                    .unwrap()
+                    .remember(cell, epoch, token);
+                Ok(CasOutcome::Applied)
+            }
             None => Ok(CasOutcome::Rejected),
         }
     }
