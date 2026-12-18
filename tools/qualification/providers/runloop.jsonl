@@ -1,0 +1,7 @@
+{"body":null,"headers":["accept","authorization","content-type"],"method":"GET","path":"/v1/devboxes","query":["include_total_count","limit","starting_after"]}
+{"body":null,"headers":["accept","authorization","content-type"],"method":"GET","path":"/v1/devboxes","query":["include_total_count","limit"]}
+{"body":null,"headers":["accept","authorization","content-type"],"method":"GET","path":"/v1/devboxes/:id","query":[]}
+{"body":null,"headers":["accept","authorization","content-type"],"method":"GET","path":"/v1/network-policies/:policy","query":[]}
+{"body":null,"headers":["accept","authorization","content-type"],"method":"POST","path":"/v1/devboxes/:id/shutdown","query":["force=true"]}
+{"body":{"blueprint_id":"<string>","entrypoint":"<string>","environment_variables":"<map>","launch_parameters":{"available_ports":[],"keep_alive_time_seconds":300,"network_policy_id":"<string>"},"metadata":"<map>","name":"<string>"},"headers":["accept","authorization","content-type"],"method":"POST","path":"/v1/devboxes","query":[]}
+{"body":{"command":"<string>"},"headers":["accept","authorization","content-type"],"method":"POST","path":"/v1/devboxes/:id/execute_sync","query":[]}

@@ -1,0 +1,5 @@
+{"body":null,"headers":["accept","authorization","content-type"],"method":"DELETE","path":"/sandbox/:id","query":[]}
+{"body":null,"headers":["accept","authorization","content-type"],"method":"GET","path":"/sandbox/:id","query":[]}
+{"body":null,"headers":["accept","authorization","content-type"],"method":"GET","path":"/toolbox/:id/files/download","query":["path"]}
+{"body":{"autoDeleteInterval":"<number>","autoStopInterval":"<number>","env":"<map>","labels":"<map>","name":"<string>","networkBlockAll":true,"public":false,"snapshot":"<string>","ttlMinutes":5},"headers":["accept","authorization","content-type"],"method":"POST","path":"/sandbox","query":[]}
+{"body":{"command":"<string>","timeout":30},"headers":["accept","authorization","content-type"],"method":"POST","path":"/toolbox/:id/process/execute","query":[]}

@@ -6,7 +6,7 @@
 The default `Native` provider uses Cellar's existing Docker/Podman integration;
 Rust hosts can supply another backend without changing the guest API.
 
-[Quick start](#quick-start) · [Provider matrix](compatibility.md) · [Capabilities](#discover-capabilities) ·
+[Quick start](#quick-start) · [Provider matrix](compatibility.md) · [Request contracts](../../tools/qualification/providers/README.md) · [Capabilities](#discover-capabilities) ·
 [Lifecycle](#two-lifecycle-interfaces) · [Scheduled cleanup](supervision.md) · [Files](files.md) · [Add a provider](#add-a-provider) ·
 [HTTP streams](streams.md) · [Wire reference](#bridge-protocol-version-1)
 

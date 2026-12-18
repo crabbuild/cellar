@@ -708,6 +708,7 @@ async fn run() -> Result<()> {
     http_task.abort();
     tcp_task.abort();
     engine_task.abort();
+    peer.contract.lock().unwrap().verify("docker-native")?;
     Ok(())
 }
 

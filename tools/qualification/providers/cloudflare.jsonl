@@ -1,0 +1,8 @@
+{"body":null,"headers":["accept","authorization","content-type","x-cellar-profile","x-cellar-proof"],"method":"DELETE","path":"/v1/sandboxes/:id","query":[]}
+{"body":null,"headers":["accept","authorization","content-type","x-cellar-profile","x-cellar-proof"],"method":"GET","path":"/v1/sandboxes/:id","query":[]}
+{"body":{"cmd":["<string>"],"combined":false,"cwd":null,"env":"<map>","max_bytes":"<number>","timeout_ms":"<number>","user":null},"headers":["accept","authorization","content-type","x-cellar-profile","x-cellar-proof"],"method":"POST","path":"/v1/sandboxes/:id/exec","query":[]}
+{"body":{"cmd":["<string>"],"max_bytes":"<number>","stdin":"<string>","timeout_ms":"<number>"},"headers":["accept","authorization","content-type","x-cellar-profile","x-cellar-proof"],"method":"POST","path":"/v1/sandboxes/:id/exec","query":[]}
+{"body":{"cmd":["<string>"],"max_bytes":"<number>","timeout_ms":"<number>"},"headers":["accept","authorization","content-type","x-cellar-profile","x-cellar-proof"],"method":"POST","path":"/v1/sandboxes/:id/exec","query":[]}
+{"body":{"entrypoint":null,"env":"<map>","internet":false,"labels":"<map>","lifetime_ms":300000,"snapshot":null},"headers":["accept","authorization","content-type","x-cellar-profile","x-cellar-proof"],"method":"POST","path":"/v1/sandboxes/:id","query":[]}
+{"body":{"name":"<string>"},"headers":["accept","authorization","content-type","x-cellar-profile","x-cellar-proof"],"method":"POST","path":"/v1/sandboxes/:id/snapshots","query":[]}
+{"body":{"wait_ms":"<number>"},"headers":["accept","authorization","content-type","x-cellar-profile","x-cellar-proof"],"method":"POST","path":"/v1/sandboxes/:id/ports/:port/wait","query":[]}

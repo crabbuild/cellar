@@ -1,0 +1,26 @@
+{"body":null,"headers":["content-type"],"method":"DELETE","path":"/containers/:container","query":["force=true"]}
+{"body":null,"headers":["content-type"],"method":"GET","path":"/containers/:container/json","query":[]}
+{"body":null,"headers":["content-type"],"method":"GET","path":"/containers/json","query":["all=true","filters={\"cellar.host\", \"cellar.node\"}"]}
+{"body":null,"headers":["content-type"],"method":"GET","path":"/exec/:exec/json","query":[]}
+{"body":null,"headers":["content-type"],"method":"GET","path":"/images/:image/json","query":[]}
+{"body":null,"headers":["content-type"],"method":"GET","path":"/info","query":[]}
+{"body":null,"headers":["content-type"],"method":"GET","path":"/networks/:network","query":[]}
+{"body":null,"headers":["content-type"],"method":"GET","path":"/version","query":[]}
+{"body":null,"headers":["content-type"],"method":"POST","path":"/containers/:container/kill","query":["signal"]}
+{"body":null,"headers":["content-type"],"method":"POST","path":"/containers/:container/start","query":[]}
+{"body":null,"headers":["content-type"],"method":"POST","path":"/containers/:container/wait","query":[]}
+{"body":null,"headers":["content-type"],"method":"POST","path":"/exec/:exec/resize","query":["h","w"]}
+{"body":{"AttachStderr":true,"AttachStdin":true,"AttachStdout":true,"Cmd":["<string>"],"ConsoleSize":["<number>"],"Tty":true},"headers":["content-type"],"method":"POST","path":"/containers/:container/exec","query":[]}
+{"body":{"AttachStderr":true,"AttachStdin":true,"AttachStdout":true,"Cmd":["<string>"],"Tty":false},"headers":["content-type"],"method":"POST","path":"/containers/:container/exec","query":[]}
+{"body":{"Cmd":["<string>"],"Env":["<string>"],"HostConfig":{"CapAdd":["NET_ADMIN"],"Memory":67108864,"MemorySwap":67108864,"NanoCpus":62500000,"NetworkMode":"host"},"Image":"<string>","Labels":{"cellar.fence":"<string>","cellar.host":"<string>","cellar.node":"<string>"}},"headers":["content-type"],"method":"POST","path":"/containers/create","query":[]}
+{"body":{"ConsoleSize":["<number>"],"Detach":false,"Tty":true},"headers":["connection","content-type","upgrade"],"method":"POST","path":"/exec/:exec/start","query":[]}
+{"body":{"Detach":false,"Tty":false},"headers":["connection","content-type","upgrade"],"method":"POST","path":"/exec/:exec/start","query":[]}
+{"body":{"Driver":"<string>","Internal":false,"Labels":{"cellar.host":"<string>"},"Name":"<string>","Options":{"com.docker.network.bridge.enable_icc":"false","com.docker.network.bridge.name":"<string>"}},"headers":["content-type"],"method":"POST","path":"/networks/create","query":[]}
+{"body":{"Driver":"<string>","Internal":true,"Labels":{"cellar.host":"<string>"},"Name":"<string>","Options":{"com.docker.network.bridge.enable_icc":"false","com.docker.network.bridge.name":"<string>"}},"headers":["content-type"],"method":"POST","path":"/networks/create","query":[]}
+{"body":{"Env":["<string>"],"HostConfig":{"Binds":["<string>"],"CapDrop":["ALL"],"Init":true,"Memory":1073741824,"MemorySwap":1073741824,"NanoCpus":250000000,"NetworkMode":"<string>","PidsLimit":1024,"PublishAllPorts":"<platform-default>","Runtime":"test-runtime","SecurityOpt":["no-new-privileges"]},"Image":"<string>","Labels":{"cellar.cell":"<string>","cellar.class":"<string>","cellar.host":"<string>","cellar.node":"<string>","cellar.user.app":"<string>"}},"headers":["content-type"],"method":"POST","path":"/containers/create","query":["name"]}
+{"body":{"Env":["<string>"],"HostConfig":{"Binds":["<string>"],"CapDrop":["ALL"],"Init":true,"Memory":4294967296,"MemorySwap":4294967296,"NanoCpus":500000000,"NetworkMode":"<string>","PidsLimit":1024,"PublishAllPorts":"<platform-default>","Runtime":"updated-runtime","SecurityOpt":["no-new-privileges"]},"Image":"<string>","Labels":{"cellar.cell":"<string>","cellar.class":"<string>","cellar.host":"<string>","cellar.node":"<string>","cellar.user.app":"<string>"}},"headers":["content-type"],"method":"POST","path":"/containers/create","query":["name"]}
+{"body":{"Env":["<string>"],"HostConfig":{"Binds":["<string>"],"CapDrop":["ALL"],"Init":true,"Memory":4294967296,"MemorySwap":4294967296,"NanoCpus":500000000,"NetworkMode":"<string>","PidsLimit":1024,"PublishAllPorts":"<platform-default>","Runtime":"updated-runtime","SecurityOpt":["no-new-privileges"]},"Image":"<string>","Labels":{"cellar.cell":"<string>","cellar.class":"<string>","cellar.host":"<string>","cellar.node":"<string>"}},"headers":["content-type"],"method":"POST","path":"/containers/create","query":["name"]}
+{"body":{"bytes":"<number>"},"headers":["content-type"],"method":"GET","path":"/containers/:container/archive","query":["path"]}
+{"body":{"bytes":"<number>"},"headers":["content-type"],"method":"HEAD","path":"/containers/:container/archive","query":["path"]}
+{"body":{"bytes":"<number>"},"headers":["content-type"],"method":"POST","path":"/images/load","query":["quiet=true"]}
+{"body":{"bytes":"<number>"},"headers":["content-type"],"method":"PUT","path":"/containers/:container/archive","query":["noOverwriteDirNonDir","path"]}

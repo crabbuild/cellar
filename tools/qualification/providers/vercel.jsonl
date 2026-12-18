@@ -1,0 +1,6 @@
+{"body":null,"headers":["accept","authorization","content-type"],"method":"DELETE","path":"/v2/sandboxes/:name","query":["deleteOrphanSnapshots=true","projectId","teamId"]}
+{"body":null,"headers":["accept","authorization","content-type"],"method":"GET","path":"/v2/sandboxes/:name","query":["projectId","resume","teamId"]}
+{"body":{"args":["<string>"],"attachStdin":true,"command":"<string>","env":"<map>","logs":true,"sudo":false,"timeout":2000,"wait":true},"headers":["accept","authorization","content-type"],"method":"POST","path":"/v2/sandboxes/sessions/:session/cmd","query":["teamId"]}
+{"body":{"close":true,"data":"<string>","offset":"<number>"},"headers":["accept","authorization","content-type"],"method":"POST","path":"/v2/sandboxes/sessions/:session/cmd/:command/stdin","query":["teamId"]}
+{"body":{"env":"<map>","image":"<string>","name":"<string>","networkPolicy":{"mode":"deny-all"},"persistent":false,"ports":[],"projectId":"<string>","resources":{"vcpus":1},"tags":"<map>","timeout":60000},"headers":["accept","authorization","content-type"],"method":"POST","path":"/v3/sandboxes","query":["teamId"]}
+{"body":{"path":"<string>"},"headers":["accept","authorization","content-type"],"method":"POST","path":"/v2/sandboxes/sessions/:session/fs/read","query":["teamId"]}
