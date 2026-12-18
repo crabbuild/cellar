@@ -73,14 +73,11 @@ class StoreProxy(http.server.BaseHTTPRequestHandler):
     def exchange(self, key, data):
         conn = http.client.HTTPConnection(self.server.backend, timeout=15)
         try:
-            return self.send_upstream(conn, data)
+            conn.request(self.command, self.path, data, dict(self.headers))
+            result = conn.getresponse()
+            return result, result.read()
         finally:
             conn.close()
-
-    def send_upstream(self, conn, data):
-        conn.request(self.command, self.path, data, dict(self.headers))
-        result = conn.getresponse()
-        return result, result.read()
 
     def forward(self):
         path = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path)

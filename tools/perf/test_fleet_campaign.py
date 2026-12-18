@@ -4,8 +4,9 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
-from fleet_campaign import StoreTiming, check_owner
+from fleet_campaign import CampaignProxy, StoreTiming, check_owner
 from fleet_matrix import audit, checksum_tree, scenarios
 
 
@@ -23,6 +24,24 @@ class CampaignTests(unittest.TestCase):
         self.assertEqual(len(sample["slow"]), 256)
         self.assertIsNone(sample["slow"][-1]["status"])
         self.assertNotIn("private", json.dumps(sample))
+
+    def test_proxy_uses_fresh_upstream_connections_without_retrying_lost_writes(self):
+        handler = object.__new__(CampaignProxy)
+        handler.command, handler.path, handler.headers = "PUT", "/lab/nodes/n.json", {}
+        handler.server = Mock(backend="rustfs", timing=StoreTiming())
+        first, second = Mock(), Mock()
+        first.getresponse.return_value.status = 200
+        second.getresponse.side_effect = ConnectionResetError()
+        with patch("fleet_witness.http.client.HTTPConnection", side_effect=[first, second]):
+            handler.exchange("nodes/n.json", b"first")
+            with self.assertRaises(ConnectionResetError):
+                handler.exchange("nodes/n.json", b"second")
+        for connection in (first, second):
+            connection.request.assert_called_once()
+            connection.close.assert_called_once()
+        totals = handler.server.timing.snapshot()["totals"]["lease_PUT"]
+        self.assertEqual(totals["count"], 2)
+        self.assertEqual(totals["transport_errors"], 1)
 
     def test_epoch_and_owner_must_be_consistent_across_ingresses(self):
         seen = {}

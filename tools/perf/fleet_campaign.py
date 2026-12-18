@@ -6,7 +6,6 @@
 import argparse
 from collections import Counter, defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
-import http.client
 import json
 from pathlib import Path
 import platform
@@ -50,12 +49,8 @@ class StoreTiming:
 
 
 class CampaignProxy(StoreProxy):
-    """One worker and one upstream connection per client connection, without replay."""
+    """Reuse client connections without forwarding onto stale RustFS sockets."""
     protocol_version = "HTTP/1.1"
-
-    def setup(self):
-        super().setup()
-        self.upstream = http.client.HTTPConnection(self.server.backend, timeout=15)
 
     def handle_one_request(self):
         self.raw_requestline = None
@@ -72,16 +67,14 @@ class CampaignProxy(StoreProxy):
         started = time.monotonic_ns()
         status = None
         try:
-            result, body = self.send_upstream(self.upstream, data)
+            # RustFS can close an idle connection between client requests.
+            # Forward once on a fresh socket, including conditional writes.
+            result, body = super().exchange(key, data)
             status = result.status
             return result, body
         finally:
             elapsed = (time.monotonic_ns() - started) // 1_000_000
             self.server.timing.record(self.command, key, status, elapsed)
-
-    def finish(self):
-        self.upstream.close()
-        super().finish()
 
 
 def policy_for_lab():

@@ -49,8 +49,9 @@ ingress sees at most one owner at a given epoch. In the 10,000-cell
 exercise the resident limit remains 256 per process, so this includes
 eviction and hydration work. Report all failures separately from latency.
 
-The mixed-owner lab reuses HTTP connections to the proxy and RustFS.
-It never reissues a failed mutation. The cost meter counts store attempts
+The mixed-owner lab reuses client connections to the proxy and opens a
+fresh upstream connection for each RustFS request. The proxy never
+reissues a failed mutation. The cost meter counts store attempts
 without retaining every request. After the proxy has joined, inspect
 `store-timing.json` for request counts, maxima and the last 256 upstream
 calls taking at least 250 ms. Slow calls include wall-clock completion
