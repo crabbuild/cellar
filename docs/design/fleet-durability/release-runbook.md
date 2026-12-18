@@ -71,6 +71,13 @@ ingress sees at most one owner at a given epoch. In the 10,000-cell
 exercise the resident limit remains 256 per process, so this includes
 eviction and hydration work. Report all failures separately from latency.
 
+On a preserving stop the host closes the exact resident set before
+checking live databases in batches of 128 directories with up to eight
+blocking tasks. A cached eviction cannot substitute for a live file.
+An incomplete inventory prevents certification. Pruning stale live
+epochs requires a second verification before the host can certify
+the retained set.
+
 The mixed-owner lab reuses client connections to the proxy and opens a
 fresh upstream connection for each RustFS request. The proxy never
 reissues a failed mutation. The cost meter counts store attempts
@@ -98,9 +105,10 @@ turn a failed trial into a pass.
 
 The usual renewal starts one third of a TTL after the sample that set
 the expiry. The scheduler subtracts the time already consumed by the
-previous acquisition or renewal, including any readback. Periodic
-renewals are spaced at least one fifth of a TTL apart. Publication
-nudges still run immediately. After failure the scheduler deducts
+previous acquisition or renewal, including any readback. A proof that
+consumes more than 10% of a TTL shortens the interval to one sixth of a
+TTL for the next three TTLs. A single fast write does not clear this
+history. Publication nudges still run immediately. After failure the scheduler deducts
 time spent waiting from the retry delay and keeps a short backoff
 bounded by the remaining authority on both clocks. Earlier attempts
 can increase store request counts. Neither an attempt nor an expired
