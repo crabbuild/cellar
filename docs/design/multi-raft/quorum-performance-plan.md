@@ -1553,6 +1553,10 @@ most root settlement work, but it also leaves more replay debt per crash
 `--sql-workers 4` at 500/s failed: 13,341 completed of 60,000, 40,480
 rejected, 125 ambiguous (identity recovery unresolved).
 
+At 750 ops/s the same configuration failed during warmup: 17,014
+completed of 22,500, 5,295 rejected and 5 ambiguous (all reconciled).
+The next ceiling is between 500 and 750 ops/s.
+
 ### P0 deliverables before independent-host qualification
 
 1. **Benchmark driver.** Reuse the [reference application](../../../tools/perf/raft_workload.rs)
