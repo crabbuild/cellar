@@ -1494,6 +1494,72 @@ async fn root_seal_interval_stays_bounded_by_lazy_entries_and_non_lazy_entries()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn root_seal_interval_deferred_roots_replay_to_the_applied_state_after_restart() -> Result<()>
+{
+    let mut cluster = Cluster::with_options(RaftRuntimeOptions {
+        tick_interval_ms: None,
+        root_seal_interval_ms: Some(60_000),
+        ..Default::default()
+    })
+    .await?;
+    cluster.elect().await?;
+    let route = cluster.birth.route().clone();
+    let cell = history(&route, "alpha")?;
+    let mut bytes = images::image(None, "CREATE TABLE value(n); INSERT INTO value VALUES (1);")?;
+    let cut = images::Cut::new(&[], &bytes, 0, true, false);
+    cluster.voters[0]
+        .owner
+        .as_mut()
+        .unwrap()
+        .propose(request(&route, cell.clone(), 1, &cut)?)?;
+    cluster.drive_with_flush(false, None, false).await?;
+    for sequence in 2..=5u64 {
+        let after = images::image(Some(&bytes), "UPDATE value SET n = n + 1;")?;
+        let cut = images::Cut::new(&bytes, &after, sequence - 1, true, false);
+        cluster.voters[0].owner.as_mut().unwrap().propose(request(
+            &route,
+            cell.clone(),
+            sequence,
+            &cut,
+        )?)?;
+        cluster.drive_with_flush(false, None, false).await?;
+        bytes = after;
+    }
+    let applied = cluster.voters[0]
+        .owner
+        .as_ref()
+        .unwrap()
+        .manifest()
+        .marker()
+        .clone();
+    for voter in &cluster.voters {
+        let durable = voter.log.cell_groups()?[0]
+            .group_manifest()?
+            .context("durable root")?;
+        assert!(durable.position().index.get() < applied.position().index.get());
+    }
+    // The interval deferred the roots, so the restarted follower must replay
+    // the committed suffix from its durable root to the same applied root.
+    cluster.restart(2).await?;
+    cluster.drive_with_flush(false, None, false).await?;
+    cluster.voters[0]
+        .owner
+        .as_mut()
+        .unwrap()
+        .read_index(b"replayed".to_vec())?;
+    cluster.drive_with_flush(false, None, false).await?;
+    let replayed = cluster.voters[2].owner.as_ref().unwrap();
+    assert_eq!(replayed.manifest().marker(), &applied);
+    let (_, CellImagePin::Materialized(pin)) =
+        replayed.manifest().pin_cell(&cell.cell).context("cell")?
+    else {
+        anyhow::bail!("image")
+    };
+    assert_eq!(images::read(&pin)?, bytes);
+    cluster.close().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn physical_owner_rejects_exhausted_peer_entry_counters() -> Result<()> {
     let mut cluster = Cluster::new().await?;
     let before = cluster.voters[0].owner.as_ref().unwrap().status()?;

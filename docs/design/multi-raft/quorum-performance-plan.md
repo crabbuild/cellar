@@ -1565,6 +1565,15 @@ Loosening the cold-opening bound from two to four per worker
 852 rejected and none ambiguous with the two-opening bound. The
 rejection gate is not simply an opening-queue limit.
 
+With `tick_ms` 200 instead of 100 at 500 ops/s, warmup passed (15,000 of
+15,000) but the measurement failed: 57,625 completed, 1,824 rejected and
+3 ambiguous (all reconciled), against 852 rejected and no ambiguous with
+100 ms ticks. Halving the tick rate made the measurement worse; keep
+100 ms. A new direct-owner test,
+`root_seal_interval_deferred_roots_replay_to_the_applied_state_after_restart`,
+keeps the 60 s interval authoritative while a restarted follower replays
+from its durable root to the same applied root.
+
 ### P0 deliverables before independent-host qualification
 
 1. **Benchmark driver.** Reuse the [reference application](../../../tools/perf/raft_workload.rs)
