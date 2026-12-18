@@ -8,12 +8,14 @@ import json
 from pathlib import Path
 import time
 
+from fleet_cost import Meter
 from fleet_witness import (Lab, Ledger, request, require, save, sha, store_request,
                            validate_snapshot, wait)
 
 
 def exercise(lab, damage):
     lab.start()
+    lab.proxy.meter = Meter()
     for node in ("node2", "node1"):
         lab.launch(node)
         lab.ready(node)
@@ -47,6 +49,8 @@ def exercise(lab, damage):
         lab.proxy.pause_renewal = False
         mark("owner_dead")
         lab.proxy.recovery_trace = []
+        if damage:
+            lab.proxy.delay_list_ms = 50
         remaining = max(0, lab.lease()["expires_ms"] / 1000 - time.time())
         phases["remaining_lease_s"] = round(remaining, 4)
         lab.proxy.hold = False
@@ -88,6 +92,8 @@ def exercise(lab, damage):
                                             for phase, t in lab.proxy.recovery_trace)
         phases["sealed"] = round(next(t for phase, t in lab.proxy.recovery_trace
                                       if phase == "sealed") - start, 4)
+        save(lab.root / "coverage-timing.json", dict(phases=phases, trace=[
+            (phase, round(t-start, 4)) for phase, t in lab.proxy.recovery_trace]))
         require(phases["cold_coverage_lists"] >= 4 if damage else phases["cold_coverage_lists"] == 0,
                 "unexpected cold coverage listing count")
         reads = list(lab.proxy.events[cut:])
@@ -106,6 +112,7 @@ def exercise(lab, damage):
         save(lab.root / "phases.json", dict(phases, damaged=damage, binary=sha(lab.binary)))
         print(json.dumps(phases))
     finally:
+        save(lab.root / "store-cost.json", lab.proxy.meter.snapshot())
         ledger.save()
         ledger.close()
 

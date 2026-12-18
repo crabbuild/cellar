@@ -190,17 +190,27 @@ impl Registry {
     /// its token. Never retry an update against a different map.
     pub async fn reconcile(&mut self, bucket: &Bucket, only: Option<&str>) -> Result<bool> {
         let mut released = Vec::new();
+        // Group only this CAS snapshot. Keep one decoded root at a time.
+        // Every attempt after a conflict or lost reply reconstructs the
+        // groups and obtains fresh authority, even for an identical body.
+        let mut groups = BTreeMap::new();
         for (id, reservation) in &self.incoming {
-            if only.is_some_and(|owner| owner != reservation.owner) {
-                continue;
+            if only.is_none_or(|owner| owner == reservation.owner) {
+                groups
+                    .entry(&reservation.owner)
+                    .or_insert_with(Vec::new)
+                    .push((id, reservation));
             }
-            let Ok((wire, guard)) = root(bucket, &reservation.owner).await else {
-                // Unknown roots keep their original reservations. Do not
-                // prevent this disk from serving recovery for other owners.
+        }
+        for (owner, group) in groups {
+            let Ok((wire, guard)) = root(bucket, owner).await else {
+                // Unknown roots retain the entire group.
                 continue;
             };
-            if model::release(reservation.evidence(&wire, &guard, &self.policy)) {
-                released.push(id.clone());
+            for (id, reservation) in group {
+                if model::release(reservation.evidence(&wire, &guard, &self.policy)) {
+                    released.push(id.clone());
+                }
             }
         }
         for id in &released {

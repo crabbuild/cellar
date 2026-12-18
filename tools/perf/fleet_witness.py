@@ -106,6 +106,8 @@ class StoreProxy(http.server.BaseHTTPRequestHandler):
             deny |= self.server.discard_bundle
         if self.server.blackout:
             deny = True
+        if not key and self.command == "GET" and self.server.delay_list_ms:
+            time.sleep(self.server.delay_list_ms / 1000)
         if deny:
             status, headers, body = 403, [], b""
         else:
@@ -116,6 +118,9 @@ class StoreProxy(http.server.BaseHTTPRequestHandler):
                 status, headers, body = result.status, result.getheaders(), result.read()
             finally:
                 conn.close()
+        if self.command == "GET" and key == self.server.transient_read:
+            self.server.transient_read = None
+            status, headers, body = 503, [], b""
         if self.server.recovery_trace is not None and status == 200:
             if self.command == "PUT" and key == "nodes/node1.json":
                 state = (json.loads(data).get("log") or {}).get("state")
@@ -150,6 +155,8 @@ class StoreProxy(http.server.BaseHTTPRequestHandler):
             headers = [(name, value) for name, value in headers
                        if not name.lower().startswith(("x-amz-checksum", "content-md5"))]
             self.server.stale_reads += 1
+        if self.server.meter is not None:
+            self.server.meter(self.command, self.path, key, status, len(data), len(body))
         self.server.events.append(dict(method=self.command, key=key, denied=deny, status=status))
         self.send_response_only(status)
         for name, value in headers:
@@ -202,6 +209,9 @@ class Lab:
         self.proxy.stale_sample, self.proxy.stale_reads = None, 0
         self.proxy.pressure = {}
         self.proxy.counts_only = False
+        self.proxy.transient_read = None
+        self.proxy.meter = None
+        self.proxy.delay_list_ms = 0
         self.proxy.recovery_trace = None
         self.proxy.blackout = False
         self.proxy.cells_only = False
