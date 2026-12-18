@@ -2563,7 +2563,8 @@ Evidence: the [run before the fixes](https://github.com/crabbuild/cellar/actions
 the [run with the resize and fence fixes](https://github.com/crabbuild/cellar/actions/runs/50173036883)
 and the [run with the terminal wait](https://github.com/crabbuild/cellar/actions/runs/50177298229).
 In the last two, all four scenarios held, each gVisor scenario failing exactly
-its listed differences.
+its listed differences. The corrections and the workflow merged in
+[PR #421](https://github.com/crabbuild/cellar/pull/421).
 
 Not covered: the Docker sandbox controller in `cellar-container`, which starts
 terminals the same way; Podman; arm64; gVisor's KVM platform; GPUs; long soaks

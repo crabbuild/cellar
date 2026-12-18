@@ -224,6 +224,16 @@ impl Ownership {
         }
     }
 
+    async fn read_owner_for_claim(&self, cell: &str) -> Result<Option<OwnerRecord>, Failure> {
+        match self {
+            Self::Memory(_) => self.read_owner(cell).await,
+            Self::Bucket(bucket) => bucket.read_owner_for_claim(cell).await.map_err(|error| {
+                eprintln!("cellar ownership lookup failed: {error:#}");
+                Failure::Definite
+            }),
+        }
+    }
+
     async fn read_node_lease(&self, owner: &str) -> Result<Option<NodeLeaseRecord>, Failure> {
         match self {
             Self::Memory(memory) => Ok(memory.lock().await.leases.get(owner).cloned()),
@@ -303,13 +313,19 @@ impl Ownership {
                     CasOutcome::Rejected
                 })
             }
-            Self::Bucket(bucket) => bucket.cas_owner(cell, guard, epoch).await.map_err(|error| {
-                // Any transport or 5xx failure may have happened after the
-                // store committed. The core reconciles by reading the owner
-                // again.
-                eprintln!("cellar ownership CAS ambiguous: {error:#}");
-                Failure::Ambiguous
-            }),
+            Self::Bucket(bucket) => bucket
+                .cas_owner_classified(cell, guard, epoch)
+                .await
+                .map_err(|error| match error {
+                    LeaseCasError::NotCommitted(error) => {
+                        eprintln!("cellar ownership claim refused before write: {error:#}");
+                        Failure::Definite
+                    }
+                    LeaseCasError::Ambiguous(error) => {
+                        eprintln!("cellar ownership CAS ambiguous: {error:#}");
+                        Failure::Ambiguous
+                    }
+                }),
         }
     }
 
@@ -3466,7 +3482,7 @@ impl Actor {
                 let timing_cell = cell.clone();
                 out.spawn_scoped(async move {
                     let started = crate::asyncrt::mono_ms();
-                    let result = ownership.read_owner(&cell).await;
+                    let result = ownership.read_owner_for_claim(&cell).await;
                     CompletedEffect::timed(
                         Event::OwnerRead {
                             op,

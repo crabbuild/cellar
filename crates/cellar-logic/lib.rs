@@ -495,6 +495,9 @@ struct Cell {
     /// Source order survives queued notifications and same-time re-arms.
     /// It also suppresses repeated retirement work for unrelated cell writes.
     alarm_source: Option<wake::PublicationId>,
+    /// A failed dispatch advanced the observed source without settling its
+    /// wake entry. The next settlement must reconcile even at the same time.
+    alarm_reconcile_pending: bool,
     alarm_wake: bool,
     /// Startup, rather than a request or alarm, demands this activation.
     resume_demand: bool,
@@ -724,6 +727,7 @@ impl Default for Cell {
             handoff: false,
             alarm: None,
             alarm_source: None,
+            alarm_reconcile_pending: false,
             alarm_wake: false,
             resume_demand: false,
             confirming: false,
@@ -3274,31 +3278,17 @@ impl State {
             self.successor_adopted(op, Err(Failure::Definite), effects);
             return;
         }
-        // A firing alarm is tracked on the cell rather than in its phase, so
-        // it is looked for first. Expiry re-arms it exactly as a failed
-        // handler would, which keeps alarms at-least-once instead of turning
-        // a stuck handler into a lost one.
+        // Only the runtime can settle a firing. Its handler budget and
+        // shutdown cancellation are independent of this deadline. Retiring
+        // the op here could dispatch a second copy while the first runs, or
+        // lose the completion whose writes must pass the output gate.
         if matches!(cell.alarm, Some(AlarmState::Firing { op: current, .. }) if current == op) {
-            // The cell comes from the index here, unlike the event, which
-            // carries its own: an expiry that cannot find the op has nothing
-            // to time out, so depending on the index is safe, while the event
-            // cannot depend on it because a fold may retire the firing state
-            // while the write it reports is still unproven. The epoch is read
-            // for completeness and never used — a failure opens no gate, and
-            // the gate is the only thing `alarm_finished` reads it for.
-            let epoch = match cell.phase {
-                Phase::Resident { epoch } => epoch,
-                _ => 0,
-            };
-            let (id, now_mono_ms) = (id.clone(), self.now_mono_ms);
-            self.alarm_finished(
-                op,
-                (id, epoch),
-                now_ms,
-                now_mono_ms,
-                Err(Failure::Ambiguous),
-                effects,
-            );
+            if let Some(deadline_ms) = self.config.operation_deadline_ms {
+                effects.push(Effect::ScheduleTimer {
+                    timer: Timer::OperationDeadline { op },
+                    at_mono_ms: self.now_mono_ms.saturating_add(deadline_ms),
+                });
+            }
             return;
         }
         if phase_op(&cell.phase) != Some(op) {
@@ -3639,7 +3629,7 @@ impl State {
                 // A scan still forces retirement: an old unreplicated PUT
                 // can exist outside that image.
                 (discovered && at_ms.is_none())
-                    || (cell.alarm_source != Some(source)
+                    || ((cell.alarm_reconcile_pending || cell.alarm_source != Some(source))
                         && (at_ms.is_some() || source.sequence > 0))
             })
         {
@@ -3650,6 +3640,7 @@ impl State {
         }
         if source.is_some() {
             cell.alarm_source = source;
+            cell.alarm_reconcile_pending = false;
         }
         self.put_cell(id.to_string(), cell);
     }
@@ -3896,10 +3887,22 @@ impl State {
                 );
             }
             Err(_) => {
+                // Retry the original firing, but its wake entry cannot vouch
+                // for a newer installation already committed by another turn.
+                // Keep eviction blocked until the retry or a fresh observation
+                // establishes coverage for the stored alarm.
+                if let Some(source) = observed.and_then(|(alarm, _)| alarm.source()) {
+                    // A late coverage report for the original installation
+                    // must not undo this pin, even for a same-time re-arm.
+                    if cell.alarm_source != Some(source.id) {
+                        cell.alarm_source = Some(source.id);
+                        cell.alarm_reconcile_pending = true;
+                    }
+                }
                 cell.alarm = Some(AlarmState::Armed {
                     at_ms,
                     generation,
-                    covered,
+                    covered: covered && observed.is_none_or(|(_, staged_covered)| staged_covered),
                 });
                 self.put_cell(id.clone(), cell);
                 effects.push(Effect::ScheduleTimer {
