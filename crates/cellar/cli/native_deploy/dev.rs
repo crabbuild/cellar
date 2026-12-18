@@ -125,7 +125,7 @@ impl WorkspaceWatcher {
 
 // Cancellation must also stop Cargo's compiler/build-script descendants.
 // The node itself uses the retained process-group and graceful stop path.
-struct ProcessGroup(Option<u32>);
+pub(super) struct ProcessGroup(pub(super) Option<u32>);
 
 impl Drop for ProcessGroup {
     fn drop(&mut self) {

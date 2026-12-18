@@ -68,6 +68,10 @@ jobs:
           echo "CELLAR_RUNTIME_QUALIFY_FENCE=$fence" >> "$GITHUB_ENV"
           docker image inspect -f '{{index .RepoDigests 0}}' "$JOB_IMAGE"
           mkdir -p "$RUNNER_TEMP/runtime-reports"
+      - name: Check controller inventory requests against Docker
+        env:
+          CELLAR_PROVIDER_ENGINE_SOCKET: /var/run/docker.sock
+        run: cargo test --locked -p cellar-container --lib engine_inventory_contract -- --test-threads=1
       - name: Build the qualification test
         run: cargo test --locked -p cellar-main --test native_container_runtime --no-run
       - name: Qualify runc (baseline)

@@ -1,6 +1,8 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! Deterministic Docker Engine API peer shared by native and adapter tests.
+#[path = "../../../../tools/qualification/provider_contract.rs"]
+mod provider_contract;
 use anyhow::{Context as _, Result};
 use http_body_util::{BodyExt, Full};
 use hyper::{
@@ -26,6 +28,7 @@ mod files;
 
 #[derive(Default)]
 pub struct Engine {
+    pub contract: Mutex<provider_contract::Contract>,
     pub api_minor: AtomicUsize,
     /// The runtime `/info` reports as the daemon default; `runc` when unset.
     pub default_runtime: Mutex<Option<String>>,
@@ -125,6 +128,10 @@ impl Engine {
         } else {
             serde_json::from_slice(body)?
         };
+        self.contract
+            .lock()
+            .unwrap()
+            .observe(&method, &path, &query, request.headers(), &body);
         self.calls
             .lock()
             .unwrap()

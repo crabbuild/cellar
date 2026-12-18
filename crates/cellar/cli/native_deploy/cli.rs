@@ -58,6 +58,9 @@ pub async fn run(arguments: Vec<String>) -> Result<()> {
             .line(format_args!("cellar {}", env!("CARGO_PKG_VERSION")))?;
         return Ok(());
     }
+    if command == "candidate" {
+        return candidate::run(arguments.collect()).await;
+    }
     if command == "dev" {
         return super::dev::run(arguments.collect()).await;
     }
@@ -75,6 +78,7 @@ pub async fn run(arguments: Vec<String>) -> Result<()> {
             "cellar build PROJECT.json --output DIRECTORY\n\
              cellar dev PROJECT.json [--host IP] [--port PORT] [--logs] [--no-watch]\n\
              cellar supervise --health-url URL [OPTIONS] -- PROGRAM [ARG...]\n\
+             cellar candidate DIRECTORY --package-sha256 HEX\n\
              cellar deploy DIRECTORY --bucket NAME [--endpoint URL] [--region REGION]\n\
              cellar install DIRECTORY --bucket NAME --output EXECUTABLE [--target TRIPLE] [--python-root PREFIX] [--node-root PREFIX]\n\n\
              cellar rpc check --descriptor FILE --inventory FILE [--catalog FILE]\n\n\

@@ -14,6 +14,8 @@ use std::{
 mod native;
 #[path = "support/e2b.rs"]
 mod peer;
+#[path = "../../../tools/qualification/provider_contract.rs"]
+mod provider_contract;
 
 struct Root {
     adapter: Adapter,
@@ -355,6 +357,11 @@ async fn call(client: &reqwest::Client, address: &str, route: &str) -> Result<Va
 fn e2b_protocol_reconciles_lost_creates_and_preserves_files_across_native_recovery() -> Result<()> {
     tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(async {
         let directory=tempfile::tempdir()?;let peer=peer::Peer::start().await?;
+        let contract = Arc::new(Mutex::new(provider_contract::Contract::default()));
+        let recorder = contract.clone();
+        ensure!(peer.state.observer.set(Box::new(move |method, path, query, headers, body| {
+            recorder.lock().unwrap().observe(method, path, query, headers, body);
+        })).is_ok());
         let mut bindings = cellar_container::Bindings::default();
         bindings.insert("backup", peer.provider_binding("backup")?)?;
         let adapter = Adapter::new(peer.provider()?);
@@ -445,6 +452,8 @@ fn e2b_protocol_reconciles_lost_creates_and_preserves_files_across_native_recove
             if let Err(error)=result {peer.stop().await?;return Err(error);}
         }
         ensure!(peer.state.creates.load(Ordering::SeqCst)==5 && peer.state.deletes.load(Ordering::SeqCst)==4);
-        peer.stop().await?;Ok(())
+        peer.stop().await?;
+        contract.lock().unwrap().verify("e2b")?;
+        Ok(())
     })
 }

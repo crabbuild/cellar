@@ -752,3 +752,79 @@ fn node_environment_requires_feature_and_exact_native_executable_pair() -> Resul
     assert!(validate_execution_manifest(&manifest).is_err());
     Ok(())
 }
+
+#[test]
+fn candidate_checks_pinned_registrations_without_publication() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    use std::{fs, path::Path, process::Command};
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let binary = Path::new(env!("CARGO_BIN_EXE_cellar-native-counter"));
+    let artifact = executable_identity(binary, current_target())?;
+    let staged = root.join(&artifact.sha256);
+    fs::copy(binary, &staged)?;
+    let config: ApplicationConfig = serde_json::from_value(json!({
+        "script_name":"native-counter","application_version":"v1",
+        "bindings":[{"name":"PRIVATE","type":"plain_text","text":"must-not-appear"}]
+    }))?;
+    let mut package = Package {
+        primary: config.manifest(vec![artifact.clone()])?,
+        cohosted: vec![],
+    };
+    let write = |candidate: &Package| -> Result<String> {
+        let bytes = serde_json::to_vec(candidate)?;
+        fs::write(root.join("package.json"), &bytes)?;
+        Ok(format!("{:x}", Sha256::digest(&bytes)))
+    };
+    let invoke = |digest: &str, extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_cellar"))
+            .arg("candidate")
+            .arg(root)
+            .args(["--package-sha256", digest])
+            .args(extra)
+            .env("CELLAR_BUCKET", "forbidden")
+            .env("CELLAR_NATIVE_DEV", "invalid")
+            .output()
+    };
+    let pin = write(&package)?;
+    let output = invoke(&pin, &[])?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(report["package_sha256"], pin);
+    assert_eq!(report["executable_sha256"], artifact.sha256);
+    assert_eq!(
+        report["registrations"][0]["version"],
+        package.primary.version
+    );
+    assert!(!report.to_string().contains("must-not-appear"));
+    assert_eq!(fs::read_dir(root)?.count(), 2);
+    assert!(!invoke(&"0".repeat(64), &[])?.status.success());
+    assert!(!invoke(&pin, &["--bucket", "forbidden"])?.status.success());
+    let mut other = config.clone();
+    other.script_name = "unregistered".into();
+    package
+        .cohosted
+        .push(other.manifest(vec![artifact.clone()])?);
+    let changed = write(&package)?;
+    assert!(!invoke(&pin, &[])?.status.success());
+    assert!(!invoke(&changed, &[])?.status.success());
+    package.cohosted.clear();
+    let pin = write(&package)?;
+    // Preserve the file length to exercise the digest check independently.
+    std::io::Write::write_all(
+        &mut fs::OpenOptions::new().write(true).open(&staged)?,
+        b"tampered",
+    )?;
+    let result = invoke(&pin, &[])?;
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("executable SHA-256 mismatch"));
+    fs::write(&staged, b"tampered")?;
+    let result = invoke(&pin, &[])?;
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("size mismatch"));
+    Ok(())
+}

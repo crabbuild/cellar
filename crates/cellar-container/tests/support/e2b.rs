@@ -48,8 +48,11 @@ impl Drop for Streaming {
     }
 }
 
+type Observer = dyn Fn(&str, &str, &str, &hyper::HeaderMap, &Value) + Send + Sync;
+
 #[derive(Default)]
 pub struct State {
+    pub observer: std::sync::OnceLock<Box<Observer>>,
     pub unavailable: AtomicBool,
     pub expected_lifetime_seconds: AtomicUsize,
     pub refused: AtomicUsize,
@@ -237,6 +240,19 @@ impl State {
         let query = request.uri().query().unwrap_or("").to_owned();
         let headers = request.headers().clone();
         let bytes = request.into_body().collect().await?.to_bytes();
+        if let Some(observe) = self.observer.get() {
+            let payload = if path == "/envd/process.Process/Start" && bytes.len() >= 5 {
+                &bytes[5..]
+            } else {
+                &bytes[..]
+            };
+            let body = if payload.is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_slice(payload)?
+            };
+            observe(&method, &path, &query, &headers, &body);
+        }
         self.requests
             .lock()
             .unwrap()

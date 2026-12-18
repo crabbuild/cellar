@@ -151,3 +151,21 @@ fn node_runtime_inventory_changes_refuse_before_any_application_factory() -> any
         .is_err());
     Ok(())
 }
+
+#[test]
+fn candidate_registration_check_never_calls_factories() -> anyhow::Result<()> {
+    let config: crate::native_deploy::ApplicationConfig =
+        serde_json::from_value(serde_json::json!({
+            "script_name":"candidate", "application_version":"v1"
+        }))?;
+    let executable = crate::native_deploy::current_executable_identity()?.clone();
+    let package = crate::native_deploy::Package {
+        primary: config.manifest(vec![executable])?,
+        cohosted: vec![],
+    };
+    let applications = CompiledApplications::default().register("candidate", "v1", || {
+        panic!("read-only diagnostics must not construct applications")
+    })?;
+    applications.check_registrations(&package)?;
+    Ok(())
+}

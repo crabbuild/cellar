@@ -1,0 +1,14 @@
+{"body":null,"headers":["content-type"],"method":"DELETE","path":"/containers/:container","query":["force=true","v=true"]}
+{"body":null,"headers":["content-type"],"method":"DELETE","path":"/volumes/:volume","query":[]}
+{"body":null,"headers":["content-type"],"method":"GET","path":"/containers/:container/json","query":[]}
+{"body":null,"headers":["content-type"],"method":"GET","path":"/containers/json","query":["all=true","filters={\"cellar.execution.owner\", \"cellar.execution.resource\"}"]}
+{"body":null,"headers":["content-type"],"method":"GET","path":"/containers/json","query":["all=true","filters={\"cellar.execution.owner\"}"]}
+{"body":null,"headers":["content-type"],"method":"GET","path":"/images/:image/json","query":[]}
+{"body":null,"headers":["content-type"],"method":"GET","path":"/info","query":[]}
+{"body":null,"headers":["content-type"],"method":"GET","path":"/volumes","query":["filters={\"cellar.execution.owner\"}"]}
+{"body":null,"headers":["content-type"],"method":"GET","path":"/volumes/:volume","query":[]}
+{"body":null,"headers":["content-type"],"method":"POST","path":"/containers/:container/kill","query":["signal"]}
+{"body":null,"headers":["content-type"],"method":"POST","path":"/containers/:container/start","query":[]}
+{"body":null,"headers":["content-type"],"method":"POST","path":"/containers/:container/wait","query":["condition"]}
+{"body":{"Cmd":["<string>"],"Entrypoint":["<string>"],"Env":["<string>"],"HostConfig":{"CapDrop":["ALL"],"Init":true,"Memory":134217728,"MemorySwap":134217728,"Mounts":[{"Source":"<string>","Target":"/workspace","Type":"volume","VolumeOptions":{"NoCopy":true}}],"NanoCpus":250000000,"NetworkMode":"none","PidsLimit":64,"Privileged":false,"ReadonlyRootfs":true,"RestartPolicy":{"Name":"<string>"},"SecurityOpt":["no-new-privileges:true"]},"Image":"<string>","Labels":{"cellar.execution.environment":"<string>","cellar.execution.generation":"<string>","cellar.execution.owner":"<string>","cellar.execution.request":"<string>","cellar.execution.resource":"<string>","cellar.execution.volume":"<string>"},"User":"<string>"},"headers":["content-type"],"method":"POST","path":"/containers/create","query":["name"]}
+{"body":{"Driver":"<string>","DriverOpts":{"cellar.token":"<string>"},"Labels":{"cellar.execution.environment":"<string>","cellar.execution.generation":"<string>","cellar.execution.owner":"<string>","cellar.execution.request":"<string>","cellar.execution.resource":"<string>","cellar.execution.volume":"<string>"},"Name":"<string>"},"headers":["content-type"],"method":"POST","path":"/volumes/create","query":[]}

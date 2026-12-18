@@ -7,6 +7,8 @@
 //! driver only a name the driver does not report, and forgets a stored name
 //! that the driver no longer reports, refusing its removal.
 use super::*;
+#[path = "../../../../tools/qualification/provider_contract.rs"]
+mod provider_contract;
 use crate::controller::volume::{
     CheckpointStatus, CustodyFailure, CustodyLimits, CustodyOptions, CustodyServer, RestoreStatus,
     VolumeCustody, VolumeProfile,
@@ -28,6 +30,8 @@ const DRIVER: &str = "cellar-custody-fake";
 
 #[derive(Default)]
 struct FakeEngine {
+    contract: provider_contract::Contract,
+    inventory_reads: Vec<String>,
     plugin: PathBuf,
     container: Option<Value>,
     volume: Option<Value>,
@@ -280,6 +284,7 @@ fn serve(
                         let method = request.method().as_str().to_owned();
                         let path = request.uri().path().to_owned();
                         let query = request.uri().query().unwrap_or_default().to_owned();
+                        let headers = request.headers().clone();
                         let bytes = request
                             .into_body()
                             .collect()
@@ -287,6 +292,17 @@ fn serve(
                             .map(|body| body.to_bytes())
                             .unwrap_or_default();
                         let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                        {
+                            let mut state = engine.lock().unwrap();
+                            state
+                                .contract
+                                .observe(&method, &path, &query, &headers, &body);
+                            if method == "GET"
+                                && matches!(path.as_str(), "/containers/json" | "/volumes")
+                            {
+                                state.inventory_reads.push(format!("{path}?{query}"));
+                            }
+                        }
                         // Docker asks its drivers about a volume it looks up
                         // by name, creates or removes.
                         let lookup = match (method.as_str(), path.as_str()) {
@@ -728,8 +744,11 @@ async fn custody_volume_checkpoint_holds_the_binding_until_release() -> Result<(
         backend.shutdown().await
     }
     .await;
+    let engine = fixture.engine.clone();
     fixture.finish().await?;
-    result
+    result?;
+    let checked = engine.lock().unwrap().contract.verify("docker-controller");
+    checked
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1000,4 +1019,66 @@ async fn a_checkpoint_restores_into_a_fresh_binding_before_its_first_start() -> 
     .await;
     fixture.finish().await?;
     result
+}
+
+/// Exercise the same inventory requests against an explicitly selected Docker
+/// or Podman socket. Never forward a mutation or a caller-provided selector.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn engine_inventory_contract() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let result = fixture
+        .domain
+        .run(async {
+            let engine = Engine::new(&fixture.options)?;
+            ensure!(engine.resources(None).await?.is_empty());
+            ensure!(engine.volumes().await?.is_empty());
+            let reads = {
+                let peer = fixture.engine.lock().unwrap();
+                peer.contract.verify("engine-inventory")?;
+                peer.inventory_reads.clone()
+            };
+            ensure!(reads.len() == 2);
+            for read in &reads {
+                let (path, query) = read.split_once('?').context("unfiltered inventory")?;
+                ensure!(matches!(path, "/containers/json" | "/volumes"));
+                let filters = url::form_urlencoded::parse(query.as_bytes())
+                    .filter(|(key, _)| key == "filters")
+                    .map(|(_, value)| serde_json::from_str::<Value>(&value))
+                    .collect::<serde_json::Result<Vec<_>>>()?;
+                ensure!(filters == [json!({"label":[format!("{}={OWNER}", engine::OWNER)]})]);
+            }
+            if let Some(socket) = std::env::var_os("CELLAR_PROVIDER_ENGINE_SOCKET") {
+                let docker = cellar::docker::Docker::new(socket);
+                for read in &reads {
+                    let response = cellar::asyncrt::timeout(
+                        std::time::Duration::from_secs(10),
+                        docker.call_bounded("GET", read, None, 1024 * 1024),
+                    )
+                    .await??;
+                    ensure!(
+                        response.status.is_success(),
+                        "inventory request refused: {}",
+                        response.status
+                    );
+                    let value: Value = serde_json::from_slice(&response.body)?;
+                    if read.starts_with("/containers/") {
+                        ensure!(
+                            value.as_array().is_some_and(Vec::is_empty),
+                            "expected empty owner inventory"
+                        );
+                    } else {
+                        ensure!(
+                            value.get("Volumes").is_some()
+                                && (value["Volumes"].is_null()
+                                    || value["Volumes"].as_array().is_some_and(Vec::is_empty)),
+                            "expected empty volume inventory"
+                        );
+                    }
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await;
+    fixture.finish().await?;
+    result?
 }
