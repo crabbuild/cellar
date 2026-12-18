@@ -18,6 +18,48 @@ request-rate sweeps and independently selects throughput below a p99 latency
 limit. The Fleet harnesses below use a different durability protocol.
 See the [native multi-Raft investigation and measurements](raft-results.md).
 
+## Physical S3 requests
+
+`s3bench.mjs` starts a private loopback RustFS server with temporary credentials
+and a path-style HTTP proxy. It runs the native one-node fleet fixture through
+its public ingress, checks each returned counter, drains the node and reads
+back the hot counter on a fresh node with an empty local directory. The run
+requires Node 24, RustFS with the `server` subcommand, AWS CLI v2, Cargo and
+nextest. Run from the repository root. Choose a writable scratch directory
+on the workspace volume for `TMPDIR`.
+
+```sh
+node --test tools/perf/s3_proxy.test.mjs
+node tools/perf/s3bench.mjs --writes 8 --delay-ms 0 --out baseline.json
+node tools/perf/s3bench.mjs --writes 8 --delay-ms 10 --out delayed.json
+```
+
+The output path must be new. Each run uses a fresh store. The fixed delay
+applies once before forwarding each request. A phase includes fleet startup,
+background work and handoff. The workload is serial and uses the fleet default
+10-second node lease.
+
+| Phase | Workload |
+| --- | --- |
+| `hot-cell` | Update a single counter repeatedly, including the first activation |
+| `recovery` | Read that counter after handoff and verify every increment survived |
+| `many-cell` | Write once to each of the requested number of distinct counters |
+| `idle-return` | Wait 350 ms between writes with a 100 ms idle eviction policy |
+
+Each HTTP attempt contributes once to its method, operation and object family.
+This includes retries, list pages and failed responses. Body bytes exclude
+headers and framing. The request p99 includes the proxy delay. The write p99
+uses successful end-to-end POSTs. Both use nearest rank. Per-acknowledgment
+ratios and write p99 are null for recovery. Recovery read time starts after
+node readiness. Separate direct paginated inventory calls count current object
+sizes across the bucket before and after each phase, excluding object versions
+and filesystem overhead. The report omits keys, request headers and values.
+
+Use this for local comparisons under the same conditions. Small samples make
+p99 the slowest observation. The results do not establish provider billing,
+multi-node throughput or crash recovery. Keep the logical Raft accounting in
+`raft_object_cost.py` separate.
+
 ## SQLite operation costs
 
 Use the local storage benchmark to compare SQLite changes before running fleet
