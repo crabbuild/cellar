@@ -1702,6 +1702,11 @@ completed, 1,660 rejected, 42 ambiguous, 29 elections,
 immediately after passed on the same host (above), with
 `cell_command_authority` 19.1 ms. Reverted by `ef7ef9574`.
 
+750 ops/s with workspace limit 16 and 6 permits failed: 70,186
+completed, 7,391 rejected and 365 ambiguous — worse than limit 16 with
+12 permits (78,631 / 2,533 / 161). The permit-12 gain at 750 is
+confirmed; its 600 ops/s effect remains unresolved.
+
 ### P0 deliverables before independent-host qualification
 
 1. **Benchmark driver.** Reuse the [reference application](../../../tools/perf/raft_workload.rs)
