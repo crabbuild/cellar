@@ -1579,6 +1579,19 @@ completed, 959 rejected and 3 ambiguous (all reconciled) versus 59,016
 completed, 852 rejected and none ambiguous with the linger. The linger
 contributes; keep it.
 
+**Lazy-root entry cap 64.** At 500 ops/s the 32-entry cap, not the 10 s
+interval, forced the remaining `cell_root_settle` (3,898 at 73 ms).
+Raising `MAX_LAZY_ENTRIES` to 64 (`dbb449a30`) changed 600 ops/s from a
+warmup failure to a full measurement: warmup 17,910 of 18,000 (90
+rejected); measurement 64,540 completed, 3,886 rejected, 41 ambiguous
+(all reconciled), 45 election timeouts, 1,586 deadline refusals and
+3,082 `sql_opening_full`. `cell_root_settle` fell to 2,389 (282.7 ms
+mean), `sql_prepare` 18.4 ms and `cell_command_settle` 90.6 ms. The 600
+ops/s measurement still fails: the election timeouts and deadline
+refusals show saturation. Replay is bounded by 64 cached entries; the direct-owner bound test stays
+at 34 mutations because the fixture's 64-generation admission limit is
+reached before the new cap.
+
 ### P0 deliverables before independent-host qualification
 
 1. **Benchmark driver.** Reuse the [reference application](../../../tools/perf/raft_workload.rs)
@@ -1931,7 +1944,7 @@ so the projected targets above are not yet evidence.
 | M4b warm read-only connections | Implemented | `RaftHostOptions::warm_readers` | After an application query over an extent root succeeds, its SQL worker parks the read-only connection, keyed by cell. A later query reuses it only for the same cell, group and root, with the same clock and randomness services and extent cache. A newer root drops the stale reader, so a reader never serves an older version than its authority. Parking restores the read-only authorizer, clears the progress handler and result limit, and releases SQLite's page cache and the image's cached extents. A parked reader keeps only its parsed schema and holds no scratch that apply, writers and active reads share. It keeps its own root pin and a group pin, so group retirement waits for it as it waits for parked writers. Parked readers close on retirement, handoff, shutdown, LRU displacement and ten idle seconds. A callback that fails or unwinds closes the connection it used. Framework reads still open a fresh connection. |
 | M6a per-peer control batching | Not started | — | Each control frame carries one authenticated route and receives one response. Batching needs a multi-route frame with a disposition per group, per-group admission and flow control, and a hard cutover in sender and receiver. |
 | M6b isolated tick and I/O lanes | Not started | — | The consensus worker could run on a caller-owned executor (`ExecutionDomain::spawn_on`). Its tick timer still binds to the domain's host runtime, and the simulated runtime has no lane-bound timer. Isolation on 2-vCPU nodes also needs OS thread priority for the blocking SQL and extent pools, which must be measured. |
-| M1 deferred extent-root materialization | Partially implemented | `RaftRuntimeOptions::root_seal_interval_ms` | Lazy apply already acknowledges after quorum commit and leader apply, and keeps the durable root at most 32 entries behind. An idle tick used to seal a leading root at once; at 100 ops/s over 50 groups that produced 18,010 `cell_root_settle` calls for about 18,000 applies, roughly one settle per mutation. With the option set, an idle tick seals only after the oldest unsealed applied entry has been applied for that many milliseconds. The 32-entry cap, a non-lazy entry, a refused durable-root consumer and an explicit `persist_root` still seal regardless. `select_seed` and `list_cells` now request that flush and retry with `NotReady`, and retirement requests its leading root after it leaves the tick set. Extent and page materialization is still synchronous with apply; background sealing, zero-copy leader apply and bounded checkpoint debt remain open. |
+| M1 deferred extent-root materialization | Partially implemented | `RaftRuntimeOptions::root_seal_interval_ms` | Lazy apply already acknowledges after quorum commit and leader apply, and keeps the durable root at most 64 entries behind. An idle tick used to seal a leading root at once; at 100 ops/s over 50 groups that produced 18,010 `cell_root_settle` calls for about 18,000 applies, roughly one settle per mutation. With the option set, an idle tick seals only after the oldest unsealed applied entry has been applied for that many milliseconds. The 64-entry cap, a non-lazy entry, a refused durable-root consumer and an explicit `persist_root` still seal regardless. `select_seed` and `list_cells` now request that flush and retry with `NotReady`, and retirement requests its leading root after it leaves the tick set. Extent and page materialization is still synchronous with apply; background sealing, zero-copy leader apply and bounded checkpoint debt remain open. |
 | M5 delta-only staging | Not started | — | This depends on M1 promoting the warm writer's working state at commit. |
 | M2 multi-entry apply | Not started | — | Cells in a group already pipeline proposals up to `CellSqlLimits::group_pending_cells`. Applying several committed entries in one turn changes the one-entry `CellGroupApply` handoff between the runtime, the applier and the SQL host. |
 

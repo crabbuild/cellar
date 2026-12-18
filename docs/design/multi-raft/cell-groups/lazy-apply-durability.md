@@ -188,12 +188,12 @@ The owner implements these as follows. Only an entry that decodes as an
 ordinary cell mutation, applied while no park, seal, wake, configuration or
 snapshot fence is pending, publishes its root lazily (`GroupLog::publish_applied`);
 every other entry first persists the applied root and then applies with its own
-synchronous root write. The applied root may lead by at most 32 entries. A
+synchronous root write. The applied root may lead by at most 64 entries. A
 tick that finds the apply queue empty while the roots differ schedules a
 root-only write. `RaftRuntimeOptions::root_seal_interval_ms` (default `None`)
 gates that idle-tick write: with a value, the tick schedules the seal only
 after the oldest unsealed applied entry has been applied for that many
-milliseconds. The 32-entry cap, a non-lazy entry, an explicit `persist_root`
+milliseconds. The 64-entry cap, a non-lazy entry, an explicit `persist_root`
 and a refused durable-root consumer still schedule the seal regardless. The
 age is measured from the first entry of the current unsealed run on the
 monotonic clock, and is evaluated on ticks, so the delay is tick-granular; an
