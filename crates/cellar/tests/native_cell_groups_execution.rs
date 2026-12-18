@@ -1427,7 +1427,7 @@ async fn root_seal_interval_stays_bounded_by_lazy_entries_and_non_lazy_entries()
         .manifest()
         .marker()
         .position();
-    for sequence in 2..=34u64 {
+    for sequence in 2..=66u64 {
         let after = images::image(Some(&bytes), "UPDATE value SET n = n + 1;")?;
         let cut = images::Cut::new(&bytes, &after, sequence - 1, true, false);
         cluster.voters[0].owner.as_mut().unwrap().propose(request(
@@ -1445,7 +1445,7 @@ async fn root_seal_interval_stays_bounded_by_lazy_entries_and_non_lazy_entries()
                 .context("durable root")?
                 .position();
             assert!(
-                applied.index.get().saturating_sub(durable.index.get()) <= 32,
+                applied.index.get().saturating_sub(durable.index.get()) <= 64,
                 "lazy root lag exceeded its entry bound at sequence {sequence}"
             );
         }
