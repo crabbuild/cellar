@@ -1504,7 +1504,23 @@ captures missed at capture in the control, so raising the budget is the
 change most likely to remove the remaining retention. It is implemented
 in `57c2b14d5` (six per worker; see below).
 
-### Full-usability sweep on internal disk on 2026-12-18
+### Internal-disk diagnostic sweep on 2026-12-18
+
+**Qualification remains open.** In this sweep, a pass means the diagnostic
+completed and its results were verified. Every row below missed the
+[healthy workload thresholds](#workload-and-acceptance-thresholds).
+The 600/s trial at `c15b17f42` delivered 282.8 commands/s and 293.9 reads/s
+over two minutes. It had 1,390 rejections and four election timeouts.
+Verifying all 3,000 replicas establishes agreement at the sampled cuts.
+It does not establish continuous recovery coverage or sustained capacity.
+
+The sweep predates the early seal for manifest quota pressure. Repeat the
+control and candidate with the same storage, worker count and traffic on
+quiet hosts. At 250/s, require zero rejections, deadline failures and
+unexpected elections before increasing load. Report `sql_opening_full`,
+workspace retention, root settlement, per-group archive lag and authority
+queue time alongside the client results. Keep the 30-minute, 500/s per
+class gate fixed throughout.
 
 **Candidate `57c2b14d5`.** Raise the SQL detached-workspace permit budget
 to six per worker (12 permits per voter) and enable the implemented
@@ -1530,8 +1546,8 @@ rejections, 2 ambiguous (reconciliation resolved both), 13 election
 timeouts, 119 deadline refusals, 5,658 `sql_opening_full`, 12,917
 capacity waits (25.9 ms) and 12,107 retentions (134.5 ms); voters peaked
 at 153% CPU of 200%. Mutation p50 67.6 ms and read p99 127 ms at 250/s
-are still far from the 10 ms and 5 ms goals; the next lever is workspace
-capacity and apply/prepare cost, not more of the same option bundle.
+exceed the initial 30 ms and 50 ms limits. Next, measure workspace
+capacity and the cost of preparation and apply.
 
 A 500 ops/s retry with workspace limit 16 failed during warmup: 8,920
 completed of 15,000, 5,490 rejected and 2 ambiguous. More concurrent
@@ -1733,12 +1749,39 @@ structural analogues to the remaining gaps:
 3. **Apply batch (M2)** (TiKV `fsm/apply.rs`): several committed entries per
    `CellGroupApply` turn share one prepare and one sync; `sql_prepare` is
    16.0 ms x 101,910 calls at 600 ops/s.
-4. **Workspace admission**: replace the `opening_full` shed with a bounded
-   wait inside the stage deadline (or size the permit bank better);
-   1,429 of the 1,580 rejections at 600 ops/s are `sql_opening_full`,
-   retention is 91 ms mean.
+4. **Workspace admission.** The [bounded wait](#bounded-sql-admission-at-250-operationss)
+   addresses the early refusal path. At 600 ops/s the earlier run recorded
+   1,429 `sql_opening_full` events, 1,580 rejections and 91 ms mean retention.
 5. **M6a per-peer control batching** (TiKV batch-raft-message): 324,563
    control exchanges at 600 ops/s.
+
+### Bounded SQL admission at 250 operations/s
+
+When an extent writer waits for a workspace refund, its SQL worker can
+start one cold successor. Additional incremental cold commands wait in
+arrival order in the same opening queue, subject to the existing 16-frame
+cap. They hold their cell and byte reservations but take no workspace lane
+or refund subscription. Warm hits can still resume immediately below the
+cap. The worker checks cancellation, authority, the original deadline,
+the live settlement forecast and the remaining refund budget before
+promotion. Settlement and durability proofs are unchanged.
+
+`sql_opening_full` now counts refusals at the absolute opening cap.
+`sql_workspace_capacity` includes deferred time. An opening can contribute
+both a queue wait and a subsequent physical refund wait. Compare client
+outcomes and total wait time alongside sample counts.
+
+The first local trial on 2026-12-19 used three two-vCPU voters, 50 RF3
+groups, 1,000 active cells, two SQL workers and eight workspaces per voter.
+At the 1 s seal interval, all 7,500 warmup operations completed. The
+120 s measurement **failed** under concurrent host builds. The Mac
+averaged 7.6% idle and swapped out about 29 GiB across the measurement
+samples. Of 30,000 offers, 19,624 completed, 9,766 were rejected, 570
+were dropped by the generator and 40 were ambiguous. The independent
+recovery audit confirmed all 40 receipts and follower reads. There were
+3,938 `sql_opening_full` events, 3,130 command deadline refusals and one
+election timeout. Mean workspace retention reached 559 ms and root
+settlement reached 934 ms. Exclude this run from capacity comparisons.
 
 ### P0 deliverables before independent-host qualification
 
@@ -2080,10 +2123,11 @@ and S3 archive coverage gates before enabling by default.
 
 ### Roadmap implementation status
 
-The first mechanisms are implemented behind explicit options that default to
-off. They change no acknowledgement or durability rule, and every format
-marker stays at 1. Lab measurements on the 4-node profile are still pending,
-so the projected targets above are not yet evidence.
+Lease reads, group commit linger, warm readers and delayed idle seals
+default to off. Permit recycling, the six detached permits per SQL worker,
+the 256-entry cap and early sealing under page pressure apply by default.
+The acknowledgement rules and format markers are unchanged. Measurements
+on the four-node profile are still pending.
 
 | Mechanism | Status | Option | Contract |
 | --- | --- | --- | --- |
@@ -2105,5 +2149,6 @@ deadline is measured from the first entry of the current unsealed run on the
 monotonic clock and evaluated on ticks, so the delay is tick-granular; an
 unknown age flushes instead of deferring. The option defaults to `None`
 (immediate idle-tick seal), and the lab node reads
-`RAFT_ROOT_SEAL_INTERVAL_MS` (`--root-seal-interval-ms`). Lab measurements of
-the option are still pending.
+`RAFT_ROOT_SEAL_INTERVAL_MS` (`--root-seal-interval-ms`). The
+[three-voter sweep](#internal-disk-diagnostic-sweep-on-2026-12-18) used 1 s
+and 10 s intervals. Neither setting has passed independent-host qualification.

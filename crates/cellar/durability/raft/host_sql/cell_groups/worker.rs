@@ -190,22 +190,54 @@ struct Evicting {
 // speculative backlogs whose deadlines expire behind physical I/O.
 const MAX_SPECULATIVE_OPENINGS: usize = 16;
 
-// A full shared inventory can release several workspaces in one turn.
-// Keep a single cold successor behind a blocked opener. Warm hits need no
-// new workspace, but a stale hit can fall back to a cold open, so retain
-// the absolute bound. Authority, cell and byte admission still follow.
-fn opening_full(openings: usize, waiting: bool, warm: bool) -> bool {
-    openings >= MAX_SPECULATIVE_OPENINGS || (waiting && openings >= 2 && !warm)
+// Keep one cold successor behind a blocked opener. Additional starts
+// retain their original admission, without racing for the same refund.
+// Even a warm hit can fall back to a cold open, so keep the absolute cap.
+const CONTENDED_OPENINGS: usize = 2;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OpeningAdmission {
+    Start,
+    Defer,
+    Refuse,
+}
+
+fn opening_admission(openings: usize, waiting: bool, warm: bool) -> OpeningAdmission {
+    if openings >= MAX_SPECULATIVE_OPENINGS {
+        OpeningAdmission::Refuse
+    } else if waiting && openings >= CONTENDED_OPENINGS && !warm {
+        OpeningAdmission::Defer
+    } else {
+        OpeningAdmission::Start
+    }
 }
 
 #[test]
 fn contended_openings_allow_one_successor_and_bounded_warm_hits() {
-    assert!(!opening_full(1, true, false));
-    assert!(opening_full(2, true, false));
-    assert!(!opening_full(2, true, true));
-    assert!(!opening_full(MAX_SPECULATIVE_OPENINGS - 1, false, false));
-    assert!(opening_full(MAX_SPECULATIVE_OPENINGS, false, true));
-    assert!(opening_full(MAX_SPECULATIVE_OPENINGS, true, true));
+    use OpeningAdmission::*;
+    assert_eq!(opening_admission(1, true, false), Start);
+    assert_eq!(opening_admission(2, true, false), Defer);
+    assert_eq!(opening_admission(2, true, true), Start);
+    assert_eq!(
+        opening_admission(MAX_SPECULATIVE_OPENINGS - 1, false, false),
+        Start
+    );
+    assert_eq!(
+        opening_admission(MAX_SPECULATIVE_OPENINGS - 1, true, false),
+        Defer
+    );
+    assert_eq!(
+        opening_admission(MAX_SPECULATIVE_OPENINGS, false, true),
+        Refuse
+    );
+    assert_eq!(
+        opening_admission(MAX_SPECULATIVE_OPENINGS, true, true),
+        Refuse
+    );
+    assert_eq!(
+        opening_admission(MAX_SPECULATIVE_OPENINGS, true, false),
+        Refuse
+    );
 }
 
 pub(in crate::raft::host_sql) struct Cells {
@@ -408,20 +440,26 @@ impl Cells {
                         *latest = forecast.latest_entry(now, *deadline);
                     }
                 }
+                // Only incremental public commands can be shed here. RPC
+                // continuations, enrollment and apply keep their own bounds.
+                let admission = match &action {
+                    Action::Stage(stage)
+                        if stage.incremental
+                            && matches!(&stage.options, CellSqlOptions::Extents(_)) =>
+                    {
+                        opening_admission(
+                            self.opening.len(),
+                            self.opening.iter().any(opening::Opening::contended),
+                            self.warm_writers.contains(&cell),
+                        )
+                    }
+                    _ => OpeningAdmission::Start,
+                };
                 match action {
-                    // Only incremental public commands can be shed here. RPC
-                    // continuations, enrollment and apply keep their own bounds.
                     Action::Stage(stage)
                         if stage.incremental
                             && (stage.mode.expired(now)
-                                || (matches!(&stage.options, CellSqlOptions::Extents(_))
-                                    && opening_full(
-                                        self.opening.len(),
-                                        self.opening
-                                            .iter()
-                                            .any(opening::Opening::waiting_for_capacity),
-                                        self.warm_writers.contains(&cell),
-                                    ))) =>
+                                || admission == OpeningAdmission::Refuse) =>
                     {
                         performance.increment(
                             if stage.mode.expired(now) {
@@ -450,6 +488,7 @@ impl Cells {
                             cell,
                             action,
                             opening::Completion {
+                                defer: admission == OpeningAdmission::Defer,
                                 reply,
                                 slot: _slot,
                                 timer,

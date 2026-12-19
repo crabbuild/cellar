@@ -103,8 +103,8 @@ pub(super) struct Opening {
 }
 
 impl Opening {
-    pub(super) fn waiting_for_capacity(&self) -> bool {
-        self.task.waiting_for_capacity()
+    pub(super) fn contended(&self) -> bool {
+        self.task.deferred() || self.task.waiting_for_capacity()
     }
 
     pub(super) fn close(mut self, closure: rpc::Closure) -> Result<(), ExecutionError> {
@@ -118,6 +118,7 @@ impl Opening {
 }
 
 pub(super) struct Completion {
+    pub(super) defer: bool,
     pub(super) reply: oneshot::Sender<SqlReply>,
     pub(super) slot: WorkerReservation,
     pub(super) timer: crate::raft::performance::Timer,
@@ -133,7 +134,12 @@ impl Cells {
         domain: &crate::asyncrt::DomainToken,
         now: u64,
     ) {
-        let Completion { reply, slot, timer } = completion;
+        let Completion {
+            defer,
+            reply,
+            slot,
+            timer,
+        } = completion;
         let start = (|| {
             self.check_capacity(&cell, max)?;
             if reply.is_closed() {
@@ -282,7 +288,7 @@ impl Cells {
                 let (options, mut starting) = *starting;
                 let task = SqlOpening::new(&options, &cell, domain, self.workspace_lane.clone())
                     .observed(self.performance.clone());
-                let task = match &mut starting {
+                let mut task = match &mut starting {
                     Starting::Command(command) => match command.stage.mode {
                         CellSqlStageMode::InvokeWithSettlement { deadline, .. } => task
                             .growing_wal(command.incremental)
@@ -296,6 +302,9 @@ impl Cells {
                     },
                     Starting::Enrollment(_) => task,
                 };
+                if defer {
+                    task.defer();
+                }
                 self.opening.push_back(Opening {
                     opening_timer: self
                         .performance
@@ -386,15 +395,23 @@ impl Cells {
         stopped: &AtomicBool,
         now: u64,
     ) -> Result<bool, ExecutionError> {
-        for _ in 0..self.opening.len() {
-            let Some(mut frame) = self.opening.pop_front() else {
-                break;
-            };
-            let admission = frame.starting.check(
+        // Poll in place so a completion cannot rotate later waiters ahead
+        // of older ones. A blocked opener already owns the release wake.
+        let mut active = self.opening.iter().filter(|f| !f.task.deferred()).count();
+        for index in 0..self.opening.len() {
+            let frame = &mut self.opening[index];
+            let mut admission = frame.starting.check(
                 frame.reply.is_closed(),
                 stopped.load(Ordering::Acquire),
                 now,
             );
+            if frame.task.deferred() && admission.is_ok() {
+                match frame.task.try_promote(active < CONTENDED_OPENINGS) {
+                    Ok(false) => continue,
+                    Ok(true) => active += 1,
+                    Err(error) => admission = Err(error),
+                }
+            }
             let mut cx = Context::from_waker(&frame.waker);
             let opening =
                 frame
@@ -423,16 +440,11 @@ impl Cells {
                             .map(Opened::Enrollment),
                     });
             let opened = match opening {
-                Poll::Pending => {
-                    self.opening.push_back(frame);
-                    continue;
-                }
-                Poll::Ready(Err(error)) if preparation::task_failed(&error) => {
-                    self.opening.push_front(frame);
-                    return Err(error);
-                }
+                Poll::Pending => continue,
+                Poll::Ready(Err(error)) if preparation::task_failed(&error) => return Err(error),
                 Poll::Ready(result) => result,
             };
+            let mut frame = self.opening.remove(index).expect("polled opening");
             frame.opening_timer.finish(opened.is_ok());
             if matches!(frame.starting, Starting::Command(_))
                 && matches!(

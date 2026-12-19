@@ -366,36 +366,31 @@ impl Cells {
 
     // A returned detached permit belongs to a frozen submitted producer even
     // when no opening is waiting for its workspace: the producer's workspace
-    // would otherwise stay retained until its own settlement. Drain every
-    // permit and stop at the first producer that still needs its scratch.
+    // would otherwise stay retained until its own settlement. Visit each
+    // producer at most once per turn, even when several permits return.
     // Never transfer a lease or a receipt, and never detach RPC, maintenance
     // or reusable writers.
     pub(super) fn release_retained_scratch(&mut self, domain: &crate::asyncrt::DomainToken) {
-        while self.detached.available_permits() != 0 {
-            let mut released = false;
-            for pending in self.pending.values_mut() {
-                if !pending.submitted || pending.scratch.is_some() {
-                    continue;
-                }
-                let (Some(captured), Producer::Command(executor)) =
-                    (&mut pending.captured, &mut pending.producer)
-                else {
-                    continue;
-                };
-                if let Some(work) = captured.try_release(&self.detached, &self.performance, || {
-                    executor.release_submitted_workspace(pending.prepared.proposal())
-                }) {
-                    pending.scratch = Some(CleanupTask::observed(
-                        work,
-                        domain,
-                        self.performance.clone(),
-                    ));
-                    released = true;
-                    break;
-                }
-            }
-            if !released {
+        for pending in self.pending.values_mut() {
+            if self.detached.available_permits() == 0 {
                 break;
+            }
+            if !pending.submitted || pending.scratch.is_some() {
+                continue;
+            }
+            let (Some(captured), Producer::Command(executor)) =
+                (&mut pending.captured, &mut pending.producer)
+            else {
+                continue;
+            };
+            if let Some(work) = captured.try_release(&self.detached, &self.performance, || {
+                executor.release_submitted_workspace(pending.prepared.proposal())
+            }) {
+                pending.scratch = Some(CleanupTask::observed(
+                    work,
+                    domain,
+                    self.performance.clone(),
+                ));
             }
         }
     }
