@@ -904,12 +904,7 @@ impl BucketOwnership {
             self.lease_bucket.scheme(),
             started_us,
             match &result {
-                // The generation is the field that separates "our own record
-                // came back" from "another writer's record came back", which
-                // is the distinction a fence on a readback turns on.
-                Ok(Some(record)) => LeaseRequestOutcome::Found {
-                    generation: &record.generation,
-                },
+                Ok(Some(record)) => LeaseRequestOutcome::Found(record),
                 Ok(None) => LeaseRequestOutcome::Missing,
                 Err(error) => LeaseRequestOutcome::Error(error),
             },
@@ -1670,7 +1665,7 @@ impl BucketOwnership {
 /// are three different operator problems, so the class has to survive to the
 /// log line.
 enum LeaseRequestOutcome<'a> {
-    Found { generation: &'a str },
+    Found(&'a NodeLeaseRecord),
     Missing,
     Applied,
     Rejected,
@@ -1680,7 +1675,7 @@ enum LeaseRequestOutcome<'a> {
 impl LeaseRequestOutcome<'_> {
     fn class(&self) -> &'static str {
         match self {
-            Self::Found { .. } => "found",
+            Self::Found(_) => "found",
             Self::Missing => "missing",
             Self::Applied => "applied",
             Self::Rejected => "rejected",
@@ -1725,6 +1720,12 @@ fn log_lease_request(
         LeaseRequestOutcome::Error(error) => Some(format!("{error:#}")),
         _ => None,
     };
+    // A generation can span several ambiguous attempts. Record the body
+    // observed on readback without disclosing the conditional write token.
+    let found = match &outcome {
+        LeaseRequestOutcome::Found(record) => Some(*record),
+        _ => None,
+    };
     tracing::debug!(
         target: "store",
         event,
@@ -1732,10 +1733,9 @@ fn log_lease_request(
         key = %key,
         scheme,
         duration_us = crate::asyncrt::mono_us().saturating_sub(started_us),
-        generation = match &outcome {
-            LeaseRequestOutcome::Found { generation } => Some(*generation),
-            _ => None,
-        },
+        generation = found.map(|record| record.generation.as_str()),
+        expires_ms = found.map(|record| record.expires_ms),
+        log_state = found.map(|record| tracing::field::debug(record.log_state)),
         error = error.as_deref(),
         "node lease store request completed"
     );

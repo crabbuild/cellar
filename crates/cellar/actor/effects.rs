@@ -224,6 +224,9 @@ impl StepOutput {
                         wait_overrun_ms,
                         prior_authority_headroom_ms,
                         candidate_headroom_ms,
+                        authority_expires_ms,
+                        candidate_expires_ms,
+                        stamped_log_state = ?stamped_log_state,
                         "node lease attempt completed"
                     );
                 } else {
@@ -241,6 +244,9 @@ impl StepOutput {
                         wait_overrun_ms,
                         prior_authority_headroom_ms,
                         candidate_headroom_ms,
+                        authority_expires_ms,
+                        candidate_expires_ms,
+                        stamped_log_state = ?stamped_log_state,
                         "node lease attempt did not apply"
                     );
                 }
