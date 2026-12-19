@@ -35,3 +35,46 @@ async fn far_future_timer_is_bounded_without_firing_early_or_reviving_displaced_
     );
     assert!(delays.is_empty());
 }
+
+#[cfg(not(cellar_internal_tests))]
+#[tokio::test]
+async fn closing_with_a_detached_effect_does_not_panic_or_report_completion() {
+    use futures_util::FutureExt;
+
+    let domain = crate::asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let mut out = StepOutput::default();
+    domain
+        .run(async { out.spawn_detached(std::future::pending()) })
+        .await
+        .unwrap();
+    domain.shutdown().await;
+
+    // Exercise the last poll after cancellation wins the race with the
+    // actor. A cancelled restore or durability wait supplies no proof.
+    let Some(EffectJob::Spawn(effect)) = out.effects.pop() else {
+        panic!("missing effect");
+    };
+    assert!(effect.now_or_never().is_none());
+}
+
+#[cfg(not(cellar_internal_tests))]
+#[tokio::test]
+async fn closure_during_a_step_refuses_detached_work_at_drain() {
+    let domain = crate::asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let mut out = StepOutput::default();
+    domain
+        .run(async {
+            domain.close();
+            out.spawn_detached(std::future::pending());
+            assert!(drain_step_output(
+                &mut out,
+                &mut FuturesUnordered::new(),
+                &mut DelayQueue::new(),
+                &mut TimerSlots::default(),
+            )
+            .is_err());
+        })
+        .await
+        .unwrap();
+    domain.shutdown().await;
+}
