@@ -180,10 +180,10 @@ A flush starts when the first of these holds:
 
 - a barrier entry is next to apply;
 - a durable-root consumer needs a durable root at or above some index;
-- the applied root is a configured number of entries or bytes ahead of the
-  durable root, which bounds replay after a crash;
-- the packs that unsealed roots still owe crowd the group's page quota;
-- a configured interval has passed since the applied root moved.
+- another apply is queued and the applied root leads by 256 entries;
+- another apply is queued and unsealed packs crowd the page or byte quota;
+- an idle tick observes a leading root and the optional interval has elapsed
+  since the first unsealed apply.
 
 The owner implements these as follows. Only an entry that decodes as an
 ordinary cell mutation, applied while no park, seal, wake, configuration or
@@ -207,10 +207,11 @@ explicit `persist_root` and a refused durable-root consumer still schedule the
 seal regardless. The age is measured from the first entry of the current
 unsealed run on the monotonic clock, and is evaluated on ticks, so the delay is
 tick-granular; an unknown age flushes rather than deferring. The default `None`
-keeps the immediate idle-tick seal. Seeding (`select_seed`) and cell listing
-(`list_cells`) request a flush and retry with `NotReady` rather than reading a
-durable cut that is not yet there, and retirement requests the leading applied
-root's flush after it leaves the tick set. Durable-root consumers (checkpoint
+keeps the immediate idle-tick seal. A seed read waiting for the durable root
+retains its deadline and retries internally. Cell listing returns `NotReady`
+to its caller. Both wake the group to drive the flush even with manual ticks.
+Retirement requests a flush after removing the group from the tick set.
+Durable-root consumers (checkpoint
 capture and snapshot receipt, control proposals, source seal, park preparation
 and acknowledgement, and transfer quorum) refuse with `NotReady` while the
 roots differ; the refusal makes every apply persist its root for the next four

@@ -61,7 +61,7 @@ async fn capture(
 
 pub(crate) async fn seed_source(rooted: bool) -> Result<()> {
     let class = RaftClass::new("Counter", 1, [81; 32])?;
-    let (mut fixture, route, _, _) = Box::pin(registered::setup(rooted, &class)).await?;
+    let (mut fixture, route, enrolled, _) = Box::pin(registered::setup(rooted, &class)).await?;
     let second = controller::add_second(&mut fixture, route.history).await?;
     let controllers = controller::start_with_limits(&mut fixture, controller::limits()).await?;
     fixture.runtimes[0].campaign(second).await?;
@@ -168,6 +168,45 @@ pub(crate) async fn seed_source(rooted: bool) -> Result<()> {
             Ok(())
         })?
         .await??;
+
+    // With no automatic ticks or checkpoints, seed selection must drive the
+    // leading root to disk itself after the ReadIndex barrier arrives.
+    let runtime = &fixture.runtimes[0];
+    let sql = &fixture.appliers[&(0, route.history)].0;
+    let authority = runtime
+        .execution_authority(route.history, enrolled.clone())
+        .await?;
+    let CellSqlOutcome::Prepared(prepared) = sql
+        .stage(
+            fixture.cell_options(&enrolled).await?,
+            authority,
+            cell_attempt(202)?,
+            true,
+            |tx| {
+                tx.execute("UPDATE value SET n=n+1", [])?;
+                Ok(vec![])
+            },
+        )
+        .await?
+    else {
+        anyhow::bail!("expected a prepared mutation");
+    };
+    sql.mark_submitted(enrolled.clone(), prepared.proposal())
+        .await?;
+    let mutation = accepted_sql(runtime, &prepared).await?;
+    controller::applied(&fixture, route.history, mutation.position.index).await?;
+    sql.finish(runtime.execution_authority(route.history, enrolled).await?)
+        .await?;
+    let status = runtime.status(route.history).await?;
+    assert_eq!(status.applied, mutation.position);
+    assert_ne!(status.durable, Some(status.applied));
+    let seeded = capture(&fixture, route.history, &pool).await?;
+    assert_eq!(seeded.marker().position(), mutation.position);
+    assert_eq!(
+        runtime.status(route.history).await?.durable,
+        Some(mutation.position)
+    );
+    drop(seeded);
 
     // A fresh ReadIndex also works without a cell; seeding cannot be implemented
     // by choosing an arbitrary enrolled cell or replaying its cached observation.

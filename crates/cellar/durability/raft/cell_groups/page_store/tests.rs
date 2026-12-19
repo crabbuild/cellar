@@ -251,9 +251,16 @@ fn owed_packs_crowd_their_store_until_they_settle() {
     assert!(!barrier.crowded());
     assert!(!store.barrier().unwrap().crowded());
 
+    // A new queue counts only packs registered after the preceding drain.
+    fill(&mut store, 52..53);
+    let next = store.barrier().unwrap();
+    assert!(!next.settled());
+    assert!(!next.crowded());
+    next.settle().unwrap();
+
     // A full store that owes nothing has no pack for a settle to release.
     store.defer_barriers(false);
-    fill(&mut store, 52..64);
+    fill(&mut store, 53..64);
     assert_eq!(store.usage().pages, 64);
     assert!(!store.barrier().unwrap().crowded());
 }
