@@ -62,23 +62,21 @@ impl StepOutput {
         self.effects.push(EffectJob::Spawn(Box::pin(future)));
     }
 
-    /// Production behavior is identical to `spawn_scoped`: the work runs to
-    /// completion on the host runtime and the core polls only a join handle.
-    ///
-    /// This method exists because deterministic worlds drop queued futures and
-    /// name these tasks by their `actor.rs` spawn site. Starting the work at the
-    /// call keeps seeded stop, restore, and durability regressions on their
-    /// existing schedules.
-    ///
-    /// `#[track_caller]` is load-bearing: the simulated spawn records the caller
-    /// location as the task's spawn site.
+    /// Seeded simulations can discard the queue before polling it. Start
+    /// these tasks at the original caller there to preserve their schedules.
+    /// Production uses one fallible dispatch and the drain's cancellation-aware
+    /// join. A second task waiting on the first can panic during domain close.
     #[track_caller]
     pub(crate) fn spawn_detached(
         &mut self,
         future: impl Future<Output = CompletedEffect> + Send + 'static,
     ) {
-        let task = crate::asyncrt::spawn(future);
-        self.spawn_scoped(async move { task.await.expect("actor effect task panicked") });
+        #[cfg(cellar_internal_tests)]
+        let future = {
+            let task = crate::asyncrt::spawn(future);
+            async move { task.await.expect("actor effect task panicked") }
+        };
+        self.spawn_scoped(future);
     }
 
     pub(crate) fn lease(&mut self, request: LeaseRequest, ownership: &Ownership) {
