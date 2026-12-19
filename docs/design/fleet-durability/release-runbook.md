@@ -103,6 +103,15 @@ result requires readback. Compare `wait_overrun_ms` and
 conclusions about store latency or scheduling. Never widen the lease to
 turn a failed trial into a pass.
 
+For repeated ambiguous writes, enable `store=debug` in the log filter.
+Compare the `generation`, `expires_ms` and `log_state` on each found
+`node_lease_read` with the attempt's `authority_expires_ms`,
+`candidate_expires_ms` and `stamped_log_state`. An expiry match helps
+identify a candidate. It cannot prove the order of writes or authorize
+continued service. After adopting a new guard, the owner must fence on
+an unexpected second candidate from the old guard. Preserve the store
+request history for investigation.
+
 The usual renewal starts one third of a TTL after the sample that set
 the expiry. The scheduler subtracts the time already consumed by the
 previous acquisition or renewal, including any readback. A proof that

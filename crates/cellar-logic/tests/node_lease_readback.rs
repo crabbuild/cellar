@@ -797,3 +797,65 @@ fn failed_readback_at_either_deadline_fences_without_another_attempt() {
         )));
     }
 }
+
+#[test]
+fn observing_two_winners_of_one_lease_guard_fences_the_node() {
+    use cellar_logic::CasGuard;
+    let (mut state, _, prior) = held_lease();
+    let mut candidates = Vec::new();
+    for (i, now) in [10_170, 10_480, 10_790, 10_810].into_iter().enumerate() {
+        let effects = on_event(
+            &mut state,
+            Event::NudgeNodeLease {
+                now_ms: now,
+                now_mono_ms: now,
+            },
+        );
+        let (op, mut candidate) = write(&effects);
+        let guard = effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::CasNodeLease {
+                    guard: CasGuard::Match(tag),
+                    ..
+                } => Some(tag.as_str()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(guard, if i < 3 { "prior" } else { "winner-0" });
+        candidate.etag = format!("winner-{i}");
+        candidate.log_state = Some(LogState::Open);
+        candidates.push(candidate);
+        let completed = if i < 2 { now + 250 } else { now + 1 };
+        let effects = on_event(
+            &mut state,
+            Event::NodeLeaseCasCompleted {
+                op,
+                now_ms: completed,
+                now_mono_ms: completed,
+                result: if i < 2 {
+                    Err(Failure::Ambiguous)
+                } else {
+                    Ok(LeaseCasOutcome::Rejected)
+                },
+                stamped_log_state: Some(LogState::Open),
+            },
+        );
+        let record = match i {
+            0 | 1 => prior.clone(),
+            _ => candidates[i - 2].clone(),
+        };
+        let effects = observed(
+            &mut state,
+            read_op(&effects),
+            record,
+            completed + 1,
+            completed + 1,
+        );
+        if i < 3 {
+            assert!(state.node_authoritative());
+        } else {
+            assert_fenced(&state, &effects, HaltReason::NodeLeaseMismatch);
+        }
+    }
+}
