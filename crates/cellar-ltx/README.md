@@ -223,8 +223,10 @@ pending L0 rows by exact transaction range before epoch clipping.
 The host builds `PageSource::from_plan` directly. Its sparse index stores one
 object number, offset and frame size per page and shares the plan metadata.
 The VFS tracks hydration in 64-page bitsets, excluding the lock page and
-writes beyond the cut from progress. Callers needing individual locators
-can still use `build_page_map`.
+writes beyond the cut from progress. Unregistering it never waits for a
+running hydration step. The hydrator and every open file share ownership of
+the VFS state, and the step stops before its next fetch. Callers needing
+individual locators can still use `build_page_map`.
 
 The fleet host uses `Db::capture` for proof-bound work and schedules
 `Db::checkpoint_if_due` separately, visiting one resident every 10 ms with one

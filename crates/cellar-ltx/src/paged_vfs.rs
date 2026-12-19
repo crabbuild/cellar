@@ -32,9 +32,11 @@
 //!   can mark the cell's hydration set for bytes the cell never received.
 //! - The fault runs on the calling thread and touches no runtime; a failure
 //!   surfaces to SQLite as `SQLITE_IOERR_READ` on that read.
-//! - Unregistering frees the registration; open files keep their own
-//!   references to the reader and the hydration set, and SQLite opens
-//!   nothing new through an unregistered VFS.
+//! - A registration lives as long as anything can reach it. Its name, each
+//!   file open through it and each hydrator hold a share, and the last share
+//!   frees it. Unregistering gives up the name's share without waiting for
+//!   the others: SQLite opens nothing new through the VFS, and a hydration
+//!   step that is still running stops before its next fetch.
 //!
 //! The extent working-image adapter shares these base-VFS forwarding and file
 //! lifetime rules. It uses one bounded slot per 4 MiB extent, no per-page
@@ -46,11 +48,11 @@ use crate::extent::working::{MainFile, MainWorkspace};
 use crate::ltx::lock_pgno;
 use crate::paged::PageSource;
 use rusqlite::ffi;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{c_void, CStr, CString};
 use std::os::raw::{c_char, c_int};
 use std::path::Path;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Allocate one bit per page in populated 64-page ranges. A sparse cut
@@ -156,21 +158,37 @@ impl Backing {
     }
 }
 
+/// A VFS on SQLite's list, or about to be put there.
+struct VfsPtr(*mut ffi::sqlite3_vfs);
+
+// SAFETY: SQLite hands a listed VFS to whichever thread opens a database, so
+// its methods already serve every thread. Once listed, only SQLite writes to
+// the struct, and only its list link, under SQLite's own mutex.
+unsafe impl Send for VfsPtr {}
+
+// SAFETY: as for `Send`. Threads sharing the pointer read only fields that
+// are fixed before the listing.
+unsafe impl Sync for VfsPtr {}
+
 /// Per-registration state, hung off the VFS `pAppData`.
+///
+/// SQLite keeps bare pointers to the VFS, and so to this state, until the last
+/// file opened through it closes: the pager's close deletes the WAL through
+/// `xDelete`, which reads `pAppData`. So everything that can still reach the
+/// two holds a share of them: the name, in [`REGISTRATIONS`]; each open file,
+/// in its [`FileState`]; and each [`Hydrator`]. The last share frees both.
 struct VfsAppData {
-    base: *mut ffi::sqlite3_vfs,
+    /// The VFS whose `pAppData` this is.
+    vfs: VfsPtr,
+    base: VfsPtr,
     /// The cell's database, as the base VFS spells it: the one file the
     /// registration serves.
     path: CString,
     wal_path: CString,
     backing: Backing,
-    /// Files open through this registration. Unregistering with files still
-    /// open used to free the VFS under them: the pager's close deletes the
-    /// WAL through `xDelete`, which reads `pAppData` of the freed struct.
-    /// The registration is freed by whichever comes last, the unregister or
-    /// the final close.
-    open_files: std::sync::atomic::AtomicUsize,
-    retired: std::sync::atomic::AtomicBool,
+    /// Set once the name is unregistered, which is when the cell has closed.
+    /// The state itself stays valid for every remaining share.
+    retired: AtomicBool,
     /// Pages whose newest bytes the local main-db file already holds, shared
     /// by every connection opened through this registration. Per-connection
     /// sets would let a later connection re-fault the older cut page over a
@@ -178,6 +196,18 @@ struct VfsAppData {
     /// One registration serves one database, so registration scope is
     /// database scope.
     hydrated: Arc<Mutex<Hydrated>>,
+}
+
+impl Drop for VfsAppData {
+    fn drop(&mut self) {
+        // SAFETY: `register` leaked both allocations to this state. No share
+        // is left, so SQLite no longer lists the VFS and no open file can
+        // call through it.
+        unsafe {
+            drop(CString::from_raw((*self.vfs.0).zName.cast_mut()));
+            drop(Box::from_raw(self.vfs.0));
+        }
+    }
 }
 
 /// Our `sqlite3_file` subclass: SQLite reads `methods` (first field); the rest is
@@ -190,8 +220,8 @@ struct PagedFile {
 }
 
 struct FileState {
-    /// The registration, for the open-file count (see [`VfsAppData::open_files`]).
-    vfs: *mut ffi::sqlite3_vfs,
+    /// The file's share of the registration it was opened through.
+    _registration: Arc<VfsAppData>,
     /// `Some` only for the main db; other files (WAL, journal) forward untouched.
     backing: Option<Backing>,
     wal: Option<Arc<MainWorkspace>>,
@@ -201,7 +231,7 @@ struct FileState {
 }
 
 unsafe fn base_vfs(vfs: *mut ffi::sqlite3_vfs) -> *mut ffi::sqlite3_vfs {
-    (*((*vfs).pAppData as *mut VfsAppData)).base
+    (*((*vfs).pAppData as *mut VfsAppData)).base.0
 }
 
 unsafe fn base_methods(file: *mut ffi::sqlite3_file) -> *const ffi::sqlite3_io_methods {
@@ -435,23 +465,10 @@ unsafe extern "C" fn x_close(file: *mut ffi::sqlite3_file) -> c_int {
         None => ffi::SQLITE_OK,
     };
     ffi::sqlite3_free((*paged).base as *mut c_void);
-    let state = Box::from_raw((*paged).state);
-    let vfs = state.vfs;
-    drop(state);
-    let app = &*((*vfs).pAppData as *mut VfsAppData);
-    let last = app.open_files.fetch_sub(1, Ordering::AcqRel) == 1;
-    if last && app.retired.load(Ordering::Acquire) {
-        free_vfs(vfs);
-    }
+    // This can be the share that frees the VFS. A pager is done with it before
+    // it closes its database file.
+    drop(Box::from_raw((*paged).state));
     rc
-}
-
-/// Frees a registration's allocations: after its unregister, once no file
-/// is open through it.
-unsafe fn free_vfs(vfs: *mut ffi::sqlite3_vfs) {
-    drop(Box::from_raw((*vfs).pAppData as *mut VfsAppData));
-    drop(CString::from_raw((*vfs).zName as *mut c_char));
-    drop(Box::from_raw(vfs));
 }
 
 /// Forward an io-method to the base file verbatim.
@@ -593,8 +610,13 @@ unsafe extern "C" fn x_open(
     flags: c_int,
     out_flags: *mut c_int,
 ) -> c_int {
-    let app = &*((*vfs).pAppData as *mut VfsAppData);
-    let base = app.base;
+    let app = (*vfs).pAppData.cast_const().cast::<VfsAppData>();
+    // SAFETY: `pAppData` points into the `Arc` that `register` built. Whoever
+    // opens by name has to keep that alive until this takes the file's share,
+    // as `Hydrator::open` does with its own.
+    Arc::increment_strong_count(app);
+    let app = Arc::from_raw(app);
+    let base = app.base.0;
     // A separate base file, sized as the base VFS expects.
     let base_file = ffi::sqlite3_malloc((*base).szOsFile) as *mut ffi::sqlite3_file;
     if base_file.is_null() {
@@ -632,13 +654,12 @@ unsafe extern "C" fn x_open(
         .and_then(Backing::pages)
         .map_or(0, |reader| reader.page_size());
     let state = Box::into_raw(Box::new(FileState {
-        vfs,
+        _registration: app.clone(),
         backing,
         wal,
         hydrated: app.hydrated.clone(),
         page_size,
     }));
-    app.open_files.fetch_add(1, Ordering::AcqRel);
 
     let paged = file as *mut PagedFile;
     (*paged).methods = &PAGED_IO_METHODS;
@@ -711,9 +732,20 @@ pub fn next_registration_name() -> String {
     )
 }
 
+/// The registered names, each with its share of the registration. Lookups come
+/// here because `sqlite3_vfs_find` returns a bare pointer, which an unregister
+/// on another thread can free before the caller reads through it.
+static REGISTRATIONS: Mutex<BTreeMap<String, Arc<VfsAppData>>> = Mutex::new(BTreeMap::new());
+
+/// A share of the registration named `name`, or `None` for an unknown name.
+fn registration(name: &str) -> Option<Arc<VfsAppData>> {
+    REGISTRATIONS.lock().unwrap().get(name).cloned()
+}
+
 /// Registers a paged VFS named `name` that faults the main db's pages in from
 /// `reader`. cellar opens the cell's database through this VFS name. Call
-/// [`unregister_paged_vfs`] when the cell closes.
+/// [`unregister_paged_vfs`] when the cell closes. A name already in use is an
+/// error.
 ///
 /// `base` names the VFS the paged one wraps; `None` is SQLite's default.
 /// cellar passes its own named VFS when it runs one, so the local file's I/O
@@ -779,7 +811,10 @@ fn register(name: &str, base: Option<&str>, path: &Path, backing: Backing) -> cr
         .map(CString::new)
         .transpose()
         .map_err(|_| crate::error::Error::LTXCorrupted)?;
-    unsafe {
+    // SAFETY: a base VFS stays listed for the life of the process, so its
+    // fields stay readable. The new VFS is reachable only from here until it
+    // is listed below.
+    let app = unsafe {
         let base =
             ffi::sqlite3_vfs_find(base_name.as_ref().map_or(std::ptr::null(), |n| n.as_ptr()));
         if base.is_null() {
@@ -791,25 +826,13 @@ fn register(name: &str, base: Option<&str>, path: &Path, backing: Backing) -> cr
         let mut wal_name = path.as_bytes().to_vec();
         wal_name.extend_from_slice(b"-wal");
         let wal_path = CString::new(wal_name).map_err(|_| crate::Error::LTXCorrupted)?;
-        let app = Box::into_raw(Box::new(VfsAppData {
-            base,
-            path,
-            wal_path,
-            hydrated: Arc::new(Mutex::new(Hydrated {
-                commit: backing.pages().map_or(0, |reader| reader.commit()),
-                ..Hydrated::default()
-            })),
-            backing,
-            open_files: std::sync::atomic::AtomicUsize::new(0),
-            retired: std::sync::atomic::AtomicBool::new(false),
-        }));
         let vfs = Box::into_raw(Box::new(ffi::sqlite3_vfs {
             iVersion: 2,
             szOsFile: std::mem::size_of::<PagedFile>() as c_int,
             mxPathname: (*base).mxPathname,
             pNext: std::ptr::null_mut(),
             zName: cname.into_raw(),
-            pAppData: app as *mut c_void,
+            pAppData: std::ptr::null_mut(),
             xOpen: Some(x_open),
             xDelete: Some(x_delete),
             xAccess: Some(x_access),
@@ -827,16 +850,38 @@ fn register(name: &str, base: Option<&str>, path: &Path, backing: Backing) -> cr
             xGetSystemCall: None,
             xNextSystemCall: None,
         }));
-        let rc = ffi::sqlite3_vfs_register(vfs, 0);
-        if rc != ffi::SQLITE_OK {
-            // Registration failed before any caller could open a file. These
-            // exclusively owned allocations have no SQLite borrowers.
-            free_vfs(vfs);
-            return Err(crate::error::Error::Other(
-                format!("register vfs {name}: {rc}").into(),
-            ));
-        }
+        let app = Arc::new(VfsAppData {
+            vfs: VfsPtr(vfs),
+            base: VfsPtr(base),
+            path,
+            wal_path,
+            hydrated: Arc::new(Mutex::new(Hydrated {
+                commit: backing.pages().map_or(0, |reader| reader.commit()),
+                ..Hydrated::default()
+            })),
+            backing,
+            retired: AtomicBool::new(false),
+        });
+        (*vfs).pAppData = Arc::as_ptr(&app).cast_mut().cast();
+        app
+    };
+    // Held across both lists, so that a name is on both or on neither.
+    let mut registrations = REGISTRATIONS.lock().unwrap();
+    if registrations.contains_key(name) {
+        // Replacing the entry would free a VFS that SQLite still lists.
+        return Err(crate::error::Error::Other(
+            format!("register vfs {name}: name in use").into(),
+        ));
     }
+    // SAFETY: the entry below keeps the VFS allocated until
+    // `unregister_paged_vfs` takes it off SQLite's list.
+    let rc = unsafe { ffi::sqlite3_vfs_register(app.vfs.0, 0) };
+    if rc != ffi::SQLITE_OK {
+        return Err(crate::error::Error::Other(
+            format!("register vfs {name}: {rc}").into(),
+        ));
+    }
+    registrations.insert(name.to_string(), app);
     Ok(())
 }
 
@@ -857,25 +902,28 @@ impl Hydration {
     }
 }
 
-/// The registration's hydration count, or `None` for an unknown name.
-pub fn hydration(name: &str) -> Option<Hydration> {
-    let cname = CString::new(name).ok()?;
-    unsafe {
-        let vfs = ffi::sqlite3_vfs_find(cname.as_ptr());
-        if vfs.is_null() {
+impl VfsAppData {
+    /// The hydration count, or `None` once the name is unregistered or when
+    /// the VFS faults no pages in.
+    fn hydration(&self) -> Option<Hydration> {
+        if self.retired.load(Ordering::Acquire) {
             return None;
         }
-        let app = &*((*vfs).pAppData as *mut VfsAppData);
-        let reader = app.backing.pages()?;
+        let reader = self.backing.pages()?;
         let commit = reader.commit();
         let lock = lock_pgno(reader.page_size());
-        let hydrated = app.hydrated.lock().unwrap();
+        let hydrated = self.hydrated.lock().unwrap();
         Some(Hydration {
             hydrated: hydrated.count - u32::from(lock <= commit && hydrated.contains(&lock)),
             total: commit - u32::from(lock <= commit),
             faults: reader.faults(),
         })
     }
+}
+
+/// The registration's hydration count, or `None` for an unknown name.
+pub fn hydration(name: &str) -> Option<Hydration> {
+    registration(name)?.hydration()
 }
 
 /// Faults the rest of the cut in, a run at a time, through the VFS's own
@@ -885,12 +933,21 @@ pub fn hydration(name: &str) -> Option<Hydration> {
 /// hydrated cell reads only its local file, and its faults are inert.
 pub struct Hydrator {
     conn: rusqlite::Connection,
-    name: String,
+    /// The hydrator's share of the registration. A close unregisters the name
+    /// without waiting for a running step, so a step never looks it up again.
+    registration: Arc<VfsAppData>,
     cursor: u32,
+}
+
+fn vfs_is_gone() -> crate::error::Error {
+    crate::error::Error::Other("hydrator: vfs is gone".into())
 }
 
 impl Hydrator {
     pub fn open(name: &str, path: &Path) -> crate::error::Result<Self> {
+        // Taken before the open: SQLite resolves the name to a bare pointer,
+        // and a close can come before the open file has a share of its own.
+        let registration = registration(name).ok_or_else(vfs_is_gone)?;
         let conn = rusqlite::Connection::open_with_flags_and_vfs(
             path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -899,31 +956,24 @@ impl Hydrator {
         .map_err(|error| crate::error::Error::Other(format!("hydrator open: {error}").into()))?;
         Ok(Self {
             conn,
-            name: name.to_string(),
+            registration,
             cursor: 1,
         })
     }
 
     /// Faults in the next hole and the holes after it until at least `pages`
     /// pages arrived (a fault brings a run, so one read can bring many) or
-    /// the cut is complete; returns the count afterwards.
+    /// the cut is complete; returns the count afterwards. Once the name is
+    /// unregistered it fetches nothing more and returns an error.
     pub fn step(&mut self, pages: u32) -> crate::error::Result<Hydration> {
-        let cname =
-            CString::new(self.name.as_str()).map_err(|_| crate::error::Error::LTXCorrupted)?;
-        let (page_size, commit, lock) = unsafe {
-            let vfs = ffi::sqlite3_vfs_find(cname.as_ptr());
-            if vfs.is_null() {
-                return Err(crate::error::Error::Other("hydrator: vfs is gone".into()));
-            }
-            let app = &*((*vfs).pAppData as *mut VfsAppData);
-            let reader = app
-                .backing
-                .pages()
-                .ok_or_else(|| crate::Error::Other("not a paged restore".into()))?;
-            let page_size = reader.page_size();
-            let commit = reader.commit();
-            (page_size, commit, lock_pgno(page_size))
-        };
+        let reader = self
+            .registration
+            .backing
+            .pages()
+            .ok_or_else(|| crate::Error::Other("not a paged restore".into()))?;
+        let page_size = reader.page_size();
+        let commit = reader.commit();
+        let lock = lock_pgno(page_size);
         let mut file: *mut ffi::sqlite3_file = std::ptr::null_mut();
         // SAFETY: `conn` is open, and FILE_POINTER hands out its main file.
         let rc = unsafe {
@@ -938,23 +988,20 @@ impl Hydrator {
             return Err(crate::error::Error::Other("hydrator: no main file".into()));
         }
         let mut page = vec![0u8; page_size as usize];
-        let gone = || crate::error::Error::Other("hydrator: vfs is gone".into());
-        let start = hydration(&self.name).ok_or_else(gone)?.hydrated;
+        let progress = || self.registration.hydration().ok_or_else(vfs_is_gone);
+        let start = progress()?.hydrated;
         // The shared bitset maintains its count as pages land. Neither a
         // mark lookup nor a progress check needs to walk the whole cut.
         while self.cursor <= commit {
             let pgno = self.cursor;
             self.cursor += 1;
-            if pgno == lock {
+            if pgno == lock || self.registration.hydrated.lock().unwrap().contains(&pgno) {
                 continue;
             }
-            let held = unsafe {
-                let app = &*((*ffi::sqlite3_vfs_find(cname.as_ptr())).pAppData as *mut VfsAppData);
-                let hydrated = app.hydrated.lock().unwrap();
-                hydrated.contains(&pgno)
-            };
-            if held {
-                continue;
+            // A close can land anywhere in the step, and a closed cell needs
+            // nothing more from the bucket.
+            if self.registration.retired.load(Ordering::Acquire) {
+                return Err(vfs_is_gone());
             }
             // SAFETY: `file` is the live main file and `page` holds a page.
             let rc = unsafe {
@@ -971,33 +1018,27 @@ impl Hydrator {
                     format!("hydrate page {pgno}: sqlite rc {rc}").into(),
                 ));
             }
-            if hydration(&self.name)
-                .ok_or_else(gone)?
-                .hydrated
-                .saturating_sub(start)
-                >= pages
-            {
+            if progress()?.hydrated.saturating_sub(start) >= pages {
                 break;
             }
         }
-        hydration(&self.name).ok_or_else(gone)
+        progress()
     }
 }
 
-/// Unregisters and frees a paged VFS registered by [`register_paged_vfs`].
+/// Unregisters a paged VFS registered by [`register_paged_vfs`]. It never waits:
+/// files still open through the VFS and a hydration step still running keep it
+/// allocated, and the last of them frees it. A connection that another thread
+/// is still opening by name does not yet, so let that open return first.
 pub fn unregister_paged_vfs(name: &str) -> crate::error::Result<()> {
-    let cname = CString::new(name).map_err(|_| crate::error::Error::LTXCorrupted)?;
-    unsafe {
-        let vfs = ffi::sqlite3_vfs_find(cname.as_ptr());
-        if vfs.is_null() {
-            return Ok(());
-        }
-        ffi::sqlite3_vfs_unregister(vfs);
-        let app = &*((*vfs).pAppData as *mut VfsAppData);
-        app.retired.store(true, Ordering::Release);
-        if app.open_files.load(Ordering::Acquire) == 0 {
-            free_vfs(vfs);
-        }
-    }
+    let mut registrations = REGISTRATIONS.lock().unwrap();
+    let Some(app) = registrations.remove(name) else {
+        return Ok(());
+    };
+    app.retired.store(true, Ordering::Release);
+    // SAFETY: `register` listed this VFS, and `app` keeps it allocated.
+    unsafe { ffi::sqlite3_vfs_unregister(app.vfs.0) };
+    // The last share frees the reader too, which is not work for this lock.
+    drop(registrations);
     Ok(())
 }

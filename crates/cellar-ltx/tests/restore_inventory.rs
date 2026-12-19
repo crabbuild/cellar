@@ -26,7 +26,10 @@ use object_store::{
 use std::{
     future::Future,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc, Mutex,
+    },
 };
 use tokio::sync::Semaphore;
 
@@ -313,4 +316,138 @@ fn hydration_marks_survive_reopen_and_clear_across_word_boundaries() {
     }
     drop(conn);
     paged_vfs::unregister_paged_vfs(&name).unwrap();
+}
+
+/// Serves one page per fetch, and closes the cell at the point a test arms. That
+/// pins an interleaving which a live close reaches only by chance.
+#[derive(Default)]
+struct ClosingPages {
+    close_in_open: Mutex<Option<String>>,
+    close_after_fetch: Mutex<Option<String>>,
+    fetched: AtomicU32,
+}
+
+/// Unregisters an armed name from another thread, as a cell's close does, and
+/// returns once the name is gone.
+fn close(armed: &Mutex<Option<String>>) {
+    let Some(name) = armed.lock().unwrap().take() else {
+        return;
+    };
+    std::thread::spawn(move || paged_vfs::unregister_paged_vfs(&name).unwrap())
+        .join()
+        .unwrap();
+}
+
+impl paged_vfs::PageReader for ClosingPages {
+    /// The VFS asks for this while SQLite opens the cell's file.
+    fn page_size(&self) -> u32 {
+        close(&self.close_in_open);
+        4096
+    }
+
+    fn commit(&self) -> u32 {
+        130
+    }
+
+    fn read_run(&self, pgno: u32) -> cellar_ltx::Result<Vec<(u32, Vec<u8>)>> {
+        self.fetched.fetch_add(1, Ordering::SeqCst);
+        Ok(vec![(pgno, vec![0; 4096])])
+    }
+
+    /// A step asks for this between two pages, as it counts its progress.
+    fn faults(&self) -> u64 {
+        let fetched = self.fetched.load(Ordering::SeqCst);
+        if fetched > 0 {
+            close(&self.close_after_fetch);
+        }
+        u64::from(fetched)
+    }
+}
+
+#[test]
+fn a_close_between_two_pages_stops_the_running_hydration_step() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let name = paged_vfs::next_registration_name();
+    let reader = Arc::new(ClosingPages::default());
+    paged_vfs::register_paged_vfs(&name, None, file.path(), reader.clone()).unwrap();
+    let mut hydrator = paged_vfs::Hydrator::open(&name, file.path()).unwrap();
+    // SQLite reads the file header as it opens, which faults page 1 in.
+    assert_eq!(reader.fetched.swap(0, Ordering::SeqCst), 1);
+    *reader.close_after_fetch.lock().unwrap() = Some(name.clone());
+
+    let stopped = hydrator.step(130).unwrap_err();
+    assert_eq!(stopped.to_string(), "hydrator: vfs is gone");
+    assert!(
+        paged_vfs::hydration(&name).is_none(),
+        "the close must land inside the step"
+    );
+    assert!(hydrator.step(130).is_err());
+    assert_eq!(
+        reader.fetched.load(Ordering::SeqCst),
+        1,
+        "a closed cell must not fetch another page"
+    );
+    assert!(
+        Arc::strong_count(&reader) > 1,
+        "the hydrator must keep the registration it reads"
+    );
+    drop(hydrator);
+    assert_eq!(
+        Arc::strong_count(&reader),
+        1,
+        "the last holder must free the registration"
+    );
+}
+
+#[test]
+fn a_close_while_the_hydrator_opens_frees_the_registration_once() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let name = paged_vfs::next_registration_name();
+    let reader = Arc::new(ClosingPages::default());
+    paged_vfs::register_paged_vfs(&name, None, file.path(), reader.clone()).unwrap();
+    *reader.close_in_open.lock().unwrap() = Some(name.clone());
+
+    let mut hydrator = paged_vfs::Hydrator::open(&name, file.path()).unwrap();
+    assert!(
+        paged_vfs::hydration(&name).is_none(),
+        "the close must land inside the open"
+    );
+    let opened = reader.fetched.load(Ordering::SeqCst);
+    assert!(hydrator.step(130).is_err());
+    assert_eq!(
+        reader.fetched.load(Ordering::SeqCst),
+        opened,
+        "a closed cell must not fetch another page"
+    );
+    assert!(
+        Arc::strong_count(&reader) > 1,
+        "the hydrator must keep the registration it opened"
+    );
+    drop(hydrator);
+    assert_eq!(
+        Arc::strong_count(&reader),
+        1,
+        "the last holder must free the registration"
+    );
+}
+
+#[test]
+fn a_name_in_use_is_not_registered_again() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let name = paged_vfs::next_registration_name();
+    paged_vfs::register_paged_vfs(&name, None, file.path(), Arc::new(ZeroPages)).unwrap();
+    let refused = Arc::new(ClosingPages::default());
+    paged_vfs::register_paged_vfs(&name, None, file.path(), refused.clone()).unwrap_err();
+    assert_eq!(
+        Arc::strong_count(&refused),
+        1,
+        "a refused registration must free its state"
+    );
+    let mut hydrator = paged_vfs::Hydrator::open(&name, file.path()).unwrap();
+    assert!(
+        hydrator.step(130).unwrap().complete(),
+        "the first registration must keep serving its file"
+    );
+    paged_vfs::unregister_paged_vfs(&name).unwrap();
+    assert!(paged_vfs::Hydrator::open(&name, file.path()).is_err());
 }
