@@ -37,7 +37,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Notify};
 
 const COMPLETION_SLOTS: usize = 8;
 const SNAPSHOT_HINT_SLOTS: usize = 256;
@@ -196,7 +196,7 @@ struct Handle {
     log: ReplicaLog,
     domain: crate::asyncrt::DomainToken,
     options: RaftRuntimeOptions,
-    requests: Vec<mailbox::Sender<Request>>,
+    requests: mailbox::Sender<Request>,
     budget: Arc<Budget>,
     completions: Arc<Budget>,
     snapshot_hints: Arc<Budget>,
@@ -204,7 +204,7 @@ struct Handle {
     transport_claimed: AtomicBool,
     closing: Arc<AtomicBool>,
     terminal: Arc<Terminal>,
-    stop: Arc<tokio::sync::Semaphore>,
+    stop: Arc<Notify>,
     /// Leader-local settle estimates for deadline-aware write admission.
     settles: Arc<settle::Estimates>,
 }
@@ -408,19 +408,12 @@ impl CellGroupRuntime {
         log.cell_groups()?;
         let lease = log.claim_runtime()?;
         let domain = log.domain();
-        let lanes = options.consensus_lanes;
-        let capacity = options.max_requests + COMPLETION_SLOTS + SNAPSHOT_HINT_SLOTS;
-        let mut senders = Vec::with_capacity(lanes);
-        let mut receivers = Vec::with_capacity(lanes);
-        for _ in 0..lanes {
-            let (sender, requests) = mailbox::channel(capacity);
-            senders.push(sender);
-            receivers.push(requests);
-        }
+        let (sender, requests) =
+            mailbox::channel(options.max_requests + COMPLETION_SLOTS + SNAPSHOT_HINT_SLOTS);
         let (events, receiver) = mpsc::channel(options.max_events);
         let closing = Arc::new(AtomicBool::new(false));
         let terminal = Arc::new(Terminal::new());
-        let stop = Arc::new(tokio::sync::Semaphore::new(0));
+        let stop = Arc::new(Notify::new());
         let (ready, wait) = oneshot::channel();
         let handle = Self {
             inner: Arc::new(Handle {
@@ -431,7 +424,7 @@ impl CellGroupRuntime {
                 snapshot_hints: Budget::new(SNAPSHOT_HINT_SLOTS * 4096, SNAPSHOT_HINT_SLOTS),
                 read_pins: Budget::new(options.max_read_pin_bytes, options.max_pending_reads),
                 options: options.clone(),
-                requests: senders,
+                requests: sender,
                 transport_claimed: AtomicBool::new(false),
                 closing: closing.clone(),
                 terminal: terminal.clone(),
@@ -451,51 +444,22 @@ impl CellGroupRuntime {
                     }
                 }
                 let _closed = Closed(closing.clone(), terminal.clone());
-                let mut lanes = Vec::with_capacity(receivers.len());
-                for requests in receivers {
-                    lanes.push((
-                        worker::Worker::new(
-                            log.clone(),
-                            options.clone(),
-                            worker_domain.clone(),
-                            events.clone(),
-                        ),
-                        requests,
-                    ));
-                }
+                let mut worker = worker::Worker::new(log, options, worker_domain, events);
                 if ready.send(()).is_err() {
                     lease.release();
                     return;
                 }
-                let outcomes = futures_util::future::join_all(lanes.into_iter().map(
-                    |(mut worker, requests)| {
-                        let closing = closing.clone();
-                        let stop = stop.clone();
-                        async move {
-                            let result = worker.run(requests, &closing, &stop).await;
-                            if let Err(error) = &result {
-                                tracing::error!(%error, "cell group consensus worker failed");
-                            }
-                            closing.store(true, Ordering::Release);
-                            let fence = worker.finish().await;
-                            if let Err(error) = &fence {
-                                tracing::error!(
-                                    %error,
-                                    "cell group consensus shutdown fence failed"
-                                );
-                            }
-                            result.and(fence)
-                        }
-                    },
-                ))
-                .await;
-                let mut result: Result<(), RuntimeError> = Ok(());
-                for outcome in outcomes {
-                    if let Err(error) = outcome {
-                        result = Err(error);
-                        break;
-                    }
+                let result = worker.run(requests, &closing, &stop).await;
+                if let Err(error) = &result {
+                    tracing::error!(%error, "cell group consensus worker failed");
                 }
+                closing.store(true, Ordering::Release);
+                let fence = worker.finish().await;
+                if let Err(error) = &fence {
+                    tracing::error!(%error, "cell group consensus shutdown fence failed");
+                }
+                let result = result.and(fence);
+                drop(worker);
                 if result.is_ok() {
                     lease.release();
                 }
@@ -520,18 +484,6 @@ impl CellGroupRuntime {
         group: Option<GroupHistory>,
         command: Command,
         bytes: usize,
-    ) -> Result<Response, RuntimeError> {
-        self.call_on(group, command, bytes, None).await
-    }
-
-    /// Send one request to `lane`, or to the lane that owns `group` when
-    /// `lane` is `None`.
-    async fn call_on(
-        &self,
-        group: Option<GroupHistory>,
-        command: Command,
-        bytes: usize,
-        lane: Option<usize>,
     ) -> Result<Response, RuntimeError> {
         self.admit()?;
         let completion = matches!(
@@ -579,8 +531,7 @@ impl CellGroupRuntime {
                 _ = self.inner.terminal.wait() => return Err(RuntimeError::Closed),
             }
         };
-        self.send_reserved(group, command, bytes, permit, lane)
-            .await
+        self.send_reserved(group, command, bytes, permit).await
     }
 
     async fn send_reserved(
@@ -589,12 +540,11 @@ impl CellGroupRuntime {
         command: Command,
         bytes: usize,
         permit: Permit,
-        lane: Option<usize>,
     ) -> Result<Response, RuntimeError> {
         self.admit()?;
         let (reply, wait) = oneshot::channel();
-        let lane = lane.unwrap_or_else(|| self.lane_index(group.as_ref()));
-        self.inner.requests[lane]
+        self.inner
+            .requests
             .try_send(Request {
                 group,
                 command,
@@ -616,27 +566,6 @@ impl CellGroupRuntime {
         let result = wait.await.map_err(|_| RuntimeError::Closed)?;
         self.admit()?;
         result
-    }
-
-    /// The consensus lane that owns a group: FNV-1a over the physical group
-    /// identity. Group-less control commands that target one lane pass it
-    /// explicitly instead.
-    fn lane_index(&self, group: Option<&GroupHistory>) -> usize {
-        let lanes = self.inner.requests.len();
-        if lanes <= 1 {
-            return 0;
-        }
-        let Some(history) = group else {
-            return 0;
-        };
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for bytes in [history.group.bytes(), history.incarnation.bytes()] {
-            for byte in bytes {
-                hash ^= u64::from(byte);
-                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-            }
-        }
-        (hash % lanes as u64) as usize
     }
 
     /// Revoke this group's authority without retiring its physical owners. This
@@ -705,7 +634,6 @@ impl CellGroupRuntime {
             Command::Attach(Box::new(owner)),
             bytes,
             admission,
-            None,
         )
         .await
         .map(|_| ())
@@ -1753,22 +1681,14 @@ impl CellGroupRuntime {
     }
 
     pub async fn tick(&self) -> Result<(), RuntimeError> {
-        // Every lane owns its groups' tick flags; broadcast the manual tick.
-        for lane in 0..self.inner.requests.len() {
-            self.call_on(None, Command::Tick, 4096, Some(lane))
-                .await
-                .map(|_| ())?;
-        }
-        Ok(())
+        self.call(None, Command::Tick, 4096).await.map(|_| ())
     }
 
     /// Close admission, join submitted persistence and release runtime ownership
     /// only after a final engine fence. Cancelling this waiter does not cancel closure.
     pub async fn close(&self) -> Result<(), RuntimeError> {
         self.inner.closing.store(true, Ordering::Release);
-        // One permit per lane; Semaphore permits are not lost when a lane is
-        // not currently waiting on the stop signal.
-        self.inner.stop.add_permits(self.inner.requests.len());
+        self.inner.stop.notify_one();
         self.wait_closed().await
     }
 

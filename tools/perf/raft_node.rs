@@ -302,13 +302,6 @@ async fn main() -> Result<()> {
         }
         Err(_) => None,
     };
-    let consensus_lanes: usize = std::env::var("RAFT_CONSENSUS_LANES")
-        .unwrap_or_else(|_| "1".into())
-        .parse()?;
-    ensure!(
-        (1..=16).contains(&consensus_lanes),
-        "invalid consensus lane configuration"
-    );
     let workload = match std::env::var("RAFT_WORKLOAD").as_deref() {
         Ok("reference") => true,
         Ok("counter") | Err(_) => false,
@@ -688,7 +681,6 @@ async fn main() -> Result<()> {
                 max_events: queue_items,
                 lease_reads,
                 root_seal_interval_ms,
-                consensus_lanes,
                 ..Default::default()
             },
             transport: TransportOptions {

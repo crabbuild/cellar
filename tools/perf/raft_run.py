@@ -308,7 +308,7 @@ def verify_image(image, docker, expected=None, *, binary_name='cellar-perf-raft'
 
 
 QUORUM_OPTION_DEFAULTS = {'lease_reads': False, 'group_commit_linger_us': 0, 'group_commit_min_writers': 3,
-                          'warm_readers': 0, 'root_seal_interval_ms': 0, 'consensus_lanes': 1}
+                          'warm_readers': 0, 'root_seal_interval_ms': 0}
 
 
 def quorum_options(args):
@@ -319,8 +319,7 @@ def quorum_options(args):
             and type(options['group_commit_min_writers']) is int and 2 <= options['group_commit_min_writers'] <= 32768
             and type(options['warm_readers']) is int and 0 <= options['warm_readers'] <= 1024
             and type(options['root_seal_interval_ms']) is int
-            and 0 <= options['root_seal_interval_ms'] <= 60000
-            and type(options['consensus_lanes']) is int and 1 <= options['consensus_lanes'] <= 16,
+            and 0 <= options['root_seal_interval_ms'] <= 60000,
             'invalid Quorum roadmap options')
     env = ['-e', 'RAFT_LEASE_READS=1'] if options['lease_reads'] else []
     if options['group_commit_linger_us']:
@@ -330,8 +329,6 @@ def quorum_options(args):
         env.extend(['-e', f"RAFT_WARM_READERS={options['warm_readers']}"])
     if options['root_seal_interval_ms']:
         env.extend(['-e', f"RAFT_ROOT_SEAL_INTERVAL_MS={options['root_seal_interval_ms']}"])
-    if options['consensus_lanes'] != 1:
-        env.extend(['-e', f"RAFT_CONSENSUS_LANES={options['consensus_lanes']}"])
     return options, env
 
 
@@ -597,8 +594,6 @@ def main():
                         help='node-wide read-only SQLite connections parked between same-root reads; 0 disables')
     parser.add_argument('--root-seal-interval-ms', type=int, default=0,
                         help='defer an idle applied-root seal until the oldest unsealed entry is this old; 0 keeps the immediate idle-tick seal')
-    parser.add_argument('--consensus-lanes', type=int, default=1,
-                        help='consensus worker lanes; groups hash across lanes, 1 keeps one worker')
     parser.add_argument('--seed-delay-ms', type=int, default=0)
     parser.add_argument('--isolated-storage', action='store_true', help='require three pre-mounted guest filesystems')
     parser.add_argument('--reuse-load-http', action='store_true',

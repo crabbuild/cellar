@@ -120,50 +120,25 @@ impl CellGroupRuntime {
     ) -> Result<LeadershipSample, RuntimeError> {
         let domain = self.inner.log.domain();
         let started_at_ms = domain.mono_ms().map_err(|_| RuntimeError::Closed)?;
-        // Each consensus lane scans its own disjoint group set; one node
-        // sample is the sum, and the roster bound still applies to the total.
-        let mut groups = 0usize;
-        let mut leaders = 0u32;
-        for lane in 0..self.inner.requests.len() {
-            let mut scan = Scan::new(started_at_ms, self.inner.options.max_groups);
-            let sampled = loop {
-                if domain.mono_ms().map_err(|_| RuntimeError::Closed)? >= deadline {
-                    return Err(RuntimeError::DeadlineExceeded);
-                }
-                let timer = domain
-                    .sleep_until(deadline)
-                    .map_err(|_| RuntimeError::Closed)?;
-                let response = crate::asyncrt::select! {
-                    _ = timer => return Err(RuntimeError::DeadlineExceeded),
-                    result = self.call_on(
-                        None,
-                        Command::LeadershipBatch(scan.after),
-                        4096,
-                        Some(lane),
-                    ) => result?,
-                };
-                let Response::LeadershipBatch(batch) = response else {
-                    return Err(RuntimeError::Protocol("leadership batch reply".into()));
-                };
-                if let Some(sample) = scan.accept(batch)? {
-                    break sample;
-                }
+        let mut scan = Scan::new(started_at_ms, self.inner.options.max_groups);
+        loop {
+            if domain.mono_ms().map_err(|_| RuntimeError::Closed)? >= deadline {
+                return Err(RuntimeError::DeadlineExceeded);
+            }
+            let timer = domain
+                .sleep_until(deadline)
+                .map_err(|_| RuntimeError::Closed)?;
+            let response = crate::asyncrt::select! {
+                _ = timer => return Err(RuntimeError::DeadlineExceeded),
+                result = self.call(None, Command::LeadershipBatch(scan.after), 4096) => result?,
             };
-            groups = groups
-                .checked_add(sampled.groups)
-                .ok_or(RuntimeError::Overloaded)?;
-            leaders = leaders
-                .checked_add(sampled.leaders)
-                .ok_or(RuntimeError::Overloaded)?;
+            let Response::LeadershipBatch(batch) = response else {
+                return Err(RuntimeError::Protocol("leadership batch reply".into()));
+            };
+            if let Some(sample) = scan.accept(batch)? {
+                return Ok(sample);
+            }
         }
-        if groups > self.inner.options.max_groups {
-            return Err(RuntimeError::Protocol("leadership population".into()));
-        }
-        Ok(LeadershipSample {
-            groups,
-            leaders,
-            started_at_ms,
-        })
     }
 }
 
