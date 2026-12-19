@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-"""Run the serial native CI campaign in parallel shards.
+"""Run the serial native CI campaign in parallel shards, or its quick targets at once.
 
 The campaign tests every library and test target of the workspace except the
 packages that embed Python or JavaScript engines. Each shard keeps the
@@ -10,7 +10,8 @@ and builds the same artifacts, and runs only its own targets. `check` fails
 unless every campaign target runs in exactly one shard. A SPLIT target needs
 longer than one job may run; each shard runs a round-robin share of its listed
 tests by exact name. Every test still runs once, serially, with its own
-deadlines unchanged.
+deadlines unchanged. `quick` runs every campaign target outside SLOW for pull
+requests.
 """
 
 import argparse
@@ -34,9 +35,37 @@ CAMPAIGN = ["cargo", "test", "--workspace", *(arg for name in EXCLUDED for arg i
 # Fleet fixtures own concurrent runtimes and short authority leases, so cases
 # run serially. Continue past a failing binary to reach every test.
 SERIAL = ["--locked", "--no-fail-fast", "--", "--test-threads=1"]
-# Default-feature unit tests of two performance binaries; the first shard runs them.
-PERF = ["cargo", "test", "-p", "cellar-main", "--bin", "cellar-perf-cells", "--bin", "cellar-perf-load", *SERIAL]
+# Default-feature unit tests of two performance binaries. They rebuild the host,
+# so a shard with time to spare runs them.
+PERF = ["cargo", "test", "-p", "cellar-main"]
+PERF_TARGETS = ["--bin=cellar-perf-cells", "--bin=cellar-perf-load"]
+PERF_SHARD = 5
 SPLIT = ("native_cell_groups_primitives",)
+# Targets that take over ten seconds on a hosted runner, or whose live fixtures
+# have failed there intermittently. Pull requests run every other campaign
+# target, so a new test target runs on them until it is listed here.
+SLOW = """
+    --bin=cellar-perf-baseline --bin=cellar-perf-raft
+    --test=child_execution --test=native_cell_groups_archive
+    --test=native_cell_groups_archive_controller --test=native_cell_groups_catalog
+    --test=native_cell_groups_disaster --test=native_cell_groups_docker
+    --test=native_cell_groups_execution --test=native_cell_groups_faults
+    --test=native_cell_groups_harness --test=native_cell_groups_hibernate
+    --test=native_cell_groups_managed --test=native_cell_groups_primitives
+    --test=native_cell_groups_public --test=native_cell_groups_reads
+    --test=native_cell_groups_release --test=native_cell_groups_routing_optimization
+    --test=native_cell_groups_scheduler --test=native_cell_groups_snapshot
+    --test=native_cell_groups_split_merge --test=native_cell_groups_transition_service
+    --test=native_cell_groups_transitions --test=native_cli --test=native_concurrency
+    --test=native_daemon --test=native_dev --test=native_event_stream --test=native_log
+    --test=native_node --test=native_raft_archive --test=native_raft_daemon
+    --test=native_raft_directory --test=native_raft_fleet_permits --test=native_raft_rooted
+    --test=native_transactions --test=sandbox_fleet --test=streaming --test=supervise
+    --test=supervision --test=supervision_fleet
+"""
+# More failures than this point at a regression, which a rerun would only repeat.
+RERUN_LIMIT = 10
+FAILED, FAILED_AGAIN, PASSED = "failed", "failed again when rerun", "passed when rerun"
 # cellar-recovery-tests reuses these test names, so each selector runs one
 # target from each package. Any other selector must pick exactly one target.
 SHARED = frozenset({"--test=native_raft_archive", "--test=native_raft_daemon", "--test=native_raft_rooted"})
@@ -84,16 +113,17 @@ SHARDS = (
     --test=native_cell_groups_execution --test=native_cell_groups_faults
     --test=native_cell_groups_harness --test=native_cell_groups_hibernate
     """,
-    # Cell-group fixtures, host to transitions.
+    # Cell-group fixtures, host to transition service.
     """
-    --test=native_cell_groups_host --test=native_cell_groups_managed --test=native_cell_groups_public
-    --test=native_cell_groups_reads --test=native_cell_groups_release --test=native_cell_groups_routing_optimization
-    --test=native_cell_groups_scheduler --test=native_cell_groups_snapshot
-    --test=native_cell_groups_split_merge --test=native_cell_groups_storage
-    --test=native_cell_groups_transition_service --test=native_cell_groups_transitions
+    --test=native_cell_groups_host --test=native_cell_groups_managed --test=native_cell_groups_reads
+    --test=native_cell_groups_routing_optimization --test=native_cell_groups_scheduler
+    --test=native_cell_groups_snapshot --test=native_cell_groups_storage
+    --test=native_cell_groups_transition_service
     """,
-    # Raft hosts, fleets and recovery.
+    # Raft hosts, fleets and recovery, and the cell-group fixtures that outgrew shard 3.
     """
+    --test=native_cell_groups_public --test=native_cell_groups_release
+    --test=native_cell_groups_split_merge --test=native_cell_groups_transitions
     --test=native_raft_archive --test=native_raft_contract --test=native_raft_daemon
     --test=native_raft_directory --test=native_raft_execution --test=native_raft_extents
     --test=native_raft_fleet_catalog --test=native_raft_fleet_enrollment
@@ -132,6 +162,10 @@ SHARDS = (
     --test=native_workflow_cell
     """,
 )
+# Cargo names each failed target. libtest lists that target's failed tests just
+# before; a crashed or harness-free target lists none.
+FAILED_TARGET = re.compile(r"^error: test failed, to rerun pass `(?:-p \S+ )?--(lib|bin|test)(?: (\S+))?`", re.M)
+FAILED_TESTS = re.compile(r"^failures:\n((?:    \S+\n)+)\ntest result: FAILED", re.M)
 LIBRARY_KINDS = {"lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"}
 SELECTOR = re.compile(r"--lib|--(bin|test|example|bench)=[\w-]+")
 
@@ -167,6 +201,23 @@ def select(every, selector):
     """The targets one Cargo selector picks across the campaign's packages."""
     kind, _, name = selector.removeprefix("--").partition("=")
     return {target for target in every if target[1] == kind and name in ("", target[2])}
+
+
+def quick(metadata, slow, kind=None):
+    """Selectors for every campaign target but the slow ones, each of which must exist.
+
+    `kind` narrows them to the library and binary "unit" tests or the
+    "integration" tests.
+    """
+    _, tested = campaign_targets(metadata)
+    skipped = set()
+    for selector in slow.split():
+        chosen = select(tested, selector)
+        require(chosen, f"SLOW names no campaign target: {selector}")
+        skipped |= chosen
+    named = sorted({f"--{target}={name}" for _, target, name in tested - skipped if target != "lib"})
+    return [selector for selector in ("--lib", *named)
+            if kind is None or selector.startswith("--test=") == (kind == "integration")]
 
 
 def describe(targets):
@@ -259,8 +310,19 @@ class Timings:
                 "tests": self.tests}
 
 
+def failures(output):
+    """Each failed target's selector and the failed tests it listed, from a test command's output."""
+    found, start = [], 0
+    for target in FAILED_TARGET.finditer(output):
+        listed = FAILED_TESTS.findall(output, start, target.start())
+        selector = f"--{target[1]}={target[2]}" if target[2] else f"--{target[1]}"
+        found.append((selector, listed[-1].split() if listed else []))
+        start = target.end()
+    return found
+
+
 def execute(argv, timings=None, capture=False, env=None):
-    """Run one command, echoing it first; return its exit code and captured stdout."""
+    """Run one command, echoing it first; return its exit code and its output if read."""
     print("+", shlex.join(argv), flush=True)
     if capture:
         result = subprocess.run(argv, stdout=subprocess.PIPE, text=True, env=env)
@@ -268,11 +330,13 @@ def execute(argv, timings=None, capture=False, env=None):
     if timings is None:
         return subprocess.run(argv, env=env).returncode, None
     process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
+    chunks = []
 
     def relay():
         for chunk in iter(lambda: process.stdout.read1(65536), b""):
             sys.stdout.buffer.write(chunk)
             sys.stdout.flush()
+            chunks.append(chunk)
             timings.observe(chunk.decode(errors="replace"), time.monotonic())
 
     # A leaked fixture process may hold the pipe open after Cargo exits; stop
@@ -285,10 +349,65 @@ def execute(argv, timings=None, capture=False, env=None):
         print("Test output is still open after Cargo exited; its timings are incomplete", flush=True)
     else:
         timings.close(time.monotonic())
-    return code, None
+    return code, b"".join(chunks).decode(errors="replace")
 
 
-def run(number, metadata, durations):
+def command(base, selectors, names=()):
+    """One serial test command; without names it runs every test of its targets."""
+    return [*base, *selectors, *SERIAL, *(["--exact", *names] if names else [])]
+
+
+def test(commands, rerun=False):
+    """Run (base, selectors, names, environment) test commands; return their durations and whether any failed.
+
+    With `rerun`, each failed test runs once more by itself. One that passes
+    then does not fail the run, but is still reported.
+    """
+    timings, failed = Timings(), []
+    for base, selectors, names, env in commands:
+        code, output = execute(command(base, selectors, names), timings, env=env)
+        if code != 0:
+            # Cargo names no target when it stops before the tests, as a failed build does.
+            failed += [(base, env, *failure) for failure in failures(output) or [(None, [])]]
+    failed = [(base, env, selector, name) for base, env, selector, names in failed for name in names or [None]]
+    results = []
+    for base, env, selector, name in failed:
+        outcome = FAILED
+        if rerun and selector and len(failed) <= RERUN_LIMIT:
+            again = Timings()
+            code, _ = execute(command(base, [selector], [name] if name else []), again, env=env)
+            ran = name is None or any(entry["test"] == name for entry in again.tests)
+            outcome = PASSED if code == 0 and ran else FAILED_AGAIN
+        results.append((selector or "(no target)", name or "(whole target)", outcome))
+    summarize(results)
+    return timings.report(), any(outcome != PASSED for *_, outcome in results)
+
+
+def summarize(results):
+    """Report failed tests as annotations and in the GitHub job summary."""
+    for selector, name, outcome in results:
+        print(f"::{'warning' if outcome == PASSED else 'error'} title=Native test {outcome}::{selector} {name}", flush=True)
+    if results and (path := os.environ.get("GITHUB_STEP_SUMMARY")):
+        with open(path, "a") as summary:
+            summary.write("| Target | Test | Result |\n| --- | --- | --- |\n")
+            summary.writelines(f"| `{selector}` | `{name}` | {outcome} |\n" for selector, name, outcome in results)
+
+
+def show(report):
+    for kind, key in (("binary", "binaries"), ("test", "tests")):
+        print(f"::group::Per-{kind} durations, slowest first")
+        for entry in sorted(report[key], key=lambda entry: -entry["seconds"]):
+            print(f"{entry['seconds']:10.3f}s  {entry['binary']}  {entry.get('test', '')}".rstrip())
+        print("::endgroup::", flush=True)
+
+
+def run_quick(metadata, kind):
+    report, failed = test([(CAMPAIGN, quick(metadata, SLOW, kind), (), None)])
+    show(report)
+    return failed
+
+
+def run(number, metadata, durations, rerun=False):
     shards = plan(metadata, SHARDS, SPLIT, SHARED)
     require(1 <= number <= len(shards), f"Shard {number} is not in 1..{len(shards)}")
     index = number - 1
@@ -304,10 +423,9 @@ def run(number, metadata, durations):
         cli = Path(metadata["target_directory"]) / "debug" / name
         require(cli.is_file(), f"The shard's operator CLI is missing: {cli}")
         env = dict(os.environ, CELLAR_RAFT_OPERATOR_CLI=str(cli))
-    timings = Timings()
-    failed = execute([*CAMPAIGN, *shards[index], *SERIAL], timings, env=env)[0] != 0
-    if index == 0:
-        failed |= execute(PERF, timings)[0] != 0
+    commands = [(CAMPAIGN, shards[index], (), env)]
+    if number == PERF_SHARD:
+        commands.append((PERF, PERF_TARGETS, (), None))
     for selector in split:
         code, listed = execute([*CAMPAIGN, selector, "--locked", "--", "--list", "--format", "terse"], capture=True)
         require(code == 0, f"{selector} failed to list its tests")
@@ -318,14 +436,10 @@ def run(number, metadata, durations):
               f"{len(share)}", flush=True)
         # An empty filter list would run every test of the binary.
         if share:
-            failed |= execute([*CAMPAIGN, selector, *SERIAL, "--exact", *share], timings)[0] != 0
-    report = timings.report()
+            commands.append((CAMPAIGN, [selector], share, None))
+    report, failed = test(commands, rerun)
     Path(durations).write_text(json.dumps(report, indent=1) + "\n")
-    for kind, key in (("binary", "binaries"), ("test", "tests")):
-        print(f"::group::Per-{kind} durations, slowest first")
-        for entry in sorted(report[key], key=lambda entry: -entry["seconds"]):
-            print(f"{entry['seconds']:10.3f}s  {entry['binary']}  {entry.get('test', '')}".rstrip())
-        print("::endgroup::", flush=True)
+    show(report)
     return failed
 
 
@@ -338,19 +452,28 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("check", help="verify the assignment and print the shard numbers as JSON")
+    fast = commands.add_parser("quick", help="build and test every target outside SLOW, as pull requests do")
+    fast.add_argument("kind", nargs="?", choices=("unit", "integration"), help="run only this half of them")
     runner = commands.add_parser("run", help="build and test one shard")
     runner.add_argument("shard", type=int)
     runner.add_argument("--durations", required=True, help="write per-binary and per-test seconds here")
+    runner.add_argument("--rerun-failed", action="store_true",
+                        help="run each failed test once more; report one that then passes without failing")
     arguments = parser.parse_args()
     try:
         if arguments.command == "check":
-            shards = plan(metadata(), SHARDS, SPLIT, SHARED)
+            workspace = metadata()
+            shards = plan(workspace, SHARDS, SPLIT, SHARED)
+            require(1 <= PERF_SHARD <= len(shards), "PERF_SHARD is not a shard")
             print(json.dumps([str(number) for number in range(1, len(shards) + 1)]))
             for number, selectors in enumerate(shards, 1):
                 print(f"shard {number}: {len(selectors)} selectors and a share of {', '.join(SPLIT)}",
                       file=sys.stderr)
+            print(f"quick: {len(quick(workspace, SLOW))} selectors", file=sys.stderr)
             return 0
-        return int(run(arguments.shard, metadata(), arguments.durations))
+        if arguments.command == "quick":
+            return int(run_quick(metadata(), arguments.kind))
+        return int(run(arguments.shard, metadata(), arguments.durations, arguments.rerun_failed))
     except ShardError as error:
         print(f"native test shards: {error}", file=sys.stderr)
         return 1
