@@ -206,6 +206,14 @@ virtual filesystem loads each page on first use through indexes in retained
 segments. A paged epoch continues the history from which it was opened.
 Read the [LTX format notes](reference/ltx-format.md) before changing the codec.
 
+Incremental capture scans new WAL frames once per successful tail read. Each
+larger read window resumes from the preceding frame's checksum. Page offsets
+stay pending until the transaction commits, even across window boundaries.
+Capture stops at the first invalid frame. A failed seek retries against the
+complete WAL. The LTX encoder borrows pages from the WAL image and reuses one
+SQLite VFS page for gaps and snapshots. The WAL image, indexes and encoded
+file still consume memory proportional to the cut.
+
 For restore, `ReplicaClient::ltx_levels` returns an inventory grouped by
 level. The object-store client streams a single paginated prefix per visited
 epoch, while other clients can use the default bounded per-level listings.
