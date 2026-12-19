@@ -20,5 +20,5 @@
     "src/lib.rs"
   ],
   "cellar_package": "cellar-raft-engine",
-  "cellar_version": "0.2.3"
+  "cellar_version": "0.2.4"
 }
