@@ -1755,6 +1755,16 @@ but `cell_read_authority` 27.1 vs 19.8 ms and `cell_command_authority`
 the authority round-trip; re-measure on a quiet host before keeping or
 reverting.
 
+A later quiet-window run (load 3 to 7.5) with lanes=4 passed warmup
+18,000/18,000 and reached 69,135 completed, 1,596 rejected and 7
+ambiguous: `cell_command_authority` fell to 13.0 ms (from 19.1) and
+`cell_read_authority` to 8.9 (from 14.0), prepare 36.1 (from 39.5), but
+`cell_command_settle` rose 63.9 to 72.7 and local 103.6 to 110.6; the 7
+ambiguous (3 elections) still failed the gate. Its paired lanes=1 run
+started at load 10 and hit load 17.8 (56,529 completed, 41 elections),
+so the A/B is still unresolved: lanes cut the mailbox waits but no
+end-to-end gain is proven.
+
 ### P0 deliverables before independent-host qualification
 
 1. **Benchmark driver.** Reuse the [reference application](../../../tools/perf/raft_workload.rs)
