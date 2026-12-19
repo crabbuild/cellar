@@ -33,10 +33,11 @@
 //! - The fault runs on the calling thread and touches no runtime; a failure
 //!   surfaces to SQLite as `SQLITE_IOERR_READ` on that read.
 //! - A registration lives as long as anything can reach it. Its name, each
-//!   file open through it and each hydrator hold a share, and the last share
-//!   frees it. Unregistering gives up the name's share without waiting for
-//!   the others: SQLite opens nothing new through the VFS, and a hydration
-//!   step that is still running stops before its next fetch.
+//!   [`open_connection`] in progress, each file open through it and each
+//!   hydrator hold a share, and the last share frees it. Unregistering gives
+//!   up the name's share without waiting for the others: SQLite opens nothing
+//!   new through the VFS, and a hydration step that is still running stops
+//!   before its next fault.
 //!
 //! The extent working-image adapter shares these base-VFS forwarding and file
 //! lifetime rules. It uses one bounded slot per 4 MiB extent, no per-page
@@ -175,8 +176,9 @@ unsafe impl Sync for VfsPtr {}
 /// SQLite keeps bare pointers to the VFS, and so to this state, until the last
 /// file opened through it closes: the pager's close deletes the WAL through
 /// `xDelete`, which reads `pAppData`. So everything that can still reach the
-/// two holds a share of them: the name, in [`REGISTRATIONS`]; each open file,
-/// in its [`FileState`]; and each [`Hydrator`]. The last share frees both.
+/// two holds a share of them: the name, in [`REGISTRATIONS`]; each open in
+/// progress, in [`open_connection`]; each open file, in its [`FileState`]; and
+/// each [`Hydrator`]. The last share frees both.
 struct VfsAppData {
     /// The VFS whose `pAppData` this is.
     vfs: VfsPtr,
@@ -186,7 +188,7 @@ struct VfsAppData {
     path: CString,
     wal_path: CString,
     backing: Backing,
-    /// Set once the name is unregistered, which is when the cell has closed.
+    /// Set once the name is unregistered, which is when the cell closes.
     /// The state itself stays valid for every remaining share.
     retired: AtomicBool,
     /// Pages whose newest bytes the local main-db file already holds, shared
@@ -613,7 +615,7 @@ unsafe extern "C" fn x_open(
     let app = (*vfs).pAppData.cast_const().cast::<VfsAppData>();
     // SAFETY: `pAppData` points into the `Arc` that `register` built. Whoever
     // opens by name has to keep that alive until this takes the file's share,
-    // as `Hydrator::open` does with its own.
+    // as `open_connection` does.
     Arc::increment_strong_count(app);
     let app = Arc::from_raw(app);
     let base = app.base.0;
@@ -743,9 +745,9 @@ fn registration(name: &str) -> Option<Arc<VfsAppData>> {
 }
 
 /// Registers a paged VFS named `name` that faults the main db's pages in from
-/// `reader`. cellar opens the cell's database through this VFS name. Call
-/// [`unregister_paged_vfs`] when the cell closes. A name already in use is an
-/// error.
+/// `reader`. cellar opens the cell's database through this VFS name, with
+/// [`open_connection`]. Call [`unregister_paged_vfs`] when the cell closes. A
+/// name already in use is an error.
 ///
 /// `base` names the VFS the paged one wraps; `None` is SQLite's default.
 /// cellar passes its own named VFS when it runs one, so the local file's I/O
@@ -885,6 +887,25 @@ fn register(name: &str, base: Option<&str>, path: &Path, backing: Backing) -> cr
     Ok(())
 }
 
+/// Opens `path` through the VFS named `vfs`. Every connection to a paged cell's
+/// file must be opened with this.
+///
+/// SQLite looks a name up once, and then uses the bare pointer it found until
+/// the open returns. A close on another thread can unregister the name in
+/// between, and only a share keeps the VFS allocated: this holds one for the
+/// whole open. An open that loses that race still returns, with a connection or
+/// an error. Any other VFS opens as it does through rusqlite.
+pub fn open_connection(
+    path: impl AsRef<Path>,
+    flags: rusqlite::OpenFlags,
+    vfs: &str,
+) -> rusqlite::Result<rusqlite::Connection> {
+    // The open file takes a share of its own, but a failed open leaves none,
+    // and SQLite then still asks the VFS for its last error.
+    let _registration = registration(vfs);
+    rusqlite::Connection::open_with_flags_and_vfs(path, flags, vfs)
+}
+
 /// How much of the cut the cell's file holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Hydration {
@@ -945,10 +966,8 @@ fn vfs_is_gone() -> crate::error::Error {
 
 impl Hydrator {
     pub fn open(name: &str, path: &Path) -> crate::error::Result<Self> {
-        // Taken before the open: SQLite resolves the name to a bare pointer,
-        // and a close can come before the open file has a share of its own.
         let registration = registration(name).ok_or_else(vfs_is_gone)?;
-        let conn = rusqlite::Connection::open_with_flags_and_vfs(
+        let conn = open_connection(
             path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
             name,
@@ -964,7 +983,7 @@ impl Hydrator {
     /// Faults in the next hole and the holes after it until at least `pages`
     /// pages arrived (a fault brings a run, so one read can bring many) or
     /// the cut is complete; returns the count afterwards. Once the name is
-    /// unregistered it fetches nothing more and returns an error.
+    /// unregistered it starts no further fault and returns an error.
     pub fn step(&mut self, pages: u32) -> crate::error::Result<Hydration> {
         let reader = self
             .registration
@@ -1027,9 +1046,10 @@ impl Hydrator {
 }
 
 /// Unregisters a paged VFS registered by [`register_paged_vfs`]. It never waits:
-/// files still open through the VFS and a hydration step still running keep it
-/// allocated, and the last of them frees it. A connection that another thread
-/// is still opening by name does not yet, so let that open return first.
+/// files still open through the VFS, an [`open_connection`] in progress and a
+/// hydration step still running keep it allocated, and the last of them frees
+/// it. An open by name that goes around [`open_connection`] does not, so let
+/// that return first.
 pub fn unregister_paged_vfs(name: &str) -> crate::error::Result<()> {
     let mut registrations = REGISTRATIONS.lock().unwrap();
     let Some(app) = registrations.remove(name) else {

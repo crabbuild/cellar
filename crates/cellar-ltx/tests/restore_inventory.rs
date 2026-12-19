@@ -431,6 +431,98 @@ fn a_close_while_the_hydrator_opens_frees_the_registration_once() {
     );
 }
 
+/// Armed with a name, closes it while SQLite resolves the path it will open.
+static CLOSE_IN_PATH: Mutex<Option<String>> = Mutex::new(None);
+
+/// Registers a copy of SQLite's default VFS that closes the armed name at the
+/// one moment nothing else can reach: SQLite has looked the paged VFS up by name,
+/// and the file that takes a share of it is not open yet.
+fn closing_base() -> &'static str {
+    use rusqlite::ffi;
+    use std::ffi::{c_char, c_int};
+
+    unsafe extern "C" fn full_pathname(
+        _: *mut ffi::sqlite3_vfs,
+        path: *const c_char,
+        size: c_int,
+        out: *mut c_char,
+    ) -> c_int {
+        close(&CLOSE_IN_PATH);
+        let default = ffi::sqlite3_vfs_find(std::ptr::null());
+        ((*default).xFullPathname.unwrap())(default, path, size, out)
+    }
+
+    // SAFETY: the default VFS lives as long as the process. So does this leaked
+    // copy, which differs only in its name and in the method above.
+    unsafe {
+        let mut vfs = std::ptr::read(ffi::sqlite3_vfs_find(std::ptr::null()));
+        vfs.pNext = std::ptr::null_mut();
+        vfs.zName = c"closing-base".as_ptr();
+        vfs.xFullPathname = Some(full_pathname);
+        let vfs = Box::into_raw(Box::new(vfs));
+        assert_eq!(ffi::sqlite3_vfs_register(vfs, 0), ffi::SQLITE_OK);
+    }
+    "closing-base"
+}
+
+/// The pages of a real database, for an open that reads past the header.
+struct Image(Vec<u8>);
+
+impl Image {
+    fn new() -> Self {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let database = rusqlite::Connection::open(file.path()).unwrap();
+        database
+            .execute_batch("PRAGMA page_size=4096; CREATE TABLE cell(value)")
+            .unwrap();
+        drop(database);
+        Self(std::fs::read(file.path()).unwrap())
+    }
+}
+
+impl paged_vfs::PageReader for Image {
+    fn page_size(&self) -> u32 {
+        4096
+    }
+
+    fn commit(&self) -> u32 {
+        (self.0.len() / 4096) as u32
+    }
+
+    fn read_run(&self, pgno: u32) -> cellar_ltx::Result<Vec<(u32, Vec<u8>)>> {
+        let page = self.0.chunks(4096).nth(pgno as usize - 1);
+        Ok(page.map(|page| (pgno, page.to_vec())).into_iter().collect())
+    }
+}
+
+#[test]
+fn a_close_while_a_database_opens_by_name_frees_the_registration_once() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let name = paged_vfs::next_registration_name();
+    let reader = Arc::new(Image::new());
+    paged_vfs::register_paged_vfs(&name, Some(closing_base()), file.path(), reader.clone())
+        .unwrap();
+    *CLOSE_IN_PATH.lock().unwrap() = Some(name.clone());
+
+    let host = cellar_ltx::LtxHost::default();
+    let refused = match cellar_ltx::Db::open_with_host_and_vfs(file.path(), host, &name) {
+        Ok(_) => panic!("a closed cell must not open"),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        CLOSE_IN_PATH.lock().unwrap().is_none(),
+        "the close must land inside the open"
+    );
+    // The first of the two connections had the VFS already, and needs it whole.
+    // An error from that one would mean SQLite read a VFS that was freed.
+    assert_eq!(refused, format!("no such vfs: {name}"));
+    assert_eq!(
+        Arc::strong_count(&reader),
+        1,
+        "the last holder must free the registration"
+    );
+}
+
 #[test]
 fn a_name_in_use_is_not_registered_again() {
     let file = tempfile::NamedTempFile::new().unwrap();
