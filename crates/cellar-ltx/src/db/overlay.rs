@@ -231,9 +231,9 @@ impl CommittedOverlay {
                     next.min(end)
                 };
                 let count = (stop - page) * self.page_size;
-                output.extend_from_slice(
-                    &db.read_db_range((u64::from(page) - 1) * size, count as usize)?,
-                );
+                let base = output.len();
+                output.resize(base + count as usize, 0);
+                db.read_db_range((u64::from(page) - 1) * size, &mut output[base..])?;
                 page = stop;
             }
         }

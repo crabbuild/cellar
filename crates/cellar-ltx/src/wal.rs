@@ -184,6 +184,27 @@ impl From<WalError> for crate::Error {
 /// `WalReader`'s `Result` alias.
 type WalResult<T> = std::result::Result<T, WalError>;
 
+/// Absolute offsets survive growth of the backing WAL image. Dropping the
+/// pending map at the end excludes a torn or uncommitted final transaction.
+#[derive(Default)]
+pub(crate) struct WalPageMap {
+    committed: HashMap<u32, i64>,
+    pending: HashMap<u32, i64>,
+    commit: u32,
+}
+
+impl WalPageMap {
+    pub(crate) fn finish(mut self, page_size: u32) -> (HashMap<u32, i64>, i64, u32) {
+        // A VACUUM can shrink the database between commits.
+        self.committed.retain(|&pgno, _| pgno <= self.commit);
+        let Some(last) = self.committed.values().copied().max() else {
+            return (self.committed, 0, 0);
+        };
+        let end = last + WAL_FRAME_HEADER_SIZE as i64 + i64::from(page_size);
+        (self.committed, end, self.commit)
+    }
+}
+
 // ── WalReader ───────────────────────────────────────────────────────────────
 
 /// Reads SQLite WAL frames from an in-memory byte buffer, verifying salts and
@@ -317,8 +338,7 @@ impl<'a> WalReader<'a> {
         // (salt/checksum mismatch surfaces as WalError::Eof from read_frame_inner)
         // means the previous frame doesn't match what we expect → mismatch.
         self.frame_n -= 1;
-        let mut buf = vec![0u8; self.page_size as usize];
-        if self.read_frame_inner(&mut buf, false).is_err() {
+        if self.read_frame_inner(None, false).is_err() {
             return Err(WalError::PrevFrameMismatch);
         }
         Ok(())
@@ -449,7 +469,13 @@ impl<'a> WalReader<'a> {
     ///
     /// Ported from `ReadFrame` in litestream@v0.5.11 wal_reader.go:131-135.
     pub fn read_frame(&mut self, data: &mut [u8]) -> WalResult<(u32, u32)> {
-        self.read_frame_inner(data, true)
+        if data.len() != self.page_size as usize {
+            return Err(WalError::BufferSize {
+                got: data.len(),
+                want: self.page_size,
+            });
+        }
+        self.read_frame_inner(Some(data), true)
     }
 
     /// Frame-read core shared by [`Self::read_frame`] and the offset constructor.
@@ -461,16 +487,9 @@ impl<'a> WalReader<'a> {
     /// Ported from `readFrame` in litestream@v0.5.11 wal_reader.go:137-187.
     fn read_frame_inner(
         &mut self,
-        data: &mut [u8],
+        output: Option<&mut [u8]>,
         verify_checksum: bool,
     ) -> WalResult<(u32, u32)> {
-        if data.len() != self.page_size as usize {
-            return Err(WalError::BufferSize {
-                got: data.len(),
-                want: self.page_size,
-            });
-        }
-
         let frame_size = self.page_size as i64 + WAL_FRAME_HEADER_SIZE as i64;
         let offset = WAL_HEADER_SIZE as i64 + (self.frame_n * frame_size);
 
@@ -481,13 +500,18 @@ impl<'a> WalReader<'a> {
         };
 
         // Read WAL page data. A short read is io.EOF.
-        let page = match self.read_at(offset + WAL_FRAME_HEADER_SIZE as i64, data.len()) {
+        let page = match self.read_at(
+            offset + WAL_FRAME_HEADER_SIZE as i64,
+            self.page_size as usize,
+        ) {
             Some(b) => b,
             None => return Err(WalError::Eof),
         };
-        data.copy_from_slice(page);
-
-        self.consume_frame(hdr, data, verify_checksum)
+        // Seeking and indexing only need the bytes for checksum verification.
+        if let Some(output) = output {
+            output.copy_from_slice(page);
+        }
+        self.consume_frame(hdr, page, verify_checksum)
     }
 
     /// Consume one externally buffered frame using this reader's cumulative
@@ -544,51 +568,26 @@ impl<'a> WalReader<'a> {
     ///
     /// Ported from `PageMap` in litestream@v0.5.11 wal_reader.go:189-244.
     pub fn page_map(&mut self) -> WalResult<(HashMap<u32, i64>, i64, u32)> {
-        let mut m: HashMap<u32, i64> = HashMap::new();
-        let mut tx_map: HashMap<u32, i64> = HashMap::new();
-        let mut commit: u32 = 0;
-        let mut data = vec![0u8; self.page_size as usize];
+        let mut pages = WalPageMap::default();
+        self.scan_into(&mut pages)?;
+        Ok(pages.finish(self.page_size))
+    }
 
+    /// Extend a scan through the available frames. An incomplete transaction
+    /// remains private until a later window supplies its commit frame.
+    pub(crate) fn scan_into(&mut self, pages: &mut WalPageMap) -> WalResult<()> {
         loop {
-            let (pgno, fcommit) = match self.read_frame(&mut data) {
+            let (pgno, commit) = match self.read_frame_inner(None, true) {
                 Ok(v) => v,
-                Err(e) if e.is_eof() => break,
+                Err(e) if e.is_eof() => return Ok(()),
                 Err(e) => return Err(e),
             };
-
-            // Update latest offset for this page within the current transaction.
-            // Not promoted to the full map until the txn commits.
-            let offset = self.offset();
-            tx_map.insert(pgno, offset);
-
-            // On a commit record, transfer the txn offsets into the full map and
-            // record the new DB size.
-            if fcommit != 0 {
-                for (p, o) in tx_map.drain() {
-                    m.insert(p, o);
-                }
-                commit = fcommit;
+            pages.pending.insert(pgno, self.offset());
+            if commit != 0 {
+                pages.committed.extend(pages.pending.drain());
+                pages.commit = commit;
             }
         }
-
-        // Remove pages that exceed the final commit size (DB shrank mid-WAL).
-        m.retain(|&pgno, _| pgno <= commit);
-
-        // No complete transactions => original (zero) offset.
-        if m.is_empty() {
-            return Ok((m, 0, 0));
-        }
-
-        // Highest page offset, extended to the end of that frame.
-        let mut end: i64 = 0;
-        for &offset in m.values() {
-            if end == 0 || offset > end {
-                end = offset;
-            }
-        }
-        end += WAL_FRAME_HEADER_SIZE as i64 + self.page_size as i64;
-
-        Ok((m, end, commit))
     }
 
     /// Returns the set of unique frame salt pairs in the WAL, scanning until the

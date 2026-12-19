@@ -357,3 +357,179 @@ fn measured_l0_read_declines_before_payload_and_preserves_exact_bytes() {
     drop(writer);
     db.close().unwrap();
 }
+
+/// Run this test alone to compare capture time and process peak memory.
+#[test]
+#[ignore = "manual LTX capture benchmark"]
+fn benchmark_incremental_capture() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("capture.sqlite");
+    let mut db = Db::open_disposable_with_host(&path, Default::default(), None).unwrap();
+    db.min_checkpoint_page_n = u32::MAX;
+    db.truncate_page_n = 0;
+    db.checkpoint_interval = std::time::Duration::ZERO;
+    let writer = rusqlite::Connection::open(&path).unwrap();
+    writer
+        .execute_batch("PRAGMA wal_autocheckpoint=0; CREATE TABLE blocks(value BLOB)")
+        .unwrap();
+    db.capture().unwrap();
+    writer
+        .execute_batch("INSERT INTO blocks VALUES(zeroblob(8388608))")
+        .unwrap();
+
+    let started = std::time::Instant::now();
+    let cuts = db.capture_with_files(1, 1024 * 1024).unwrap();
+    let elapsed = started.elapsed();
+    let timing = db.last_sync_timing();
+    assert_eq!(cuts.len(), 1);
+    assert!(!timing.snapshot);
+    let decoded = cellar_ltx::ltx::decode_file(&cuts[0].bytes).unwrap();
+    assert!(decoded.pgnos.len() >= 8388608 / db.page_size() as usize);
+    eprintln!(
+        "capture_us={} pages={} wal_bytes={} encoded_bytes={}",
+        elapsed.as_micros(),
+        decoded.pgnos.len(),
+        timing.wal_read_bytes,
+        cuts[0].bytes.len()
+    );
+    drop(writer);
+    db.close().unwrap();
+}
+
+fn assert_capture_bytes(bytes: &[u8], image: &[u8], expected: &[u32]) {
+    let decoded = cellar_ltx::ltx::decode_file(bytes).unwrap();
+    assert_eq!(decoded.pgnos, expected);
+    let size = decoded.header.page_size as usize;
+    assert_eq!(decoded.header.commit as usize * size, image.len());
+    let pages: Vec<_> = expected
+        .iter()
+        .map(|&pgno| {
+            let end = pgno as usize * size;
+            (pgno, image[end - size..end].to_vec())
+        })
+        .collect();
+    let reference =
+        cellar_ltx::ltx::encode_file(&decoded.header, &pages, decoded.trailer.post_apply_checksum)
+            .unwrap();
+    assert_eq!(bytes, reference);
+}
+
+#[test]
+fn mixed_snapshot_and_multi_window_delta_match_sqlite_and_buffered_encoder() {
+    for page_size in [512, 4096, 65536] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("mixed.sqlite");
+        // Start with pages only in the main file. Later writes leave some of
+        // them untouched, requiring both VFS and WAL reads in each snapshot.
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        writer.pragma_update(None, "page_size", page_size).unwrap();
+        writer
+            .execute_batch(
+                "CREATE TABLE items(id INTEGER PRIMARY KEY, value BLOB);
+                 INSERT INTO items VALUES(1, randomblob(262144)), (2, zeroblob(128));",
+            )
+            .unwrap();
+        drop(writer);
+        let mut db = Db::open_disposable_with_host(&path, Default::default(), None).unwrap();
+        db.min_checkpoint_page_n = u32::MAX;
+        db.truncate_page_n = 0;
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        writer
+            .execute_batch("PRAGMA wal_autocheckpoint=0; UPDATE items SET value=x'01' WHERE id=2")
+            .unwrap();
+        let first = db.capture_with_files(1, 1024 * 1024).unwrap();
+        let initial = writer.serialize(rusqlite::MAIN_DB).unwrap();
+        let old_pages = (initial.len() / page_size as usize) as u32;
+        assert_capture_bytes(
+            &first[0].bytes,
+            &initial,
+            &(1..=old_pages).collect::<Vec<_>>(),
+        );
+        drop(initial);
+
+        let start = std::fs::metadata(db.wal_path()).unwrap().len() as usize;
+        writer
+            .execute_batch(
+                "BEGIN; UPDATE items SET value=x'02' WHERE id=2;
+                 INSERT INTO items VALUES(3, randomblob(524288)); COMMIT;
+                 UPDATE items SET value=x'03' WHERE id=2;",
+            )
+            .unwrap();
+        let delta = db.capture_with_files(1, 1024 * 1024).unwrap();
+        let timing = db.last_sync_timing();
+        assert_eq!(timing.wal_read_kind, 0);
+        assert!(timing.wal_read_bytes < timing.wal_len_bytes);
+        let image = writer.serialize(rusqlite::MAIN_DB).unwrap();
+        let end_pages = (image.len() / page_size as usize) as u32;
+        let wal = std::fs::read(db.wal_path()).unwrap();
+        let mut changed: std::collections::BTreeSet<_> = wal[start..]
+            .chunks_exact(page_size as usize + cellar_ltx::WAL_FRAME_HEADER_SIZE)
+            .map(|frame| u32::from_be_bytes(frame[..4].try_into().unwrap()))
+            .collect();
+        changed.extend(old_pages + 1..=end_pages);
+        assert_capture_bytes(
+            &delta[0].bytes,
+            &image,
+            &changed.into_iter().collect::<Vec<_>>(),
+        );
+
+        let mut snapshot = Vec::new();
+        let pos = db.snapshot_to_writer(&mut snapshot).unwrap();
+        assert_eq!(pos.txid, TXID(2));
+        assert_ne!(pos.post_apply_checksum, 0);
+        assert_capture_bytes(&snapshot, &image, &(1..=end_pages).collect::<Vec<_>>());
+        drop(image);
+        drop(writer);
+        db.close().unwrap();
+    }
+}
+
+#[test]
+fn invalid_commit_frame_excludes_the_whole_pending_transaction_until_retry() {
+    for fault in ["checksum", "salt", "torn"] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("retry.sqlite");
+        let mut db = Db::open_disposable_with_host(&path, Default::default(), None).unwrap();
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA wal_autocheckpoint=0; CREATE TABLE items(value BLOB);
+                 INSERT INTO items VALUES(x'00');",
+            )
+            .unwrap();
+        db.capture().unwrap();
+        writer.execute("UPDATE items SET value=x'01'", []).unwrap();
+        let valid_end = std::fs::metadata(db.wal_path()).unwrap().len() as usize;
+        let committed = writer.serialize(rusqlite::MAIN_DB).unwrap().to_vec();
+        writer
+            .execute("UPDATE items SET value=randomblob(131072)", [])
+            .unwrap();
+        let wal = std::fs::read(db.wal_path()).unwrap();
+        let frame_size = db.page_size() as usize + cellar_ltx::WAL_FRAME_HEADER_SIZE;
+        let final_frame = wal.len() - frame_size;
+        assert!(final_frame > valid_end + 4 * frame_size);
+        let mut broken = wal.clone();
+        match fault {
+            "checksum" => *broken.last_mut().unwrap() ^= 1,
+            "salt" => broken[final_frame + 8] ^= 1,
+            _ => broken.truncate(wal.len() - 1),
+        }
+        std::fs::write(db.wal_path(), broken).unwrap();
+        let result = db.capture_with_files(1, 1024 * 1024);
+        std::fs::write(db.wal_path(), &wal).unwrap();
+        let prefix = result.unwrap();
+        let header = cellar_ltx::ltx::Header::parse(&prefix[0].bytes).unwrap();
+        assert_eq!(header.wal_offset + header.wal_size, valid_end as i64);
+        let pgno = u32::from_be_bytes(wal[valid_end - frame_size..][..4].try_into().unwrap());
+        assert_capture_bytes(&prefix[0].bytes, &committed, &[pgno]);
+        let retry = db.capture_with_files(1, 1024 * 1024).unwrap();
+        let decoded = cellar_ltx::ltx::decode_file(&retry[0].bytes).unwrap();
+        assert_eq!(decoded.header.wal_offset, valid_end as i64);
+        assert_eq!(decoded.header.wal_size, (wal.len() - valid_end) as i64);
+        let image = writer.serialize(rusqlite::MAIN_DB).unwrap();
+        assert_capture_bytes(&retry[0].bytes, &image, &decoded.pgnos);
+        drop(image);
+        drop(writer);
+        db.close().unwrap();
+    }
+}

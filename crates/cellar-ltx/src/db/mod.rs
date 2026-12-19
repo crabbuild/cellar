@@ -51,7 +51,7 @@
 
 use crate::error::{new_ltx_error, Error, Result};
 use crate::ltx::{self, lock_pgno, Crc64};
-use crate::wal::{WalError, WalReader};
+use crate::wal::{WalError, WalPageMap, WalReader};
 use crate::{
     ltx_file_path, ltx_level_dir, Pos, CHECKPOINT_MODE_PASSIVE, CHECKPOINT_MODE_RESTART,
     CHECKPOINT_MODE_TRUNCATE, META_DIR_SUFFIX, TXID, WAL_FRAME_HEADER_SIZE, WAL_HEADER_SIZE,
@@ -217,8 +217,8 @@ pub struct SyncTiming {
     pub encode_write_us: u64,
     /// The sub-phases of `encode_write_us`, so a field inflation names its
     /// line instead of hiding in the aggregate: position resolution, the
-    /// WAL read (tail or full), page-map plus page collection, the LTX
-    /// encode, and the file write-and-rename.
+    /// WAL read and checksum scan, page selection, the LTX encode
+    /// (including VFS page reads), and the file write-and-rename.
     pub pos_us: u64,
     pub wal_read_us: u64,
     pub map_collect_us: u64,
@@ -1521,19 +1521,12 @@ impl Db {
         Ok(!m.is_empty())
     }
 
-    /// Read an incremental WAL image through the first invalid frame.
-    ///
-    /// SQLite can retain stale frames after a checkpoint restarts the logical
-    /// WAL. The frame checksum chain is the format's end marker, so grow a
-    /// prefix geometrically and stop when `WalReader` stops before the bytes
-    /// that were read. The geometric window keeps parsing linear overall and
-    /// reads at most one prior window past the valid end. The returned byte
-    /// count includes that discarded probe for an honest I/O ledger.
-    fn read_valid_wal_image(&mut self, info: &SyncInfo, start: usize) -> Result<(WalImage, usize)> {
-        let frame_size = self.page_size as usize + WAL_FRAME_HEADER_SIZE;
-        let offset = info.offset;
-        let salt1 = info.salt1;
-        let salt2 = info.salt2;
+    /// Scan a geometrically growing prefix. SQLite may leave a long stale
+    /// suffix on restart. Count the discarded probe as I/O, but never index
+    /// anything past the first bad salt or cumulative checksum.
+    fn read_valid_wal_image(&mut self, info: &SyncInfo, start: usize) -> Result<ScannedWal> {
+        let page_size = self.page_size;
+        let frame_size = page_size as usize + WAL_FRAME_HEADER_SIZE;
         let bounded = self.capture_output.is_some();
         Ok(self.with_wal_file(|file| {
             let length = file.file_len()?;
@@ -1550,82 +1543,88 @@ impl Db {
                 return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
             }
 
-            let tail_base = if start == WAL_HEADER_SIZE { 0 } else { start };
-            let mut bytes = file.read_exact_at(0, WAL_HEADER_SIZE)?;
-            let mut read_bytes = bytes.len();
+            let mut image = WalImage {
+                bytes: vec![0; WAL_HEADER_SIZE],
+                tail_base: if start == WAL_HEADER_SIZE { 0 } else { start },
+                file_len,
+            };
+            file.read_exact_into_at(0, &mut image.bytes)?;
+            let mut pages = WalPageMap::default();
+            let mut offset = info.offset;
+            let mut salts = (info.salt1, info.salt2);
             let mut cursor = start;
             let mut target_frames = 1_usize;
             loop {
                 let target_end = start
                     .saturating_add(target_frames.saturating_mul(frame_size))
                     .min(complete_end);
-                while target_end > cursor {
-                    let n = (target_end - cursor).min(65536);
-                    let chunk = file.read_exact_at(cursor as u64, n)?;
-                    if chunk.len() != n {
-                        return Err(std::io::ErrorKind::UnexpectedEof.into());
-                    }
-                    read_bytes += chunk.len();
-                    bytes.extend_from_slice(&chunk);
+                while cursor < target_end {
+                    let n = (target_end - cursor).min(crate::host::MAX_IO_WINDOW_BYTES);
+                    let base = image.bytes.len();
+                    image.bytes.resize(base + n, 0);
+                    file.read_exact_into_at(cursor as u64, &mut image.bytes[base..])?;
                     cursor += n;
                 }
 
-                let valid_end = {
-                    let parsed = if offset == WAL_HEADER_SIZE as i64 {
-                        WalReader::new(&bytes)
-                    } else if tail_base == 0 {
-                        WalReader::new_with_offset(&bytes, offset, salt1, salt2)
-                    } else {
-                        WalReader::new_with_offset_over_tail(
-                            &bytes,
-                            tail_base as i64,
-                            offset,
-                            salt1,
-                            salt2,
-                        )
-                    };
-                    let mut reader = parsed.map_err(|error| {
-                        std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
-                    })?;
-                    reader.page_map().map_err(|error| {
-                        std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
-                    })?;
-                    if reader.offset() == 0 {
-                        WAL_HEADER_SIZE
-                    } else {
-                        reader.offset() as usize + frame_size
-                    }
-                };
-
-                if valid_end < cursor {
-                    let keep = if tail_base == 0 {
-                        valid_end
-                    } else {
-                        WAL_HEADER_SIZE + valid_end.saturating_sub(tail_base)
-                    };
-                    bytes.truncate(keep);
-                    return Ok((
-                        WalImage {
-                            bytes,
-                            tail_base,
-                            file_len,
-                        },
-                        read_bytes,
-                    ));
+                // The preceding frame is already in this immutable prefix. Its
+                // stored checksum seeds the next window only after validation
+                // by the prior window (or verify's initial continuity check).
+                let invalid = |error| std::io::Error::new(std::io::ErrorKind::InvalidData, error);
+                let mut reader = image.reader_at(offset, salts).map_err(invalid)?;
+                if reader.page_size() != page_size {
+                    return Err(std::io::Error::other("WAL page size changed"));
                 }
-                if cursor == complete_end {
-                    return Ok((
-                        WalImage {
-                            bytes,
-                            tail_base,
-                            file_len,
-                        },
+                reader.scan_into(&mut pages).map_err(invalid)?;
+                salts = reader.salt();
+                offset = if reader.offset() == 0 {
+                    WAL_HEADER_SIZE as i64
+                } else {
+                    reader.offset() + frame_size as i64
+                };
+                if (offset as usize) < cursor || cursor == complete_end {
+                    let read_bytes = image.bytes.len();
+                    image
+                        .bytes
+                        .truncate(read_bytes - (cursor - offset as usize));
+                    let (page_map, max_offset, commit) = pages.finish(page_size);
+                    return Ok(ScannedWal {
+                        image,
+                        page_map,
+                        max_offset,
+                        commit,
+                        salts,
                         read_bytes,
-                    ));
+                    });
                 }
                 target_frames = target_frames.saturating_mul(2);
             }
         })?)
+    }
+
+    /// A failed seek can only restart at the header over a complete image.
+    /// The gap in a sparse tail must never be mistaken for an empty WAL.
+    fn scan_full_wal(&self, info: &mut SyncInfo) -> Result<ScannedWal> {
+        let image = WalImage::whole(self.read_wal_bytes()?);
+        let mut reader = match image.reader_at(info.offset, (info.salt1, info.salt2)) {
+            Err(WalError::PrevFrameMismatch) => {
+                info.offset = WAL_HEADER_SIZE as i64;
+                WalReader::new(&image.bytes)?
+            }
+            other => other?,
+        };
+        if reader.page_size() != self.page_size {
+            return Err(Error::Other("WAL page size changed".into()));
+        }
+        let (page_map, max_offset, commit) = reader.page_map()?;
+        let salts = reader.salt();
+        Ok(ScannedWal {
+            read_bytes: image.bytes.len(),
+            image,
+            page_map,
+            max_offset,
+            commit,
+            salts,
+        })
     }
 
     fn read_wal_bytes(&self) -> Result<Vec<u8>> {
@@ -1637,14 +1636,11 @@ impl Db {
         if length > 512 * 1024 * 1024 {
             return Err(Error::Other("capture WAL scratch budget exceeded".into()));
         }
-        let mut bytes = Vec::with_capacity(length as usize);
-        while (bytes.len() as u64) < length {
-            let n = (length - bytes.len() as u64).min(65536) as usize;
-            let chunk = file.read_exact_at(bytes.len() as u64, n)?;
-            if chunk.len() != n {
-                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
-            }
-            bytes.extend_from_slice(&chunk);
+        let mut bytes = vec![0; length as usize];
+        let mut cursor = 0;
+        for window in bytes.chunks_mut(crate::host::MAX_IO_WINDOW_BYTES) {
+            file.read_exact_into_at(cursor, window)?;
+            cursor += window.len() as u64;
         }
         if file.file_len()? != length {
             return Err(Error::Other("WAL changed during capture read".into()));
@@ -1682,50 +1678,35 @@ impl Db {
         self.last_sync_timing.pos_us = crate::host::telemetry_us().saturating_sub(phase);
         let phase = crate::host::telemetry_us();
 
-        // The incremental path reads only the valid checksum chain: the
-        // 32-byte WAL header, the previous frame when there is one, and the
-        // frames from `info.offset` on. A passive or restart checkpoint can
-        // leave a large physical suffix after SQLite restarts the logical WAL
-        // at its beginning. Reading to the physical file length made every
-        // Queue capture re-read that stale suffix because Queue cells cannot
-        // use size-triggered TRUNCATE checkpoints. The progressive reader
-        // doubles its valid-prefix window, then drops the bounded look-ahead
-        // after the first salt or checksum failure. The sparse image keeps
-        // every offset absolute, so the reader and page collectors remain
-        // unchanged. An I/O race or a previous-frame mismatch falls back to
-        // the full read the port always did.
-        let frame_size_bytes = self.page_size as i64 + WAL_FRAME_HEADER_SIZE as i64;
-        let mut wal = if info.snapshotting {
+        let ScannedWal {
+            image: wal,
+            page_map,
+            max_offset,
+            commit: wal_commit,
+            salts: (rd_salt1, rd_salt2),
+            read_bytes,
+        } = if info.snapshotting {
             self.last_sync_timing.wal_read_kind = 1;
-            let bytes = self.read_wal_bytes()?;
-            self.last_sync_timing.wal_read_bytes = bytes.len() as u64;
-            self.last_sync_timing.wal_len_bytes = bytes.len() as u64;
-            WalImage::whole(bytes)
+            self.scan_full_wal(&mut info)?
         } else {
-            let start = if info.offset <= WAL_HEADER_SIZE as i64 + frame_size_bytes {
-                WAL_HEADER_SIZE
-            } else {
-                (info.offset - frame_size_bytes) as usize
-            };
+            let frame_size = i64::from(self.page_size) + WAL_FRAME_HEADER_SIZE as i64;
+            let start = (info.offset - frame_size).max(WAL_HEADER_SIZE as i64) as usize;
             match self.read_valid_wal_image(&info, start) {
-                Ok((image, read_bytes)) => {
+                Ok(scan) => {
                     self.last_sync_timing.wal_read_kind =
                         if start == WAL_HEADER_SIZE { 2 } else { 0 };
-                    self.last_sync_timing.wal_read_bytes = read_bytes as u64;
-                    self.last_sync_timing.wal_len_bytes = image.file_len as u64;
-                    image
+                    scan
                 }
                 Err(_) => {
                     self.last_sync_timing.wal_read_kind = 3;
-                    let bytes = self.read_wal_bytes()?;
-                    self.last_sync_timing.wal_read_bytes = bytes.len() as u64;
-                    self.last_sync_timing.wal_len_bytes = bytes.len() as u64;
-                    WalImage::whole(bytes)
+                    self.scan_full_wal(&mut info)?
                 }
             }
         };
 
         self.last_sync_timing.wal_read_us = crate::host::telemetry_us().saturating_sub(phase);
+        self.last_sync_timing.wal_read_bytes = read_bytes as u64;
+        self.last_sync_timing.wal_len_bytes = wal.file_len as u64;
         self.last_sync_timing.wal_image_bytes = wal.bytes.len() as u64;
         self.last_sync_timing.snapshot = info.snapshotting;
         self.last_sync_timing.snapshot_reason = if info.snapshotting {
@@ -1735,40 +1716,6 @@ impl Db {
         };
         let phase = crate::host::telemetry_us();
 
-        // Choose the WAL reader start: from the header, or seek to info.offset.
-        // A previous-frame mismatch falls back to a full read (snapshot),
-        // mirroring NewWALReaderWithOffset's PrevFrameMismatchError handling
-        // (db.go:1565-1581).
-        // A previous-frame mismatch restarts the read from the header. The
-        // sparse tail image is zero-filled below `start`, so a from-header
-        // reader over it would see no valid frame and report "nothing to
-        // capture" — a silent miss the ship loop would then credit. The
-        // mismatch path therefore re-reads the complete WAL first, which is
-        // exactly the port's former full-read behavior on this branch.
-        let mismatch = !(info.offset == WAL_HEADER_SIZE as i64)
-            && matches!(
-                wal.reader_at(info.offset, info.salt1, info.salt2),
-                Err(crate::wal::WalError::PrevFrameMismatch)
-            );
-        if mismatch {
-            info.offset = WAL_HEADER_SIZE as i64;
-            if self.last_sync_timing.wal_read_kind == 0 {
-                let bytes = self.read_wal_bytes()?;
-                self.last_sync_timing.wal_read_kind = 3;
-                self.last_sync_timing.wal_read_bytes = bytes.len() as u64;
-                self.last_sync_timing.wal_len_bytes = bytes.len() as u64;
-                self.last_sync_timing.wal_image_bytes = bytes.len() as u64;
-                wal = WalImage::whole(bytes);
-            }
-        }
-        let mut rd = if info.offset == WAL_HEADER_SIZE as i64 {
-            WalReader::new(&wal.bytes).map_err(Error::from)?
-        } else {
-            wal.reader_at(info.offset, info.salt1, info.salt2)
-                .map_err(Error::from)?
-        };
-
-        let (page_map, max_offset, wal_commit) = rd.page_map().map_err(Error::from)?;
         if wal_commit > 0 {
             commit = wal_commit;
         }
@@ -1794,22 +1741,28 @@ impl Db {
             return Ok(false);
         }
 
-        let (rd_salt1, rd_salt2) = rd.salt();
-
+        // Only changed pages in the old image need sorting. New pages (or
+        // every snapshot page) form an ordered range, including growth that
+        // SQLite has already backfilled into the database.
+        let previous = if info.snapshotting {
+            0
+        } else {
+            info.prev_commit
+        };
+        let lock = lock_pgno(self.page_size);
+        // A consecutive range must not silently mask invalid WAL entries
+        // that the incremental encoder would otherwise reject.
+        if !info.snapshotting && (page_map.contains_key(&0) || page_map.contains_key(&lock)) {
+            return Err(Error::LTXCorrupted);
+        }
+        let mut changed = Vec::new();
+        if previous != 0 {
+            changed.extend(page_map.keys().copied().filter(|&pgno| pgno <= previous));
+        }
+        let growth = commit.saturating_sub(previous);
+        let count =
+            changed.len() as u64 + u64::from(growth) - u64::from(previous < lock && lock <= commit);
         if let Some(output) = &self.capture_output {
-            let lock = lock_pgno(self.page_size);
-            let count = if info.snapshotting {
-                u64::from(commit) - u64::from(commit >= lock)
-            } else {
-                let growth = commit.saturating_sub(info.prev_commit);
-                let lock_in_growth = info.prev_commit < lock && lock <= commit;
-                page_map
-                    .keys()
-                    .filter(|pgno| **pgno <= info.prev_commit)
-                    .count() as u64
-                    + u64::from(growth)
-                    - u64::from(lock_in_growth)
-            };
             if output.files.len() >= output.max_files
                 || u64::from(commit) * u64::from(self.page_size) > output.max_image_bytes
                 || count > output.remaining_pages as u64
@@ -1821,12 +1774,11 @@ impl Db {
             }
         }
 
-        // Build the page set for the encoder.
-        let pages: Vec<(u32, Vec<u8>)> = if info.snapshotting {
-            self.collect_snapshot_pages(&wal, &page_map, commit)?
-        } else {
-            self.collect_wal_pages(&wal, &page_map, info.prev_commit, commit)?
-        };
+        changed.sort_unstable();
+        let growth_pages = (previous..commit)
+            .map(|n| n + 1)
+            .filter(|&pgno| pgno != lock);
+        let pages = changed.into_iter().chain(growth_pages);
         self.last_sync_timing.map_collect_us = crate::host::telemetry_us().saturating_sub(phase);
         let phase = crate::host::telemetry_us();
 
@@ -1847,7 +1799,7 @@ impl Db {
         };
 
         // Encode the LTX file (with HeaderFlagNoChecksum, so post-apply is 0).
-        let encoded = ltx::encode_file(&header, &pages, 0)?;
+        let (encoded, _) = self.encode_capture(header, &wal, &page_map, pages)?;
         if self.capture_output.as_ref().is_some_and(|output| {
             output.files.len() >= output.max_files || encoded.len() > output.remaining_bytes
         }) {
@@ -1945,8 +1897,8 @@ impl Db {
             // No nested capture runs between the bound check and this handoff.
             // Shrinking to the encoded length avoids retaining encoder capacity.
             output.remaining_bytes -= encoded.len();
-            output.remaining_pages -= pages.len();
-            output.remaining_decoded -= pages.len() as u64 * u64::from(self.page_size);
+            output.remaining_pages -= count as usize;
+            output.remaining_decoded -= count * u64::from(self.page_size);
             output.files.push(CapturedLtx {
                 txid: tx_id,
                 bytes: encoded.into_boxed_slice(),
@@ -1955,57 +1907,39 @@ impl Db {
         Ok(true)
     }
 
-    /// Collects the page set for an incremental sync, in ascending page-number
-    /// order. Pages absent from the WAL growth range come from the database file
-    /// (Litestream #1292 / cellar #150).
-    fn collect_wal_pages(
+    /// Keep the encoded file private until the whole cut succeeds. Borrow WAL
+    /// bytes directly and reuse one VFS page for gaps in the committed image.
+    fn encode_capture(
         &self,
+        header: ltx::Header,
         wal: &WalImage,
         page_map: &HashMap<u32, i64>,
-        prev_commit: u32,
-        commit: u32,
-    ) -> Result<Vec<(u32, Vec<u8>)>> {
-        let mut pgnos: Vec<u32> = page_map.keys().copied().collect();
-        let lock = lock_pgno(self.page_size);
-        if commit > prev_commit {
-            for pgno in (prev_commit + 1)..=commit {
-                if pgno != lock && !page_map.contains_key(&pgno) {
-                    pgnos.push(pgno);
+        pages: impl Iterator<Item = u32>,
+    ) -> Result<(Vec<u8>, crate::Checksum)> {
+        let mut encoder = crate::codec::Encoder::new_legacy(Vec::new());
+        encoder.encode_header(header)?;
+        let mut rolling = if header.no_checksum() {
+            0
+        } else {
+            crate::CHECKSUM_FLAG
+        };
+        let mut scratch = Vec::new();
+        for pgno in pages {
+            let data = match page_map.get(&pgno) {
+                Some(&offset) => wal.page(offset, self.page_size)?,
+                None => {
+                    scratch.resize(self.page_size as usize, 0);
+                    self.read_db_page(pgno, &mut scratch)?;
+                    &scratch
                 }
+            };
+            if !header.no_checksum() {
+                rolling = crate::CHECKSUM_FLAG | (rolling ^ ltx::checksum_page(pgno, data));
             }
+            encoder.encode_page(ltx::PageHeader { pgno, flags: 0 }, data)?;
         }
-        pgnos.sort_unstable();
-
-        let mut out = Vec::with_capacity(pgnos.len());
-        for pgno in pgnos {
-            let data = match page_map.get(&pgno) {
-                Some(&offset) => wal.page(offset, self.page_size)?,
-                None => self.read_db_page(pgno)?,
-            };
-            out.push((pgno, data));
-        }
-        Ok(out)
-    }
-
-    /// Collects the full page set for a snapshot: every page `1..=commit`
-    /// (skipping the lock page), reading from the WAL where present, else the DB
-    /// file. Ported from `DB.writeLTXFromDB` (db.go:1725-1770).
-    fn collect_snapshot_pages(
-        &self,
-        wal: &WalImage,
-        page_map: &HashMap<u32, i64>,
-        commit: u32,
-    ) -> Result<Vec<(u32, Vec<u8>)>> {
-        let lock = lock_pgno(self.page_size);
-        let mut out = Vec::with_capacity(commit as usize);
-        for pgno in (1..=commit).filter(|pgno| *pgno != lock) {
-            let data = match page_map.get(&pgno) {
-                Some(&offset) => wal.page(offset, self.page_size)?,
-                None => self.read_db_page(pgno)?,
-            };
-            out.push((pgno, data));
-        }
-        Ok(out)
+        encoder.close(rolling)?;
+        Ok((encoder.writer, rolling))
     }
 
     /// Reads one page of the main database through the connection's VFS file,
@@ -2014,15 +1948,16 @@ impl Db {
     /// zeros: each paged epoch's opener snapshot shipped holes, and the next
     /// epoch restored a database whose integrity_check named every overflow
     /// chain (fleet, 2026-09-02). The VFS faults the page in instead.
-    fn read_db_page(&self, pgno: u32) -> Result<Vec<u8>> {
+    fn read_db_page(&self, pgno: u32, bytes: &mut [u8]) -> Result<()> {
         let offset = u64::from(
             pgno.checked_sub(1)
                 .ok_or_else(|| Error::Other("invalid database page".into()))?,
         ) * u64::from(self.page_size);
-        self.read_db_range(offset, self.page_size as usize)
+        self.read_db_range(offset, bytes)
     }
 
-    fn read_db_range(&self, offset: u64, length: usize) -> Result<Vec<u8>> {
+    fn read_db_range(&self, offset: u64, bytes: &mut [u8]) -> Result<()> {
+        let length = bytes.len();
         if length == 0 || length > 64 * 1024 || offset > i64::MAX as u64 {
             return Err(Error::Other("invalid database read range".into()));
         }
@@ -2040,8 +1975,7 @@ impl Db {
         if rc != ffi::SQLITE_OK || file.is_null() {
             return Err(std::io::Error::other("no main database file").into());
         }
-        let mut bytes = vec![0; length];
-        // SAFETY: SQLite supplies a live method table; bytes owns length
+        // SAFETY: SQLite supplies a live method table; bytes covers length
         // initialized bytes, and the checked offset fits SQLite's signed API.
         let rc = unsafe {
             let methods = (*file).pMethods;
@@ -2063,7 +1997,7 @@ impl Db {
                 std::io::Error::other(format!("read database range: sqlite rc {rc}")).into(),
             );
         }
-        Ok(bytes)
+        Ok(())
     }
 
     // ── Checkpointing ──────────────────────────────────────────────────────
@@ -2421,8 +2355,10 @@ impl Db {
         // VFS like every other database read.
         let pages = self.db_file_size()? / i64::from(self.page_size);
         let mut h = Crc64::new();
+        let mut page = vec![0; self.page_size as usize];
         for pgno in 1..=u32::try_from(pages).expect("page count") {
-            h.update(&self.read_db_page(pgno)?);
+            self.read_db_page(pgno, &mut page)?;
+            h.update(&page);
         }
         Ok((h.sum64(), pos))
     }
@@ -2462,18 +2398,8 @@ impl Db {
         };
         let (salt1, salt2) = rd.salt();
 
-        let pages = self.collect_snapshot_pages(&wal, &page_map, commit)?;
-
-        // A snapshot tracks the rolling post-apply checksum (MinTXID==1, no
-        // NoChecksum flag) — compute it the way decode_file verifies it.
         let lock = lock_pgno(self.page_size);
-        let mut rolling: crate::Checksum = crate::CHECKSUM_FLAG;
-        for (p, d) in &pages {
-            if *p != lock {
-                rolling = crate::CHECKSUM_FLAG | (rolling ^ ltx::checksum_page(*p, d));
-            }
-        }
-
+        let pages = (1..=commit).filter(|&pgno| pgno != lock);
         let header = ltx::Header {
             version: ltx::VERSION,
             flags: 0,
@@ -2490,7 +2416,7 @@ impl Db {
             node_id: 0,
         };
 
-        let encoded = ltx::encode_file(&header, &pages, rolling)?;
+        let (encoded, rolling) = self.encode_capture(header, &wal, &page_map, pages)?;
         w.write_all(&encoded)?;
 
         Ok(Pos::new(pos.txid, rolling))
@@ -2584,10 +2510,15 @@ fn read_wal_header(host: &crate::LtxHost, path: &Path) -> Result<[u8; WAL_HEADER
         .expect("the exact read has the header size"))
 }
 
-/// Reads one page's worth of bytes from an in-memory WAL buffer at the frame
-/// `offset` (the offset is the start of the *frame header*; the page data follows
-/// the 24-byte frame header). Mirrors `walFile.ReadAt(data, offset+WALFrameHeaderSize)`
-/// (db.go:1745,1787).
+struct ScannedWal {
+    image: WalImage,
+    page_map: HashMap<u32, i64>,
+    max_offset: i64,
+    commit: u32,
+    salts: (u32, u32),
+    read_bytes: usize,
+}
+
 /// What one sync read of the WAL: the whole file (`tail_base` 0), or the
 /// 32-byte header followed by the file's bytes from `tail_base` onward.
 /// Offsets stay absolute at every consumer; the image maps them.
@@ -2611,10 +2542,11 @@ impl WalImage {
     fn reader_at(
         &self,
         offset: i64,
-        salt1: u32,
-        salt2: u32,
-    ) -> std::result::Result<WalReader<'_>, crate::wal::WalError> {
-        if self.tail_base == 0 {
+        (salt1, salt2): (u32, u32),
+    ) -> std::result::Result<WalReader<'_>, WalError> {
+        if offset == WAL_HEADER_SIZE as i64 && self.tail_base == 0 {
+            WalReader::new(&self.bytes)
+        } else if self.tail_base == 0 {
             WalReader::new_with_offset(&self.bytes, offset, salt1, salt2)
         } else {
             WalReader::new_with_offset_over_tail(
@@ -2645,9 +2577,8 @@ impl WalImage {
 
     /// One page's worth of bytes at frame `offset` (the offset is the start of
     /// the *frame header*; the page data follows it).
-    fn page(&self, offset: i64, page_size: u32) -> Result<Vec<u8>> {
+    fn page(&self, offset: i64, page_size: u32) -> Result<&[u8]> {
         self.slice(offset + WAL_FRAME_HEADER_SIZE as i64, page_size as usize)
-            .map(<[u8]>::to_vec)
             .ok_or_else(|| {
                 Error::Io(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
