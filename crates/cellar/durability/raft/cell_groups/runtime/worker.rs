@@ -726,12 +726,13 @@ impl Worker {
             return;
         }
         if matches!(request.command, Command::PendingTransferQuorum) {
+            let proof = group.owner.pending_transfer_quorum();
+            if matches!(proof, Err(RuntimeError::NotReady)) {
+                group.wake(history, &mut self.order);
+            }
             reply(
                 request,
-                group
-                    .owner
-                    .pending_transfer_quorum()
-                    .map(|proof| Response::PendingTransferQuorum(Box::new(proof))),
+                proof.map(|proof| Response::PendingTransferQuorum(Box::new(proof))),
             );
             return;
         }
@@ -763,12 +764,16 @@ impl Worker {
             return;
         }
         if let Command::ListCells { start, limit } = request.command {
+            // These fast paths bypass the ordinary queue. A refused durable
+            // consumer can arm a flush even when the group has no Ready work
+            // and the embedding drives ticks manually.
+            let page = group.owner.list_cells(start, limit);
+            if matches!(page, Err(RuntimeError::NotReady)) {
+                group.wake(history, &mut self.order);
+            }
             reply(
                 request,
-                group
-                    .owner
-                    .list_cells(start, limit)
-                    .map(|value| Response::CellPage(Box::new(value))),
+                page.map(|value| Response::CellPage(Box::new(value))),
             );
             return;
         }
@@ -784,6 +789,9 @@ impl Worker {
         }
         if let Command::CaptureCheckpoint(pool) = &request.command {
             let source = group.owner.capture_checkpoint(pool);
+            if matches!(source, Err(CellGroupCheckpointError::NotReady)) {
+                group.wake(history, &mut self.order);
+            }
             reply(request, Ok(Response::CheckpointSource(Box::new(source))));
             return;
         }
@@ -954,12 +962,10 @@ impl Worker {
         while let Some(request) = group.pop_deferred() {
             reply(request, Err(RuntimeError::NotReady));
         }
-        // Retirement leaves the tick set, so a leading applied root would have
-        // no tick left to request its flush. Ask for it explicitly before
-        // checking `retirement_idle`; a deferred root then still becomes
-        // durable and the retirement retry succeeds. An error leaves the
-        // existing NotReady retry (and edge cases) unchanged.
-        let _ = group.owner.persist_root();
+        // Retirement removed the group from the tick set. Request the flush
+        // here so a retry can observe a durable root. Propagate owner failures
+        // instead of retrying a flush that could never be scheduled.
+        group.owner.persist_root()?;
         if group.write.is_some()
             || group.pending.is_some()
             || group.settled.is_some()
@@ -1915,10 +1921,16 @@ impl Worker {
                                 .select_read(cell, consistency, *term, *barrier)
                                 .map(reads::Selection::Cell)
                         }
-                        reads::ReadKind::Seed(target) => group
-                            .owner
-                            .select_seed(target, *term, *barrier)
-                            .map(reads::Selection::Seed),
+                        reads::ReadKind::Seed(target) => {
+                            let selection = group.owner.select_seed(target, *term, *barrier);
+                            // Selection runs after the group turn. ReadIndex
+                            // may have consumed its last outstanding effect.
+                            if barrier.is_some() && matches!(selection, Err(RuntimeError::NotReady))
+                            {
+                                group.wake(history, &mut self.order);
+                            }
+                            selection.map(reads::Selection::Seed)
+                        }
                         reads::ReadKind::Membership { minimum, mode } => {
                             if let reads::MembershipRead::Wake(generation) = mode {
                                 group.owner.check_park_wake(*generation)?;

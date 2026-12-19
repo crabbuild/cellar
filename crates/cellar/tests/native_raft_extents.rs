@@ -723,6 +723,60 @@ async fn exercise(max_roots: usize, reuse: bool) -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn listing_an_idle_group_drives_its_deferred_root_without_ticks() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let calls = Arc::new(Callbacks::default());
+    let class = counter(calls.clone())?;
+    let groups = [Group::new(class.schema_digest(), 1)?];
+    let increment = class.contract("Increment").context("Increment contract")?;
+    let app = application(class)?;
+    let store = Arc::new(object_store::memory::InMemory::new());
+    let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
+    groups[0]
+        .provision(root.path(), store.clone(), &domain)
+        .await?;
+    domain.shutdown().await;
+    let node = public_node::node_named(root.path(), app.clone(), "extent-native").await?;
+    let mut limits = Limits::unsealed(1024);
+    limits.consensus.tick_interval_ms = None;
+    let service = start(&node, app, store, &groups, 1, 1, limits).await?;
+    let result = async {
+        let group = RaftCellsOperator::new(&service).group(groups[0].birth.history)?;
+        let cell = service.cell(groups[0].cell.clone())?;
+        cell.enroll(
+            CellEnrollmentRequest {
+                creation: ProposalId::new([40; 16])?,
+                durability: Durability::Quorum,
+            },
+            TIMEOUT,
+        )
+        .await?;
+        write_with(Durability::Quorum, &cell, &increment, 1, 1, &calls).await?;
+        let status = group.status().await?;
+        ensure!(status.durable != Some(status.applied));
+        ensure!(matches!(
+            group.list_cells(0, 1, TIMEOUT).await,
+            Err(RuntimeError::NotReady)
+        ));
+        tokio::time::timeout(TIMEOUT, async {
+            while group.status().await?.durable != Some(status.applied) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .context("listing did not schedule the root flush")??;
+        let page = group.list_cells(0, 1, TIMEOUT).await?;
+        ensure!(page.applied == status.applied && page.entries.len() == 1);
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    let closed = close(node, service).await;
+    result?;
+    closed
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn a_small_page_quota_seals_deferred_roots_before_they_fill_it() -> Result<()> {
     // Each write copies two or three pages here. Without an earlier seal the
     // group exhausts this quota, and fails for good, before its 100th write.
@@ -858,6 +912,16 @@ async fn defer_roots(manifest_pages: usize, writes: u64, crash_at: u64) -> Resul
                 )
                 .await?;
             ensure!(replayed.result == value.to_be_bytes());
+            // The last acknowledged command for each cell was in the
+            // unsealed suffix. A retry must resolve from its replayed receipt.
+            let before = calls.count(cell.history());
+            let duplicate =
+                write_with(Durability::Quorum, &cell, &increment, value, 1, &calls).await?;
+            ensure!(duplicate.result == replayed.result);
+            ensure!(
+                calls.count(cell.history()) == before,
+                "replay reran a command"
+            );
             let next =
                 write_with(Durability::Quorum, &cell, &increment, value + 1, 1, &calls).await?;
             ensure!(next.result == (value + 1).to_be_bytes());

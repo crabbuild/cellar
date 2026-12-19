@@ -30,6 +30,7 @@ pub(super) struct SqlOpening {
     refund_until: Option<u64>,
     forecast: Option<SettlementForecast>,
     growing: bool,
+    deferred: bool,
     releases: Option<tokio::sync::watch::Receiver<()>>,
     capacity_retry: Option<BoxFuture<'static, ()>>,
     cleanup: Option<CleanupTask>,
@@ -63,6 +64,7 @@ impl SqlOpening {
             refund_until: None,
             forecast: None,
             growing: false,
+            deferred: false,
             releases: None,
             capacity_retry: None,
             cleanup: None,
@@ -126,11 +128,38 @@ impl SqlOpening {
                 return Err(overloaded());
             }
             // A release can reach the SQL worker after the wait budget.
-            if self.capacity_retry.is_some() && self.refund_until.is_some_and(|at| now >= at) {
+            if (self.deferred || self.capacity_retry.is_some())
+                && self.refund_until.is_some_and(|at| now >= at)
+            {
                 return Err(overloaded());
             }
         }
         Ok(())
+    }
+
+    /// Keep the original refund and settlement budget while waiting for
+    /// an earlier opening. No physical lane or release subscription yet.
+    pub(super) fn defer(&mut self) {
+        self.deferred = true;
+        self.capacity_time = self
+            .performance
+            .as_ref()
+            .map(|p| p.timer(Operation::SqlWorkspaceCapacity));
+    }
+
+    pub(super) fn deferred(&self) -> bool {
+        self.deferred
+    }
+
+    pub(super) fn try_promote(&mut self, available: bool) -> Result<bool, ExecutionError> {
+        self.check_capacity_deadline()?;
+        if available {
+            self.deferred = false;
+            if let Some(timer) = self.capacity_time.take() {
+                timer.finish(true);
+            }
+        }
+        Ok(available)
     }
 
     /// This opening owns one worker lane while waiting for a refund.

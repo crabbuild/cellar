@@ -4094,7 +4094,9 @@ impl CellGroupOwner {
                         continue;
                     }
                     if lazy {
-                        if lag == 0 || self.root_unsealed_since_ms.is_none() {
+                        if self.options.root_seal_interval_ms.is_some()
+                            && (lag == 0 || self.root_unsealed_since_ms.is_none())
+                        {
                             // The oldest entry of this unsealed run sets the
                             // optional interval deadline.
                             self.root_unsealed_since_ms = Some(self.mono_now()?);

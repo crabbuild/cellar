@@ -17,6 +17,10 @@ use std::{
 struct Owed {
     // A pack whose file sync already ran owes only the directory barrier.
     packs: Vec<(Arc<Pack>, Option<HostFile>)>,
+    // Totals for this exact queue. Sampling pressure on every apply must
+    // stay constant-time as the unsealed suffix grows.
+    pages: usize,
+    bytes: u64,
     generation: u64,
 }
 
@@ -61,6 +65,8 @@ impl PackBarriers {
         let mut owed = self.owed()?;
         for (pack, _) in &packs {
             pack.owed.store(true, Ordering::Release);
+            owed.pages += pack.records.len();
+            owed.bytes += pack.length;
         }
         owed.packs.extend(packs);
         owed.generation += 1;
@@ -74,12 +80,9 @@ impl PackBarriers {
         free_bytes: u64,
     ) -> Result<PageBarrier, ManifestError> {
         let owed = self.owed()?;
-        let (pages, bytes) = owed.packs.iter().fold((0, 0), |(pages, bytes), (pack, _)| {
-            (pages + pack.records.len(), bytes + pack.length)
-        });
         Ok(PageBarrier {
             generation: owed.generation,
-            crowded: pages != 0 && (pages >= free_pages || bytes >= free_bytes),
+            crowded: owed.pages != 0 && (owed.pages >= free_pages || owed.bytes >= free_bytes),
             owed: self.clone(),
         })
     }
@@ -105,6 +108,8 @@ impl PackBarriers {
         }
         let (mut packs, through) = {
             let mut owed = self.owed()?;
+            owed.pages = 0;
+            owed.bytes = 0;
             (std::mem::take(&mut owed.packs), owed.generation)
         };
         let synced = (|| {

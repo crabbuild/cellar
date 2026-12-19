@@ -347,3 +347,43 @@ fn release_between_allocation_and_join_is_observed_without_polling() -> anyhow::
     runtime.block_on(domain.shutdown());
     Ok(())
 }
+
+#[test]
+fn deferred_opener_keeps_completion_budget_without_taking_a_lane() -> anyhow::Result<()> {
+    let runtime = runtime()?;
+    let domain = crate::asyncrt::ExecutionDomain::new(runtime.handle().clone());
+    let token = domain.services().domain_token().unwrap();
+    let fixture = Fixture::new()?;
+    let now = token.mono_ms()?;
+    let deferred = |name, start, end| -> anyhow::Result<_> {
+        let mut opening = fixture
+            .opening(&token, name)?
+            .growing_wal(true)
+            .wait_for_capacity_before(now + 10_000)
+            .reserve_completion_time(start, end);
+        opening.defer();
+        Ok(opening)
+    };
+    let mut first = deferred("Counter:first", now, now + 10_000)?;
+    let mut expired = deferred("Counter:expired", 0, 0)?;
+    let mut cancelled = deferred("Counter:cancelled", now, now + 10_000)?;
+    assert!(!first.try_promote(false)?);
+    assert!(first.deferred());
+    assert!(matches!(
+        expired.try_promote(true),
+        Err(ExecutionError::Refused(CommandFailure::Overloaded))
+    ));
+    cancelled.close(&waker())?;
+    assert_eq!(fixture.lane.available_permits(), 1);
+    fixture.empty()?;
+    assert!(first.try_promote(true)?);
+    assert!(!first.deferred());
+    let root = runtime.block_on(std::future::poll_fn(|cx| poll_root(&mut first, cx)))?;
+    assert_eq!(fixture.images.usage()?.workspaces, 1);
+    drop(root);
+    drop(first);
+    drop(expired);
+    fixture.empty()?;
+    runtime.block_on(domain.shutdown());
+    Ok(())
+}
