@@ -1226,6 +1226,340 @@ async fn ordinary_mutations_serve_before_their_root_and_replay_after_restart() -
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn root_seal_interval_defers_an_idle_tick_until_the_oldest_unsealed_entry_ages() -> Result<()>
+{
+    let mut cluster = Cluster::with_options(RaftRuntimeOptions {
+        tick_interval_ms: None,
+        root_seal_interval_ms: Some(60_000),
+        ..Default::default()
+    })
+    .await?;
+    cluster.elect().await?;
+    let route = cluster.birth.route().clone();
+    let cell = history(&route, "alpha")?;
+    let mut bytes = images::image(None, "CREATE TABLE value(n); INSERT INTO value VALUES (1);")?;
+    let cut = images::Cut::new(&[], &bytes, 0, true, false);
+    cluster.voters[0]
+        .owner
+        .as_mut()
+        .unwrap()
+        .propose(request(&route, cell.clone(), 1, &cut)?)?;
+    cluster.drive_with_flush(false, None, false).await?;
+    let enrolled = cluster.voters[0]
+        .owner
+        .as_ref()
+        .unwrap()
+        .manifest()
+        .marker()
+        .clone();
+    let enrolled = enrolled.position();
+    let after_two = images::image(Some(&bytes), "UPDATE value SET n = n + 1;")?;
+    let cut = images::Cut::new(&bytes, &after_two, 1, true, false);
+    cluster.voters[0]
+        .owner
+        .as_mut()
+        .unwrap()
+        .propose(request(&route, cell.clone(), 2, &cut)?)?;
+    cluster.drive_with_flush(false, None, false).await?;
+    bytes = after_two;
+    let applied_two = cluster.voters[0].owner.as_ref().unwrap().status()?.applied;
+    assert!(applied_two.index.get() > enrolled.index.get());
+    for voter in &cluster.voters {
+        let durable = voter.log.cell_groups()?[0]
+            .group_manifest()?
+            .context("durable root")?;
+        assert_eq!(durable.position(), enrolled);
+    }
+    // Two idle ticks before the interval elapses leave the lazy root unsealed:
+    // with the option unset the first tick would have sealed it.
+    for _ in 0..2 {
+        for voter in &mut cluster.voters {
+            voter.owner.as_mut().unwrap().tick()?;
+        }
+        cluster.drive_with_flush(false, None, false).await?;
+    }
+    for voter in &cluster.voters {
+        let durable = voter.log.cell_groups()?[0]
+            .group_manifest()?
+            .context("durable root")?;
+        assert_eq!(durable.position(), enrolled);
+        assert_eq!(
+            voter.owner.as_ref().unwrap().status()?.durable,
+            Some(enrolled)
+        );
+    }
+    // A later election-stable log write can still fold the leading applied
+    // root into its own sync; the newest root then stays lazy.
+    let after_three = images::image(Some(&bytes), "UPDATE value SET n = n + 1;")?;
+    let cut = images::Cut::new(&bytes, &after_three, 2, true, false);
+    cluster.voters[0]
+        .owner
+        .as_mut()
+        .unwrap()
+        .propose(request(&route, cell.clone(), 3, &cut)?)?;
+    cluster.drive_with_flush(false, None, false).await?;
+    let applied_three = cluster.voters[0].owner.as_ref().unwrap().status()?.applied;
+    assert!(applied_three.index.get() > applied_two.index.get());
+    for voter in &cluster.voters {
+        let durable = voter.log.cell_groups()?[0]
+            .group_manifest()?
+            .context("durable root")?;
+        assert_eq!(durable.position(), applied_two);
+    }
+    for _ in 0..2 {
+        for voter in &mut cluster.voters {
+            voter.owner.as_mut().unwrap().tick()?;
+        }
+        cluster.drive_with_flush(false, None, false).await?;
+    }
+    for voter in &cluster.voters {
+        let durable = voter.log.cell_groups()?[0]
+            .group_manifest()?
+            .context("durable root")?;
+        assert_eq!(durable.position(), applied_two);
+        assert_eq!(
+            voter.owner.as_ref().unwrap().status()?.durable,
+            Some(applied_two)
+        );
+    }
+    // An explicit flush request bypasses the interval, as archive coverage and
+    // durable-root consumers need.
+    for voter in &mut cluster.voters {
+        assert!(voter.owner.as_mut().unwrap().persist_root()?.is_some());
+    }
+    cluster.drive_with_flush(false, None, false).await?;
+    for voter in &cluster.voters {
+        assert_eq!(
+            voter.log.cell_groups()?[0].group_manifest()?.as_ref(),
+            Some(
+                cluster.voters[0]
+                    .owner
+                    .as_ref()
+                    .unwrap()
+                    .manifest()
+                    .marker()
+            )
+        );
+        assert_eq!(
+            voter.owner.as_ref().unwrap().status()?.durable,
+            Some(applied_three)
+        );
+    }
+    cluster.close().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn root_seal_interval_deadline_lets_an_idle_tick_seal_the_applied_root() -> Result<()> {
+    const INTERVAL_MS: u64 = 80;
+    let mut cluster = Cluster::with_options(RaftRuntimeOptions {
+        tick_interval_ms: None,
+        root_seal_interval_ms: Some(INTERVAL_MS),
+        ..Default::default()
+    })
+    .await?;
+    cluster.elect().await?;
+    let route = cluster.birth.route().clone();
+    let cell = history(&route, "alpha")?;
+    let bytes = images::image(None, "CREATE TABLE value(n); INSERT INTO value VALUES (1);")?;
+    let enroll = images::Cut::new(&[], &bytes, 0, true, false);
+    cluster.voters[0].owner.as_mut().unwrap().propose(request(
+        &route,
+        cell.clone(),
+        1,
+        &enroll,
+    )?)?;
+    cluster.drive_with_flush(false, None, false).await?;
+    let after = images::image(Some(&bytes), "UPDATE value SET n = n + 1;")?;
+    let cut = images::Cut::new(&bytes, &after, 1, true, false);
+    cluster.voters[0]
+        .owner
+        .as_mut()
+        .unwrap()
+        .propose(request(&route, cell.clone(), 2, &cut)?)?;
+    cluster.drive_with_flush(false, None, false).await?;
+    let applied = cluster.voters[0]
+        .owner
+        .as_ref()
+        .unwrap()
+        .manifest()
+        .marker()
+        .clone();
+    assert!(
+        cluster.voters[0].owner.as_ref().unwrap().status()?.durable != Some(applied.position())
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(INTERVAL_MS + 60)).await;
+    for voter in &mut cluster.voters {
+        voter.owner.as_mut().unwrap().tick()?;
+    }
+    cluster.drive_with_flush(false, None, false).await?;
+    for voter in &cluster.voters {
+        assert_eq!(
+            voter.log.cell_groups()?[0].group_manifest()?.as_ref(),
+            Some(&applied)
+        );
+    }
+    cluster.close().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn root_seal_interval_stays_bounded_by_lazy_entries_and_non_lazy_entries() -> Result<()> {
+    let mut cluster = Cluster::with_options(RaftRuntimeOptions {
+        tick_interval_ms: None,
+        root_seal_interval_ms: Some(60_000),
+        ..Default::default()
+    })
+    .await?;
+    cluster.elect().await?;
+    let route = cluster.birth.route().clone();
+    let cell = history(&route, "alpha")?;
+    let mut bytes = images::image(None, "CREATE TABLE value(n); INSERT INTO value VALUES (1);")?;
+    let cut = images::Cut::new(&[], &bytes, 0, true, false);
+    cluster.voters[0]
+        .owner
+        .as_mut()
+        .unwrap()
+        .propose(request(&route, cell.clone(), 1, &cut)?)?;
+    cluster.drive_with_flush(false, None, false).await?;
+    let enrolled = cluster.voters[0]
+        .owner
+        .as_ref()
+        .unwrap()
+        .manifest()
+        .marker()
+        .position();
+    for sequence in 2..=34u64 {
+        let after = images::image(Some(&bytes), "UPDATE value SET n = n + 1;")?;
+        let cut = images::Cut::new(&bytes, &after, sequence - 1, true, false);
+        cluster.voters[0].owner.as_mut().unwrap().propose(request(
+            &route,
+            cell.clone(),
+            sequence,
+            &cut,
+        )?)?;
+        cluster.drive_with_flush(false, None, false).await?;
+        bytes = after;
+        let applied = cluster.voters[0].owner.as_ref().unwrap().status()?.applied;
+        for voter in &cluster.voters {
+            let durable = voter.log.cell_groups()?[0]
+                .group_manifest()?
+                .context("durable root")?
+                .position();
+            assert!(
+                applied.index.get().saturating_sub(durable.index.get()) <= 256,
+                "lazy root lag exceeded its entry bound at sequence {sequence}"
+            );
+        }
+    }
+    let applied = cluster.voters[0].owner.as_ref().unwrap().status()?.applied;
+    let durable = cluster.voters[0].log.cell_groups()?[0]
+        .group_manifest()?
+        .context("durable root")?
+        .position();
+    assert!(
+        durable.index.get() > enrolled.index.get(),
+        "the entry bound did not force an intermediate seal"
+    );
+    assert_eq!(applied.index.get() - durable.index.get(), 1);
+
+    // An enrollment is not a lazy mutation, so it seals the leading root first
+    // and then applies with its own synchronous root write.
+    let beta = history(&route, "beta")?;
+    let beta_bytes = images::image(None, "CREATE TABLE value(n); INSERT INTO value VALUES (2);")?;
+    let beta_cut = images::Cut::new(&[], &beta_bytes, 0, true, false);
+    cluster.voters[0]
+        .owner
+        .as_mut()
+        .unwrap()
+        .propose(request(&route, beta, 1, &beta_cut)?)?;
+    cluster.drive_with_flush(false, None, false).await?;
+    let applied = cluster.voters[0].owner.as_ref().unwrap().status()?.applied;
+    for voter in &cluster.voters {
+        assert_eq!(
+            voter.log.cell_groups()?[0].group_manifest()?.as_ref(),
+            Some(
+                cluster.voters[0]
+                    .owner
+                    .as_ref()
+                    .unwrap()
+                    .manifest()
+                    .marker()
+            )
+        );
+        assert_eq!(
+            voter.owner.as_ref().unwrap().status()?.durable,
+            Some(applied)
+        );
+    }
+    cluster.close().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn root_seal_interval_deferred_roots_replay_to_the_applied_state_after_restart() -> Result<()>
+{
+    let mut cluster = Cluster::with_options(RaftRuntimeOptions {
+        tick_interval_ms: None,
+        root_seal_interval_ms: Some(60_000),
+        ..Default::default()
+    })
+    .await?;
+    cluster.elect().await?;
+    let route = cluster.birth.route().clone();
+    let cell = history(&route, "alpha")?;
+    let mut bytes = images::image(None, "CREATE TABLE value(n); INSERT INTO value VALUES (1);")?;
+    let cut = images::Cut::new(&[], &bytes, 0, true, false);
+    cluster.voters[0]
+        .owner
+        .as_mut()
+        .unwrap()
+        .propose(request(&route, cell.clone(), 1, &cut)?)?;
+    cluster.drive_with_flush(false, None, false).await?;
+    for sequence in 2..=5u64 {
+        let after = images::image(Some(&bytes), "UPDATE value SET n = n + 1;")?;
+        let cut = images::Cut::new(&bytes, &after, sequence - 1, true, false);
+        cluster.voters[0].owner.as_mut().unwrap().propose(request(
+            &route,
+            cell.clone(),
+            sequence,
+            &cut,
+        )?)?;
+        cluster.drive_with_flush(false, None, false).await?;
+        bytes = after;
+    }
+    let applied = cluster.voters[0]
+        .owner
+        .as_ref()
+        .unwrap()
+        .manifest()
+        .marker()
+        .clone();
+    for voter in &cluster.voters {
+        let durable = voter.log.cell_groups()?[0]
+            .group_manifest()?
+            .context("durable root")?;
+        assert!(durable.position().index.get() < applied.position().index.get());
+    }
+    // The interval deferred the roots, so the restarted follower must replay
+    // the committed suffix from its durable root to the same applied root.
+    cluster.restart(2).await?;
+    cluster.drive_with_flush(false, None, false).await?;
+    cluster.voters[0]
+        .owner
+        .as_mut()
+        .unwrap()
+        .read_index(b"replayed".to_vec())?;
+    cluster.drive_with_flush(false, None, false).await?;
+    let replayed = cluster.voters[2].owner.as_ref().unwrap();
+    assert_eq!(replayed.manifest().marker(), &applied);
+    let (_, CellImagePin::Materialized(pin)) =
+        replayed.manifest().pin_cell(&cell.cell).context("cell")?
+    else {
+        anyhow::bail!("image")
+    };
+    assert_eq!(images::read(&pin)?, bytes);
+    cluster.close().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn physical_owner_rejects_exhausted_peer_entry_counters() -> Result<()> {
     let mut cluster = Cluster::new().await?;
     let before = cluster.voters[0].owner.as_ref().unwrap().status()?;

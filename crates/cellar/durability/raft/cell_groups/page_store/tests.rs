@@ -225,6 +225,58 @@ fn a_deferred_pack_stays_unpersisted_until_its_barrier_settles() {
 }
 
 #[test]
+fn owed_packs_crowd_their_store_until_they_settle() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = open(temp.path());
+    let fill = |store: &mut ManifestPageStore, pages: std::ops::Range<u8>| {
+        for page in pages {
+            store.put(digest(&[page]), &[page]).unwrap();
+        }
+    };
+    // Settled pages use quota, but collection can already release them.
+    fill(&mut store, 0..40);
+    assert!(!store.barrier().unwrap().crowded());
+
+    // Of 64 pages, 11 are owed with 13 free, and then 12 with 12 free.
+    store.defer_barriers(true);
+    fill(&mut store, 40..51);
+    let roomy = store.barrier().unwrap();
+    assert!(!roomy.crowded());
+    fill(&mut store, 51..52);
+    let barrier = store.barrier().unwrap();
+    assert!(barrier.crowded());
+    assert!(!roomy.crowded());
+
+    barrier.settle().unwrap();
+    assert!(!barrier.crowded());
+    assert!(!store.barrier().unwrap().crowded());
+
+    // A full store that owes nothing has no pack for a settle to release.
+    store.defer_barriers(false);
+    fill(&mut store, 52..64);
+    assert_eq!(store.usage().pages, 64);
+    assert!(!store.barrier().unwrap().crowded());
+}
+
+#[test]
+fn owed_packs_crowd_a_store_by_bytes_before_its_page_limit() {
+    const BYTES: u64 = 8192;
+    let temp = tempfile::tempdir().unwrap();
+    let mut store =
+        ManifestPageStore::open(temp.path(), Arc::new(DirectFileSystem), 1024, BYTES, 16).unwrap();
+    store.defer_barriers(true);
+    let mut crowded = 0;
+    for page in 0..16 {
+        store.put(digest(&[page; 256]), &[page; 256]).unwrap();
+        let used = store.usage().bytes;
+        assert_eq!(store.barrier().unwrap().crowded(), used >= BYTES - used);
+        crowded += usize::from(store.barrier().unwrap().crowded());
+    }
+    assert!((1..16).contains(&crowded));
+    assert!(store.usage().pages < 512);
+}
+
+#[test]
 fn equal_page_generations_in_separate_groups_require_independent_proofs() {
     let a = tempfile::tempdir().unwrap();
     let b = tempfile::tempdir().unwrap();

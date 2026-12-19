@@ -9,12 +9,13 @@ mod public_node;
 use anyhow::{ensure, Context as _, Result};
 use cellar::raft::hosting::{
     CatalogOptions, CellGroupArchiveLimits, CellGroupBirthSpec, CellGroupCheckpointLimits,
-    CellGroupCheckpointPolicy, CellGroupNodeArchiveOptions, CellRange, DirectoryLimits,
-    InitialMember, LogOpenMode, NodeRaft, NodeRaftConfig, NodeRaftListeners, RaftCellsConfig,
-    RaftCellsOperator, RaftCellsServices, RaftExtentLimits, RaftExtentOptions, RaftGroupAssignment,
-    RaftGroupPlacement, RaftHostOptions, RaftNamespaceConfig, RaftNamespaceInitialization,
-    RaftNamespaceProvisioning, RaftPeerNode, RaftRuntimeOptions, RaftTls, ReplicaLogOptions,
-    RouteEpoch, RuntimeError, TransportOptions, VersionKeys, VersionSigningKey,
+    CellGroupCheckpointPolicy, CellGroupNodeArchiveOptions, CellGroupNodeLimits, CellRange,
+    DirectoryLimits, InitialMember, LogOpenMode, NodeRaft, NodeRaftConfig, NodeRaftListeners,
+    RaftCellsConfig, RaftCellsOperator, RaftCellsServices, RaftExtentLimits, RaftExtentOptions,
+    RaftGroupAssignment, RaftGroupPlacement, RaftHostOptions, RaftNamespaceConfig,
+    RaftNamespaceInitialization, RaftNamespaceProvisioning, RaftPeerNode, RaftRuntimeOptions,
+    RaftTls, ReplicaLogOptions, RouteEpoch, RuntimeError, TransportOptions, VersionKeys,
+    VersionSigningKey,
 };
 use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use cellar::sdk::{consensus::*, *};
@@ -114,8 +115,12 @@ impl Group {
     }
 
     async fn ready(&self, service: &RaftCells) -> Result<RaftCellHandle> {
+        self.ready_within(TIMEOUT, service).await
+    }
+
+    async fn ready_within(&self, timeout: Duration, service: &RaftCells) -> Result<RaftCellHandle> {
         let group = RaftCellsOperator::new(service).group(self.birth.history)?;
-        tokio::time::timeout(TIMEOUT, async {
+        tokio::time::timeout(timeout, async {
             loop {
                 if group
                     .status()
@@ -132,6 +137,66 @@ impl Group {
     }
 }
 
+/// The limits one test starts its node with.
+struct Limits {
+    host: RaftHostOptions,
+    consensus: RaftRuntimeOptions,
+    shared: CellGroupNodeLimits,
+}
+
+impl Limits {
+    fn new(host: RaftHostOptions) -> Self {
+        let mut shared = public_node::limits();
+        shared.namespaces.max_namespaces = 2;
+        Self {
+            host,
+            consensus: RaftRuntimeOptions {
+                max_groups: 2,
+                tick_interval_ms: Some(20),
+                ..Default::default()
+            },
+            shared,
+        }
+    }
+
+    fn archived(host: RaftHostOptions) -> Self {
+        let mut limits = Self::new(host);
+        if limits.host.extents.is_some() {
+            limits.shared.controller.checkpoints = Some(CellGroupCheckpointPolicy {
+                interval_entries: 1,
+                max_parallel: 1,
+            });
+            limits.shared.checkpoints = Some(CellGroupCheckpointLimits {
+                max_sources: 2,
+                max_retained_bytes: 32 * 1024 * 1024,
+                max_cells: 32,
+                max_transfer_bytes: 32 * 1024 * 1024,
+                max_chunk_bytes: 4096,
+            });
+            limits.shared.archive = Some(CellGroupNodeArchiveOptions {
+                io: Default::default(),
+                uploads: Default::default(),
+                tails: Default::default(),
+            });
+        }
+        limits
+    }
+
+    /// Leave only the group owner's own bounds to seal a root. Nothing archives
+    /// or checkpoints, and idle ticks wait out the longest interval.
+    fn unsealed(manifest_pages: usize) -> Self {
+        let mut limits = Self::new(RaftHostOptions {
+            max_groups: 2,
+            poll_ms: 10,
+            extents: Some(RaftExtentOptions::default()),
+            ..Default::default()
+        });
+        limits.consensus.root_seal_interval_ms = Some(60_000);
+        limits.shared.manifest_pages = manifest_pages;
+        limits
+    }
+}
+
 async fn start(
     node: &Node,
     application: Arc<dyn Application>,
@@ -139,8 +204,13 @@ async fn start(
     groups: &[Group],
     attached: usize,
     generation: u8,
-    mut host: RaftHostOptions,
+    limits: Limits,
 ) -> Result<RaftCells> {
+    let Limits {
+        mut host,
+        consensus,
+        shared,
+    } = limits;
     let listeners = NodeRaftListeners {
         control: tokio::net::TcpListener::bind("127.0.0.1:0").await?,
         data: tokio::net::TcpListener::bind("127.0.0.1:0").await?,
@@ -168,37 +238,13 @@ async fn start(
         },
     );
     log.max_groups = 2;
-    let mut shared = public_node::limits();
-    shared.namespaces.max_namespaces = 2;
-    if host.extents.is_some() {
-        shared.controller.checkpoints = Some(CellGroupCheckpointPolicy {
-            interval_entries: 1,
-            max_parallel: 1,
-        });
-        shared.checkpoints = Some(CellGroupCheckpointLimits {
-            max_sources: 2,
-            max_retained_bytes: 32 * 1024 * 1024,
-            max_cells: 32,
-            max_transfer_bytes: 32 * 1024 * 1024,
-            max_chunk_bytes: 4096,
-        });
-        shared.archive = Some(CellGroupNodeArchiveOptions {
-            io: Default::default(),
-            uploads: Default::default(),
-            tails: Default::default(),
-        });
-    }
     host.max_input_bytes = shared.dispatch.max_input_bytes;
     NodeRaft::new(node)
         .start_raft_cells(
             RaftCellsConfig {
                 infrastructure: NodeRaftConfig {
                     log,
-                    consensus: RaftRuntimeOptions {
-                        max_groups: 2,
-                        tick_interval_ms: Some(20),
-                        ..Default::default()
-                    },
+                    consensus,
                     transport: TransportOptions::default(),
                 },
                 catalog: CatalogOptions::default(),
@@ -332,6 +378,17 @@ async fn write(
     amount: i64,
     callbacks: &Callbacks,
 ) -> Result<CommandReceipt> {
+    write_with(Durability::S3, cell, contract, sequence, amount, callbacks).await
+}
+
+async fn write_with(
+    durability: Durability,
+    cell: &RaftCellHandle,
+    contract: &OperationContract,
+    sequence: u64,
+    amount: i64,
+    callbacks: &Callbacks,
+) -> Result<CommandReceipt> {
     let retry_until_ms = u64::try_from(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
@@ -341,7 +398,7 @@ async fn write(
         CommandId::new(ClientId::new([7; 16])?, sequence)?,
         retry_until_ms,
     );
-    options.durability = Durability::S3;
+    options.durability = durability;
     let deadline = tokio::time::Instant::now() + options.timeout;
     loop {
         options.timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -412,10 +469,10 @@ async fn extent_activation_requires_physical_admission_before_catalog_mutation()
         &[group],
         1,
         1,
-        RaftHostOptions {
+        Limits::archived(RaftHostOptions {
             max_groups: 2,
             ..Default::default()
-        },
+        }),
     )
     .await;
     node.shutdown(ShutdownMode::Preserve).await?;
@@ -474,7 +531,16 @@ async fn exercise(max_roots: usize, reuse: bool) -> Result<()> {
         .context("extent options")?
         .reuse_cell_writers = reuse;
     let node = public_node::node_named(root.path(), app.clone(), "extent-native").await?;
-    let service = start(&node, app.clone(), store.clone(), &groups, 2, 1, options).await?;
+    let service = start(
+        &node,
+        app.clone(),
+        store.clone(),
+        &groups,
+        2,
+        1,
+        Limits::archived(options),
+    )
+    .await?;
     let result = async {
         let a = groups[0].ready(&service).await?;
         let b = groups[1].ready(&service).await?;
@@ -572,7 +638,7 @@ async fn exercise(max_roots: usize, reuse: bool) -> Result<()> {
         &groups,
         1,
         2,
-        host(max_roots),
+        Limits::archived(host(max_roots)),
     )
     .await?;
     let result = async {
@@ -610,7 +676,16 @@ async fn exercise(max_roots: usize, reuse: bool) -> Result<()> {
     closed?;
 
     let node = public_node::node_named(root.path(), app.clone(), "extent-native").await?;
-    let service = start(&node, app, store, &groups, 2, 3, host(max_roots)).await?;
+    let service = start(
+        &node,
+        app,
+        store,
+        &groups,
+        2,
+        3,
+        Limits::archived(host(max_roots)),
+    )
+    .await?;
     let result = async {
         let b = groups[1].ready(&service).await?;
         let historical = b
@@ -645,4 +720,178 @@ async fn exercise(max_roots: usize, reuse: bool) -> Result<()> {
     let closed = close(node, service).await;
     result?;
     closed
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_small_page_quota_seals_deferred_roots_before_they_fill_it() -> Result<()> {
+    // Each write copies two or three pages here. Without an earlier seal the
+    // group exhausts this quota, and fails for good, before its 100th write.
+    let longest = defer_roots(256, 128, 16).await?;
+    ensure!(
+        (16..64).contains(&longest),
+        "{longest} entries stayed unsealed"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_roomy_page_quota_defers_roots_up_to_the_entry_bound() -> Result<()> {
+    let longest = defer_roots(32_768, 264, 256).await?;
+    ensure!(longest == 256, "{longest} entries stayed unsealed");
+    Ok(())
+}
+
+/// Write while only the owner's own bounds can seal a root. Then recover what a
+/// process killed with `crash_at` unsealed entries leaves on disk, within the
+/// same page quota. Returns the longest unsealed run.
+async fn defer_roots(manifest_pages: usize, writes: u64, crash_at: u64) -> Result<u64> {
+    const CELLS: usize = 8;
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("cellar=info")
+        .with_test_writer()
+        .try_init();
+    let root = tempfile::tempdir()?;
+    let crash = tempfile::tempdir()?;
+    let calls = Arc::new(Callbacks::default());
+    let class = counter(calls.clone())?;
+    let groups = [Group::new(class.schema_digest(), 1)?];
+    let increment = class.contract("Increment").context("Increment contract")?;
+    let get = class.contract("Get").context("Get contract")?;
+    let app = application(class)?;
+    let store = Arc::new(object_store::memory::InMemory::new());
+    let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
+    groups[0]
+        .provision(root.path(), store.clone(), &domain)
+        .await?;
+    domain.shutdown().await;
+    let cell = |service: &RaftCells, n: usize| -> Result<RaftCellHandle> {
+        Ok(service.cell(CellHistory {
+            cell: CellId::new(format!("Counter:deferred-{n}"))?,
+            ..groups[0].cell.clone()
+        })?)
+    };
+
+    let node = public_node::node_named(root.path(), app.clone(), "extent-native").await?;
+    let service = start(
+        &node,
+        app.clone(),
+        store.clone(),
+        &groups,
+        1,
+        1,
+        Limits::unsealed(manifest_pages),
+    )
+    .await?;
+    let result = async {
+        groups[0].ready(&service).await?;
+        for n in 0..CELLS {
+            cell(&service, n)?
+                .enroll(
+                    CellEnrollmentRequest {
+                        creation: ProposalId::new([40 + u8::try_from(n)?; 16])?,
+                        durability: Durability::Quorum,
+                    },
+                    TIMEOUT,
+                )
+                .await?;
+        }
+        let group = RaftCellsOperator::new(&service).group(groups[0].birth.history)?;
+        let mut values = [0_u64; CELLS];
+        let mut crashed = None;
+        let mut longest = 0;
+        for write in 0..usize::try_from(writes)? {
+            let n = write % CELLS;
+            values[n] += 1;
+            let receipt = write_with(
+                Durability::Quorum,
+                &cell(&service, n)?,
+                &increment,
+                values[n],
+                1,
+                &calls,
+            )
+            .await
+            .with_context(|| format!("write {write} after {longest} unsealed entries"))?;
+            ensure!(receipt.result == values[n].to_be_bytes());
+            let status = group.status().await?;
+            let durable = status.durable.context("durable root")?;
+            let unsealed = status.applied.index.get() - durable.index.get();
+            longest = longest.max(unsealed);
+            if crashed.is_none() && unsealed >= crash_at {
+                // Off the runtime, whose workers also renew the node's lease.
+                let (from, to) = (root.path().to_owned(), crash.path().to_owned());
+                tokio::task::spawn_blocking(move || copy_files(&from, &to)).await??;
+                crashed = Some(values);
+            }
+        }
+        Ok::<_, anyhow::Error>((longest, crashed.context("no run reached the crash point")?))
+    }
+    .await;
+    let closed = close(node, service).await;
+    let (longest, values) = result?;
+    closed?;
+
+    let node = public_node::node_named(crash.path(), app.clone(), "extent-native").await?;
+    let service = start(
+        &node,
+        app,
+        store,
+        &groups,
+        1,
+        2,
+        Limits::unsealed(manifest_pages),
+    )
+    .await?;
+    let result = async {
+        // A debug build needs seconds to replay the longest unsealed run.
+        groups[0]
+            .ready_within(Duration::from_secs(60), &service)
+            .await?;
+        for (n, value) in values.into_iter().enumerate() {
+            let cell = cell(&service, n)?;
+            let replayed = cell
+                .query(
+                    ProposalId::new([60 + u8::try_from(n)?; 16])?,
+                    &get,
+                    vec![],
+                    QueryOptions::default(),
+                )
+                .await?;
+            ensure!(replayed.result == value.to_be_bytes());
+            let next =
+                write_with(Durability::Quorum, &cell, &increment, value + 1, 1, &calls).await?;
+            ensure!(next.result == (value + 1).to_be_bytes());
+        }
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    let closed = close(node, service).await;
+    result?;
+    closed?;
+    Ok(longest)
+}
+
+/// Copy a running node's files. A killed process leaves every completed write,
+/// synced or not; scratch files can disappear while this walks them.
+fn copy_files(from: &Path, to: &Path) -> Result<()> {
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        let copied = if entry.file_type()?.is_dir() {
+            std::fs::create_dir(&target)?;
+            copy_files(&entry.path(), &target)
+        } else {
+            std::fs::copy(entry.path(), &target)
+                .map(drop)
+                .map_err(Into::into)
+        };
+        match copied {
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) => {}
+            result => result?,
+        }
+    }
+    Ok(())
 }

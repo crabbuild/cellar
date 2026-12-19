@@ -954,6 +954,12 @@ impl Worker {
         while let Some(request) = group.pop_deferred() {
             reply(request, Err(RuntimeError::NotReady));
         }
+        // Retirement leaves the tick set, so a leading applied root would have
+        // no tick left to request its flush. Ask for it explicitly before
+        // checking `retirement_idle`; a deferred root then still becomes
+        // durable and the retirement retry succeeds. An error leaves the
+        // existing NotReady retry (and edge cases) unchanged.
+        let _ = group.owner.persist_root();
         if group.write.is_some()
             || group.pending.is_some()
             || group.settled.is_some()

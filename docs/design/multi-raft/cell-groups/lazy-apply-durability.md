@@ -182,22 +182,43 @@ A flush starts when the first of these holds:
 - a durable-root consumer needs a durable root at or above some index;
 - the applied root is a configured number of entries or bytes ahead of the
   durable root, which bounds replay after a crash;
+- the packs that unsealed roots still owe crowd the group's page quota;
 - a configured interval has passed since the applied root moved.
 
 The owner implements these as follows. Only an entry that decodes as an
 ordinary cell mutation, applied while no park, seal, wake, configuration or
 snapshot fence is pending, publishes its root lazily (`GroupLog::publish_applied`);
 every other entry first persists the applied root and then applies with its own
-synchronous root write. The applied root may lead by at most 32 entries. A
-tick that finds the apply queue empty while the roots differ schedules a
-root-only write. Durable-root consumers (checkpoint capture and snapshot
-receipt, control proposals, source seal, park preparation and acknowledgement,
-and transfer quorum) refuse with `NotReady` while the roots differ; the refusal
-makes every apply persist its root for the next four ticks, so the consumer's
-retry cannot starve behind later lazy entries. `Applied` reports whether its
-root is durable, and `RootPersisted` reports a later root write. A local
-`CellGroupStatus` reports both positions: `applied` for the serving root and
-`durable` for the persisted one. Cell checkpoint proofs are ordinary mutations:
+synchronous root write. The applied root may lead by at most 256 entries, and
+by fewer when the group's page quota is small. Every unsealed entry adds one
+manifest path, about as many pages as the tree is deep, and
+[live collection](manifest-page-packs.md#physical-reclamation) cannot release
+those pages while their pack owes a sync. Reaching the quota fails the group,
+so the owner also flushes once the owed packs hold at least as many pages, or
+at least as many bytes, as the quota has left. Settled packs never cause that
+flush.
+
+A tick that finds the apply queue empty while the roots differ schedules a
+root-only write. `RaftRuntimeOptions::root_seal_interval_ms` (default `None`)
+gates that idle-tick write: with a value, the tick schedules the seal only
+after the oldest unsealed applied entry has been applied for that many
+milliseconds. The 256-entry cap, a crowded page quota, a non-lazy entry, an
+explicit `persist_root` and a refused durable-root consumer still schedule the
+seal regardless. The age is measured from the first entry of the current
+unsealed run on the monotonic clock, and is evaluated on ticks, so the delay is
+tick-granular; an unknown age flushes rather than deferring. The default `None`
+keeps the immediate idle-tick seal. Seeding (`select_seed`) and cell listing
+(`list_cells`) request a flush and retry with `NotReady` rather than reading a
+durable cut that is not yet there, and retirement requests the leading applied
+root's flush after it leaves the tick set. Durable-root consumers (checkpoint
+capture and snapshot receipt, control proposals, source seal, park preparation
+and acknowledgement, and transfer quorum) refuse with `NotReady` while the
+roots differ; the refusal makes every apply persist its root for the next four
+ticks, so the consumer's retry cannot starve behind later lazy entries.
+`Applied` reports whether its root is durable, and `RootPersisted` reports a
+later root write. A local `CellGroupStatus` reports both positions: `applied`
+for the serving root and `durable` for the persisted one. Cell checkpoint
+proofs are ordinary mutations:
 a Quorum invocation resumes once its checkpoint applies, before the root write,
 while an S3 acknowledgement still waits for archive coverage of a durable root. Archive
 coverage follows only durable roots: each archive publication job, including

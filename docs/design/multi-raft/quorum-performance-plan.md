@@ -1424,6 +1424,322 @@ runs reconciled. A fresh repeat of the four-slot candidate verified
 3,000 replicas without ambiguity but rejected 2,153 commands. Mean page
 sync including queueing reached 1,278 ms versus 353 ms in the final run.
 
+### SQL workspace permit recycling on 2026-12-17
+
+**Candidate `da4dc0709`.** `sql_captured_retention` starts at capture when a
+disposable public Extents capture cannot obtain one of the node-wide
+detached-workspace permits (three per SQL worker, shared across workers).
+The permit was held from detach through settlement resolution, and a
+returned permit was only handed to a retained submitted producer when
+another command settled **and** this worker already had an opening frame
+waiting. Otherwise the permit could sit idle until the next capture, and a
+producer that missed at capture kept its physical workspace and its
+`sql_captured_retention` timer until its own settlement. That is the
+454 ms mean and the 139 ms mean capacity wait in the preceding 100 ops/s
+run.
+
+Every worker turn now drains returned permits into frozen submitted
+producers that still retain scratch. The same submitted/proposal, RPC,
+maintenance and reusable-writer guards apply; no lease, byte, receipt or
+authority check changes. A retained workspace is therefore released as
+soon as a permit is available, and the physical workspace reaches a
+waiting opener sooner. The permit budget itself is unchanged: the change
+does not add permits, only stops returning ones from waiting for an
+opening. A larger budget remains a separate experiment to qualify.
+
+### Internal-disk diagnostic setup
+
+The preceding Colima runs placed the VM data disk and lab directories on
+the mounted volume. A new `cellar-multi-raft` Colima profile and its lab
+directory now live on the internal APFS volume: 9 vCPUs, 19 GiB, a sparse
+80 GiB data disk, and three 12 GiB ext4 loop filesystems inside that data
+disk for `--isolated-storage` and `--workspace-limit 4`. The three
+filesystems share one physical device, so these remain single-VM
+diagnostics and cannot establish independent physical I/O or
+independent-host capacity. Host builds and swap must be recorded beside
+the results.
+
+**Internal-disk control.** A fresh `a5f1eb03a` image ran the 100 ops/s
+Quorum diagnostic (30 s warmup, 120 s measurement, 1,000 cells in 50
+groups, RF3, 2 vCPU / 4 GiB voters, two SQL workers, workspace limit 4
+with one slot, workspace tmpfs, 500 ms seed pacing, pooled HTTP) with the
+VM and lab on the internal APFS volume. The independent analyzer
+verified it: 3,000 pinned replicas, archive coverage and reconciliation.
+
+| Metric | External-volume 100/s (`c33b88fc6`) | Internal-volume 100/s (`a5f1eb03a`) |
+| --- | ---: | ---: |
+| In-window reads/s | 49.96 | 50.00 |
+| In-window commands/s | 35.28 | 48.58 |
+| Combined in-window ops/s | 85.24 | 98.58 |
+| Command p50 / p99 ms | 743 / 2,459 | 128 / 1,220 |
+| Read p99 ms | 766 | 74 |
+| Mean command settlement ms | 538 | 117 |
+| Mean captured-workspace retention ms | 454 | 345 |
+| Mean workspace capacity wait ms | 139 | 117 |
+| Server rejections | 1,725 | 132 |
+| `sql_opening_full` | 1,593 | 132 |
+| Election timeouts | 0 | 0 |
+| Ambiguous | 0 | 0 |
+
+The code also differs: `a5f1eb03a` includes #415, whose three mechanisms
+default off. Other host compilation and swapping continued during both
+runs, which are single-order observations on one shared VM. The internal
+volume is nevertheless the main difference that could move several
+metrics this far; it cannot qualify capacity.
+
+**Permit-recycling candidate.** The `da4dc0709` candidate at the same
+profile produced 24 ambiguous commands, all completing between 115.4 and
+117.0 seconds of the 120-second measurement and all resolved by receipt
+reconciliation (24 replayed commands, 24 recovery reads). Host
+`rustc`/clippy jobs and heavy swapping overlapped the run. A rerun
+failed its 15-second `docker exec` check before traffic. The candidate
+was slower outside the ambiguous cluster too (`sql_prepare` 98.5 versus
+69.1 ms, `engine_file_sync` 23.5 versus 20.4 ms), so host load confounds
+the comparison. In the partial measurement the candidate did not lower
+retention: `sql_captured_retention` 358 ms (798 samples) versus 345 ms
+(525), and `sql_workspace_capacity` 143 versus 117 ms. The
+permit-recycling change is unconfirmed and remains experimental. The
+next lever is the permit budget (three per worker): 525 of about 5,900
+captures missed at capture in the control, so raising the budget is the
+change most likely to remove the remaining retention. It is implemented
+in `57c2b14d5` (six per worker; see below).
+
+### Full-usability sweep on internal disk on 2026-12-18
+
+**Candidate `57c2b14d5`.** Raise the SQL detached-workspace permit budget
+to six per worker (12 permits per voter) and enable the implemented
+levers: `--root-seal-interval-ms 1000`, `--group-commit-linger-us 500
+--group-commit-min-writers 3`. The first 100 ops/s run also enabled
+`--lease-reads` and `--warm-readers 64`. Neither produced a lease hit or
+a warm-reader hit in this at-least-read workload; at 250 ops/s they
+coincided with election timeouts (12 at workspace-limit 4, 6 at 8) and
+ambiguous commands (12 and 2). Dropping them made 250 ops/s pass with
+zero elections and zero ambiguous commands, and cut the read p99 from
+478 ms to 127 ms.
+
+| Offered/s | Workspace limit | In-window ops/s | Commands/s | Reads/s | Command p50/p99 ms | Read p99 ms | Retention ms | Capacity ms | Settle ms | Ambiguous | Rejected |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | 4 | 99.98 | 49.98 | 50.00 | 46.6 / 335.0 | 203.6 | 51.5 | 5.1 | 25.9 | 0 | 1 |
+| 250 | 8 | 248.0 | 123.0 | 125.0 | 67.6 / 547.1 | 127.1 | 226.8 | 111.5 | 65.3 | 0 | 224 |
+
+The 100/s row includes `--lease-reads` and `--warm-readers 64`, neither
+of which made a hit; the 250/s row omits them and passed with zero
+election timeouts, zero ambiguous commands, 3,000 verified replicas and
+reconciliation. At 500 ops/s the same options saturated: 5,654
+rejections, 2 ambiguous (reconciliation resolved both), 13 election
+timeouts, 119 deadline refusals, 5,658 `sql_opening_full`, 12,917
+capacity waits (25.9 ms) and 12,107 retentions (134.5 ms); voters peaked
+at 153% CPU of 200%. Mutation p50 67.6 ms and read p99 127 ms at 250/s
+are still far from the 10 ms and 5 ms goals; the next lever is workspace
+capacity and apply/prepare cost, not more of the same option bundle.
+
+A 500 ops/s retry with workspace limit 16 failed during warmup: 8,920
+completed of 15,000, 5,490 rejected and 2 ambiguous. More concurrent
+workspaces made contention worse, so workspace capacity is not the
+500/s limiter; the saturated two-vCPU node and per-command prepare and
+apply work are.
+
+**Root-seal interval 10 s at 500 ops/s.** Raising the idle
+`root_seal_interval_ms` from 1 s to 10 s (still bounded by the 32-entry
+lazy cap) let 500 ops/s pass: 491.6 in-window ops/s (242.2 commands/s and
+249.4 reads/s), command p50/p99 51.6/599.9 ms, read p50/p99 10.1/647.0 ms,
+`sql_captured_retention` 139.3 ms (773 samples), capacity 20.1 ms (563),
+settlement 48.7 ms, `cell_root_settle` 3,898 calls at 73.0 ms (down from
+12,244 at 126 ms), `sql_prepare` 10.2 ms, zero ambiguous, zero election
+timeouts, 852 rejected, 3 deadline refusals and 660 `sql_opening_full`;
+3,000 replicas and reconciliation verified. The larger interval removed
+most root settlement work, but it also leaves more replay debt per crash
+(still bounded by 32 entries) and needs recovery qualification.
+`--sql-workers 4` at 500/s failed: 13,341 completed of 60,000, 40,480
+rejected, 125 ambiguous (identity recovery unresolved).
+
+At 750 ops/s the same configuration failed during warmup: 17,014
+completed of 22,500, 5,295 rejected and 5 ambiguous (all reconciled).
+The next ceiling is between 500 and 750 ops/s. A 600 ops/s run failed in
+warmup too: 15,943 completed of 18,000, 1,932 rejected and 1 ambiguous
+(reconciled).
+
+Loosening the cold-opening bound from two to four per worker
+(`677e4952f`, reverted by `e84531e05`) did not help: at 500 ops/s,
+58,114 completed, 968 rejected and 2 ambiguous (both reconciled), versus
+852 rejected and none ambiguous with the two-opening bound. The
+rejection gate is not simply an opening-queue limit.
+
+With `tick_ms` 200 instead of 100 at 500 ops/s, warmup passed (15,000 of
+15,000) but the measurement failed: 57,625 completed, 1,824 rejected and
+3 ambiguous (all reconciled), against 852 rejected and no ambiguous with
+100 ms ticks. Halving the tick rate made the measurement worse; keep
+100 ms. A new direct-owner test,
+`root_seal_interval_deferred_roots_replay_to_the_applied_state_after_restart`,
+keeps the 60 s interval authoritative while a restarted follower replays
+from its durable root to the same applied root.
+
+Disabling the 500 µs group-commit linger at 500 ops/s failed: 58,095
+completed, 959 rejected and 3 ambiguous (all reconciled) versus 59,016
+completed, 852 rejected and none ambiguous with the linger. The linger
+contributes; keep it.
+
+**Lazy-root entry cap 64.** At 500 ops/s the 32-entry cap, not the 10 s
+interval, forced the remaining `cell_root_settle` (3,898 at 73 ms).
+Raising `MAX_LAZY_ENTRIES` to 64 (`dbb449a30`) changed 600 ops/s from a
+warmup failure to a full measurement: warmup 17,910 of 18,000 (90
+rejected); measurement 64,540 completed, 3,886 rejected, 41 ambiguous
+(all reconciled), 45 election timeouts, 1,586 deadline refusals and
+3,082 `sql_opening_full`. `cell_root_settle` fell to 2,389 (282.7 ms
+mean), `sql_prepare` 18.4 ms and `cell_command_settle` 90.6 ms. The 600
+ops/s measurement still fails: the election timeouts and deadline
+refusals show saturation. Replay is bounded by 64 cached entries; the direct-owner bound test stays
+at 34 mutations because the fixture's 64-generation admission limit is
+reached before the new cap.
+
+**Lazy-root entry cap 128 and 256.** With 64 the 600 ops/s measurement
+failed (64,540 completed, 3,886 rejected, 41 ambiguous, 45 elections).
+128 (`e13804cb3`) cut that to 68,740 completed, 1,946 rejected, 3
+ambiguous and 15 elections but still failed. 256 (`c15b17f42`) passed
+600 ops/s: 576.7 in-window ops/s (282.8 commands/s and 293.9 reads/s),
+command p50/p99 61.0/891.2 ms, read p50/p99 10.3/488.2 ms, retention
+78.5 ms (4,459 samples), capacity 26.2 ms (2,159), settlement 66.3 ms,
+`cell_root_settle` 2,559 at 179.4 ms, `sql_prepare` 14.1 ms; 4 election
+timeouts, 82 deadline refusals, 1,390 rejected and 1,081
+`sql_opening_full`; 3,000 replicas verified. Replay is now bounded by
+256 cached entries; the deferred-suffix restart test remains the
+recovery gate.
+
+A 256-entry lead needs page quota. Each unsealed entry keeps one manifest
+path from collection, so with 1,024 `manifest_pages` per group a 24-cell group
+exhausted its quota and failed on every voter once checkpoints stopped
+sealing roots (an object store stall). The owner now also seals when the
+unsealed packs hold as much of the page or byte quota as they leave free, so
+a small quota shortens the lead instead. The runs above configured 32,768
+pages, where the 256-entry cap still decides.
+
+**750 ops/s with lazy 256.** Warmup nearly passed (22,482 of 22,500, 18
+rejected, 0 ambiguous) but the measurement failed: 73,793 completed,
+5,199 rejected, 309 ambiguous (all reconciled), zero election timeouts,
+516 deadline refusals, 4,220 `sql_opening_full`, 9,831 capacity waits
+(19.1 ms) and 15,915 retentions (67.1 ms). With workspace limit 16:
+75,765 completed, 2,857 rejected and 377 ambiguous. More capacity cut
+rejections but ambiguity rose; 600 ops/s stays the passing point. At
+750 the limit is workspace contention rather than elections.
+
+**Detached permit budget 12 per worker.** At 600 ops/s 4,459 of 33,340
+commands still missed a detached permit at capture (78.5 ms mean); at
+750 ops/s (workspace limit 8, lazy 256) the 6-permit budget gave 73,793
+completed, 5,199 rejected and 309 ambiguous. Raising it to 12
+(`bf561f35d`) gave 76,784 completed, 2,332 rejected and 269 ambiguous at
+750 — an improvement, but the 750 measurement still fails. 600 remains
+the passing point.
+
+**Combining workspace limit 16 with 12 permits at 750 ops/s.** Warmup
+passed exactly (22,500 of 22,500); the measurement reached 78,631
+completed, 2,533 rejected and 161 ambiguous (all reconciled), with 35
+election timeouts, 467 deadline refusals, 1,747 `sql_opening_full`,
+3,135 capacity waits (16.5 ms) and 9,085 retentions (91.6 ms); settle
+118.1 ms, `sql_prepare` 20.5 ms. This is the closest 750 result so far
+but still fails.
+
+Two more 750 ops/s variations failed: workspace limit 24 with 12 permits
+gave 76,738 completed, 2,613 rejected and 318 ambiguous (so 16 is the
+best limit), and raising the root-seal interval to 30 s at limit 16 with
+12 permits gave 71,022 completed, 2,113 rejected and 421 ambiguous (with
+16,444 generator rejections). Keep workspace limit 16 and the 10 s
+interval.
+
+Halving heartbeat frequency (`heartbeat_tick` 2 → 4, 400 ms) at 750 ops/s
+with limit 16 and 12 permits gave 78,654 completed, 2,465 rejected and
+492 ambiguous; election timeouts fell to 1 (from 35) but deadline
+refusals rose to 722 and ambiguous commands rose from 161. Reverted by
+`1633ad19d`; the heartbeat cadence stays at 200 ms.
+
+**Default warm writers (no workspace limit) at 750 ops/s.** Dropping the
+explicit 16-workspace limit, so the warm-writer default (512 entries)
+applies, gave 72,175 completed, 1,309 rejected and 276 ambiguous with
+16,240 generator rejections — worse than limit 16 (78,631 / 2,533 /
+161). Keep the bounded workspace limit.
+
+At 750 ops/s a 2 ms group-commit linger gave 76,729 completed, 2,253
+rejected and 322 ambiguous — worse than 500 µs (78,631 / 2,533 / 161).
+`--reuse-cell-writers --workspace-slots 4` (no tmpfs or workspace limit)
+failed in warmup: 18,410 of 22,500 completed, 937 rejected and 22
+ambiguous. Both variations are rejected; keep the 500 µs linger and the
+single-slot bounded workspace configuration.
+
+Three SQL workers at 750 ops/s (limit 16, 12 permits, lazy 256, 10 s
+interval) failed in warmup: 13,092 of 22,500 completed, 4,883 rejected
+and 31 ambiguous. Two SQL workers remain the best setting.
+
+A 600 ops/s re-run with 12 permits was inconclusive: it failed warmup
+with 13,551 of 18,000 completed, 3,966 rejected and 35 ambiguous while
+the host had other cargo builds running (31 GiB used, 10 GB swap, setup
+took ~10 minutes). The earlier 600 pass used 6 permits; re-verify 600
+with 12 permits on a quiet host before keeping this as the passing
+point. A second 600 ops/s 12-permit attempt after rebuilding the image
+(the test-literal change made the old image stale) also failed warmup:
+10,155 of 18,000 completed, 6,082 rejected and 51 ambiguous, again with
+the host at 16 GB compressor / a few hundred MB free. The next step is
+a same-load comparison with 6 permits (revert `bf561f35d`); if 6 passes
+where 12 fails, the permit doubling caused the 600 regression and should
+be dropped.
+
+The same-load comparison was run: 6 permits at 600 ops/s also failed
+warmup (13,119 of 18,000 completed, 4,200 rejected, 48 ambiguous), so
+the failures were host contention, not the permit change. Because the
+only verified 600 ops/s pass used 6 permits, `bf561f35d` is reverted
+(`35f737992`) to return HEAD to that configuration; the 12-permit gain
+at 750 (76,784 versus 73,793 completed) stays documented for a future
+quiet-host re-test.
+
+Re-applying 12 permits (`74a258fda`) and rebuilding (`usability11`) let a
+600 ops/s run pass warmup (17,999 of 18,000, 1 rejected), but its
+measurement failed: 67,662 completed, 1,456 rejected and 160 ambiguous
+with 27 elections and 275 deadline refusals, against the 6-permit pass
+(69,258 completed, 1,390 rejected, no ambiguous). Load average rose to
+14 during the run, so this is not a clean comparison; 12 permits are
+reverted again (`0cd8d2bbb`) to the verified 6-permit pass. A later
+pre-change baseline run re-passed 600 ops/s on the quiet host: 578.3
+in-window ops/s, 69,483 completed, 1,580 rejected, 0 ambiguous, 0
+elections, command p50/p99 57.5/921.9 ms, read p50/p99 9.3/543.1 ms.
+
+**Dispatch-turn independent authority fast path (rejected).**
+`386c089a8` answered an `IndependentCell` authority on the dispatch turn
+when the group was already admissible (no queued request, owner idle, no
+pending effect/completion/tick/park, byte budget available), mirroring
+the at-least read dispatch fast path. At 600 ops/s it failed: 67,542
+completed, 1,660 rejected, 42 ambiguous, 29 elections,
+`cell_command_authority` 26.4 ms mean. A paired pre-change baseline run
+immediately after passed on the same host (above), with
+`cell_command_authority` 19.1 ms. Reverted by `ef7ef9574`.
+
+750 ops/s with workspace limit 16 and 6 permits failed: 70,186
+completed, 7,391 rejected and 365 ambiguous — worse than limit 16 with
+12 permits (78,631 / 2,533 / 161). The permit-12 gain at 750 is
+confirmed; its 600 ops/s effect remains unresolved.
+
+### TiKV-derived work after round 20
+
+The TiKV multi-raft path (`/Volumes/Workspace/Github/tikv`) offers five
+structural analogues to the remaining gaps:
+
+1. **Consensus worker lanes** (TiKV `store_batch_system.pool_size`). One
+   `cell-group-consensus` task owns every group today: at 600 ops/s
+   `cell_command_authority` is 19.1 ms mean and `cell_read_authority`
+   14.0 ms — mailbox queue waits. Add `RaftRuntimeOptions::consensus_lanes`
+   (default 1), `lane = hash(GroupHistory) % lanes`, one `worker::Worker`
+   and mailbox per lane in `CellGroupRuntime::new`, broadcast `Tick`,
+   per-lane `LeadershipBatch` scan, and join all lanes on close.
+2. **LocalReader-style at-least read authority** (TiKV `worker/read.rs`):
+   cache the applied state (term, manifest position, membership) behind a
+   validated epoch so `read_authority` need not take a worker turn.
+3. **Apply batch (M2)** (TiKV `fsm/apply.rs`): several committed entries per
+   `CellGroupApply` turn share one prepare and one sync; `sql_prepare` is
+   16.0 ms x 101,910 calls at 600 ops/s.
+4. **Workspace admission**: replace the `opening_full` shed with a bounded
+   wait inside the stage deadline (or size the permit bank better);
+   1,429 of the 1,580 rejections at 600 ops/s are `sql_opening_full`,
+   retention is 91 ms mean.
+5. **M6a per-peer control batching** (TiKV batch-raft-message): 324,563
+   control exchanges at 600 ops/s.
+
 ### P0 deliverables before independent-host qualification
 
 1. **Benchmark driver.** Reuse the [reference application](../../../tools/perf/raft_workload.rs)
@@ -1776,6 +2092,18 @@ so the projected targets above are not yet evidence.
 | M4b warm read-only connections | Implemented | `RaftHostOptions::warm_readers` | After an application query over an extent root succeeds, its SQL worker parks the read-only connection, keyed by cell. A later query reuses it only for the same cell, group and root, with the same clock and randomness services and extent cache. A newer root drops the stale reader, so a reader never serves an older version than its authority. Parking restores the read-only authorizer, clears the progress handler and result limit, and releases SQLite's page cache and the image's cached extents. A parked reader keeps only its parsed schema and holds no scratch that apply, writers and active reads share. It keeps its own root pin and a group pin, so group retirement waits for it as it waits for parked writers. Parked readers close on retirement, handoff, shutdown, LRU displacement and ten idle seconds. A callback that fails or unwinds closes the connection it used. Framework reads still open a fresh connection. |
 | M6a per-peer control batching | Not started | — | Each control frame carries one authenticated route and receives one response. Batching needs a multi-route frame with a disposition per group, per-group admission and flow control, and a hard cutover in sender and receiver. |
 | M6b isolated tick and I/O lanes | Not started | — | The consensus worker could run on a caller-owned executor (`ExecutionDomain::spawn_on`). Its tick timer still binds to the domain's host runtime, and the simulated runtime has no lane-bound timer. Isolation on 2-vCPU nodes also needs OS thread priority for the blocking SQL and extent pools, which must be measured. |
-| M1 deferred extent-root materialization | Not started | — | Acknowledging before `cell_root_settle` moves the durable restart point to the last sealed root. The log purge floor must follow it, and restart must replay the committed suffix before serving. |
+| M1 deferred extent-root materialization | Partially implemented | `RaftRuntimeOptions::root_seal_interval_ms` | Lazy apply already acknowledges after quorum commit and leader apply, and keeps the durable root at most 256 entries behind. An idle tick used to seal a leading root at once; at 100 ops/s over 50 groups that produced 18,010 `cell_root_settle` calls for about 18,000 applies, roughly one settle per mutation. With the option set, an idle tick seals only after the oldest unsealed applied entry has been applied for that many milliseconds. The 256-entry cap, a non-lazy entry, a refused durable-root consumer and an explicit `persist_root` still seal regardless. `select_seed` and `list_cells` now request that flush and retry with `NotReady`, and retirement requests its leading root after it leaves the tick set. Extent and page materialization is still synchronous with apply; background sealing, zero-copy leader apply and bounded checkpoint debt remain open. |
 | M5 delta-only staging | Not started | — | This depends on M1 promoting the warm writer's working state at commit. |
 | M2 multi-entry apply | Not started | — | Cells in a group already pipeline proposals up to `CellSqlLimits::group_pending_cells`. Applying several committed entries in one turn changes the one-entry `CellGroupApply` handoff between the runtime, the applier and the SQL host. |
+
+`root_seal_interval_ms` is an idle-tick delay, not a new durability rule. The
+quorum-synced Raft log remains the write-ahead log; the log cannot compact past
+the durable root, a restart replays committed entries above that root, and
+checkpoints, archive coverage, S3 receipts, snapshots, park, seal, transfer
+and membership controls already require or request the durable root. The
+deadline is measured from the first entry of the current unsealed run on the
+monotonic clock and evaluated on ticks, so the delay is tick-granular; an
+unknown age flushes instead of deferring. The option defaults to `None`
+(immediate idle-tick seal), and the lab node reads
+`RAFT_ROOT_SEAL_INTERVAL_MS` (`--root-seal-interval-ms`). Lab measurements of
+the option are still pending.
