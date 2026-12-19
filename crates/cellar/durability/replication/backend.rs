@@ -820,23 +820,27 @@ struct RemoteRestoreTiming {
     paged: bool,
 }
 
-/// A paged VFS registration that unregisters itself unless the activation
-/// reaches its handle: every failure after the registration (the managed
-/// db's open, the seed, the marker's upload, admission) otherwise leaked a
-/// registration and the page map it holds, once per retry.
-struct PagedRegistration(Option<String>);
+/// The name of a paged activation's VFS, which stays registered until
+/// [`end_paging`] or until this drops. The activation holds it first: a failure
+/// after the registration (the managed db's open, the seed, the marker's upload,
+/// admission) otherwise leaked it and its page map, once per retry. The cell then
+/// takes it over, so that no way of closing a cell leaks them either.
+struct PagedRegistration(String);
 
 impl PagedRegistration {
-    fn keep(mut self) {
-        self.0 = None;
+    fn name(&self) -> String {
+        self.0.clone()
+    }
+
+    /// Never waits. Names are never reused, so a second call does nothing.
+    fn end(&self) {
+        let _ = cellar_ltx::paged_vfs::unregister_paged_vfs(&self.0);
     }
 }
 
 impl Drop for PagedRegistration {
     fn drop(&mut self) {
-        if let Some(name) = self.0.take() {
-            let _ = cellar_ltx::paged_vfs::unregister_paged_vfs(&name);
-        }
+        self.end();
     }
 }
 
@@ -879,7 +883,7 @@ struct Cell {
     /// local db is then a sparse cache of the cut: every reader of the file
     /// must go through this VFS, the file is not a reusable eviction baseline,
     /// and a handoff snapshot built from it would publish hole-zeros as data.
-    paged_vfs: Option<String>,
+    paged_vfs: Option<PagedRegistration>,
     hydration: Option<Arc<CellHydration>>,
     replica: Mutex<Option<Replica<SharedObjectStoreClient>>>,
     // A checkpoint can stage another LTX after a final capture releases the
@@ -1147,9 +1151,9 @@ const DEFAULT_HYDRATE_MBPS: u64 = 16;
 /// Pages one hydration step faults before it yields to the pacer: one run.
 const HYDRATE_STEP_PAGES: u32 = 256;
 
-/// The background fill of a paged cell: cancelled when the cell closes.
+/// The background fill of a paged cell. [`end_paging`] ends it.
 struct CellHydration {
-    cancelled: AtomicBool,
+    closed: StopToken,
     complete: AtomicBool,
 }
 
@@ -1771,7 +1775,11 @@ impl LtxRepl {
         // awaited shutdown can close it after all admitted workers have joined.
         // The close gate makes this snapshot atomic with release admission.
         let cells = std::mem::take(&mut *self.cells.lock().unwrap());
-        self.stopped_cells.lock().unwrap().extend(cells);
+        let mut stopped = self.stopped_cells.lock().unwrap();
+        stopped.extend(cells);
+        // The fills are among those workers. Ending them here takes no wait, and
+        // leaves the join at most the page faults that are in progress.
+        stopped.values().for_each(end_paging);
     }
 
     pub(crate) fn start_close_local_replicas(&self) -> Option<asyncrt::TaskHandle<()>> {
@@ -2588,7 +2596,7 @@ impl LtxRepl {
         let mut restored = resume_local;
         let mut remote_restore = None;
         let mut paged_vfs_name: Option<String> = None;
-        let mut registration = PagedRegistration(None);
+        let mut registration: Option<PagedRegistration> = None;
         // A paged activation continues its chain from the cut: (last txid of
         // the chain, page count at the cut).
         let mut continuation: Option<(TXID, u32)> = None;
@@ -2716,7 +2724,7 @@ impl LtxRepl {
                         std::sync::Arc::new(source),
                     )
                     .map_err(|error| anyhow!("register paged vfs {cell}: {error}"))?;
-                    registration = PagedRegistration(Some(name.clone()));
+                    registration = Some(PagedRegistration(name.clone()));
                     remote_restore = Some(RemoteRestoreTiming {
                         started_mono_ms: remote_started_mono_ms,
                         from,
@@ -2873,7 +2881,7 @@ impl LtxRepl {
             .filter(|_| self.hydrate_bytes_per_s > 0)
             .map(|_| {
                 Arc::new(CellHydration {
-                    cancelled: AtomicBool::new(false),
+                    closed: StopToken::new(),
                     complete: AtomicBool::new(false),
                 })
             });
@@ -2881,7 +2889,7 @@ impl LtxRepl {
             identity: (cell.to_owned(), epoch),
             peer_prefix: Mutex::new(None),
             snapshot_declined: AtomicBool::new(false),
-            paged_vfs: paged_vfs_name.clone(),
+            paged_vfs: registration,
             hydration: hydration.clone(),
             replica: Mutex::new(Some(replica)),
             checkpoint_gate: Arc::new(tokio::sync::Mutex::new(())),
@@ -2982,7 +2990,6 @@ impl LtxRepl {
                 (false, close_incomplete)
             } else {
                 cells.insert((cell.to_string(), epoch), handle.clone());
-                registration.keep();
                 (true, false)
             }
         };
@@ -3023,8 +3030,8 @@ impl LtxRepl {
     /// paged cell's sparse database file reads holes as data.
     /// Fills a paged cell's file in the background, a run per step at
     /// `CELLAR_LTX_HYDRATE_MBPS`, one cell at a time per node, until the cut
-    /// is complete or the cell closes. Steps fault through the VFS's own
-    /// read path, so hydration is foreground faulting at a pace.
+    /// is complete, the cell closes or the node stops. Steps fault through the
+    /// VFS's own read path, so hydration is foreground faulting at a pace.
     fn spawn_hydration(
         &self,
         cell: &str,
@@ -3038,7 +3045,14 @@ impl LtxRepl {
         let step_ms =
             (u64::from(HYDRATE_STEP_PAGES) * 4096 * 1_000 / self.hydrate_bytes_per_s).max(1);
         self.tasks.spawn_owned("ltx-hydration", async move {
-            let Ok(_permit) = permits.acquire().await else {
+            // Only the waits watch for a close. A step is left to return, because
+            // it ends by itself once its VFS is unregistered (`end_paging`).
+            let permit = asyncrt::select_biased! {
+                "a close that ties the permit leaves it to the next cell";
+                _ = hydration.closed.stopped() => return,
+                permit = permits.acquire() => permit,
+            };
+            let Ok(_permit) = permit else {
                 return;
             };
             let started_mono_ms = asyncrt::mono_ms();
@@ -3050,16 +3064,15 @@ impl LtxRepl {
             {
                 Ok(Ok(hydrator)) => hydrator,
                 Ok(Err(error)) => {
-                    warn!(cell, epoch, %error, "paged hydration could not open the cell");
+                    if !hydration.closed.is_stopped() {
+                        warn!(cell, epoch, %error, "paged hydration could not open the cell");
+                    }
                     return;
                 }
                 Err(_) => return,
             };
             let mut steps = 0u64;
             loop {
-                if hydration.cancelled.load(Ordering::SeqCst) {
-                    return;
-                }
                 let step = asyncrt::blocking(move || {
                     let progress = hydrator.step(HYDRATE_STEP_PAGES);
                     (hydrator, progress)
@@ -3071,7 +3084,9 @@ impl LtxRepl {
                         progress
                     }
                     Ok((_, Err(error))) => {
-                        warn!(cell, epoch, %error, "paged hydration stopped");
+                        if !hydration.closed.is_stopped() {
+                            warn!(cell, epoch, %error, "paged hydration stopped");
+                        }
                         return;
                     }
                     Err(_) => return,
@@ -3091,7 +3106,11 @@ impl LtxRepl {
                     );
                     return;
                 }
-                asyncrt::sleep(Duration::from_millis(step_ms)).await;
+                asyncrt::select_biased! {
+                    "a close that ties the pause takes no further step";
+                    _ = hydration.closed.stopped() => return,
+                    _ = asyncrt::sleep(Duration::from_millis(step_ms)) => {},
+                }
             }
         });
     }
@@ -3146,7 +3165,7 @@ impl LtxRepl {
         let handle = cells
             .get(&(cell.to_string(), epoch))
             .ok_or_else(|| anyhow!("{cell} epoch {epoch} is not resident"))?;
-        Ok(handle.paged_vfs.clone())
+        Ok(handle.paged_vfs.as_ref().map(PagedRegistration::name))
     }
 
     pub fn paged_vfs_name(&self, cell: &str, epoch: u64) -> Option<String> {
@@ -3154,7 +3173,7 @@ impl LtxRepl {
             .lock()
             .unwrap()
             .get(&(cell.to_string(), epoch))
-            .and_then(|handle| handle.paged_vfs.clone())
+            .and_then(|handle| handle.paged_vfs.as_ref().map(PagedRegistration::name))
     }
 
     /// Run the managed database's real checkpoint at a controlled test cut.
@@ -4008,23 +4027,13 @@ impl LtxRepl {
             self.note_covered(cell, epoch, percell_coverage(handle));
         }
         // A paged activation's file is a sparse cache of the cut, never a
-        // certified reactivation baseline, and its VFS registration ends with
-        // the activation. The io methods hold their own Arcs, so open files
-        // outliving the unregistration stay safe.
-        let paged_vfs = removed.as_ref().and_then(|handle| handle.paged_vfs.clone());
-        let preserve_local = preserve_local && paged_vfs.is_none();
-        if let Some(hydration) = removed
+        // certified reactivation baseline.
+        let paged = removed
             .as_ref()
-            .and_then(|handle| handle.hydration.as_ref())
-        {
-            hydration.cancelled.store(true, Ordering::SeqCst);
-        }
+            .is_some_and(|handle| handle.paged_vfs.is_some());
         let (staged, close_result) =
             removed.map_or((None, Ok(())), |handle| close_replica_staged(&handle));
-        if let Some(name) = paged_vfs {
-            let _ = cellar_ltx::paged_vfs::unregister_paged_vfs(&name);
-        }
-        self.finish_remove_local(cell, epoch, preserve_local, close_result);
+        self.finish_remove_local(cell, epoch, preserve_local && !paged, close_result);
         staged
     }
 
@@ -4859,6 +4868,18 @@ fn cancel_compaction(handle: &CellHandle) {
     };
     compaction.cancelled.store(true, Ordering::SeqCst);
     compaction.cancel.notify_waiters();
+}
+
+/// End a paged activation's fill and its VFS registration. Neither waits. A fill
+/// that is faulting pages in returns after that fault. Files still open through
+/// the VFS keep working, so the managed database can close after this.
+fn end_paging(handle: &CellHandle) {
+    if let Some(hydration) = &handle.hydration {
+        hydration.closed.request_stop();
+    }
+    if let Some(registration) = &handle.paged_vfs {
+        registration.end();
+    }
 }
 
 fn start_compaction_loop(
@@ -6377,9 +6398,11 @@ fn close_replica(handle: &CellHandle) -> anyhow::Result<()> {
 /// with the close result. Every capture syncs and reads its position under the
 /// replica mutex that the close takes the database from, so no capture can
 /// ship a later position from this handle. A failed close still returns the
-/// position, because no capture can reach the database after the take.
+/// position, because no capture can reach the database after the take. Every
+/// close of a cell ends here, so this is also where its background work ends.
 fn close_replica_staged(handle: &CellHandle) -> (Option<u64>, anyhow::Result<()>) {
     cancel_compaction(handle);
+    end_paging(handle);
     let replica = handle.replica.lock().unwrap().take();
     let Some(mut db) = replica.and_then(Replica::into_db) else {
         return (None, Ok(()));
@@ -6575,3 +6598,7 @@ mod erasure_tests;
 #[cfg(test)]
 #[path = "backend_fleet_tests.rs"]
 mod fleet_work_tests;
+
+#[cfg(test)]
+#[path = "backend_hydration_tests.rs"]
+mod hydration_tests;
