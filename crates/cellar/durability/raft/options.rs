@@ -171,10 +171,10 @@ pub struct RaftRuntimeOptions {
     /// Maximum age, in milliseconds, of the oldest applied entry whose root is
     /// not yet durable before an idle tick seals that root. `None` keeps the
     /// original behavior: an idle tick flushes a leading applied root at once.
-    /// `Some` never delays a flush that the 32-entry lag bound, a non-lazy
-    /// entry or a durable-root consumer requests; an unknown age is never
-    /// deferred. The deadline is evaluated on ticks, so the effective delay
-    /// is tick-granular.
+    /// `Some` never delays a flush that the 256-entry lag bound, a crowded
+    /// manifest page store, a non-lazy entry or a durable-root consumer
+    /// requests; an unknown age is never deferred. The deadline is evaluated
+    /// on ticks, so the effective delay is tick-granular.
     pub root_seal_interval_ms: Option<u64>,
 }
 

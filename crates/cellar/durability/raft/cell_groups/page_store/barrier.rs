@@ -67,9 +67,19 @@ impl PackBarriers {
         Ok(())
     }
 
-    pub(super) fn barrier(self: &Arc<Self>) -> Result<PageBarrier, ManifestError> {
+    /// Observe the owed syncs beside the quota the store has left to charge.
+    pub(super) fn barrier(
+        self: &Arc<Self>,
+        free_pages: usize,
+        free_bytes: u64,
+    ) -> Result<PageBarrier, ManifestError> {
+        let owed = self.owed()?;
+        let (pages, bytes) = owed.packs.iter().fold((0, 0), |(pages, bytes), (pack, _)| {
+            (pages + pack.records.len(), bytes + pack.length)
+        });
         Ok(PageBarrier {
-            generation: self.owed()?.generation,
+            generation: owed.generation,
+            crowded: pages != 0 && (pages >= free_pages || bytes >= free_bytes),
             owed: self.clone(),
         })
     }
@@ -174,11 +184,19 @@ fn sync_owed_packs(packs: &mut [(Arc<Pack>, Option<HostFile>)]) -> std::io::Resu
 pub(crate) struct PageBarrier {
     owed: Arc<PackBarriers>,
     generation: u64,
+    crowded: bool,
 }
 
 impl PageBarrier {
     pub(crate) fn settled(&self) -> bool {
         self.owed.settled.load(Ordering::Acquire) >= self.generation
+    }
+
+    /// Whether the packs still owed here hold at least as much of the store's
+    /// page or byte quota as they left free. Live collection skips an owed
+    /// pack, so only settling can keep further deferred roots within quota.
+    pub(crate) fn crowded(&self) -> bool {
+        self.crowded && !self.settled()
     }
 
     /// Sync on the caller's blocking owner. A failure leaves the store failed.

@@ -100,7 +100,9 @@ joining the runtime. Its apply owner serializes page preparation, pin
 acquisition and collection. Applied and pending roots, readers and retained
 checkpoint, archive and transfer work protect pages by holding leases. A
 collection turn skips packs that owe a file or directory sync, and waits
-for a later apply if the engine's selected root is changing. Each turn scans
+for a later apply if the engine's selected root is changing. The owner
+therefore [settles the owed packs](lazy-apply-durability.md) before they can
+take up the quota that collection would otherwise have returned. Each turn scans
 at most 256 records, unlinks at most eight files and relocates at most 96
 records. Engine-wide offline maintenance still requires a reconciled root
 inventory and joined runtime and SQL ownership.

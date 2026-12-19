@@ -43,9 +43,10 @@ local checkpoint publication preserves its preceding durable cut. An ordinary
 cell-group mutation may serve from its applied root before the engine persists
 that root: the log entry is already durable and committed, and replay from the
 durable root reproduces it. The durable root follows within a bounded number of
-entries, on an idle tick (or after `RaftRuntimeOptions::root_seal_interval_ms`
-since the oldest unsealed entry when configured), before any barrier entry, or
-inside a later election-stable log write. Live apply and the leader's cell-group preview defer
+entries, before unsealed manifest pages can exhaust the group's quota, on an
+idle tick (or after `RaftRuntimeOptions::root_seal_interval_ms` since the oldest
+unsealed entry when configured), before any barrier entry, or inside a later
+election-stable log write. Live apply and the leader's cell-group preview defer
 their extent and manifest-pack file and directory syncs. Every root that live
 apply returns carries the barriers that cover them. The runtime settles them
 on a per-group blocking task before the root's engine write joins a batch, and

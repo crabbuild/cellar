@@ -645,6 +645,13 @@ impl RootBarriers {
                 .is_none_or(cellar_ltx::internal::ExtentBarrier::settled)
     }
 
+    /// Whether this root must settle before later roots defer more pages.
+    pub(super) fn crowded(&self) -> bool {
+        self.pages
+            .as_ref()
+            .is_some_and(super::page_store::PageBarrier::crowded)
+    }
+
     pub(super) fn pages_pending(&self) -> bool {
         self.pages.as_ref().is_some_and(|b| !b.settled())
     }

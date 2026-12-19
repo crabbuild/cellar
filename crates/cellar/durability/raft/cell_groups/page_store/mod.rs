@@ -184,7 +184,10 @@ impl ManifestPageStore {
     /// The barrier every deferred page batch so far must settle before a root
     /// referencing its pages may become durable. Performs no I/O.
     pub(crate) fn barrier(&self) -> Result<PageBarrier, ManifestError> {
-        self.barriers.barrier()
+        self.barriers.barrier(
+            self.max_pages.saturating_sub(self.usage.pages),
+            self.max_bytes.saturating_sub(self.usage.bytes),
+        )
     }
 
     /// Defer each later pack's syncs to this store's barrier, or stop deferring.

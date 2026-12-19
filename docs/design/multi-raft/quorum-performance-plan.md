@@ -1605,6 +1605,14 @@ timeouts, 82 deadline refusals, 1,390 rejected and 1,081
 256 cached entries; the deferred-suffix restart test remains the
 recovery gate.
 
+A 256-entry lead needs page quota. Each unsealed entry keeps one manifest
+path from collection, so with 1,024 `manifest_pages` per group a 24-cell group
+exhausted its quota and failed on every voter once checkpoints stopped
+sealing roots (an object store stall). The owner now also seals when the
+unsealed packs hold as much of the page or byte quota as they leave free, so
+a small quota shortens the lead instead. The runs above configured 32,768
+pages, where the 256-entry cap still decides.
+
 **750 ops/s with lazy 256.** Warmup nearly passed (22,482 of 22,500, 18
 rejected, 0 ambiguous) but the measurement failed: 73,793 completed,
 5,199 rejected, 309 ambiguous (all reconciled), zero election timeouts,

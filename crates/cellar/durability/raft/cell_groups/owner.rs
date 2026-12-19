@@ -339,7 +339,9 @@ enum Phase {
 /// at 73 ms mean); 64 let the 600 ops/s warmup pass but its measurement
 /// still saturated. 128 cut 600 ops/s election timeouts from 45 to 15 and
 /// ambiguous commands from 41 to 3; 256 halves the cap-bound frequency
-/// again while replay stays bounded by the same cached suffix.
+/// again while replay stays bounded by the same cached suffix. A group whose
+/// page quota holds fewer unsealed roots flushes earlier: each one keeps its
+/// manifest pages from collection, and exhausting the quota fails the group.
 const MAX_LAZY_ENTRIES: u64 = 256;
 
 /// Ticks for which a refused durable-root consumer keeps every root durable.
@@ -3471,10 +3473,11 @@ impl CellGroupOwner {
     fn root_flush_due(&self, lag: u64) -> bool {
         self.flush_due
             || self.durable_wanted.load(Ordering::Acquire) != 0
-            || self
-                .apply
-                .front()
-                .is_some_and(|pending| lag >= MAX_LAZY_ENTRIES || !self.lazy_entry(&pending.entry))
+            || self.apply.front().is_some_and(|pending| {
+                lag >= MAX_LAZY_ENTRIES
+                    || self.current.barriers.crowded()
+                    || !self.lazy_entry(&pending.entry)
+            })
     }
 
     /// An ordinary cell mutation whose root may serve before its engine write.
