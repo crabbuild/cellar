@@ -155,8 +155,9 @@ pub struct ActivationResult {
     /// The paged VFS registered for this activation, when the restore paged
     /// instead of downloading. The local main-db file is then sparse, so every
     /// connection to `path` — the actor's included — must open through this
-    /// VFS; a plain open reads holes as zeros and SQLite reports a malformed
-    /// database (the 2026-09-01 cold-whale fleet failure).
+    /// VFS, with [`cellar_ltx::paged_vfs::open_connection`]; a plain open reads
+    /// holes as zeros and SQLite reports a malformed database (the 2026-09-01
+    /// cold-whale fleet failure).
     pub vfs: Option<String>,
 }
 

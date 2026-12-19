@@ -1142,7 +1142,7 @@ impl CommandDatabase {
 
     pub(crate) fn open(path: &Path, vfs: Option<&str>, max_image_bytes: u64) -> Result<Self> {
         let connection = match vfs {
-            Some(vfs) => Connection::open_with_flags_and_vfs(path, OpenFlags::default(), vfs)?,
+            Some(vfs) => cellar_ltx::paged_vfs::open_connection(path, OpenFlags::default(), vfs)?,
             None => Connection::open(path)?,
         };
         // This connection only mutates the disposable Raft working image. The

@@ -969,7 +969,7 @@ pub(crate) fn open_at_epoch(
     anyhow::ensure!(epoch > 0, "a cell activation epoch must be positive");
     let connection = match vfs {
         Some(vfs) => {
-            Connection::open_with_flags_and_vfs(path, rusqlite::OpenFlags::default(), vfs)?
+            cellar_ltx::paged_vfs::open_connection(path, rusqlite::OpenFlags::default(), vfs)?
         }
         None => Connection::open(path)?,
     };
@@ -4772,12 +4772,10 @@ pub fn persisted_alarm(
     vfs: Option<&str>,
 ) -> Option<(i64, i64, u32, u32)> {
     let connection = match vfs {
-        Some(vfs) => rusqlite::Connection::open_with_flags_and_vfs(
-            db_path,
-            rusqlite::OpenFlags::default(),
-            vfs,
-        )
-        .ok()?,
+        Some(vfs) => {
+            cellar_ltx::paged_vfs::open_connection(db_path, rusqlite::OpenFlags::default(), vfs)
+                .ok()?
+        }
         None => rusqlite::Connection::open_with_flags(
             db_path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
