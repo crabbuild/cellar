@@ -8,14 +8,33 @@ use super::{channel, Duration, Event, HashMap, Instant, InvocationState, Life, O
 // Flush a full group early. The deadline is measured from the first
 // completion and never extended by later arrivals.
 const TARGET: usize = 16;
+
 const MAX_WAIT: Duration = Duration::from_millis(2);
 
 // A group of callers released together can return in separate V8 turns.
 // Remember contention briefly across the intervening durability wait.
 const RECENT: Duration = Duration::from_millis(32);
 
+#[derive(Clone, Copy)]
+struct Burst {
+    released: Instant,
+    window: Duration,
+}
+
+impl Burst {
+    // A high arrival rate is a reason to keep collecting, even if those
+    // completions were close together. Give a half-full or larger group
+    // the full window. Smaller groups scale it down for the next burst.
+    fn observed(released: Instant, count: usize) -> Self {
+        let saturation = TARGET / 2;
+        let window = MAX_WAIT * count.min(saturation) as u32 / saturation as u32;
+        Self { released, window }
+    }
+}
+
 struct Batch {
-    until: Instant,
+    first: Instant,
+    window: Duration,
     owner: Life,
     collecting: bool,
     completions: Vec<(channel::Sender<Event>, Event)>,
@@ -24,8 +43,8 @@ struct Batch {
 #[derive(Default)]
 pub(super) struct Writes {
     batches: HashMap<u64, Batch>,
-    // At most one timestamp per resident activation, removed on retirement.
-    last_group: HashMap<u64, Instant>,
+    // At most one observation per resident activation, removed on retirement.
+    last_group: HashMap<u64, Burst>,
 }
 
 impl Writes {
@@ -38,11 +57,20 @@ impl Writes {
         let sender = &invocation.start.sender;
         if let Some(object) = invocation.activation {
             if invocation.wrote && matches!(event, Event::Complete { failed: false, .. }) {
-                let batch = self.batches.entry(object).or_insert_with(|| Batch {
-                    until: Instant::now() + MAX_WAIT,
-                    owner: invocation.start.owner.clone(),
-                    collecting: false,
-                    completions: Vec::new(),
+                let batch = self.batches.entry(object).or_insert_with(|| {
+                    let now = Instant::now();
+                    let window = self
+                        .last_group
+                        .get(&object)
+                        .filter(|burst| now.saturating_duration_since(burst.released) < RECENT)
+                        .map_or(MAX_WAIT, |burst| burst.window);
+                    Batch {
+                        first: now,
+                        window,
+                        owner: invocation.start.owner.clone(),
+                        collecting: false,
+                        completions: Vec::new(),
+                    }
                 });
                 batch.completions.push((sender.clone(), event));
                 return;
@@ -83,13 +111,15 @@ impl Writes {
                     && self
                         .last_group
                         .get(object)
-                        .is_some_and(|last| now.saturating_duration_since(*last) < RECENT));
-            if batch.collecting && batch.completions.len() < TARGET && now < batch.until {
-                next = Some(batch.until.min(next.unwrap_or(batch.until)));
+                        .is_some_and(|last| now.saturating_duration_since(last.released) < RECENT));
+            let until = batch.first + batch.window;
+            if batch.collecting && batch.completions.len() < TARGET && now < until {
+                next = Some(until.min(next.unwrap_or(until)));
                 return true;
             }
             if batch.completions.len() > 1 {
-                self.last_group.insert(*object, now);
+                self.last_group
+                    .insert(*object, Burst::observed(now, batch.completions.len()));
             }
             for (sender, event) in batch.completions.drain(..) {
                 let _ = sender.try_send(event);

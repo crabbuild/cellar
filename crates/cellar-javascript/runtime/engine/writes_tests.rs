@@ -165,7 +165,7 @@ fn only_real_groups_enable_a_brief_activation_local_hint() {
 
     // Age the saved timestamp without sleeping or depending on timer precision.
     let recent = Instant::now() - RECENT / 2;
-    writes.last_group.insert(1, recent);
+    writes.last_group.insert(1, Burst::observed(recent, 2));
     let (other, mut separate) = invocation(2, &owner);
     let (next, mut held) = invocation(1, &owner);
     writes.complete(&other, completion(&bytes, false));
@@ -174,15 +174,61 @@ fn only_real_groups_enable_a_brief_activation_local_hint() {
     assert!(separate.try_recv().is_ok() && held.try_recv().is_err());
     assert_eq!(writes.flush(&live, next_deadline), None);
     assert!(held.try_recv().is_ok());
-    assert_eq!(writes.last_group.get(&1), Some(&recent));
+    assert_eq!(writes.last_group[&1].released, recent);
 
     let (later, mut immediate) = invocation(1, &owner);
     let expired = Instant::now();
-    writes.last_group.insert(1, expired - RECENT);
+    writes
+        .last_group
+        .insert(1, Burst::observed(expired - RECENT, 2));
     writes.complete(&later, completion(&bytes, false));
     assert_eq!(writes.flush(&live, expired), None);
     assert!(immediate.try_recv().is_ok());
     writes.retire(1);
     assert!(writes.last_group.is_empty());
     assert_eq!(bytes.available_permits(), 2);
+}
+
+#[test]
+fn sustained_contention_preserves_the_full_window() {
+    let now = Instant::now();
+    assert_eq!(Burst::observed(now, 2).window, MAX_WAIT / 4);
+    assert_eq!(Burst::observed(now, 4).window, MAX_WAIT / 2);
+    for count in [TARGET / 2, TARGET, TARGET + 1] {
+        assert_eq!(Burst::observed(now, count).window, MAX_WAIT);
+    }
+}
+
+#[test]
+fn small_group_shortens_only_its_own_next_window() {
+    let owner = Arc::new(AtomicBool::new(true));
+    let mut writes = Writes::default();
+    let bytes = Arc::new(Semaphore::new(4));
+    let mut receivers = Vec::new();
+    for object in [1, 1, 2, 2] {
+        let (sibling, receive) = invocation(object, &owner);
+        writes.complete(&sibling, completion(&bytes, false));
+        receivers.push(receive);
+    }
+    let now = Instant::now();
+    let live = HashMap::new();
+    assert!(writes.flush(&live, now + MAX_WAIT * 2).is_none());
+    assert!(receivers.iter_mut().all(|rx| rx.try_recv().is_ok()));
+    writes.retire(2);
+    for object in [1, 1, 2, 2] {
+        let (sibling, receive) = invocation(object, &owner);
+        writes.complete(&sibling, completion(&bytes, false));
+        receivers.push(receive);
+    }
+    let first = &writes.batches[&1];
+    let second = &writes.batches[&2];
+    assert_eq!(first.window, MAX_WAIT / 4);
+    assert_eq!(second.window, MAX_WAIT);
+    let early = first.first + first.window;
+    let late = second.first + second.window;
+    assert_eq!(writes.flush(&live, early), Some(late));
+    assert!(receivers[4..6].iter_mut().all(|rx| rx.try_recv().is_ok()));
+    assert!(receivers[6..].iter_mut().all(|rx| rx.try_recv().is_err()));
+    assert!(writes.flush(&live, late).is_none());
+    assert!(receivers[6..].iter_mut().all(|rx| rx.try_recv().is_ok()));
 }
