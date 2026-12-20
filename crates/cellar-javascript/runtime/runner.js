@@ -2094,8 +2094,7 @@
       rpc.set(name, table);
     }
 
-    async function dispatch(id, payload, body) {
-      const invocation = parse(payload);
+    async function dispatch(id, invocation, body) {
       const ctx = context(
         id,
         invocation.identity,
@@ -2292,8 +2291,9 @@
         return "null";
       },
       async dispatch(id, payload, body) {
-        if (!declared.workers_lifetimes || parse(payload).kind === "rpc")
-          return dispatch(id, payload, body);
+        const invocation = parse(payload);
+        if (!declared.workers_lifetimes || invocation.kind === "rpc")
+          return dispatch(id, invocation, body);
         let cancel;
         const cancelled = new PromiseClass((done) => {
           cancel = done;
@@ -2312,7 +2312,7 @@
         let encoded = "null",
           failed = false;
         try {
-          encoded = await dispatch(id, payload, body);
+          encoded = await dispatch(id, invocation, body);
         } catch {
           failed = true;
         }

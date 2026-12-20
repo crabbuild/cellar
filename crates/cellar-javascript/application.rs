@@ -719,6 +719,10 @@ impl JavaScriptApplication {
                 .await
                 .map(Output::Rpc);
         }
+        // A streaming producer and its pending SDK operations all belong to
+        // this invocation. Share its context instead of copying the cell
+        // identity and every binding table handle at each dispatch.
+        let context = Arc::new(context);
         let retained = self.source.workers_lifetimes
             && !matches!(&event, Invocation::CellRpc { .. }
             if context.identity().is_some_and(|identity| self.source.rpc.classes().any(|class| class == identity.class)));
@@ -750,7 +754,7 @@ impl JavaScriptApplication {
 
     async fn run_inner(
         &self,
-        context: Context,
+        context: Arc<Context>,
         event: Invocation,
         cell: Option<(u64, String, Life)>,
         state: State,
@@ -874,15 +878,6 @@ impl JavaScriptApplication {
             }
         };
 
-        // Epochs travel as strings so JavaScript cannot round a native u64.
-        let identity = context.identity().map(|id| {
-            json!({
-                "name": id.name,
-                "class": id.class,
-                "scope": id.scope,
-                "epoch": id.epoch.to_string()
-            })
-        });
         let (object, class, owner) = cell
             .map(|(object, class, life)| (Some(object), Some(class), life))
             .unwrap_or((None, None, Arc::new(AtomicBool::new(true))));
@@ -906,15 +901,15 @@ impl JavaScriptApplication {
         let (sender, mut receive) =
             tokio::sync::mpsc::channel(self.runtime.options.max_pending_operations + 1);
         let invocation = self.runtime.id()?;
-        let payload = serde_json::to_string(&json!({
-            "kind": kind,
-            "event": payload,
-            "object": object,
-            "class": class,
-            "identity": identity,
-            "rpc_limits": self.source.rpc.invocation_limits(&context)
-        }))?;
-        let charge = crate::runtime::value_size(&payload, body.as_deref())?;
+        let payload = crate::runtime::Frame::encode(
+            kind,
+            payload,
+            object,
+            class.as_deref(),
+            context.identity(),
+            self.source.rpc.invocation_limits(&context),
+        )?;
+        let charge = crate::runtime::value_size(payload.encoded(), body.as_deref())?;
         ensure!(
             charge <= self.runtime.options.max_value_bytes,
             "JavaScript invocation exceeds value budget"

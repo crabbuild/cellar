@@ -14,6 +14,8 @@ use tokio::sync::{mpsc as channel, watch, OwnedSemaphorePermit, Semaphore};
 #[cfg(feature = "embed")]
 mod binary;
 mod budgets;
+mod frame;
+pub(crate) use frame::Frame;
 #[cfg(feature = "embed")]
 mod encoding;
 #[cfg(feature = "embed")]
@@ -97,7 +99,7 @@ pub(crate) type Life = Arc<AtomicBool>;
 pub(crate) struct Start {
     pub budget_source: Option<cellar::sdk::rpc::BudgetSource>,
     pub id: u64,
-    pub payload: String,
+    pub payload: Frame,
     pub body: Option<Vec<u8>>,
     pub active: Life,
     pub owner: Life,

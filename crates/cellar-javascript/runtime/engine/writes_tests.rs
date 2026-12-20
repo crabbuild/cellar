@@ -11,7 +11,7 @@ fn invocation(object: u64, owner: &Life) -> (InvocationState, channel::Receiver<
         start: Start {
             budget_source: None,
             id: object,
-            payload: String::new(),
+            payload: crate::runtime::Frame::fixture(format!(r#"{{"object":{object}}}"#)),
             body: None,
             active: Arc::new(AtomicBool::new(true)),
             owner: owner.clone(),

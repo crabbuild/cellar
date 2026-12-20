@@ -392,12 +392,7 @@ fn run(
                 if !start.active.load(Ordering::Acquire) || !start.owner.load(Ordering::Acquire) {
                     continue;
                 }
-                let object = {
-                    let _payload_bytes = runtime.reserve(start.payload.len())?;
-                    let payload: Value = serde_json::from_str(&start.payload)?;
-                    payload["object"].as_u64()
-                };
-                if let Some(object) = object {
+                if let Some(object) = start.payload.object {
                     if !objects.contains_key(&object)
                         && objects.len() >= runtime.options.max_objects
                     {
@@ -419,7 +414,7 @@ fn run(
                     "type": "start",
                     "id": start.id
                 });
-                control["payload"] = Value::String(std::mem::take(&mut start.payload));
+                control["payload"] = Value::String(std::mem::take(&mut start.payload.json));
                 transport.send_parts(control, start.body.as_deref())?;
                 // The queued frame now owns the transmitted copy. Keep only
                 // invocation authority/identity, not another full request body.
