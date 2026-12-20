@@ -12,20 +12,18 @@ command.
 
 ## Write an application
 
-The package is named `cellar-main`. Depend on it as `cellar`, next to `anyhow` and
-`serde_json`:
+The package is named `cellar-main`. Depend on it as `cellar`:
 
-```toml
-[dependencies]
-anyhow = "1"
-cellar = { package = "cellar-main", version = "0.2.4" }
-serde_json = "1"
+```sh
+cargo new my-counter && cd my-counter
+cargo add cellar-main --rename cellar
+cargo add anyhow serde_json
 ```
 
 This `main.rs` is a complete application. The root handler receives HTTP requests and
 forwards them to a cell, which counts them:
 
-```rust
+```rust,no_run
 use cellar::sdk::{
     http::Response, Cell, Context, HandlerFuture, Host, Invocation, Output, Registry,
 };
@@ -88,7 +86,7 @@ Declare the cell class and its binding in `project.json`, beside `Cargo.toml`:
 Then install the command, and run the application on a local node:
 
 ```sh
-cargo install cellar-main --version 0.2.4 --locked --bin cellar
+cargo install cellar-main --locked --bin cellar
 cargo generate-lockfile
 cellar dev project.json
 ```

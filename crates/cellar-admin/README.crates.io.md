@@ -189,6 +189,9 @@ console never erases a disk itself.
 ## Embed it
 
 ```rust
+use cellar::{fleet::management::FleetClient, sdk::ExecutionDomain};
+use cellar_admin::{AuditStore, Console, Fleet, FleetInfo, Permission, Principal};
+
 let domain = Arc::new(ExecutionDomain::new(tokio::runtime::Handle::current()));
 let app = domain
     .run(async {

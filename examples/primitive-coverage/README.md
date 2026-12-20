@@ -29,7 +29,7 @@ cargo build --locked -p cellar-main -p cellar-primitive-coverage \
   --bin cellar --bin cellar-primitive-coverage
 test=$(cargo test --locked -p cellar-main --test native_cell_groups_primitives \
   --no-run --message-format json |
-  jq -r 'select(.target.name == "native_cell_groups_primitives").executable')
+  jq -r 'select(.executable and .target.name == "native_cell_groups_primitives").executable')
 python3 tools/multi-raft/primitive_runner.py run --platform development \
   --only sql-binding-retry-mmq1 --cli target/debug/cellar \
   --voter target/debug/cellar-primitive-coverage --test "$test" \

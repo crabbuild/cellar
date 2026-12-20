@@ -13,6 +13,11 @@
 //! `cellar_logic::on_event`. Adapter futures never borrow core state; they send
 //! versioned completion events back through its mailbox.
 
+// Compiles the example on the crate's page with the documentation tests.
+#[cfg(doctest)]
+#[doc = include_str!("README.md")]
+struct ReadmeExample;
+
 #[path = "execution/select.rs"]
 mod tokio_select;
 // Shared integration fixtures and retained daemon conformance sources may name

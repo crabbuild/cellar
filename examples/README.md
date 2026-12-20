@@ -136,7 +136,7 @@ command, which their README gives. Most accept every caller, to stay short, so r
 | [distributed-fleet](distributed-fleet/README.md) | Recovery and capacity of a three-node fleet | Docker, Colima and Python 3 |
 | [ec2-counter](ec2-counter/README.md) | Replicated counters on a fleet that grows and shrinks | AWS instances and a bucket that you pay for |
 | [cloudflare-counter](cloudflare-counter/README.md) | A counter on a Cloudflare Container, durable in R2 | Docker and a Cloudflare account to deploy |
-| [primitive-coverage](primitive-coverage/README.md) | The application that the Raft primitive tests deploy | Docker and the [test runner](../tools/multi-raft/README.md) |
+| [primitive-coverage](primitive-coverage/README.md) | The application that the Raft primitive tests deploy | The `rustfs` server and jq. Docker to qualify |
 | [primitive-guest-storage](primitive-guest-storage/README.md) | Python and JavaScript storage on a quorum, run by tests | Node 24+ or CPython 3.14 |
 
 ## Full applications
