@@ -1320,6 +1320,156 @@ fn native_lookup(state: &mut State, request: u64, cell: &str, handoff: bool) -> 
     )
 }
 
+fn service_request(has_engine: bool, capacity_handoff: bool) -> Event {
+    Event::NativeSandboxServiceAt {
+        request: 10,
+        cell: "Sandbox:cleanup".into(),
+        capacity_handoff,
+        has_engine,
+        now_mono_ms: 300,
+    }
+}
+
+#[test]
+fn native_cleanup_requires_an_engine_after_sealed_or_recovered_owner_loss() {
+    for (missing, with_runner) in [(false, true), (true, true), (true, false)] {
+        let mut state = capacity_fixture_slots(8, 4);
+        let effects = on_event(&mut state, service_request(false, false));
+        let [Effect::ReadOwner { op, .. }, ..] = effects.as_slice() else {
+            panic!("expected ownership lookup: {effects:?}");
+        };
+        let effects = on_event(
+            &mut state,
+            Event::OwnerRead {
+                op: *op,
+                now_ms: 300,
+                result: Ok(Some(OwnerRecord {
+                    node: Some("lost".into()),
+                    lineage: None,
+                    epoch: 7,
+                    etag: "owner".into(),
+                })),
+            },
+        );
+        let [Effect::ReadNodeLease { op, .. }, ..] = effects.as_slice() else {
+            panic!("expected lease lookup: {effects:?}");
+        };
+        let mut effects = on_event(
+            &mut state,
+            Event::NodeLeaseRead {
+                op: *op,
+                now_ms: 300,
+                result: Ok((!missing).then(|| NodeLeaseRecord {
+                    node: "lost".into(),
+                    lineage: None,
+                    addr: "lost:8081".into(),
+                    expires_ms: 100,
+                    peer_protocol: 1,
+                    generation: "generation".into(),
+                    log_state: None,
+                    etag: "lease".into(),
+                })),
+            },
+        );
+        if missing {
+            let [Effect::RecoverNodeLog { op, .. }, ..] = effects.as_slice() else {
+                panic!("must recover missing owner's log before placement: {effects:?}");
+            };
+            effects = on_event(
+                &mut state,
+                Event::NodeLogRecovered {
+                    op: *op,
+                    result: Ok(()),
+                },
+            );
+        }
+        let [Effect::ReadCapacityPeers { op, .. }, ..] = effects.as_slice() else {
+            panic!("controller must not acquire the orphan: {effects:?}");
+        };
+        let mut full = capacity_peer(200);
+        full.node = "runner".into();
+        full.native_container_slots = Some([("Sandbox".into(), 0)].into());
+        let mut controller = capacity_peer(200);
+        controller.resident_cells = 0;
+        controller.native_container_slots = Some(Default::default());
+        let mut peers = vec![controller];
+        if with_runner {
+            peers.push(full);
+        }
+        let effects = on_event(
+            &mut state,
+            Event::CapacityPeersRead {
+                op: *op,
+                now_ms: 300,
+                result: Ok(peers),
+            },
+        );
+        let [Effect::Complete {
+            request: 10,
+            result,
+        }, ..] = effects.as_slice()
+        else {
+            panic!("expected routing decision without local claim: {effects:?}");
+        };
+        if with_runner {
+            assert!(matches!(result, Ok(Route::Remote { node, epoch: 0, .. }) if node == "runner"));
+        } else {
+            assert_eq!(result, &Err(cellar_logic::RequestError::CapacityExhausted));
+            assert_eq!(state.phase("Sandbox:cleanup"), Some(&Phase::Inactive));
+        }
+        state.validate().unwrap();
+    }
+}
+
+#[test]
+fn native_cleanup_handoff_rechecks_engine_even_when_a_start_is_waiting() {
+    for has_engine in [false, true] {
+        let mut state = capacity_fixture_slots(8, 4);
+        let effects = on_event(
+            &mut state,
+            Event::NativeSandboxRequestAt {
+                request: 11,
+                cell: "Sandbox:cleanup".into(),
+                capacity_handoff: true,
+                available: 0,
+                now_mono_ms: 300,
+            },
+        );
+        let [Effect::ReadOwner { op, .. }, ..] = effects.as_slice() else {
+            panic!("expected ownership lookup: {effects:?}");
+        };
+        on_event(&mut state, service_request(has_engine, true));
+        let effects = on_event(
+            &mut state,
+            Event::OwnerRead {
+                op: *op,
+                now_ms: 300,
+                result: Ok(None),
+            },
+        );
+        assert_eq!(
+            effects.iter().any(|e| matches!(e, Effect::CasOwner { .. })),
+            has_engine
+        );
+        if !has_engine {
+            assert_eq!(
+                effects
+                    .iter()
+                    .filter(|e| matches!(
+                        e,
+                        Effect::Complete {
+                            result: Err(cellar_logic::RequestError::CapacityExhausted),
+                            ..
+                        }
+                    ))
+                    .count(),
+                2
+            );
+        }
+        state.validate().unwrap();
+    }
+}
+
 #[test]
 fn native_placement_uses_class_slots_and_reserves_each_advisory_sample() {
     let mut state = capacity_fixture_slots(8, 4);

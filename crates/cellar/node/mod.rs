@@ -1730,14 +1730,9 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
             },
         };
         loop {
-            let routed = if authority
-                .as_ref()
-                .is_some_and(crate::runtime::RpcAuthority::requires_native_capacity)
-            {
-                app.native_sandbox_request(scope.clone(), false).await
-            } else {
-                app.request(scope.clone()).await
-            };
+            let routed = app
+                .rpc_request(scope.clone(), false, authority.as_ref())
+                .await;
             let Routed { request, route } = routed.map_err(|error| {
                 let failure = if error == RequestError::CapacityExhausted
                     && authority
@@ -2846,15 +2841,9 @@ pub(crate) async fn dispatch_forwarded_rpc(
             Ok(None) => {}
             _ => return peer_response(response(StatusCode::GONE, "sandbox has been retired")),
         }
-        let routed = if invocation
-            .authority
-            .as_ref()
-            .is_some_and(crate::runtime::RpcAuthority::requires_native_capacity)
-        {
-            app.native_sandbox_request(scope.clone(), true).await
-        } else {
-            app.request(scope.clone()).await
-        };
+        let routed = app
+            .rpc_request(scope.clone(), true, invocation.authority.as_ref())
+            .await;
         let result = match routed {
             Ok(Routed {
                 request,

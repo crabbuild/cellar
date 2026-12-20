@@ -605,6 +605,15 @@ pub enum Event {
         available: u64,
         now_mono_ms: u64,
     },
+    /// Native operations on an existing identity require a host Engine but
+    /// consume no creation slot. A live owner still takes precedence.
+    NativeSandboxServiceAt {
+        request: RequestId,
+        cell: CellId,
+        capacity_handoff: bool,
+        has_engine: bool,
+        now_mono_ms: u64,
+    },
     /// A peer selected this node as a possible landing place for an unowned
     /// cell. Unlike ordinary ingress, this request must refuse immediately if
     /// its advertised capacity has gone stale; waiting here would strand the
