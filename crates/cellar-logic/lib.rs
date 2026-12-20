@@ -114,6 +114,18 @@ pub struct RestoreSpec {
     pub prior: Option<NodeId>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NativeDemand {
+    Start(u64),
+    Service(bool),
+}
+
+impl NativeDemand {
+    fn needs_peer(self) -> bool {
+        matches!(self, Self::Start(0) | Self::Service(false))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Claim {
     pub guard: CasGuard,
@@ -892,7 +904,7 @@ pub struct State {
     /// the request rather than in the HTTP adapter makes the admit/refuse race
     /// atomic with every other lifecycle transition.
     capacity_requests: BTreeSet<RequestId>,
-    native_container_requests: BTreeMap<RequestId, u64>,
+    native_container_requests: BTreeMap<RequestId, NativeDemand>,
     /// Signed shutdown handoffs that need ownership but not a warm runtime.
     /// A real request joining the same acquisition still causes the normal
     /// restore, so demand always outranks the lazy handoff optimization.
@@ -3997,6 +4009,23 @@ impl State {
         effects.push(Effect::Halt { code: 3, reason });
     }
 
+    fn native_request(
+        &mut self,
+        request: RequestId,
+        cell: CellId,
+        handoff: bool,
+        demand: NativeDemand,
+        effects: &mut Vec<Effect>,
+    ) {
+        if !self.request_cells.contains_key(&request) {
+            self.native_container_requests.insert(request, demand);
+            self.request(request, cell, handoff, false, effects);
+            if !self.request_cells.contains_key(&request) {
+                self.native_container_requests.remove(&request);
+            }
+        }
+    }
+
     fn request(
         &mut self,
         request: RequestId,
@@ -4438,19 +4467,21 @@ impl State {
         });
     }
 
-    fn native_container_demand(&self, cell: &Cell) -> Option<u64> {
-        if cell.requests.is_empty()
-            || cell
-                .requests
-                .iter()
-                .any(|request| !self.native_container_requests.contains_key(request))
-        {
-            return None;
+    fn native_container_demand(&self, cell: &Cell) -> Option<NativeDemand> {
+        // A service request can join a start even on a full Engine. It must
+        // never let coalesced ordinary traffic pick an Engine-less host.
+        let mut slots = u64::MAX;
+        let mut starts_only = !cell.requests.is_empty();
+        for request in &cell.requests {
+            match self.native_container_requests.get(request) {
+                Some(NativeDemand::Service(has_engine)) => {
+                    return Some(NativeDemand::Service(*has_engine))
+                }
+                Some(NativeDemand::Start(available)) => slots = slots.min(*available),
+                None => starts_only = false,
+            }
         }
-        cell.requests
-            .iter()
-            .filter_map(|request| self.native_container_requests.get(request).copied())
-            .min()
+        starts_only.then_some(NativeDemand::Start(slots))
     }
 
     fn refuse_native_container(
@@ -4459,7 +4490,10 @@ impl State {
         cell: &mut Cell,
         effects: &mut Vec<Effect>,
     ) -> bool {
-        if self.native_container_demand(cell) != Some(0) {
+        if !self
+            .native_container_demand(cell)
+            .is_some_and(NativeDemand::needs_peer)
+        {
             return false;
         }
         self.finish_requests(id, cell, Err(RequestError::CapacityExhausted), effects);
@@ -4480,7 +4514,11 @@ impl State {
         if self.refuse_new_ownership_during_drain(id, cell, claim.prior.as_deref(), effects) {
             return;
         }
-        if self.has_capacity() && self.native_container_demand(cell) != Some(0) {
+        if self.has_capacity()
+            && !self
+                .native_container_demand(cell)
+                .is_some_and(NativeDemand::needs_peer)
+        {
             self.activate_or_wait(
                 id,
                 cell,
@@ -4512,7 +4550,9 @@ impl State {
             return;
         }
 
-        let native_full = self.native_container_demand(cell) == Some(0);
+        let native_full = self
+            .native_container_demand(cell)
+            .is_some_and(NativeDemand::needs_peer);
         let handoffs: Vec<RequestId> = cell
             .requests
             .iter()
@@ -4874,23 +4914,24 @@ impl State {
             }
         }
 
-        let native_demand = self.native_container_demand(&cell).is_some();
+        let native_demand = self.native_container_demand(&cell);
         let class = id.split_once(':').map(|(class, _)| class);
         let selected = peers
             .into_iter()
             .filter(|peer| {
-                (!native_demand
+                (native_demand.is_none()
                     || peer
                         .native_container_slots
                         .as_ref()
                         .and_then(|slots| class.and_then(|class| slots.get(class)))
                         .is_some_and(|slots| {
-                            *slots
-                                > self
-                                    .capacity_reservations
-                                    .get(&peer.node)
-                                    .copied()
-                                    .unwrap_or(0) as u64
+                            matches!(native_demand, Some(NativeDemand::Service(_)))
+                                || *slots
+                                    > self
+                                        .capacity_reservations
+                                        .get(&peer.node)
+                                        .copied()
+                                        .unwrap_or(0) as u64
                         }))
                     && !peer.draining
                     && peer.node != self.node
@@ -4976,6 +5017,31 @@ impl State {
             );
         }
         self.put_cell(id, cell);
+    }
+
+    /// Only after the dead owner's log is safe may a native request seek a
+    /// different host. The peer re-resolves ownership before its own CAS.
+    fn place_takeover(
+        &mut self,
+        id: &str,
+        cell: &mut Cell,
+        claim: Claim,
+        effects: &mut Vec<Effect>,
+    ) {
+        if self
+            .native_container_demand(cell)
+            .is_some_and(NativeDemand::needs_peer)
+        {
+            self.place_unowned(id, cell, claim, effects);
+        } else {
+            self.activate_or_wait(
+                id,
+                cell,
+                Activation::Claim(claim),
+                WhenFull::ShedToAdmit,
+                effects,
+            );
+        }
     }
 
     fn apply_node_lease_result(
@@ -5090,17 +5156,16 @@ impl State {
                     return;
                 };
                 let prior = record.node.clone();
-                self.activate_or_wait(
+                self.place_takeover(
                     id,
                     cell,
-                    Activation::Claim(Claim {
+                    Claim {
                         guard: CasGuard::Match(record.etag),
                         epoch,
                         takeover: true,
                         prior,
                         reconciles,
-                    }),
-                    WhenFull::ShedToAdmit,
+                    },
                     effects,
                 );
             }
@@ -5143,17 +5208,16 @@ impl State {
                     return;
                 };
                 let prior = owner.node.clone();
-                self.activate_or_wait(
+                self.place_takeover(
                     &id,
                     &mut cell,
-                    Activation::Claim(Claim {
+                    Claim {
                         guard: CasGuard::Match(owner.etag),
                         epoch,
                         takeover: true,
                         prior,
                         reconciles,
-                    }),
-                    WhenFull::ShedToAdmit,
+                    },
                     effects,
                 );
                 cell.owner_log_recovery_attempts = 0;
@@ -7416,6 +7480,7 @@ fn event_mono_ms(event: &Event) -> Option<u64> {
         | Event::NudgeNodeLease { now_mono_ms, .. }
         | Event::RequestAt { now_mono_ms, .. }
         | Event::NativeSandboxRequestAt { now_mono_ms, .. }
+        | Event::NativeSandboxServiceAt { now_mono_ms, .. }
         | Event::EvictRequested { now_mono_ms, .. }
         | Event::EvictRequestedAtEpoch { now_mono_ms, .. }
         | Event::CapacityRequestAt { now_mono_ms, .. }
@@ -7503,13 +7568,28 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
             available,
             ..
         } => {
-            if !state.request_cells.contains_key(&request) {
-                state.native_container_requests.insert(request, available);
-                state.request(request, cell, capacity_handoff, false, &mut effects);
-                if !state.request_cells.contains_key(&request) {
-                    state.native_container_requests.remove(&request);
-                }
-            }
+            state.native_request(
+                request,
+                cell,
+                capacity_handoff,
+                NativeDemand::Start(available),
+                &mut effects,
+            );
+        }
+        Event::NativeSandboxServiceAt {
+            request,
+            cell,
+            capacity_handoff,
+            has_engine,
+            ..
+        } => {
+            state.native_request(
+                request,
+                cell,
+                capacity_handoff,
+                NativeDemand::Service(has_engine),
+                &mut effects,
+            );
         }
         Event::CapacityRequestAt { request, cell, .. } => {
             state.request(request, cell, true, false, &mut effects)

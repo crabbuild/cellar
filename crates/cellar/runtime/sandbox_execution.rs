@@ -139,6 +139,12 @@ pub struct Authority {
     action: Action,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NativePlacement {
+    Start,
+    Service,
+}
+
 impl Authority {
     pub(crate) fn new(identity: Identity, action: Action, native_capacity: bool) -> Result<Self> {
         let authority = Self {
@@ -176,7 +182,14 @@ impl Authority {
     }
 
     pub(crate) fn requires_native_capacity(&self) -> bool {
-        self.native_capacity && matches!(self.action, Action::Start)
+        self.native_placement() == Some(NativePlacement::Start)
+    }
+
+    pub(crate) fn native_placement(&self) -> Option<NativePlacement> {
+        self.native_capacity.then_some(match self.action {
+            Action::Start => NativePlacement::Start,
+            _ => NativePlacement::Service,
+        })
     }
 
     pub(crate) fn action(&self) -> &Action {

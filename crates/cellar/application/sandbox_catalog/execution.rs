@@ -20,8 +20,8 @@ pub trait SandboxExecutor: Send + Sync + 'static {
     /// Stable digest of provider/account/image/policy configuration, without secrets.
     fn configuration_digest(&self) -> &str;
 
-    /// Native creation needs Engine placement capacity. Cleanup and observations
-    /// always use ordinary routing, including on full hosts.
+    /// Native placement requires an Engine even for observations and cleanup.
+    /// Only creation needs a free instance slot. A live owner stays authoritative.
     fn requires_native_capacity(&self) -> bool {
         false
     }
