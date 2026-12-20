@@ -2810,10 +2810,11 @@ impl LtxRepl {
         // Capture must finish opening before the application's SQLite connection
         // or schema setup runs. An earlier write can hide a torn WAL header and
         // let capture resume from a stale LTX cursor after a crash.
-        let (db, mut seed, marker) = asyncrt::blocking(move || {
-            let open_db = |ltx_host: LtxHost| match vfs_name.as_deref() {
-                Some(vfs_name) => Db::open_with_host_and_vfs(&dst_, ltx_host, vfs_name),
-                None => Db::open_with_host(&dst_, ltx_host),
+        let (db, seed, marker) = asyncrt::blocking(move || {
+            // The output gate requires a bucket or follower proof. The local
+            // L0 is staging until close_for_reload seals its final cursor.
+            let open_db = |ltx_host: LtxHost| {
+                Db::open_replicated_with_host(&dst_, ltx_host, vfs_name.as_deref())
             };
             #[cfg(cellar_internal_tests)]
             let mut db = crate::fault::with_connection_role("cellar_ltx_db", || open_db(ltx_host))?;
@@ -2826,7 +2827,10 @@ impl LtxRepl {
                 Some((txid, commit)) => Some((txid, db.seed_continuation(txid, commit)?)),
                 None => None,
             };
-            let seed = db.pos().ok();
+            let seed = match remote_seed {
+                Some(covered) => Some(checked_replay_seed(&mut db, covered)?),
+                None => db.pos().ok(),
+            };
             anyhow::Ok((db, seed, marker))
         })
         .await?
@@ -2838,14 +2842,6 @@ impl LtxRepl {
                 .await
                 .map_err(|error| anyhow!("upload the epoch marker for {cell} e{epoch}: {error}"))?;
             self.note_covered(cell, epoch, txid.0);
-        }
-        if let Some(covered) = remote_seed {
-            let local = seed.ok_or_else(|| {
-                anyhow!("cannot prove local replica position for {cell} epoch {epoch}")
-            })?;
-            if local.txid.0 > covered {
-                seed = Some(Pos::new(TXID(covered), 0));
-            }
         }
         let db_open_us = asyncrt::mono_ms()
             .saturating_sub(db_open_started_mono_ms)
@@ -4400,9 +4396,18 @@ impl LtxRepl {
             .lock()
             .unwrap()
             .remove(&(cell.to_string(), epoch));
-        if let Some(handle) = removed {
-            close_replica_for_reload(&handle, cell, epoch)?;
-        }
+        let mut db = removed
+            .as_ref()
+            .and_then(take_replica_db)
+            .ok_or_else(|| anyhow!("missing reload replica for {cell} epoch {epoch}"))?;
+        // No capture can replace the cursor after the take. A failed barrier
+        // must prevent a certificate even though the remote proof succeeded.
+        asyncrt::blocking(move || {
+            db.sync_replication_cursor()?;
+            db.close()
+        })
+        .await?
+        .map_err(|error| anyhow!("close managed replica for {cell} epoch {epoch}: {error}"))?;
         let path = self.db_path(cell, epoch);
         anyhow::ensure!(
             self.ltx_host
@@ -6381,9 +6386,35 @@ fn managed_db_mut(
     replica.as_mut()?.db_mut()
 }
 
-fn close_replica_for_reload(handle: &CellHandle, cell: &str, epoch: u64) -> anyhow::Result<()> {
-    close_replica(handle)
-        .map_err(|error| anyhow!("close managed replica for {cell} epoch {epoch}: {error}"))
+/// An uncertified same-epoch reopen can find a surviving tip above a torn
+/// intermediate file. Validate every cut that the uploader would replay
+/// before admission. No local file may advance the durable watermark.
+fn checked_replay_seed(db: &mut Db, covered: u64) -> anyhow::Result<Pos> {
+    let local = db.pos()?;
+    anyhow::ensure!(
+        local.txid.0 >= covered,
+        "local staging behind durable prefix"
+    );
+    if local.txid.0 == covered {
+        return Ok(local);
+    }
+    for id in (covered + 1)..=local.txid.0 {
+        let txid = TXID(id);
+        let bytes = db.read_ltx_file(0, txid, txid)?;
+        let header = cellar_ltx::ltx::decode_file(&bytes)?.header;
+        anyhow::ensure!(
+            header.min_txid == txid && header.max_txid == txid,
+            "staged L0 does not match its replay position {id}"
+        );
+    }
+    Ok(Pos::new(TXID(covered), 0))
+}
+
+fn take_replica_db(handle: &CellHandle) -> Option<Db> {
+    cancel_compaction(handle);
+    end_paging(handle);
+    let replica = handle.replica.lock().unwrap().take();
+    replica.and_then(Replica::into_db)
 }
 
 /// Stop new file users and close the managed database before its live path is
@@ -6399,12 +6430,9 @@ fn close_replica(handle: &CellHandle) -> anyhow::Result<()> {
 /// replica mutex that the close takes the database from, so no capture can
 /// ship a later position from this handle. A failed close still returns the
 /// position, because no capture can reach the database after the take. Every
-/// close of a cell ends here, so this is also where its background work ends.
+/// close takes the database through the same gate as clean reload.
 fn close_replica_staged(handle: &CellHandle) -> (Option<u64>, anyhow::Result<()>) {
-    cancel_compaction(handle);
-    end_paging(handle);
-    let replica = handle.replica.lock().unwrap().take();
-    let Some(mut db) = replica.and_then(Replica::into_db) else {
+    let Some(mut db) = take_replica_db(handle) else {
         return (None, Ok(()));
     };
     let staged = db.pos().ok().map(|pos| pos.txid.0);

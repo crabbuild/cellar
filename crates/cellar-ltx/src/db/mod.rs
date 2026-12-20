@@ -243,7 +243,7 @@ pub struct SyncTiming {
     /// 6 checkpoint boundary, 7 other, 8 WAL restarted before the passive
     /// checkpoint barrier.
     pub snapshot_reason: u8,
-    /// The cut file's fsync (zero for disposable capture).
+    /// The cut file's fsync (zero for replicated staging or disposable capture).
     pub fsync_us: u64,
     /// `checkpoint_if_needed`: SQLite's checkpoint, including its own
     /// writes and fsyncs through the SQLite VFS.
@@ -275,6 +275,7 @@ pub struct SyncTiming {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CaptureDurability {
     Durable,
+    Replicated,
     Disposable,
 }
 
@@ -444,6 +445,43 @@ impl Db {
         vfs: &str,
     ) -> Result<Db> {
         Self::open_with_host_and_optional_vfs(path, host, Some(vfs), CaptureDurability::Durable)
+    }
+
+    /// Opens a replicated writer with normal SQLite durability. New L0 cuts
+    /// are atomically staged for readers without a per-cut file sync. The
+    /// caller must prove durability elsewhere before acknowledging writes,
+    /// recover from that authority after a crash, and call
+    /// [`Self::sync_replication_cursor`] before certifying a local reload.
+    /// As with [`Self::open`], open capture before other writers.
+    pub fn open_replicated_with_host(
+        path: impl AsRef<Path>,
+        host: crate::LtxHost,
+        vfs: Option<&str>,
+    ) -> Result<Db> {
+        Self::open_with_host_and_optional_vfs(path, host, vfs, CaptureDurability::Replicated)
+    }
+
+    /// Persist the L0 file that [`Self::pos`] will use on a clean restart.
+    /// Only the tip is needed once replication covers all preceding cuts.
+    /// This is a local reload barrier and supplies no replication proof.
+    pub fn sync_replication_cursor(&mut self) -> Result<()> {
+        if self.durability != CaptureDurability::Replicated {
+            return Err(Error::Other(
+                "cursor sync requires replicated capture".into(),
+            ));
+        }
+        let pos = self.pos()?;
+        let (min, max) = self.max_ltx()?;
+        if max != pos.txid {
+            return Err(Error::Other(
+                "replication cursor changed before reload".into(),
+            ));
+        }
+        if max != TXID(0) {
+            self.host.sync_all(Path::new(&self.ltx_path(0, min, max)))?;
+            self.host.sync_all(Path::new(&self.ltx_level_dir(0)))?;
+        }
+        Ok(())
     }
 
     /// Opens disposable capture state rebuilt from an independently authoritative
@@ -1083,7 +1121,8 @@ impl Db {
         // Write the baseline file atomically (db.go:1260-1286).
         let local_path = self.ltx_path(0, min_txid, max_txid);
         let tmp_path = format!("{local_path}.tmp");
-        let _ = write_file_atomic(&self.host, &tmp_path, &local_path, data, self.durability)?;
+        let sync = self.durability != CaptureDurability::Disposable;
+        let _ = write_file_atomic(&self.host, &tmp_path, &local_path, data, sync)?;
         self.last_l0_header = None;
         self.invalidate_pos_cache();
         Ok(())
@@ -1821,27 +1860,17 @@ impl Db {
         // (db.go:1680-1684); the error path below does that. A directory
         // that vanished under a ready flag is recreated once and the cut
         // retried, so the flag saves a `mkdir` per sync without trusting it.
-        self.last_sync_timing.fsync_us = match write_file_atomic(
-            &self.host,
-            &tmp_filename,
-            &filename,
-            &encoded,
-            self.durability,
-        ) {
-            Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                if let Some(parent) = &parent {
-                    self.host.create_dir_all(parent)?;
+        let sync = self.durability == CaptureDurability::Durable;
+        self.last_sync_timing.fsync_us =
+            match write_file_atomic(&self.host, &tmp_filename, &filename, &encoded, sync) {
+                Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                    if let Some(parent) = &parent {
+                        self.host.create_dir_all(parent)?;
+                    }
+                    write_file_atomic(&self.host, &tmp_filename, &filename, &encoded, sync)?
                 }
-                write_file_atomic(
-                    &self.host,
-                    &tmp_filename,
-                    &filename,
-                    &encoded,
-                    self.durability,
-                )?
-            }
-            other => other?,
-        };
+                other => other?,
+            };
         self.last_sync_timing.file_write_us = crate::host::telemetry_us()
             .saturating_sub(phase)
             .saturating_sub(self.last_sync_timing.fsync_us);
@@ -2588,20 +2617,19 @@ impl WalImage {
     }
 }
 
-/// Writes `data` to `tmp_path`, fsyncs, then renames to `final_path` — the
-/// crash-consistent atomic-write idiom. On any failure the temp
-/// file is removed.
+/// Publish complete bytes by rename, optionally syncing the temporary file
+/// first. On failure remove the temporary file.
 fn write_file_atomic(
     host: &crate::LtxHost,
     tmp_path: &str,
     final_path: &str,
     data: &[u8],
-    durability: CaptureDurability,
+    sync: bool,
 ) -> Result<u64> {
     let result = (|| -> Result<u64> {
         let mut file = host.create(Path::new(tmp_path))?;
         file.write_all(data)?;
-        let fsync_us = if durability == CaptureDurability::Durable {
+        let fsync_us = if sync {
             let fsync = crate::host::telemetry_us();
             file.sync_all()?;
             crate::host::telemetry_us().saturating_sub(fsync)
