@@ -643,6 +643,117 @@ fn interleaved_awaits_keep_scope_and_reject_saved_context() {
 }
 
 #[test]
+fn idle_engine_parks_until_admission_reply_or_revocation() -> Result<()> {
+    JavaScriptRuntime::run(
+        Options::default(),
+        source("return await ctx.variable('key');"),
+        |app| {
+            let runtime = &app.runtime;
+            let turns = &runtime.signals.as_ref().unwrap().turns;
+            let until = Instant::now() + Duration::from_secs(5);
+            while turns.load(Ordering::Relaxed) == 0 {
+                ensure!(Instant::now() < until, "startup checkpoint stalled");
+                std::thread::yield_now();
+            }
+            let assert_parked = || {
+                let before = turns.load(Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(30));
+                assert_eq!(turns.load(Ordering::Relaxed), before);
+            };
+            assert_parked();
+            for cancel in [false, true] {
+                let active = Arc::new(AtomicBool::new(true));
+                let invocation = runtime.id()?;
+                let mut receive = start(runtime, invocation, active.clone());
+                let Event::Operation { id, .. } = checked_event(&mut receive)? else {
+                    anyhow::bail!("expected a pending SDK call")
+                };
+                assert_parked();
+                if cancel {
+                    runtime.revoke(&active);
+                } else {
+                    runtime.reply(invocation, id, json!({"ok":true,"value":42}).to_string())?;
+                    ensure!(matches!(
+                        checked_event(&mut receive)?,
+                        Event::Complete { failed: false, .. }
+                    ));
+                }
+                let until = Instant::now() + Duration::from_secs(5);
+                while !receive.is_closed()
+                    || runtime.bytes.available_permits() != runtime.options.max_bridge_bytes
+                {
+                    ensure!(
+                        Instant::now() < until,
+                        "invocation retained bridge resources"
+                    );
+                    std::thread::yield_now();
+                }
+            }
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn partial_write_batch_wakes_without_another_host_message() -> Result<()> {
+    let source = Source::new(
+        r#"var CellarApp = {cells:{Counter: class {
+          async fetch(req, ctx) {
+            await ctx.storage.sql("UPDATE ticks SET n=n+1", []);
+            return 42;
+          }
+        }}};"#,
+        "batch.js",
+    )
+    .cell("Counter");
+    JavaScriptRuntime::run(Options::default(), source, |app| {
+        let runtime = &app.runtime;
+        let owner = Arc::new(AtomicBool::new(true));
+        let launch = || -> Result<_> {
+            let id = runtime.id()?;
+            let (mut start, mut receive) =
+                invocation(runtime, id, Arc::new(AtomicBool::new(true)))?;
+            let mut payload: serde_json::Value = serde_json::from_str(&start.payload)?;
+            payload["object"] = json!(100);
+            payload["class"] = json!("Counter");
+            start.payload = payload.to_string();
+            start._bytes = runtime.reserve(start.payload.len())?;
+            start.owner = owner.clone();
+            runtime.start(start)?;
+            let Event::Operation {
+                id: operation,
+                name,
+                ..
+            } = checked_event(&mut receive)?
+            else {
+                anyhow::bail!("handler did not start a storage operation")
+            };
+            ensure!(name == "storage.sql");
+            Ok((id, operation, receive))
+        };
+        let (id, operation, mut first) = launch()?;
+        let (_, _, mut stalled) = launch()?;
+        let reply = json!({"ok":true,"value":{"written":1,"columns":[],"rows":[]}});
+        runtime.respond_parts(id, operation, (reply.to_string(), None), None, true)?;
+        // Keep the other native request outstanding. No new start, reply or
+        // revocation can supply the wake that publishes this completion.
+        let Event::Complete {
+            payload, failed, ..
+        } = checked_event(&mut first)?
+        else {
+            anyhow::bail!("unexpected second operation")
+        };
+        ensure!(!failed && payload == "42");
+        ensure!(matches!(
+            stalled.try_recv(),
+            Err(channel::error::TryRecvError::Empty)
+        ));
+        runtime.revoke(&owner);
+        Ok(())
+    })
+}
+
+#[test]
 fn cancellation_revokes_continuations_and_releases_capacity() {
     JavaScriptRuntime::run(
         Options::default(),
@@ -655,7 +766,7 @@ fn cancellation_revokes_continuations_and_releases_capacity() {
             let Event::Operation { id: operation, .. } = event(&mut receive) else {
                 panic!()
             };
-            active.store(false, Ordering::Release);
+            runtime.revoke(&active);
             runtime.reply(id, operation, "{\"ok\":true,\"value\":null}".into())?;
             let until = Instant::now() + Duration::from_secs(5);
             while !receive.is_closed() {
@@ -739,9 +850,9 @@ fn cancellation_settles_pending_operations_before_cleanup_loses_authority() -> R
                 };
                 assert_eq!(name, "storage.sync");
                 if cancel_owner {
-                    owner.store(false, Ordering::Release);
+                    runtime.revoke(&owner);
                 } else {
-                    active.store(false, Ordering::Release);
+                    runtime.revoke(&active);
                 }
                 if queued_reply {
                     runtime.reply(id, operation, "{\"ok\":true,\"value\":null}".into())?;
@@ -954,7 +1065,7 @@ fn activation_objects_are_bounded_and_retired() {
         assert_eq!(invoke(100, owner.clone())?.1["count"], 2);
         let next = Arc::new(AtomicBool::new(true));
         assert!(invoke(101, next.clone())?.0);
-        owner.store(false, Ordering::Release);
+        runtime.revoke(&owner);
         let until = Instant::now() + Duration::from_secs(5);
         loop {
             let (failed, value) = invoke(101, next.clone())?;

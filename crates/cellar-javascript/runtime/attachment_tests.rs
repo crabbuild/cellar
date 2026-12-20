@@ -109,6 +109,7 @@ fn v8_completion_reservation_survives_byte_saturation() -> Result<()> {
                 // Admit the SDK reply but withhold delivery until every other
                 // byte is held. Only its small charge can become available.
                 let reply = Reply {
+                    wrote: false,
                     invocation: id,
                     id: operation,
                     _bytes: runtime.reserve(payload.len())?,
@@ -125,9 +126,8 @@ fn v8_completion_reservation_survives_byte_saturation() -> Result<()> {
                 }
                 ensure!(runtime.usage().retained_bytes == runtime.options.max_bridge_bytes);
                 runtime
-                    .replies
-                    .try_send(reply)
-                    .map_err(|_| anyhow::anyhow!("clock reply refused"))?;
+                    .deliver(reply, None)
+                    .context("clock reply refused")?;
                 let completed = event(&mut receive).with_context(|| {
                     format!(
                         "quota failure lost its completion; copied {} reply bytes",

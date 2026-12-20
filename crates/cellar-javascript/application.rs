@@ -901,7 +901,7 @@ impl JavaScriptApplication {
         // Invocation authority and activation ownership have separate lifetimes.
         // Dropping this future revokes `active`; dropping the cell revokes `owner`.
         let active = Arc::new(AtomicBool::new(true));
-        let _lifetime = Lifetime(active.clone());
+        let _lifetime = Lifetime(&self.runtime, active.clone());
         // A completion must fit even when every operation slot is occupied.
         let (sender, mut receive) =
             tokio::sync::mpsc::channel(self.runtime.options.max_pending_operations + 1);
@@ -941,9 +941,9 @@ impl JavaScriptApplication {
             let event = cellar::asyncrt::select_biased! { "runtime shutdown revokes authority before queued operations";
                 _ = stopped.changed() => anyhow::bail!("JavaScript runtime stopped"),
                 result = pending.next(), if !pending.is_empty() => {
-                    let (id, encoded, synchronous, response_owner) = result.expect("nonempty native operation set");
+                    let (id, encoded, synchronous, response_owner, wrote) = result.expect("nonempty native operation set");
                     // Bridge reservation precedes release of the native frame.
-                    self.runtime.respond_parts(invocation, id, encoded?, synchronous)?;
+                    self.runtime.respond_parts(invocation, id, encoded?, synchronous, wrote)?;
                     drop(response_owner);
                     continue;
                 },
@@ -1308,12 +1308,19 @@ impl JavaScriptApplication {
                             Ok((value, body, owner)) => (Ok((value, body)), owner),
                             Err(error) => (Err(error), None),
                         };
+                        // SQLite reports the actual change count, including for
+                        // RETURNING statements. SQL text cannot classify writes.
+                        let wrote = result.as_ref().is_ok_and(|(value, _)| {
+                            name == "storage.apply"
+                                || (name == "storage.sql"
+                                    && value["written"].as_u64().is_some_and(|n| n > 0))
+                        });
                         let encoded = cellar_guest::failure::result_parts(
                             &name,
                             result,
                             runtime.options.max_value_bytes,
                         );
-                        (id, encoded, synchronous, response_owner)
+                        (id, encoded, synchronous, response_owner, wrote)
                     });
                     // Initiate operations in receive order. Polling once here
                     // establishes FIFO start even for futures awaiting nested
@@ -1323,9 +1330,20 @@ impl JavaScriptApplication {
                     })
                     .await
                     {
-                        std::task::Poll::Ready((id, encoded, synchronous, response_owner)) => {
-                            self.runtime
-                                .respond_parts(invocation, id, encoded?, synchronous)?;
+                        std::task::Poll::Ready((
+                            id,
+                            encoded,
+                            synchronous,
+                            response_owner,
+                            wrote,
+                        )) => {
+                            self.runtime.respond_parts(
+                                invocation,
+                                id,
+                                encoded?,
+                                synchronous,
+                                wrote,
+                            )?;
                             drop(response_owner);
                         }
                         std::task::Poll::Pending => pending.push(operation),
@@ -1405,11 +1423,11 @@ impl JavaScriptApplication {
 }
 
 /// Revoke invocation authority on completion, error, or future cancellation.
-struct Lifetime(Life);
+struct Lifetime<'a>(&'a Runtime, Life);
 
-impl Drop for Lifetime {
+impl Drop for Lifetime<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.0.revoke(&self.1);
     }
 }
 
@@ -1578,7 +1596,7 @@ struct JavaScriptCell {
 
 impl Drop for JavaScriptCell {
     fn drop(&mut self) {
-        self.life.store(false, Ordering::Release);
+        self.application.runtime.revoke(&self.life);
     }
 }
 
