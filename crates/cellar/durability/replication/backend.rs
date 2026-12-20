@@ -4016,6 +4016,11 @@ impl LtxRepl {
 
     /// Close a handle that has left the active map, and return the position
     /// staged at the close.
+    ///
+    /// The next epoch can reuse the file only if this call closed it. A fence or a
+    /// shutdown can take the handle while an eviction uploads, and the file can
+    /// then have holes, or rows that are still in its WAL. Every caller that asks
+    /// to preserve the file has proved the rows durable, so deleting it is safe.
     fn close_removed(
         &self,
         cell: &str,
@@ -4028,12 +4033,13 @@ impl LtxRepl {
         }
         // A paged activation's file is a sparse cache of the cut, never a
         // certified reactivation baseline.
-        let paged = removed
-            .as_ref()
-            .is_some_and(|handle| handle.paged_vfs.is_some());
+        let preserve_local = preserve_local
+            && removed
+                .as_ref()
+                .is_some_and(|handle| handle.paged_vfs.is_none());
         let (staged, close_result) =
             removed.map_or((None, Ok(())), |handle| close_replica_staged(&handle));
-        self.finish_remove_local(cell, epoch, preserve_local && !paged, close_result);
+        self.finish_remove_local(cell, epoch, preserve_local, close_result);
         staged
     }
 
@@ -6594,6 +6600,10 @@ mod coverage_tests;
 #[cfg(test)]
 #[path = "backend_erasure_tests.rs"]
 mod erasure_tests;
+
+#[cfg(test)]
+#[path = "backend_eviction_tests.rs"]
+mod eviction_tests;
 
 #[cfg(test)]
 #[path = "backend_fleet_tests.rs"]

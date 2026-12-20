@@ -190,7 +190,7 @@ impl Node {
     }
 }
 
-fn activation(cell: &str, epoch: u64) -> ActivationOptions<'_> {
+pub(super) fn activation(cell: &str, epoch: u64) -> ActivationOptions<'_> {
     ActivationOptions {
         cell,
         epoch,
@@ -211,13 +211,13 @@ async fn eventually(what: &str, mut ready: impl FnMut() -> bool) {
     .await
 }
 
-async fn within_limit<T>(what: &str, work: impl std::future::Future<Output = T>) -> T {
+pub(super) async fn within_limit<T>(what: &str, work: impl std::future::Future<Output = T>) -> T {
     asyncrt::timeout(LIMIT, work)
         .await
         .unwrap_or_else(|_| panic!("timed out: {what}"))
 }
 
-async fn in_domain(
+pub(super) async fn in_domain(
     test: impl std::future::Future<Output = anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
     let domain = asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
