@@ -14,6 +14,17 @@ and restoration on the lower row. Capturing LTX alone does not prove a fleet
 write. The host adds ownership, epoch fencing, replicated logs and output gates;
 see [write durability](../../docs/06-storage-transactions.md#durability-and-external-side-effects).
 
+Ordinary `Db::open` and `Db::open_with_host` captures sync each new L0 file.
+The Cellar replication host uses `Db::open_replicated_with_host` to retain
+SQLite's normal WAL and checkpoint behavior while staging complete L0 files
+by atomic rename. Only a bucket or follower proof can release the output
+gate. A clean local reload requires the final replication barrier followed
+by `Db::sync_replication_cursor` to persist the tip and its directory before
+the node certifies the retained database. Uncertified reuse checks the
+remote contiguous prefix and validates each local cut still to be uploaded.
+Disposable capture is separate and requires rebuilding the entire workspace
+from an authoritative image.
+
 ## Find the replication API
 
 | Task | Entry point | Source |

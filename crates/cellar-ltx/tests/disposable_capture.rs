@@ -1,6 +1,6 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Disposable capture still produces a complete, independently restorable cut.
+//! Replicated staging and disposable capture retain independently restorable cuts.
 #![allow(clippy::disallowed_methods)]
 
 use cellar_ltx::{
@@ -122,8 +122,8 @@ impl FileSystem for RejectCaptureSync {
         DirectFileSystem.write(path, bytes)
     }
 
-    fn sync_all(&self, path: &Path) -> io::Result<()> {
-        DirectFileSystem.sync_all(path)
+    fn sync_all(&self, _path: &Path) -> io::Result<()> {
+        Err(io::Error::other("injected cursor sync failure"))
     }
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
@@ -197,6 +197,39 @@ async fn disposable_capture_restores_without_sync_but_default_requires_it() {
             2
         );
     }
+}
+
+#[test]
+fn replicated_capture_skips_only_per_cut_sync_and_seals_the_reload_cursor() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("replicated.sqlite");
+    let host = LtxHost::default().with_filesystem(Arc::new(RejectCaptureSync));
+    let mut db = Db::open_replicated_with_host(&path, host, None).unwrap();
+    assert!(db.disable_disposable_close_checkpoint().is_err());
+    assert!(db.require_incremental_capture().is_err());
+    let writer = rusqlite::Connection::open(&path).unwrap();
+    writer
+        .execute_batch("CREATE TABLE counter(value); INSERT INTO counter VALUES(1)")
+        .unwrap();
+    db.capture().unwrap();
+    let first = db.pos().unwrap();
+    db.min_checkpoint_page_n = 1;
+    writer.execute("UPDATE counter SET value=2", []).unwrap();
+    db.capture().unwrap();
+    assert_eq!(db.last_sync_timing().checkpoint_runs, 1);
+    let tip = db.pos().unwrap();
+    assert!(tip.txid > first.txid);
+    drop(writer);
+    let failure = db.sync_replication_cursor().unwrap_err();
+    assert!(failure.to_string().contains("injected cursor sync failure"));
+    db.close().unwrap();
+
+    let mut reopened = Db::open_replicated_with_host(&path, Default::default(), None).unwrap();
+    assert_eq!(reopened.pos().unwrap(), tip);
+    reopened.sync_replication_cursor().unwrap();
+    std::fs::remove_file(reopened.ltx_path(0, tip.txid, tip.txid)).unwrap();
+    assert!(reopened.sync_replication_cursor().is_err());
+    reopened.close().unwrap();
 }
 
 #[test]
