@@ -909,7 +909,7 @@ impl Evidence {
 /// The reviewed inventory at this source, compiled into the test executable:
 /// on the Docker platform it runs outside any repository checkout.
 pub const INVENTORY: &[u8] =
-    include_bytes!("../../../../docs/design/multi-raft/cell-groups/primitive-inventory.json");
+    include_bytes!("../../../../tools/multi-raft/release/primitive-inventory.json");
 
 /// Public symbols of one entry in the reviewed inventory at this source.
 pub fn inventory_symbols(entry: &str) -> Result<BTreeSet<String>> {

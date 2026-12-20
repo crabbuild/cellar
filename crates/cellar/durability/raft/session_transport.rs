@@ -8,7 +8,7 @@
 //! from a replica that its routing view lists for that group. Bodies carry
 //! frames and ids; the authenticated head binds their digest to the TLS
 //! session. See
-//! `docs/design/multi-raft/cell-groups/websocket-sessions.md`.
+//! `docs/design/multi-raft/primitives.md`.
 use super::snapshots::{read_bulk_head, Wire};
 use super::*;
 use crate::ws_registry::WsOut;

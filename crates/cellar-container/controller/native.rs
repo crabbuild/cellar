@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 /// Host registration for Context.container on a shared-group class.
 /// The Docker profile supplies invocation-scoped exec custody and leased
-/// port WebSockets. See `docs/design/multi-raft/cell-groups/container-sessions.md`.
+/// port WebSockets. See `docs/design/multi-raft/primitives.md`.
 pub struct NativeContainerAdapter {
     provider: Arc<ControllerProvider>,
     limits: Limits,
@@ -595,7 +595,7 @@ mod tests {
     #[test]
     fn shared_profiles_journal_exec_and_port_calls_and_refuse_other_session_operations() {
         // Session calls need provider-owned custody
-        // (docs/design/multi-raft/cell-groups/container-sessions.md). An Exec
+        // (docs/design/multi-raft/primitives.md). An Exec
         // opening and port calls use the controller, and only the Docker
         // profile admits them for the native adapter. Named provider sessions
         // advertise none of them.

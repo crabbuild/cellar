@@ -2,144 +2,156 @@
 
 # Storage, transactions and schema changes
 
-Use `context.storage()` to read and update the current cell's SQLite state.
-The storage API supports structured values, SQL, transactions, alarms and an
-explicit `sync` durability wait. Commit related state, command receipts and
-outbox events in one transaction.
-
-A single lookup needs no explicit transaction. Keep read-only handlers out of
-`transaction_sync` when they do not need a multi-statement boundary: its immediate
-transaction reserves SQLite's writer lock and can contend with WAL capture.
-Reads still pass through the framework's output proof and ownership checks.
-
-A declared SQL binding addresses a separate database. Updating that binding and
-the caller's cell storage does not form one transaction.
-
-Use `Database::prepare_read_only(sql)` for an explicitly read-only binding
-query. The returned `ReadOnlyStatement` supports `bind`, `bind_json`, `all`,
-`first` and `raw`. SQLite refuses mutations, transaction control and
-connection-changing PRAGMAs before execution. Each request contains one
-statement. `first` stops after its first row; `all` and `raw` retain the
-configured row and byte limits.
-
-For an already enrolled Raft database, this API reads an immutable image
-selected through a fresh linearizable quorum barrier. A stateful caller's
-preceding writes retain their required proof before the query can run. Reads
-through a follower still require a quorum; a cold database is refused without
-enrolling or initializing it. Other durability backends use ordinary owner
-routing with the same SQLite read-only checks.
-
-`all` returns a `ReadResultSet` whose `ReadMeta` reports duration, rows read and
-database size. It carries no writer or primary-status claim. Existing
-`prepare`, sessions, batches and writable statements keep their contracts;
-`prepare(...).first(...)` still completes the entire statement, including
-every write in `INSERT ... RETURNING`.
-
-Direct SQL errors retain their error family. Nested RPC/query admission
-context includes its underlying cause in the message. A deadline or lost reply
-still does not establish that a mutation rolled back.
-
-Retained handles also require their original execution domain. Ordinary storage
-access and commit recheck admission even within an already-entered callback.
-Forced domain closure refuses new access and rolls back an unfinished transaction
-at commit; cleanup may still roll back through the original connection.
+Every cell owns one SQLite database. Keep what must change together in it, and
+commit those changes in one transaction.
 
 ![Business state, command receipts and outbox obligations share one cell transaction; separate SQL bindings and external APIs do not.](diagrams/transaction-boundaries.svg)
 
-Only changes in the current cell's database share its transaction. A separate
-SQL binding or external API needs an explicit coordination protocol.
+## Choose a storage API
 
-For the complete producer/consumer contract and outcome handling, see
-[outbox, streams and subscriptions](26-event-delivery.md).
+| To store | Call | Lives in | Joins the cell's transaction |
+| --- | --- | --- | --- |
+| Values by key | `storage.put_json` | This cell | Yes |
+| Rows you filter or join | `storage.sql` | This cell | Yes |
+| Files and directories | `context.fs()` | This cell | Yes |
+| Recent activity to page through | `context.event_log()` | This cell | Yes |
+| Key-value data that many cells share | `context.kv("KV")` | A namespace cell | No |
+| Tables that many cells share | `context.sql("DB")` | A database cell | No |
+| Large objects | `context.blob("BLOBS")` | The object store | No |
 
-## Local atomic updates
+Two calls look alike: `storage.sql(query, values)` runs in this cell, and
+`context.sql("DB")` opens a binding to a different one.
 
-This handler fragment atomically records a command receipt and mutation. It
-uses actual `Storage` methods; integrate it into your cell's authenticated
-command handling and validate the command ID before use.
+## Read and write cell state
 
 ```rust
 let storage = context.storage()?;
-let receipt_key = format!("commands/{command_id}");
-let result = storage.transaction_sync(|tx| {
-    if let Some(result) = tx.get_json(&receipt_key)? {
-        return Ok(result);
+storage.put_json("status", &json!("open"))?;
+let status = storage.get_json("status")?;
+
+let (columns, rows, _) = storage.sql(
+    "SELECT number, title FROM projects WHERE number > ? ORDER BY number LIMIT ?",
+    &[json!(after), json!(50)],
+)?;
+```
+
+- Bind untrusted values as parameters. Never paste them into SQL text.
+- Read long results in pages. `SqlLimits` caps the rows and bytes of one result.
+- Skip the transaction for a single read. Even a read-only transaction reserves
+  SQLite's writer lock.
+- Leave table names that begin with `__sys_` to Cellar.
+
+## Change state in one transaction
+
+`storage.tx` commits when its callback returns `Ok`. An error or a panic rolls
+back every change inside it, files included:
+
+```rust
+storage.tx(|tx| {
+    tx.put_json("entries", &json!(count + 1))?;
+    let file = tx.fs()?.open(
+        "/notes.txt",
+        OpenOptions::write_only().create(true).append(true).mode(0o600),
+    )?;
+    file.write_all(&bytes)?;
+    file.close()?;
+    Ok(())
+})?;
+```
+
+Use `storage.transaction(&context, callback)` when the callback must await:
+
+| | `tx` | `transaction` |
+| --- | --- | --- |
+| Callback | Synchronous | Asynchronous |
+| Other requests to this cell | Cannot run in between | Wait until it ends |
+| Nested call | A savepoint | A savepoint |
+| Dropped future | Not applicable | The transaction still runs |
+| Runs too long | Bounded by the handler budget | Times out and resets the cell's instance |
+
+- Use the `tx` argument inside the callback. Cellar refuses the outer handle
+  while the callback runs, and refuses `tx` after it ends.
+- Keep network calls outside. The cell serves nobody else while it waits.
+- Start no asynchronous transaction inside `tx`.
+- On a Raft class, each outer `transaction` commits and is proven by itself. A
+  later failure of the call does not undo it.
+- `ExecutionLimits::max_pending_transactions` bounds the waiting transactions of
+  a Raft class. A call refused with `Overloaded` did not run.
+
+## Make a command safe to retry
+
+A client that loses a reply cannot tell whether the write committed. Give every
+command an ID, and save its result under that ID in the same transaction:
+
+```rust
+let key = format!("command:{id}");
+let digest = hex::encode(Sha256::digest(serde_json::to_vec(&command)?));
+let result = storage.tx(|tx| {
+    if let Some(receipt) = tx.get_json(&key)? {
+        let receipt: Receipt = serde_json::from_value(receipt)?;
+        if receipt.digest != digest {
+            return Err(support::reject(409, "command id already belongs to a different command"));
+        }
+        return Ok(receipt.result);
     }
-    let current = tx.get_json("count")?
-        .and_then(|v| v.as_u64()).unwrap_or(0);
-    let next = current.checked_add(1)
-        .ok_or_else(|| anyhow::anyhow!("counter overflow"))?;
-    let result = serde_json::json!({"count": next});
-    tx.put_json("count", &serde_json::json!(next))?;
-    tx.put_json(&receipt_key, &result)?;
+    let result = command.apply(tx)?;
+    let receipt = Receipt { digest, result: result.clone() };
+    tx.put_json(&key, &serde_json::to_value(receipt)?)?;
     Ok(result)
 })?;
 ```
 
-Store the request digest with the receipt in a real application. Reuse of one
-ID with a different command must fail rather than return another command's
-result. Define receipt retention longer than the supported client retry window.
-Deleting deduplication state changes the replay guarantee.
+| The client sends | The cell |
+| --- | --- |
+| A new ID | Applies the command and saves the result |
+| The same ID and command | Returns the saved result and changes nothing |
+| The same ID with another command | Refuses it |
 
-Asynchronous transactions reserve root slots in call order; nested children
-settle before the boundary commits or rolls back. Errors/panics roll back,
-and escaped views refuse access after termination. Synchronous helpers cannot
-start asynchronous transaction blocks. Use parameterized SQL and bound values
-for untrusted inputs. Close or drop cursors promptly and cap scans.
+Keep receipts for longer than your clients retry. Deleting one lets a late retry
+run the command again. The [repository example](../examples/repository/README.md)
+runs this code, and [routing](07-routing-rpc.md) shows the exchange.
 
-For ordinary JSON cell RPC registered through `RaftClass::json_cell_rpc`,
-`Storage::transaction(&context, callback)` schedules an owned async transaction.
-Each root callback waits for its independently applied Raft checkpoint before
-returning its value. Explicit S3 durability additionally waits for that exact
-checkpoint's archive proof. Nested callbacks use savepoints within their root;
-errors and panics roll back that root or savepoint.
+## Durability and external side effects
 
-Dropping the returned future leaves the callback owned by the invocation. The
-RPC waits for its children before producing its final successful receipt.
-Failure of a later transaction or the RPC preserves earlier committed roots.
-After interruption, retrying the original command ID and input cannot rerun the
-unfinished invocation. Its durable checkpoint remains an uncertain RPC outcome,
-and receipt lookup cannot describe it as completed or absent.
+A commit is local. Cellar holds the reply until the write is proven durable and
+this node still owns the cell.
 
-Outside transaction callbacks, `Storage::sync()` owns a checkpoint in the same
-call-order queue as root transactions. It waits for the RPC's quorum/S3 proof;
-dropping its future leaves the queued boundary owned by the invocation. Calling
-sync inside an open synchronous or async transaction refuses before scheduling.
-Synchronous registered commands and immutable queries do not schedule these RPC
-checkpoints.
+![A command commits to SQLite, its write is captured and proven durable, and the output gate releases the result. A failed proof releases no success.](diagrams/write-flow.svg)
 
-Outstanding callbacks and explicit sync requests share
-`ExecutionLimits::max_pending_transactions` (32 by default); excess requests
-receive `Overloaded` before they run. The
-remaining primitive adapters and complete qualification remain in the
-[CG-17 implementation scope](design/multi-raft/cell-groups/remaining-work.md).
+| You observe | You know |
+| --- | --- |
+| A successful reply | The write is durable, and its owner was still current |
+| `storage.sync().await` returns `Ok` | The same, before your code continues |
+| An error from a `tx` callback | That transaction rolled back |
+| A timeout, a disconnect or a lost owner | Neither result. Retry with the same command ID |
 
-## Per-cell filesystem
+The deployment decides what counts as proof:
 
-The opt-in `context.fs()` primitive stores regular files and directories in this
-cell's database. Within a transaction use `tx.fs()` to commit file changes with
-local business state, receipts and alarms. Files use the existing WAL/LTX and
-proof path. A separately bound KV/SQL/queue resource does not join that boundary.
+| Setting | A write is proven when |
+| --- | --- |
+| `CELLAR_DURABILITY=fleet`, the default | Every follower holds it on disk, or its bucket upload finishes first |
+| `CELLAR_DURABILITY=bucket` | The bucket holds it |
+| A Raft class, at quorum | A majority of its group's voters hold it |
+| A Raft class, at S3 | The quorum and the group's archive hold it |
 
-The [filesystem guide](../crates/cellar/application/filesystem/README.md) covers
-registration, POSIX-compatible operations, invocation/transaction-bound handles,
-byte paths, quotas, short I/O and durability barriers. Guest code uses `ctx.fs`
-and checked `storage.apply` file batches. The
-[session agent](../examples/filesystem-agent/README.md) saves decisions before
-executing atomic file tools. Qualification remains
-[in progress](design/per-cell-filesystem-implementation-status.md); core file
-access has no mounting or execution dependency.
+See [fleet durability](design/fleet-durability.md) and
+[multi-Raft](design/multi-raft/README.md) for the protocols.
+
+No transaction spans a cell and an external service. Follow this order instead:
+
+1. Commit the intended call and its idempotency key with the state change.
+2. Await `storage.sync()`.
+3. Call the service with that key.
+4. Commit the outcome. After a crash, send the same key again.
+
+For events, the [transactional outbox](26-event-delivery.md) does this for you:
+`tx.emit(&stream, event)` commits the event with your state.
 
 ## Opt-in cell storage handles
 
-Register `cell_storage::Capabilities` against a root cell class to expose
-`cell_kv()`, `cell_sql()`, or `cell_workflows()` on its `Context` and `Storage`.
-Transaction callbacks receive a `TransactionStorage` view with `tx.kv()`,
-`tx.sql()`, `tx.fs()`, and `tx.workflow()`.
-Enable whichever handles the class needs. `Registry::cell_storage` takes the
-name of an already registered native class. `RaftClass::cell_storage` adds the
-declaration to the class compatibility digest. `Registry::filesystem` and
-`RaftClass::filesystem` take the filesystem's own policy.
+A class can declare which storage features its code uses. Each handle works only
+in the invocation and the exact transaction that acquired it, and returns typed
+errors. Register the class first:
 
 ```rust
 use cellar::sdk::{cell_storage::Capabilities, cell_workflow, filesystem};
@@ -153,193 +165,136 @@ let registry = registry
     .filesystem("Repository", filesystem::Policy::default())?;
 ```
 
-KV shares the data accessed by existing `Storage` KV methods, and scoped SQL
-uses the same application tables as `Storage::sql`. Call
-`tx.storage().sql(query, bindings)` to use the direct SQL API, including schema
-batches, inside the same transaction. Handle opt-in controls the scoped APIs.
-The SQL handle offers read-only `query` and single-statement `execute` under the
-existing authorizer and result limits. Files keep their filesystem quotas. The new
-handles belong to their invocation and exact savepoint. Acquire them through
-the `tx` passed into each callback, including nested callbacks.
+| In a transaction | Outside one | Gives you |
+| --- | --- | --- |
+| `tx.kv()` | `context.cell_kv()` | The keys that `Storage` uses, with paged `list` |
+| `tx.sql()` | `context.cell_sql()` | `query` for reads, and `execute` for one statement |
+| `tx.workflow()` | `context.cell_workflows()` | Small state machines with deadlines |
+| `tx.fs()` | `context.fs()` | The [cell filesystem](design/filesystem.md) |
+| `tx.event_log()` | `context.event_log()` | The [event log](#per-cell-event-log) |
 
 ```rust
-let db = ctx.storage()?;
 db.tx(|tx| {
-    tx.kv()?.put_json("issue:42:state", &serde_json::json!("open"))?;
-    tx.sql()?.execute("INSERT INTO issues (id) VALUES (?1)",
-        vec![serde_json::json!(42)])?;
+    tx.kv()?.put_json("issue:42:state", &json!("open"))?;
+    tx.sql()?.execute("INSERT INTO issues (id) VALUES (?1)", vec![json!(42)])?;
     tx.fs()?.write_file("/issue-42.txt", b"Open")?;
     tx.workflow()?.create("review:42", b"awaiting approval", None)?;
     Ok(())
 })?;
-db.sync().await?;
 ```
 
-Each write uses the current cell's existing SQLite transaction and durability
-proof. Registered Raft commands acquire handles from `context.storage()?`.
-Registered Raft queries acquire them from `context.storage()` against the
-selected committed image. Queries can read any enabled capability and refuse
-mutations. Changing a Raft capability declaration changes its class digest.
+`tx.storage().sql(query, values)` still reaches the direct SQL API, which also
+accepts several statements at once. `RaftClass` has methods of the same names.
+They join its compatibility digest, so a change there is a contract change.
 
 ## Per-cell event log
 
-Enable one bounded event log per root cell instance in the Rust SDK. For a
-registered native class use `Registry::event_log("Repository", Policy::default())`.
-For a Raft definition use `RaftClass::event_log(Policy::default())` before
-registering the class. The Raft class digest includes the policy and format.
-`Policy` and the log types live in `cellar::sdk::event_log`.
+Keep a short activity history beside the state that it describes. Enable it with
+`Registry::event_log("Repository", event_log::Policy::default())`.
 
 ```rust
-let db = context.storage()?;
-let event = serde_json::to_vec(&serde_json::json!({"issue": 42, "state": "closed"}))?;
 let sequence = db.tx(|tx| {
-    tx.put_json("issue:42:state", &serde_json::json!("closed"))?;
+    tx.put_json("issue:42:state", &json!("closed"))?;
     Ok(tx.event_log()?.append(&event)?)
 })?;
-db.sync().await?;
 
-let log = context.event_log()?;
-let page = log.read(None, 50)?;
+let page = context.event_log()?.read(None, 50)?;
 let resume = page.next.as_ref().map(|cursor| cursor.encode());
 ```
 
-Acquire the log from the exact transaction view inside a `Storage` callback.
-An outer handle cannot act inside a child savepoint, and child handles expire
-when their savepoint ends. A handle acquired outside a transaction supports a
-standalone append. Each append and its pruning use the same SQLite rollback
-boundary and durability gate as the business transaction. A sequence or cursor
-that includes pending writes stays provisional until those writes reach their
-configured proof. Retain an application command receipt if a retry must avoid
-duplicate business events.
+- [`Policy`](../crates/cellar/application/event_log.rs) sets how many records the
+  log keeps. An append removes the oldest ones past that count.
+- Save `resume` and pass the decoded cursor back later, even after an empty page.
+- `CursorExpired` names the first sequence that remains. Read again without a
+  cursor to start there.
+- Erasing the cell ends its log and invalidates old cursors.
+- Use [streams](26-event-delivery.md) to deliver events to other cells.
 
-Reads return up to 256 records per call, in ascending sequence order. The
-default policy retains 128 records and accepts up to 4 KiB per record. An
-unwritten log returns an empty page. Decode a saved `Cursor` and pass it to
-`read` to resume, including after an empty tail read. `CursorExpired` reports
-the first available sequence after retention. Start again with no cursor to
-read the retained window. The cursor belongs to one log incarnation. Cell
-erasure clears the log, and a subsequent append starts a new incarnation.
+## Use shared KV, SQL and Blob
 
-Registered Raft commands use `context.storage()?.event_log()` and registered
-queries use `context.storage().event_log()`. A query reads the selected committed
-SQLite image and refuses append. For cross-cell publication use the
-[transactional outbox and stream bindings](26-event-delivery.md).
+Declare each binding in the project file, then open it by name:
 
-## Durability and external side effects
-
-A local SQLite commit and an externally acknowledged durable result are
-different events. LTX captures committed writes, and output gates prove the
-required write position and ownership. Never bypass framework egress or return
-a fabricated success when a gate/proof fails. Explore
-[write durability](diagrams/write-flow.svg).
-
-When several bucket proofs are ready, the actor handles higher durable
-positions first in bounded batches. Writes in the same cell residency and
-epoch can share an in-flight ownership read only up to the position already
-durable when that read started. Each write keeps its own durability check
-and deadline. A later proof cannot extend an earlier read, and a failed
-verification still refuses the pending writes and resets the runtime.
-Fleet proofs continue to use follower arbitration.
-
-For an arbitrary external service, persist a uniquely identified intent with
-the state mutation and preserve its idempotency key through delivery/recovery.
-No atomic transaction spanning SQLite and an arbitrary external service is
-established by this framework.
-
-## Publish events with a state change
-
-The repository implements a framework outbox for durable stream destinations.
-It remains under development with open fleet/release qualification gates; see
-the [implementation status](design/outbox-implementation-status.md) and the
-[runnable stream example](../examples/durable-streams/README.md). A deployed
-stream binding currently requires a bucket-backed node or fleet, replicated
-storage and durable wake discovery. SQLite-only nodes without that recovery
-infrastructure refuse activation.
-
-Define a typed `Event` with a stable family/version and routing key, then resolve
-its declared binding through `context.stream::<YourEvent>("EVENTS")`. Binding
-flags authorize new publication and the receiver independently checks current
-durable resource grants. The producer's short transaction API is:
-
-```rust
-let db = context.storage()?;
-let events = context.stream::<OrderConfirmed>("EVENTS")?;
-db.tx(|tx| {
-    tx.put_json("order", &serde_json::to_value(&order)?)?;
-    tx.emit(&events, order)?;
-    Ok(())
-})?;
-```
-
-`tx.emit` inserts a framework-owned obligation in the same cell database. It
-does not contact the stream inside the transaction. Rollback removes business
-state and the obligation together. The response's output gates prove state and
-the recoverable obligation; eventual append is a separate result. Caller retries
-still need business command receipts or another explicit idempotency guard.
-The same atomicity applies to cell-local SQL through `tx.sql`. A separate SQL
-binding is another database: updating it and emitting from the caller's outbox
-would not form one atomic transaction.
-
-Consumers obtain a subscription batch with `subscription.next`. Fetch does not
-advance the checkpoint. Compose each local effect with its inbox receipt:
-
-```rust
-for record in &batch.records {
-    db.tx(|tx| {
-        if tx.inbox("order-projection-v1")?.accept(record)? {
-            let event = record.event.decode::<OrderConfirmed>()?;
-            // Apply validated business effects using this transaction.
-            tx.put_json(&format!("orders/{}", event.order_id),
-                &serde_json::to_value(event)?)?;
-        }
-        Ok(())
-    })?;
+```json
+{
+  "bindings": [
+    { "type": "kv", "name": "KV", "id": "native-kv-example-kv" },
+    { "type": "sql", "name": "DB", "database_id": "native-sql-example-guestbook" },
+    { "type": "blob_bucket", "name": "BLOBS", "bucket_name": "native-blob-example-blobs" }
+  ]
 }
-db.sync().await?;
-batch.ack(&context).await?;
 ```
 
-The explicit sync proves local effects before the remote checkpoint changes.
-Replay after a lost ack or retry sees retained receipts and suppresses those
-effects. Ack uses the exact batch receipt; stale/reset/expired processing
-authority has typed results. `batch.retry` releases a delivery for later
-processing and `extend_until` uses an absolute bounded lease deadline. Local
-inbox protection lasts while receipts are retained; explicit pruning ends it.
-External effects still require their own idempotency protocol.
+```rust
+let expiring = PutOptions { expiration_ttl: Some(60.0), ..Default::default() };
+context.kv("KV")?.put_bytes(context, key, bytes, expiring).await?;
 
-Host event RPC failures expose `DeliveryError`: `Unavailable` for refusal before
-submission or a connection that never reached its peer, `OwnershipLost` for
-fenced/stale authority, and `Ambiguous` when a submitted result is lost or its
-output proof fails. Ownership loss does not undo a commit. Retain the same
-operation, fetch or acknowledgment receipt when retrying under that protocol;
-ordinary RPC does not automatically replay an ambiguous request.
+context.sql("DB")?
+    .prepare("INSERT INTO guestbook(message) VALUES (?)")
+    .bind_json([json!(message)])?
+    .run(context)
+    .await?;
 
-Streams expose bounded reads and resumable cursors. Retention can expire
-optional readers or backpressure producers behind required subscriptions.
-Do not promise unlimited history or assume a sealed source proves that unseen
-producers are quiescent. Use the [owner-routed controls](23-cli-reference.md) for
-inspection, guarded retries, subscription changes and audited retirement.
+let object = context.blob("BLOBS")?
+    .put(context, key, bytes, WriteOptions::default())
+    .await?;
+```
 
-## Migrations and data retention
+- Each call commits by itself. Store a reference in the cell only after the call
+  succeeds, and expect an unreferenced object after a crash.
+- `Database::batch` runs several statements in one transaction of that database.
+- `prepare(sql).first(..)` runs the whole statement. `INSERT ... RETURNING` still
+  writes every row.
+- `prepare_read_only(sql)` refuses writes. On a Raft database it needs a quorum,
+  and refuses a database that is not enrolled yet.
 
-Reserve `__sys_` for framework tables. Version application schemas explicitly.
-For rolling releases:
+Run the [KV](../examples/kv/README.md), [SQL](../examples/sql/README.md) and
+[Blob](../examples/blob/README.md) examples. Large uploads have their own
+[Blob guide](../crates/cellar/application/blob/README.md).
 
-1. Add the schema needed by both old and new code.
-2. Deploy compatible readers and writers.
-3. Backfill in bounded batches and verify the results.
-4. Remove old fields only after the rollback window closes.
+## Change a schema
 
-An old executable cannot safely roll back an incompatible data transformation.
-Use the SQL binding's migration API where appropriate; cell-local migrations
-need a tested application convention.
+Migrate a cell inside the transaction of its first command, so a cell upgrades
+only when it is used:
 
-Bound payload sizes, command receipts, history and pending outbox rows. Record
-growth rates and retention in the service contract. A small counter benchmark
-does not establish large-database restore behavior. Never mutate persisted
-SQLite behind a live owner: use SDK or authenticated owner-routed operator
-commands. See [backup and restore](18-recovery-backup.md).
+```rust
+let version = schema_version(tx)?;
+if version == 0 {
+    tx.storage().sql(include_str!("schema.sql"), &[])?;
+}
+if version < CURRENT_SCHEMA_VERSION {
+    tx.storage().sql(include_str!("activity.sql"), &[])?;
+    tx.put_json(SCHEMA_VERSION, &json!(CURRENT_SCHEMA_VERSION))?;
+}
+```
 
-Sources: [storage](../crates/cellar/application/storage/mod.rs),
-[transactions](../crates/cellar/application/storage/transaction.rs),
-[SQL binding](../crates/cellar/application/sql/mod.rs), [LTX](../crates/cellar-ltx/README.md).
+For a SQL binding, run `cellar sql migrations apply`. `Database::migrate` does the
+same from code: it commits the SQL and its migration name together.
+
+During a rolling release, old and new code share the data:
+
+1. Add tables and columns that both versions can use.
+2. Deploy code that reads and writes both shapes.
+3. Backfill in bounded batches, and verify the result.
+4. Drop the old shape after the rollback window closes.
+
+An old executable cannot undo an incompatible data change. See
+[packaging and rollback](12-packaging-deployment.md).
+
+## Keep storage bounded
+
+- Set ceilings with [`CellLimits`](../crates/cellar/application/limits.rs) before
+  the host starts. [Configuration](11-configuration.md) explains how.
+- Give receipts, history and pending events a retention rule. A cell's size
+  decides how long its [recovery](18-recovery-backup.md) takes.
+- Never edit the SQLite file of a live cell. Use the SDK or the
+  [operator commands](23-cli-reference.md), which go through its owner.
+
+## Code map
+
+| Concern | Source |
+| --- | --- |
+| Cell state and transactions | [storage](../crates/cellar/application/storage/mod.rs), [transaction.rs](../crates/cellar/application/storage/transaction.rs) |
+| Scoped handles and the event log | [cell_storage.rs](../crates/cellar/application/cell_storage.rs), [event_log.rs](../crates/cellar/application/event_log.rs) |
+| Shared bindings | [kv](../crates/cellar/application/kv/mod.rs), [sql](../crates/cellar/application/sql/mod.rs), [blob](../crates/cellar/application/blob/mod.rs) |
+| Files | [filesystem](../crates/cellar/application/filesystem/README.md) |
+| Write capture | [cellar-ltx](../crates/cellar-ltx/README.md) |

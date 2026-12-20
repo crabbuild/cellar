@@ -6,8 +6,8 @@ Contributor guidance for Cellar. Read any more specific `AGENTS.md` before
 editing a subtree. `CLAUDE.md` links to this file.
 
 Keep this guide focused on stable conventions. Implementation details belong
-in component documentation; design plans and validation history belong in
-`docs/design/`. Link to those sources rather than copying them here.
+in the code and its component documentation, and designs in `docs/design/`. Link
+to those sources rather than copying them here.
 
 ## Project and repository map
 
@@ -46,9 +46,9 @@ Start with the [documentation index](docs/README.md) for architecture and APIs.
   does not establish whether a mutation committed.
 - The Rust core and native-only applications remain free of JavaScript engines.
   The optional `cellar-javascript` adapter may embed V8 when explicitly selected;
-  keep engine dependencies out of the host and pure decision core. During
-  internal development, Cellar-owned format markers stay at 1; use hard cutovers
-  rather than legacy readers or state migrations.
+  keep engine dependencies out of the host and pure decision core.
+- During internal development, Cellar-owned format markers stay at 1; use hard
+  cutovers rather than legacy readers or state migrations.
 
 ## Rust quality and module layout
 
@@ -89,6 +89,7 @@ Local builds use [huacnlee/cargo](https://huacnlee.github.io/cargo/), a Cargo
 fork; `cargo -V` names it. Every checkout and worktree shares one build
 directory, `~/.cargo/targets/cellar-<hash>/`, and registry and Git dependencies
 build once in `~/.cargo/targets/shared-deps/`. Cargo collects both on its own.
+
 Keep builds off the Mac's internal disk: `~/.cargo/targets` links to
 `/Volumes/Workspace/CrabBuild/cargo-targets`, so `df -h ~/.cargo/targets/` must
 show `/Volumes/Workspace`; if it does not, or the volume is unmounted, stop and
@@ -128,6 +129,21 @@ SDK and fleet harnesses for lifecycle, durability and recovery changes. Follow
 [tooling instructions](tools/xtask/README.md) cover formatter and layout changes.
 Do not enable `cellar_internal_tests` without its external harness.
 
+## Documentation
+
+The code is the source of truth. Documents are short and high-level: a purpose, a
+diagram, an example, the guarantees and limits, then links to the code. Follow the
+[documentation standard](docs/25-documentation-maintenance.md);
+`tools/docs/check.py` enforces its limits, links and generated files.
+
+- Keep progress logs, plans, ledgers, handoffs, dated measurements and
+  qualification evidence out of the repository. They belong in issues, pull
+  requests and CI artifacts.
+- When a design is implemented, shorten its document and delete its plan.
+- After changing a heading, a design's `Purpose:` line or a crate README, run
+  `python3 tools/docs/build.py` to refresh the catalog, diagrams and crates.io
+  READMEs.
+
 ## Change discipline
 
 Read the affected code, callers and tests before editing. Keep changes focused,
@@ -140,4 +156,4 @@ notices. Reuse an active PR for follow-ups; start from updated `main` after merg
 
 For specialized work, consult the [Axum guide](crates/cellar-axum/README.md),
 [LTX guide](crates/cellar-ltx/README.md), or
-[event-delivery status](docs/design/outbox-implementation-status.md) as appropriate.
+[event-delivery design](docs/design/event-delivery.md) as appropriate.

@@ -1,86 +1,151 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# Run and package your first application
+# Quickstart
 
-Run the counter, verify persistence across a restart, then build a native
-application package. Run all commands from the repository root. The manifests
-require Rust 1.94.1 or later; the [SDK CI workflow](../.github/workflows/native-sdk.yml)
-selects Rust 1.98.1.
+Run a counter, restart it to see that its state survives, then package it as an
+executable.
 
-![Request routing](diagrams/routing-flow.svg)
+You need [rustup](https://rustup.rs), native C/C++ build tools and curl. The checkout
+pins its own Rust toolchain. Run every command from the repository root.
 
-## Prerequisites and state
-
-Install the Rust toolchain pinned in [rust-toolchain.toml](../rust-toolchain.toml)
-and its platform build prerequisites. The counter uses a local store and needs
-no production bucket. Container examples add Docker or Podman. On a shared
-development machine, follow the [repository build rules](../AGENTS.md#build-and-validation)
-so that checkouts share dependency builds:
+## 1. Run the counter
 
 ```sh
 cargo run -p cellar-main --bin cellar --locked -- \
   dev examples/native-counter/project.json
 ```
 
-`dev` builds the selected native binary and watches project sources. The project file
-resolves paths relative to its directory. Its state is under
-`examples/native-counter/.cellar`; restarting the dev command
-preserves it.
-`--no-watch` runs one build, `--logs` exposes node logs, and `--clean`
-intentionally resets this project's local development state.
+The first run compiles the CLI and the application. The counter is ready when the
+terminal prints its address:
 
-In another terminal:
-
-```sh
-curl -i -X POST http://127.0.0.1:9876/counters/alpha
-curl -i http://127.0.0.1:9876/counters/alpha
-curl -i http://127.0.0.1:9876/counters/beta
-curl -i http://127.0.0.1:9876/
+```text
+cellar dev
+  Project  /path/to/cellar/examples/native-counter/project.json
+  State    /path/to/cellar/examples/native-counter/.cellar/...
+  Logs     hidden (use --logs)
+  ● building the application
+  ready  http://127.0.0.1:9876
 ```
 
-On fresh state, the first POST and following GET return `{"count":1}`; beta
-returns `{"count":0}`. Repeated POSTs increase alpha. Stop and restart `dev`, then
-read alpha to demonstrate persistence. Existing state changes these numbers.
-The root serves the example assets. The counter is a teaching example and
-does not implement command deduplication; retrying an ambiguous POST can
-increment twice.
+In a second terminal, change one counter and read another:
 
-## Read the implementation
+```sh
+curl -sS -X POST http://127.0.0.1:9876/counters/alpha
+# {"count":1}
 
-In [native-counter/main.rs](../examples/native-counter/main.rs), the root handler parses
-`/counters/NAME`, obtains `context.namespace("COUNTERS")`, and calls the named
-stub. The `Counter` cell reads and writes `count` through `context.storage()`.
-`Registry::cell` registers its factory. The graph declares the class and binding,
-and `Host::local(...).register(...).run()` owns process execution.
-The [project file](../examples/native-counter/project.json) selects the Cargo
-package, binary, profile, application version, binding and static assets.
+curl -sS http://127.0.0.1:9876/counters/beta
+# {"count":0}
+```
 
-For a new application, copy this shape into your own Rust package, rename the
-script/class/binding consistently, and decide a stable cell identity scheme.
-Keep application factories compiled into the selected binary. Start with one
-entity and one command, then add authorization and request IDs before exposing
-mutations to retrying clients.
+Each name is a separate cell with its own database. Open
+<http://127.0.0.1:9876/> to use the same counters from a web page.
 
-## Build a package
+## 2. Restart it
+
+Press Ctrl-C in the first terminal, run the same `dev` command again, and read
+`alpha`:
+
+```sh
+curl -sS http://127.0.0.1:9876/counters/alpha
+# {"count":1}
+```
+
+The count is still there. `dev` keeps the node's data, and a local stand-in for the
+object store, in `examples/native-counter/.cellar`. Add `--clean` only when you want
+to delete that state and start again.
+
+## 3. See how it works
+
+```mermaid
+sequenceDiagram
+    participant C as curl
+    participant R as Root handler
+    participant A as Counter cell alpha
+    C->>R: POST /counters/alpha
+    R->>A: Fetch through the COUNTERS namespace
+    Note over A: Add 1 in this cell's SQLite
+    A-->>R: count 1, once the write is durable
+    R-->>C: count 1
+```
+
+[main.rs](../examples/native-counter/main.rs) holds both handlers. The root handler
+turns a path into a cell name and forwards the request:
+
+```rust
+let counter = context.namespace("COUNTERS")?.get_by_name(name);
+let response = counter.fetch(&context, request).await?;
+```
+
+A `Registry` connects the root handler to the cell class, and `Host` runs them:
+
+```rust
+fn application(version: &'static str) -> Result<Arc<dyn Application>> {
+    let registry = Registry::new(move |context, invocation| { /* the root handler */ })
+        .cell("Counter", |_, _| Ok(Arc::new(Counter)))?;
+    Ok(Arc::new(registry))
+}
+
+fn main() -> Result<()> {
+    Host::local(graph())
+        .register("native-counter", "v1", || application("v1"))?
+        .run()
+}
+```
+
+[project.json](../examples/native-counter/project.json) names the binary to build,
+its cell classes and its bindings. `graph()` declares the same for a start without
+the CLI:
+
+```json
+{
+  "cargo_manifest": "../../Cargo.toml",
+  "package": "cellar-main",
+  "binary": "cellar-native-counter",
+  "primary": {
+    "script_name": "native-counter",
+    "application_version": "v1",
+    "cells": ["Counter"],
+    "bindings": [
+      { "type": "durable_object_namespace", "name": "COUNTERS", "class_name": "Counter" }
+    ]
+  }
+}
+```
+
+Edit `main.rs` while `dev` runs, and it rebuilds and restarts the application. If the
+build fails, the running version keeps serving.
+
+> The counter is a teaching example. If a POST loses its reply and you send it again,
+> the count can go up twice. [Command receipts](07-routing-rpc.md#retry-after-a-lost-reply)
+> prevent that.
+
+## 4. Package it
 
 ```sh
 cargo run -p cellar-main --bin cellar --locked -- \
   build examples/native-counter/project.json --output counter-package
 ```
 
-The package contains `package.json`, the digest-addressed native executable and
-staged application assets. Build rejects JavaScript engine dependencies and
-verifies the package. This example selects the dev profile; a release project
-should explicitly select the intended production profile and target.
-Publishing and activating it are separate steps in
-[packaging and deployment](12-packaging-deployment.md).
+```text
+counter-package/
+├── package.json      what to run: target, digests, cells and bindings
+├── 3f9a...           your executable, named by its SHA-256 digest
+└── assets/           the static files, also named by digest
+```
 
-## Troubleshoot startup and state
+Your cells are compiled into that executable, so it starts a node by itself. This
+project selects Cargo's `dev` profile to build quickly. Leave `profile` out to get
+`release`. [Packaging and deployment](12-packaging-deployment.md) publishes the package
+to an object store and starts it on a server.
 
-If startup fails, inspect compiler stderr, check the ports are free, and confirm
-the Cargo paths and binary name match. If state appears absent, confirm the
-project location and dev-state directory before resetting anything.
+## If something goes wrong
 
-You have completed the walkthrough when named cells have independent counts,
-state survives a restart, and `counter-package/package.json` exists. Continue
-with [cell modeling](04-cell-modeling.md) to choose your application's boundaries.
+| Symptom | Do this |
+| --- | --- |
+| A count differs from this page | An earlier run left state behind. Stop, then start once with `--clean`. |
+| The port is in use | Add `--port 9900`, and change the URLs to match |
+| `another dev supervisor owns this project` | Stop the other `cellar dev` for the same project |
+| The application starts, then fails | Add `--logs` to show the node's log |
+
+Next: [model your cells](04-cell-modeling.md), or read how the pieces fit in
+[architecture](03-architecture.md).

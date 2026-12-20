@@ -1,99 +1,121 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# Fleet topology and infrastructure contract
+# Choose a fleet topology
 
-Plan node placement around the dependencies needed for ownership and recovery:
-object storage, local disks and authenticated peer traffic. Select a topology
-using the dependency and failure-domain checks below, then qualify it on your
-own infrastructure.
+Decide how many nodes to run, where to place them, and which failures your fleet
+must survive.
 
-## Development protocol compatibility
+![Authenticated ingress routes to three nodes in separate failure domains. The nodes share a peer network and one object store.](diagrams/fleet-topology.svg)
 
-During internal development, rebuild every participant together for a hard
-cutover. Cellar's ranged log-tail request and response use marker 1; missing or
-unsupported markers are refused without negotiation. Follower state uses only
-`peerlog/<node>/<lineage>/<generation>/`. Owned cell records and node leases
-carry the same persistent 128-bit lineage; retained roots preserve it across
-process generations. Missing roots mint a fresh lineage, which cannot certify
-existing cells or collect the old lineage’s follower proof. Recreate earlier
-development state; the runtime does not migrate it. Former `.entry`/`.entries`
-payload layouts are also rejected; only current checksum-protected `.batch` files supply follower
-entries. Epochs and sequence counters keep their meaning.
+## Pick a shape
 
-Bucket node bundles also require the current CLB1 integrity envelope: CRC64-ISO
-covers the verbatim LTX payload, row footer, footer length and magic. Recovery
-and garbage collection validate the envelope, positive row identities, complete
-nonoverlapping ranges and matching L0 header transaction IDs before using metadata.
-Recreate older unchecksummed development bundle state and rebuild all nodes.
-The marker stays 1; no legacy reader or migration is provided. Upstream LTX bytes
-and versioning are unchanged.
+Start with three nodes, each in a different zone of one region.
 
-![Proposed fleet failure domains](diagrams/fleet-topology.svg)
-
-## Define the environment
-
-| Dependency | Required design decision | Qualification evidence |
+| Shape | A write waits for | You can lose this and keep every acknowledged write |
 | --- | --- | --- |
-| Object store | Bucket/prefix, conditional writes, ranged reads, pagination, credential behavior | Exact provider/version tested, ambiguous CAS and outages |
-| Local node disk | Persistent path, exclusive ownership, space, fsync behavior | Disk loss/full/stall and recovery tests |
-| Peer network | Reachable advertised addresses, authentication, protected internal listener | Partition, delay, one-way reachability and credential rejection |
-| Executors | Host/core capacity and lifetime | Saturation, blocking work and returned completion |
-| Ingress | Public auth, load balancing, body limits, graceful removal | Business probes and admitted-work drain |
-| Supervisor | Start/stop mode, grace time, logical identity, replacement policy | Rollout and same-node preserving restart drills |
+| One node | The object store | The node and its disk. Cells stay unavailable until a replacement starts. |
+| Two nodes, one zone | One follower | Either node |
+| Three nodes, one zone | Two followers | Any two nodes |
+| Three zones, one node in each | Two followers in other zones | Any two zones |
 
-Separate production/staging fleets by infrastructure authority and credentials.
-A prefix alone should not be treated as a security boundary unless permissions
-enforce it. Ownership and replication must agree on prefix and bucket/backend.
-Do not let multiple independent orchestrators assign the same node identity or
-reuse a locked data directory.
+Every row assumes that the object store survives. It holds cell history, ownership
+and leases, so losing it means [restoring a backup](18-recovery-backup.md).
 
-## Failure domains and availability
+## Know how many copies protect a write
 
-The checked-in recovery reference used three nodes on one VM and one RustFS
-server. It does not prove independent-zone resilience. For a proposed
-multi-zone deployment, place nodes, durable local volumes, networking and the
-object store across the intended failure domains, then test losing each.
-Fleet proof depends on the configured log and follower policy. It does not
-guarantee survival of arbitrary simultaneous failures.
-Inspect the actual log/follower policy and loss assumptions.
+The owner streams each commit to at most two followers. All of them must sync it
+before the reply leaves. Otherwise the reply waits for the object-store upload.
 
-Expiry and an unreachable follower do not certify that its acknowledged data
-can be discarded. If a log may contain fleet-acknowledged writes, recovery needs
-a complete follower witness before sealing it and admitting a replacement.
-Without that evidence, recovery stays blocked, including after the follower's
-expiry grace. A retained bucket bundle that cannot be decoded also blocks a
-fold; a loss diagnostic cannot substitute for the missing bytes. Restore valid
-durability evidence before retrying recovery. Existing local SQLite files alone
-do not certify a complete node-log prefix.
+```text
+ live nodes    followers    the reply waits for the first of
+ 1             0            upload
+ 2             1            that follower, or the upload
+ 3 or more     2            both followers, or the upload
+```
 
-This preserves safety after proof loss; it does not promise availability after
-every durable copy is destroyed. Qualify the actual replica placement, retained
-disks and bucket behavior for each deployment. A recorded blocked recovery is
-an observation at its timestamp; the current node-log state remains authoritative.
+An ordinary fleet does not look at zones when it picks followers:
 
-No built-in active-active multi-region certification is established by this
-baseline. Start with one qualified fleet region. If multiple regions are
-required, specify authority placement, inter-region latency, credential and
-data-residency constraints, partition behavior, failover recovery sets and the
-traffic steering decision. Measure them before describing the design as supported.
+- **One node in each zone** puts every follower in another zone.
+- **Several nodes in a zone** can put the owner and both followers in that zone.
+  Set `CELLAR_DURABILITY=bucket`, or use the experimental
+  [protected profile](design/fleet-durability.md#protected-profile) with
+  `distinct_zones`.
 
-## Admission, readiness and removal
+[Fleet durability](design/fleet-durability.md) explains the proofs and lists what
+each failure can lose.
 
-Use the framework health endpoint plus application probes; an open TCP port is
-insufficient. Readiness begins only after startup recovery/authority and the
-configured fleet-readiness observation. An observation deadline reports a
-stalled fleet rather than opening the gate on failure. Later readiness is not
-a complete continuous durability or SLO monitor.
+## Start the nodes
 
-For removal, close public admission and request Handoff. Both stop modes drain
-complete accepted events, then cells and durability. Set orchestrator grace
-periods with joining behavior in mind; a semantic deadline can expire while
-already-started blocking work still joins. Incomplete drain falls back to normal
-lease-expiry recovery and must be reported.
+Run the same executable on every node. Change only the name and the addresses:
 
-Choose a fleet capacity from workload evidence, not a count of cold cell names.
-Adding nodes helps independent cells but does not split one hot cell. See
-[capacity](16-capacity-scaling.md) and [production gates](21-production-readiness.md).
-Sources: [Node validation](../crates/cellar/node/embedded.rs),
-[peer auth](../crates/cellar/fleet/peer/auth.rs),
-[fleet validation limitations](../tools/perf/README.md).
+```sh
+CELLAR_NODE=node-a ./my-app \
+  --bucket s3://cells/production \
+  --data-dir /var/lib/cellar \
+  --listen 0.0.0.0:8080 \
+  --internal-listen 10.0.1.11:8081 \
+  --advertise 10.0.1.11:8081
+```
+
+Then check the bucket and every live node from one place:
+
+```sh
+cellar diagnose --bucket s3://cells/production
+```
+
+```text
+ok bucket s3://cells
+ok bucket conditional write: create, reject-create, update, reject-stale
+ok fleet: 3 node lease(s) enumerated
+ok peer node-a at 10.0.1.11:8081: (signed direct probe) protocol=1 owned_cells=41 ...
+```
+
+Send public traffic to any ready node. A node forwards a request to the cell's
+owner, so the load balancer needs no knowledge of cells. Probe
+`GET /.well-known/cellar/health` on the public listener.
+
+## Give each node what it needs
+
+| Need | Reason | Option |
+| --- | --- | --- |
+| A stable, unique name | A restarted node finds its own lease and log | `CELLAR_NODE` |
+| A persistent, private directory | It holds SQLite files and follower logs for other nodes | `--data-dir` |
+| A private address that every peer can reach | Peers forward requests and stream commits | `--internal-listen`, `--advertise` |
+| Read and write access to the bucket | Ownership, leases and uploads live there | Standard provider credentials |
+| A synchronized clock | Nodes compare lease expiry with their own clock | Your operating system |
+| A stop grace longer than the shutdown budget | Otherwise the drain is cut short | `CELLAR_SHUTDOWN_TOTAL_MS` |
+
+Never let two orchestrators assign the same node name, and never share a data
+directory. A second process on the same directory fails to start.
+
+## Check what the nodes share
+
+| Shared part | Requirement | If it is missing |
+| --- | --- | --- |
+| Object store | Conditional writes and ranged reads | The node refuses to start |
+| Peer network | Private, or encrypted by your own proxy or overlay | Cellar signs peer requests but does not encrypt them |
+| Internal listener | Reachable by peers and operators only | Anyone who reaches it can read state, evict cells or stop the node |
+| Executable | The same build on every node | Nodes refuse formats they do not know |
+| Bucket prefix | One per fleet | Two fleets on one prefix share ownership records |
+
+A prefix separates data, not permissions. Give production and staging different
+credentials. See [security and tenancy](14-security-tenancy.md).
+
+## Limits
+
+- Cellar runs one fleet in one region. It has no active-active mode across regions.
+- Adding nodes spreads cells. It does not split one busy cell, which stays on one
+  owner. See [capacity and scaling](16-capacity-scaling.md).
+- Moving an owner takes time. Expect a short pause for a cell whose node fails,
+  while its lease expires and its log is recovered.
+- Cells in a [Raft cell group](design/multi-raft/README.md) follow different
+  placement rules: three voters, and a fleet catalog that moves them.
+
+## Related guides
+
+| To | Read |
+| --- | --- |
+| Start, roll and stop nodes | [Operations](17-operations.md) |
+| Plan for failures and test a restore | [Recovery and backup](18-recovery-backup.md) |
+| Package and publish the executable | [Packaging and deployment](12-packaging-deployment.md) |
+| Find every option | [Configuration](11-configuration.md) |

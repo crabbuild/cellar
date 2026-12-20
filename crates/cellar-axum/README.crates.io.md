@@ -2,183 +2,159 @@
 
 # cellar-axum
 
-Use Axum handlers for Cellar applications, or mount an embedded Cellar node in
-an application-owned Axum server. Both hosts execute the same durable cells,
-owner routing, recovery, replication, and output gates.
+Write Cellar handlers with Axum, and serve them from Cellar's HTTP server or your
+own.
 
-[Cell routes](#define-a-cell-route) · [Hosting](#choose-the-http-host) ·
-[Middleware](#middleware-and-application-events) ·
-[Streaming](#streaming-and-websockets) · [OpenAPI](#describe-apis-with-openapi)
+[Design](https://github.com/crabbuild/cellar/blob/v0.2.4/docs/design/http-hosting.md) · [Runnable example](https://github.com/crabbuild/cellar/blob/v0.2.4/examples/axum-counter/README.md) · [SDK guide](https://github.com/crabbuild/cellar/blob/v0.2.4/docs/05-sdk-and-lifetimes.md)
 
-![Cellar-owned HTTP and an external Axum server both dispatch into the same Cellar node and durable cells.](https://raw.githubusercontent.com/crabbuild/cellar/v0.2.4/docs/diagrams/hosting-modes.svg)
+![Cellar-owned HTTP and an application-owned Axum server dispatch into the same node and cells.](https://raw.githubusercontent.com/crabbuild/cellar/v0.2.4/docs/diagrams/hosting-modes.svg)
 
-Choose who owns public HTTP before configuring ingress. Both hosting paths keep
-Cellar's private peer listener and cell durability checks.
-
-## Define a cell route
-
-Register the cell factory and its public route in one application definition:
+## Route requests to cells
 
 ```rust,no_run
 use axum::{routing::get, Router};
-use cellar_axum::{ApplicationBuilder, AxumCell, CellContext};
+use cellar_axum::{ApplicationBuilder, ApplicationDefinition, AxumCell, CurrentCell};
 use std::sync::Arc;
 
-async fn count(CellContext(context): CellContext) -> String {
-    context.identity().map(|cell| cell.class.clone()).unwrap_or_default()
+async fn describe(CurrentCell(cell): CurrentCell) -> String {
+    cell.class
 }
-fn definition() -> anyhow::Result<cellar_axum::ApplicationDefinition> {
+
+fn definition() -> anyhow::Result<ApplicationDefinition> {
+    let routes = Router::new().route("/counters/{name}", get(describe));
     ApplicationBuilder::default()
-        .cell("Counter", |_, _| Ok(Arc::new(AxumCell::new(
-            Router::new().route("/counters/{name}", get(count))
-        ))))?
+        .cell("Counter", move |_, _| Ok(Arc::new(AxumCell::new(routes.clone()))))?
         .cell_route("/counters/{name}", "COUNTERS", "Counter", "name")?
         .build()
 }
 ```
 
-The deployment graph must declare `Counter` and its `COUNTERS` namespace.
-The builder validates those requirements before node startup or generation
-adoption. The gateway calls the namespace stub; it never opens a cell database.
-`CurrentCell` extracts the activation identity. `CellContext` exposes the actual
-SDK context for the current invocation. Missing authority is an HTTP 500.
-Neither extractor constructs an execution domain or searches process globals.
+`cell` creates the durable object. `cell_route` adds the public path: it reads
+`name` from the URL, calls the `COUNTERS` namespace stub, and forwards the request
+to the cell's owner.
 
-Register `definition()?.instantiate()` in `CompiledApplications`. Construct the
-definition inside that factory when application Router State must be fresh per
-node. Construct mutable cell Router State inside a `cell` factory, so each
-activation has its own state. Fully initialized `Router<()>` values are required;
-Axum's State, Path, Query, Json and other normal extractors remain available.
+Register `definition()?.instantiate()` in `CompiledApplications`. Startup fails
+if the deployment does not declare the class and its namespace.
 
-## Raft command/query applications
+## Find the right type
 
-`ApplicationBuilder::raft_class` registers the same restricted `RaftClass` used
-by a native SDK application. `AxumApplication::with_application` also forwards
-Raft definition lookup to its delegate. A Raft definition cannot share a name
-with a mutable factory or workflow; Fleet `cell_route` registration does not
-instantiate it. Use an authenticated HTTP handler that calls a node-owned
-`RaftCellHandle` and preserves its command ID, typed outcome and receipt.
-The [Raft counter](https://github.com/crabbuild/cellar/blob/v0.2.4/examples/raft-counter/README.md) demonstrates native
-HTTP and an outer Axum router calling the same command/query dispatcher.
+| To | Use |
+| --- | --- |
+| Compose routes, cells, workflows and events | `ApplicationBuilder` |
+| Serve a cell's HTTP with a `Router` | `AxumCell::new` |
+| Add alarms, RPC or socket events to that cell | `AxumCell::with_cell` |
+| Put Axum in front of an SDK `Application` | `AxumApplication::with_application` |
+| Read storage, call other cells, start background work | `CellContext` |
+| Read the cell's class and name | `CurrentCell` |
+| Mount a node in your own server | `CellarService` |
+| Upgrade a connection that a cell owns | `CellWebSocketUpgrade` |
 
-## Choose the HTTP host
+## Keep state in the right place
 
-For native HTTP, use `Node::start` or the compiled CLI's `sdk::Host`. For an
-Axum-owned public listener, bind it first and supply its actual address to
-`Node::start_external` through `ExternalNodeServices`. The returned
-`IngressHandle` becomes `CellarService::new(ingress)` in a Router's
-`fallback_service` or `nest_service`. The node retains its authenticated private
-peer listener. An unrelated route in the outer Router runs as ordinary Axum.
-`ExternalNodeServices::http_client` and `NodeConfig::http` configure SDK HTTP
-egress. `NodeConfig::cell_limits` captures cell API budgets for either host.
-See [the two-host counter](https://github.com/crabbuild/cellar/blob/v0.2.4/examples/axum-counter/README.md) for complete
-startup, configuration, packaging and shutdown code.
+| State | Create it in | It lasts for |
+| --- | --- | --- |
+| Shared, read-only configuration | The `CompiledApplications` factory | One node |
+| Mutable router `State` | The `cell` factory | One activation |
+| `Context` | `CellContext`, on every request | One invocation |
+| Business data | `context.storage()` | The life of the cell |
 
-### Admission and shutdown
+Never store a `Context` in router state. It carries the authority of one event.
 
-`ingress_capacity` bounds calls from synchronous admission through response
-body completion. Saturation or closed admission returns 503 with Retry-After;
-mutations are never automatically retried. Dropping a queued or active call
-cancels its owned work. Close admission before signaling the HTTP server's
-shutdown. Await both the node's typed `NodeOutcome` and the server within a
-bounded deadline. Inspect all `ShutdownReport` phases. A stalled body can cause
-an incomplete drain; `Node::cancel` returns `Cancelled` without a durability
-proof. Keep the caller's executors alive until joining finishes.
+## Host it in your own server
 
-## Middleware and application events
+Start the node with `Node::start_external`, then mount its ingress:
 
-`ApplicationDefinition::layer` wraps public gateways, document routes and named
-HTTP entrypoints. `AxumApplication::with_application` delegates cell factories,
-workflows and non-HTTP application events to an SDK application.
-It also preserves the delegate's deployment validation, including Python and
-JavaScript scheduled-handler requirements, alongside Axum's namespace checks.
-`ApplicationBuilder::events`, `workflow` and `entrypoint` register those contracts.
-`AxumCell::with_cell` sends alarms, RPC and socket events to its SDK delegate.
-An unregistered non-HTTP event returns an error.
+```rust,ignore
+let app = Router::new()
+    .route("/outside", get(|| async { "ordinary Axum route" }))
+    .fallback_service(CellarService::new(ingress.clone()));
+```
 
-Authentication, tracing, response-header and other middleware that polls the
-handler in its current task can run inside these routers. Layers that buffer,
-spawn, hedge or retry handler work are unsupported inside the invocation. Use
-`Context::wait_until` for background application work. Outer server middleware
-can reject before admission, but its request extensions, principals and tasks
-are not transferred into SDK invocations or remote owner calls. Pass application
-authentication as an explicit bounded representation that the application
-validates; never treat an outer extension as fleet authority.
+The [complete host](https://github.com/crabbuild/cellar/blob/v0.2.4/examples/axum-counter/axum_host.rs) shows listeners,
+policies and an ordered shutdown. [HTTP hosting](https://github.com/crabbuild/cellar/blob/v0.2.4/docs/design/http-hosting.md)
+explains admission, shutdown and middleware limits.
 
-## Streaming and WebSockets
+## Stream a response
 
-HTTP and server-sent event (SSE) bodies are polled by an invocation-owned
-producer through a bounded SDK byte pipe. Each emitted chunk passes Cellar's existing response egress gate,
-including storage writes made after the response head. Backpressure stops
-producer polling, disconnect cancels it, and body or proof errors remain stream
-errors. Use SDK runtime services instead of ambient spawning or timers in a
-handler or producer. Cell routes retain the SDK fetch methods GET, HEAD, POST,
-PUT, DELETE, PATCH and OPTIONS; other methods return 501. Conversion into SDK
-HTTP requires text headers. Non-text Axum response headers and response trailers
-are rejected with controlled errors.
+Cellar polls the body inside the invocation. An event that follows a write waits
+for that write's durability proof:
 
-Use `CellWebSocketUpgrade` in Cellar-backed handlers. `accept` returns an SDK
-WebSocket and an Axum response; retain a regular consumer with
-`Context::wait_until`. `accept_hibernating(tags)` delivers socket events to the
-cell's SDK delegate. `http::response` preserves native upgrade targets when
-forwarding SDK responses. SDK-to-cell upgrades transfer a socket capability
-without requiring network handshake headers. The public transport validates
-network handshakes. This uses Cellar's local and remote owner transports and
-opening proof. Axum's ordinary `WebSocketUpgrade::on_upgrade` belongs on
-ordinary outer Axum routes; it does not provide Cellar invocation authority.
-The adapter currently supports the existing HTTP/1.1 WebSocket protocol.
+```rust,no_run
+use axum::response::{sse::Event, Sse};
+use cellar_axum::CellContext;
+use futures_util::{stream, Stream};
 
-## Describe APIs with OpenAPI
+async fn events(
+    CellContext(context): CellContext,
+) -> Sse<impl Stream<Item = anyhow::Result<Event>>> {
+    Sse::new(stream::unfold((context, 1), |(context, count)| async move {
+        if count > 3 {
+            return None;
+        }
+        let event = context
+            .storage()
+            .and_then(|storage| storage.put_json("count", &serde_json::json!(count)))
+            .map(|_| Event::default().data(count.to_string()));
+        Some((event, (context, count + 1)))
+    }))
+}
+```
 
-Enable `openapi` to use the re-exported Utoipa 6 / utoipa-axum 0.3 types:
+Slow readers pause the producer, and a disconnect cancels it.
+
+## Accept a WebSocket
+
+```rust,no_run
+use axum::response::Response;
+use cellar::sdk::websocket::SocketEvent;
+use cellar_axum::{CellContext, CellWebSocketUpgrade};
+
+fn echo(context: CellContext, upgrade: CellWebSocketUpgrade) -> anyhow::Result<Response> {
+    let (socket, response) = upgrade.accept()?;
+    let background = context.0.clone();
+    context.0.wait_until(async move {
+        while let SocketEvent::Text(text) = socket.next(&background).await? {
+            socket.send_text(&background, text)?;
+        }
+        Ok(())
+    })?;
+    Ok(response)
+}
+```
+
+Use `accept_hibernating(tags)` to deliver messages to the cell's SDK delegate
+instead, so the cell can leave memory between messages.
+
+## Publish an OpenAPI document
+
+The `openapi` feature adds `cell_api`, which registers the handlers, the gateway
+paths and the schemas together:
 
 ```rust,ignore
 ApplicationBuilder::default()
     .info(utoipa::openapi::Info::new("Counters", "v1"))
-    .server("/api")
     .cell_api("Counter", "COUNTERS", "name",
         OpenApiRouter::new().routes(routes!(read, increment)))?
     .build()?
 ```
 
-One `cell_api` registration provides the handler router, gateway paths and
-schemas. A class registration can include several canonical paths. Name captures
-must occupy a whole segment, such as `/counters/{name}`. Wildcards and implicit
-rewriting are unsupported. An outer `nest_service("/api", ...)` strips its prefix
-before dispatch; document that external prefix with `.server("/api")`.
+| Rule | Detail |
+| --- | --- |
+| Location | Both hosts serve `/openapi.json`. `export_openapi` writes it without a node. |
+| Version | OpenAPI 3.1.0 |
+| Operation IDs | Required and unique. Cell operations gain a class and namespace prefix. |
+| Paths | A capture fills a whole segment, such as `/counters/{name}`. |
+| Mount prefix | Declare an outer `nest_service` prefix with `server("/api")`. |
+| Security | Declarations describe access. Your middleware must enforce it. |
 
-The builder emits OpenAPI 3.1.0, adds the required cell name parameter, prefixes
-cell operation IDs with class and namespace, and validates duplicate IDs,
-ambiguous/overlapping documented routes, local references, and conflicting
-components. Identical components may be shared. Use explicit operation IDs and
-named shared DTO schemas. Utoipa supports OpenAPI 3.2, but this adapter's initial
-contract is 3.1.0. `QUERY` and custom operations require additional method routing
-and validation; accepting a 3.2 document is a separate capability from executing
-those methods. External schema references are unsupported. GET includes Axum's
-implicit HEAD behavior; it does not create a second documented operation unless
-explicitly registered.
+## Serve Raft classes
 
-Security and error declarations belong to the application and must match its
-middleware. OpenAPI declarations do not install authentication. Untyped Router
-routes are not introspected; avoid overlapping them with cell gateways and
-reserved `/openapi.json`. Named HTTP entrypoints have separate routing and are
-not automatically public or added to the default document.
+`raft_class` registers a [`RaftClass`](https://github.com/crabbuild/cellar/blob/v0.2.4/crates/cellar/application/README.md) beside the
+other cells. Call it from an authenticated handler through a `RaftCellHandle`, as
+the [Raft counter](https://github.com/crabbuild/cellar/blob/v0.2.4/examples/raft-counter/README.md) does. Cell routes cannot
+reach these classes.
 
-`ApplicationDefinition::export_openapi` performs no I/O and starts no node.
-`/openapi.json` serves the same immutable document through either host, inside
-the application's middleware. Adoption replaces the application and document as
-one generation. Applications can merge a documentation UI into their public
-Router. The counter example mounts vendored Swagger UI at `/docs` and redirects
-`/api` there, using the existing `/openapi.json` route. Its optional UI dependency
-is separate from this adapter. The counter also has an offline export binary,
-checked-in contract, reproducible Rust client generator and client tests against
-both hosts.
-
-## Validate changes
-
-Run both adapter feature modes and the counter integration tests from the
-repository root, following
-[build guidance](https://github.com/crabbuild/cellar/blob/v0.2.4/AGENTS.md#build-and-validation):
+## Test a change
 
 ```sh
 cargo test -p cellar-axum --no-default-features --locked

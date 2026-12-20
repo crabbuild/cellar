@@ -1,45 +1,76 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# Container HTTP response streams
+# Processes, ports and streams
 
-[Container guide](README.md) · [Provider matrix](compatibility.md)
+Talk to a running container: follow a process, call a server inside it, and route its
+outbound HTTP through your application.
 
-Read a port response incrementally without collecting its complete body. The
-native provider implements this contract; other providers must advertise all
-three operations before applications use it.
+[Container guide](README.md) · [Operation matrix](compatibility.md) · [Files](files.md) · [Streaming to clients](../../docs/27-streaming-and-websockets.md)
 
-```mermaid
-sequenceDiagram
-    participant App as Application
-    participant Bridge as Event-owned provider session
-    participant Port as Container HTTP port
-    App->>Bridge: fetch_stream(request)
-    Bridge->>Port: HTTP request (manual redirects)
-    Port-->>App: Status, headers, bounded prefix, stream ID
-    loop Consumer requests another chunk
-        App->>Bridge: response.read(id)
-        Bridge->>Port: Pull one chunk
-        Port-->>App: Bytes or EOF
-    end
-    App->>Bridge: response.cancel(id) on early exit
-    Bridge->>Port: Drop response consumer
+## Choose a call
+
+| You need | Python | JavaScript, TypeScript |
+| --- | --- | --- |
+| The output of a short command | `exec_output` | `execOutput` |
+| Live output, stdin or a terminal | `exec` | `exec` |
+| A complete HTTP response | `port(n).fetch` | `port(n).fetch` |
+| A large or endless HTTP response | `port(n).fetch_stream` | `port(n).fetchStream` |
+| A raw TCP connection | `port(n).connect` | `port(n).connect` |
+| A WebSocket | `port(n).connect_websocket` | `port(n).connectWebSocket` |
+
+Rust has the same calls on [`Container`, `Port` and `Exec`](../cellar/application/containers/mod.rs).
+
+## Follow a process
+
+Read stdout and stderr while you wait. A process blocks when its output fills a pipe
+that nobody reads.
+
+```python
+import asyncio
+
+async def drain(read):
+    data = b""
+    while chunk := await read():
+        data += chunk
+    return data
+
+async def count_words(ctx, text: bytes):
+    process = await ctx.container.exec(["wc", "-w"])
+    try:
+        await process.write(text)
+        await process.close_stdin()
+        return await asyncio.gather(
+            drain(process.read_stdout),
+            drain(process.read_stderr),
+            process.wait(),
+        )
+    finally:
+        await process.release()
 ```
 
-## Choose a response mode
+- An empty chunk is the end of stdout or stderr.
+- `release` closes the streams and leaves the process running. Use `kill` to stop it.
+- `exec_output` gives the command no input. It kills the command and fails when the
+  output passes your limit.
 
-| Need | JS / TS | Python | Rust operation |
-| --- | --- | --- | --- |
-| Complete bounded body | `port.fetch(request)` | `port.fetch(request)` | `Fetch` |
-| Head before body completion | `port.fetchStream(request)` | `port.fetch_stream(request)` | `FetchStream` |
-| Pull the next chunk | `response.read()` | `response.read()` | `ReadResponse` |
-| Prefix followed by all chunks | `response.chunks()` | `response.chunks()` | Read `body`, then `ReadResponse` until `done` |
-| Stop consuming early | `response.cancel()` | `response.cancel()` | `CancelResponse` |
+### Terminals
 
-`read()` returns `null` / `None` at EOF. An empty chunk is valid data and does
-**not** mean EOF. The initial `body` prefix precedes reads; `chunks()` includes it.
-Each reader has one consumer. Use either manual reads or iteration, once.
+Check `exec_pty` in `capabilities()` first. The local engine needs Docker API 1.42 or
+later.
 
-## JavaScript / TypeScript
+```ts
+const shell = await ctx.container.exec({
+  cmd: ["sh"],
+  pty: { cols: 80, rows: 24 },
+});
+await shell.resize(132, 40);
+await shell.write(new TextEncoder().encode("make test\n"));
+```
+
+A terminal merges stderr into stdout and can change line endings. Use ordinary pipes
+for binary data.
+
+## Stream an HTTP response
 
 ```ts
 const response = await ctx.container.port(3000).fetchStream({
@@ -47,11 +78,9 @@ const response = await ctx.container.port(3000).fetchStream({
   method: "GET",
   headers: [],
   body: "",
-}, { signal });
-
+});
 try {
   for await (const bytes of response.chunks()) {
-    // Consume bytes as they arrive; decode incrementally for text protocols.
     consume(bytes);
   }
 } finally {
@@ -59,58 +88,112 @@ try {
 }
 ```
 
-## Python
+| Rule | Detail |
+| --- | --- |
+| Pace | Cellar reads the next chunk only when you ask for it |
+| Size | Each chunk fits the host's body limit. The total has no limit. |
+| End | `read()` returns `null` or `None`. An empty chunk is ordinary data. |
+| Reading | Use either `read()` or `chunks()`, once |
+| Requests | The request body is sent whole. Uploads do not stream. |
+| Redirects | Returned to you, never followed |
+
+## Open a socket
 
 ```python
-response = await ctx.container.port(3000).fetch_stream(
-    Request("http://container/events")
-)
-try:
-    async for chunk in response.chunks():
-        consume(chunk)
-finally:
-    await response.cancel()
+from cellar import Response
+
+async def greet(ctx):
+    chat = await ctx.container.port(8080).connect_websocket("ws://container/chat")
+    if isinstance(chat, Response):
+        return chat  # The server declined the upgrade.
+    await chat.send_text("hello")
+    event = await chat.receive()
+    await chat.close()
+    return Response.json({"type": event["type"]})
 ```
 
-## Rust / provider wire contract
+`connect()` opens raw TCP. Its `read`, `write`, `close_write` and `close` methods use
+bytes, and an empty read is the end.
 
-Dispatch through the same `Session` and original root-cell context for the head,
-every read and cancellation. JSON bodies use base64, as with existing operations.
+## Handles and cancellation
 
-| Operation | Input | Successful result |
-| --- | --- | --- |
-| `container.port.fetch_stream` | `{port, request}`; same request as buffered fetch | `{status, headers, body, stream}`; `stream` is an opaque ID or `null` for a finite prefix |
-| `container.response.read` | `{id}` | `{done: false, body: "…"}` or `{done: true, body: ""}` |
-| `container.response.cancel` | `{id}` | `null`; idempotent after EOF or cancellation |
+Processes, sockets and response streams are handles. Each one belongs to the event that
+opened it.
 
-```rust,ignore
-let head = session.execute(ctx, Operation::FetchStream, request, limits).await?;
-let prefix = head["body"].as_str().unwrap(); // base64 prefix
-if let Some(id) = head["stream"].as_str() {
-    let chunk = session.execute(
-        ctx, Operation::ReadResponse, json!({"id": id}), limits,
-    ).await?;
-    // Consume this chunk, then read until done; cancel on early return.
-    session.execute(
-        ctx, Operation::CancelResponse, json!({"id": id}), limits,
-    ).await?;
-}
-```
-
-## Bounds, cancellation and ownership
-
-| Boundary | Contract |
+| What happens | Result |
 | --- | --- |
-| Request body | Bounded and collected before HTTP submission; streaming upload is not implemented |
-| Response prefix and each chunk | Each must fit `max_body_bytes`; cumulative output may exceed it |
-| Live resources | Native responses share the 64-handle invocation cap with exec, TCP and WebSocket handles |
-| Backpressure | One pull at a time; the adapter starts no background body collector |
-| Abort | Rust `execute_with_signal` / JS `{signal}` can cancel the head or a pending read; finish or cancel the reader after a read abort |
-| Event completion | Drops remaining native response consumers; handles cannot move to another event |
-| Mutation uncertainty | HTTP submission may already have effects; cancelling a response does not roll back a request or terminate the sandbox command |
+| The event ends | Its handles close. No other event can use them. |
+| The container stops or restarts | Old handles are refused |
+| You cancel before Cellar sends the call | `Cancelled`, outcome `not_committed` |
+| You cancel later, or the reply is lost | Outcome `unknown`. The container may have acted on it, and Cellar never repeats it. |
 
-The optional Cloudflare `getTcpPort(port).fetch()` returns a web `Response` using
-this boundary. Its byte stream supports BYOB reads, demand-driven pulls and
-abort after headers. The optional [module adapter](../../packages/cellar-cloudflare/README.md#http-response-streaming)
-forwards Worker and Durable Object HTTP replies through the native stream
-transport. Returning a `ReadableStream` as an RPC value remains unsupported.
+To cancel, pass `{ signal }` to `fetch` or `fetchStream` in JavaScript, or call
+`Session::execute_with_signal` in Rust.
+
+## Intercept outbound HTTP
+
+Send requests that leave the container to a service or entrypoint in your application.
+Only the local engine supports this, and you must turn it on.
+
+```mermaid
+sequenceDiagram
+    participant C as Container
+    participant E as Network helper
+    participant H as Cellar host
+    participant S as Your service
+    C->>E: GET http://api.example.test
+    E->>H: Request and its original destination
+    Note over H: Check that this node still owns the cell
+    H->>S: fetch
+    S-->>H: Response
+    H-->>C: Streamed response
+```
+
+### Turn it on
+
+1. [Build the helper image](../cellar-egress/README.md#build-the-helper-image). Cellar
+   does not publish one.
+2. Configure the helper in your Rust host:
+
+   ```rust
+   use cellar::sdk::{ContainerHttpsInterceptionOptions, ContainerNetworkHelperOptions};
+
+   fn helper(image: String) -> anyhow::Result<ContainerNetworkHelperOptions> {
+       Ok(ContainerNetworkHelperOptions::new(
+           image, // The full sha256: ID of the image.
+           "/opt/cellar-egress/bin/cellar-egress".into(),
+           "1.1.1.1:53".parse()?,
+       )
+       .with_https_interception(ContainerHttpsInterceptionOptions::public_web_roots()?))
+   }
+   ```
+
+3. Pass it as `network_helper` in the [engine options](docker.md#configure-the-engine),
+   and set `runtime` to `runc`.
+4. Select `Native.with_http_interception()` as the provider, or
+   `Native.with_https_interception()` for both protocols.
+
+### Add a route
+
+`API` is a service binding that your project declares:
+
+| Language | Call |
+| --- | --- |
+| Rust | `ctx.container()?.intercept_outbound_http(&ctx, "*.example.test", &ctx.service("API")?).await?` |
+| Python | `await ctx.container.intercept_outbound_http("*.example.test", "API")` |
+| JavaScript, TypeScript | `await ctx.container.interceptOutboundHttp("*.example.test", "API")` |
+
+| Rule | Detail |
+| --- | --- |
+| Targets | A host name, wildcard, IP address or CIDR range. `None` matches all HTTP, and `"*"` matches all HTTPS. |
+| Order | The first match wins. A repeated target replaces its route and keeps its place. |
+| Lifetime | Until the container stops. The event that added the route can end. |
+| Ownership | Cellar checks it again for every request |
+| Failure | The container gets a 502, or a closed stream after the response started. Nothing is repeated. |
+| Other traffic | Goes straight out, under the container's network policy |
+| Limits | Ports 80 and 443, or the port that an address names. HTTP/1.1, without upgrades or trailers. 128 entries, and a host name uses two. |
+
+For HTTPS, call `intercept_outbound_https`. Each run gets its own certificate authority,
+and its private key never leaves the host. Tell clients in the container to trust
+`/etc/cloudflare/certs/cloudflare-containers-ca.crt`, for example with
+`NODE_EXTRA_CA_CERTS` or `REQUESTS_CA_BUNDLE`.

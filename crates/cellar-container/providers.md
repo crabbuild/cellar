@@ -1,86 +1,161 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# Implement a container provider
+# Write a provider
 
-[Container guide](README.md) · [Bridge protocol](protocol.md)
+Add a container backend that Cellar does not ship. Rust, Python and TypeScript code
+then uses it through the same API.
 
-Start with the [status-only provider example](README.md#add-a-provider), then use
-this contract when implementing a backend. A provider advertises only the
-operations it can execute; guests discover that subset through capabilities.
+[Container guide](README.md) · [Named slots and recovery](bindings.md) · [Scheduled cleanup](supervision.md) · [Code](lib.rs)
 
-## Trait methods
+```mermaid
+sequenceDiagram
+    participant A as Application
+    participant S as Session
+    participant P as Your provider
+    participant R as Remote service
+    A->>S: exec_output
+    Note over S: Check input, limits and ownership
+    Note over S: Wait until earlier writes are durable
+    S->>P: execute
+    P->>R: Bounded request
+    R-->>P: Reply
+    P-->>S: JSON value
+    Note over S: Check ownership and the result again
+    S-->>A: Output
+```
 
-| Method | Responsibility |
+Cellar's `Session` does the checks around every call. Your provider does the work
+between them.
+
+## Implement two traits
+
+`Provider` describes the backend. `ProviderSession` runs operations for one event:
+
+```rust
+use cellar::sdk::Context;
+use cellar_container::{
+    Adapter, Environment, Fencing, Limits, Operation, Provider, ProviderFuture, ProviderSession,
+    Validation,
+};
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+struct Status;
+struct StatusSession;
+
+impl Provider for Status {
+    fn name(&self) -> &str { "status" }
+    fn environment(&self) -> Environment { Environment::Linux }
+    fn fencing(&self) -> Fencing { Fencing::LocalChecksAndExpiry }
+    fn operations(&self) -> &[Operation] { &[Operation::Running] }
+    fn open(&self) -> Box<dyn ProviderSession> { Box::new(StatusSession) }
+}
+
+impl ProviderSession for StatusSession {
+    fn execute<'a>(
+        &'a self,
+        _context: &'a Context,
+        operation: Operation,
+        _input: Value,
+        _limits: &'a Limits,
+    ) -> ProviderFuture<'a> {
+        Box::pin(async move {
+            match operation {
+                Operation::Running => Ok(json!(false)),
+                _ => Err(Validation.into()),
+            }
+        })
+    }
+}
+
+let adapter = Adapter::new(Arc::new(Status));
+```
+
+Override the optional methods that apply to your backend:
+
+| Method | Purpose |
 | --- | --- |
-| `Provider::name` | Stable backend name for discovery |
-| `Provider::binding_name` | Durable journal/slot identity for named registration; must match the declared slot. Default `None` supports only the existing default-adapter path |
-| `Provider::operations` | Advertise only fully implemented operations; subsets are supported |
-| `Provider::environment` / `max_resources` | Declare the execution environment and enforced handle cap; defaults mean unknown |
-| `Provider::fencing` | Declare actual ownership protection; default `unspecified` makes no guarantee |
-| `Provider::maintenance_backend` | Optionally expose a native lifecycle backend with stable identity; registration performs no I/O |
-| `Provider::synchronous_running` / `ProviderSession::running_snapshot` | Opt in to an immediate running-state read; the shared session still checks event authority |
-| `Provider::queued_lifecycle` / `ProviderSession::preflight` | Opt in to lifecycle admission; validate backend prerequisites without I/O or effects |
-| `Provider::open` | Allocate an invocation-local `ProviderSession`; perform no I/O |
-| `ProviderSession::execute` | Run the operation using the original native context and the supplied limits |
+| `binding_name` | The slot name. Cellar then locks the slot around `start`, `destroy` and `reconcile`. |
+| `maintenance_backend` | Support for [scheduled cleanup](supervision.md) |
+| `max_resources`, `max_body_bytes`, `exec_pty` | Limits that `capabilities()` reports |
+| `synchronous_running`, `running_snapshot` | An immediate running state, without I/O |
+| `queued_lifecycle`, `preflight` | Accept a control call first and run it later |
 
-The shared session enforces event liveness, current turn, activation epoch and
-host ownership before and after dispatch. `Native` additionally checks local
-class/image/engine requirements; another backend need not declare a Docker image.
+`open` and all descriptive methods must not do I/O.
 
-Hosts register additional slots with [`Bindings`](bindings.md#select-a-host-declared-provider-slot).
-Registration and capability metadata must not allocate external compute. A named
-provider must own its declared slot identity and isolate its invocation resources;
-forwarding a handle continues through that same provider session. Native retains
-one local engine slot per configured cell class.
+## Responsibilities
 
-## Durable resource identity
-
-Use the native [binding journal](bindings.md) for host-only lifecycle intent and
-provider resource IDs. It survives events, business-state clear and recovery;
-updates use revision checks and await native durability. Guest-visible metadata
-or ordinary application KV must not authorize a remote account resource.
-
-The shared `Session` holds `BindingJournal::lock_lifecycle` for start, destroy
-and reconciliation when the provider declares a binding name. The native
-maintenance controller shares this admission and calls the backend under its
-guard. Load lifecycle checkpoints after admission and keep their strict revision
-checks. Direct host journal users need the same guard; maintenance backends
-must not reacquire it. Command/file operations stay concurrent and retain their
-generation checks around result publication.
-
-Healthy shared-group inspections yield to a waiting foreground lifecycle call.
-An entered execution fence finishes before handoff; its owned I/O then releases
-local admission before the maintenance SQL continuation resumes. Every retained
-local guard becomes invalid, and the deferred continuation only refreshes durable
-work discovery. Unknown fence results, expiry and required cleanup retain their
-admission and reconciliation rules. This handoff grants no provider execution.
-
-For [supervised bindings](supervision.md), application operations check
-`BindingJournal::check_retention` before submission. Successful commands/files
-may call `activity(ctx, original_generation)`; polling must not renew retention.
-This also fences result publication against a replaced or retiring generation.
-Recheck the original checkpoint after awaited inspection. A new provider must
-implement these admission rules in its session and correlate maintenance with
-the supplied checkpoint; the backend registration does not add remote fencing.
-
-## Backend responsibilities
-
-| Concern | Provider must supply |
+| Concern | Your provider must |
 | --- | --- |
-| Ownership / fencing | Stable cell identity, ownership epoch and provider-side fencing; local checks cannot revoke an already-accepted remote mutation |
-| Isolation | Explicit image, CPU/memory, runtime, filesystem and network policies; refuse unsupported security settings before allocation |
-| Bounded I/O | Private invocation handles, run invalidation, bounded frames/bodies and concurrent stdout/stderr collection |
-| Port authority | Forward only to the granted port; return redirects without following them |
-| Cleanup | Cancel/join pending work, release invocation streams, and reconcile or destroy instances on ownership loss, shutdown and explicit destroy |
-| Crash recovery | Provider-side leases/expiry and orphan reconciliation for node crashes; optional [native supervision](supervision.md) for retained binding obligations |
-| Outcome reporting | Ordinary errors for uncertain mutations; attach `Validation` only when provider effects provably did not occur |
+| Capabilities | Advertise only operations that work completely |
+| Ownership | Tag each resource with its cell, slot and request. Check the tags before every call. |
+| Recovery | Save its intent in the [journal](bindings.md#use-the-journal-in-your-own-provider) before a create. Never repeat a create with an unknown outcome. |
+| Isolation | Take the image, limits and network policy from the host. Refuse an unsupported security option before it allocates anything. |
+| Bounds | Apply `Limits` to every body and listing. Drain stdout and stderr together. |
+| Ports | Reach only the requested port. Return redirects without following them. |
+| Cancellation | Stop I/O and close streams when its future or session is dropped |
+| Errors | Return `Validation` only when the backend had no effect. Any other error means that the outcome is unknown. |
+| Retention | Call `BindingJournal::check_retention` before work and `activity` after a successful command or file call |
 
-Native bridge fences and resource accounting do not automatically protect a
-remote service. A lifecycle/exec-only provider may refuse TCP or WebSockets;
-capability discovery must make that subset explicit.
+Cellar's checks cannot stop a request that a remote service has accepted. If the
+service cannot reject an old owner itself, report `LocalChecksAndExpiry` and make the
+host accept that explicitly.
 
-A direct service without per-request ownership tokens must require explicit
-host opt-in to its weaker guarantee, advertise `local_checks_and_expiry`, and
-document accepted-request races and cleanup limits. The [E2B profile](e2b.md)
-uses this policy; it does not claim provider-enforced fencing.
+## Wire reference
 
+Language facades send each operation to `Session` as a name, a JSON object and limits.
+Use this reference to build a facade or to test a provider.
+
+| Convention | Encoding |
+| --- | --- |
+| Binary data | Padded base64 |
+| `env`, `labels`, `headers` | Arrays of string pairs |
+| IDs and generations | Opaque strings |
+| No result | `null` |
+| Ports, signals, timeouts | 1 to 65535, 1 to 64, and up to 86,400,000 milliseconds |
+| Slot | Optional `binding` in a guest's input. The host removes it before your provider runs. |
+
+### Lifecycle
+
+| Operation | Input | Result |
+| --- | --- | --- |
+| `container.start` | `{options: {entrypoint, env, enable_internet, labels, snapshot}}` | Run ID |
+| `container.running`, `.monitor`, `.destroy` | `{}` | Boolean, exit code, `null` |
+| `container.reconcile` | `{}` | `{state, generation}` |
+| `container.signal` | `{signal}` | `null` |
+| `container.set_inactivity_timeout` | `{timeout_ms}` | `null` |
+| `container.snapshot` | `{name}`, optional | `{id, size, name}` |
+| `container.intercept_outbound_http` | `{target, service}` | `null` |
+| `container.intercept_outbound_https` | The same, with a required target | `null` |
+
+### Processes and files
+
+| Operation | Input | Result |
+| --- | --- | --- |
+| `container.exec_output` | `{options, max_bytes}` | `{exit_code, stdout, stderr}` |
+| `container.exec` | `{options: {cmd, env, cwd, user, combined, pty}}` | Process ID |
+| `container.exec.read_stdout`, `.read_stderr` | `{id}` | Chunk. An empty chunk is the end. |
+| `container.exec.write`, `.close_stdin` | `{id, data}`, `{id}` | `null` |
+| `container.exec.wait`, `.info` | `{id}` | Exit code, `{pid, is_pty}` |
+| `container.exec.kill`, `.resize` | `{id, signal}`, `{id, cols, rows}` | `null` |
+| `container.file.read` | `{path, max_bytes}` | Bytes |
+| `container.file.write` | `{path, data, mode}` | `null` |
+| `container.file.stat` | `{path}` | `{name, kind, size, mode, modified_ms, link_target}` |
+| `container.file.list` | `{path, max_bytes, max_entries}` | Array of the same objects |
+
+### Ports and sockets
+
+| Operation | Input | Result |
+| --- | --- | --- |
+| `container.port.wait_ready` | `{port, timeout_ms}` | `null` |
+| `container.port.fetch` | `{port, request: {url, method, headers, body}}` | `{status, headers, body}` |
+| `container.port.fetch_stream` | The same | Also `stream`: a response ID, or `null` when the body is complete |
+| `container.response.read`, `.cancel` | `{id}` | `{done, body}`, `null` |
+| `container.port.connect` | `{port}` | Socket ID |
+| `container.socket.read`, `.write` | `{id}`, `{id, data}` | Chunk, where empty is the end. `null`. |
+| `container.socket.close_write`, `.close` | `{id}` | `null` |
+| `container.port.connect_websocket` | `{port, url, headers}` | `{upgraded: true, id, protocol, headers}` or `{upgraded: false, response}` |
+| `container.websocket.receive` | `{id}` | An object whose `type` is `open`, `text`, `binary` or `close` |
+| `container.websocket.send_text`, `.send_binary` | `{id, text}`, `{id, data}` | `null` |
+| `container.websocket.close` | `{id, code, reason}` | `null` |
+| `container.release` | `{id}` | `null`. Releases a handle. |

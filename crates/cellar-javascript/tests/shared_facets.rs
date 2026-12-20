@@ -2,7 +2,7 @@
 
 //! JavaScript facets on a shared group: a parent cell opens a `Ledger` child
 //! that opens a nested `audit` child, on native RF3 voters across a leader
-//! move. See `docs/design/multi-raft/cell-groups/facets.md`.
+//! move. See `docs/design/multi-raft/primitives.md`.
 #![cfg(any(feature = "embed", feature = "node"))]
 #![recursion_limit = "256"]
 #![allow(clippy::disallowed_methods)]

@@ -1,73 +1,94 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# Local SQL, KV and Queue performance
+# Measure primitives in one process
 
-`primitives.py` measures the ordinary native HTTP bindings over managed shared
-Raft groups and real RustFS. It uses the optimized `lab` profile, Rust 1.98.1,
-three SDK voters in one process, and a single Linux container with three CPU
-quota units, 9 GiB memory and no additional swap. RustFS retains its existing
-one-CPU, 2-GiB owned backend contract. The load generator shares the voter process and CPU quota. These voters share a physical
-host; results describe this local topology rather than independent node capacity.
+See what SQL, KV and Queue calls cost on replicated cells when no network separates
+the client from the voters.
 
-Start the [owned RustFS backend](../multi-raft/README.md) first. Build committed
-sources with a checkout-specific target cache, including every compiler input
-listed by `raft_run.source_manifest`. The runner compares that manifest and the
-Git revision against the image before creating workload containers. It records
-the measuring executable hash and compiler identity.
+[All performance tools](README.md) · [Primitives on three nodes](primitive_compare.md) · [Code](primitives.py)
 
-```sh
-docker --context colima-cellar-multi-raft build \
-  -f tools/perf/primitives.Dockerfile \
-  --build-arg TARGET_CACHE_ID=cellar-my-checkout-primitives-perf \
-  --build-arg SOURCE_REVISION="$(git rev-parse HEAD)" \
-  --iidfile /tmp/cellar-primitives-image .
-python3 tools/perf/primitives.py \
-  --image "$(cat /tmp/cellar-primitives-image)" \
-  --backend /absolute/owned-backend --output /absolute/new-results \
-  --seconds 30 --repetitions 2
+```text
+ one container, 3 CPUs, 9 GiB
+ ┌────────────────────────────────────────────────┐         ┌────────┐
+ │ load loop ──► voter 1 ◄──► voter 2 ◄──► voter 3 │ archive │ RustFS │
+ │                                                │ ──────► │        │
+ └────────────────────────────────────────────────┘         └────────┘
 ```
 
-Each image mode, materialized and extents, gets fresh local data volumes and a separate
-remote prefix. Each repetition measures concurrency one and four; the second
-reverses their order. A two-second warmup precedes each cohort. SQL upserts and
-reads use prepared statements, with `prepare_read_only` for SQL reads. KV uses
-public text put/get. Each worker owns a key in one database or KV partition,
-with a sequence marker and a 256-byte base
-payload. Returned reads and final acknowledged values must match exactly.
-These overwrite workloads deliberately measure contention on a small working
-set, rather than database growth or large-object performance.
+Use this run to compare two builds of the same code path. The voters share one
+process, so it does not give the capacity of a node. For that, use
+[`primitive_compare.py`](primitive_compare.md).
 
-Queue traffic sends batches of eight messages, each with a unique sequence and
-a 256-byte base payload, split across two queues when concurrency is four.
-Ordinary consumers acknowledge every message. The fixture checks the exact set
-of completed bodies and distinct message identities, then confirms both queues
-are empty. Enqueue requests/sec, enqueue messages/sec and verified messages/sec
-including drain are distinct metrics. The latter includes final verification
-requests and therefore is a conservative full-cycle rate.
+## Run it
 
-Latency includes sending the full HTTP request and reading its complete response.
-Raw microsecond samples support independent nearest-rank p50/p95/p99 checks.
-Throughput includes final in-flight requests and their time. This is closed-loop
-traffic; it does not measure an open-loop overload SLA. Quorum acknowledgements
-do not imply synchronous S3 archive durability. Background archives use RustFS.
+You need a clean Git tree and a VM with at least five CPUs and 12 GiB. The
+[Raft VM](raft.md#prepare-the-vm-and-the-image) is large enough. Start a store in it,
+then build the image from the current commit:
 
-An error stops that worker, remains in the report and fails the measurement.
-The fixture never substitutes new command IDs to retry an uncertain mutation.
-The controller retains failed windows, full logs, cgroup CPU/memory/I/O samples,
-stopped containers, named data volumes and source metadata. It never removes
-foreign resources. Credentials pass through the process environment and are
-excluded from reports. Retained resources carry the run's ownership label;
-remove them only after inspecting and retaining the desired evidence.
+```sh
+backend=$HOME/cellar-primitives/backend
+python3 tools/multi-raft/local.py prepare --output "$backend"
+docker --context colima-cellar-multi-raft build -f tools/perf/primitives.Dockerfile \
+  --build-arg TARGET_CACHE_ID=cellar-my-checkout-primitives \
+  --build-arg SOURCE_REVISION="$(git rev-parse HEAD)" \
+  --iidfile "$HOME/cellar-primitives/image" .
+python3 tools/perf/primitives.py --image "$(cat "$HOME/cellar-primitives/image")" \
+  --backend "$backend" --output "$HOME/cellar-primitives/run-1"
+```
 
-The three ignored manual test entries are benchmark infrastructure. They do not
-replace the existing primitive recovery, S3-proof, process-isolation or release
-qualification suites.
+| Option | Meaning |
+| --- | --- |
+| `--seconds` | Length of each measured window, 1 to 120 |
+| `--repetitions` | How often every window repeats, 1 to 5. Two or more show the noise. |
 
-The [2026-11-14 local run](../../docs/design/multi-raft/cell-groups/primitive-performance-2026-11-14.md) records partial
-verified windows and all six failed primitive/image cases. It establishes no
-stable capacity or cross-mode speedup.
+For a quick check, use `--seconds 5 --repetitions 1`.
 
-For three independent 1-vCPU/2-GiB node containers and matching SQL/KV/Queue
-requests across Raft quorum, Raft S3, Fleet and bucket policies, use the
-[constrained-node comparison](primitive_compare.md). Its results are separate
-from this single-process fixture.
+## What it measures
+
+Each case runs in a fresh container, on fresh data, with one client and then with
+four. Every client waits for its reply before it sends the next request.
+
+| Case | Write window | Read window |
+| --- | --- | --- |
+| SQL | Upserts | Prepared read-only queries |
+| KV | Text puts | Text gets |
+| Queue | Batches of eight messages, then a full drain | None |
+
+All writes wait for quorum durability. The set runs twice, for the `materialized`
+and the `extents` image mode.
+
+## Read the result
+
+`run.json` holds every window with its raw latencies. This prints a summary:
+
+```sh
+python3 - "$HOME/cellar-primitives/run-1/run.json" <<'PY'
+import json, sys
+
+for case in json.load(open(sys.argv[1]))["cases"]:
+    for row in case["observations"]:
+        value = row["measurement"]
+        print(case["primitive"], case["image_mode"], row["phase"], value["concurrency"],
+              f"{value['requestsPerSecond']:.0f}/s", f"p99 {value['p99Ms']} ms")
+PY
+```
+
+Trust the numbers only when `status` is `PASSED`. The run fails after any request
+error, a short window, a lost or repeated Queue message, a restart of the store, or
+a source file that changed during the run.
+
+## Clean up
+
+The runner keeps its containers and volumes. Their names start with
+`cellar-primitives-<run id>`, and they carry the label
+`io.cellar.primitives-perf.run=<run id>`. Delete them with the
+[clean-up commands](README.md#clean-up).
+
+`local.py stop` stops the store and keeps its data. The label of the store is
+`cellar.multi-raft.run=<owner>`, with the `owner` from `environment.json`:
+
+```sh
+python3 tools/multi-raft/local.py stop --output "$backend"
+```
+
+The backend directory holds generated credentials in `rustfs.env`. Never publish it.

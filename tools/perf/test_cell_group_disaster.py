@@ -20,7 +20,7 @@ from cell_group_resources import Engine
 from raft_run import read_json
 
 ROOT = Path(__file__).resolve().parents[2]
-CATALOG = ROOT / 'docs/design/multi-raft/cell-groups/profiles.json'
+CATALOG = ROOT / 'tools/multi-raft/release/profiles.json'
 EXECUTABLE = 'e' * 64
 REVISION = 'a' * 40
 RUN = '4f1d9a52-8d0c-4f52-9a3e-2b6f6f8d7c11'
@@ -651,7 +651,7 @@ class Report(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        spec = importlib.util.spec_from_file_location('cell_group_plan', ROOT / 'docs/design/multi-raft/cell-groups/plan.py')
+        spec = importlib.util.spec_from_file_location('cell_group_plan', ROOT / 'tools/multi-raft/release/plan.py')
         cls.plan = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.plan)
         cls.temporary = tempfile.TemporaryDirectory()

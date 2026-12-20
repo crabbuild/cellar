@@ -2,47 +2,50 @@
 
 # ADR 001: Compile application factories into native executables
 
-Status: observed baseline. Source: `c24feb2`. Recorded: 2026-10-12.
+Status: Accepted · Recorded 2026-10-12 · [Guide](../12-packaging-deployment.md) · [Code](../../crates/cellar/sdk.rs)
 
-## Context and decision
+## Context
 
-Cellar applications implement the Rust SDK and compile their factories into
-native executables. Native-only applications exclude JavaScript engines, including
-all-feature builds of the native host. Optional language adapters are described
-in the amendments below. The generic CLI builds/manages packages but cannot serve
-uncompiled factories. Source JavaScript and previous Python/Wasm wrappers are
-unsupported executable formats.
+A node runs application code beside the cell's SQLite file, its ownership and its
+durability proof. That code must be the same on every node, verified before it runs, and
+free to use the SDK without a second runtime in between.
+
+## Decision
+
+- An application implements the contracts in `cellar::sdk`. Its factories compile into a
+  native executable, which is also the node.
+- A package declares the digest of that executable. A node refuses to start on a
+  deployment that does not declare it.
+- The `cellar` command builds and publishes packages. It cannot serve an application that
+  is not compiled into an executable.
+- Native builds contain no JavaScript engine, even with every feature of the host enabled.
+- JavaScript source and WebAssembly modules are not application formats.
 
 ## Consequences
 
-Teams need Rust build/package pipelines, compatible native targets, locked
-dependencies and verified artifacts. Browser JavaScript in documentation is
-independent of the Cellar application execution format. Containers can host
-other languages through their own process/storage boundary.
+- Teams need a Rust build, one executable for each target, locked dependencies and a
+  verified package.
+- New code needs a new executable, and a rollout.
+- Other languages use an optional adapter that keeps this format, or a container with its
+  own process and storage.
+- Untrusted code needs a separate isolation decision. A loader or a resource limit is not
+  a sandbox.
+- CI checks the [dependency graph](../../tools/check_native_dependencies.py), so an engine
+  cannot arrive through a library.
 
-Future proposals for untrusted plugins or source-code execution require a
-separate architecture and isolation decision rather than extending loader
-quotas into an implied sandbox. Verify dependency graphs and package format in
-CI. See [packaging](../12-packaging-deployment.md),
-[SDK](../../crates/cellar/sdk.rs), [dependency guard](../../tools/check_native_dependencies.py).
+## Amendments
 
-## Optional CPython adapter (2026-10-19)
+| Date | Change |
+| --- | --- |
+| 2026-10-19 | [ADR 004](004-embedded-python.md) adds an optional adapter for trusted CPython |
+| 2026-10-22 | [ADR 005](005-embedded-javascript.md) adds an optional adapter for trusted JavaScript, which a project enables with `"javascript": true` |
 
-The [embedded Python adapter](../../crates/cellar-python/README.md) implements the
-same compiled Rust application contracts using PyO3. It preserves this native
-executable format and the JavaScript engine exclusion. It introduces trusted,
-GIL-enabled CPython 3.14 execution above the SDK boundary, with invocation-scoped
-bridges rather than direct access to Rust contexts. Source and SDK facade are
-embedded in the executable; verified native packages can distribute and restore
-the runtime/package closure. External OS libraries remain platform prerequisites.
-The integration decision is recorded in [ADR 004](004-embedded-python.md).
-This is not an isolation mechanism for untrusted code. See the
-[design and outstanding qualification](../design/007-embedded-python-pyo3.md).
+Both adapters compile into the same kind of executable. The host and the decision core
+stay free of JavaScript engines.
 
-## Optional JavaScript/TypeScript adapter (2026-10-22)
+## Alternatives
 
-[ADR 005](005-embedded-javascript.md) permits the explicit `cellar-javascript`
-adapter to embed V8. The native host and decision core remain engine-free.
-TypeScript and compatible npm packages are compiled into the executable; the
-native executable format and digest verification remain authoritative. The
-JavaScript build opt-in does not permit other engines or imply Node compatibility.
+| Alternative | Why it does not fit |
+| --- | --- |
+| Load source code at run time | Every node would carry an engine beside ownership and storage, and would run code that no build had checked |
+| Load Rust libraries dynamically | Rust has no stable binary interface between separately compiled libraries |

@@ -1,22 +1,37 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# Hosted Cloudflare Containers provider
+# Cloudflare Containers provider
 
-`cloudflare::Cloudflare` connects a Cellar binding to a Container owned by a
-Cloudflare Durable Object. It supports asynchronous lifecycle and reconciliation,
-bounded exec with binary stdout and stderr, and absolute-path file read, write,
-stat and direct-child list. It also supports interactive processes with
-terminals, container port readiness and HTTP, incremental response reads, and
-filesystem snapshots that a later generation can restore. Guest applications
-use the existing portable APIs.
+Run a cell's sandbox as a hosted Cloudflare Container, behind a Worker gateway that
+you deploy.
 
-## Configure the host
+Status: **Experimental** · [Gateway](../../examples/cloudflare-sandbox-gateway/README.md) · [Operation matrix](compatibility.md) · [Recovery](bindings.md) · [Scheduled cleanup](supervision.md)
 
-Deploy the [Worker gateway](../../examples/cloudflare-sandbox-gateway/README.md)
-with the image and instance size selected for this workload. Configure the
-Worker URL, profile and bearer secret on the Cellar host. Use a distinct stable
-namespace for each Cellar installation. This provider requires the gateway from
-the same Cellar revision; redeploy the gateway when you upgrade the host.
+```mermaid
+flowchart LR
+    C["Cell"] --> H["Cellar host"]
+    H -->|"HTTPS and bearer secret"| W["Your Worker gateway"]
+    W --> D["Durable Object, one per generation"]
+    D --> L["Linux container"]
+```
+
+Test your own account, image and failure handling before you depend on this
+provider in production.
+
+## When to choose it
+
+| You need | Choose |
+| --- | --- |
+| Interactive processes, terminals, HTTP ports or filesystem snapshots on a hosted service | Cloudflare |
+| Raw TCP, WebSockets, container signals or outbound interception | The [local engine](docker.md) |
+| A hosted service without a gateway to deploy | [E2B](e2b.md), [Daytona](daytona.md), [Runloop](runloop.md) or [Vercel](vercel.md) |
+
+## Configure it
+
+1. Deploy the gateway from the same Cellar revision as your host, with your image and
+   instance type. Redeploy it when you upgrade the host.
+2. Allow the host's outbound HTTP to reach the Worker URL.
+3. Register the provider under a slot name:
 
 ```rust,no_run
 use cellar_container::{cloudflare::{Cloudflare, Config}, Bindings, Ownership};
@@ -37,114 +52,72 @@ fn configure(worker_url: &str, secret: String) -> anyhow::Result<Bindings> {
 }
 ```
 
-Use [named provider registration](bindings.md#select-a-host-declared-provider-slot)
-from a Python or JS/TS host, or install the provider as the default adapter.
-Configure outbound SDK fetch access to the Worker URL. Use HTTPS for a deployed
-Worker. The endpoint configuration also accepts explicit loopback HTTP for tests.
+Application code selects the slot by name. [Named slots](bindings.md) shows the calls
+in each language.
 
-## Operations
+## Options
 
-| Capability | Operations | Behavior |
+| Option | Default | Meaning |
 | --- | --- | --- |
-| Lifecycle | `start`, `running`, `reconcile`, `destroy` | One Durable Object reservation per binding generation |
-| Bounded commands and files | `exec_output`, `file.*` | Up to 1 MiB per call; files use Python 3 in the image |
-| Interactive processes | `exec`, `exec.read_stdout` / `read_stderr` / `write` / `close_stdin` / `wait` / `kill` / `info` | Streams stay in the generation's Durable Object; the guest holds an invocation-local ID |
-| Terminals | `pty` on `exec` and `exec_output`, `exec.resize` | stderr merges into stdout with CRLF line endings; the image needs `/bin/sh` |
-| Ports | `port.wait_ready`, `port.fetch`, `port.fetch_stream`, `response.read` / `cancel` | Plain HTTP to the container port; redirects are returned, not followed |
-| Snapshots | `snapshot`, and `snapshot` in start options | Filesystem only; restores into a new generation |
+| Gateway, profile | Required | The Worker URL, ending in `/`, and its `CELLAR_PROFILE` |
+| Namespace | Required | A stable name that is unique to this Cellar installation |
+| `binding` | `container` | Slot name |
+| `lifetime_ms` | 5 minutes | 1 second to 6 hours, counted from creation |
+| `request_timeout_ms` | 30 seconds | 1 to 120 seconds for each gateway request |
+| `allow_internet` | `false` | Also needs `CELLAR_ALLOW_INTERNET` in the gateway and `enable_internet` at start |
+| `helper_python` | `/usr/local/bin/python3` | Python 3 in the image, used for file operations |
 
-Raw TCP, WebSocket forwarding, container signals, `monitor`, inactivity
-controls and outbound interception are not offered and refuse before any effect.
+## What it supports
 
-### Interactive processes
+| Capability | Behavior |
+| --- | --- |
+| Commands and files | Up to 1 MiB for each call |
+| Processes and streams | 32 open handles for each invocation. The gateway drops a handle after two minutes without a call. |
+| Terminals | stderr merges into stdout. The image needs `/bin/sh`. |
+| Ports | HTTP only. Redirects are returned, not followed. |
+| Snapshots | Root filesystem only, without processes or memory |
+| Start options | Custom entrypoint, environment, up to nine labels, snapshot ID |
 
-A process, terminal or response stream lives in the Durable Object of the
-generation that opened it. The guest receives a small ID that is valid only in
-the invocation that opened it, as for native handles. Each invocation may hold
-32 handles. The gateway cannot see an invocation end, so it keeps a handle
-until it is released, two minutes pass without a call, the sandbox is destroyed
-or Cloudflare restarts the Durable Object. A sandbox generation keeps at most
-64 handles; beyond that, a new handle replaces an idle one, finished work
-first and then the least recently used. Releasing a handle closes its streams
-but does not kill the process.
+Two behaviors are easy to miss:
 
-Reads and waits repeat bounded gateway requests until bytes, end of stream,
-exit or readiness, so a quiet process does not fail a read. The provider timeout
-bounds each request, not the whole wait. Opening a process, writing stdin,
-signals, resizes, port calls and snapshots count as activity for idle
-supervision; reading output does not.
+- `wait_ready` sees only services that listen on a non-loopback address. A server
+  bound to `127.0.0.1` never becomes ready.
+- The exec `user` sets file ownership. It is not a security boundary, because every
+  process keeps root's capabilities.
 
-Cloudflare applies a requested terminal size shortly after the process starts,
-so a program that reads the size at startup could see 0×0. The gateway starts
-terminal commands through `/bin/sh`, which waits up to about a second for the
-size and then replaces itself with the command. The PID, signals and exit
-status belong to the command.
+## Snapshots
 
-Cloudflare runs every process with root's capabilities. The exec `user` option
-sets file ownership and is not a security boundary inside the sandbox.
+Pass a snapshot ID to a later `start` to restore its filesystem. The entrypoint runs
+again. Cloudflare ties a snapshot to its image, so a new gateway image invalidates
+older snapshots.
 
-### Ports
+A snapshot copies sandbox data outside Cellar's storage. Treat its ID as sensitive.
+The gateway cannot delete snapshots. Use Cloudflare's CLI or REST API.
 
-`port.wait_ready` reports a port as ready only when a non-loopback socket in
-the container listens on it. Cloudflare's port proxy accepts connections before
-anything listens, so the gateway reads `/proc/net/tcp` and `/proc/net/tcp6`
-with `cat` instead of probing a connection. Services bound only to `127.0.0.1`
-are not reachable through the port proxy and never become ready.
+## Cleanup and recovery
 
-### Snapshots
+- The gateway blocks new commands at the deadline, even if Cloudflare removes the
+  container later.
+- Cellar checks ownership around each request, but it cannot revoke a request that
+  Cloudflare already accepted.
+- After a lost `start` or `destroy` reply, call `reconcile`. It never creates a
+  container.
+- Register the [maintenance backend](supervision.md) to delete containers after
+  application activity stops.
 
-`container.snapshot` captures the running container's root filesystem, not its
-processes or memory, and the container keeps running. Pass the returned ID as
-`snapshot` in a later `start` to restore that filesystem in place of the image;
-the entrypoint runs again. Cloudflare ties a snapshot to the image it was taken
-from, so redeploying the gateway image invalidates older snapshots for restore.
+## Credentials
 
-Snapshots are a Cloudflare public beta. Cloudflare keeps each snapshot for 30
-days after it was created or last restored, up to 20 GB. The gateway cannot
-delete snapshots; remove them with `cf containers snapshots delete <ID>` or the
-Containers REST API. A snapshot is a copy of sandbox data outside Cellar's
-storage: treat its ID as sensitive.
-
-## Operation and lifetime limits
-
-- Each start reserves a fresh Durable Object identity. The gateway verifies the
-  reservation and container label. Inspection and reconciliation never start
-  a container. Once a generation is destroyed the gateway retains a small
-  tombstone so a delayed create cannot reopen it.
-- The default lifetime is five minutes. The Worker stores the deadline before
-  starting compute and schedules a Durable Object alarm to destroy it. The
-  deadline blocks new commands even if the alarm runs late. Cloudflare may
-  stop an inactive container sooner. A failed restore reports the generation
-  as stopped.
-- Cloudflare outbound internet requires both the host and gateway opt-ins and
-  an explicit start option. The gateway always uses its configured image and
-  instance type. Start environment goes to the entrypoint, while each exec
-  supplies its own environment. Cloudflare exec inherits the startup `PATH`.
-- Each exec, file transfer, stdin write, port request or response chunk carries
-  up to 1 MiB, with lower limits set by the host or caller. A command deadline
-  requests termination of the launched process. Descendants may survive until
-  container teardown.
-- The configuration explicitly selects local ownership checks and expiry.
-  Accepted remote work can outlive an ownership change. Register the provider's
-  [maintenance backend](supervision.md) for Cellar-managed inspection and
-  cleanup. Treat a lost mutation response as uncertain and call `reconcile()`.
+Keep the bearer secret in your host's secret store. It reaches neither guest code nor
+the cell's journal. You can rotate it without retiring containers, but keep the old
+gateway URL and profile available until every container that uses them is destroyed.
 
 ## Live qualification
 
-`tests/cloudflare_live.rs` drives a real Cellar node through this provider
-against a deployed gateway. It covers lifecycle, buffered and terminal exec,
-binary files, interactive processes, signals, ports, response streams, a
-snapshot restored into a new generation, and recovery by a replacement Cellar
-host. It is ignored by default because it creates billable containers and a
-snapshot:
+This ignored test drives a real node against a deployed gateway. It creates billable
+containers and one snapshot. Delete the snapshot that it prints.
 
 ```sh
 CELLAR_CLOUDFLARE_GATEWAY=https://<worker>.<subdomain>.workers.dev/ \
 CELLAR_CLOUDFLARE_TOKEN_FILE=/path/to/gateway-secret \
-cargo nextest run -p cellar-container --test cloudflare_live --run-ignored ignored-only
+cargo nextest run -p cellar-container --locked --test cloudflare_live --run-ignored ignored-only
 ```
-
-The run prints the snapshot ID it created; delete it afterwards.
-
-The gateway uses the [Durable Object Container API](https://developers.cloudflare.com/containers/api/durable-object-container/).
-See the [provider matrix](compatibility.md) for evidence and available operations.

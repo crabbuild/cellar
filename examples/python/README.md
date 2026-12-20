@@ -1,153 +1,132 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# Python in Cellar
+# Python cells
 
-This is a runnable embedded CPython example: Python handles HTTP requests and
-cell logic, Pydantic validates input, NumPy performs native numerical work, and Cellar owns SQLite, alarms, routing, KV,
-SQL, queues and cron. CPython runs in the native Rust process through PyO3.
+Serve HTTP, alarms, queue jobs and cron from one Python file. Pydantic and NumPy run
+inside the host, and Cellar keeps the data.
 
-For a framework application and a complete dependency/package deployment example,
-see the [FastAPI order service](../python-fastapi/README.md).
+[Python guide](../../crates/cellar-python/README.md) · [FastAPI service](../python-fastapi/README.md) · [Durable agent](../python-agent/README.md) · [app.py](app.py)
 
-## Install and run
+```mermaid
+flowchart LR
+    client["Client"] -->|"/counters/demo"| fetch["app.py: fetch"]
+    client -->|"/native-counters/demo"| gateway["gateway.rs"]
+    fetch --> cell["app.py: Counter cell"]
+    gateway --> cell
+    fetch --> shared["KV, SQL and queue"]
+    shared -->|"Jobs"| queue["app.py: queue"]
+    cron["Cron, every minute"] --> scheduled["app.py: scheduled"]
+```
 
-Use **CPython 3.14 or free-threaded CPython 3.14t**, with development headers and a shared libpython,
-and the repository's Rust toolchain. Build and run against the same Python
-installation. Linux installations built from source need `--enable-shared` and a
-loader path for libpython. No Docker setup is required for local development.
+## Run it
 
-From the repository root:
+You need macOS or Linux, and CPython 3.14 with a shared `libpython`. If you compile
+Python yourself, configure it with `--enable-shared`. From the repository root:
 
 ```sh
-export PATH="$HOME/.cargo/bin:$PATH"
 export PYO3_PYTHON="$(command -v python3.14)"
 "$PYO3_PYTHON" -m venv examples/python/.venv
-examples/python/.venv/bin/python -m pip install --require-hashes --only-binary :all: -r examples/python/requirements.lock
-export CELLAR_PYTHON_SITE_PACKAGES="$(examples/python/.venv/bin/python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
-cargo run -p cellar-main --bin cellar --locked -- dev examples/python/project.json --no-watch
+examples/python/.venv/bin/python -m pip install --require-hashes \
+  --only-binary :all: -r examples/python/requirements.lock
+export CELLAR_PYTHON_SITE_PACKAGES="$(examples/python/.venv/bin/python -c \
+  'import sysconfig; print(sysconfig.get_path("purelib"))')"
+cargo run --locked -p cellar-main --bin cellar -- dev examples/python/project.json --no-watch
 ```
 
-For free-threaded Python, select `python3.14t` in `PYO3_PYTHON` and create a fresh
-venv with that interpreter; native wheels must match its `cp314t` ABI. The example
-health endpoint reports both `free_threaded` and `gil_enabled`. The smoke option
-`--expect-free-threaded` requires actual GIL-disabled execution after native work.
+For free-threaded Python, use `python3.14t` and a new virtual environment.
+[Run an example](../README.md#run-an-example) lists the other prerequisites.
 
-Follow the build rules in [AGENTS.md](../../AGENTS.md). The example host exclusively initializes CPython before starting the Rust host.
-The selected interpreter's home/stdlib roots are captured at build time; ambient
-`PYTHONHOME`, `PYTHONPATH`, user site and startup hooks are ignored. It explicitly adds
-`CELLAR_PYTHON_SITE_PACKAGES` to Python's import path, checks Pydantic's pinned
-and NumPy versions at startup, and embeds [app.py](app.py) in its executable. The requirements
-lock pins the example's transitive packages and accepted hashes. Rebuild after editing Python source;
-this example requires a process restart rather than live interpreter reload.
+## Try it
 
-Using the address printed by `cellar dev`:
+When it prints `ready`, open a second terminal:
 
 ```sh
-curl http://127.0.0.1:9876/libraries
-curl http://127.0.0.1:9876/counters/demo
-curl -X POST http://127.0.0.1:9876/counters/demo \
-  -H 'content-type: application/json' -H 'idempotency-key: demo-increment-1' -d '{"amount":7}'
-curl -X POST http://127.0.0.1:9876/counters/demo/alarm
-curl -X POST http://127.0.0.1:9876/kv \
-  -H 'content-type: application/json' -d '{"message":"Python KV"}'
-curl -X POST http://127.0.0.1:9876/sql -d 'Python SQL'
-curl -X POST http://127.0.0.1:9876/queue \
-  -H 'content-type: application/json' -d '{"job":"example"}'
-curl http://127.0.0.1:9876/jobs
-curl http://127.0.0.1:9876/cron
+curl -sS -X POST http://127.0.0.1:9876/counters/demo \
+  -H 'idempotency-key: order-1' -d '{"amount":7}'
+# {"count":7,"alarms":0}
 ```
 
-The compiled host declares `count` and `alarms` with `cell_initial_reads` for
-counter HTTP events. Cellar captures them before Python dispatch and exposes
-them as `ctx.initial_storage`, avoiding a storage SDK request and reply. The
-[package descriptor](descriptor.json) carries the same declaration; verified
-startup rejects a mismatch.
-
-Increment handlers check receipts before constructing a new response, so retries
-return the saved response. New increments use the captured count in checked
-`apply`; an intervening writer causes a conflict. Snapshots do not reserve keys
-or refresh after an await. Alarm-scheduling responses use `read_json_many` for
-fresh state after scheduling, and alarm handlers retain their live reads.
-
-Capture runs before handler validation or receipt lookup. Choose small, bounded
-fields that every read needs: captured state, invocation metadata and the body
-share the SDK value limit. Other applications can keep normal reads when they
-need conditional access or fresh state after awaiting other work.
-
-The named counter survives preserving restarts. Scheduling an alarm commits a
-checked occurrence sequence, current intent and native alarm together. Its handler
-increments `alarms` once per persisted occurrence receipt. Native retries can
-change `scheduled_ms`; the handler deduplicates using its persisted intent.
-Pending alarms from the earlier example lack this intent format; use fresh
-development state or explicit application reconciliation when updating them.
-`/jobs` shows queue effects in KV; `/cron` shows the latest real minute occurrence.
-Queue and cron deliveries can repeat; production business effects need
-idempotency keys. Counter increment POST requests accept an `idempotency-key` header (1..128 ASCII letters, digits, `-`, `_`, `.`). The rendered response status, body bytes and ordered application headers commit atomically with the receipt and increment; matching retries return those retained fields, including after restart or later writes. Transport-generated metadata such as Date is outside this application receipt. Reusing a key for a different amount returns 409. Retain receipt keys for the application's complete retry/reconciliation window. Each successful alarm scheduling POST creates a new occurrence and replaces the pending native alarm.
-
-## Route directly to Python cells
-
-The same running example also serves `/native-counters/NAME` and
-`/native-counters/NAME/alarm`. These explicit routes use the Rust
-[counter gateway](gateway.rs) to call `context.namespace("COUNTERS")`; Cellar
-then invokes the same Python `Counter` class. Names contain 1–128 ASCII letters,
-digits, `-` or `_`. Other paths go to the Python module's `fetch` handler.
+Run it again. You get the same reply and the count stays at 7, because the cell saved
+its answer under that key. Send the key with another amount, and you get 409.
 
 ```sh
-curl -X POST http://127.0.0.1:9876/native-counters/demo \
-  -H 'content-type: application/json' -H 'idempotency-key: native-increment-1' -d '{"amount":3}'
-curl http://127.0.0.1:9876/counters/demo
+curl -sS -X POST http://127.0.0.1:9876/counters/demo/alarm
+# {"count":7,"alarms":0}
+
+sleep 1
+curl -sS http://127.0.0.1:9876/counters/demo
+# {"count":7,"alarms":1}
+
+# NumPy and hashing, on worker threads
+curl -sS http://127.0.0.1:9876/libraries
+# {"matrix":[[5.0,14.0,23.0], ...],"sha256":"...","numpy":"2.3.4"}
 ```
 
-Both routes address the same cell identity, checked storage and persisted
-receipts. Pydantic validation and alarm handling stay in Python. The gateway
-retains deployment validation and uses the original native SDK context for
-ownership, cancellation and the response durability proof.
+| Request | Shows |
+| --- | --- |
+| `POST /kv` with JSON, then `GET /kv` | A value that all handlers share |
+| `POST /sql` with text, then `GET /sql` | Rows in a SQL database |
+| `POST /queue` with JSON, then `GET /jobs` | A job that the `queue` handler finishes |
+| `GET /cron` | The latest scheduled run. The first takes up to a minute. |
+| `GET /native-counters/demo` | The same counter, without a call to the Python `fetch` |
 
-Choose the native route when the public handler only selects a cell. It avoids
-one Python invocation and one SDK operation per request. It does **not** run the
-module's Python HTTP handler: place required authentication and middleware in
-the native gateway or in the Python cell, or use `/counters/NAME` to retain that
-handler. FastAPI applications can continue to use their normal Python ingress.
-The [load tools](../../tools/python/baseline.md) describe how to measure the
-workload; routing gains depend on its work and do not establish native parity.
+Stop the server with Ctrl-C and start it again. The data is still there. Add `--clean`
+to start from zero.
 
-## Validate and package
+## The key code
 
-Keep the environment above and run:
+The cell writes the new count and its own reply in one batch, from
+[app.py](app.py):
+
+```python
+checks, puts = {"count": snapshot}, {"count": count}
+if receipt_key:
+    checks[receipt_key] = receipt
+    puts[receipt_key] = {"amount": change.amount, "response": {
+        "status": response.status, "headers": response.headers,
+        "body": response.body.decode("ascii")}}
+try:
+    await storage.apply(checks=checks, puts=puts)
+except Conflict:
+    return Response.json({"error": "conflicting update; ..."}, 409)
+return response
+```
+
+## How it works
+
+- **A lost reply is safe to retry.** Send the same key and amount. The cell finds its
+  receipt and returns the saved reply.
+- **Two writers cannot overwrite each other.** `checks` compares each key with the value
+  that the handler read. If one changed, nothing is written.
+- **An alarm can run twice and still count once.** It saves a receipt for each
+  occurrence together with its effect.
+- **The first read needs no round trip.** `cell_initial_reads` in [main.rs](main.rs)
+  loads `count` and `alarms` before Python starts. They do not refresh after an `await`.
+- **A Rust route can skip Python ingress.** [gateway.rs](gateway.rs) calls the cell
+  directly. It also skips any authorization that you add to the Python `fetch`.
+
+`main.rs` compiles `app.py` into the executable. After an edit, stop the server and
+run the command again.
+
+## Test it
+
+Keep both variables from above:
 
 ```sh
-cargo test -p cellar-python --features embed --locked
-cargo build -p cellar-main --bin cellar --locked
-python3 examples/python/smoke.py --cellar "${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar" --with-cron
-cargo run -p cellar-main --bin cellar --locked -- \
-  build examples/python/project.json --output /tmp/cellar-python-package
+cargo build --locked -p cellar-main --bin cellar
+python3 examples/python/smoke.py --cellar target/debug/cellar
+# PASS Python package: Pydantic, Python/native HTTP routing, shared cells, ...
 ```
 
-The smoke test uses fresh private state, exercises Pydantic validation, native NumPy matrix work, pure Python inspection, bindings,
-queue delivery, alarms and cron, restarts the host and verifies retained state.
-It checks both HTTP routes, shared cell identity, validation errors and persisted
-receipt reconciliation after a committed response is lost through either route.
-The Rust bridge test also checks atomic conflict rollback, missing versus null,
-binary HTTP, native-library imports, handler failures, body limits, cancellation,
-context expiration and clean shutdown.
+The test uses private storage. It drops a reply after the commit, retries it, restarts
+the server, and checks the shutdown report. Add `--with-cron` to wait for the cron job.
 
-Native packaging can include the matching runtime and locked packages through a
-`python_environment` declaration. The [environment workflow](../../tools/python/README.md)
-builds the inventory/archive, prepares a native project, publishes verified blobs
-before the selector and restores them with `cellar install --python-root PREFIX`.
-The installed host uses its compiled import roots and checks all file contents
-before startup. Python source and the SDK facade stay embedded in the executable.
-The inventory also attests external native libraries and the qualified OS cohort;
-installation/startup refuse mismatches. Those OS libraries are provisioned on the
-host. The remaining platform/fault/performance qualification is tracked in the
-[implementation plan](../../docs/design/007-embedded-python-pyo3.md#implementation-milestones-and-acceptance-gates).
-See the [adapter contract and limitations](../../crates/cellar-python/README.md)
-before using it for production workloads.
+## Adapt it
 
-The example's Python-dispatched `/health` handler supports the shipped Unix
-[`cellar supervise` watchdog](../../tools/python/README.md#process-supervision).
-It echoes the per-process instance header only when the supervisor explicitly
-provides it. The deployment recipe includes finite restart policy, a systemd
-service template and a real installed-host stalled-interpreter recovery drill.
-
-Set `CELLAR_SHUTDOWN_REPORT_JSON=1` to emit the combined native/Python shutdown report. The smoke test checks that native drain phases complete, objects retire and bridge reservations/tasks/threads return to zero. `PythonApplication::bridge_report()` supplies live native bridge copy/resource counters and operation latency histograms to a Rust-owned metrics exporter. `interpreter_snapshot()` returns sampled CPU, task/object and memory-block observations without waiting for the GIL; check its sample age. Optional allocation profiling and whole-process allocator samples have explicit exclusions in the adapter guide. These observations do not provide per-cell heap limits or certify private library thread pools.
+| Concern | Change |
+| --- | --- |
+| Access | Anyone who knows a name can change its count. Check the caller in `fetch` and in `gateway.rs`. |
+| Queue and cron | Both can repeat. [Key each effect](../../docs/08-asynchronous-work.md#expect-every-job-twice) by the message ID or the scheduled time. |
+| Receipts | The cell keeps them all. Delete one when its client can no longer retry. |
+| Packages | Change both requirements files, and the versions in `main.rs` and [descriptor.json](descriptor.json). |
+| Production | [Package CPython and the wheels](../../tools/python/README.md#package-an-environment) with the executable, and run it under [`cellar supervise`](../../tools/python/README.md#process-supervision). |

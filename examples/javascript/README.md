@@ -1,46 +1,73 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# TypeScript cells in a Rust executable
+# TypeScript counter on embedded V8
 
-The application imports Zod from npm and implements a persistent counter with
-TypeScript cell classes. The Rust entry point embeds the checked JavaScript
-bundle and runs the native Cellar host.
+Bundle TypeScript cells and an npm package into one Rust executable.
 
-From the repository root, with Node/npm and the repository Rust toolchain:
+[TypeScript SDK](../../packages/cellar-sdk/README.md) · [Host setup](../../crates/cellar-javascript/README.md) · [Node.js version](../node/README.md)
+
+```mermaid
+flowchart LR
+    ts["app.ts and zod"] -->|"npm run build"| bundle["app.bundle.js"]
+    bundle -->|"cargo build"| host["Rust executable with V8"]
+    client["curl /alice"] --> host
+    host --> cell["Counter cell: alice"]
+```
+
+## Run it
+
+You need Node 24 or later to build the bundle. Serving does not use Node.
 
 ```sh
 npm ci --prefix tools/javascript --ignore-scripts
 npm ci --prefix examples/javascript --ignore-scripts
 npm run --prefix examples/javascript build
-cargo build --locked -p cellar-javascript --features embed --bin cellar-javascript-example
-# Crate-wide tests also compile the streaming example host.
-npm ci --prefix examples/streaming --ignore-scripts
-npm run --prefix examples/streaming build
-cargo test --locked -p cellar-javascript --features embed
-cargo run --locked -p cellar-main -- build examples/javascript/project.json --output .cellar/javascript-package
+cargo run --locked -p cellar-main --bin cellar -- dev examples/javascript/project.json --no-watch
 ```
 
-The generated `.cellar/javascript-package` uses the existing native package,
-executable digest and target validation. Follow the native packaging guide for
-`cellar deploy` and `cellar install`, then start the installed executable with
-the same fleet configuration as a Rust application. Node and `node_modules`
-are build-time inputs only. No Deno installation or runtime npm download is used.
+## Try it
 
-The real-node test starts local listeners and exercises the example without a
-fleet account. For a running deployment, POST an integer from 1 to 100 to a
-named path, such as `curl -X POST -d '3' http://localhost:8787/alice`; GET that
-path to read the counter. Different names own separate durable cells.
+When it prints `ready`, open a second terminal. The path names the cell, and the body
+is the amount to add:
 
-`javascript.json` controls strict typechecking and bundling. The build produces
-`app.bundle.js` and an inventory with bundle/lockfile digests. Generated inputs
-are ignored by Git; rebuild them before Cargo. `project.json` explicitly opts
-into the JavaScript adapter. Changing the source, dependencies or SDK requires
-rebuilding and replacing the native executable. The build never publishes npm
-packages or deploys infrastructure by itself.
+```sh
+curl -X POST -d 3 http://127.0.0.1:9876/alice
+# {"count":3}
 
-The profile supports ECMAScript business modules and compatible npm packages,
-not Node.js applications or arbitrary browser packages. See the adapter guide
-for the exact supported APIs and remaining qualification gates.
+curl http://127.0.0.1:9876/alice
+# {"count":3}
 
-For Node built-ins, native addons, dynamic imports and React server rendering,
-use the [Node.js backend](../node/README.md).
+# Another name is another cell, with its own database.
+curl http://127.0.0.1:9876/bob
+# {"count":0}
+```
+
+Stop the server with Ctrl-C and start it again: `alice` keeps its count. Add `--clean`
+to start from zero.
+
+## The key code
+
+The cell changes its count only if nobody else changed it first, from
+[app.ts](app.ts):
+
+```ts
+const snapshot = await ctx.storage.read("count");
+const count = snapshot.present ? z.number().parse(snapshot.value) : 0;
+if (req.method === "POST") {
+  const amount = Amount.parse(req.json());
+  await ctx.storage.apply({ checks: { count: snapshot }, puts: { count: count + amount } });
+}
+```
+
+## How it works
+
+- `npm run build` checks the types, then writes one file that contains your code, the
+  SDK helpers and Zod. After a change to `app.ts`, build it and restart the server.
+- [main.rs](main.rs) embeds that file and registers `fetch` and `Counter`.
+  [project.json](project.json) maps the `COUNTERS` binding to the class, and sets
+  `"javascript": true` to allow the engine.
+- Zod throws for an amount outside 1 to 100. The handler does not catch it, so the
+  client gets status 500 and the count stays the same.
+
+To deploy the executable, follow [packaging](../../docs/12-packaging-deployment.md).
+For an npm package that needs Node, use the [Node.js version](../node/README.md).

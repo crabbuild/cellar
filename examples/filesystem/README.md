@@ -1,86 +1,110 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# Per-cell filesystem in Rust
+# Cell filesystem
 
-Each named notebook owns `/notes.txt` in its cell's SQLite state. The Rust
-handler uses `context.fs()` to read it, and exact `tx.fs()` to append text with
-the entry count and an idempotency receipt in one transaction. No mount or
-process runner is required.
+Keep a text file inside a cell, and commit each append together with a counter and a
+receipt. Every notebook name is a separate cell with its own files.
+
+## Run it
+
+```sh
+cargo run -p cellar-main --bin cellar --locked -- \
+  dev examples/filesystem/project.json
+```
+
+When it prints `ready`, open a second terminal.
+[Run an example](../README.md#run-an-example) lists prerequisites and options.
+
+## Try it
+
+```sh
+URL=http://127.0.0.1:9876/notebooks/alpha
+
+curl -sS "$URL"
+# {"entries":0,"file":null,"text":""}
+
+# "inode" and "version" identify the stored file, shortened here.
+curl -sS "$URL" -d '{"id":"first","text":"hello Rust"}'
+# {"entries":1,"id":"first","inode":"...","size":11,"version":"..."}
+
+# Sending the same entry again returns its receipt and appends nothing.
+curl -sS "$URL" -d '{"id":"first","text":"hello Rust"}'
+# {"entries":1,"id":"first","inode":"...","size":11,"version":"..."}
+
+curl -sS "$URL"
+# {"entries":1,"file":{"inode":"...","size":11,"version":"..."},"text":"hello Rust\n"}
+
+# An ID that is used with other text returns status 409.
+curl -sS "$URL" -d '{"id":"first","text":"changed"}'
+# {"error":"id already belongs to different text"}
+
+# Another name is another cell.
+curl -sS http://127.0.0.1:9876/notebooks/beta
+# {"entries":0,"file":null,"text":""}
+```
+
+Press Ctrl-C and run it again. The text and the receipts are still there.
+
+## The key code
+
+The class opts in when the host registers it, from [examples/main.rs](../main.rs):
+
+```rust
+.filesystem("Notebook", cellar::sdk::filesystem::Policy::default())?
+```
+
+`tx.fs()` then writes files inside the cell's transaction, from [main.rs](main.rs):
+
+```rust
+// This state write rolls back if any later file/receipt operation fails.
+tx.put_json("entries", &json!(count + 1))?;
+let file = tx.fs()?.open(
+    PATH,
+    OpenOptions::write_only()
+        .create(true)
+        .append(true)
+        .mode(0o600),
+)?;
+file.write_all(&bytes)?;
+let stat = file.fstat()?;
+file.close()?;
+```
 
 ## How it works
 
-[main.rs](main.rs) is a module of the [native cookbook](../main.rs).
-Its `Notebook` class opts into the filesystem capability through
-`Registry::filesystem`. The [focused project](project.json) routes
-`/notebooks/NAME` through the `NOTEBOOKS` namespace. Different names have
-independent files and receipt IDs.
-
-POST accepts exactly `id` and `text` strings. It opens the file with
-write/create/append options, writes a UTF-8 line, and stores the business count
-and receipt in the same native transaction. File handles close before the
-transaction returns. After commit, `context.fs().sync().await` requests the
-configured durability proof before returning success.
-
-Retry an interrupted request with the same ID and text: the saved receipt is
-returned without another append. Reusing the ID with different text returns
-409. A failed or lost response does not prove that the write was rolled back.
-GET returns the accumulated text, count and file metadata.
-
-This recipe bounds each notebook to 128 entries of 1..4096 UTF-8 bytes, plus one
-newline per entry. IDs use 1..128 ASCII letters, digits, `-` or `_`. The shared
-HTTP reader caps request bodies at 64 KiB. File and receipt growth are both
-bounded; the normal filesystem capability limits also apply. Full notebooks
-still accept identical retries of existing IDs.
-
-## Run end to end
-
-Prerequisites: the repository Rust toolchain, native C/C++ build tools and curl.
-Follow [AGENTS.md](../../AGENTS.md) for local builds.
-From the repository root:
-
-```sh
-cargo run --locked -p cellar-main --bin cellar -- \
-  dev examples/filesystem/project.json --no-watch
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant N as Notebook cell
+    participant D as Its SQLite database
+    C->>N: POST id and text
+    N->>D: Begin a transaction
+    alt The ID has a receipt
+        D-->>N: The saved receipt
+    else The ID is new
+        N->>D: Add 1 to the count
+        N->>D: Append the line to the file
+        N->>D: Save the receipt
+    end
+    N->>D: Commit
+    Note over N,D: Wait until the commit is durable
+    N-->>C: 200, the receipt
 ```
 
-After `ready`, use a second terminal:
+A lost reply does not tell you whether the append committed. Send the same ID and text
+again: you get the first receipt, and the text is never added twice.
 
-```sh
-curl -sS http://127.0.0.1:9876/notebooks/alpha
-curl -sS -X POST http://127.0.0.1:9876/notebooks/alpha \
-  -H 'content-type: application/json' -d '{"id":"first","text":"hello Rust"}'
-curl -sS -X POST http://127.0.0.1:9876/notebooks/alpha \
-  -H 'content-type: application/json' -d '{"id":"first","text":"hello Rust"}'
-curl -sS http://127.0.0.1:9876/notebooks/alpha
-curl -sS http://127.0.0.1:9876/notebooks/beta
-```
+## Adapt it
 
-On fresh state, alpha starts with `entries: 0`, empty text and `file: null`.
-Both POSTs return the same receipt with `entries: 1` and `size: 11`. Alpha then
-contains `hello Rust\n`; beta remains empty. Inode/version strings describe the
-stored file and are returned unchanged when replaying that receipt.
+| Concern | Change |
+| --- | --- |
+| Other file operations | `context.fs()` and `tx.fs()` also have directories, positioned reads, rename and truncate. See the [filesystem API](../../crates/cellar/application/filesystem/README.md#choose-a-call). |
+| Size | This example stops at 128 entries of up to 4,096 bytes. Set your own bounds, and keep them under the class's [filesystem limits](../../crates/cellar/application/filesystem/README.md#limits). |
+| Large shared objects | Store them in [Blob](../blob/README.md), which streams and which other cells can read. |
+| Programs that need real paths | Cell files have no mount. Copy them [into a container](../../crates/cellar-container/files.md). |
 
-Stop with Ctrl-C and restart without `--clean`. Alpha's text/count and the first
-receipt remain. Append a new ID to continue the notebook. State lives in the
-project's `.cellar` directory; use `--clean` only to reset that tutorial state.
-Local development storage demonstrates recovery, not independent storage-failure
-domains. Production deployment uses the normal Cellar durability configuration.
+Check a change with the [focused smoke test](../README.md#find-your-way-around) and
+`--example filesystem`.
 
-## Verify behavior
-
-```sh
-cargo build --locked -p cellar-main --bin cellar --bin cellar-native-examples
-python3 examples/focused_smoke.py --cellar "${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar" \
-  --example filesystem
-```
-
-The smoke test checks fresh state, Unicode bytes, concurrent appends, duplicate
-receipts, conflicting IDs, malformed/oversized input, the entry limit, cell
-isolation, retained state/receipts after restart and a new post-restart append.
-It owns temporary local state and requires both host processes to stop cleanly.
-
-To exercise the optimized CLI and application, build both with `--release`, use
-`${CARGO_TARGET_DIR:-$PWD/target}/release/cellar`, and pass `--profile release` to the smoke
-test. The profile flag changes the staged application's build configuration as
-well as selecting the corresponding artifact. Using a release CLI alone would
-leave the example on its default development profile.
+Next: [storage and transactions](../../docs/06-storage-transactions.md) and the
+[filesystem design](../../docs/design/filesystem.md).

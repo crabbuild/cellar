@@ -159,7 +159,7 @@ class SqlCampaignTests(unittest.TestCase):
             self.assertEqual(record["cargo_environment"].get("CARGO_TARGET_DIR"),
                              str(binaries) if stock_target else os.environ.get("CARGO_TARGET_DIR"))
             if suite in ("cg13-recovery", "cg15-reclaim"):
-                plan = runpy.run_path(str(cell_groups.ROOT / "docs/design/multi-raft/cell-groups/plan.py"))
+                plan = runpy.run_path(str(cell_groups.ROOT / "tools/multi-raft/release/plan.py"))
                 disaster = suite == "cg13-recovery"
                 self.assertEqual(set(cases), set(plan["DISASTER_STORES"]) if disaster else {plan["RECLAIM_CASE"]})
                 self.assertEqual("managed_recovery_operator" in record, disaster)

@@ -1,7 +1,7 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 780" role="img" aria-labelledby="title desc">
-<title id="title">Fleet: qualify the intended failure domains</title><desc id="desc">Proposed multi-zone topology. Shared object storage, ingress and peers must be qualified for the claimed failure model.</desc>
+<title id="title">Fleet: nodes in separate failure domains</title><desc id="desc">Three nodes in separate failure domains sit behind one ingress, share an object store and reach each other over an authenticated peer network.</desc>
 <defs>
 <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse"><path d="M40 0H0V40" fill="none" stroke="#1e293b" stroke-width=".5"/></pattern>
 <marker id="arrow" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto"><path d="M0 0L10 3.5L0 7Z" fill="#94a3b8"/></marker>
@@ -42,4 +42,4 @@ text { font-family: 'SF Mono', 'Cascadia Code', Menlo, monospace; fill:#e2e8f0; 
 <text class="label" style="font-size:12.00px" x="990.0" y="490" text-anchor="middle">SQLite + follower / node logs</text></g><g ><rect x="400" y="610" width="400" height="90" rx="7" fill="#0f172a"/>
 <rect class="surface" x="400" y="610" width="400" height="90" rx="7" fill="#302446" stroke="#a78bfa" stroke-width="1.5"/>
 <text class="name" style="font-size:16.00px" x="600.0" y="639" text-anchor="middle">Shared object-store authority</text>
-<text class="label" style="font-size:12.00px" x="600.0" y="660" text-anchor="middle">Conditional ownership, LTX and recovery</text></g><text class="title" x="40" y="45">Fleet: qualify the intended failure domains</text><text class="subtitle" x="40" y="77">Proposed topology · independent zones and regions are not certified by the local reports</text><text class="label" x="40" y="747">Authenticated peer network links the nodes. Correlated store/network/disk failures need explicit tests.</text></svg>
+<text class="label" style="font-size:12.00px" x="600.0" y="660" text-anchor="middle">Conditional ownership, LTX and recovery</text></g><text class="title" x="40" y="45">Fleet: nodes in separate failure domains</text><text class="subtitle" x="40" y="77">Nodes share an object store and an authenticated peer network</text><text class="label" x="40" y="747">Peers copy logs to each other. Test any store, network or disk failure that can span domains.</text></svg>

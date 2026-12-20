@@ -1,60 +1,111 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# Cellar Cloudflare sandbox gateway
+# Cloudflare sandbox gateway
 
-This Worker exposes the private control plane used by
-[`cellar_container::cloudflare`](../../crates/cellar-container/cloudflare.md).
-A Durable Object manages each generation's Container, deadline and retirement
-record. It also holds that generation's interactive processes and response
-streams. The bundled Linux image includes Python 3 for the portable file API.
+The Worker that lets Cellar start sandboxes as Cloudflare Containers. Deploy it once,
+then point the [Cloudflare provider](../../crates/cellar-container/cloudflare.md) at
+its URL.
 
-## Routes
+```mermaid
+flowchart LR
+    Host["Cellar host"] -->|"HTTPS and bearer secret"| Worker["Gateway Worker"]
+    Worker --> Object["Durable Object, one per sandbox"]
+    Object --> Container["Linux container"]
+    Object --> Alarm["Alarm that destroys it at its deadline"]
+```
 
-Every route requires the bearer secret, the deployment's `X-Cellar-Profile` and
-the binding's `X-Cellar-Proof`. All paths start with `/v1/sandboxes/{name}`.
+It shows how to keep the gateway's credential out of the sandbox, and how to make sure
+that a lost reply never creates a second container.
 
-| Path | Method | Purpose |
-| --- | --- | --- |
-| (none) | `POST` / `GET` / `DELETE` | Start (from the image or a snapshot), inspect, destroy |
-| `/exec` | `POST` | Bounded command with optional terminal |
-| `/processes` | `POST` | Open an interactive process or terminal |
-| `/processes/{handle}/{action}` | `POST` | `read_stdout`, `read_stderr`, `write`, `close_stdin`, `wait`, `kill`, `resize`, `info`, `release` |
-| `/ports/{port}/{action}` | `POST` | `wait` for a listening socket, or `fetch` (buffered or streamed) |
-| `/responses/{handle}/{action}` | `POST` | `read` the next chunk or `cancel` |
-| `/snapshots` | `POST` | Snapshot the running container's filesystem |
+## Run it locally
 
-Reads and waits are long polls of up to 10 seconds. A reply with no bytes and
-no end of stream asks the client to poll again.
-
-## Deploy
-
-Use a Cloudflare account with Workers and Containers enabled and an active
-Wrangler login. Review `wrangler.jsonc` for the instance type, image and network
-policy. Pick a new profile and endpoint when changing the image or policy, and
-keep the original available while it has active Cellar bindings. Snapshots are
-tied to the image they were taken from, so a new image cannot restore them.
+You need Docker, Node.js and Python 3. The secret stays in `.dev.vars`, which Git
+ignores.
 
 ```sh
 cd examples/cloudflare-sandbox-gateway
-npx wrangler@4.170.0 deploy --dry-run
-npx wrangler@4.170.0 secret put CELLAR_GATEWAY_TOKEN
-npx wrangler@4.170.0 deploy
+echo "CELLAR_GATEWAY_TOKEN=$(openssl rand -hex 32)" > .dev.vars
+npx wrangler@4.170.0 dev
 ```
 
-Use a high-entropy bearer secret and store it in the Cellar host's secret
-configuration. Set the host endpoint to the HTTPS Worker URL with a trailing
-slash and use the same `CELLAR_PROFILE` value. The Worker rejects traffic
-until the secret is installed. Container network access defaults to blocked.
-Cloudflare's bot filtering may refuse clients that announce a scripting
-library's default user agent; the Cellar host's client is accepted.
+## Try it
 
-For local development use Docker and `wrangler dev`. Supply a local-only
-`CELLAR_GATEWAY_TOKEN` in `.dev.vars` and configure the adapter with the
-loopback URL printed by Wrangler. With the same local token in the shell
-environment, run `python3 smoke.py --port 8787` against the development server
-to exercise binary I/O, limits, explicit teardown and alarm expiry.
+In a second terminal, run the smoke test with the same secret:
 
-To qualify a deployed gateway end to end through a Cellar node, run the
-[live provider test](../../crates/cellar-container/cloudflare.md#live-qualification).
+```sh
+cd examples/cloudflare-sandbox-gateway
+env $(cat .dev.vars) python3 smoke.py --port 8787
+# Cloudflare gateway smoke passed against http://localhost:8787
+```
 
-See the [Cloudflare Containers deployment guide](https://developers.cloudflare.com/containers/guides/deploy/).
+It starts a container, sends binary input through a command, writes and reads a file,
+checks that limits are enforced, and waits for the deadline to remove a second
+container.
+
+## Deploy it
+
+This creates billable resources. You need an account with Workers and Containers, and a
+Wrangler login.
+
+1. Review [wrangler.jsonc](wrangler.jsonc): the profile name, the instance type and
+   the internet policy, which blocks access by default. The image comes from the
+   [Dockerfile](Dockerfile).
+2. Deploy, with a long random secret when Wrangler asks for it:
+
+   ```sh
+   cd examples/cloudflare-sandbox-gateway
+   npx wrangler@4.170.0 deploy --dry-run
+   npx wrangler@4.170.0 secret put CELLAR_GATEWAY_TOKEN
+   npx wrangler@4.170.0 deploy
+   ```
+
+3. Give your Cellar host the Worker URL with a trailing slash, the same secret and the
+   same profile. The
+   [provider guide](../../crates/cellar-container/cloudflare.md#configure-it) has the
+   Rust code.
+
+The Worker refuses every request until the secret is installed.
+
+## How it works
+
+- One Durable Object owns each sandbox. It saves the reservation and an alarm before it
+  starts the container, so a restart cannot lose track of one.
+- A sandbox name works once. A second start gets `name_already_reserved`, even after
+  the first sandbox is gone.
+- The alarm destroys the container at its deadline and tries again if that fails.
+- Processes, terminals and streams live in that Durable Object's memory. They end with
+  the container, and idle ones are closed.
+
+## Routes
+
+Paths start with `/v1/sandboxes/<name>`. Every request carries the bearer secret,
+`X-Cellar-Profile`, and `X-Cellar-Proof`, which ties the sandbox to one Cellar binding.
+
+| Path | Method | Purpose |
+| --- | --- | --- |
+| (none) | `POST`, `GET`, `DELETE` | Start, inspect or destroy |
+| `/exec` | `POST` | Run a command and collect its output |
+| `/processes` | `POST` | Open a process or a terminal |
+| `/processes/<handle>/<action>` | `POST` | Read, write, wait, signal, resize or release it |
+| `/ports/<port>/wait`, `/ports/<port>/fetch` | `POST` | Wait for a listener, or send it an HTTP request |
+| `/responses/<handle>/read`, `/cancel` | `POST` | Read a streamed response |
+| `/snapshots` | `POST` | Save the container's filesystem |
+
+Reads and waits are long polls. An empty answer with `"eof": false` means ask again.
+
+| Status | Meaning |
+| --- | --- |
+| 400, 401, 404, 409 | Refused. Nothing ran |
+| 429 `handle_limit` | Too many open processes and streams |
+| 502 `provider_outcome_unknown` | Cloudflare may have done the work. Inspect the sandbox before you repeat anything |
+
+## Change the image or policy
+
+- Deploy a separate Worker with a new `CELLAR_PROFILE`. Keep the old one until every
+  sandbox that uses it is destroyed.
+- A snapshot restores only onto the image that it came from.
+- Redeploy the gateway from the same Cellar revision when you upgrade the host.
+- Give your own scripts a custom `User-Agent`. Cloudflare's bot filter can refuse the
+  default one of a scripting library.
+
+Cloudflare documents [container deployment](https://developers.cloudflare.com/containers/guides/deploy/).

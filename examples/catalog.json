@@ -258,8 +258,7 @@
       "source": "durable-streams/main.rs",
       "route": "/orders/a?amount_cents=1200",
       "status": "runnable",
-      "guide": "durable-streams/README.md",
-      "prerequisites": "Private bucket-backed demo; stream primitive remains under implementation."
+      "guide": "durable-streams/README.md"
     },
     {
       "name": "python",

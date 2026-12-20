@@ -12,7 +12,7 @@ pub fn verify(case: &str) -> Result<()> {
     let output = Command::new("python3")
         .current_dir(root)
         .args([
-            "docs/design/multi-raft/cell-groups/plan.py",
+            "tools/multi-raft/release/plan.py",
             "campaign-case",
             case,
             &record,

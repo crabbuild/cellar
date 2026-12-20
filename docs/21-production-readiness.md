@@ -1,110 +1,102 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# Production readiness and evidence ledger
+# Production readiness
 
-Qualify the exact application, executable, store and infrastructure before
-making production commitments. The repository contains local test and recovery
-evidence; the tables below record its scope and the release gates still needed
-for your deployment.
+Prove these things with your own application, data and infrastructure before your
+customers depend on them.
 
-![Release qualification loop](diagrams/team-delivery.svg)
+[Release checklist](templates/release-checklist.md) · [Incident record](templates/incident-record.md) · [Team delivery](20-team-delivery.md)
 
-## Evidence available at the documented main baseline
+```mermaid
+flowchart LR
+    A["Check what is experimental"] --> B["Prove each area"]
+    B --> C["Break things on purpose"]
+    C --> D["Decide, and write it down"]
+    D -->|Something changed| B
+```
 
-| Evidence | Scope | Limit |
+Cellar's own tests show that the framework works. They do not cover your data, your load,
+your store or your network.
+
+## Check what is experimental
+
+Do not put a critical workload on these without your own tests. Their interfaces can
+change too.
+
+| Feature | Status | More |
 | --- | --- | --- |
-| Checked-in native SDK CI/tests | Contracts, bindings, packaging, domains and lifecycle test surfaces | Presence is not a claim this doc change reran every test |
-| 1,000-cell embedded report | Local embedding and recovered acknowledged writes | Earlier failures and bounded environment retained in report |
-| 10,000-cell reference | All cells written; 34,230 / 23,314 final acknowledged writes; 14 complete stop proofs | Earlier image; one VM/disk/RustFS; small overwrites; between-phase failures |
-| 2026-10-12 zero-cache 1,000-cell report | Exactly 64 tracked records; 9,284 acknowledgements recovered; Preserve proofs | Narrow routing/recovery scenario, not whole-process memory bound |
-| [Large-cell recovery work](design/multi-raft/010-large-cell-recovery-time.md) | Full-size pilots, source-bound smaller trials, recovery phase ledger and strict analyzer | Not a production 10 GB percentile or hard-crash qualification |
-| This documentation set | Guides, source map, interactive diagrams and readiness criteria | No deployment certification or claimed production benchmark |
+| HTTP hosting, cell storage, queues, cron, workflows, files | Implemented | [Designs](design/README.md) |
+| Fleet and bucket durability | Implemented | [Fleet durability](design/fleet-durability.md) |
+| Containers on a local Docker or Podman engine | Implemented | [Containers](design/containers.md) |
+| Protected fleet profile, set with `CELLAR_FLEET_POLICY` | Experimental | [Protected profile](design/fleet-durability.md#protected-profile) |
+| Raft cell groups | Experimental | [Multi-Raft](design/multi-raft/README.md) |
+| Typed RPC | Experimental | [Typed RPC](design/typed-rpc.md) |
+| Outbox, streams and subscriptions | Experimental | [Event delivery](26-event-delivery.md) |
+| Python, JavaScript and Node.js handlers | Experimental | [Language runtimes](design/language-runtimes.md) |
+| Hosted container providers | Experimental | [Providers](../crates/cellar-container/README.md) |
 
-Read [sources.md](sources.md) for direct reports and source/image provenance.
-Evidence from another branch or an earlier image cannot silently qualify the
-current release. In particular, the 10,000-cell image predates route-cache and
-typed-fencing changes and did not test ambiguous acknowledgements.
+Cellar is pre-1.0. A release may change configuration and stored formats without a
+migration, so rehearse every upgrade on a restored copy.
 
-## Release gates to complete
+## Prove the application
 
-| Gate | Required evidence | Accountable owner | Current state |
-| --- | --- | --- | --- |
-| Application correctness | Stable identity, concurrent invariants, receipts, replay-safe effects | Domain team | Application-specific; not supplied |
-| Artifact and dependency quality | Exact SHA/digest, locked CI checks, provenance and package validation | Release | Must run for candidate |
-| Protocol/state compatibility | Mixed versions, workflow replay, schema migration and rollback | API/domain | Application-specific; not supplied |
-| Store and authority contract | Conditional/range/pagination behavior, ambiguous CAS, credentials | Platform | Production backend not qualified here |
-| Capacity envelope | SLO under independent arrivals, hot skew, growth, saturation and soak | Performance | Beyond local reference remains open |
-| Failure resilience | In-flight crash/partition, store outage, disk failure and fencing | Quality/platform | Release-image matrix remains open |
-| Topology resilience | Intended zone/host/store loss model and correlated failure tests | Platform | Independent zones/regions not proven |
-| Security and tenancy | Threat model, public auth, isolation, least privilege and rotation | Security | Application/environment review required |
-| Observability | Business receipts, proof/outcome signals, alerts and export coverage | SRE | Integration required |
-| Recovery / backup | Coherent recovery set, drill reconciliation, measured RPO/RTO | SRE | Production procedure not qualified here |
-| Rollout / shutdown | Handoff, Preserve reload, complete returned reports, new writes | SRE/release | Bounded evidence; candidate drill required |
-| Operational ownership | Named on-call, escalation, runbooks, approvals and incident practice | Engineering lead | Team adoption required |
+| Prove that | How | Guide |
+| --- | --- | --- |
+| A command is safe to repeat | Drop a reply after the commit. Send the same command ID again, and expect the first result | [Retry a command](06-storage-transactions.md#make-a-command-safe-to-retry) |
+| Work that runs twice has one effect | Deliver an alarm, a queue message and a workflow step twice | [Asynchronous work](08-asynchronous-work.md#expect-every-job-twice) |
+| Acknowledged data survives | Kill the node during writes. Find every acknowledged command afterwards | [Recovery](18-recovery-backup.md) |
+| One tenant cannot reach another | Use the wrong tenant's credentials on every entry: HTTP, RPC, WebSocket and messages | [Security](14-security-tenancy.md#authorize-before-you-name-a-cell) |
+| Two versions work together | Run old and new code on one fleet, with data from both | [Compatibility](12-packaging-deployment.md#keep-both-versions-compatible) |
+| A cell stays small enough | Fill your largest cell with a year of data. Measure its cold start | [Keep storage bounded](06-storage-transactions.md#keep-storage-bounded) |
 
-“Open” does not mean the implementation necessarily fails a gate; it means
-this baseline does not provide evidence to claim it has passed for your release.
-For each gate, record pass/fail/open, the evidence link, artifact digest, date,
-reviewer and scope. Assign application-specific thresholds before the run.
+## Prove the platform
 
-## Ten-gigabyte cell-state release gate
+| Prove that | How | Guide |
+| --- | --- | --- |
+| The object store keeps its promises | Run `cellar diagnose` from each network that runs nodes, with the production credentials | [Topology](13-fleet-topology.md#start-the-nodes) |
+| Copies are where you think | Compare `durability.owner` in `/state` with your plan. Then stop a node, and a zone | [Topology](13-fleet-topology.md#know-how-many-copies-protect-a-write) |
+| The load fits with a node missing | Send your expected rate and mix, then remove a node | [Capacity](16-capacity-scaling.md#measure-your-own-workload) |
+| Only peers and operators reach the internal listener | Try it from a client's network, and expect no connection | [Security](14-security-tenancy.md#keep-the-internal-listener-private) |
+| Nodes stop in time | Check that your platform waits longer than `CELLAR_SHUTDOWN_TOTAL_MS` | [Stop a node](17-operations.md#stop-a-node) |
+| Nothing expires your data | Look for lifecycle rules and cleanup jobs on the fleet's prefix | [Backup](18-recovery-backup.md#back-up-a-fleet) |
 
-The 10 GB recovery implementation is not yet qualified for a production RTO
-promise. Complete-local extent restoration and bounded streaming are implemented;
-their passing pilots do not close the remaining implementation and qualification
-work. [Plan 010](design/multi-raft/010-large-cell-recovery-time.md) records the
-source identities, failed attempts, measured intervals and proposed targets.
+## Prove the operation
 
-| Remaining gate | Evidence required before release |
+| Prove that | How | Guide |
+| --- | --- | --- |
+| You can restore | Restore a backup into an empty prefix. Write down the time and the missing data | [Practice it](18-recovery-backup.md#practice-it) |
+| You can roll forward and back | Do both, under load | [Roll a new version](17-operations.md#roll-a-new-version), [roll back](12-packaging-deployment.md#roll-back) |
+| A stop is clean | Read the whole report. Exit code 0 alone is not proof | [Shutdown report](17-operations.md#read-the-shutdown-report) |
+| You notice trouble first | Trigger each alert on purpose | [Signals](15-observability.md#alert-on-these-signals) |
+| Somebody decides | Name who is on call, who can halt a rollout, and who reconciles unknown commands | [Team delivery](20-team-delivery.md) |
+
+## Break things on purpose
+
+Run these on a copy of production, with traffic. Keep a list of every command that you
+send, and of every answer.
+
+| Break this | What you should see |
 | --- | --- |
-| Current-artifact full-size recovery | Repeated peer and real object-store restores of 9,999,998,976 bytes, with correct payloads, new writes, receipts and complete phase ledgers; failed trials remain counted |
-| Crash and authority envelope | Hard process loss and erased-disk recovery at the relevant persistence boundaries, corrupt/missing data, stale grants/owners, lost quorum, disk exhaustion and immutable retries |
-| Activation before full hydration | A distinct installed-root durability proof, persistent remote references and safe GC, verified demand loading and incremental first writes while hydration is paused |
-| Recovery interference and maintenance | Bounded source/replay work and foreground impact under concurrent recoveries, plus verified warm handoff before planned maintenance |
-| Candidate and operations | Green locked checks on the exact artifact, declared hardware/store/workload/cache/concurrency envelope, operator visibility and a rehearsed recovery/rollback procedure |
+| Kill the node that owns a busy cell | A short pause, then another node serves the cell. Every acknowledged command is there |
+| Block one follower's network | Writes continue, with the bucket as proof. `durability.owner.reason` reports it |
+| Block the object store | Nodes stop when they cannot renew their lease. After a restart, every acknowledged command is there |
+| Give one node a wrong credential | Only that node stops |
+| Fill a node's disk | Writes fail, or the node stops. No acknowledged command is missing |
+| Lose the reply to a command | A lookup or a retry with the same ID finds the result |
 
-The proposed complete-restoration target is observed p95 at most 120 seconds.
-The proposed incremental-activation target is at most 30 seconds for the declared
-hot workload; it additionally requires the installed-root and retention work.
-Neither target is a service promise until its reference-profile and failure
-gates pass. Keep full hydration and broad-scan latency separate from activation.
+**Compare the two lists afterwards.** Acknowledged commands must exist. Commands without an
+answer may or may not exist, and your application must be able to tell.
 
-The private writer can now use a retained source without first materializing its
-base. Its 10 GB data-access test fetches two extents (4,972,544 bytes) for three
-counter/receipt transactions and their duplicates. This does not establish a
-durable remote reference or permit native activation: installed-root, GC and
-restart proofs remain open. Native extent writers also refuse unexpected
-whole-image capture fallback and require a rebuild instead.
+## Decide
 
-The verification-only ownership registry adds persistent references, pending
-reservations and exact retry intents. It is not yet connected to native markers,
-generation-addressed object storage or a collector. Metadata ownership tests
-cannot close the partial-hydration or remote-GC release gates.
+Use the [release checklist](templates/release-checklist.md) to record what you tested, with
+the exact executable, and who accepts each open risk.
 
-The ordinary daemon process fixture covers two small counter groups, retained
-disk, an actual killed worker, receipt reconciliation and post-restart writes.
-It does not replace the full-size crash campaign. Enable authenticated
-node-directory refresh when restarted nodes advertise new process generations or
-endpoints, as described in the [Raft host guide](../crates/cellar/durability/raft/README.md).
+Repeat the affected checks when you change the executable, the toolchain, the object store,
+the topology, a durability or shutdown option, or the load that you expect.
 
-Capacity preflights belong to the test setup: an unavailable run is not a timed
-recovery sample, and the fixture's aggregate disk requirement is not the logical
-per-cell quota. Qualify on the intended deployment rather than transferring a
-shared development host's timing to another storage or network profile.
+## Limits
 
-## Proposed adoption milestones
-
-**Builder milestone:** counter runs, one authenticated/idempotent vertical slice
-has tests, and identity/schema/contracts are documented.
-
-**Team staging milestone:** secure fleet, finite limits, dashboards, mixed-version
-rollout, full stop proofs and a recovery drill with reconciled state.
-
-**Production milestone:** all applicable gates above pass on the exact artifact
-and proposed infrastructure, with business-approved SLO/RPO/RTO and loss model.
-Any exception records scope, accountable owner and expiry; it cannot waive
-acknowledged-write integrity or fabricate a durability proof.
-
-Use [the release checklist](templates/release-checklist.md) for the concrete
-go/no-go record. A supported scale statement must name its workload envelope,
-topology, limits and evidence rather than declaring an arbitrary node/cell count.
+- Cellar does not promise a latency, an uptime, an RPO or an RTO. You measure yours.
+- A test on one machine says nothing about the loss of a host, a zone or a region.
+- Cellar runs in one region. Plan for the loss of the region outside Cellar.

@@ -1,380 +1,167 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# Durable execution controller
+# Fenced controller
 
-Purpose: Define independent provider ownership, original-operation receipts and recovery fencing.
+Run containers for cells in a [shared Raft group](../../docs/design/multi-raft/primitives.md),
+behind a controller that rejects every owner that lost the group.
 
-The host API `cellar::sdk::containers::ExecutionController` implements
-`ExecutionFenceAuthority` with an independently owned, durable journal. It is the
-controller core for a trusted host integration. An authenticated transport and a
-provider implementing `ExecutionControllerBackend` are required. The
-`ControllerProvider` adapter connects ordinary named SDK sessions to this core.
-`NativeContainerAdapter` also connects bounded ordinary `Context::container` calls;
-the bounded native execution and private shared Sandbox profiles are described
-in the [Docker backend guide](docker.md). Complete native/Sandbox lifecycle and
-provider-volume recovery remain separate acceptance gates.
+Status: **Experimental** · [Operation matrix](compatibility.md) · [Controller](../cellar/application/container_controller/mod.rs) · [Docker backend](controller/docker/mod.rs) · [Tests](../../tools/multi-raft/README.md)
 
-The opt-in [Docker execution profile](docker.md) adds a physical backend and
-bounded `Container::exec_output` with a read-only idle scaffold, independent
-receipts and joined process fencing. Its qualification remains separate from
-the controlled-peer results below and from full native/Sandbox compatibility.
-
-## Named SDK adapter
-
-Construct `ControllerProvider` from the selected controller, declare its exact
-identity in `RaftClass::provider_binding`, then register it with `Bindings`.
-Use the ordinary `bindings.sessions().get(name)?.execute(...)` entry point.
-Every session remains bound to its original Context. The adapter does not retain
-or borrow grants from a later invocation, even after controller restart.
-
-The adapter advertises Start, Destroy, Reconcile, Running, Monitor, Signal,
-inactivity configuration, buffered ExecOutput and file read/write/stat/list.
-It does not advertise interactive exec, ports or sockets: named sessions have no
-session-call path. The host backend must implement the version-1
-`controller::Request`/`Reply` protocol, validate requests before effects,
-enforce immutable resource IDs and independently fence every operation. A native
-execution driver remains required for actual compute.
-
-## Native SDK attachment
-
-Register `controller::NativeContainerAdapter` with the ordinary Raft class before
-passing it to `Registry::raft_cell`:
-
-```rust,ignore
-let provider = Arc::new(ControllerProvider::new(controller)?);
-let adapter = Arc::new(NativeContainerAdapter::new(
-    provider,
-    Limits { max_body_bytes: 4096 },
-)?);
-let class = RaftClass::new("Worker", 1, schema_digest)?
-    .json_cell_rpc("Run", method_digest)?
-    .container_adapter(adapter)?;
+```mermaid
+sequenceDiagram
+    participant O as Old leader
+    participant N as New leader
+    participant C as Controller
+    participant D as Docker Engine
+    N->>C: Claim 8
+    Note over C: Save the claim
+    C->>D: Close the old leader's sessions
+    C-->>N: Active
+    O->>C: Command under claim 7
+    C-->>O: Refused
+    N->>C: Command under claim 8
+    Note over C: Save the operation
+    C->>D: Run it once
+    C-->>N: Saved result
 ```
 
-The attachment declares its provider journal and includes its identity, body
-limit and native capability in the class schema. Applications call the normal
-`context.container()?.start(...)`, `read_file`, `write_file` and `destroy` APIs.
-The class does not borrow a Fleet activation or fall back to a local engine.
-The provider must still implement actual execution fencing; this attachment
-does not supply a Docker driver.
+"Experimental" means that Cellar ships this as a library. There is no packaged daemon,
+and you must test host loss and recovery in your own environment.
 
-An owned asynchronous entry reconciles original lifecycle debt before business
-construction. Constructors can inspect its running snapshot and retain a
-container handle and activation-bound Storage. Provider operations still need
-the current event Context. Unavailable original receipts refuse construction;
-they never trigger a fresh operation ID or business callback replay. Weak event,
-I/O, invocation and activation references keep snapshots from retaining their
-own events. Running reports the latest admitted observation in that invocation;
-uncertain lifecycle operations invalidate it until reconciliation.
+## When to choose it
 
-Register the controller provider's `FencedMaintenanceBackend` with `Supervision`
-and wrap the application with `supervise` for autonomous reconciliation without
-request traffic. The attachment's entry reconciliation runs when an invocation
-arrives; framework maintenance remains independent of business construction.
+| Your cells | Use |
+| --- | --- |
+| Each cell has one owner node (the default) | The [local engine](docker.md) |
+| Cells share a Raft group, through `RaftClass` | This controller |
 
-Fresh Start, bounded file read/write, Destroy and repeated Start have scoped
-native/RustFS coverage. The complete gate remains failed by completion and
-autonomous S3 cleanup deadlines; see the source-pinned
-[qualification checkpoint](../../docs/design/multi-raft/cell-groups/progress.md#cg-17-native-replacement-deadline-custody-and-original-create-sealing).
-The typed mappings for stat/list, signal, monitor and inactivity configuration
-still need owning behavior qualification. Interactive `Container::exec` runs as
-a provider-owned session, and `Port::wait_ready` and `Port::fetch` through a port
-relay, where the provider declares sessions, today only the Docker profile. Port
-connections, WebSockets and egress interception remain unfinished and refuse
-before any effect; the
-[container session design](../../docs/design/multi-raft/cell-groups/container-sessions.md)
-defines their provider-owned contract and the session calls below. Shared Sandbox dispatch and autonomous cleanup use
-an explicit bounded execution class; their current-source results and limits
-remain in CG-17, without credit for full-family compatibility.
-Container file bytes retain the provider's storage contract; quorum metadata
-does not replicate those bytes or establish provider-volume recovery.
+A shared group can change leaders while the container keeps running. The controller runs
+outside the group and decides which leader may use the container.
 
-For existing bindings, pre-construction reconciliation can commit an input proof
-before application code. Later business changes require another proof before
-external work. An unbound or confirmed-retired generation needs no entry-only
-checkpoint; fresh Start combines its business writes, intent and execution claim
-before dispatch and retains a separate result proof.
+## Set it up
 
-Repeated Start replaces a confirmed resource under the same lifecycle guard.
-Input validation, retention and generation bounds precede deletion. The old
-intent is proven before Delete. Its known result permits private retirement and
-preparation of the next intent/claim; the mandatory original Quorum/S3 gate then
-precedes Create. This matches explicit Destroy followed by Start in one callback
-and avoids an intermediate retirement checkpoint. Unknown Delete returns before
-reserving another generation. Both phases retain the same invocation and exact
-expiry, captured once rather than recomputed on later dispatch.
+1. Create the controller once, on a trusted host that has the Docker socket:
 
-A timeout can leave the old resource absent without its replacement. A failed S3
-gate can also leave an unsubmitted next generation committed only to quorum.
-Recovery seals that original Create ID against late submission, confirms its
-no-effect outcome and retires it before business entry. It never replays the
-multi-phase callback. Only an explicit new Start advances again. Receipt lookup,
-sealing and reconciliation share one admitted I/O boundary; each controller call
-still validates the same claim. Already submitted operations retain their exact
-original identities and expiry. These rules do not establish volume durability.
+   ```rust
+   use cellar::{
+       asyncrt::ExecutionDomain,
+       sdk::containers::{
+           ExecutionController, ExecutionControllerBackend as _, ExecutionControllerLimits,
+           ExecutionControllerOptions,
+       },
+   };
+   use cellar_container::controller::docker::{DockerBackend, DockerHistoryFence, DockerOptions};
+   use std::sync::Arc;
 
-## Authenticated controller endpoint
+   async fn create(
+       domain: Arc<ExecutionDomain>,
+       docker: DockerOptions,
+       fence: Arc<dyn DockerHistoryFence>,
+       recovery_secret: [u8; 32],
+   ) -> anyhow::Result<Arc<ExecutionController>> {
+       let backend = DockerBackend::create(domain.clone(), docker, fence).await?;
+       let options = ExecutionControllerOptions {
+           directory: "/srv/cellar-controller".into(),
+           controller_id: [0; 16], // `create` generates the ID.
+           backend: backend.identity(),
+           limits: ExecutionControllerLimits::default(),
+       };
+       ExecutionController::create(domain, options, backend, recovery_secret).await
+   }
+   ```
 
-`controller::remote::{ControllerServer, RemoteController}` carries the same
-ordinary protocol over TLS 1.3 with mandatory client certificates. Use
-`ControllerProvider::from_endpoint` to select it. The client verifies the CA,
-server name and exact server certificate pin. The server verifies the client CA
-and authorizes each exact leaf certificate for a cluster and namespace on its
-binding. Configure keys and trust roots explicitly; claims are metadata and do
-not authenticate their sender. Only trusted Cellar hosts may hold these keys.
+2. Save `controller.options()` outside that directory. After a restart, pass it to
+   `DockerBackend::open` and `ExecutionController::open`.
+3. Register the class. Cell code then calls `context.container()` as usual:
 
-Each request pins the complete independently durable controller identity and
-limits before dispatch. One connection carries one request, with no early data,
-redirects, connection reuse or automatic retries. Frame sizes, connections and
-handshake/request time are bounded. The transport budget never extends the
-original effect deadline. Lost replies remain typed uncertainty; receipt lookup
-retains the original claim, operation ID, digest and expiry. Ordinary hosts have
-no remote recovery-history or shutdown method. Recovery administration and its
-infrastructure fencing authority remain separately owned.
+   ```rust,ignore
+   let provider = Arc::new(ControllerProvider::new(controller)?);
+   let limits = Limits { max_body_bytes: 4096 };
+   let adapter = Arc::new(NativeContainerAdapter::new(provider, limits)?);
+   let class = RaftClass::new("Worker", 1, schema_digest)?
+       .json_cell_rpc("Run", method_digest)?
+       .container_adapter(adapter)?;
+   ```
 
-Both client and listener reserve a slot from Read/Inspect observations for
-lifecycle control. The listener bounds combined observations across all trusted
-hosts before entering the controller. Local capacity exhaustion refuses before
-network entry; listener observation exhaustion returns typed Busy. Handshakes
-and all other requests retain their connection and time bounds. Backend mutation
-debt still requires explicit reconciliation; spare transport capacity does not
-authorize new execution.
+4. Pass the same provider to `Supervision::register_fenced` for
+   [scheduled cleanup](supervision.md).
 
-The listener and client run in supplied execution domains. Listener shutdown
-stops admission, cancels and joins connections, and leaves the controller journal
-owned by its caller. Reopen the exact controller store after listener/process
-restart; never create a fresh store to clear uncertain work. TLS authentication
-does not supply native provider fencing, volume recovery or quorum proof. The
-SDK retains its original source-admission and result-publication checks.
+> Never create a new store to clear an error. The old store is the only record of what
+> may still be running.
 
-The library supplies authenticated client/server building blocks. A packaged
-daemon and native compute backend remain required. Deployment credential rotation
-and recovery ownership must preserve the configured identity and trust scope.
+## Docker options
 
-## Source admission and recovery
+| Option | Meaning |
+| --- | --- |
+| `directory`, `socket` | Absolute paths of the backend's journal and the Docker socket |
+| `binding`, `owner` | The slot name, and a unique ID of 32 hex digits |
+| `image` | The `sha256:` ID of an image that is already on the engine. Cellar never pulls it. |
+| `memory_bytes`, `nano_cpus`, `pids` | Limits for each container |
+| `max_resources`, `max_operations`, `max_inflight`, `max_sessions` | Admission limits. A full controller refuses new work. |
+| `max_body_bytes`, `max_operation_ms` | Up to 64 KiB and 60 seconds for each call |
+| `outbound` | Optional HTTP and HTTPS [interception](streams.md#intercept-outbound-http) |
+| `custody` | Optional [volume checkpoints](#checkpoint-a-workspace) |
 
-Bounded data/control operations acquire binding admission before the SDK's
-ordinary output proof, then pass that same guard into the execution grant.
-Busy shared-group maintenance declines before publishing a competing checkpoint.
-Running/Monitor observations retain their concurrent lifecycle behavior. The
-adapter never reacquires an already held guard or borrows a newer invocation.
+## How it differs from the local engine
 
-The session's synchronous preparation phase stages only private source metadata.
-For controller calls it reserves the binding intent and exact execution claim
-before the ordinary gate, so that gate proves them together with business writes
-and the unfinished command. Provider work is held as a deferred call factory;
-even its future is constructed only after the gate succeeds. Existing providers
-use the default factory and retain their admission order. `fence_execution`
-rechecks and activates the reserved claim afterward. Changed state requires
-another proof; an unproven `prepare_execution_claim` result supplies no execution
-permission. Named SDK creation/data/deletion therefore use one combined
-input proof and one result proof, with the original Quorum/S3 minimum and deadline.
+- The container idles, and your commands run with `exec`. There is no custom entrypoint
+  and no inactivity timeout.
+- It has no network, apart from the routes that you intercept.
+- Its root filesystem is read-only. Write to `/workspace`, a volume on that engine.
+- A new leader closes the old leader's streams, and processes keep running. Replacing
+  the container or reopening the controller stops them.
 
-Fenced maintenance can select the pure `MaintenancePreparation::DeleteIntent`
-decision for a known running resource selected for deletion. The framework
-validates that choice before mutation and stages only Deleted/Pending; it never
-accepts an arbitrary checkpoint or confirmed result. Its task reservation, desired
-intent and fence then share the input proof. Controller backends distinguish that
-desired intent from actual submission through their independent operation ledger.
-Other backends retain the default unchanged preparation and delete policy.
+## When something fails
 
-Start proves its intent and execution claim together before provider dispatch;
-confirmation shares the final output proof. Controller I/O parks the writer and
-can reuse only the exact invocation's unchanged unfinished-receipt proof.
-Automatic operation ordinals are invocation-wide, so separate sessions cannot
-reuse an operation identity accidentally. Original source deadlines remain in
-force. Observations release lifecycle admission, and the controller reserves
-control capacity so a held observation cannot prevent revocation. A completing
-observation reloads current controller state before storing its result.
+| Situation | Result |
+| --- | --- |
+| An old leader calls | Refused, before Docker sees anything |
+| A reply is lost | The saved result is returned for the same operation. Nothing runs twice. |
+| An outcome stays unknown | Changes to that container are refused until reconciliation settles it |
+| The store is missing or damaged, or the Docker daemon changed | The controller refuses to open |
+| Limits are reached | New work is refused. Cellar never deletes old receipts to make room. |
 
-Lifecycle recovery finds both unresolved and completed original create/delete
-receipts across incarnations. If an original create has no controller entry,
-recovery atomically seals that original ID before retiring its source intent;
-an absence check alone cannot fence a queued create. Reconciliation never
-replays an uncertain mutation. The same adapter implements fenced background
-maintenance, including cleanup when the business constructor is unavailable.
+`OperationRefused` proves that nothing happened. Treat any other error as unknown.
 
-Shared retirement keeps its bounded maintenance task until the exact retired
-checkpoint has passed its Quorum/S3 proof and the independent controller has
-acknowledged the retirement fence. A successful metadata proof alone cannot
-remove that work. A new framework invocation fences prior execution and confirms
-the retained checkpoint
-without provider I/O or business construction. Its private task removal shares
-the ordinary result proof. Retired grants refuse new operation allocation and
-dispatch. Revision and generation checks prevent an old confirmation from
-clearing a replacement generation; the original unfinished business receipt
-remains uncertain.
+## Put it on another host
 
-The controller can persist a retired checkpoint as a confirmation fence while
-ordinary execution still refuses it. Unknown mutators must be reconciled before
-that fence can activate. A retired generation cannot be reopened by a larger
-sequence; a fresh generation remains an explicit operation.
+`controller::remote` carries the same protocol over TLS 1.3 with client certificates.
 
-The task retains its source durability minimum, including an explicit S3 request
-in a Quorum-default namespace. Discovery carries that minimum into the new
-framework command. Task claim checks the admitted minimum again: an earlier
-unclaimed wake can survive a producer update, but stale Quorum admission cannot
-reserve its strengthened S3 obligation. The version-1 internal task schema includes this field;
-incompatible old layouts refuse instead of receiving a compatibility reader.
+| Side | Call |
+| --- | --- |
+| Controller host | `ControllerServer::bind(domain, controller, options, tls)` |
+| Cellar node | `RemoteController::new(domain, options, identity, limits, tls)`, then `ControllerProvider::from_endpoint` |
 
-Live maintenance, Reconcile and Destroy also look up every original pending
-mutation, including exec and writes, before further provider mutations. They do
-not require a controller restart and never execute the original call again.
-Each lookup uses the current invocation's fence and retains the operation's
-original history, generation, ID, payload digest and deadline. An unavailable
-or unknown receipt still refuses progress; a later maintenance attempt continues
-from durable outcomes already found. Read/Inspect observations are excluded so
-a held read cannot block lifecycle control. Recovery does not publish the old
-call's result as the result of a newer application command.
+- Each `Permission` lets one client certificate use one cluster and namespace.
+- The client pins the server's certificate and the controller's identity.
+- A broken connection means an unknown outcome. The client never retries on its own.
 
-An inspection batches controller pending-receipt lookup, original reconciliation
-and Running observation inside one admitted I/O closure. Each controller call
-still checks the same immutable execution claim. The closure parks the writer
-and rechecks the original invocation before publication; it cannot use SQLite.
-Physical create/delete/data requests retain their separate required proofs.
+## Protect the data
 
-Contended lifecycle admission can reuse only the exact invocation's unchanged
-unfinished-receipt proof. Dirty work still checkpoints before parking, and the
-original authority is checked after the wait. Entry/read authority cannot make
-a new writer resumable. Shared maintenance proves its task claim with the
-execution fence before I/O and task settlement with the final native-work result.
-Cancellation before that first proof leaves the previous committed obligation
-available; after it, the reserved next attempt remains durable.
+- Keep both stores on disks that Raft voters do not use.
+- Raft does not replicate `/workspace`. If the engine is lost, so is the volume, unless
+  you checkpointed it.
+- After a disaster, `recover_history` moves cells to a restored group. Your
+  `DockerHistoryFence` must first prove that the old hosts can never act again. There is
+  no default.
 
-The [current qualification](../../docs/design/multi-raft/cell-groups/progress.md#current-integration-checkpoint)
-records missing-Delete regressions and original uncertain-operation recovery with
-native RF3 and real RustFS. Focused passes do not establish full native
-Container/Sandbox, independent backend faults or CG-17 compatibility; complete
-release gates remain open.
+### Checkpoint a workspace
 
-After proving a delete intent and its claim, one admitted closure reconciles old
-mutation debt, looks up the original deletion and submits only when permitted.
-A completed deletion is never repeated. An unknown receipt blocks submission;
-a new attempt requires authoritative no-effect proof. Lookup absence uses the
-original stable deletion ID, so a late copy cannot become a second operation.
+Run `controller::volume::CustodyServer` as a separate process, and set `custody`. While
+the controller is offline, Docker then refuses to attach these volumes.
 
-A deletion intent can become durable before the controller reserves its first
-Delete. Maintenance and public Reconcile drive that intent through the same
-fenced deletion protocol as Destroy. `Deleted/Pending` does not prove submission,
-and an absent controller receipt does not count as completed maintenance. The
-stable ID closes the late-request race; unresolved earlier mutations still block
-submission, and a completed Delete is observed without executing it again.
+| `DockerBackend` method | Use |
+| --- | --- |
+| `checkpoint_volume` | Stop the cell's processes and save the volume to object storage |
+| `release_volume`, `abandon_volume_checkpoint` | Let work continue after a saved or failed checkpoint |
+| `restore_volume` | Install a checkpoint for a cell that has not started a container |
+| `activate_restored_volume`, `abandon_volume_restore` | Allow the first start, or discard the restore |
 
-Supervision captures its fencing authority when registered. If an embedding
-reopens an in-process controller independently, rebuild that registration or use
-a host-owned endpoint forwarder for both sessions and fencing. Replacing only
-foreground sessions leaves maintenance using the closed handle. A forwarder
-must preserve the pinned controller identity and pass the original claim through;
-it must never substitute a newer invocation's grant.
+Retry with the same operation ID until the status is final. A checkpoint is not tied to
+the cell's own recovery point, so files and SQLite can come from different moments.
 
-## Storage ownership
+## Sandboxes in shared groups
 
-Create with a new absolute directory and a zero controller ID. Creation generates
-a fresh ID and refuses an existing directory. Save the returned `options()` in
-independent operator configuration and use `open` with those exact options after
-restart. Keep the directory and recovery credential outside voter disks.
-
-The authority's configuration digest covers the generated ID, backend identity
-and all admission limits. Declare that digest in the Raft class's provider binding.
-A new empty controller gets another identity; it cannot accept the old namespace's
-claims. Opening missing, corrupt or incompatible state refuses admission. An
-exclusive directory lock prevents overlapping owners. Atomic file publication,
-file/directory sync, checksums and a registered cell inventory preserve high-water
-marks; a registered missing cell file cannot become a fresh cell.
-
-Limits bound cells, incarnations, receipts, payloads, results and admitted work.
-Before provider entry, reserve capacity for every pending operation's largest
-result. Capacity refusal never silently prunes receipts or permanently revoked
-histories. A separate safe reclamation protocol is required before those records
-can be removed.
-
-## Request and response ownership
-
-Obtain a grant through `BindingLifecycleGuard::fence_execution` with the exact
-executing Context. Use `grant.operation(context, ordinal, kind, payload)` to bind
-the operation to the original Raft command identity and deadline. An ordinal
-identifies one operation within that command. Complete `grant.before_effect`
-before submitting the claim, operation and exact payload to the controller.
-Recheck invocation authority before publishing the result to the application.
-
-Claims have a versioned metadata codec for authenticated host/controller messages.
-Deserialization validates logical history, binding, checkpoint and resource key;
-it supplies neither a quorum proof nor caller authentication. The embedding
-service must authenticate and authorize callers and bound messages before decoding.
-Never expose the backend through a second, unfenced endpoint.
-
-For a higher ownership sequence the controller first persists its high-water
-mark, then requires backend revocation of old execution, pending submissions and
-open handles. Only a durable activation completion admits business operations.
-An interrupted transition rejects old and new submission until the same
-transition is reconciled. Startup completes pending revocations before admission.
-
-The first operation ID, kind, payload digest and deadline remain immutable.
-Submission is recorded before backend entry, and the outcome is durable before
-acknowledgement. A lost reply, timeout or cancellation leaves the original
-operation unresolved. Reusing its ID never re-executes it; a changed payload or
-generation conflicts. A later request cannot extend its original execution
-deadline. Successful receipt lookup may return an already retained outcome.
-For a live request, that deadline also bounds waiting for admission and durable
-file publication. Already started filesystem work retains admission until it
-settles, even when the caller times out. An already expired request can only read
-a receipt or persist a no-submission tombstone within the configured metadata
-budget; it cannot enter provider execution.
-
-`session` carries one receipt-free call on a provider session that a completed
-`Execute` receipt of the same active claim opened, before that operation's
-original deadline. It journals nothing and never replays the opening; backends
-without session custody refuse it.
-
-`leased_session` also requires a completed `Execute` receipt. The original
-claim identifies that receipt and its binding generation. Each call presents
-the provider-issued lease token. Term changes within that generation preserve
-the relay. Revocation of the binding or history closes it. Calls carry the
-original stream offset or sequence and do not create another operation receipt.
-
-`pending` and `reconcile` observe the original operation under the current claim.
-A new generation or incarnation can reconcile older work explicitly, while the
-result remains associated with its original history and generation. Old pending
-mutations and their receipt reservations survive permanent revocation. Reusing
-an old operation ID, or another Create ID for its original binding request,
-cannot bypass that obligation. Reconciliation never replays a create,
-command or write. Unknown mutations block new mutations. An authoritative
-`Refused` outcome proves that the original operation cannot execute in the future;
-a missing response or missing receipt does not prove refusal. Read/Inspect kinds
-must be enforced as observations by the backend.
-
-The Docker backend journals an outbound `Configure` reservation before it can
-reach its helper. A synced transition clears that reservation marker at helper
-entry. Reopening the original journal under its exclusive lock seals an
-operation with the marker still present as `Refused`. An unresolved operation
-past that transition retains its uncertain outcome and blocks admission. The
-internal Docker journal format requires the new entry marker on each operation.
-
-## Disaster recovery and shutdown
-
-`recover_history` authorizes one exact old-to-new incarnation transition with an
-independent recovery credential. It durably revokes the old history before
-calling `revoke_history`. That backend method must permanently fence the old
-Cellar hosts as well as external provider execution using the infrastructure
-fencing authority. The credential authorizes the request; it is not a fencing
-proof. There is no permissive default implementation.
-
-Both histories refuse submission while that transition is pending. Restart
-repeats the same revocation idempotently. After completion, the old history remains
-revoked even if it presents a larger sequence. Only then can the new history
-activate restored binding state. Provider volumes and their recovery cuts retain
-their separate durability contracts.
-
-Call `shutdown` to stop admission, join admitted calls and already started file
-publication, and release the journal lock. Then shut down the controller's
-execution domain. Backend fencing must survive its own restart or refuse service
-until independently restored.
-Opening the controller reasserts every current provider fence before admission,
-including activations that were already durable before restart.
-
-The owning integration target is
-[`native_execution_controller.rs`](../cellar/tests/native_execution_controller.rs).
-It exercises the persistence protocol with trusted metadata and a controlled
-provider. Actual Raft admission, authenticated transport, independent controller
-and provider process faults, real provider fencing and volume recovery still need
-their end-to-end qualification. These tests do not close CG-17.
+Call `sandbox_catalog()` on the parent class. Register a second class with the adapter
+and `sandbox_execution()`. [Named sandboxes](allocations.md) then work as usual, except
+that `request_erasure` is refused.

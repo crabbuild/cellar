@@ -1,7 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! Shared-group container ports reached through the provider's fenced relay;
-//! see `docs/design/multi-raft/cell-groups/container-sessions.md#ports`.
+//! see `docs/design/multi-raft/primitives.md`.
 use super::backend::{ContainerReply, ContainerRequest, Handle};
 use crate::application::{consensus::CommandFailure, http, Context, HandlerFuture};
 use crate::application::{websocket, websocket_shared};

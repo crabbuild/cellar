@@ -1,94 +1,129 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# SDK API map
+# API map
 
-Find SDK entry points by task, then follow the implementation links for their
-signatures and behavior. Application imports use `cellar::sdk`. Rows for
-hosting Raft cells, operating a fleet and owning Fleet durability name their
-`cellar::raft::hosting`, `cellar::fleet::management`, `cellar::ltx_replication`
-and `cellar::node_log` paths. For generated Rust documentation, run the command
-below from the repository root.
+Find the type for a task, then follow the link to its source. Applications import from
+`cellar::sdk` unless a row names another path.
 
-![API responsibilities](diagrams/architecture.svg)
-
-| Task | Public surface | Implementation |
-| --- | --- | --- |
-| Define handlers | `Application`, `Cell`, `Registry`, `Context`, `Invocation`, `Output`, `HandlerFuture` | [contracts](../crates/cellar/application/mod.rs) |
-| Identify/call cells | `cells::Namespace`, `Id`, `Stub`; `Context::namespace`, `exported_namespace`; stub `fetch`, `rpc`, `call`, signal variants | [cells](../crates/cellar/application/cells.rs) |
-| Current cell state | `Storage`, `ListOptions`; JSON/clone get/put/list, SQL, cursors, `sync`, alarms | [storage](../crates/cellar/application/storage/mod.rs) |
-| Current cell files | `Context::fs`, `Storage::fs` / `tx.fs`; `filesystem::{Filesystem, File, Directory, OpenOptions}`; POSIX-compatible bounded operations and proof barriers | [filesystem guide](../crates/cellar/application/filesystem/README.md), [facade](../crates/cellar/application/filesystem/mod.rs) |
-| Current cell KV and SQL | `Registry::cell_storage`, `RaftClass::cell_storage`, `Context::cell_kv`, `Context::cell_sql`, `tx.kv()`, `tx.sql()` | [storage guide](06-storage-transactions.md#opt-in-cell-storage-handles), [facade](../crates/cellar/application/cell_storage.rs) |
-| Current cell workflows | `Context::cell_workflows`, `Storage::cell_workflows`, `tx.workflow()`; revision-checked checkpoints and deadline reads | [workflow guide](08-asynchronous-work.md#run-a-workflow-inside-a-business-cell), [facade](../crates/cellar/application/cell_workflow.rs) |
-| Current cell event log | `Registry::event_log`, `RaftClass::event_log`, `Context::event_log`, `Storage::event_log`; append and bounded cursor reads | [storage guide](06-storage-transactions.md#per-cell-event-log), [facade](../crates/cellar/application/event_log.rs) |
-| Atomic cell operations | `tx`, `transaction`, `transaction_sync`, `TransactionStorage`, `rollback`; activation/domain admission at access and commit | [transactions](../crates/cellar/application/storage/transaction.rs) |
-| Outbox publication | `Context::stream::<E>`, `event_stream::Event`, `Stream<E>`, `tx.emit`; `Storage::outbox` | [event delivery guide](26-event-delivery.md), [handles](../crates/cellar/application/event_stream/mod.rs) |
-| Durable history | `event_stream::Stream::read`, `ReadOptions`, `Cursor`, `Page`, `Record` | [stream client](../crates/cellar/application/event_stream/client.rs) |
-| Resumable consumption | `Stream::subscription`, `Subscription::next`/`next_with_id`, `BatchOptions`, `Batch::ack`/`retry`/`extend_until`, `Receipt` | [subscriptions](../crates/cellar/application/event_stream/subscription.rs) |
-| Local effect deduplication | `tx.inbox(...).accept(record)`, `Storage::sync` before remote acknowledgment | [storage guide](06-storage-transactions.md) |
-| Event outcomes | `event_stream::DeliveryError`, `ErrorCode`, `ErrorCode::as_str` | [typed errors](../crates/cellar/application/event_stream/error.rs) |
-| SQL binding | `sql::Database`, prepared statements, sessions, batch, migrate, migrations, dump | [SQL](../crates/cellar/application/sql/mod.rs) |
-| Read-only SQL binding | `Database::prepare_read_only`, `ReadOnlyStatement`, `ReadResultSet`, `ReadMeta` | [read API](../crates/cellar/application/sql/read_only.rs), [read and proof contract](06-storage-transactions.md) |
-| KV binding | `kv::Namespace`; reads/metadata, put text/bytes/stream, delete/list | [KV](../crates/cellar/application/kv/mod.rs) |
-| Queue | `queue::Producer`, `SendOptions`, `Body`, `Event`, `Message`; send/batch, ack/retry | [Queue](../crates/cellar/application/queue/mod.rs) |
-| Workflow | `workflow::Workflow`, `Instance`, `Event`, `Step`; `run`/`run_with`, `WaitOptions`, options/status types | [Workflow](../crates/cellar/application/workflow/mod.rs) |
-| Workflow batches and defaults | `BatchCreateOptions`, `BatchCreateResult`, `BatchCreateError`, `BindingSettings`, `CronSchedule` | [batches](../crates/cellar/application/workflow/batch.rs), [configuration](../crates/cellar/application/workflow/configuration.rs) |
-| Workflow compensation | `run_with_rollback`, `RollbackOptions`, `RollbackContext`, `TerminateOptions` | [rollback](../crates/cellar/application/workflow/rollback.rs) |
-| Workflow byte outputs | `run_stream`, `run_stream_with`, `run_stream_with_rollback`, `StreamOutput`, `StepSelector`, `Instance::step_stream` | [streams](../crates/cellar/application/workflow/stream.rs) |
-| Workflow observations | `Instance::subscribe`, `SubscribeOptions`, `Subscription`, `InstanceEvent`, `InstanceEventType` | [history](../crates/cellar/application/workflow/history.rs) |
-| Cron | `cron::Scheduled`, `no_retry` | [cron](../crates/cellar/application/cron/mod.rs) |
-| Services / egress | `service::Fetcher`, `Context::service`, outbound `fetch`, structured RPC and signals | [services](../crates/cellar/application/service/mod.rs) |
-| HTTP values | `http::Response`, URL and outbound request/body helpers | [HTTP](../crates/cellar/application/http/mod.rs) |
-| Host HTTP configuration | `HttpPolicy`, `HttpClientFactory`; `NodeConfig::http`, `NodeServices::http_client`, `HostServices::configure_http` | [HTTP policy](../crates/cellar/transport/http/policy.rs), [host services](../crates/cellar/execution/services.rs) |
-| Host wall clock | `WallClock`, `ExecutionDomain::with_wall_clock`; `NodeServices::wall_clock`, `ExternalNodeServices::wall_clock` | [Execution domain](../crates/cellar/execution/domain.rs), [Node](../crates/cellar/node/embedded.rs) |
-| Blob objects | `blob::Bucket`, `ObjectBody`, ranges, conditionals, multipart, metadata/checksums | [Blob](../crates/cellar/application/blob/mod.rs) |
-| Host asset storage | `AssetCache`, `AssetCacheOptions`, `AssetResolver`, `FileSystem`; explicit cache passed to `DeploymentGraph::load` | [asset cache](../crates/cellar/runtime/assets/cache.rs), [filesystem](../crates/cellar-ltx/src/host.rs) |
-| Assets / cache / rewrite | `assets`, `cache`, `html_rewriter` modules | [assets](../crates/cellar/application/assets/mod.rs), [cache](../crates/cellar/application/cache.rs), [rewriter](../crates/cellar/application/html_rewriter/mod.rs) |
-| Byte streams | `streams` module and owned byte stream values | [byte streams](../crates/cellar/application/streams.rs) |
-| WebSockets | `websocket::WebSocketPair`, `WebSocket`, upgrade, hibernation, tags/attachments | [WebSocket](../crates/cellar/application/websocket.rs) |
-| TCP/TLS | `sockets::SocketAddress`, `SocketOptions`, `Socket`, reader/writer | [sockets](../crates/cellar/application/sockets/mod.rs) |
-| Containers | `containers::Container`, `Port`, `Exec`; lifecycle, files and forwarding | [containers](../crates/cellar/application/containers/mod.rs) |
-| Provider binding journal | `containers::BindingJournal`, `BindingRecord`, `BindingCheckpoint`; host-only durable resource intent | [journal contract](../crates/cellar-container/bindings.md) |
-| Facets | `facets::Class`, `Facets`, `Facet`, `Startup`; create/get/upgrade/abort/delete | [facets](../crates/cellar/application/facets.rs) |
-| Compiled workers | `loader::WorkerCode`, `Loader`, `Worker`, `Entrypoint` | [loader](../crates/cellar/application/loader/mod.rs) |
-| Structured values | `encode_rpc`, `decode_rpc`, `decode_rpc_result`; `clone`, `rpc`, `primitives` | [contracts](../crates/cellar/application/mod.rs), [native primitives](../crates/cellar-native/lib.rs) |
-| Start embedded host | `Node`, `NodeConfig`, `NodeServices`, `NodeFleet`, `DeploymentGraph`, `CompiledApplications` | [Node](../crates/cellar/node/embedded.rs), [SDK facade](../crates/cellar/sdk.rs) |
-| Supervise / stop | `NodeOutcome`, `ShutdownMode`, `ShutdownPolicy`, `ShutdownReport`, `FenceReason` | [lifecycle](../crates/cellar/node/lifecycle.rs) |
-| Host Raft cells | `cellar::raft::hosting::NodeRaft` starts an embedded `Node`'s Raft cell host and submits its fleet stop requests; `HostRaft` installs one in a compiled `Host`; `RaftCellsOperator` runs managed startup, recovery, origin grants, peer inspection, topology, partition and reclamation controls on the running host | [hosting contracts](../crates/cellar/durability/raft/hosting.rs), [operator](../crates/cellar/application/consensus/group_client/mod.rs) |
-| Shared Raft invocation outcomes | `consensus::CommandFailure::Interrupted { command, checkpoints }` reports committed root checkpoints and a final transaction that cannot commit. A resend or receipt lookup reports it after proving the settled row at the required durability. | [unfinished invocation contract](design/multi-raft/cell-groups/unfinished-invocations.md#contract) |
-| Managed Raft placement | `cellar::fleet::management::RaftFleetControl`, `RaftFleetConnection`, `RaftFleetBegin`, `RaftFleetCancel`; `cellar::raft::hosting::FleetTopologyPolicy`; status, progress, wait and typed failures | [management adapter](../crates/cellar/fleet/management/raft/mod.rs), [operator contract](design/multi-raft/fleet-operations/operator-workflows.md#delivered-keep-set-workflow) |
-| Bound topology collection | `cellar::raft::hosting::FleetTopologyCollectionOptions`, `FleetCatalog::start_topology_service_with_collection` | [owned controller](../crates/cellar/durability/raft/fleet_catalog/resources/execution/service/mod.rs) |
-| Repair an isolated node | `cellar::raft::hosting::FleetIsolatedRepairEvidence`, `FleetIsolatedRepairInputs`, `FleetIsolatedRepairServiceStatus`, `FleetCatalog::start_isolated_repair_service` | [repair contract](../crates/cellar/durability/raft/fleet_catalog/README.md#owned-repair-after-trusted-node-isolation) |
-| Runtime / loader limits | `RuntimePolicy`, `LoaderPolicy`, `ActorOptions`, `ActorPolicy` | [runtime](../crates/cellar/runtime/policy.rs), [loader](../crates/cellar/runtime/workers/loader_policy.rs), [actor](../crates/cellar/actor/mod.rs) |
-| Replication / logs | `ReplicaStorage`, `ReplicationOptions`, `LogOptions`, `LogTransport`, `SignedPeerTransport`; `cellar::ltx_replication::Replication`, `cellar::node_log::DurabilityOwner` | [replication](../crates/cellar/durability/replication/options.rs), [logs](../crates/cellar/durability/log/mod.rs) |
-| Host observations | `HostMetricsSample`, `MetricsSampler`, `ApplicationWorkSnapshot` | [services](../crates/cellar/execution/services.rs) |
-| Process runner / packaging | `Host`, `Project`, `ApplicationConfig`, `AssetProject`, `ContainerProject` | [native host](../crates/cellar/node/native.rs), [package](../crates/cellar/cli/native_deploy/mod.rs) |
-
-Build the crate's Rust documentation under the
-[repository build rules](../AGENTS.md#build-and-validation):
+Generate the complete Rust reference for your checkout:
 
 ```sh
-cargo doc -p cellar-main --no-deps --locked
+cargo doc -p cellar-main --no-deps --locked --open
 ```
 
-Consult source and existing integration tests before adopting an unfamiliar
-binding. API availability does not imply a global transaction, exactly-once
-external effect, tenant sandbox or automatic production resource envelope.
+## Handle events and call cells
 
-In Quorum mode, keep the command ID and input after an ambiguous cell command
-failure. A resend waits for the required durability before it can return
-`CommandFailure::Interrupted { command, checkpoints }`. The checkpoint
-transactions remain committed and the invocation has ended. A receipt lookup
-can expose the same outcome through `CellReceiptResponse::interruption()`,
-along with its selected version and achieved durability. See the
-[invocation recovery contract](design/multi-raft/cell-groups/unfinished-invocations.md#contract).
+Guides: [handlers and lifetimes](05-sdk-and-lifetimes.md),
+[routing and RPC](07-routing-rpc.md).
 
-A stateless Quorum KV handler can resolve an enrolled binding with
-`Namespace::raft_history` and write inline text with
-`Namespace::put_text_with_identity`. Keep the original history, client,
-sequence, text, options and Unix-millisecond retry horizon for a resend.
-Replaying the retained receipt keeps the original revision and expiry.
-Different input at the same retained sequence returns `CommandConflict`.
-A different target incarnation returns `WrongIncarnation`.
+| Task | API | Source |
+| --- | --- | --- |
+| Handle an event | `Cell`, `Application`, `Invocation`, `Output`, `HandlerFuture` | [application](../crates/cellar/application/mod.rs) |
+| Register handlers, cells and features | `Registry` | [application](../crates/cellar/application/mod.rs) |
+| Reach storage, bindings and calls | `Context` | [application](../crates/cellar/application/mod.rs) |
+| Address and call a cell | `Context::namespace`, `cells::Namespace`, `cells::Stub`, `cells::Id` | [cells.rs](../crates/cellar/application/cells.rs) |
+| Call another application | `Context::service`, `service::Fetcher` | [service](../crates/cellar/application/service/mod.rs) |
+| Encode structured calls | `decode_rpc`, `encode_rpc`, `RpcData` | [application](../crates/cellar/application/mod.rs), [values](../crates/cellar-native/README.md) |
+| Call through a Protobuf contract, experimental | `rpc::Contract`, `rpc::Router`, `rpc::CallOptions`, `rpc::Failure` | [rpc](../crates/cellar/application/rpc/mod.rs) |
+| Keep work going after the reply | `Context::wait_until` | [application](../crates/cellar/application/mod.rs) |
+| Cancel or time out a call | `Context::request_signal`, `Context::abort_timeout` | [events.rs](../crates/cellar/application/events.rs) |
+| Hold back other calls to a cell | `Context::block_concurrency_while` | [concurrency.rs](../crates/cellar/application/concurrency.rs) |
 
-Next: [SDK lifetimes](05-sdk-and-lifetimes.md), [configuration](11-configuration.md),
-[integrations](09-integrations.md).
+## Store data
+
+Guides: [storage and transactions](06-storage-transactions.md),
+[cell filesystem](design/filesystem.md).
+
+| Task | API | Source |
+| --- | --- | --- |
+| Keys, SQL and the alarm of this cell | `Context::storage`, `Storage` | [storage](../crates/cellar/application/storage/mod.rs) |
+| Change several things at once | `Storage::tx`, `Storage::transaction`, `TransactionStorage` | [transaction.rs](../crates/cellar/application/storage/transaction.rs) |
+| Files in this cell | `Context::fs`, `filesystem::Filesystem` | [filesystem](../crates/cellar/application/filesystem/mod.rs) |
+| Recent activity of this cell | `Context::event_log`, `Registry::event_log` | [event_log.rs](../crates/cellar/application/event_log.rs) |
+| Typed, scoped handles | `Registry::cell_storage`, `Context::cell_kv`, `Context::cell_sql` | [cell_storage.rs](../crates/cellar/application/cell_storage.rs) |
+| Shared key-value data | `Context::kv`, `kv::Namespace` | [kv](../crates/cellar/application/kv/mod.rs) |
+| A shared SQL database | `Context::sql`, `sql::Database` | [sql](../crates/cellar/application/sql/mod.rs) |
+| Large objects | `Context::blob`, `blob::Bucket` | [blob](../crates/cellar/application/blob/mod.rs) |
+
+## Run work later and deliver events
+
+Guides: [asynchronous work](08-asynchronous-work.md),
+[event delivery](26-event-delivery.md).
+
+| Task | API | Source |
+| --- | --- | --- |
+| Wake one cell at a time you choose | `Storage::set_alarm` | [storage](../crates/cellar/application/storage/mod.rs) |
+| Run on a calendar | `cron::Scheduled` | [cron](../crates/cellar/application/cron/mod.rs) |
+| Send and settle messages | `Context::queue`, `queue::Producer`, `queue::dispatch` | [queue](../crates/cellar/application/queue/mod.rs) |
+| Run durable steps | `Context::workflow`, `workflow::Step`, `workflow::Instance` | [workflow](../crates/cellar/application/workflow/mod.rs) |
+| Keep checkpoints inside a cell | `Context::cell_workflows` | [cell_workflow.rs](../crates/cellar/application/cell_workflow.rs) |
+| Publish an event with a commit | `event_stream::Event`, `Context::stream`, `TransactionStorage::emit` | [event_stream](../crates/cellar/application/event_stream/mod.rs) |
+| Consume events and keep your place | `event_stream::Subscription`, `event_stream::Batch`, `TransactionStorage::inbox` | [subscription.rs](../crates/cellar/application/event_stream/subscription.rs) |
+
+## Stream, connect and extend
+
+Guides: [streaming and WebSockets](27-streaming-and-websockets.md),
+[integrations](09-integrations.md), [containers](design/containers.md).
+
+| Task | API | Source |
+| --- | --- | --- |
+| Build a response, or call HTTP services | `http::Response`, `Context::fetch` | [http](../crates/cellar/application/http/mod.rs), [service](../crates/cellar/application/service/mod.rs) |
+| Stream bytes | `streams::IdentityTransformStream`, `http::Response::from_byte_stream` | [streams.rs](../crates/cellar/application/streams.rs) |
+| Accept or open a WebSocket | `Context::websocket_pair`, `websocket::WebSocket` | [websocket.rs](../crates/cellar/application/websocket.rs) |
+| Open a TCP or TLS connection | `Context::connect`, `sockets::Socket` | [sockets](../crates/cellar/application/sockets/mod.rs) |
+| Run a container for a cell | `Context::container`, `containers::Container` | [containers](../crates/cellar/application/containers/mod.rs) |
+| Serve static files, cache or rewrite HTML | `Context::assets`, `Context::caches`, `html_rewriter` | [assets](../crates/cellar/application/assets/mod.rs), [cache.rs](../crates/cellar/application/cache.rs), [html_rewriter](../crates/cellar/application/html_rewriter/mod.rs) |
+| Give a cell child cells with their own storage | `Context::facets`, `facets::Class` | [facets.rs](../crates/cellar/application/facets.rs) |
+| Load other compiled applications on demand | `Context::loader`, `loader::WorkerCode` | [loader](../crates/cellar/application/loader/mod.rs) |
+
+## Host a node
+
+Guides: [embedding](10-embedding.md), [configuration](11-configuration.md),
+[packaging](12-packaging-deployment.md).
+
+| Task | API | Source |
+| --- | --- | --- |
+| Run a server binary | `Host` | [native.rs](../crates/cellar/node/native.rs) |
+| Run a node inside your process | `Node`, `NodeConfig`, `NodeServices`, `ExternalNodeServices` | [embedded.rs](../crates/cellar/node/embedded.rs) |
+| Describe what to run | `DeploymentGraph`, `CompiledApplications` | [generation.rs](../crates/cellar/runtime/generation.rs), [native.rs](../crates/cellar/node/native.rs) |
+| Stop it, and read the result | `ShutdownMode`, `NodeOutcome`, `ShutdownReport` | [lifecycle.rs](../crates/cellar/node/lifecycle.rs) |
+| Set limits | `RuntimePolicy`, `ActorPolicy`, `CellLimits`, `LoaderPolicy` | [policy.rs](../crates/cellar/runtime/policy.rs), [limits.rs](../crates/cellar/application/limits.rs), [loader_policy.rs](../crates/cellar/runtime/workers/loader_policy.rs) |
+| Join a fleet | `NodeFleet`, `ReplicaStorage`, `ReplicationOptions`, `LogTransport`, `PeerAuth` | [replication](../crates/cellar/durability/replication/options.rs), [logs](../crates/cellar/durability/log/mod.rs), [peers](../crates/cellar/fleet/peer/auth.rs) |
+| Observe a node | `HostServices`, `HostMetricsSample`, `MetricsSampler` | [services.rs](../crates/cellar/execution/services.rs) |
+| Build packages from code | `Project`, `ApplicationConfig` | [native_deploy](../crates/cellar/cli/native_deploy/mod.rs) |
+
+## Use Raft cell groups
+
+Raft cell groups are **experimental**: the interface and the stored format can change,
+and they are not qualified for production. Start with
+[multi-Raft](design/multi-raft/README.md).
+
+| Task | API | Source |
+| --- | --- | --- |
+| Define a replicated class | `RaftClass`, `Registry::raft_cell` | [class.rs](../crates/cellar/application/consensus/class.rs) |
+| Host groups on a node | `cellar::raft::hosting::HostRaft`, `cellar::raft::hosting::NodeRaft` | [hosting.rs](../crates/cellar/durability/raft/hosting.rs) |
+| Operate groups and placement | `cellar::raft::hosting::RaftCellsOperator`, `cellar::fleet::management::RaftFleetControl` | [hosting.rs](../crates/cellar/durability/raft/hosting.rs), [management](../crates/cellar/fleet/management/raft/mod.rs) |
+
+## Find the code
+
+| To understand or change | Start at |
+| --- | --- |
+| A decision: routing, eviction, gates, queue leases | [cellar-logic](../crates/cellar-logic/README.md) |
+| How effects run, and how the output gate holds a reply | [actor](../crates/cellar/actor/mod.rs) |
+| How a handler runs, one step at a time | [runtime](../crates/cellar/runtime/mod.rs) |
+| Startup, HTTP, peers and supervision | [node](../crates/cellar/node/mod.rs) |
+| Ownership records and leases | [ownership.rs](../crates/cellar/fleet/ownership.rs) |
+| Follower logs and durability proofs | [log](../crates/cellar/durability/log/mod.rs) |
+| WAL capture, LTX files and restore | [cellar-ltx](../crates/cellar-ltx/README.md) |
+| Raft cell groups | [raft](../crates/cellar/durability/raft/README.md) |
+| Packages and the command line | [protocol.rs](../crates/cellar/deployment/protocol.rs), [main.rs](../crates/cellar/cli/main.rs) |
+| Environment variables | [environment.rs](../crates/cellar/cli/environment.rs) |
+| HTTP routes written with Axum | [cellar-axum](../crates/cellar-axum/README.md) |
+| Python and JavaScript handlers | [cellar-guest](../crates/cellar-guest/README.md), [cellar-python](../crates/cellar-python/README.md), [cellar-javascript](../crates/cellar-javascript/README.md) |
+| The management API and console | [cellar-admin](../crates/cellar-admin/README.md) |
+| The toolchain and CI commands | [rust-toolchain.toml](../rust-toolchain.toml), [native-sdk.yml](../.github/workflows/native-sdk.yml) |
+
+A public API is not a promise about your workload. Go through
+[production readiness](21-production-readiness.md) before you depend on one.
+
+Next: [command line reference](23-cli-reference.md).

@@ -1,7 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! Interactive process sessions on shared groups through the real Docker
-//! provider; see docs/design/multi-raft/cell-groups/container-sessions.md.
+//! provider; see docs/design/multi-raft/primitives.md.
 //! Normal SDK calls run on actual RF3 groups in both image modes and both
 //! minima. RF3 shares one native process, so stopping the leader's node stands
 //! in for SIGKILL. This is component evidence toward formal case 11 only. The

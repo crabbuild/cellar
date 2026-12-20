@@ -12,7 +12,7 @@ from raft_groups import profile_layout
 from raft_metrics import OBJECT_FAMILIES, OBJECT_SUBSETS, samples, snapshot, window_delta
 from raft_run import decode_json, read_json, require
 
-# USD per million logical calls. See docs/design/multi-raft/idle-state/object-store.md.
+# USD per million logical calls at fixed S3 Standard list prices.
 READ = Decimal('0.40')
 WRITE = Decimal('5')
 

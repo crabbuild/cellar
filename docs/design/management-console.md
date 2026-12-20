@@ -1,0 +1,161 @@
+<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+
+# Management console
+
+Purpose: Let operators see and change a fleet from a browser, with one permission per kind of change and a record of every change.
+
+Status: **Implemented** · [Usage](../../crates/cellar-admin/README.md) · [Example](../../crates/cellar-admin/console.example.json) · [Code](../../crates/cellar-admin/lib.rs)
+
+The console is a separate process with its own credentials. It reads fleet metadata
+from the bucket, and asks the owning node for anything inside a cell. It never opens a
+cell's database.
+
+![The browser holds a token in memory and calls the console API. The API checks origin and grants, then sends a signed request to the cell owner, which reads or changes the cell's SQLite database. The API also reads fleet metadata and writes intents and receipts to its own audit database.](../diagrams/management-requests.svg)
+
+## How a change is made
+
+```mermaid
+sequenceDiagram
+    participant B as Browser
+    participant C as Console
+    participant A as Audit file
+    participant O as Owning node
+    B->>C: Change, with an operation ID
+    Note over C: Check the token, origin and grant
+    C->>A: Record the intent as outcome_unknown
+    C->>O: Signed request
+    Note over O: Check authority, run, wait for durability
+    O-->>C: Result
+    C->>A: Record the outcome
+    C-->>B: Result and operation record
+```
+
+The console records the intent before it sends the request. If the reply gets lost,
+or the console crashes, the record still says `outcome_unknown`. An operator then
+inspects the cell and decides. Neither the browser nor the console retries.
+
+## Use it
+
+Ask an application's database a question through the API. The same call serves the SQL
+page:
+
+```sh
+curl -s http://127.0.0.1:4174/api/v1/fleets/development/resources/action \
+  -H "authorization: Bearer $CELLAR_DASHBOARD_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"application": "shop", "binding": "DB", "operation_id": "read-1",
+       "command": {"action": "sql", "sql": "SELECT name FROM customers"}}'
+```
+
+```json
+{
+  "result": {
+    "count": 1,
+    "duration": 0.4,
+    "results": [{"columns": ["name"], "rows": [["Ada"]]}]
+  },
+  "operation": null
+}
+```
+
+`operation` is null because a read is not a change. Add `"readonly": false` to write,
+and the reply carries the audit record instead.
+
+## What operators can do
+
+| Area | See | Change |
+| --- | --- | --- |
+| Nodes | Leases, load, live state, durability, stop receipts | Pause balancing, reload, evict a cell, stop |
+| Cells | Owner, epoch, alarms, sockets, files | Nothing directly |
+| SQL, KV, Blob | Schemas, rows, values, objects | Write SQL, edit or delete a key, delete an object |
+| Queues | Backlog, a preview of messages | Pause, resume, redrive, purge |
+| Workflows | Instances, steps, history | Start, pause, resume, restart, terminate, send an event |
+| Cron | Schedules, recent runs | Change or disable a schedule |
+| Events | Outboxes, streams, subscriptions | Retry, pause, resume, reset, retire |
+| Raft cell groups | Voters, placement, operations | [Fleet operations](multi-raft/fleet-operations.md) |
+
+The console cannot start a machine, delete a cell, move a cell to a node that you
+choose, or remove a node by erasing its records.
+
+## Permissions
+
+Grants are per user and per fleet. **No permission implies another.**
+
+| Permission | Allows |
+| --- | --- |
+| `metadata_read` | Nodes, cells, applications and the operation list |
+| `data_read` | Business data: rows, values, objects, messages, files, history |
+| `data_write` | Changing business data |
+| `operate` | Node controls, and retrying or pausing event delivery |
+| `configure` | Cron schedules |
+| `fleet_topology`, `fleet_cancel` | Moving Raft voters, and cancelling a move |
+| `fleet_register`, `fleet_capacity` | Adding Raft nodes, and approving their capacity |
+| `fleet_evacuate`, `fleet_stop`, `fleet_remove` | Each step of removing a Raft node |
+| `fleet_maintenance` | Pausing a Raft node and bringing it back |
+| `fleet_retire` | Retiring a disk in a protected fleet |
+
+An action that both reads and writes needs both permissions. Writable SQL is one,
+because it can return rows.
+
+## Guarantees
+
+| Concern | Behavior |
+| --- | --- |
+| Authority | The owning node runs every read and write, so it checks ownership and waits for durability as it does for your application. |
+| Read-only SQL | SQLite itself refuses writes, so no clever statement gets through. |
+| Repeated request | The same operation ID and body returns the first record and sends nothing. The same ID with another body is refused. |
+| Concurrent edit | A KV save fails if the key changed after you opened it. |
+| Wrong target | Node controls name the process they were shown for. A restarted node refuses them. |
+| Acceptance | `accepted` means that a node took the request. Only a final receipt means that the work is done. |
+| Credentials | The browser keeps the token in memory only. The console stores a hash. |
+
+Before a destructive change, the browser asks you to confirm it. That protects you
+from a slip. The permission check on the server is the security boundary.
+
+## Deployment
+
+```text
+  operators ──► your TLS proxy ──► console ──► bucket (read and write)
+                and network rules    │
+                                     ├──► private node addresses
+                                     └──► audit file on a persistent disk
+```
+
+- Run one console process for each audit file. The console speaks plain HTTP, so put
+  it behind TLS.
+- Give it a bucket credential of its own, and network access to the nodes' internal
+  listeners.
+- Anyone with `data_read` can see customer data. Grant it as you would grant access to
+  the database.
+
+## Limits
+
+- Users are fixed in the configuration. There is no single sign-on, no session expiry,
+  and a revoked token works until the console restarts.
+- Lists are pages of what the console saw at that moment, never a total for the fleet.
+- Looking inside a cold cell starts it, which can also run its due work.
+- Charts show the present. Use your own telemetry for history.
+- Large results are cut: the console limits rows, value sizes and downloads.
+
+## Decisions
+
+| Decision | Reason | Rejected alternative |
+| --- | --- | --- |
+| Ask the owner for cell data | One place decides authority and durability | Opening SQLite files from the console |
+| A separate process | Browser credentials and the audit file stay out of business nodes | Pages served by every node |
+| Record the intent first | A crash leaves evidence of what may have happened | Logging after success |
+| Never retry a change | A lost reply does not say whether it ran | Automatic retries in the browser |
+| Bearer tokens, no cookies | A foreign page cannot act for a logged-in operator | Cookie sessions |
+| Let SQLite enforce read-only | Text matching misses writes hidden in a query | Allowing only `SELECT` |
+| No "delete node" button | Erasing leases or disks can lose acknowledged writes | Cleaning up records by hand |
+
+## Code map
+
+| Concern | Source |
+| --- | --- |
+| Routes and embedding | [lib.rs](../../crates/cellar-admin/lib.rs) |
+| Tokens, origins and permissions | [auth.rs](../../crates/cellar-admin/auth.rs) |
+| Intent and outcome records | [audit.rs](../../crates/cellar-admin/audit.rs) |
+| Calls to nodes and cells | [fleet/management](../../crates/cellar/fleet/management/mod.rs) |
+| Read-only SQL | [console.rs](../../crates/cellar/storage/sqlite/console.rs) |
+| Browser application | [packages/console](../../packages/console/README.md) |

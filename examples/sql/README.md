@@ -1,61 +1,66 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# SQL guestbook
+# SQL database
 
-Use native SQL with parameterized inserts and persistent shared data.
+Store rows in a SQL database that many handlers can share, with bound parameters.
 
-## How it works
-
-A native SQL binding addresses a framework database cell. Inserts use bound parameters;
-reads return the newest 100 rows. The table is initialized idempotently. For evolving
-schemas use SQL migrations and the rollout plan.
-
-Read the [Rust source](main.rs) and [project configuration](project.json). The
-handler is a module compiled into `cellar-native-examples` by
-[main.rs](../main.rs), rather than a standalone `rustc` input.
-
-## Run end to end
-
-Prerequisites: Rust 1.94.1 or newer, Cargo, the workspace's native C/C++ build tools,
-and curl. Run commands from the repository root. Follow [AGENTS.md](../../AGENTS.md)
-for local builds. The local walkthrough needs no
-external service or cloud credential.
-
-In terminal 1:
+## Run it
 
 ```sh
 cargo run -p cellar-main --bin cellar --locked -- \
-  dev examples/sql/project.json --no-watch --clean
+  dev examples/sql/project.json
 ```
 
-Wait for the `ready` URL before sending requests. The first run compiles the native
-executable. `--clean` resets only this project's local tutorial state; omit it when
-restarting to test persistence.
+When it prints `ready`, open a second terminal.
+[Run an example](../README.md#run-an-example) lists prerequisites and options.
 
-In terminal 2:
+## Try it
 
 ```sh
-curl -sS -w '\n' -X POST -H 'Content-Type: application/json' \
-  -d '{"message":"hello Rust"}' http://127.0.0.1:9876/sql
-curl -sS -w '\n' http://127.0.0.1:9876/sql
-curl -sS -i -X POST -d 'not JSON' http://127.0.0.1:9876/sql
+# "meta" holds the timing and row counts, shortened here.
+curl -sS http://127.0.0.1:9876/sql -d '{"message":"hello Rust"}'
+# {"meta":{...},"results":[{"id":1,"message":"hello Rust"}],"success":true}
+
+curl -sS http://127.0.0.1:9876/sql
+# {"meta":{...},"results":[{"id":1,"message":"hello Rust"}],"success":true}
+
+# An empty message returns status 400.
+curl -sS http://127.0.0.1:9876/sql -d '{"message":""}'
+# {"error":"message must be 1..4096 bytes"}
 ```
 
-## Expected output and interpretation
+## The key code
 
-Both successful responses have `success:true` and `results:[{"id":1,"message":"hello
-Rust"}]`, plus execution metadata under `meta`. Metadata varies. Malformed JSON returns
-HTTP 400. Another valid message gets a new id and appears first. Stop and restart
-without `--clean`, then GET `/sql` to verify the table and messages survive. The
-local SQL binding uses SQLite and requires no external storage credentials.
+Prepare a statement, bind its values, then run it, from [main.rs](main.rs):
 
-## Stop, restart and cleanup
+```rust
+let database = context.sql("DB")?;
+database
+    .prepare("INSERT INTO guestbook(message) VALUES (?)")
+    .bind_json([serde_json::json!(message)])?
+    .run(context)
+    .await?;
 
-Press Ctrl-C in terminal 1 and let the host stop. Local state lives in
-`examples/sql/.cellar`. Restart with the same command without `--clean` to
-retain it; add `--clean` on the next start to reset this example. Stop before running
-another example on port 9876, or choose another `--port` and change the request URLs.
-JSON field order is not significant.
+let rows = database
+    .prepare("SELECT id, message FROM guestbook ORDER BY id DESC LIMIT 100")
+    .all(context)
+    .await?;
+```
 
-The [catalog](../README.md) includes automated verification, packaging and the
-[application-builder roadmap](../ROADMAP.md).
+## How it works
+
+- `DB` is a binding in the [project file](project.json). Its database lives in a cell
+  of its own, and every binding with the same `database_id` opens it.
+- A bound value is never read as SQL, so a message cannot change the query.
+- Each call commits by itself. `batch` runs several statements in one transaction.
+
+## Adapt it
+
+| Concern | Change |
+| --- | --- |
+| Schema changes | Use [migrations](../../docs/06-storage-transactions.md#change-a-schema). This example creates its table on each request to stay small. |
+| Retries | A lost reply can hide a committed insert. Store a command ID in a unique column, and ignore a repeat. |
+| Data of one cell | Use `storage.sql` inside the cell, so the rows commit with its other state. |
+| Hot databases | One database has one writer. Split it by tenant or entity. |
+
+Next: [storage and transactions](../../docs/06-storage-transactions.md).

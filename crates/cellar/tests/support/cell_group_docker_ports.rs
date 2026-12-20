@@ -1,7 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! Container ports on shared groups through the real Docker provider's relay;
-//! see docs/design/multi-raft/cell-groups/container-sessions.md#ports. The
+//! see docs/design/multi-raft/primitives.md. The
 //! parent module's profile, observer and RF3 driver run normal SDK calls in
 //! both image modes and both minima. The scaffold has busybox but no HTTP
 //! server, so `nc -lk -e` serves a script that records every request.

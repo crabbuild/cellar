@@ -1,390 +1,328 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# Configuration and policy reference
+# Configuration
 
-Set resource limits and runtime policies before starting a node. Embedded
-hosts use Rust policy objects; the CLI reads environment settings at startup.
-The tables below distinguish their defaults and explain which limits remain
-when you select the unrestricted profile.
+Set a node's identity, limits and policies explicitly: with flags and variables on
+the command line, or with Rust values in your own process.
 
-![Configured host boundaries](diagrams/architecture.svg)
+[CLI reference](23-cli-reference.md) · [Choose a topology](13-fleet-topology.md) · [Code](../crates/cellar/node/embedded.rs)
 
-## Library defaults
-
-| Policy / field | Default | Meaning |
-| --- | --- | --- |
-| `RuntimePolicy.max_stateless_workers` | 4 | Workers per script pool |
-| `max_stateless_requests` | `Some(64)` | Admitted events per script pool; background work retains slots |
-| `max_cells_per_worker` | 32 | Residents sharing one worker |
-| `max_cell_requests` | 64 | Concurrent fetch/RPC admission per cell |
-| `max_outbound_rpc_requests` | 128 | SDK namespace RPCs retained across all host generations |
-| `max_outbound_rpc_bytes` | 256 MiB | Length-weighted SDK request/copy/control allowance; minimum 128 KiB |
-| `max_inbound_rpc_requests` | 128 | Receiving peer RPCs, including upload, native work, output waits and retained replies |
-| `max_inbound_rpc_bytes` | 256 MiB | Shared dense input, possible copy, control and published reply payload allowance; minimum 128 KiB |
-| `max_rpc_response_bytes` | 256 MiB | Shared host response encoding, collection, copy and retained-byte allowance; minimum 64 KiB |
-| `max_native_rpc_decode_bytes` | 256 MiB | Shared conservative native Protobuf decoder allowances across host generations |
-| `max_native_rpc_stack_bytes` | 1 MiB | Per-decode active-stack estimate; the caller-owned executor needs sufficient stack and runtime headroom |
-| `max_inbound_rpc_tunnels` / `max_rpc_tunnels_per_peer` | 256 / 64 | Receiving RPC connections across the host / per authenticated peer name |
-| `rpc_tunnel_idle_timeout` | 30 s | Receiving RPC upgrade/idle/ready-reply write interval; caller deadlines can shorten writes |
-| `admission_wait` | 1 s | Saturated stateless pool wait; zero rejects immediately |
-| `handler_budget` | 300 s | Handler response budget; excludes subsequent background/proof settlement |
-| `HttpPolicy.request_timeout` | 120 s | SDK HTTP deadline, including response-body consumption |
-| Lower-level host operation deadline | 15 s | Used when actor policy was not configured; first Queue-policy use pins it |
-| `NodeServices.http_client` | `None` | Default HTTP builder ignores ambient proxies; supply a factory for host transport settings |
-| `AssetCacheOptions.directory` | Required | Caller-selected asset cache directory; no process default |
-| `AssetCacheOptions.max_bytes` | 512 MiB | Best-effort cache cleanup target; open files and failed removals can retain more |
-| `AssetCacheOptions.max_file_bytes` | 25 MiB | Serving and fallback-index per-file ceiling, fixed for this cache |
-| `LoaderPolicy.max_workers` | 256 | Loaded-worker limit per host |
-| `max_workers_per_principal` | 255 | Shared script/generation principal limit |
-| `max_environment_bytes` / `max_props_bytes` | 1 MiB each | Encoded values; environment includes service route metadata |
-| `ReplicaLogOptions.purge_interval_ms` | `Some(1000)` | Minimum interval between dirty shared Raft-engine purge passes; `None` requires explicit purge; preserves all live group history |
-| `RaftHostOptions.archive_checkpoint_ms` | 1000 | Minimum spacing between checkpoints triggered by confirmed archive coverage; zero disables this trigger |
-| `RaftHostOptions.checkpoint_entries` | 256 | Applied-entry checkpoint threshold; cache pressure may checkpoint earlier; zero disables all automatic checkpoints |
-| `ShutdownPolicy.total_ms` | 40,000 | Absolute semantic stop budget |
-| `token_wait_ms` / `no_progress_ms` | 30,000 / 25,000 | Token wait and stall window within the absolute budget |
-
-These are source defaults, not recommended production sizing. The structured
-decoder caps encoded values at 64 MiB, and loader budgets must not exceed it.
-Choose lower business-specific bounds where appropriate.
-
-SDK RPC submission reserves both host quotas before waiting for its source
-durability gate or entering the routing queue. Saturation refuses immediately.
-A valid typed call receives `ResourceExhausted/not_committed` for that refused
-child call; a caller's earlier writes keep their own outcome. There is no
-automatic replay. A reservation follows queued/routed work, any local native
-driver and an unconsumed reply until the last owner retires, including after
-caller cancellation. Reply and shutdown control paths do not acquire this quota.
-
-The byte allowance is twice the encoded payload length, four times the combined
-scope/name/method UTF-8 length, plus 64 KiB for bounded control/frame copies.
-After admission and before a source gate or queue wait, the SDK copies payloads
-and routing strings into dense storage and relinquishes its original references.
-A one-byte view therefore cannot make the host retain an arbitrarily large
-caller-owned buffer; a short JSON/routing string cannot keep spare capacity.
-Structured input aliases and JSON peer-body copies retain the shared ticket
-even after their caller/dispatch retires, including after domain closure.
-
-```text
-reserve count + bytes -> dense payload / routing strings -> drop originals
-                                      |
-                          source proof gate -> queue -> native / peer
-                                      |
-                     driver and byte aliases retire -> refund
+```mermaid
+flowchart LR
+    F["Flags"] --> C["Command-line boundary"]
+    E["CELLAR_* variables"] --> C
+    C --> P["NodeConfig and NodeServices"]
+    R["Your Rust code"] --> P
+    P --> V{"Valid?"}
+    V -->|Yes| N["The node starts"]
+    V -->|No| X["Startup is refused"]
 ```
 
-This is not an RSS or allocator-usable-size measurement. Caller-retained
-application data, decoded graphs, response buffers, guest heaps and peer ingress
-retain separate limits. Trusted direct host control requests use their existing admission.
-`domain.services().outbound_rpc_usage()` exposes the two sampled counters for
-cleanup checks. Configure quotas with `NodeConfig.runtime` or
-`domain.services().configure_runtime(...)` before the first submission.
+Only the command-line boundary reads settings from the environment. `NodeConfig` and
+its defaults read no variables, bind no ports and install no logging or TLS provider.
 
-Host response capacity is separate from request admission. Typed providers
-reserve four times their configured transport ceiling (business limit plus
-both 1-KiB envelope allowances), plus 64 KiB of controls, before constructing
-business code. That covers native response encoding, Protobuf control, clone
-encoding and dense normalization. Guest heaps and bridge copies still own their
-adapter reservations. A host configured below one provider's peak allowance
-refuses that provider immediately.
+## Know the rules
 
-```text
-typed admission -> encoding reservation -> factory / handler / codecs
-                                                |
-                                      dense owned response
-                                                |
-                           durability proof -> local / peer delivery
-                                                |
-                                     last byte alias drops -> refund
-
-peer result -> reserve before collector growth -> dense owned response
-                                                |
-                                   caller codecs / byte aliases -> refund
-```
-
-Finite peer collectors share this pool for typed, ordinary and event replies.
-They reserve before buffer growth, including old/new allocation overlap, then
-retain twice the dense capacity plus 64 KiB for one possible copy and controls.
-Provider normalization replaces unknown external backing before retaining a
-result for output proof. Clones and even tiny slices keep the original capacity
-charged until their last owner drops, including after domain shutdown. A pool
-refusal after submission is `ResourceExhausted/unknown`; it grants no automatic
-retry or rollback proof. Individual protocol-size refusals retain their existing
-codes. Reply and shutdown progress never waits for this pool.
-
-`domain.services().rpc_response_usage()` samples active owners and reserved
-bytes across host generations. This conservative allowance is not measured RSS,
-allocator usable size, application-retained decoded graphs, guest heaps or leased
-untyped capability streams. Native decoder and receiving-peer quotas still
-apply independently. Native typed clients keep the response frame admitted
-through response preflight and decoding, so the owned business-byte copy cannot
-cross that handoff without response ownership. Optional language adapters use
-the retained-response API and carry its opaque owner beside the business vector
-through native completion encoding and ready/pending delivery. They release it
-after the JavaScript/Node or Python bridge has acquired its own byte reservation
-and queued the result. Refusal and cancellation drop the owned bytes and return
-their capacity. Existing raw-byte APIs keep their owned-vector return contract.
-
-```text
-native response pool -> validated bytes + native owner
-                                      |
-                           bridge byte admission
-                                      |
-                        queue bytes + bridge reservation
-                                      |
-                           release native owner
-```
-
-The overlapping reservations cover the handoff; each pool retains its own
-limits. Effective cross-adapter limits, other retained copies and further
-memory qualification remain recorded in the typed-RPC implementation ledger.
-
-Native typed clients and Rust service routers also reserve decoder capacity
-before Prost runs. The portable slot profile does not capture Rust's transitive
-inline layout: an absent optional child or oneof alternative can still enlarge
-every native value in a repeated list. Native preflight accounts for that
-layout, container growth, wire occurrences and payload copies separately.
-
-```text
-descriptor -> transitive native inline layouts (cycles remain boxed)
-                         |
-wire -> portable limits + native byte/active-stack allowance
-                         |
-                 shared host decoder admission
-                         |
-                    Prost decode
-                         |
-             handler / response encoding -> refund
-```
-
-The initial reservation uses 64 bytes per layout unit, a fourfold capacity
-allowance, four times the wire length and 64 KiB of fixed scratch. Active stack
-accounting adds 4 KiB per nested message and restores its parent allowance
-between siblings. The stack setting does not grow executor threads: configure
-it below their available stack with runtime/application headroom.
-
-Saturation refuses immediately with `ResourceExhausted/unknown`. Provider
-factories may already have run; decoder refusal grants no rollback or replay
-authority. Request admission stays owned through the handler and response
-encoding, including cancellation. Native callers retain response admission
-until conversion returns the message to application code. Refusal controls do
-not acquire decoder admission. `domain.services().native_rpc_decode_usage()`
-reports active ownership and reserved allowances, including after shutdown
-until the last owner drops.
-
-These allowances model the pinned generated Prost representation. They do not
-measure allocator internals, process RSS, arbitrary custom `Message` code or
-application-retained values. Guest decoders and transport buffers keep their
-separate budgets. Exhaustive `RuntimePolicy` struct literals must supply the new
-fields or use `..Default::default()`.
-
-Receiving RPC tunnels reserve a host and per-peer slot before upgrade. The peer
-name comes from the verified fleet signature. Entries retire with their last
-connection. Upgrade and idle waits are finite; active upload/native work keeps
-its existing deadline. Once a handler/proof result is ready, reply delivery is
-bounded by this transport interval and the original caller deadline, whichever
-is earlier. A stalled writer cannot keep its slots indefinitely. Ordinary
-HTTP/fetch tunnels use their existing policies.
-
-RPC upgrades advertise the receiving idle interval. A source caches the tunnel
-only during the first half of that interval, measured from its original dial
-with the source domain's clock. Clean reply retirement never renews this window;
-an expired window retires the idle sender before another call is submitted.
-Active exchanges can still finish normally. Missing, repeated or invalid idle
-metadata refuses the upgrade before it can produce a business-call sender.
-Receivers require exactly one compatible reuse-version capability before
-reserving admission; mixed peers use a hard cutover under protocol marker 1.
-This cache hint provides no retry or rollback authority: a lost submitted reply
-still has an unknown outcome.
-
-Each receiving RPC reserves request/control capacity before decoding authority
-or reading its body. Uploads accumulate into one dense buffer: capacity is
-reserved before growth, with an allowance for a second native/JSON copy. Tiny
-chunks do not retain a list of frames; empty chunks yield so timers and other
-replies can progress. Uploads without a declared RPC deadline still use the
-receiving host's operation deadline. Existing framework authority headers fit
-within the bounded 64-KiB HTTP parser. Cancellation, proof waits, native work
-and retained replies keep their admission ticket until the last owner drops.
-The ticket follows transport byte slices/clones after the HTTP body yields its
-frame, without copying the payload. Cleanup uses the receiving domain's clock
-even when a buffer retires in another domain or after its owner stops. Reply
-write expiry closes the transport; a lost response still proves no rollback.
-
-Published reply payloads share the same receiving byte allowance. An exact or
-upper body length reserves capacity before response headers are sent. Actual
-frame totals are checked too, so an absent or inaccurate length cannot bypass
-admission. One merged reservation follows all frame clones and slices until
-the final owner drops, including after domain shutdown. New frames also check
-the original owner and delivery deadline. No extra payload copy is introduced.
-
-A reply-capacity refusal can occur after a handler commits. Before headers it
-returns `ResourceExhausted/unknown`; after headers the body fails instead of
-ending successfully. Neither result permits automatic replay or establishes
-rollback. Size the host allowance for concurrent input and reply ownership.
-
-Receiver overload returns a fixed `ResourceExhausted/unknown` category over the
-authenticated transport, without automatic replay. Its status/header pair does
-not establish rollback; event calls preserve their ambiguous outcome. Refused
-uploads close the connection so unread bytes cannot become another request.
-`inbound_rpc_usage()` reports calls, per-request reserved bytes, tunnels and
-peers. `reserved_request_bytes` includes input/copy/control and published reply
-payload reservations; all retire after their final owners drop. These length
-allowances do not measure shared backing allocations, decoded graphs, adapter
-copies, allocator overhead or RSS. Durability acknowledgements and cancellation
-endpoints retain their independent paths.
-
-Install `ActorOptions` with `domain.services().configure_actor(&options)` before
-building generations to select a different operation deadline. Queue leases and
-actor settlement share that captured value. A live host rejects a different
-deadline; library defaults ignore `CELLAR_OPERATION_DEADLINE_MS`.
-
-## Lift cell API ceilings in an embedded host
-
-`NodeConfig.cell_limits` captures KV, SQL, Blob, Queue and Workflow budgets for
-every cell in that node. Its default preserves the existing API ceilings.
-Select the unrestricted profile before starting the node:
-
-```rust
-use cellar::sdk::CellLimits;
-
-config.cell_limits = CellLimits::unrestricted();
-```
-
-The same policy can be installed directly with
-`domain.services().configure_cell_limits(limits)` before loading deployments,
-building generations or opening storage. The first use pins the defaults when
-no policy was supplied. A live host rejects a different policy; another host can
-use different limits. Fleet owners should agree on limits for shared resources.
-
-| API | Default ceiling | Unrestricted profile |
-| --- | --- | --- |
-| KV | 512-byte keys; 25-MiB values; 1-KiB metadata; 100 bulk keys; 1,000-entry list pages; 60-second TTL floor | Removes these compatibility ceilings and the TTL floor |
-| SQL | Restricted SQLite connection; 100,000 materialized rows; 32-MiB result budget; 64 live cursor statements and 2 MiB of sampled cursor VM/bind memory | Removes materialized row/byte budgets; retains finite cursor limits |
-| Blob | 1,000-entry list pages; 256-MiB multipart backlog; staged parts: 256 MiB each, 1 GiB aggregate scratch and 64 files | Removes these compatibility ceilings; object size and scratch support still depend on the backend |
-| Queue | 128,000-byte messages; 256,000-byte sends; 100-message batches; 60-second batch timeout; 100 retries; 250 concurrent batches; one-day delay; four-day retention; 100-entry operator batches | Removes byte caps and age-based expiry; expands batches, delays and consumer settings to their numeric ranges |
-| Workflow | 1-MiB values; 1-GiB aggregate captured streams per instance; 100-instance batches; 100-byte IDs/event types; 256-unit step names; 30-day retention maximum; one-year sleeps/event waits; 10,000 retries | Removes size/name/batch/duration ceilings; permits up to `u32::MAX` step retries |
-| Cron / alarms | No trigger-count quota; cron uses minute resolution and one durable alarm multiplexes deadlines | No additional quota to remove; scheduling and retry semantics continue to apply |
-
-`sql.max_open_cursors` and `sql.max_cursor_bytes` bound lazy statements per
-native cell or Raft command/query frame. Configure them explicitly before
-starting the host. The byte count samples SQLite's compiled statement/bind
-memory at preparation; it excludes page caches, sorter workspace and
-application-owned result rows. It is not an RSS bound. Idle statement caches
-retain their separate internal budget.
-
-The unrestricted profile still has backend and protocol limits. Structured
-values/RPC retain the codec's 64-MiB encoded-value, nesting and graph bounds. SQLite retains its compiled
-limits and storage isolation authorizer. Object stores retain their own listing,
-multipart and object-size limits. Queue manifests retain `u16` batch, timeout,
-concurrency and retry fields and `u32` delay fields; retries stop at 65,534 to
-leave one representable final attempt. The CLI packaging adapters continue to
-validate the default Queue ceilings; embedded hosts can use
-`validate_queue_manifest_with_limits` with their explicit policy when validating
-their own manifests.
-
-Omitted KV/Blob page sizes still default to 1,000. Workflow retention inherits
-its binding's `default_retention`, falling back to 30 days; request a larger
-page or longer retention explicitly.
-KV's 1-MiB inline threshold still routes larger values to object storage. Internal
-sweep/grouping sizes and upload part sizes bound individual maintenance turns;
-they do not cap total stored data. Request admission, response deadlines,
-ownership, output gates and shutdown policy remain independent controls.
-
-Individual budgets can also be raised or lowered:
-
-```rust
-let mut limits = CellLimits::default();
-limits.kv.max_value_bytes = 48 * 1024 * 1024;
-limits.sql.connection = None;
-limits.sql.max_result_bytes = 48 * 1024 * 1024;
-limits.queue.max_message_bytes = 4 * 1024 * 1024;
-limits.queue.max_send_batch_bytes = 8 * 1024 * 1024;
-limits.queue.retention_ms = None;
-limits.workflow.max_value_bytes = 4 * 1024 * 1024;
-config.cell_limits = limits;
-```
-
-Large values stored directly in SQLite also need an adequate SQL connection
-budget. Streaming Blob uploads avoid materializing an entire object in RPC.
-Source: [cell limits](../crates/cellar/application/limits.rs).
-
-## Common CLI environment adapters
-
-| Variable | Adapter / effect |
+| When | The node |
 | --- | --- |
-| `CELLAR_MAX_REQUESTS` | Stateless admission limit; **unset is unbounded in the CLI** |
-| `CELLAR_MAX_STATELESS_ISOLATES` | Stateless worker count; CLI defaults to available parallelism |
-| `CELLAR_MAX_CELL_REQUESTS` | Per-cell fetch/RPC admission |
-| `CELLAR_MAX_OUTBOUND_RPC_REQUESTS` / `CELLAR_MAX_OUTBOUND_RPC_BYTES` | Host SDK submission count / length-weighted byte allowance; defaults 128 / 268435456 |
-| `CELLAR_MAX_INBOUND_RPC_REQUESTS` / `CELLAR_MAX_INBOUND_RPC_BYTES` | Receiving RPC count / shared input and reply payload allowance; defaults 128 / 268435456 |
-| `CELLAR_MAX_RPC_RESPONSE_BYTES` | Shared host response allowance; default 268435456 |
-| `CELLAR_MAX_NATIVE_RPC_DECODE_BYTES` | Shared native decoder allowance; default 268435456 |
-| `CELLAR_MAX_NATIVE_RPC_STACK_BYTES` | Per-decode native stack estimate; default 1048576; does not grow executor stacks |
-| `CELLAR_MAX_INBOUND_RPC_TUNNELS` / `CELLAR_MAX_RPC_TUNNELS_PER_PEER` | Receiving RPC tunnel count across the host / per verified peer; defaults 256 / 64 |
-| `CELLAR_RPC_TUNNEL_IDLE_MS` | Receiving RPC upgrade/idle/ready-reply write budget; default 30000; valid 1..=4294967295 |
-| `CELLAR_ADMISSION_WAIT_MS` / `CELLAR_HANDLER_BUDGET_S` | Admission wait / response budget |
-| `CELLAR_ASSET_CACHE_DIR` / `CELLAR_ASSET_CACHE_BYTES` | CLI captures cache directory and cleanup target once; default directory is `asset-cache` under the node data directory |
-| `CELLAR_MAX_ASSET_FILE_BYTES` | CLI captures the serving file ceiling; deployment builders use the same explicit environment adapter |
-| `CELLAR_FETCH_TIMEOUT_S` | CLI captures SDK HTTP request timeout at startup |
-| `CELLAR_OPERATION_DEADLINE_MS` | CLI captures the actor/Queue settlement budget before building generations; default 15,000 ms |
-| `CELLAR_MAX_RESIDENT_CELLS` | Actor resident-cell limit |
-| `CELLAR_MAX_CACHED_ROUTES` | Idle unowned route history; CLI default 2,048, zero disables |
-| `CELLAR_LOADER_MAX_WORKERS` | Host loaded-worker limit |
-| `CELLAR_LOADER_MAX_WORKERS_PER_PRINCIPAL` | Principal quota; CLI default derived from host limit |
-| `CELLAR_LOADER_MAX_ENV_BYTES` / `CELLAR_LOADER_MAX_PROPS_BYTES` | Copied environment / properties budgets |
-| `CELLAR_SHUTDOWN_TOTAL_MS` | CLI stop budget; subsidiary drain windows are derived |
-| `CELLAR_OTEL` | Unset/0 disabled; 1 bucket; collector base URL selects OTLP |
+| A flag and its variable are both set | Uses the flag |
+| A variable is unset | Uses the default |
+| A value is malformed or out of range | Refuses to start, and names the variable |
+| A variable was removed from Cellar | Refuses to start, and names the replacement |
+| A variable name is misspelled | Starts, and reports nothing |
 
-Reject obsolete settings rather than assuming they are aliases.
-`CELLAR_MAX_DYNAMIC_WORKER_CODE_BYTES`, old loader aliases and attempts to
-disable the output gate are unsupported. See the
-[environment parser](../crates/cellar/cli/environment.rs) for the complete
-validated registry and removal messages.
+- **Check the spelling of each name**, because a typo silently selects the default.
+- Switches accept `0` or `1`, and nothing else.
+- Restart the node to change a setting.
 
-## Fleet and infrastructure policy
+[environment.rs](../crates/cellar/cli/environment.rs) holds the parser and the list of
+removed names.
 
-`NodeConfig` also captures request-body limit, forwarded-header trust,
-generation maximum age, startup recovery deadlines and maintenance cadence.
-Public and internal listeners must differ. Local nodes require sticky eviction
-ownership to retain their sole copy. Startup recovery backoff must cover the
-lease TTL. Use the configuration validator rather than guessing combinations.
+## Set these first
 
-HTTP deadlines must be positive and at most `u32::MAX` seconds. The optional
-`HttpClientFactory` selects DNS, TLS, credentials, proxies and pool settings.
-Cellar applies required redirect policies and worker subrequest budgets.
-Ordinary redirect modes reuse host pools; a redirect-limited invocation owns
-its accounting client. The CLI explicitly selects reqwest's system-proxy
-behavior, while library defaults ignore ambient proxy settings.
+| Decide | Setting | If you leave it out |
+| --- | --- | --- |
+| Where durable data lives | `--bucket` | The node runs alone, and its disk holds the only copy |
+| Who this node is | `CELLAR_NODE` | Each start gets a new random name |
+| Where its local files live | `--data-dir` | A temporary directory, which a replacement cannot find |
+| How much memory it may use | `CELLAR_MAX_RSS_MB` | 80% of the container or machine memory |
+| How many requests it accepts | `CELLAR_MAX_REQUESTS` | No limit |
+| How long a stop may take | `CELLAR_SHUTDOWN_TOTAL_MS` | 40 seconds |
 
-`DeploymentGraph::load` and direct asset resolver loading require an explicit
-`AssetCache`. Cache construction performs no filesystem I/O. Use
-`AssetCacheOptions::from_env` only in an environment-owning adapter. A zero
-cleanup target removes cached paths after opening their response handles;
-removal is best effort. Caller filesystems must implement atomic `create_new`
-for publishing checked content. The deployment protocol still caps each index
-at 20,000 files and 1 GiB total content, independently of the per-file policy.
+## Start a node from the command line
 
-`ReplicationOptions` controls upload/compaction, restoration/hydration and
-durability timeout. `coverage_cache_entries` bounds remembered historical
-(cell, epoch) coverage watermarks to 4,096 entries by default (maximum 1,048,576).
-The CLI uses `CELLAR_LTX_COVERAGE_CACHE_ENTRIES`; zero disables this cache.
-Eviction discards the oldest inserted watermark and reloads it from durable
-storage when needed. Repeated updates preserve the highest cached watermark
-without growing eviction metadata. Smaller budgets trade memory for store
-reads; failed reads cannot establish coverage or authorize deletion. This
-budget does not bound every other host cache or total process memory.
-`LogOptions` controls pipeline, follower windows, streams,
-hedging, eviction and publication timeout. Tune from measurements of the actual
-store and disks. Increasing concurrency can increase contention and pending
-memory; it does not establish additional authority.
+`my-app` is your own executable, [built with Cellar](12-packaging-deployment.md):
 
-Record a redacted effective configuration, source SHA, executable digest,
-target, limits and infrastructure identity with each release and benchmark.
-Credentials belong in host credential providers/secret infrastructure, not
-application manifests committed to source. Changes to resource limits require
-a representative load run and saturation test. Sources:
-[runtime](../crates/cellar/runtime/policy.rs),
-[loader](../crates/cellar/runtime/workers/loader_policy.rs),
-[HTTP](../crates/cellar/transport/http/policy.rs),
-[asset cache](../crates/cellar/runtime/assets/cache.rs),
-[Node config](../crates/cellar/node/embedded.rs),
-[shutdown](../crates/cellar/node/lifecycle.rs).
+```sh
+CELLAR_NODE=node-a \
+CELLAR_MAX_RSS_MB=6144 \
+CELLAR_MAX_REQUESTS=512 \
+CELLAR_SHUTDOWN_TOTAL_MS=60000 \
+./my-app \
+  --bucket s3://cells/production --region us-west-2 \
+  --data-dir /var/lib/cellar \
+  --listen 0.0.0.0:8080 \
+  --internal-listen 10.0.1.11:8081 --advertise 10.0.1.11:8081
+```
+
+## Start a node from Rust
+
+`NodeConfig` carries the policies and `NodeServices` carries the infrastructure that
+your process owns. This is the configuration of the
+[embedded node example](../examples/embedded-node/main.rs), a local node without a
+bucket:
+
+```rust
+use cellar::sdk::{
+    ActorIdentity, ActorOptions, ActorPolicy, Node, NodeConfig, NodeServices,
+    OwnershipOnEvict, PeerAuth, PeerProbeSigner,
+};
+
+let signer = Arc::new(PeerProbeSigner::generate());
+let mut config = NodeConfig::new(
+    ActorIdentity {
+        node: "embedded-example".into(),
+        advertise: internal_listener.local_addr()?.to_string(),
+        region: "local".into(),
+    },
+    ActorOptions {
+        core: ActorPolicy {
+            max_resident: 128,
+            max_cached_routes: 256,
+            max_activations: 16,
+            max_evictions: 4,
+            max_releases: 8,
+            max_outbound_websockets: 16,
+            ownership_on_evict: OwnershipOnEvict::Sticky, // required without a bucket
+            require_node_lease: true,
+            peer_protocol: cellar::peer_auth::PROTOCOL_VERSION,
+            operation_deadline_ms: Some(10000),
+            owner_log_recovery_backoff_ms: 1000,
+            owner_log_recovery_attempts: 10,
+            alarm_resident_ms: 1000,
+            idle_evict_ms: None,
+            pressure: Default::default(),
+        },
+        lease_ttl_ms: 10000,
+        placement_weight: 1,
+        generation: signer.public_key_hex(),
+        resume_generation: None,
+    },
+    data, // the node locks this directory
+);
+config.runtime.max_stateless_requests = Some(128);
+config.runtime.max_cell_requests = 16;
+config.runtime.handler_budget = Duration::from_secs(10);
+config.maintenance.rebalance = false;
+
+let services = NodeServices {
+    wall_clock: None,
+    http_client: None,
+    host_executor: host.handle().clone(),
+    core_executor: core.handle().clone(),
+    listener,          // public, already bound
+    internal_listener, // private, already bound
+    peer_http: reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .build()?,
+    peer_auth: Arc::new(PeerAuth::new(key, "embedded-example")?),
+    probe_signer: signer,
+    fleet: None, // Some(NodeFleet { .. }) joins a fleet
+    containers: None,
+    metrics: None,
+};
+let node = Node::start(config, services, graph(), applications).await?;
+```
+
+[Embedding](10-embedding.md) explains executors, external HTTP servers and shutdown.
+The sections below name the Rust field and the variable for each setting.
+
+## Network
+
+Flags and variables are defined in [daemon.rs](../crates/cellar/cli/daemon.rs). An
+embedded node takes listeners that you already bound.
+
+| Flag | Variable | Controls |
+| --- | --- | --- |
+| `--listen IP:PORT` | `CELLAR_ADDR` | Public application listener. The default is `127.0.0.1:8080` |
+| `--internal-listen IP:PORT` | `CELLAR_INTERNAL_ADDR` | Peer and operator listener. Required when `--listen` is not loopback, or with `--advertise` |
+| `--advertise HOST:PORT` | `CELLAR_ADVERTISE` | The internal address that other nodes use. Required when `--internal-listen` is a wildcard, such as `0.0.0.0` |
+| `--trust-forwarded-headers` | `CELLAR_TRUST_FORWARDED_HEADERS` | Accept `X-Forwarded-Host` and `X-Forwarded-Proto` from your proxy |
+| `--unsafe-public-advertise` | `CELLAR_UNSAFE_PUBLIC_ADVERTISE` | Allow a public IP address in `--advertise` |
+| `--control-plane`, `--no-control-plane` | `CELLAR_CLOUD` | Take the fleet configuration from an enrolled control plane |
+| | `CELLAR_NODE` | The stable name of this node |
+
+Read [security and tenancy](14-security-tenancy.md#keep-the-internal-listener-private)
+before you expose the internal listener or trust forwarded headers.
+
+Outbound HTTP calls from your handlers have one deadline, `http.request_timeout` or
+`CELLAR_FETCH_TIMEOUT_S`, which includes reading the body. Nodes started from the
+command line follow the system proxy settings. An embedded node ignores them unless you
+supply an [`HttpClientFactory`](../crates/cellar/transport/http/policy.rs).
+
+## Storage
+
+Operator commands such as `cellar diagnose` accept the first three flags too.
+
+| Flag | Variable | Controls |
+| --- | --- | --- |
+| `--bucket SPEC` | `CELLAR_BUCKET` | Object store and prefix: `s3://NAME/PREFIX`, `gs://NAME/PREFIX` or `az://CONTAINER/PREFIX` |
+| `--endpoint URL` | `S3_ENDPOINT` | An S3-compatible service. Refused for `gs` and `az` |
+| `--region REGION` | `AWS_REGION`, `AWS_DEFAULT_REGION` | S3 region, `us-east-1` when unset. Ignored for `gs` and `az` |
+| `--data-dir PATH` | | Absolute path to a persistent, private directory |
+
+Credentials have no flags. Cellar takes them from the environment of the process:
+
+| Store | Accepted | Not accepted |
+| --- | --- | --- |
+| `s3` | `AWS_*` access keys, web identity, container credentials, or the role of the machine | `~/.aws` profiles and SSO logins |
+| `gs` | Google Application Default Credentials | HMAC keys |
+| `az` | `AZURE_STORAGE_ACCOUNT_NAME` with one of: an account key, a managed identity, a workload identity | Any other Azure setting, or two kinds at once |
+
+These limits bound what a node keeps on its own disk:
+
+| Variable | Rust | Controls |
+| --- | --- | --- |
+| `CELLAR_LOCAL_CACHE_MAX_BYTES` | `maintenance.local_cache_max_bytes` | Databases of idle cells. `0` keeps none |
+| `CELLAR_ASSET_CACHE_DIR` | [`AssetCacheOptions`](../crates/cellar/runtime/assets/cache.rs)`.directory` | Where downloaded static files live |
+| `CELLAR_ASSET_CACHE_BYTES` | `AssetCacheOptions.max_bytes` | Size of that cache |
+| `CELLAR_MAX_ASSET_FILE_BYTES` | `AssetCacheOptions.max_file_bytes` | Largest static file. Use one value for `cellar deploy` and every node |
+
+Limits on keys, values, rows, files and messages belong to your application, not to the
+environment. Set them in Rust with
+[`CellLimits`](../crates/cellar/application/limits.rs).
+
+## Durability
+
+[Fleet durability](design/fleet-durability.md) explains these choices. The definitions
+are [`NodeFleet`](../crates/cellar/node/embedded.rs),
+[`ReplicationOptions`](../crates/cellar/durability/replication/options.rs) and
+[`LogOptions`](../crates/cellar/durability/log/options.rs).
+
+| Variable | Rust | Controls |
+| --- | --- | --- |
+| `CELLAR_DURABILITY` | `fleet_durability` | `fleet` accepts proofs from followers, and is the default. `bucket` waits for every upload |
+| `CELLAR_TTL_MS` | `actor.lease_ttl_ms` | Node lease length, 10 seconds by default. After a crash, cells wait for it to expire |
+| `CELLAR_LTX_DURABILITY_TIMEOUT_SECS` | `durability_timeout` | How long a reply waits for proof before it fails |
+| `CELLAR_LTX_RETENTION_SECS` | `epoch_gc_grace` | Seconds to keep data from earlier owners. Unset or `0` keeps it forever |
+| `CELLAR_LOG_FLUSH_MS` | `flush_interval` | How often data that followers already hold is uploaded |
+| `CELLAR_LOG_TRANSPORT` | `ordered_streams` | `http` sends one request for each append, `stream` keeps a connection open |
+| `CELLAR_FLEET_POLICY` | `Node::start_with_fleet_policy` | JSON for the experimental [protected profile](design/fleet-durability.md#protected-profile) |
+| `CELLAR_FLEET_RECOVERY_ONLY` | | `1` serves follower logs of a protected fleet for recovery, without taking a lease |
+
+Change these only when a measurement points at them:
+
+| Area | Variables |
+| --- | --- |
+| Restore large cells page by page | `CELLAR_LTX_PAGED`, `CELLAR_LTX_PAGED_MIN_MB`, `CELLAR_LTX_HYDRATE_MBPS` |
+| Compact cell history | `CELLAR_LTX_COMPACTION`, `CELLAR_LTX_COMPACTIONS`, `CELLAR_LTX_COMPACTION_MIN_TXIDS`, `CELLAR_LTX_COMPACTION_MIN_MB` |
+| WAL size and coverage cache | `CELLAR_LTX_TRUNCATE_PAGES`, `CELLAR_LTX_COVERAGE_CACHE_ENTRIES` |
+| Appends in flight to followers | `CELLAR_LOG_PIPELINE`, `CELLAR_LOG_WINDOW`, `CELLAR_LOG_WINDOW_BYTES`, `CELLAR_LOG_HEDGE_MS` |
+| Removal of a slow follower | `CELLAR_LOG_EVICT_BUDGET_MS`, `CELLAR_LOG_EVICT_SUSTAIN_MS`, `CELLAR_LOG_EVICT_BACKSTOP_MS`, `CELLAR_LOG_EVICT_QUARANTINE_MS` |
+
+## Actor
+
+The actor decides which cells a node owns and keeps in memory. The Rust fields are in
+[`ActorPolicy`](../crates/cellar-logic/types.rs), under `actor.core`.
+
+| Variable | Rust | Controls |
+| --- | --- | --- |
+| `CELLAR_MAX_RSS_MB` | `pressure` | Memory above which the node takes no new cells. `0` turns the check off |
+| `CELLAR_MAX_RESIDENT_CELLS` | `max_resident` | Most cells in memory. Unset means no limit |
+| `CELLAR_ACTIVATIONS` | `max_activations` | Cold starts at once |
+| `CELLAR_RELEASES` | `max_releases` | Cells handed over at once while the node stops |
+| `CELLAR_IDLE_EVICT_S` | `idle_evict_ms` | Give up a cell after this much idle time. Off when unset |
+| `CELLAR_ALARM_RESIDENT_MS` | `alarm_resident_ms` | Keep a cell in memory when its alarm is this close |
+| `CELLAR_PRESSURE_OWNERSHIP` | `ownership_on_evict` | `release` lets any node take an evicted cell. `sticky` keeps it here |
+| `CELLAR_PLACEMENT_WEIGHT` | `actor.placement_weight` | This node's share of cells, its CPU count when unset |
+| `CELLAR_OPERATION_DEADLINE_MS` | `operation_deadline_ms` | How long the node waits for one storage or peer step of an activation |
+| `CELLAR_RECOVERY_RETRY_MS`, `CELLAR_RECOVERY_RETRIES` | `owner_log_recovery_backoff_ms`, `owner_log_recovery_attempts` | How long a request waits while a dead owner's log is recovered |
+| `CELLAR_MAX_OUTBOUND_WEBSOCKETS` | `max_outbound_websockets` | Outbound sockets for each cell |
+| `CELLAR_MAX_CACHED_ROUTES` | `max_cached_routes` | Remembered owners of cells on other nodes |
+
+Install jemalloc as your executable's global allocator. The memory check then counts
+what your cells use, not pages that the allocator keeps for later.
+
+## Runtime
+
+The runtime admits requests and runs handlers. The Rust fields are in
+[`RuntimePolicy`](../crates/cellar/runtime/policy.rs), under `runtime`.
+
+| Variable | Rust | Controls |
+| --- | --- | --- |
+| `CELLAR_MAX_REQUESTS` | `max_stateless_requests` | Requests to one application at once. No limit when the variable is unset. The Rust default is 64 |
+| `CELLAR_MAX_CELL_REQUESTS` | `max_cell_requests` | Requests inside one cell at once |
+| `CELLAR_ADMISSION_WAIT_MS` | `admission_wait` | How long a request waits for an application slot. `0` refuses at once |
+| `CELLAR_HANDLER_BUDGET_S` | `handler_budget` | Time for a handler to answer, 300 seconds by default |
+| `CELLAR_MAX_REQUEST_BODY_BYTES` | `max_request_body_bytes` on `NodeConfig` | Largest request body. At most 1 GiB |
+| `CELLAR_MAX_STATELESS_ISOLATES` | `max_stateless_workers` | Worker instances for one application |
+| `CELLAR_TOKIO_THREADS` | Your executor | Threads of the runtime that executes handlers |
+
+A background task keeps its application slot after the reply leaves.
+
+| Budget | Variables |
+| --- | --- |
+| RPC calls that this node sends | `CELLAR_MAX_OUTBOUND_RPC_REQUESTS`, `CELLAR_MAX_OUTBOUND_RPC_BYTES` |
+| RPC calls that this node receives | `CELLAR_MAX_INBOUND_RPC_REQUESTS`, `CELLAR_MAX_INBOUND_RPC_BYTES`, `CELLAR_MAX_INBOUND_RPC_TUNNELS`, `CELLAR_MAX_RPC_TUNNELS_PER_PEER`, `CELLAR_RPC_TUNNEL_IDLE_MS` |
+| RPC values in memory | `CELLAR_MAX_RPC_RESPONSE_BYTES`, `CELLAR_MAX_NATIVE_RPC_DECODE_BYTES`, `CELLAR_MAX_NATIVE_RPC_STACK_BYTES` |
+| [Loaded workers](../crates/cellar/runtime/workers/loader_policy.rs) | `CELLAR_LOADER_MAX_WORKERS`, `CELLAR_LOADER_MAX_WORKERS_PER_PRINCIPAL`, `CELLAR_LOADER_MAX_ENV_BYTES`, `CELLAR_LOADER_MAX_PROPS_BYTES` |
+| [Containers](design/containers.md) | `CELLAR_CONTAINER_RUNTIME`, `CELLAR_CONTAINER_DNS`, or [`EngineOptions`](../crates/cellar/containers/mod.rs) in Rust |
+
+## Deployment and maintenance
+
+| Variable | Rust | Controls |
+| --- | --- | --- |
+| `CELLAR_DEPLOY_POLL_S` | | How often a node looks for a new deployment, 30 seconds by default |
+| `CELLAR_DEPLOY_MAX_AGE_S` | `generation_max_age` | How long a busy cell may stay on the previous deployment |
+| `CELLAR_NATIVE_FLEET` | | `1` makes an executable with an embedded deployment follow the published one |
+| `CELLAR_READY_FLEET_GATE_MS` | `maintenance.readiness_observation_deadline` | When to report a node that is not ready yet. `0` skips the fleet check |
+| `CELLAR_REBALANCE_INTERVAL_MS` | `maintenance.rebalance` | How often cells may move between nodes. `0` turns balancing off |
+| `CELLAR_WAKER_TICK_MS` | `maintenance.wake_period` | How often the fleet looks for overdue alarms of cells that nobody owns |
+
+Startup limits for an embedded node are in
+[`NodeStartupPolicy`](../crates/cellar/node/embedded.rs). Its `recovery_retry_backoff`
+must cover the lease length.
+
+## Shutdown
+
+| Variable | Rust | Controls |
+| --- | --- | --- |
+| `CELLAR_SHUTDOWN_TOTAL_MS` | [`shutdown`](../crates/cellar/node/lifecycle.rs)`.total_ms` | The whole stop, from signal to exit |
+| | `shutdown.token_wait_ms` | How long to wait for another node that is already handing over |
+| | `shutdown.no_progress_ms` | How long a drain may make no progress |
+| `CELLAR_SHUTDOWN_REPORT_JSON` | `NodeOutcome` | `1` prints the result of the stop as JSON |
+
+The command line derives the two shorter waits from the total. Set your supervisor's
+grace period longer than the total, or it kills the node in the middle of a drain.
+[Operations](17-operations.md#stop-a-node) describes a stop step by step.
+
+## Telemetry
+
+| Variable | Controls |
+| --- | --- |
+| `RUST_LOG` | Log filter, `info` when unset |
+| `CELLAR_OTEL` | `1` writes traces to the bucket. A URL sends them to an OTLP collector. Off when unset |
+| `CELLAR_OTEL_BUCKET`, `CELLAR_OTEL_RETENTION` | Another bucket for traces, and how long to keep them |
+| `CELLAR_OTEL_FLUSH_MS`, `CELLAR_OTEL_FLUSH_BYTES` | How long, or how much, traces collect in memory before they are sent |
+| `OTEL_SERVICE_NAME`, `OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG` | Service name and sampling |
+| `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_EXPORTER_OTLP_TIMEOUT` | Collector credentials and deadline |
+
+An embedded `Node` sets up no exporter of its own.
+[Observability](15-observability.md) shows what each signal contains.
+
+## Raft cell groups
+
+[Raft cell groups](design/multi-raft/README.md) are `Experimental`. You configure them
+in Rust only, with [`RaftCellsConfig`](../crates/cellar/durability/raft/group_host/mod.rs),
+and no variable changes them.
+
+## Configurations that Cellar refuses
+
+| Configuration | Reason |
+| --- | --- |
+| One address for both listeners | Peers and the public need separate access rules |
+| A second process on the same data directory | Two writers would corrupt local state |
+| A local node that releases evicted cells | It holds the only copy of their data |
+| Peer credentials that name another node | Peers reject signatures from the wrong source |
+| Different buckets or prefixes for leases, ownership and data | One fleet must have one authority |
+| A zero where a positive value is required | `0` would stop the work that the setting limits |

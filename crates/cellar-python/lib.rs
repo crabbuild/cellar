@@ -1,7 +1,8 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 #![recursion_limit = "256"]
-#![doc = include_str!("README.md")]
+// The README's example needs `embed`, so doctests without it skip the page.
+#![cfg_attr(any(feature = "embed", not(doctest)), doc = include_str!("README.md"))]
 #![warn(clippy::disallowed_methods, clippy::disallowed_types)]
 
 #[cfg(feature = "embed")]

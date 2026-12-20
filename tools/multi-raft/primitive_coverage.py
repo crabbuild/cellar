@@ -27,7 +27,7 @@ import tarfile
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
-PACKAGE = Path("docs/design/multi-raft/cell-groups")
+PACKAGE = Path("tools/multi-raft/release")
 CONTRACTS = ("primitive-inventory.json", "primitive-coverage-requirements.json",
              "primitive-coverage.schema.json")
 LANGUAGE_ROOTS = {

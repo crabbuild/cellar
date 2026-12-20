@@ -1,3 +1,0 @@
-Source: e55e6cb52b42922db06686369849cf0b4ad0130b
-Command: ["cargo", "format", "--check"]
-Checked 711 Rust files

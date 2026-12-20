@@ -2,7 +2,7 @@
 
 //! Shared-group process sessions owned by the provider and scoped to the
 //! invocation that opened them; see
-//! `docs/design/multi-raft/cell-groups/container-sessions.md`.
+//! `docs/design/multi-raft/primitives.md`.
 use super::{
     backend::{ContainerReply, ContainerSession, ContainerSessionRequest, Handle},
     ExecInfo, ExecOutput, TerminalSize,

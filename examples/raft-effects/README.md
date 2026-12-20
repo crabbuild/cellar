@@ -1,58 +1,118 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# Committed producer/receiver recovery
+# Raft effects
 
-This finite development example runs three physical Node instances on one
-machine, with a configured range group in each Producer and Receiver namespace.
-Logical cells enroll into those groups through the shared runtime; cell handles
-do not create Raft machines. A producer command
-updates SQL and appends a signed outbox intent atomically. The owned scheduler
-commits an attempt, sends it through `RaftNativeEffectSink`, verifies the durable
-receiver receipt and commits source settlement. The receiver's SQL mutation and
-deduplication receipt share a normal S3-gated command transaction.
+Send an event from one replicated cell to another, and apply it once even when the
+sender's leader stops.
 
-The drill acknowledges one producer command with S3 durability, stops its
-primary, retries the same command on the replacement and checks replicated
-delivery progress and one receiver mutation. Running it again with the same
-directory resumes retained replica disks and returns the same durable receipts.
-The application uses explicit development keys and local TLS certificates.
-Do not use these identities or keys for production.
+[Primitives design](../../docs/design/multi-raft/primitives.md) · [Classes](effects.rs) · [Drill](main.rs)
+
+```mermaid
+sequenceDiagram
+    participant D as Drill
+    participant P as Producer group
+    participant R as Receiver group
+    D->>P: Emit 7, command 2
+    Note over P: Commit the new value and the event together
+    P-->>D: Receipt, after S3 coverage
+    D->>P: Stop the leader
+    D->>P: Emit 7, command 2 again
+    Note over P: The new leader finds the stored receipt
+    P-->>D: The same receipt
+    P->>R: Signed event
+    Note over R: Commit the new value and a receipt together
+    R-->>P: Signed receipt
+    Note over P: Commit the settlement
+```
+
+The drill runs three nodes in one process. `Producer` and `Receiver` are separate
+namespaces with one group each. It checks that the receiver's value is 7, not 14.
+
+## Run it
+
+You need the Rust toolchain and Python 3.11 or newer. From the repository root:
 
 ```sh
 cargo build --locked -p cellar-main --bin cellar-raft-effects
 python3 examples/raft-effects/smoke.py \
-  "${CARGO_TARGET_DIR:-$PWD/target}/debug/cellar-raft-effects" /tmp/cellar-effects-demo \
+  target/debug/cellar-raft-effects examples/.cellar/raft-effects \
   crates/cellar/transport/tcp/fixtures/ca.der \
   crates/cellar/transport/tcp/fixtures/server.der \
   crates/cellar/transport/tcp/fixtures/key.der
 ```
 
-Use a new directory for a new drill; keep the same directory between its two
-runs. Provisioning writes the exact archive creation intents before committing
-their counters. Retained startup only opens those identities and refuses missing
-metadata; it never recreates an archive. A partially provisioned directory requires
-explicit recovery. Predecessor per-cell directories are not migrated by this drill. The runner checks the executable digest before and after each run, retains
-its logs and verifies `result.json`. The binary accepts those same four data/TLS
-arguments for an individual run. Every successfully started service and Node is
-joined on success or startup failure. A stopped primary can report ambiguous
-internal work, which the replacement reconciles from committed state; the report
-records the retained-call count. A fresh harmless Producer command follows the
-observed settlement; its S3 receipt proves coverage at or beyond that observation.
-Failover retries preserve the same command identity, input and original deadline;
-definite readiness refusals do not establish rollback. Final shutdown lets Node
-seal admission and drain application producers before inspecting the joined Raft
-report, which still requires no unresolved local producers and no failed groups.
-Retain disks and
-the catalog: this example does not grant permission to discard unarchived data.
+The script runs the drill twice on the same disks. The second run must return the
+same receipts and change nothing:
 
-Lanes retain one immutable request until source settlement, and receivers retain
-the latest receipt for each authorized lane. Generic command receipt limits still
-apply; this component does not add automatic pruning or promise indefinite
-operation through an outage. Its default payload bound is 32 KiB. There is no
-generic HTTP or arbitrary external exactly-once guarantee: a custom sink must
-honor its memory/cancellation bounds and return a valid configured receiver
-receipt. Native application code is trusted, rather than OS-sandboxed.
+```text
+Two producer/receiver runs passed; executable sha256=...; logs=.../raft-effects
+```
 
-These local processes demonstrate the stated recovery behavior. Physical zone
-loss, large-cluster capacity, the release soak and federation have separate gates
-in the [multi-Raft implementation plan](../../docs/design/multi-raft/implementation-plan.md).
+Each run writes `examples/.cellar/raft-effects/result.json`:
+
+```json
+{
+  "emitted": 1,
+  "primary_replaced": true,
+  "producer_value": 7,
+  "receiver_value": 7,
+  "settled": 1,
+  "stopped_primary_retained_calls": 0
+}
+```
+
+`settled` counts the events whose receipt the producer has committed. The last field
+counts calls that the stopped leader left unfinished, so it can vary. The new leader
+reconciles them from committed state.
+
+## Send and receive
+
+The producer declares a lane with a fixed target, then emits inside a command. The
+event and the SQL change commit together or not at all:
+
+```rust
+let outbox = RaftOutbox::new(key, RaftOutboxLimits::default())?
+    .binding(LANE, BINDING, target, routing)?;
+
+// Inside the "Emit" command:
+context.sql().execute("UPDATE producer SET value=value+?1", [amount])?;
+Ok(context.emit(LANE, input)?.to_be_bytes().to_vec())
+```
+
+The receiver names the sources that it trusts, then handles each event in one
+transaction with its receipt:
+
+```rust
+.inbox("Receive", [43; 32], inbox, |context, payload| {
+    let amount = i64::from_be_bytes(payload.try_into()?);
+    context.sql().execute("UPDATE receiver SET value=value+?1", [amount])?;
+    Ok(amount.to_be_bytes().to_vec())
+})?
+```
+
+A node delivers only when its host options set `RaftHostOptions::effects`. A class
+with an outbox refuses to start without it.
+
+## What you can rely on
+
+| Concern | Behavior |
+| --- | --- |
+| Repeats | A lane resends identical signed bytes until it has a receipt. The receiver answers a repeat from its stored receipt. |
+| Order | A lane delivers one event at a time, in order. Other lanes continue. |
+| Refusal | An event that the receiver keeps refusing blocks its lane. There is no dead-letter queue. |
+| Settlement | Only a valid signed receipt settles an event. An HTTP 200 does not. |
+| Trust | The receiver checks the source, the lane and the signature before it runs your code. |
+| Backpressure | `emit` returns `Overloaded` when the outbox is full, and the command commits nothing. |
+
+Delivery to a system outside Cellar needs your own `RaftEffectSink`, which must
+return a receipt signed for the configured target.
+
+## Adapt it safely
+
+- The keys in [main.rs](main.rs) and the TLS files are public development values.
+- Copy the namespace setup from the [counter example](../raft-counter/README.md). It
+  uses the public provisioning API, and this drill uses an unstable one.
+- Lanes, limits, targets and keys are part of the class contract. Changing one needs
+  a fresh namespace.
+- Keep the whole directory between runs. A later run opens the archives that the first
+  run created, and never creates them again.

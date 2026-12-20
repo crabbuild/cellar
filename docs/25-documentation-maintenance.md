@@ -1,114 +1,133 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# Maintain the documentation library
+# Maintain the documentation
 
-Edit the Markdown guides, keep their source links accurate and run the
-documentation checker before submitting changes. `catalog.json` indexes the
-library; `index.html` displays it offline with interactive SVG flows. This guide
-explains which files to edit, regenerate and verify.
+The code is the source of truth. Documents explain what Cellar does, show how to
+use it, and link to the code for everything else.
 
-![Documentation in the delivery loop](diagrams/team-delivery.svg)
+```text
+ purpose  →  diagram  →  example  →  table of rules  →  links to the code
+ one line    how it       copied      limits and         where the reader
+             fits         from code   guarantees         checks the details
+```
 
-## Files and generation
+## Choose the right document
 
-| Content | Location | Edit rule |
+| Document | Location | It answers |
 | --- | --- | --- |
-| Usage guides | `docs/` | Edit Markdown directly |
-| Designs, delivery plans, and qualification ledgers | `docs/design/` | Keep contracts and recorded status distinct |
-| Architecture decisions | `docs/adr/` | Preserve decision provenance |
-| Team templates | `docs/templates/` | Keep reusable fields explicit |
-| Diagrams and PNG previews | `docs/diagrams/` | Edit generator definitions and regenerate |
-| Retained evidence | Beside its design package | Preserve recorded bytes, hashes, and original command paths |
+| Guide | `docs/NN-topic.md` | How do I do this with Cellar? |
+| Crate README | `crates/*/README.md` | What is this crate, and how do I call it? |
+| Example README | `examples/*/README.md` | What does this show, and how do I run it? |
+| Tool README | `tools/**/README.md` | How do I run it and read the result? |
+| Design | `docs/design/` | Why does it work this way, and what does it guarantee? |
+| Decision record | `docs/adr/` | Which constraint did we accept, and why? |
 
-`tools/docs/build.py` generates the catalog, explorer and SVGs from the checked-in
-guide metadata and explicit flow definitions. Static concept diagrams and
-visual-gallery metadata live in `tools/docs/illustrations.py`. Edit those
-sources rather than the generated SVG, catalog or explorer. Edit guide prose directly.
-Design documents declare a single-line `Purpose: ...` after their title. The generator uses that line and the title for catalog metadata. Regenerate after adding, moving, or retitling a design, changing its purpose, or editing diagram definitions.
+Keep work records out of the repository. They go stale, and Git and GitHub
+already hold them.
 
-```sh
-python3 tools/docs/build.py
-python3 tools/docs/check.py
-```
-
-The checker validates document/catalog coverage, local link targets/anchors,
-SVG XML/IDs and browser asset references. Open `docs/index.html` directly for
-offline use, or serve the repository to preserve source links:
-
-```sh
-python3 -m http.server 8765 --bind 127.0.0.1
-```
-
-Then browse `http://127.0.0.1:8765/docs/index.html`. Scripts in Markdown image
-embeds are disabled by renderers; standalone SVG documents or explorer objects
-enable interaction. Browsers with scripting disabled still show labeled
-static flows and explanatory text. The explorer exposes source-document links;
-it is not an application hosting service.
-
-## Change responsibilities
-
-| Change | Update together |
+| Instead of committing | Use |
 | --- | --- |
-| SDK behavior or signature | Builder guide, API map, source links and runnable example/test |
-| Ownership/proof/recovery | Architecture, relevant flow, operations, ADR and qualification gates |
-| Limit or default | Configuration table, capacity interpretation, effective-policy evidence |
-| Manifest/CLI/artifact | Packaging, CLI reference, example configuration and compatibility policy |
-| New validation result | Sources/evidence ledger with exact source/image, workload and limitations |
-| Team adoption | Fill concrete owners/targets/thresholds in copies of templates |
+| Progress logs, ledgers, handoffs, task lists | GitHub issues and pull requests |
+| Dated benchmark or qualification results | The command that reproduces them |
+| Raw logs, reports and evidence bundles | CI artifacts |
+| Commit hashes, pull request numbers, dates | Git history |
 
-### Writing standard
+## Write for scanning
 
-- State each page’s purpose in its opening paragraph.
-- Use formal, concise language, active voice, and sentence case headings.
-- Keep prose paragraphs below approximately 60 words. Use tables for mappings and lists for parallel requirements.
-- Define unfamiliar terms or link to the [glossary](24-glossary.md).
-- Add focused diagrams and implementation links near the contract they explain.
+[`style.py`](../tools/docs/style.py) enforces these limits:
 
-Introduce code blocks, label fragments as fragments and explain the expected
-result of runnable commands. Preserve error meanings, limits, retry rules and
-recovery requirements when shortening prose. Each crate README should explain
-its purpose, entry points, examples, validation and links to the owning guides.
+| Element | Limit |
+| --- | --- |
+| Paragraph | 60 words |
+| List item | 50 words |
+| Table cell | 35 words |
+| Prose without a heading, list, table, diagram or code | 150 words |
+| Design document | 250 lines |
+| Any other document | 450 lines |
 
-Keep observed behavior separate from recommended application patterns and
-future gates. A result from an older image must retain its provenance. Do not
-update a “reviewed at” hash to an uninspected release. Source links remain
-relative so they resolve in the checkout and repository hosting.
+- Open with one sentence that states the purpose.
+- Use active voice, sentence-case headings, and one term for one concept. The
+  [glossary](24-glossary.md) defines the shared terms.
+- Put options, limits and errors in tables. Put parallel requirements in lists.
+- Link to a constant or type instead of repeating its value or fields.
 
-## Move a design package
+## Show working code
 
-1. Move its Markdown, schemas, task inventories, inspectors, and retained evidence together.
-2. Rebase repository links and current command paths. Update CI path filters and ignore rules.
-3. Adjust inspector repository roots without weakening evidence checks or refreshing historical source hashes.
-4. Preserve raw evidence bytes. Paths inside a retained log describe the original run; they are not current instructions.
-5. Regenerate the catalog and run documentation and inspector checks.
+Copy examples from code that compiles: an example, a test or a public API. Trim
+them, then link to the full source. Never invent a call to make a point.
 
-The fleet inspector requires ignored `.cellar/raft-perf/fleet-operations/` completion records and their logs. A fresh checkout can lack them. Restore those artifacts to audit DONE tasks; missing records remain failures.
+These files are also crate documentation, so CI compiles their Rust blocks:
 
-## Visual review
+| Crate | Files |
+| --- | --- |
+| `cellar` | `application/README.md` |
+| `cellar-axum`, `cellar-egress`, `cellar-python` | `README.md` |
+| `cellar-container` | `README.md` and each hosted provider guide |
 
-After generation, open each flow, step through nodes, toggle the failure branch,
-and test keyboard selection. Check the catalog's role/search filters, narrow
-layout, focus indicators and reduced-motion behavior. Render SVGs at 2× for
-shareable static previews and inspect them for clipping/overlap. The diagram
-skill's local `scripts/main.ts` can perform SVG-to-PNG conversion; PNG is a
-preview, while SVG remains the editable visual artifact.
+Mark a block `rust,no_run` when it needs a server, and `rust,ignore` only when it
+is a fragment.
 
-When that renderer lacks working system-font support, the optional
-`python3 tools/docs/render.py` renders all diagrams in a private local Chromium
-session through an already installed `agent-browser`. It produces the checked-in
-2× PNG previews with labels, without adding an application dependency.
-Pass diagram stems to regenerate selected previews:
+## Pick a diagram
 
-```sh
-python3 tools/docs/render.py sdk-lifetimes command-retries event-delivery
+| To show | Use |
+| --- | --- |
+| Calls between components over time | Mermaid `sequenceDiagram` |
+| States and transitions | Mermaid `stateDiagram-v2` |
+| Decisions or data flow | Mermaid `flowchart` |
+| Directory trees, byte layouts, small topologies | ASCII in a `text` block |
+| A concept that several documents share | SVG in [`docs/diagrams`](diagrams) |
+
+Keep Mermaid portable: quote labels that contain punctuation, use no semicolons
+or HTML, and stay within six participants or twelve nodes. Give every SVG a
+title, a description and a `viewBox`.
+
+## Write a design document
+
+A design stays useful after the code lands. Record the idea, the guarantees and
+the reasons, and leave the mechanics to the code.
+
+```markdown
+# Feature name
+
+Purpose: One sentence that the documentation index reuses.
+
+Status: **Implemented** · [Usage](...) · [Example](...) · [Code](...)
+
+## How it works        one diagram and a short walkthrough
+## Use it              a trimmed, compiled example
+## Guarantees          a table: concern, behavior
+## Limits              what it does not do
+## Decisions           a table: decision, reason, alternative rejected
+## Code map            a table: concern, source file
 ```
 
-Every new SVG needs a title, descriptive alternative text, a `viewBox`, readable
-labels and a caption in its guide. Keep fonts local and include no external
-resources. Use a focused diagram at the relevant explanation rather than
-repeating an unrelated architecture image.
+| Status | Meaning |
+| --- | --- |
+| `Implemented` | Shipped. The code decides any disagreement. |
+| `Experimental` | Shipped behind an explicit opt-in, or not yet qualified for production. |
+| `Proposed` | Not built. Describe the problem, the idea and the open questions. |
 
-Documentation-only changes need documentation integrity/browser checks and the
-repository checks applicable to changed surfaces. Do not claim the full SDK,
-Docker fleet harness or production qualification ran unless it actually did.
-Record material limitations in the final handoff.
+When an implementation lands, delete its plan, shorten the design, and update its
+row in the [design index](design/README.md). See [HTTP hosting](design/http-hosting.md)
+for a model.
+
+## Check your change
+
+```sh
+python3 tools/docs/style.py docs/05-sdk-and-lifetimes.md   # one draft
+python3 tools/docs/build.py                                # regenerate
+python3 tools/docs/check.py                                # everything CI checks
+```
+
+`build.py` writes these files, so edit their sources instead:
+
+| Generated | Source |
+| --- | --- |
+| `docs/catalog.json`, `docs/index.html` | Titles and `Purpose:` lines, [`build.py`](../tools/docs/build.py), [`explorer.html`](../tools/docs/explorer.html) |
+| `docs/diagrams/*.svg` | [`build.py`](../tools/docs/build.py) and [`illustrations.py`](../tools/docs/illustrations.py) |
+| `crates/*/README.crates.io.md` | The `README.md` beside it, with links pinned to the crate version |
+
+Preview a page on GitHub, or open [index.html](index.html) for the offline
+explorer. Check that each diagram reads well in light and dark themes. To share a
+diagram as an image, run `python3 tools/docs/render.py architecture`; Git ignores the
+PNG.

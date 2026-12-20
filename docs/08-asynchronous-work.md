@@ -2,328 +2,259 @@
 
 # Alarms, queues, workflows and scheduled work
 
-Choose background execution by what must survive a failure: a cell deadline,
-a queued message, a workflow step or a published event. Use the comparison below
-to select a mechanism, then define its retry, deduplication and external-effect
-contract.
+Run work outside a request: at a chosen time, on a calendar, through a consumer,
+or in steps that survive a crash.
 
-The [transactional outbox and durable event delivery design](design/002-outbox-streams-subscriptions.md)
-has a native implementation under development: `db.tx`/`tx.emit`, ordered stream
-reads, resumable subscription leases and atomic consumer inbox receipts. The
-[stream example](../examples/durable-streams/README.md) runs those APIs through a
-bucket-backed node. Open fleet/release qualifications remain explicit in the
-[implementation status](design/outbox-implementation-status.md); this is not a
-released production guarantee.
+| You want to | Use | Delivery | Example |
+| --- | --- | --- | --- |
+| Wake one cell at a chosen time | [Alarm](#alarms) | At least once | [alarm](../examples/alarm/README.md) |
+| Run on a calendar | [Cron schedule](#cron-schedules) | At least once per occurrence | [cron](../examples/cron/README.md) |
+| Hand jobs to a consumer, in any order | [Queue](#queues) | At least once per message | [queues](../examples/queues/README.md) |
+| Run a process that waits, retries and compensates | [Workflow](#workflows) | At least once per step, until its result is saved | [workflow](../examples/workflow/README.md) |
+| Publish ordered facts that consumers can replay | [Event stream](#event-streams) | At least once, in order for each source | [durable-streams](../examples/durable-streams/README.md) |
+| Finish a small task after the response | `Context::wait_until` | Best effort. A crash loses it. | [async](../examples/async/README.md) |
 
-![Interactive asynchronous delivery](diagrams/async-flow.svg)
+## Expect every job twice
 
-| Mechanism | Use it for | Correctness boundary |
-| --- | --- | --- |
-| `Context::wait_until` | Bounded work attached to an event after its response | Participates in drain; no crash-survival guarantee by itself |
-| Cell alarm | A persisted cell-local deadline | Handler must tolerate failure/re-execution |
-| Durable wake discovery | Discover cells with persisted wake/alarm obligations | Framework recovery and ownership cover wake lifecycle |
-| Framework outbox + stream | Commit business state and an event obligation together, then consume with replay | One source database is atomic; append/ack are separate durable operations; inbox protection lasts while receipts are retained; under implementation |
-| Queue | Decouple producer and consumer throughput | Define ack, retry, deduplication, poison-message handling |
-| Workflow | Multi-step durable business process | Stable replay and external-effect idempotency |
-| Cron | Periodically create/check work | Invocation is not proof of one completed business job |
+A crash can fall between your effect and its settlement, so each durable
+mechanism can deliver the same work again. Commit a business key together with the
+effect, and skip work whose key exists.
 
-For the complete producer/consumer contract and outcome handling, see
-[outbox, streams and subscriptions](26-event-delivery.md).
+```mermaid
+sequenceDiagram
+    participant S as Alarm, cron, queue or workflow
+    participant H as Your handler
+    participant C as Cell that owns the effect
+    S->>H: Deliver job 42
+    H->>C: Commit the effect and key 42 together
+    Note over H: Crash before settlement
+    S->>H: Deliver job 42 again
+    H->>C: Key 42 exists, so change nothing
+    H-->>S: Settle
+```
 
-## Cell alarms
+For an external service, send the key as its idempotency key. If the service has
+none, ask it for the result before you repeat the call. Test both paths by stopping
+the process at the crash point.
 
-Use `Storage::set_alarm` with an absolute millisecond timestamp and handle
-`Invocation::Alarm { scheduled_ms }`. `get_alarm` and `delete_alarm` inspect or
-clear it. Persist work state and schedule changes consistently with your
-business mutation. On invocation, load durable state, determine what remains,
-and finish, retry with a bounded policy, or record terminal failure.
+The code below comes from the examples in the table. There, `support` holds small
+shared helpers.
 
-`scheduled_ms` is the current delivery deadline; native retry backoff can change
-it. Persist a business occurrence ID atomically with the alarm, and use that ID
-for receipts. Commit the receipt and its business effect in the same checked
-batch, retaining the identity through retries. A delivery timestamp alone does
-not identify an immutable business occurrence.
+## Alarms
 
-The actor's operation deadline can expire while an alarm handler is still
-running. The same dispatch stays active until the runtime reports an outcome
-or the activation is retired. The handler budget and shutdown cancellation
-still apply. If dispatch fails after a newer alarm was installed, the earlier
-wake entry cannot authorize eviction while the newer alarm lacks coverage.
-
-An alarm is not a hard real-time SLA. Delays can include ownership recovery,
-load and dependency outages. Define overdue-work metrics and reconciliation.
-Alarm/wake coverage must survive eviction and shutdown; do not discard the
-record because a cell is idle.
-
-## Queue settlement
-
-The producer exposes `send`, `send_value`, `send_batch` and `metrics`.
-Consumer `queue::Event` provides messages, queue identity and settlement methods.
-Messages expose `ack` and `retry`; events expose `ack_all` and `retry_all`.
-Read the configured consumer policy and test its retry behavior instead of
-assuming a universal delivery count or exactly-once execution.
-
-Give business messages stable IDs. Commit a consumer receipt with its local
-state change before acknowledging. External calls require receiver idempotency
-or reconciliation.
-
-Configure `dead_letter_queue` on the consumer to transfer messages that exhaust
-the retry budget; without a destination, exhausted messages are removed. The
-[queue project](../examples/queues/project.json) declares a dead-letter queue.
-Define inspection and replay procedures, and account for retention in both
-queues. Destination acceptance starts a new age and attempt count; preserve
-application IDs when reconciling earlier delivery history.
-
-In shared groups, a dead-letter or redrive attempt records a retry boundary and
-durable wake before dispatching to its destination. The boundary uses the
-invocation's remaining deadline; cancellation or a lost reply leaves the same
-transfer eligible for retry. Claiming a transfer preserves its identity and
-consumer-attempt count. Newly marked work carries its ready time so continual
-arrivals cannot displace an older expired retry. Source rows are removed only
-after destination acceptance reaches the required durability; destination
-transfer receipts deduplicate retries within their retention period.
-
-## Run a workflow inside a business cell
-
-Enable `cell_workflow::Policy` through the class's
-[cell storage capabilities](06-storage-transactions.md#opt-in-cell-storage-handles).
-`tx.workflow()` persists application-defined checkpoints in protected
-tables in the current cell's database. One cell can host multiple instances
-identified by application-chosen IDs. By default the cell holds up to 128
-active and terminal instances with payloads up to 4 KiB. A class can raise
-these limits to 1,024 instances and 16 KiB per payload.
-
-Create, transition and remove instances from an exact `Storage::tx` view.
-Every transition checks the last observed `Revision`. A stale revision refuses
-the transition, even if a terminal instance was removed and its ID reused.
-Choose `Completed`, `Failed` or `Cancelled` to end an instance and clear its
-deadline. Retain terminal checkpoints through the application's replay window.
-For retries that must return the original result, commit a command receipt with
-the transition. External effects still need a stable receiver idempotency key.
-
-Use `next_deadline()` to set the cell's existing alarm in the transaction that
-changes workflow deadlines. If the cell has other timers, set the alarm to the
-minimum across all of them. Here the application uses its alarm for workflow
-deadlines only:
+A cell has one alarm. Set it in the transaction that records the work, then handle
+it in the same cell:
 
 ```rust
-let db = ctx.storage()?;
-db.tx(|tx| {
-    let workflows = tx.workflow()?;
-    let revision = workflows.create("merge:42", b"pending", Some(deadline_ms))?;
-    if let Some(due) = workflows.next_deadline()? {
-        tx.set_alarm(due)?;
+storage.transaction_sync(|tx| {
+    tx.put_json("status", &serde_json::json!("pending"))?;
+    tx.set_alarm(support::now_ms() + 500)
+})?;
+
+// Later, in the same cell's `invoke`:
+Invocation::Alarm { scheduled_ms } => {
+    storage.transaction_sync(|tx| {
+        if tx.get_json("last")?.and_then(|v| v.as_i64()) != Some(scheduled_ms) {
+            tx.put_json("last", &serde_json::json!(scheduled_ms))?;
+            tx.put_json("status", &serde_json::json!("fired"))?;
+        }
+        Ok(())
+    })?;
+    Ok(Output::Done)
+}
+```
+
+| Concern | Behavior |
+| --- | --- |
+| Durability | On a bucket-backed host, the response waits until the wake is stored. An acknowledged alarm survives eviction, restart and owner loss. |
+| Time | Never before the deadline. Later when the owner is busy or recovering. |
+| Settlement | `Ok` consumes the alarm. An alarm that the handler sets or deletes takes priority. |
+| Retry | An error or a panic retries with [backoff](../crates/cellar-logic/alarm.rs). After six failed retries the alarm is deleted, so keep the job itself in cell state. |
+| After a crash | The alarm fires again with the same `scheduled_ms`. A retry after a failure carries a new value, so key on your own job ID if the handler can fail after it commits. |
+| Several deadlines | A new alarm replaces the pending one. Store every deadline and arm the earliest. |
+
+## Cron schedules
+
+Declare five-field UTC [expressions](../crates/cellar-logic/cron.rs) in the project
+file, for example `"crons": ["* * * * *"]`. Deduplicate each occurrence by its
+expression and time:
+
+```rust
+Invocation::Scheduled(event) => {
+    let args = cellar::engine_api::RpcData::Json(
+        serde_json::json!({ "key": format!("{}:{}", event.cron, event.scheduled_ms) })
+            .to_string(),
+    );
+    context.namespace("COUNTERS")?.get_by_name("cron-ticks")
+        .rpc(&context, "increment_once", args).await?;
+    Ok(Output::Done)
+}
+```
+
+| Concern | Behavior |
+| --- | --- |
+| Placement | One reserved cell owns the application's calendar. An occurrence runs once for the fleet, not once per node. |
+| Settlement | Each matching expression is a separate invocation, and `Ok` settles it. |
+| Retry | Uses the alarm backoff, until its limit or the next occurrence. Call `event.no_retry()` to decline. |
+| After a crash | The unfinished expression runs again with the same `scheduled_ms`. |
+| After downtime | One overdue occurrence runs, then the calendar resumes. Other missed occurrences are not replayed. |
+| New version or schedule | Drops a pending retry of the old one. |
+| Weekdays | `1` is Sunday and `7` is Saturday. `0` is refused, so prefer names such as `MON-FRI`. |
+
+## Queues
+
+Bind a producer and declare a consumer policy in the `primary` object of the
+[project file](../examples/queues/project.json). Time fields are in seconds:
+
+```json
+{
+  "bindings": [{ "type": "queue", "name": "JOBS", "queue": "native-queues-example-jobs" }],
+  "queue_consumers": [{
+    "queue": "native-queues-example-jobs",
+    "max_batch_size": 10, "max_batch_timeout": 1,
+    "max_retries": 2, "retry_delay": 1,
+    "dead_letter_queue": "native-queues-example-dead"
+  }]
+}
+```
+
+Send from any handler, then settle each message in the consumer:
+
+```rust
+producer.send(context, Body::Json(body), SendOptions::default()).await?;
+
+// For `Invocation::Queue(incoming)`:
+queue::dispatch(incoming, move |event| async move {
+    for message in event.messages() {
+        let Body::Json(body) = &message.body else {
+            message.retry(Some(1))?;
+            continue;
+        };
+        let key = body["id"].as_str().ok_or_else(|| support::reject(400, "job id missing"))?;
+        let args = RpcData::Json(serde_json::json!({ "key": key }).to_string());
+        context.namespace("COUNTERS")?.get_by_name("queue-effects")
+            .rpc(&context, "increment_once", args).await?;
+        message.ack()?;
     }
-    Ok(revision)
+    Ok(())
+}).await
+```
+
+```mermaid
+stateDiagram-v2
+    [*] --> Ready: send
+    Ready --> Leased: deliver in a batch
+    Leased --> [*]: acknowledged
+    Leased --> Ready: retry, handler error or expired lease
+    Leased --> DeadLetter: retries exhausted
+    Leased --> Deleted: retries exhausted, no dead-letter queue
+    DeadLetter --> Ready: redrive
+```
+
+| Concern | Behavior |
+| --- | --- |
+| Settlement | `Ok` acknowledges every message you did not retry. An error retries every message you did not acknowledge. The first decision for a message wins. |
+| Retry delay | The `retry` argument, else `retry_delay`, else none. Use `message.attempts` to build your own backoff. |
+| Retry limit | `max_retries`, then `dead_letter_queue`. Without a dead-letter queue the message is deleted. |
+| After a crash | The lease expires and counts as a failed attempt. A late settlement of the old lease is refused. |
+| Lost `send` reply | The message may be stored, and sending again creates a second one. Put a business key in the body. |
+| Retention | Old messages and dead letters are deleted by age. See `retention_ms` in [`Limits`](../crates/cellar-logic/queue.rs). |
+
+With `CELLAR_BUCKET` set, inspect a queue or return dead letters to their source.
+`cellar queue purge` deletes messages for good:
+
+```sh
+cellar queue info native-queues-example-jobs
+cellar queue redrive native-queues-example-dead --limit 10
+```
+
+## Workflows
+
+A [workflow](../crates/cellar/application/workflow/mod.rs) is a function whose named
+steps are journaled. Register it with `Registry::workflow` and bind it as a
+`workflow` in the project file:
+
+```rust
+async fn report(_: Context, event: Event, step: Step) -> anyhow::Result<StructuredValue> {
+    let config = StepConfig::default()
+        .retries(Retries::new(3, "5 seconds"))
+        .timeout("1 minute");
+    let prepared = step.run_with("prepare", config, move |_| async move {
+        Ok(event.payload)
+    }).await?;
+    step.sleep("delay", "1 minute").await?;
+    step.wait_for_event("approval", WaitOptions::new("approve").timeout("1 hour")).await?;
+    step.run("publish", move |_| async move { Ok(prepared) }).await
+}
+```
+
+The function reruns from the top whenever it resumes. Finished steps return their
+saved results:
+
+```mermaid
+sequenceDiagram
+    participant W as Workflow function
+    participant J as Instance journal
+    participant X as External service
+    W->>J: Run prepare, save its result
+    W->>X: Run publish with an idempotency key
+    Note over W,X: Crash before the result is saved
+    J-->>W: Replay returns the saved prepare result
+    W->>X: Run publish again with the same key
+    W->>J: Save its result and complete
+```
+
+| Concern | Behavior |
+| --- | --- |
+| Retry | A failing step retries by its `StepConfig`. `StepFailure::non_retryable` stops at once. |
+| After a crash | A step without a saved result runs again. `step.idempotency_key(&attempt)` stays the same across retries and owners. |
+| Failure | An unhandled step error runs the rollback handlers in reverse order, then ends the instance as `Errored`. |
+| Lost `create` reply | Creating an existing ID is an error. Call `get` with the same ID. |
+| Events | `send_event` is stored until a step consumes it. It does not deduplicate, and a finished instance refuses it. |
+| Retention | `default_retention` in the binding sets it. An expired instance is deleted with its journal, and its ID is free again. |
+
+Keep replay deterministic:
+
+- Keep the name and kind of each step stable while instances run.
+- Read clocks, random values and external state only inside a step.
+- Wait only through a step, and never start a step inside another step's callback.
+
+| To | Use |
+| --- | --- |
+| Compensate a completed step | `step.run_with_rollback` with `RollbackOptions::new` |
+| Save a large binary result | `step.run_stream` |
+| Create many instances | `Workflow::create_batch_with` |
+| Follow an instance from a saved cursor | `Instance::subscribe` |
+| Start instances on a calendar | `schedules` in the binding. A retried occurrence reuses its instance. |
+| Hide a step's input and output from history | `sensitive` in `StepConfig`. Workflow parameters and results stay visible. |
+| Show a diagram in the console | `definition` in the binding. Fleet metadata readers can see it. |
+
+When one cell owns the whole process, keep its checkpoints there instead.
+`tx.workflow()` stores them with your business data, and your alarm handler drives
+each step. See [cell primitives](design/cell-primitives.md).
+
+## Event streams
+
+Commit state and an event together. Named subscriptions then consume the event at
+their own pace:
+
+```rust
+db.tx(|tx| {
+    tx.put_json("order", &encoded)?;
+    tx.emit(&events, event.clone())?;
+    Ok(())
 })?;
 ```
 
-On `Invocation::Alarm`, read a bounded page with `due(scheduled_ms, limit)`.
-Advance or reschedule each selected revision in a transaction, then rearm to
-the earliest remaining deadline. A due read has no claim or execution side
-effect. Clear a workflow-only alarm when a command removes its last deadline.
-Use the same ordinary alarm callback on a Raft class with native
-ingress enabled. A class using registered commands can use its declared named
-alarm handlers. Both paths use the existing durable wake and proof contract.
+Delivery to the stream retries until the stream accepts the event, and later events
+from the same source wait behind it. A consumer commits its effect with an inbox
+receipt, then acknowledges the exact batch that it leased. After a crash the batch
+is leased again, and the receipt suppresses the repeated effect.
 
-Cell-local workflows execute application state transitions. Use the workflow
-binding below for named-step replay, recorded retries and compensation.
+Event delivery is experimental. The [event delivery guide](26-event-delivery.md)
+covers declaration, consumers and recovery.
 
-## Define replay-safe workflows
+## Shared-group cells
 
-Register workflow handlers through `Registry::workflow`. Workflow instances
-support creation, status, event delivery, pause/resume, restart, termination and
-deletion. Replay uses named recorded steps; keep step names and meaning stable
-for running instances. Test old instances after a new executable is deployed.
-Capture nondeterministic decisions through the durable step mechanism rather
-than recomputing them on replay. An external step may run and lose its response;
-use stable receiver-side keys.
-
-The workflow handler receives `workflow::Step`. Use `step.run(name, callback)`
-for a recorded step, or `step.run_with(name, config, callback)` to set retries
-and a timeout. Rust reserves `do`, so `run` is the equivalent of Cloudflare's
-`step.do`. Duration strings can be passed directly to `sleep` and configuration
-builders:
-
-```rust
-let config = StepConfig::default()
-    .retries(Retries::new(3, "5 seconds"))
-    .timeout("1 minute");
-let result = step.run_with("prepare", config, move |_| async move {
-    Ok(params)
-}).await?;
-step.sleep("delay", "1 minute").await?;
-let approval = step.wait_for_event(
-    "approval",
-    WaitOptions::new("approve").timeout("1 hour"),
-).await?;
-```
-
-Import `StepConfig`, `Retries` and `WaitOptions` from `cellar::sdk::workflow`;
-`params` in this fragment is a `StructuredValue`. Passing just an event-type
-string to `wait_for_event` uses the default 24-hour timeout. The previous
-three-argument call is now `wait_for_event_with_timeout(name, type, timeout)`.
-`Steps`, `do_step` and `do_with_config` remain compatibility names. These API
-changes preserve journal step kinds, occurrence counts and replay behavior.
-
-### Create instances in batches
-
-`Workflow::create_batch_with` accepts `BatchCreateOptions::Count` with shared
-parameters or `BatchCreateOptions::Instances` with per-instance options. It
-returns `BatchCreateResult { created, errors }`; each error identifies its input
-index and instance ID. Duplicate input IDs use code `10415`, and existing
-instances use `10405`. Invalid options fail preflight before any instance is
-created. The existing `create_batch(Vec<CreateOptions>)` remains available.
-
-### Compensate completed steps
-
-Register compensation with `step.run_with_rollback(name, config, callback,
-RollbackOptions::new(handler).config(rollback_config))`. The handler receives
-the failed workflow's error, its step attempt context and the forward output
-when available. On an uncaught workflow error, compensations run in reverse
-step-start order. Their retries and completed checkpoints survive reactivation.
-`instance.terminate_with_options(ctx, TerminateOptions { rollback: true })`
-also requests compensation. Status remains `Running` during rollback and then
-includes a `rollback` report with outcome `complete` or `failed`. Callbacks are
-registered again by replaying the workflow code; retain the code and handler
-registrations required by active journals. Compensation calls need stable
-idempotency keys, just like forward effects.
-
-### Capture binary step outputs
-
-For binary results, `step.run_stream` captures a fresh, unlocked `ByteReadable`
-in bounded SQLite chunks. It returns an invocation-owned `StreamOutput` with
-`next(ctx)` and `into_readable(ctx)`. Replay opens a fresh reader over the saved
-bytes. `instance.step_stream(ctx, StepSelector::new(name))` retrieves a
-completed stream from another invocation; `count` selects repeated occurrences.
-Stream retries remove partial captures before recapturing. The host's default
-aggregate stream budget per instance is 1 GiB. `run_stream_with_rollback` exposes
-the saved stream through `RollbackContext::stream_output(ctx)`. A sensitive
-step redacts its output from history and remote stream access.
-
-### Subscribe to execution history
-
-`instance.subscribe(ctx, SubscribeOptions { cursor, filter })` provides ordered
-historical and live events. `next().await` returns an `InstanceEvent`, or `None`
-once the terminal history has been consumed, including when the filter excludes
-the terminal event. Cursors are exclusive event IDs and can resume from saved
-positions. `close()` ends a subscription; readers remain bound to their opening
-invocation and fail if its authority retires. The history and checkpoint are
-written in the same transaction and use the ordinary output gate.
-Pre-existing journals keep their recorded results; history begins with mutations
-made by the extended implementation, without backfilling older execution events.
-
-### Configure retention and workflow schedules
-
-Native workflow binding configuration accepts `default_retention` and
-`schedules`. Per-instance retention overrides the binding default; otherwise
-the default is 30 days. Successful and terminated instances use success
-retention; errored instances use error retention. At the retention deadline,
-public history and stream reads stop serving the terminal instance, and
-restart refuses it. The retention alarm reclaims the stored journal and
-chunks. For example:
-
-```json
-{
-  "type": "workflow",
-  "name": "REPORTS",
-  "workflow_name": "reports",
-  "class_name": "Report",
-  "default_retention": { "success_retention": "7 days", "error_retention": "30 days" },
-  "schedules": ["0 9 * * *"]
-}
-```
-
-Scheduled workflows receive `Event::schedule` with the cron expression and
-`scheduled_ms`. The cron cell derives a stable instance ID from the expression
-and scheduled timestamp so a retried trigger reuses the instance. Embedded
-hosts supply the same settings through `WorkflowBinding::settings`. Each node
-runs its primary deployment's schedules. Referenced applications run theirs on
-nodes started with that deployment. Workflow packages retain `workflows-v1`
-while Cellar is in internal development. These Rust APIs follow the Workers API
-capabilities described by [Cloudflare](https://developers.cloudflare.com/workflows/build/workers-api/).
-Cloudflare's JavaScript runtime, REST service, billing and account limits are
-separate platform contracts.
-
-## Handle scheduled application events
-
-Cron reaches `Invocation::Scheduled` with `cron::Scheduled`; `no_retry` can
-decline retry. Use a job/time-window ID to deduplicate application jobs and
-design a catch-up policy for downtime. Avoid assuming a schedule can replace
-an audit of missed business work.
-
-The scheduling cell persists the original occurrence, remaining expressions and
-retry progress beside its alarm. Recreating an activation retains a pending
-retry. If a handler is interrupted, recovery repeats its unfinished expression
-with the original `scheduled_ms`; its earlier history entry remains `started`
-with no fabricated completion. Application effects still require idempotency:
-an interrupted handler may already have committed an effect. Finished expressions
-are checkpointed with their history so that recovery can skip them. Existing
-native retry limits and calendar scheduling policy still apply. Changing the
-deployment or schedule configuration replaces pending work from the previous
-configuration; retained history remains available for reconciliation.
-
-## Test failure and replay behavior
-
-Before releasing async work, test crash before/after state commit, after the
-external effect and before receipt/ack; recovery with pending alarms; workflow
-version change; duplicate delivery; and a dependency outage beyond the retry
-budget.
-
-Sources: [Queue](../crates/cellar/application/queue/mod.rs),
-[Workflow](../crates/cellar/application/workflow/mod.rs),
-[replay](../crates/cellar/application/workflow/replay.rs),
-[alarms](../crates/cellar/application/storage/mod.rs), [cron](../crates/cellar/application/cron/mod.rs).
-
-## Visual definitions and execution inspection
-
-Workflow bindings may include a `definition` alongside their compiled class.
-This is an explicit diagram supplied by the builder, not executable workflow
-code or an automatically inferred control-flow graph:
-
-```json
-{
-  "version": "reports-v1",
-  "nodes": [
-    {"id": "prepare", "label": "Prepare report", "kind": "activity", "step": "prepare-report"},
-    {"id": "publish", "label": "Publish report", "kind": "activity", "step": "publish-report"}
-  ],
-  "edges": [{"from": "prepare", "to": "publish", "label": "ready"}]
-}
-```
-
-Supported node kinds are `start`, `activity`, `decision`, `parallel`, `sleep`,
-`wait` and `end`. A node's optional `step` maps to an exact durable step name;
-branch labels describe possible paths. Repeated step occurrences are distinct
-in execution history. Definitions allow 128 nodes, 256 edges and 64 KiB encoded
-JSON. IDs and step mappings must be unique and edge endpoints must exist.
-Bindings aliasing the same workflow name must agree on its definition.
-Definitions are visible to fleet metadata readers; do not put secrets in them.
-See the [workflow example](../examples/workflow/project.json) for a full diagram.
-
-Creation and restart snapshot the receiving activation's definition and SHA-256
-content digest into the instance's SQLite state in the same transaction as the
-queued event. Each new history event includes its execution generation. Later
-deployments cannot change those snapshots; a restarted execution captures the
-then-loaded definition. The dashboard separates runs, displays their retained
-snapshots and keeps the current binding definition available before any run.
-A declared version is a human label; the digest distinguishes edited content
-with the same label. This does not pin an executable or implement side-by-side
-code versions. Continue to preserve replay compatibility for running instances.
-
-The inspector shows recorded workflow parameters, results, step outputs, retries,
-waits, errors and compensation events. To record a step input explicitly, pass
-`StepConfig::default().input(value)` to `step.run_with`. Closure captures are not
-inspected, and omitted inputs appear as **Not recorded**. `sensitive: true`
-redacts this inspection input as well as the step output in history. It does not
-redact independently supplied workflow parameters or values returned as the
-workflow's final result. Apply the same care to those values and error messages.
-Non-JSON structured values retain an encoded structured-clone representation
-without obscuring the surrounding event metadata.
-
-History is paged through the owner and remains subject to instance retention;
-snapshots are removed when the instance is cleaned up or deleted. Legacy events
-without generation metadata remain explicitly unversioned. The browser retains
-up to 256 events and a bounded payload window, reports clipped/partial history,
-and shows observed event order without inventing dependencies between parallel
-activities. Loading another page never replays workflow work.
+Raft cells use the same mechanisms with a different commit path. See
+[multi-Raft primitives](design/multi-raft/primitives.md).

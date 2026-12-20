@@ -2,140 +2,125 @@
 
 # Primitive coverage application
 
-This is the representative application for CG-17 primitive coverage. It is an
-ordinary compiled daemon: one `Host` registration, the public SDK, and cell-group Raft namespaces on three voters. The
-[primitive runner](../../docs/design/multi-raft/cell-groups/primitive-runner.md)
-starts it as every voter of an execution. The application serves SQL, KV and
-Queue. The `native_cell_groups_primitives` cases drive those binding paths.
+One application that uses SQL, KV, queues and event streams on three Raft voters. Tests
+deploy it, break a node or lose a reply, and compare each answer with what must have
+happened.
 
-## What it serves
+[All examples](../README.md) · [Test runner](../../tools/multi-raft/README.md#test-the-public-primitives) · [Primitives on Raft](../../docs/design/multi-raft/primitives.md) · [Application code](application.rs)
 
-Each namespace has one all-range RF3 group. A Queue deployment includes
-separate source and dead-letter namespaces.
+```text
+ test driver
+   ├─ POST /sdk/p0/write ─────► Probe cell ──┐
+   ├─ POST /native/sql/write ─► handler ─────┼──► context.sql("DB0") ──► SQL cell
+   └─ POST /axum/sql/write ───► Axum route ──┘                           on 3 voters
+```
 
-- **`Probe`**, a registered Raft class. Each of its JSON cell RPC operations
-  calls the selected binding and retains its result in the command receipt.
-- **The selected binding class** serves either the SQL databases
-  `primitive/d0` and `primitive/d1` (`DB0` and `DB1`) or the KV namespaces
-  `primitive/k0` and `primitive/k1` (`KV0` and `KV1`).
+All three paths call the same function, so a difference between two replies points at
+the path and not at the test. To learn the SDK, begin with a smaller example, such as
+[raft-counter](../raft-counter/README.md).
 
-Every SQL path calls the same scripted operations, with its own tables in
-the shared database. [SQL handler](sql.rs)
+## Run it without Docker
 
-| Path | Route | Identity |
+You need the `rustfs` server on your `PATH` and jq. Build the voter, the `cellar`
+command and the test, then let the runner start three voters on loopback:
+
+```sh
+cargo build --locked -p cellar-main -p cellar-primitive-coverage \
+  --bin cellar --bin cellar-primitive-coverage
+test=$(cargo test --locked -p cellar-main --test native_cell_groups_primitives \
+  --no-run --message-format json |
+  jq -r 'select(.executable and .target.name == "native_cell_groups_primitives").executable')
+python3 tools/multi-raft/primitive_runner.py run --platform development \
+  --only sql-binding-retry-mmq1 --cli target/debug/cellar \
+  --voter target/debug/cellar-primitive-coverage --test "$test" \
+  --report "$HOME/cellar-campaigns/dev-1" --private "$HOME/cellar-campaigns/dev-1-private"
+```
+
+The runner prints one line for each case and a summary:
+
+```text
+{"execution": "sql-binding-retry-mmq1-1", "passed": true, "exit_code": 0, …}
+{"executions": 1, "failed": 0, "platform": "development", "evidence": false}
+```
+
+`evidence` stays `false` here, because nothing limits the CPU or memory of these
+processes. Use a development run to write a case, and the
+[Docker platform](../../tools/multi-raft/README.md#test-the-public-primitives) to
+qualify it.
+
+## The key code
+
+The test loses the reply of a write and sends the request again. The application makes
+that safe with a key that commits in the same batch as the change:
+
+```rust
+let applied = database
+    .batch(context, &[
+        // Change the data only if this key is new.
+        database.prepare(
+            "INSERT INTO items(id, v) SELECT ?1, ?2
+             WHERE NOT EXISTS (SELECT 1 FROM ops WHERE key = ?3)",
+        ).bind_json([json!(id), json!(value), json!(key)])?,
+        // Keep the result beside it.
+        database.prepare(
+            "INSERT INTO ops(key, result) VALUES(?1, ?2) ON CONFLICT(key) DO NOTHING",
+        ).bind([BindValue::from(key.as_str()), BindValue::from(result.to_string())]),
+        // Return the first result, for this call and for every repeat.
+        database.prepare("SELECT result FROM ops WHERE key = ?1").bind([BindValue::from(key)]),
+    ])
+    .await?;
+```
+
+On the `/sdk` path the cell does this for you. The caller sends an `x-command-id`
+header, and the receipt of that command holds the first result.
+
+## How it works
+
+| Status | Meaning | What the caller may do |
 | --- | --- | --- |
-| `sdk` | `POST /sdk/{p0,p1}/{operation}` on the ingress listener: a canonical command to a probe cell | The `x-command-id` command ID; a retry replays the receipt |
-| `native` | `POST /native/sql/{operation}` on the public listener, served by the native fetch handler | The request's operation key, recorded in the same batch as a write |
-| `axum` | `POST /axum/sql/{operation}` on the same listener, served by `AxumApplication` | As `native` |
+| 200 | The result. It holds only values that a test can predict | Continue |
+| 422 | The database refused, with a typed error | Correct the request |
+| 503 | The outcome is unknown | Send the same request with the same key or command ID |
 
-A typed SQL failure answers 422 on the HTTP paths and is the committed result
-of a probe command. A dispatch failure answers 503 or fails the command,
-because whether it committed is unknown; only the original identity can
-reconcile it. Results carry only values a caller can predict: rows, change
-counts, bookmarks and error families.
+Each deployment tests one primitive. The probe cells and that primitive live in
+namespaces of their own, with a Raft group each:
 
-A command may carry `x-command-timeout-ms`, at most a minute. In an S3-minimum
-namespace a probe command waits for archive coverage of its checkpoint, of each
-dependent binding call and of its own receipt, which can exceed the SDK's
-five-second default. The ingress listener also serves `POST /enroll/{p0,p1}` to
-create probe cells and `GET /observe`, which reports this voter's deployment and
-its replica of each group. During
-managed startup, `POST /capacity` returns this
-voter's capacity attestation: the runner supplies the limits it verified and the
-evidence naming them, and the voter supplies its observed boot and profile.
-`POST /transfer/{namespace}` requests that the current leader hand off to the
-`member` in the observed `term`. An accepted request returns 202. The caller
-checks the new leader and term through `/observe` on multiple replicas.
-`GET /observe/{namespace}` samples a single local group so the driver can
-follow one group after the same process has left another.
-`GET /membership/{namespace}` returns the member that supplied the fresh
-quorum observation, the committed revision and the incoming, outgoing and
-learner sets.
-Every route needs the bearer token.
+| Target | Bindings | Operations |
+| --- | --- | --- |
+| `sql` | `DB0`, `DB1` | [sql.rs](sql.rs) |
+| `kv` | `KV0`, `KV1` | [kv.rs](kv.rs) |
+| `queue` | Two queues and their dead-letter queues | [queue.rs](queue.rs) |
+| `events` | Event streams and signed effects between cells | [events.rs](events.rs), [streams.rs](streams.rs) |
 
-### Focused KV run
+A second listener belongs to the test. It creates cells, reports the state of each Raft
+group and moves leadership. [`ingress.rs`](ingress.rs) lists its routes.
 
-Use the same platform arguments as a regular runner execution and select one
-deployment with `--entry kv-binding --scenario retry --only kv-binding-retry-mmq1
---probe kv-public-binding`. The probe uses the same SDK command route and the
-ordinary native and Axum `/kv/{operation}` routes. It verifies metadata, bulk
-reads, an external streamed value, cursor continuation, the TTL assigned by
-the write, and single and bulk deletes. The runner records the exact test and
-its deployment as a diagnostic. Conditional edits, observed expiry and
-same-identity retry remain separate acceptance work.
+## Start a voter by hand
 
-## Configuration
-
-`CELLAR_PRIMITIVE_COVERAGE` names a JSON file the runner writes for each
-voter. It holds the voter's slot, the namespace mode (`managed` or
-`unmanaged`), the binding target (`sql` by default or `kv`), the image form,
-durability minimum, the initial voters' identities and peer endpoints, an
-optional managed standby, the RustFS bucket and prefix, and the paths of the
-private bearer-token and version-key files. In managed mode, one voter's `admin`
-voter. It holds the voter's slot, the optional `binding` selector (`sql` by
-default or `kv`), the namespace mode (`managed` or
-`unmanaged`), image form, durability minimum, the three voters' identities and
-peer endpoints, the RustFS bucket and prefix, and the paths of the private
-bearer-token and version-key files. In managed mode, one voter's `admin`
-names the fleet operator API's listener and its private state directory. S3
-credentials come from `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. The
-daemon's own options select its data directory, listeners and node bucket.
-
-Provision once, before any voter starts:
+The runner writes one private JSON file for each voter, with its peers, its store and
+the paths of its keys. [`configuration.rs`](configuration.rs) defines every field.
 
 ```sh
-CELLAR_PRIMITIVE_COVERAGE=/private/slot-0.json \
-  cellar-primitive-coverage provision /private/provision
+export CELLAR_PRIMITIVE_COVERAGE=/private/slot-0.json
+cellar-primitive-coverage provision /private/provision    # Once, before any voter.
+CELLAR_NODE=primitive-0 cellar-primitive-coverage --data-dir /private/slot-0 \
+  --listen 127.0.0.1:8080 --internal-listen 127.0.0.1:8081 \
+  --bucket s3://my-bucket/run/node --endpoint http://127.0.0.1:9000 --region us-east-1
 ```
 
-- **Managed** declares the fleet, both namespaces and the configured nodes. The
-  voter with `admin` serves the fleet operator API: the management server's
-  existing-root connection, which names each namespace's durability minimum,
-  with that running voter as its node observer. Once the three initial voters
-  have started, the runner's compiled CLI admits their capacity
-  (`cellar raft fleet nodes qualify` and `activate`) and creates each
-  namespace's first group (`cellar raft fleet first-group apply`), replaying
-  any request whose outcome is unknown. Each initial voter waits for both
-  groups, starts them and grants its peers their namespace origins. A managed
-  standby can boot and attest capacity later. Its observation has an empty
-  group list until it joins a group through fleet membership control.
-  For a four-slot deployment the operator listener serves
-  `POST /primitive/replacement/reserve` and
-  `POST /primitive/replacement/advance`. Reservation uses the caller's fleet
-  and membership revisions and its attestation of the standby boot.
-  The caller retains the original reservation identity and request across
-  ambiguous replies, checks for a settled `Complete` turn, then observes
-  quorum membership independently on the joined voter.
-  After the replacement restarts, the leader runner asks the surviving
-  voters to install the configured standby origin through the authenticated
-  fixture ingress. Each survivor first observes the standby's current boot.
-  The SQL case then sends the original Axum session bookmark to the
-  replacement while a surviving voter leads the SQL group.
-- **Unmanaged** publishes each namespace's group and initializes its archive.
-  Each voter lists its peers and their namespace origins in its configuration.
+| `mode` | Who creates the Raft groups |
+| --- | --- |
+| `unmanaged` | `provision`, from the configuration file |
+| `managed` | The `cellar raft fleet` commands, through one voter's operator API |
 
-Then start each voter:
+## Add an operation
 
-```sh
-CELLAR_PRIMITIVE_COVERAGE=/private/slot-0.json CELLAR_NODE=primitive-0 \
-  cellar-primitive-coverage --data-dir /private/slot-0 \
-  --listen 127.0.0.1:PUBLIC --internal-listen 127.0.0.1:PEER \
-  --bucket s3://BUCKET/run/node --endpoint http://127.0.0.1:RUSTFS --region us-east-1
-```
-
-Build it with the workspace:
-
-```sh
-cargo build --locked -p cellar-primitive-coverage
-```
+1. Write it once in the file of its primitive, and add its name to `OPERATIONS`.
+2. Return only values that a caller can predict. Leave out times and node names.
+3. Teach the driver in [`tests/support`](../../crates/cellar/tests/support) what must be
+   true after a lost reply, a new leader and a restart.
 
 ## Limits
 
-The runner uses the public TLS fixtures in
-`crates/cellar/transport/tcp/fixtures`. On the Docker platform, each capacity
-attestation carries the limits the runner read from that voter's cgroup. On
-the development platform it declares the requested one-CPU and 3-GiB budget,
-which nothing enforces on native processes, so development runs check flow and
-evidence shape only and are never primitive evidence. The Docker image builds
-this application with the CLI and test executable; see
-[the runner's Docker platform](../../tools/multi-raft/README.md#primitive-runner-docker-platform).
+This is a test application. It uses the repository's public TLS fixtures and one bearer
+token for everything, so never expose it.

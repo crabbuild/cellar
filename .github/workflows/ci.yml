@@ -65,6 +65,7 @@ jobs:
         run: |
           cargo format --check
           cargo check-layout
+          python3 tools/docs/test_docs.py
           python3 tools/docs/check.py
       - name: Check native dependencies and test assignments
         run: |

@@ -2,33 +2,79 @@
 
 # Application building blocks
 
-Applications use `cellar::sdk` for cell handlers, bindings and configuration.
-The implementation lives here, alongside the runtime adapters that execute it.
+Write cell handlers, and give them storage, bindings and background work.
 
-Adapters can return `ApplicationOverloaded` when their own invocation budget is
-full. Public HTTP ingress returns 503 with code `Overloaded` and outcome
-`unknown`. A caller may propagate a nested refusal after committing its own
-writes, so this classification does not authorize replay or prove rollback.
-Native ownership and durability verdicts take precedence over a retained
-application admission error.
+Applications import everything from `cellar::sdk`, which re-exports this module. The
+guides explain [handlers](../../../docs/05-sdk-and-lifetimes.md),
+[storage](../../../docs/06-storage-transactions.md) and
+[calls](../../../docs/07-routing-rpc.md). This page covers how the pieces fit, and two
+opt-in features.
+
+## Write a cell and reach it
+
+```rust,no_run
+use cellar::sdk::{http::Response, Cell, Context, HandlerFuture, Invocation, Output, Registry};
+use std::sync::Arc;
+
+struct Account;
+
+impl Cell for Account {
+    fn invoke(self: Arc<Self>, context: Context, event: Invocation) -> HandlerFuture<Output> {
+        Box::pin(async move {
+            let Invocation::Fetch(_) = event else {
+                return Ok(Output::Done);
+            };
+            let storage = context.storage()?;
+            let balance = storage.get_json("balance")?.unwrap_or(serde_json::json!(0));
+            Ok(Output::Http(Response::from_json(&balance)?.into_http(&context)?))
+        })
+    }
+}
+
+fn application() -> anyhow::Result<Registry> {
+    Registry::new(|context, event| {
+        Box::pin(async move {
+            let Invocation::Fetch(request) = event else {
+                return Ok(Output::Done);
+            };
+            let account = context.namespace("ACCOUNTS")?.get_by_name("alice");
+            Ok(Output::Http(account.fetch(&context, request).await?))
+        })
+    })
+    .cell("Account", |_, _| Ok(Arc::new(Account)))
+}
+```
+
+`Registry` holds the code. The
+[project file](../../../docs/12-packaging-deployment.md#describe-the-application) declares
+the classes and bindings that a deployment uses. A deployment that names a class without
+code is refused.
+
+## How a handler reaches data
+
+```text
+ handler ── Context ──┬── storage, files, alarm ─────────► this cell's SQLite
+                      ├── kv, sql, queue, workflow ──────► the cell that owns the data
+                      ├── blob ──────────────────────────► the object store
+                      └── fetch, connect, container ─────► the outside world
+
+ Context checks that the event is still running and that its activation still owns
+ the cell. The output gate then holds whatever leaves until earlier writes are durable.
+```
 
 | Component | Provides |
 | --- | --- |
-| `sql/` | Database bindings, prepared statements and request normalization |
-| `kv/` | Namespace bindings, options, validation and structured-value encoding |
-| `blob/` | Object storage, metadata, conditions, ranges and checksums |
-| `queue/` | Producers, delivery settlement, message codecs and broker configuration |
-| `fleet_command.rs` | Protected Fleet JSON commands and replayable receipts |
-| `storage/` | Cell state, transactions, outbox emission and consumer inbox receipts |
-| `event_stream/` | Durable event history, replay and resumable subscriptions |
-| `outbox.rs` | Internal dispatch of committed events to their bound streams |
-| `streams.rs` | Byte pipes, readers and writers for HTTP and I/O |
-| `workflow/` | Durable steps, retries, checkpointed byte outputs and progress subscriptions |
-| `cron/` | Scheduled occurrences and execution history |
-| `limits.rs` | Resource budgets, validation and execution-domain lookup |
-| `consensus/` | Restricted compiled Raft command/query definitions and replication contracts |
+| [`cells`](cells.rs), [`service`](service/mod.rs), [`rpc`](rpc/mod.rs) | Namespaces, stubs, service bindings and typed calls |
+| [`storage`](storage/mod.rs), [`filesystem`](filesystem/README.md), [`event_log`](event_log.rs) | State that commits with the cell |
+| [`kv`](kv/mod.rs), [`sql`](sql/mod.rs), [`blob`](blob/README.md) | Data that many cells share |
+| [`queue`](queue/mod.rs), [`cron`](cron/mod.rs), [`workflow`](workflow/mod.rs) | Work outside a request |
+| [`event_stream`](event_stream/mod.rs) | Stored events that consumers can replay. The outbox feeds it. |
+| [`http`](http/mod.rs), [`streams`](streams.rs), [`websocket`](websocket.rs), [`sockets`](sockets/mod.rs) | Bodies, byte pipes and live connections |
+| [`containers`](containers/mod.rs), [`facets`](facets.rs), [`loader`](loader/mod.rs) | Processes, child cells and other compiled applications |
+| [`limits`](limits.rs) | Size and count ceilings |
+| [`consensus`](consensus/mod.rs) | Raft classes, commands and queries |
 
-Use the SDK facade for application code:
+Values and limits need no node, so you can test them directly:
 
 ```rust
 use cellar::sdk::{
@@ -47,124 +93,62 @@ fn main() -> anyhow::Result<()> {
 }
 ```
 
-For durable event delivery:
+## Replicate a class with Raft
 
-1. Commit business state and `tx.emit(&stream, event)` in one cell transaction.
-2. The host dispatches the outbox to its bound stream asynchronously.
-3. A named subscription leases a batch. Commit inbox receipts with local effects,
-   call `Storage::sync`, then acknowledge the batch to advance its checkpoint.
+**Experimental:** the interface and the stored format can change, and Raft classes are
+not qualified for production.
 
-Byte pipes in `streams` carry bytes; durable event streams in `event_stream`
-retain records for replay and independent subscriptions. See the
-[event delivery guide](../../../docs/26-event-delivery.md) and
-[runnable example](../../../examples/durable-streams/README.md) for publication,
-consumption, retries and their durability boundaries.
+A `RaftClass` copies each committed change to a majority of voters. You declare its
+schema, its commands and its queries. The byte arrays are identities that you choose:
 
-`Registry::raft_class` registers a `RaftClass` with direct callbacks. Synchronous
-commands receive a borrowed transaction
-and captured inputs; queries receive only a pinned read-only image. Operation
-kind and contract digest are checked before callbacks. The namespace identity
-also binds required command names/digests, while query compatibility is checked
-per request. `NodeRaft::start_raft_cells` connects these definitions to node-owned producers and
-bounded `RaftCellHandle` commands, stale queries, receipts and closure. A returned
-future is admitted immediately; its deadline and cancellation cannot discard a
-submitted producer. Native HTTP and Axum can call those same handles; see the
-[Raft counter](../../../examples/raft-counter/README.md).
+```rust,no_run
+use cellar::sdk::RaftClass;
 
-`CommandContext::storage()` opens the SDK's `Storage` view on the command's
-private SQLite image. Initializers can acquire the same view from
-`CommandTransaction::storage()`. SQL and KV changes join the command
-transaction, including work inside `Storage::tx` savepoints. The view expires
-with its callback. The cell handle returns the command receipt after the
-required Quorum or S3 proof. Ordinary `Context` activation and the remaining
-primitive adapters are tracked in the
-[cell-group implementation plan](../../../docs/design/multi-raft/cell-groups/implementation-plan.md).
+fn counter() -> anyhow::Result<RaftClass> {
+    Ok(RaftClass::new("Counter", 1, [21; 32])?
+        .initializer([24; 32], |_, sql| {
+            sql.execute_batch(
+                "CREATE TABLE counter(value INTEGER NOT NULL); INSERT INTO counter VALUES(0)",
+            )?;
+            Ok(())
+        })?
+        .command("Increment", [22; 32], |context, input| {
+            let delta = i64::from_be_bytes(input.try_into()?);
+            let value: i64 =
+                context.sql().query_row("SELECT value FROM counter", [], |row| row.get(0))?;
+            let value = value
+                .checked_add(delta)
+                .ok_or_else(|| anyhow::anyhow!("counter overflow"))?;
+            context.sql().execute("UPDATE counter SET value=?1", [value])?;
+            Ok(value.to_be_bytes().to_vec())
+        })?
+        .query("Get", [23; 32], |context, _| {
+            let value: i64 =
+                context.query_row("SELECT value FROM counter", [], |row| row.get(0))?;
+            Ok(value.to_be_bytes().to_vec())
+        })?)
+}
+```
 
-An ordinary Raft cell enables `Context::fs()` with
-`RaftClass::filesystem(Policy)` before `Registry::raft_cell` registration. The
-policy joins the namespace schema identity. Enrollment creates the filesystem;
-file changes and business updates share the private transaction and its required
-durability proof. Immutable queries can read that same filesystem through
-`QueryContext::storage().fs()`. Descriptors expire with their invocation and
-cannot enter another transaction. Bounded garbage collection uses the shared
-durable callback scheduler, including after retained restart.
-Filesystem views acquired by the cell constructor can be cached for that
-activation; descriptor checks still require the exact executing invocation.
+| Part | Behavior |
+| --- | --- |
+| Command | A synchronous transaction on the leader, without network access. Followers copy the changed pages and never run your code. The reply leaves after the quorum or S3 proof. |
+| Query | Reads one committed, read-only image |
+| Digest | Choose a new one when the meaning of the schema or an operation changes. A call with another digest is refused before your code runs. |
+| Stored data | Belongs to one schema version and one set of command digests. A class with others cannot serve it, and there is no automatic migration. |
+| Retry | Before its retry deadline, repeat the command with the same ID and input. You get the stored receipt, and the command does not run again. |
 
-`Storage::inbox` also accepts records in a Raft command's transaction. Receipt
-deduplication and local business effects commit or roll back together; the
-command's required proof must precede external acknowledgement.
+To run an ordinary `Cell` handler on a Raft class, register it with `Registry::raft_cell`
+and route its methods with `RaftClass::json_cell_rpc`, `cell_rpc` or `cell_fetch`.
+[Multi-Raft](../../../docs/design/multi-raft/README.md) explains groups, durability and
+hosting, and the [Raft counter](../../../examples/raft-counter/README.md) runs this class.
 
-`Registry::raft_event_stream(Definition)` compiles trusted resource ownership and
-exports managed broker/catalog classes. Explicit UUID bindings enable the usual
-`Context::stream`, transactional `emit`, leased subscriptions and autonomous
-outbox delivery. The source obligation and destination acceptance retain
-independent durability proofs. Inbox effects must be synced before ack. See
-[EventStream durable work](../../../docs/design/multi-raft/cell-groups/event-stream-durable-work.md)
-for namespace admission, authority, bounded work and current qualification limits.
+## Require bucket coverage for one command
 
-`QueryContext::storage()` reads SQL and KV from the immutable image selected
-by the query's consistency policy. The view and the returned query version
-describe the same image. KV reads on images with no KV schema return empty
-results. SQL writes and Storage mutations fail, and the view expires with the
-callback.
-
-`Registry::raft_cell` binds a normal `Cell` factory to a Raft class.
-`RaftClass::json_cell_rpc` routes a compiled command to
-`Cell::invoke(Invocation::CellRpc)` with JSON bytes. A live native activation may reuse its instance while ownership remains valid;
-retained restart can reconstruct it. Its factory and handler share
-`Context::storage()` and one private transaction. Return
-`Output::Rpc(RpcData::Json(...))`. The serialized reply follows the command's
-applied receipt and required durability proof. A suspended handler retains
-its private transaction under the original cell and route while the shared
-worker serves other cells. Storage is installed only during its polls. The
-worker rolls back on expiry or leadership loss before submission. Use an
-explicit compiled query for committed reads. Broader primitive recovery and
-backend conformance remain tracked by CG-17.
-
-For ordinary shared-group cells, `Context::fetch`, declared
-`Context::service` Fetch/RPC, Worker Loader loads and calls, and generated
-`sdk::rpc` clients and routers use the same original invocation. HTTP and service I/O first prove the source checkpoint
-at its requested Quorum or S3 minimum. Replies are buffered within the cell's
-result bound. A streamed request body is read inside the invocation, within the
-checkpoint bound, before that proof; a fetch handler's streamed response drains
-into its receipt. WebSocket upgrades use their separate session owner. The
-original deadline includes checkpoint preparation, network work and body
-collection. Expiry, leader revocation or a caller's abort signal cancels owned
-I/O; external effects with a lost reply remain uncertain. Arbitrary HTTP
-providers must supply application idempotency and reconciliation when required.
-A shared cell's activation owns its Worker Loader, and loaded workers retire
-with it. `Context::connect` sockets belong to their invocation: each send
-follows the same source proof, and the socket closes when the invocation ends
-or its fence changes. See [auxiliary APIs](../../../docs/design/multi-raft/cell-groups/auxiliary-apis.md)
-for abort timers, stream bounds, loaders and sockets.
-
-Service declarations and RPC exposure/codec policy participate in the immutable
-namespace definition. Provisioning accepts the deployment's `services` tuples.
-A service handle resolves the exact compiled source definition to a nonzero
-deployment generation; a missing or replaced generation refuses dispatch.
-Generated provider methods registered with `Registry::rpc_service` automatically
-become shared-group operations on the class registered with `Registry::raft_cell`.
-The host validates typed envelopes before cold business construction, and child
-calls retain the existing binding identities, durable receipts and recovery.
-These configuration additions use a format-1 hard cutover; existing namespace
-schemas cannot be silently reinterpreted.
-
-Within each component, private modules separate values, codecs and validation
-from runtime operations. Pass clocks and budgets explicitly to value helpers;
-resolve execution-domain services in adapters. Binding operations require a
-valid `Context` and retain the host's ownership, transaction and durability checks.
-
-See the [API reference](../../../docs/22-api-reference.md) for bindings and the
-[examples](../../../examples/README.md) for complete applications.
-
-## Require per-cell bucket coverage
-
-The native root cell handler opts in by calling `Context::fleet_command`.
-Forward the entire `cellar::sdk::fleet_command::Command` in the request body.
-Select a fixed document key in the application. Validate permissions before
-dispatch. A pure synchronous transition returns the new JSON document and
-a bounded JSON receipt.
+In a [protected fleet](../../../docs/design/fleet-durability.md#protected-profile), one
+command can wait for the bucket while the others use the fleet proof. Call
+`Context::fleet_command` with a key, the command, and a function from the old document to
+the new document and a receipt:
 
 ```rust,no_run
 use cellar::sdk::{Context, fleet_command::{Command, Minimum, Receipt}};
@@ -188,14 +172,27 @@ async fn reserve(ctx: &Context, id: String) -> anyhow::Result<Receipt> {
 }
 ```
 
-Use a new operation ID for each intended change. After a lost response or
-timeout, resend the same ID, key and payload. The original receipt and
-mutation share one transaction. Requesting Bucket on a retry strengthens
-the proof without running the transition again. Return or forward the result
-only after the future succeeds. Never perform I/O in the transition or
-offer another mutation path for those IDs. A failed call can have committed.
+- **Use a new operation ID for each intended change.** After a timeout or a lost reply,
+  send the same ID, key and payload. A failed call can have committed.
+- **A retry never runs the function twice.** It returns the stored receipt, and can raise
+  its proof from fleet to bucket. The same ID with another key or payload is refused.
+- **Keep the function pure.** It must do no I/O, and nothing else may change the document
+  for those IDs.
+- **Authorize first.** Choose the key in your code, and check the caller before the call.
+- **Where it works:** in a native root cell of a protected fleet. Facets, Raft classes,
+  stateless handlers and open transactions are refused.
+- **What it covers:** this one cell. Recovery of the node that owned it can still wait for
+  a follower that holds other writes.
+- **Sizes:** an ID and a key have 1 to 128 characters, and the ID uses letters, digits, `-`
+  and `_`. A payload and a receipt hold up to 64 KiB each.
 
-This API requires a protected Fleet deployment. It excludes facets, Raft,
-stateless handlers and open storage transactions. Bucket covers the
-individual cell. Recovery of its predecessor session can still block until
-the required witness is available.
+## Change this module
+
+- Keep values, validation and codecs in private modules, apart from the code that talks to
+  the runtime.
+- Pass clocks and budgets into value helpers. Only adapters look up the services of the
+  execution domain.
+- Give every binding operation a `Context`, and keep its ownership, transaction and
+  durability checks.
+- Return `ApplicationOverloaded` before a refused handler starts. Clients get a 503 with
+  the outcome `unknown`, because a caller further up may already have written.

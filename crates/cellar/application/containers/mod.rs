@@ -173,7 +173,7 @@ pub struct Container(Owner);
 
 /// No shared-group provider owns a port connection or egress session yet, and
 /// an adapter without `supports_sessions` owns no process or port session; see
-/// `docs/design/multi-raft/cell-groups/container-sessions.md`. Callers run
+/// `docs/design/multi-raft/primitives.md`. Callers run
 /// the handle's ownership check first. The typed refusal then precedes every
 /// source proof, lifecycle admission, adapter preparation, route capture and
 /// provider I/O. It never consults a Fleet engine or a local network.

@@ -186,8 +186,9 @@ impl Source {
 
     /// Serve a registered class from a shared-group Raft namespace. Register
     /// its events first: they select the class's fetch, callback and WebSocket
-    /// commands. A source with shared classes declares no Fleet classes, and
-    /// sandboxes and containers are unavailable to it.
+    /// commands. A source with shared classes declares no Fleet classes and no
+    /// sandbox executors. Its containers need a [`Self::container_binding`]
+    /// whose provider supports shared cells.
     pub fn shared_cell(mut self, class: &str, declaration: SharedCell) -> Result<Self> {
         ensure!(
             self.classes.iter().any(|name| name == class),

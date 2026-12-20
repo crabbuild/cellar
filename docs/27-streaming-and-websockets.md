@@ -1,159 +1,315 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# Streaming HTTP, SSE and WebSockets
+# Streaming responses and WebSockets
 
-Cellar's native Rust transport owns connections, routing and durability gates.
-The optional Python and JavaScript adapters use the same transport through
-invocation-scoped capabilities. TypeScript compiles to JavaScript and uses the
-same runtime and the `@cellar/sdk` declarations.
+Send a response in pieces, or keep a connection open in both directions.
 
-Try the [runnable streaming examples](../examples/streaming/README.md) in Rust,
-Python, JavaScript or TypeScript. All backends expose the same SSE progress feed,
-worker echo socket and hibernating room with durable message counts, with a shared
-network client and restart check.
+A client never receives output that reveals a write before that write has its
+durability proof. The rule covers every chunk and frame, not only the first one.
 
-## What differs from celld
-
-[celld](https://github.com/denoland/celld) embeds V8 and runs Workers applications:
-application code uses Workers-style web APIs, including hibernating Durable
-Object WebSockets. Cellar exposes Rust SDK contracts and optional language
-facades. These facades are not implementations of the complete Workers or browser
-API: use the Cellar builders below rather than browser `Response` or `WebSocket`
-constructors. The optional [Workers module profile](../packages/cellar-cloudflare/README.md#http-response-streaming)
-accepts standard Node web `Response` bodies and forwards them incrementally.
-Node's own network sockets are separate from SDK socket capabilities.
-
-| Concern | Cellar contract |
-| --- | --- |
-| SSE | An HTTP response with `text/event-stream`, carrying formatted event chunks. |
-| WebSocket | An HTTP/1.1 upgrade followed by text/binary frames in both directions. |
-| Ownership | Every SDK operation uses the original native event/activation authority. |
-| Durability | A response head, stream chunk or socket frame trails the native output gate for writes it can reveal. |
-| Backpressure | Producers await each native byte-pipe write before yielding another chunk. |
-| Disconnect | Dropping a response body cancels its native driver, releases admission and revokes further SDK operations. |
-| Hibernation | Socket metadata can outlive the language cell instance on the same live host; get a fresh context/socket facade in each event. |
-| Restart | Network connections are not replicated. Clients reconnect and replay from application-owned durable state. |
-
-SSE IDs, `Last-Event-ID`, history retention and replay are application protocols.
-The helpers format IDs; they do not create a durable event log or resume work.
-An observed frame/chunk is not a receipt for unrelated external side effects.
-
-## Rust
-
-Use `Context::websocket_pair`, `accept` or `accept_hibernating`,
-`Upgrade::into_response`, and the `Invocation::WebSocketOpen`,
-`WebSocketMessage`, `WebSocketClose` variants. For outbound connections use
-`Context::connect_websocket`, or accept an upgraded SDK fetch response.
-See the [standalone example](../examples/native-websocket/README.md).
-
-For streamed HTTP, create an SDK `IdentityTransformStream`, register its producer
-with `Context::wait_until_byte_stream`, and publish each chunk with
-`Context::write_stream_chunk`. `Response::from_byte_stream` builds the response.
-The [Axum adapter](../crates/cellar-axum/README.md#streaming-and-websockets)
-performs this conversion for Axum bodies and `Sse`.
-
-## Python
-
-```python
-from cellar import StreamingResponse, sse_event
-
-async def fetch(request, ctx):
-    async def events():
-        yield sse_event("started", event="progress", id="1")
-        # Await model output or other application work here.
-        yield sse_event("finished", id="2")
-    return StreamingResponse.sse(events())
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant N as Cellar node
+    participant H as Your handler
+    C->>N: GET /events
+    N->>H: Fetch invocation
+    H->>H: Commit a write
+    H->>N: Write a chunk
+    Note over N: Wait for proof of that write
+    N-->>C: Response head and chunk
+    H->>N: Write the next chunk
+    Note over N,H: The call returns when the stream has room
+    N-->>C: Next chunk
+    C--xN: Disconnect
+    N--xH: Cancel the producer
 ```
 
-`StreamingResponse(async_iterable, status=200, headers=...)` also sends arbitrary
-text/byte chunks. Each chunk is bounded by `max_body_bytes`; the complete stream
-can exceed that limit. The runner closes async generators during cleanup.
-Storage and binding calls made inside the generator retain the opening context.
+## Choose a transport
+
+| You need | Use | How your handler runs | Where |
+| --- | --- | --- | --- |
+| A large or gradual response | [Streaming response](#stream-a-response) | One invocation for the whole body | Application or cell |
+| Progress or model tokens in a browser | [Server-sent events](#send-server-sent-events) | One invocation for the whole stream | Application or cell |
+| A two-way session | [Regular WebSocket](#serve-a-regular-websocket) | Application: one invocation for the whole connection. Cell: one for each message, and the cell stays in memory. | Application or cell |
+| Many connections that are mostly idle | [Hibernating WebSocket](#let-idle-connections-hibernate) | One invocation for each event. The cell can leave memory in between. | Cell |
+| Events pushed from a cell group | [SSE session](#push-from-a-cell-group) | Any later invocation of the cell can send | Cell on a Raft cell group |
+
+The [streaming example](../examples/streaming/README.md) runs the first four in
+Rust, Python, JavaScript and TypeScript. Axum applications can return an ordinary
+streaming body or `Sse`, as the
+[Axum guide](../crates/cellar-axum/README.md#stream-a-response) shows.
+
+## Stream a response
+
+Create a pipe, register the producer with the invocation, and return the readable
+side:
+
+```rust
+let pipe = IdentityTransformStream::new();
+let writer = pipe.writable.get_writer()?;
+let producer = context.clone();
+
+context.wait_until_byte_stream(&pipe.readable, async move {
+    for step in 1..=3 {
+        producer
+            .write_stream_chunk(&writer, format!("step {step}\n").into_bytes())
+            .await?;
+    }
+    producer.finish_stream(&writer).await
+})?;
+
+let headers = Headers::from_pairs([("content-type", "text/plain")])?;
+Ok(Output::Http(
+    Response::from_byte_stream(200, &pipe.readable, &headers)?.into_http(&context)?,
+))
+```
+
+In TypeScript and Python, pass an iterator of text or bytes:
+
+```ts
+return streamResponse(steps(), { headers: [["content-type", "text/plain"]] });
+```
 
 ```python
-from cellar import WebSocketResponse
+return StreamingResponse(steps(), headers=[("content-type", "text/plain")])
+```
 
+Finish the stream explicitly. A Rust producer that returns without
+`finish_stream` fails the body, so a client can tell a cut response from a complete
+one. After the head is sent, an error also ends the body early, because the status
+can no longer change.
+
+## Send server-sent events
+
+Server-sent events are a streaming response with a text format. In Rust, write the
+records yourself and set the content type:
+
+```rust
+let event = format!("event: progress\nid: {step}\ndata: {{\"step\":{step}}}\n\n");
+producer.write_stream_chunk(&writer, event.into_bytes()).await?;
+```
+
+The other languages have a helper that formats each record:
+
+```ts
+async function* progress() {
+  for (let step = 1; step <= 3; step++) {
+    yield sseEvent(JSON.stringify({ step }), { event: "progress", id: String(step) });
+  }
+}
+return sseResponse(progress());
+```
+
+```python
+async def progress():
+    for step in range(1, 4):
+        yield sse_event(json.dumps({"step": step}), event="progress", id=str(step))
+
+return StreamingResponse.sse(progress())
+```
+
+An event ID is only a label. Cellar keeps no event log and does not act on
+`Last-Event-ID`. If clients must resume, store the events in the cell or in an
+[event stream](08-asynchronous-work.md), and read from the ID that the client
+sends.
+
+## Serve a regular WebSocket
+
+An application handler accepts the socket, then reads from it inside the invocation
+that opened it:
+
+```rust
+let pair = context.websocket_pair()?;
+pair.server.accept(&context)?;
+let socket = pair.server;
+let consumer = context.clone();
+
+context.wait_until(async move {
+    loop {
+        match socket.next(&consumer).await? {
+            SocketEvent::Text(text) => socket.send_text(&consumer, text)?,
+            SocketEvent::Binary(bytes) => socket.send_binary(&consumer, bytes)?,
+            SocketEvent::Close(..) => return Ok(()),
+            SocketEvent::Open(_) => {}
+        }
+    }
+})?;
+
+Ok(Output::Http(pair.client.into_response(&context, Vec::new())?))
+```
+
+```ts
+const socket = await ctx.websocketPair();
+await socket.accept();
+return webSocketResponse(socket, {
+  run: async socket => {
+    for (;;) {
+      const event = await socket.next();
+      if (event.type === "close") return;
+      if (event.type === "message") await socket.send(event.data);
+    }
+  },
+});
+```
+
+Python has the same shape: `await ctx.websocket_pair()`, then
+`WebSocketResponse(socket, run=echo)`. Returning from the loop ends the invocation
+and closes the socket.
+
+A cell that calls `accept` gets one invocation for each message instead, and it
+stays in memory while the socket is open. Choose that only when the cell needs
+in-memory state between messages.
+
+## Let idle connections hibernate
+
+The node keeps a hibernating connection open while the cell leaves memory. The next
+message activates the cell again:
+
+```mermaid
+stateDiagram-v2
+    [*] --> Active: accept_hibernating
+    Active --> Hibernating: The cell is idle and leaves memory
+    Hibernating --> Active: A message arrives with a new Context
+    Active --> [*]: The connection closes
+    Hibernating --> [*]: The connection closes
+```
+
+```rust
+Invocation::Fetch(_) => {
+    let pair = context.websocket_pair()?;
+    pair.server.accept_hibernating(&context, vec!["echo".into()])?;
+    Ok(Output::Http(pair.client.into_response(&context, Vec::new())?))
+}
+Invocation::WebSocketMessage { id, data } => {
+    let socket = context.websocket(id)?;
+    match data {
+        Message::Text(text) => socket.send_text(&context, text)?,
+        Message::Binary(bytes) => socket.send_binary(&context, bytes)?,
+    }
+    Ok(Output::Done)
+}
+```
+
+Python and TypeScript cells implement `websocket_open`, `websocket_message` and
+`websocket_close`. Register those events in the Rust host, because an export alone
+receives nothing.
+
+```ts
+class Room {
+  async fetch(_req: Request, ctx: Context) {
+    const socket = await ctx.websocketPair();
+    await socket.accept({ hibernating: true, tags: ["echo"] });
+    return webSocketResponse(socket);
+  }
+
+  async websocket_message(event: WebSocketMessage, ctx: Context) {
+    await ctx.websocket(event.id).send(event.data);
+  }
+}
+```
+
+```python
 class Room:
     async def fetch(self, request, ctx):
         socket = await ctx.websocket_pair()
-        await socket.set_attachment({"room": "lobby"})
-        await socket.accept(hibernating=True, tags=["lobby"])
+        await socket.accept(hibernating=True, tags=["echo"])
         return WebSocketResponse(socket)
 
     async def websocket_message(self, event, ctx):
         await ctx.websocket(event["id"]).send(event["data"])
-
-    async def websocket_close(self, event, ctx):
-        pass
 ```
 
-Register the cell's implemented events with `Source::cell_events`, using
-`EventKind::Fetch`, `EventKind::WebSocketMessage`, `EventKind::WebSocketClose`
-and, if implemented, `EventKind::WebSocketOpen`. Open/close handlers receive
-metadata dictionaries; message `data` is `str` or `bytes`. IDs are opaque decimal
-strings. Tags and attachments are bounded JSON values.
+Resolve the socket from its ID in every event. A saved context or socket has no
+authority later.
 
-Worker sockets use `await socket.accept()` and
-`WebSocketResponse(socket, run=consumer)`, where `consumer(socket, ctx)` loops on
-`await socket.next()` and returns when the event `type` is `close`. Cell sockets
-receive declared invocation handlers instead of that worker pull loop.
+| To | Rust `Context` or `WebSocket` | TypeScript | Python |
+| --- | --- | --- | --- |
+| List the cell's sockets by tag | `websockets(Some("echo"))` | `websockets("echo")` | `websockets("echo")` |
+| Keep a value with one socket | `serialize_attachment` | `setAttachment` | `set_attachment` |
+| Answer pings without waking the cell | `set_websocket_auto_response` | `setWebSocketAutoResponse` | `set_websocket_auto_response` |
+| Open an outbound connection | `connect_websocket` | `connectWebSocket` | `connect_websocket` |
 
-`await ctx.namespace(binding).get_by_name(name).fetch_stream(request)` returns a
-live response. Return it directly to forward its streaming body or upgrade, or
-consume `async for chunk in response.chunks()`, or call `await response.cancel()`. `await ctx.fetch_stream(request)`
-uses configured SDK outbound HTTP, including host egress policy and deadlines.
-An upgraded live response can be consumed with
-`await ctx.accept_websocket(response)`. `await ctx.connect_websocket(url, protocols)`
-opens an outbound socket directly. Outbound cell sockets deliver cell events;
-worker/client endpoints support `next()`.
+The [native WebSocket example](../examples/native-websocket/README.md) accepts both
+kinds of socket and dials out from a cell.
 
-## JavaScript and TypeScript
+## Forward a live response
 
-```typescript
-import { sseEvent, sseResponse, type Request, type Context } from "@cellar/sdk";
+Return a cell's response unchanged to pass its body or upgrade through. The cell
+can be on another node:
 
-export async function fetch(_request: Request, _ctx: Context) {
-  async function* events() {
-    yield sseEvent("started", { event: "progress", id: "1" });
-    yield sseEvent("finished", { id: "2" });
-  }
-  return sseResponse(events());
-}
+```rust
+let room = context.namespace("ROOMS")?.get_by_name(name);
+Ok(Output::Http(room.fetch(&context, request).await?))
 ```
 
-`streamResponse(chunks, options)` accepts an iterable or async iterable of strings
-or `Uint8Array`. `webSocketResponse(socket, options)` returns an upgrade.
-Use `await ctx.websocketPair()`, `await socket.accept({hibernating: true, tags})`,
-`await socket.send(textOrBytes)`, `await socket.close(code, reason)`,
-`await socket.setAttachment(value)` and `await socket.getAttachment()`.
-`ctx.websocket(id)` obtains a fresh facade in a cell event. Handler names are
-`websocket_open`, `websocket_message`, and `websocket_close`, registered explicitly
-with their `EventKind` variants. Message `data` is a string or `Uint8Array`.
+```ts
+return ctx.cell("ROOMS", name).fetchStream(request(req.url, { headers: req.headers }));
+```
 
-For a worker socket, pass `{run: async (socket, ctx) => { ... }}` to
-`webSocketResponse`; consume `socket.next()` until a close event. Use
-`ctx.cell(binding, name).fetchStream(request)` or `ctx.fetchStream(request)` for a
-live response: return it directly, consume `response.chunks()`, or call
-`response.cancel()`. `ctx.acceptWebSocket(response)` consumes its upgrade.
-`ctx.connectWebSocket(url, protocols)` opens an outbound connection.
+```python
+return await ctx.namespace("ROOMS").get_by_name(name).fetch_stream(request)
+```
 
-These APIs work in both embedded V8 and Node. A disconnected native driver
-revokes SDK authority; JavaScript cannot forcibly cancel an arbitrary promise or
-Node I/O started by application code. Give that work its own cancellation policy.
+In TypeScript and Python, `fetch` collects the whole body first. Use `fetchStream`
+or `fetch_stream` to forward. You can return that live response, read it with
+`chunks()`, or release it with `cancel()`.
 
-## Limits and qualification
+## Push from a cell group
 
-Existing invocation, operation-count, bridge-byte, body/frame, host resource and
-shutdown limits still apply. Long-lived streams reserve an invocation slot until
-they finish; configure capacity and total operation budgets for their lifetime. Live response/socket capability
-counts also use `max_batch_operations`; retained response prefixes share the
-`max_body_bytes` budget. Awaited socket receives can overlap outgoing sends.
-A producer error after the head fails the body; it cannot change the HTTP status.
-No generic ASGI/WSGI adapter, browser `EventSource`, automatic reconnect, HTTP/2
-extended CONNECT or Workers-compatible global API is provided by this facade.
-The FastAPI example's separate ASGI transport remains buffered.
+A cell on a [Raft cell group](design/multi-raft/primitives.md) collects a streamed
+body before it replies, so a plain stream is not live there. Open an SSE session
+instead. Later invocations can send to it, and each event waits for the proof of
+its own invocation:
 
-The live-language tests exercise a real node and network handshake, early SSE
-chunks, writes before/after the head, forwarded cell streams/upgrades, producer
-errors, disconnects, text/binary echo and native shutdown. They do not establish
-fleet failover or sustained-load qualification for a new deployment.
+```rust
+let (session, response) = context.open_sse(vec!["room".into()])?;
+session.send(&context, "welcome")?;
+Ok(Output::Http(response))
+```
+
+Find it again with `context.sse_sessions(Some("room"))`. Enable the sessions with
+`RaftClass::cell_sse` in Rust, or `Source::shared_cell_sse` for another language.
+The client must send `Accept: text/event-stream`, as a browser `EventSource` does.
+WebSockets on a cell group must hibernate.
+
+## Plan for slow clients
+
+| Direction | What happens |
+| --- | --- |
+| Response body | Each write waits until the client makes room. Keep one chunk in hand, not the whole result. |
+| Socket input, application handler | Cellar stops reading from the network until `next` catches up. |
+| Socket input, cell | Message handlers start in order. A handler that awaits can overlap the next one, so check your storage snapshot. |
+| Socket output | `send` queues the frame and does not wait for the client. Limit your own fan-out. |
+| Socket output, cell group | A client that stops reading is closed with code 1008. |
+
+## Know when a connection ends
+
+Connections never move between nodes. Clients must reconnect and read state again.
+
+| Event | What happens |
+| --- | --- |
+| The client disconnects | Cellar cancels the producer and revokes its context. Committed writes stay. |
+| A write cannot be proven durable | The body ends early, and every socket of that cell closes with 1011. |
+| A message handler fails | Its socket closes with 1011. |
+| The node is fenced, or crashes | Output stops at once. A direct connection drops without a close frame. One that another node forwards closes with 1012. |
+| The node drains, or a cell group changes leader | Sockets close with 1012. Responses can finish within the shutdown budget. |
+| A new deployment starts on the node | Hibernating sockets stay open. After `CELLAR_DEPLOY_MAX_AGE_S`, older requests are cancelled and regular sockets close with 1012. |
+
+A node is fenced when it can no longer prove that it owns its cells. It sends nothing
+more, so a client never receives output from an owner that was replaced.
+
+A dropped connection says nothing about the last message that the client sent. Give
+each command an ID, and save a receipt with its effect, so that a client can
+[send it again safely](07-routing-rpc.md).
+
+## Limits
+
+- A long stream holds one invocation slot for its whole life. Size
+  [admission](16-capacity-scaling.md) for the number of open streams.
+- In Python and TypeScript, `max_body_bytes` bounds each chunk and frame, not the
+  stream. Each chunk, `send` and `next` also counts against `max_operations`.
+- Cancellation cannot stop a Node promise or a Python thread that your code
+  started. Give that work its own timeout.
+- WebSocket upgrades use HTTP/1.1. Reconnecting is the client's job.
+- The [egress policy](14-security-tenancy.md) can refuse an outbound connection.

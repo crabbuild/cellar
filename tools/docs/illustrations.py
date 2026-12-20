@@ -18,18 +18,16 @@ PALETTE = {
 }
 
 VISUALS = [
-    ('design-library', 'Navigate designs and evidence',
-     'Connect contracts, implementation, acceptance cases, and retained evidence.', 'design/README.md'),
     ('consensus-contract', 'Follow consensus proofs',
      'Private execution, committed images, explicit reads, and archive durability.', 'design/multi-raft/README.md'),
     ('fleet-lifecycle', 'Separate fleet authorities',
-     'Fleet intent, Raft membership, and exact-process lifecycle have distinct owners.', 'design/multi-raft/fleet-operations/README.md'),
+     'Fleet intent, Raft membership, and exact-process lifecycle have distinct owners.', 'design/multi-raft/fleet-operations.md'),
     ('language-invocations', 'Trace language invocation authority',
-     'Python, V8, and Node handlers use the originating native invocation.', 'design/008-embedded-javascript-typescript.md'),
+     'Python, V8, and Node handlers use the originating native invocation.', 'design/language-runtimes.md'),
     ('typed-rpc-contract', 'Trace a named typed call',
-     'Protobuf contracts and generated registrations preserve native invocation authority.', 'design/009-named-typed-rpc.md'),
+     'Protobuf contracts and generated registrations preserve native invocation authority.', 'design/typed-rpc.md'),
     ('filesystem-contract', 'Compose files and business state',
-     'Invocation-bound filesystem operations share the cell transaction and durability proof.', 'design/per-cell-filesystem-design.md'),
+     'Invocation-bound filesystem operations share the cell transaction and durability proof.', 'design/filesystem.md'),
     ('workspace-crates', 'Find the owning crate',
      'Application entry points and the internals that support them.', '03-architecture.md'),
     ('decision-loop', 'Decisions and effects',
@@ -37,7 +35,7 @@ VISUALS = [
     ('hosting-modes', 'Choose an HTTP host',
      'Cellar-owned HTTP and external Axum ingress share the cell runtime.', '10-embedding.md'),
     ('management-requests', 'Follow a console request',
-     'Authentication, owner routing, cell state and the separate audit store.', '../crates/cellar-admin/README.md'),
+     'Authentication, owner routing, cell state and the separate audit store.', 'design/management-console.md'),
     ('native-primitives', 'Values and runtime authority',
      'Owned Rust values and codecs stay separate from host lifecycle policy.', '../crates/cellar-native/README.md'),
     ('sdk-lifetimes', 'Understand overlapping lifetimes',
@@ -132,32 +130,10 @@ class Diagram:
 def illustrations():
     drawings = {}
 
-    d = Diagram('Designs connect contracts to evidence',
-                'A design defines behavior. Implementation and named acceptance cases connect it '
-                'to exact-source evidence. Release decisions retain remaining qualification gates.', 620)
-    d.label(48, 90, 'One documentation library; each claim retains its owning source and scope.')
-    d.panel(48, 150, 264, 132, 'Design contract',
-            ['Required behavior', 'Invariants and failure semantics'], 'cyan')
-    d.panel(348, 150, 264, 132, 'Implementation',
-            ['SDK and runtime owners', 'Runnable examples and tests'], 'green')
-    d.panel(648, 150, 264, 132, 'Acceptance',
-            ['Named cases and oracles', 'Exact verification commands'], 'amber')
-    d.arrow('M312 216H348', 'cyan')
-    d.arrow('M612 216H648', 'green')
-    d.panel(348, 356, 564, 132, 'Retained evidence',
-            ['Source and executable identities; workload and topology',
-             'Passing checks, failed attempts, and remaining gates'], 'violet')
-    d.arrow('M780 282V356', 'amber')
-    d.panel(48, 356, 264, 132, 'Release decision',
-            ['Apply the declared gates', 'Retain unqualified scope'], 'rose')
-    d.arrow('M348 422H312', 'violet')
-    d.label(48, 566, 'A passing component record establishes only its recorded acceptance boundary.', size=17)
-    drawings['design-library'] = d.svg()
-
     d = Diagram('Consensus execution and proof boundaries',
                 'The leader executes a command privately. Raft commits its history before publishing '
                 'the SQLite image. Quorum and S3 output proofs differ; reads select explicit consistency.', 660)
-    d.label(48, 90, 'Conceptual contract; later release and recovery-time qualification remains open.')
+    d.label(48, 90, 'The leader runs a command in private, replicates it, then publishes the result.')
     for x, title, body, color in [
         (48, 'Private command', ['Exact history and command', 'Leader-owned execution'], 'cyan'),
         (348, 'Raft commit', ['Durable voter history', 'Membership authority'], 'green'),
@@ -181,7 +157,7 @@ def illustrations():
     d = Diagram('Fleet intent, group authority, and node lifecycle',
                 'Conditional object-store records coordinate intent and capacity. Raft authorizes '
                 'membership. The node owns exact-process stop, joining, retained return, and resume.', 660)
-    d.label(48, 90, 'Selected authority boundaries; grants and live proof checks remain independent.')
+    d.label(48, 90, 'Three authorities take part, and none can act for another.')
     for x, title, body, color in [
         (48, 'Fleet catalog', ['Conditional durable intent', 'Reservations and receipts'], 'cyan'),
         (348, 'Raft group', ['Membership and leadership', 'Fresh surviving-voter proof'], 'green'),
@@ -200,7 +176,7 @@ def illustrations():
     d = Diagram('Language handlers retain native invocation authority',
                 'A native invocation admits Python, V8, or Node handlers. Their bridge calls retain '
                 'the original context, cancellation, resource bounds, and durability requirements.', 610)
-    d.label(48, 90, 'TypeScript compiles before execution; runtime-specific release gates remain separate.')
+    d.label(48, 90, 'Python, V8 and Node.js handlers all run inside a native invocation.')
     d.panel(48, 166, 264, 132, 'Native invocation',
             ['Domain and activation', 'Admission and cancellation'], 'cyan')
     d.panel(348, 166, 264, 132, 'Language handler',
@@ -217,7 +193,7 @@ def illustrations():
     d = Diagram('Named Protobuf calls use the native cell path',
                 'Protobuf declares named methods. Generated clients and server registrations '
                 'connect calls to namespace bindings, native routing, and typed results.', 610)
-    d.label(48, 90, 'Registration and dispatch are distinct; consult the ledger for delivered API boundaries.')
+    d.label(48, 90, 'One contract generates the clients, the server registration and the types.')
     d.panel(48, 150, 264, 132, 'Protobuf contract',
             ['Service and method names', 'Request and response types'], 'cyan')
     d.panel(348, 150, 264, 132, 'Generated bindings',
@@ -234,7 +210,7 @@ def illustrations():
     d = Diagram('Files and business state share the cell transaction',
                 'An invocation accesses context.fs or tx.fs. File state and business receipts can '
                 'commit in one SQLite transaction. An explicit barrier or output gate proves durability.', 650)
-    d.label(48, 90, 'Core filesystem primitive; the optional FUSE adapter has an independent proposal.')
+    d.label(48, 90, 'Files live in the cell database, so one transaction covers both.')
     d.panel(48, 150, 264, 132, 'Invocation',
             ['context.fs() or tx.fs()', 'Exact handle lifetime'], 'cyan')
     d.panel(348, 150, 264, 132, 'Bounded operation',
@@ -242,13 +218,13 @@ def illustrations():
     d.panel(648, 150, 264, 132, 'Cell SQLite',
             ['File and business state', 'Atomic receipt transaction'], 'violet')
     d.arrow('M312 216H348', 'cyan'); d.arrow('M612 216H648', 'green')
-    d.panel(48, 382, 264, 132, 'Optional mount',
-            ['Separate adapter sessions', 'Separate delivery gates'], 'slate')
+    d.panel(48, 382, 264, 132, 'File handles',
+            ['Bound to one invocation', 'Reopen them in the next one'], 'slate')
     d.panel(348, 382, 564, 132, 'Configured durability proof',
             ['Commit first; then sync, fsync, or the owning output gate',
              'Handle close or drop does not establish durability'], 'rose')
     d.arrow('M780 282V382', 'violet')
-    d.arrow('M180 382V282', 'slate', dashed=True)
+    d.arrow('M180 282V382', 'slate', dashed=True)
     d.label(48, 602, 'Persist stable operation receipts; reopen handles in each later invocation.', size=17)
     drawings['filesystem-contract'] = d.svg()
 
@@ -381,7 +357,7 @@ def illustrations():
     drawings['transaction-boundaries'] = d.svg()
 
     d = Diagram('Resolve a lost reply with the same command ID',
-                'Proposed application receipt protocol: commit a mutation and digest-checked receipt atomically. '
+                'Application receipt protocol: commit a mutation and digest-checked receipt atomically. '
                 'If the proven reply is lost, retry the same ID and digest. Read the receipt and return its stored '
                 'result through the output gate without applying the mutation again.', 792)
     d.label(48, 89, 'Application receipt protocol; Cellar does not invent command IDs or replay business calls.')
@@ -408,13 +384,13 @@ def illustrations():
     d = Diagram('Publish, prove, then acknowledge',
                 'Source state and outbox intent commit atomically. Dispatch resumes the obligation and proves append. '
                 'A subscription leases records without moving its checkpoint. The consumer commits effects with inbox '
-                'receipts, syncs local durability, then acknowledges the exact batch. Release qualification remains open.', 690)
+                'receipts, syncs local durability, then acknowledges the exact batch.', 690)
     d.label(48, 89, 'Separate the source commit, destination append, consumer effect and checkpoint.')
     for x, y, title, body, color in [
         (48, 152, '1  Source transaction', ['Business state + outbox row', 'db.tx / tx.emit'], 'violet'),
         (348, 152, '2  Durable dispatch', ['Resume stored obligation', 'Prove destination append'], 'green'),
         (648, 152, '3  Stream + lease', ['Ordered retained records', 'next leaves checkpoint intact'], 'cyan'),
-        (648, 418, '4  Consumer transaction', ['Local effect + inbox receipt', 'Commit in the same database'], 'violet'),
+        (648, 418, '4  Consumer transaction', ['Effect + inbox receipt', 'In the same database'], 'violet'),
         (348, 418, '5  Prove local effects', ['db.sync().await', 'Before remote settlement'], 'green'),
         (48, 418, '6  Acknowledge batch', ['Exact receipt', 'Advance stream checkpoint'], 'cyan'),
     ]:
@@ -426,7 +402,7 @@ def illustrations():
     d.arrow('M648 482H612', 'violet')
     d.arrow('M348 482H312', 'green')
     d.label(48, 605, 'A lost acknowledgment can redeliver records. Retained inbox receipts suppress local repeats.', size=16)
-    d.label(48, 640, 'External effects still need receiver idempotency. Open release gates remain in the status ledger.', size=16)
+    d.label(48, 640, 'External effects still need an idempotency key at the receiver.', size=16)
     drawings['event-delivery'] = d.svg()
 
     d = Diagram('Capture SQLite commits and restore state',

@@ -6,7 +6,7 @@
 //! [`Registry`] from the declarations. The Registry owns configuration
 //! admission, so a language class receives the admitted configuration digest,
 //! and with it the route that dialed sessions and lease events use, exactly as
-//! a Rust cell does. See `docs/design/multi-raft/cell-groups/language-adapters.md`.
+//! a Rust cell does. See `docs/design/language-runtimes.md`.
 #[cfg(test)]
 #[path = "shared_tests.rs"]
 mod tests;

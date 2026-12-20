@@ -1,17 +1,36 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# Daytona sandbox provider
+# Daytona provider
 
-`daytona::Daytona` uses Daytona's management REST API and toolbox API. It
-supports asynchronous lifecycle and reconciliation, bounded exec with binary
-stdout and stderr, and absolute-path file read, write, stat and direct-child
-list on a Linux snapshot with Python 3 and a POSIX shell.
+Run bounded commands and file operations for a cell in a Daytona sandbox.
 
-## Configure the host
+Status: **Experimental** · [Operation matrix](compatibility.md) · [Recovery](bindings.md) · [Scheduled cleanup](supervision.md) · [Code](daytona/mod.rs)
 
-Use an organization-scoped Daytona API key, your organization ID, a stable
-Cellar installation namespace and a Daytona snapshot ID or name. The SDK fetch
-configuration must allow the management and toolbox endpoints.
+```mermaid
+flowchart LR
+    C["Cell"] --> H["Cellar host"]
+    H -->|"Create, inspect, delete"| A["Daytona management API"]
+    H -->|"Commands and files"| T["Daytona toolbox API"]
+    A --> S["Linux sandbox"]
+    T --> S
+```
+
+Test your own account, snapshot and failure handling before you depend on this
+provider in production.
+
+## When to choose it
+
+| You need | Choose |
+| --- | --- |
+| Commands and files in an image that you keep as a Daytona snapshot | Daytona |
+| Interactive processes, terminals or ports | [Cloudflare](cloudflare.md) or the [local engine](docker.md) |
+
+## Configure it
+
+1. Create an API key that is scoped to your organization.
+2. Prepare a Linux snapshot with Python 3 and a POSIX shell.
+3. Allow the host's outbound HTTP to reach the management and toolbox endpoints.
+4. Register the provider under a slot name:
 
 ```rust,no_run
 use cellar_container::{daytona::{Config, Daytona}, Bindings, Ownership};
@@ -32,33 +51,51 @@ fn configure(organization: &str, key: String, snapshot: &str) -> anyhow::Result<
 }
 ```
 
-The management API defaults to `https://app.daytona.io/api/` and the toolbox to
-`https://proxy.app.daytona.io/toolbox/`. Set both with `Config::endpoints` for a
-deployment with different origins. Before sending the key to the toolbox,
-Cellar checks the sandbox's advertised URL against the configured endpoint.
-Use [host-declared slots](bindings.md#select-a-host-declared-provider-slot) with
-Python and JS/TS, or install the provider as the default adapter.
+Application code selects the slot by name. [Named slots](bindings.md) shows the calls
+in each language.
 
-## Operation and lifetime limits
+## Options
 
-- The organization and snapshot must support `ttlMinutes` and the requested
-  per-sandbox network policy. By default Cellar requests a private sandbox
-  with all outbound network blocked and a five-minute wall-clock TTL. Daytona
-  applies its organization, region and snapshot limits. Enable internet in
-  both the host and the start options when the sandbox requires it.
-- Cellar verifies the name, organization and binding label after creation,
-  retains Daytona's immutable sandbox ID and uses that ID for subsequent
-  inspection and deletion. A start waiting for provisioning may time out.
-  Call `reconcile()` to observe that reservation and recover it once ready.
-- Exec and file writes run as the snapshot user. The toolbox's shell command
-  carries a quoted helper request, capped at 96 KiB including the helper and
-  shell quoting. Use at most 64 KiB of file data per write. File downloads
-  and exec output use the host and caller's byte limits.
-- The configuration explicitly selects local ownership checks and expiry.
-  Accepted remote work can outlive an ownership change. The optional host
-  [maintenance backend](supervision.md) can inspect and retire resources.
-  A lost mutation response remains uncertain until reconciliation.
+| Option | Default | Meaning |
+| --- | --- | --- |
+| Organization, snapshot | Required | Your organization ID, and a snapshot ID or name |
+| Namespace | Required | A stable name that is unique to this Cellar installation |
+| `binding` | `container` | Slot name |
+| `ttl_minutes` | 5 | Lifetime that Daytona enforces, within your organization's limit |
+| `request_timeout_ms` | 30 seconds | 1 to 120 seconds for each operation |
+| `allow_internet` | `false` | Also needs `enable_internet` at start |
+| `endpoints` | Daytona cloud | Management and toolbox URLs, each ending in `/` |
+| `target` | Daytona's choice | The region to create sandboxes in |
+| `helper_python` | `/usr/bin/python3` | Python 3 in the snapshot |
 
-The profile targets the [Daytona management and toolbox APIs](https://www.daytona.io/docs/tools/api/).
-See [Daytona network policy requirements](https://www.daytona.io/docs/en/network-limits/)
-and the [provider matrix](compatibility.md).
+## What it supports
+
+| Capability | Behavior |
+| --- | --- |
+| Lifecycle | `start`, `running`, `reconcile`, `destroy` |
+| Commands | `exec_output` as the snapshot's user, with binary stdout and stderr |
+| Files | Read, write, stat and list. Keep each write under 64 KiB. |
+| Start options | Environment and labels. Keys that start with `cellar.` or `daytona.io/` are reserved. |
+| Everything else | Refused before any request, including a custom entrypoint and an exec `user` |
+
+## Cleanup and recovery
+
+- A `start` that waits for provisioning can time out. Call `reconcile` until the
+  sandbox is ready.
+- `reconcile` adopts a sandbox only when its name, organization and ownership label
+  match. It never creates one.
+- If Daytona does not apply the network or lifetime settings that Cellar requested,
+  the sandbox counts as stopped and refuses commands.
+- Cellar checks ownership around each request, but it cannot revoke a request that
+  Daytona already accepted.
+- Register the [maintenance backend](supervision.md) to delete sandboxes after
+  application activity stops.
+
+## Credentials
+
+Keep the API key in your host's secret store. It reaches neither guest code nor the
+cell's journal, and you can rotate it. Before Cellar sends the key to the toolbox, it
+checks that the sandbox advertises the toolbox URL you configured.
+
+See [Daytona's API reference](https://www.daytona.io/docs/tools/api/) and
+[network limits](https://www.daytona.io/docs/en/network-limits/).

@@ -1,39 +1,22 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# Per-cell filesystem primitive
+# Cell filesystem API
 
-`context.fs()` accesses the current root cell's filesystem in its existing
-SQLite database. `context.storage()?.fs()` and `tx.fs()` address the same state.
-Files, business data, receipts and alarms can commit together. The primitive is
-implemented and remains under [release qualification](../../../../docs/design/per-cell-filesystem-implementation-status.md).
+Read and write files that belong to one cell. They live in its SQLite database, so
+they commit with its state and follow it to a new owner.
 
-Enable it explicitly for an already registered cell class with
-`Registry::filesystem(class, filesystem::Policy::default())`. Custom native
-applications implement `Application::filesystem_policy`; its default refuses
-filesystem access. JavaScript and Python hosts use `Source::filesystem` after
-registering that class. Stateless handlers and facets cannot use this profile.
-Capture host quotas through `CellLimits::filesystem` before admission.
+This page shows how to use the API. The [design](../../../../docs/design/filesystem.md)
+explains how a write becomes durable and what Cellar guarantees.
 
-Register `Policy { read_only: true, ..Policy::default() }` for a class that may
-inspect existing files while continuing to update its local business state.
-`capabilities().read_only` exposes this policy to every SDK. Application file,
-namespace and metadata mutations return EROFS; descriptor access-mode errors
-remain EBADF. Read-only open with `create(true)` can open an existing file,
-while creating a missing file is refused. All-Omit timestamp updates only
-resolve the path. Read/seek/dup/list and proof barriers remain available.
-The policy does not set SQLite query-only mode or change persisted file modes;
-framework initialization and owner-side garbage reclamation still run.
-Explicit SDK `collect_garbage` is a mutation and is refused under this policy.
+## Start here
 
-The public module is `cellar::sdk::filesystem`. `Filesystem` is the application
-view; the existing SDK `FileSystem` host-storage abstraction is a different type.
+Enable files for a class after you register it:
 
-## Operations and composition
+```rust
+let registry = registry.filesystem("Notebook", filesystem::Policy::default())?;
+```
 
-Rust descriptor/path operations are bounded synchronous SQLite operations;
-durability barriers are asynchronous. Guest facades use asynchronous bridge
-calls for both. The [API contract](../../../../docs/design/per-cell-filesystem-api.md)
-lists the complete initial operation profile.
+Then open a file from any handler of that class:
 
 ```rust
 use cellar::sdk::filesystem::{OpenOptions, Seek};
@@ -48,180 +31,137 @@ file.fsync().await?;
 file.close()?;
 ```
 
-Each standalone mutation has its own rollback boundary. For atomic file and
-business-state changes, acquire the filesystem from the transaction view:
+| Host | Enable files with |
+| --- | --- |
+| Rust | `Registry::filesystem(class, policy)` |
+| Python and JavaScript | `Source::filesystem(class, policy)` |
+| A class hosted on Raft | `RaftClass::filesystem(policy)`. Queries can read files, and only commands can change them. |
+| Your own `Application` | `Application::filesystem_policy`, which refuses by default |
+
+## Choose a call
+
+| You want to | Call |
+| --- | --- |
+| Read or write a small file in one step | `read_file`, `write_file` |
+| Publish new content while readers keep the old file open | `replace_file` |
+| Change bytes only if nobody else changed the file | `edit_file` with the `FileVersion` you read |
+| Work through a large file | `open`, then `pread` and `pwrite` |
+| Append to a log | `OpenOptions::write_only().append(true)`, then `write_all` |
+| List a large directory | `read_dir`, with the cursor from the last page |
+| Make, move and remove entries | `mkdir`, `rename`, `unlink`, `rmdir` |
+| Inspect a file or the space left | `stat`, `statvfs` |
+| Wait for the durability proof | `sync().await`, or `fsync().await` on a file |
+
+Python uses the same names on `ctx.fs`, and JavaScript uses camel case, such as
+`readFile`. There every call is awaited, and 64-bit numbers are `int` and `bigint`.
+
+## Commit files with your state
+
+A call on `context.fs()` commits by itself. To commit several changes together, take
+the filesystem from the transaction:
 
 ```rust
-let db = context.storage()?;
-db.tx(|tx| {
+context.storage()?.tx(|tx| {
     tx.fs()?.write_file("/result.json", result_bytes)?;
     tx.put_json("result", &receipt)?;
     Ok(())
 })?;
-db.sync().await?;
 ```
 
-Check a stable operation ID and request fingerprint before applying a repeated
-command. Separately bound KV/SQL/queue services do not join this transaction.
-A local return proves local completion; Cellar output gates or explicit
-`sync`/`fsync` establish the configured external durability proof. A close/drop
-does not supply proof. Barriers inside uncommitted transactions are refused.
+Check the operation ID before you repeat a command, as in
+[make a command safe to retry](../../../../docs/06-storage-transactions.md#make-a-command-safe-to-retry).
+For agents, the [JavaScript](../../../../packages/cellar-sdk/filesystem-tools.js) and
+[Python](../../../cellar-python/python/cellar_filesystem_tools.py) file tools do this
+for you.
 
-Use stable operation receipts to reconcile a lost reply. File versions compare
-the visible cell state; durability follows the cell's replication proof. After
-recovery discards an unpublished prefix, a later mutation can reuse a provisional
-version number from that prefix. A matching version alone cannot identify which
-uncertain file effect survived.
+## Handles
 
-File/directory handles belong to one invocation and optional exact transaction.
-They expire at invocation retirement or transaction completion. Reopen paths in
-later work; never persist a descriptor token. A preexisting ordinary descriptor
-cannot join a transaction implicitly, and a sibling/nested transaction cannot
-use another transaction's descriptor. `dup` shares offsets; independent opens
-have independent offsets. `pread`/`pwrite` preserve offsets, including `pwrite`
-on an append-open descriptor. Each accepted append prefix is atomic.
+A handle works only where you opened it:
 
-Rename and unlink preserve open inode identity. `write_file` replaces content
-on the same inode; `replace_file` publishes a new inode and retains the old one
-while open. `edit_file` checks both inode and version before a bounded byte edit.
-Equal-size patches and tail replacement/append touch only bounded inserted data
-even for large files; shifting an existing suffix uses the whole-file helper bound.
-Empty edits still validate regular-file type, write permission and identity/version;
-they preserve contents and metadata. Directories return EISDIR even for an empty
-edit, and an escaping failure rolls back the surrounding transaction or guest batch.
-`Directory::readdir` includes `.` and `..` for linked directories; stateless
-`read_dir` pages contain only actual entries. An open directory removed by
-`rmdir` or replacement returns EOF even after rewind/seek, while its inode stays
-available for metadata and cleanup. Cookies are opaque positions, not consistent
-snapshots. EOF preserves the cookie and a removed directory cannot create entries.
+```mermaid
+stateDiagram-v2
+    [*] --> Open: open or opendir
+    Open --> Open: read, write, seek
+    Open --> Closed: close
+    Open --> Expired: the invocation or transaction ends
+    Closed --> [*]
+    Expired --> [*]
+```
 
-## Paths, identity and limits
+- Keep the path, not the handle, for later work.
+- A handle from outside a transaction does not work inside it, or the reverse.
+- `dup` shares one position. Two calls to `open` have separate positions.
+- An open file stays readable after you rename or remove its path.
+- `write` and `read` can move fewer bytes than you asked. `write_all` and
+  `read_exact` loop for you.
+- A failed `write_all` can leave its first `completed_bytes` in the file. Use a
+  transaction to keep all or nothing.
 
-Absolute paths start at the cell root; relative root methods also start there.
-Directory-relative methods resolve from a checked `Directory`. `..` stops at
-root. Names preserve raw bytes, are case-sensitive and have no Unicode
-normalization. Components are limited to 255 bytes and exclude NUL and `/`.
-Use Rust bytes/`FsPath`, JavaScript `Uint8Array` or Python `bytes` for names that
-are not UTF-8. Guest integers preserve 64-bit values through decimal wire
-strings; JavaScript returns bigint and Python returns int.
+## Errors
 
-The initial profile has a single logical UID/GID of 1000, creation mask `0o022`
-(configurable by class policy), owner permission checks and noatime metadata.
-It supports regular files and directories, *at operations, modes, explicit
-mtime, sparse data and typed errno/outcome errors. It has no links, locks,
-ownership changes, ACL/xattrs, numeric OS descriptors or process facilities.
-Use `capabilities()` rather than assuming unsupported facilities work.
-
-Namespace errors are operation-specific. Creating an existing root or dot
-directory returns EEXIST; ordinary unlink of a directory returns POSIX EPERM.
-Root removal through any alias returns EBUSY. Removing a non-root `.` returns
-EINVAL and removing `..` returns ENOTEMPTY. Missing and non-directory prefixes
-retain ENOENT/ENOTDIR. Directory-relative methods apply these same rules from
-their checked directory identity, without changing persistent state on refusal.
-
-| Captured default | Bound |
+| `errno` | Cause |
 | --- | --- |
-| File / total logical / retained allocation | 1 GiB / 4 GiB / 1 GiB |
-| Inodes / live SDK handles | 100,000 / 256 |
-| Live filesystem handles across the execution domain | 16,384 |
-| Transfer / whole-file helper | 1 MiB / 1 MiB |
-| Path / depth | 4096 bytes / 64 components |
-| Transaction filesystem work | 1024 operations / 4 MiB charged chunk work |
-| Directory page / traversed namespace directories | 1024 / 1024 |
-| GC batch / outstanding discarded ranges | 64 chunks or inode work / 64 ranges |
+| `EACCES` | The class has no filesystem, or the file mode denies the call |
+| `EOPNOTSUPP` | The call came from a facet, or uses a mode that Cellar does not support |
+| `EBADF` | The handle is closed, expired, from another transaction, or opened without that access |
+| `ESTALE` | The handle belongs to another invocation, or the cell has moved |
+| `EROFS` | The class has a read-only policy |
+| `EBUSY` | `edit_file` found another version, with code `Conflict`, or the call would remove the root |
+| `EFBIG` | The file, or the buffer of a whole-file call, is over its limit |
+| `EDQUOT` | The cell's quota, or the work allowed in one transaction, is used up |
+| `EMFILE`, `ENFILE` | Too many open handles in this cell, or on this host |
+| `ENOSPC` | The host's disk is full |
+| `EIO` | Storage failed. The outcome is unknown. |
 
-These are admission ceilings, not a qualified capacity/latency claim. A file's
-size can exceed a transfer. Process large files with repeated bounded positional
-I/O. Helpers reject oversized files before allocating whole-file buffers.
+The rest, such as `ENOENT`, mean what they mean in POSIX. Read `outcome` before you
+retry: the [design](../../../../docs/design/filesystem.md#guarantees) lists its values.
 
-`max_handles` is per cell; `max_host_handles` is shared by that host's execution
-domain. Open files, directories and duplicates count individually. EMFILE/ENFILE
-refusals happen before create/truncate. Closed or expired capabilities release
-capacity even when application code retains their old values. Independent
-execution domains have separate registries. Host records are weak and bounded
-by the captured host ceiling; background and transaction lifetimes remain part
-of admission.
-`write_all`/`read_exact` also have helper bounds; successful earlier calls in a
-multi-call loop remain committed outside an explicit transaction. Transaction
-work is charged across nested savepoints and is not refunded by rollback.
-Looping file-helper failures report confirmed `completed_bytes`; a known
-standalone write prefix is `LocallyCommitted`, while an unknown final operation
-remains `Unknown`. Progress inside an uncommitted transaction is not a commit
-claim. Empty helpers still check descriptor identity and access mode.
+## Paths and metadata
 
-Guest capabilities report effective transfer/helper/page limits reduced for
-the body and encoded result budgets. Their `transport` field reports the
-bridge ceilings. Filesystem-enabled sources require `max_value_bytes >= 4096`.
-Directory requests exceeding the effective page limit fail before moving the
-cursor. Reads return a bounded short count that fits the result envelope.
+- Paths start at the cell's root, and `..` stops there.
+- Names are bytes, case-sensitive and not normalized. Python and JavaScript accept
+  `bytes` and `Uint8Array` for a name that is not UTF-8.
+- Every cell has one logical user and group. Mode bits apply to that owner, and
+  `Policy::creation_mask` works like a umask.
+- Access times are not recorded.
+- `read_dir` returns real entries only. `readdir` on an open directory also returns
+  `.` and `..`.
 
-File size, inode count, logical sizes of retained inodes and physical chunk
-allocation are accounted separately. Sparse holes do not allocate chunks.
-Pending garbage remains charged. Unlinked open inodes stay accessible until
-their last live pin is released. Quotas permit reclamation when a lowered limit
-is below current usage, while refusing growth beyond that limit. Positive growth
-is checked before counter updates; overwriting existing allocation is permitted
-at the quota. Integer-limit quota refusals preserve exact usage accounting.
+## Limits
 
-## Backend, recovery and failure behavior
+Set `CellLimits::filesystem` before the host starts. The
+[definitions](limits.rs) hold the defaults.
 
-The [SQLite backend](../../storage/sqlite/filesystem/mod.rs) uses reserved
-`__sys_fs_` tables on the isolate's owning connection. It stores fixed 64 KiB
-chunks and metadata; application SQL cannot modify framework tables. Truncate
-zeros the boundary tail and records revision-bounded discarded ranges before
-bounded reclamation. Rewrites get newer revisions and cannot be erased by old
-GC work. Existing durable work discovery resumes maintenance after recovery.
+| Option | Plan for it when |
+| --- | --- |
+| `max_allocated_bytes`, `max_inodes` | One cell stores many files. Space that waits for reclamation still counts. |
+| `max_file_helper_bytes` | You use whole-file calls. Read larger files in steps. |
+| `max_transaction_operations`, `max_transaction_bytes` | One transaction changes many files. A rollback does not give work back. |
+| `max_handles`, `max_host_handles` | Handlers keep many files open |
 
-Files follow the cell's existing WAL/LTX, proof and recovery path. No descriptor
-survives activation replacement. Stale authority cannot read or mutate state.
-`delete_all` refuses live filesystem entries, retained inodes, live descriptors
-or reclamation obligations; an empty quiescent filesystem retains its schema,
-root and identity counters. It is not an unbounded recursive reset.
+Python and JavaScript also share their limits with the rest of a call. Ask
+`capabilities()` for the values in effect.
 
-Errors include symbolic errno, operation context and effect outcome. Preserve
-`NotApplied`, `LocallyCommitted` and `Unknown`; guest spellings are
-`not_committed`, `locally_committed` and `unknown`. A lost reply is not evidence
-of rollback. Reconcile an atomic receipt before repeating a mutation.
+- **Read-only classes.** `Policy { read_only: true, ..Policy::default() }` refuses
+  every file change. The class can still change its keys and rows.
+- **Erasing a cell.** `storage.delete_all()` refuses while files, open handles or
+  unreclaimed space remain. Remove the files first.
 
-Failure to acquire a storage view in `Context::fs()` is `NotApplied`, with the
-original cause retained: no filesystem backend work has started. This does not
-reclassify backend initialization, commit or proof failures.
+## Inspect a cell's files
 
-Authority/transaction admission on a retained filesystem or storage view also
-returns `NotApplied` before the refused operation enters the backend. This covers
-wrong-cell and retired-activation views as well as domain/source/transaction
-refusals. Errors retain their cause and outer operation. The outcome describes
-this call and cannot resolve an earlier lost reply.
+Operators can read usage and browse files, but not change them, through the
+[console](../../../cellar-admin/README.md) or
+[`FleetClient`](../../fleet/management/filesystem.rs). A cell's scope is its class and
+ID:
 
-The internal format marker remains 1. Enabling the primitive refuses development
-databases whose work-table constraint predates `filesystem-maintenance`.
-Recovery also refuses the older add-before-subtract resize-accounting trigger,
-which could lose integer precision at extreme logical sizes. There is no
-automatic legacy migration or destructive reset.
+```rust
+let page = client.filesystem_cells("Notebook", None, 20).await?;
+for scope in &page.scopes {
+    println!("{scope}: {:?}", client.filesystem(scope).await?);
+}
+```
 
-Owner-routed aggregate inspection is available through
-`cellar::fleet::management::FleetClient::filesystem(scope)` and the authenticated
-[console filesystem endpoint](../../../cellar-admin/README.md#cell-filesystem-usage).
-Sampling never initializes the primitive or returns paths/content. It reports
-captured quotas, revision, retained allocation and live handle/pin counts,
-with fixed work budgets and explicit unavailable responses.
-
-Operators can also browse files read-only through
-`FleetClient::filesystem_browse(scope, request)` and the
-[console browsing endpoint](../../../cellar-admin/README.md#cell-filesystem-browsing):
-bounded directory pages, metadata and 64 KiB reads. Raft-hosted classes answer
-from a quorum-confirmed image without a command; browsing never opens handles
-or changes the filesystem.
-
-The [session agent example](../../../../examples/filesystem-agent/README.md)
-uses checked file tools and saved decisions. Mounting and command execution
-belong entirely to the separate [optional adapter design](../../../../docs/design/per-cell-filesystem-fuse-design.md).
-
-## Verification
-
-Follow the build rules in [AGENTS.md](../../../../AGENTS.md).
-Run independent node fixtures serially, matching the
-[qualification guide](../../../../docs/19-testing-qualification.md) and SDK CI:
+## Test a change
 
 ```sh
 cargo test --locked -p cellar-main --lib filesystem -- --test-threads=1
@@ -229,8 +169,6 @@ cargo test --locked -p cellar-main --test native_filesystem -- --test-threads=1
 cargo test --locked -p cellar-main --test native_node filesystem -- --test-threads=1
 ```
 
-Each fixture retains its internal concurrency, including the GC workload's
-independent cell writers. The opt-in dense capacity case has a separate
-[harness guide](../../../../tools/perf/filesystem.md). Captured agent delivery,
-guest-runtime parity and remaining release gates are recorded in the
-[status ledger](../../../../docs/design/per-cell-filesystem-implementation-status.md).
+[Filesystem measurements](../../../../tools/perf/filesystem.md) cover large files and
+recovery. The [notebook example](../../../../examples/filesystem/README.md) is the
+smallest complete application.

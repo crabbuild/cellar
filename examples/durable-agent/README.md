@@ -1,75 +1,75 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# Durable native tool loop
+# Durable agent
 
-Checkpoint a bounded tool sequence and advance it through durable alarms.
+Run a job in steps that survive a crash, with one checkpoint and one alarm for each
+step. Each step here is plain Rust, so you need no model or API key.
 
-## How it works
-
-A named job checkpoints two deterministic Rust tools using storage plus alarms: count
-words, then generate a report. GET reports stage, result and bounded step count. A
-second POST with the same cell name returns 409. No model credentials are needed. This
-provides the durability pattern for agent builders without an LLM integration.
-See the [roadmap](../ROADMAP.md) for provider integration, budgets and approval
-requirements.
-
-Read the [Rust source](main.rs) and [project configuration](project.json). The
-handler is a module compiled into `cellar-native-examples` by
-[main.rs](../main.rs), rather than a standalone `rustc` input.
-
-For a runnable Python model integration, see the
-[PydanticAI durable agent](../python-agent/README.md). It includes an offline test
-model, an OpenAI configuration and checkpointed tool execution.
-
-## Run end to end
-
-Prerequisites: Rust 1.94.1 or newer, Cargo, the workspace's native C/C++ build tools,
-and curl. Run commands from the repository root. Follow [AGENTS.md](../../AGENTS.md)
-for local builds. The local walkthrough needs no
-external service or cloud credential.
-
-In terminal 1:
+## Run it
 
 ```sh
 cargo run -p cellar-main --bin cellar --locked -- \
-  dev examples/durable-agent/project.json --no-watch --clean
+  dev examples/durable-agent/project.json
 ```
 
-Wait for the `ready` URL before sending requests. The first run compiles the native
-executable. `--clean` resets only this project's local tutorial state; omit it when
-restarting to test persistence.
+When it prints `ready`, open a second terminal.
+[Run an example](../README.md#run-an-example) lists prerequisites and options.
 
-In terminal 2:
+## Try it
 
 ```sh
-curl -sS -w '\n' -X POST -H 'Content-Type: application/json' \
-  -d '{"text":"native durable tools"}' http://127.0.0.1:9876/agents/demo
+curl -sS http://127.0.0.1:9876/agents/demo -d '{"text":"native durable tools"}'
+# {"stage":"count","steps":0,"text":"native durable tools"}
+
 sleep 1
-curl -sS -w '\n' http://127.0.0.1:9876/agents/demo
-curl -sS -i -X POST -H 'Content-Type: application/json' \
-  -d '{"text":"another job"}' http://127.0.0.1:9876/agents/demo
+curl -sS http://127.0.0.1:9876/agents/demo
+# {"stage":"complete","steps":2,"summary":"Document contains 3 words","text":"native durable tools","words":3}
+
+# One agent name runs one job. A second start returns status 409.
+curl -sS http://127.0.0.1:9876/agents/demo -d '{"text":"another job"}'
+# {"error":"use a new agent name for a new run"}
 ```
 
-## Expected output and interpretation
+## The key code
 
-POST normally returns a job at `stage:"count"` with `steps:0`. Poll GET until:
+Every alarm loads the job, runs one step and saves the result with the next alarm,
+in one transaction, from [main.rs](main.rs):
 
-```json
-{"text":"native durable tools","stage":"complete","steps":2,"words":3,"summary":"Document contains 3 words"}
+```rust
+Some("count") => {
+    let words = job["text"]
+        .as_str()
+        .unwrap_or_default()
+        .split_whitespace()
+        .count();
+    job["words"] = json!(words);
+    job["stage"] = json!("report");
+    job["steps"] = json!(1);
+    tx.set_alarm(support::now_ms() + 100)?;
+}
 ```
 
-The fields identify the checkpoint, completed tools and result. A second POST to that
-name returns HTTP 409; choose a new name for another job. Restart without `--clean` and
-GET to verify the completed checkpoint persists. This demonstrates deterministic durable
-tools rather than model inference or arbitrary shell execution.
+## How it works
 
-## Stop, restart and cleanup
+```mermaid
+stateDiagram-v2
+    [*] --> count: POST saves the job and sets an alarm
+    count --> report: Alarm counts the words and sets the next alarm
+    report --> complete: Alarm writes the summary
+    complete --> [*]
+```
 
-Press Ctrl-C in terminal 1 and let the host stop. Local state lives in
-`examples/durable-agent/.cellar`. Restart with the same command without
-`--clean` to retain it; add `--clean` on the next start to reset this example. Stop
-before running another example on port 9876, or choose another `--port` and change the
-request URLs. JSON field order is not significant.
+A crash leaves the last saved stage and its alarm, so the job continues from there.
+An alarm for a finished job changes nothing.
 
-The [catalog](../README.md) includes automated verification, packaging and the
-[application-builder roadmap](../ROADMAP.md).
+## Adapt it
+
+| Concern | Change |
+| --- | --- |
+| Model and tool calls | Call them outside the transaction, then save the result. Send an idempotency key, because a crash repeats the call. |
+| Waiting for a person | Save a waiting stage and set no alarm. Set one when the answer arrives. |
+| Many steps, retries or timeouts | Use a [workflow](../workflow/README.md). |
+
+For agents with a model, see [PydanticAI](../python-agent/README.md),
+[Pi](../pi-agent/README.md) and the [Vercel AI SDK](../vercel-agent/README.md).
+[Asynchronous work](../../docs/08-asynchronous-work.md) explains alarms.

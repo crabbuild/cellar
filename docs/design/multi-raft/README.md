@@ -1,100 +1,198 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# Multi-Raft design and delivery
+# Multi-Raft
 
-Purpose: Navigate consensus contracts, ordered implementation packages, recovery work, and source-pinned qualification records.
+Purpose: Acknowledge writes from a majority of three nodes, without waiting for the object store.
 
-[Design library](../README.md) · [Current SDK contract](application-contract.md) · [Raft host](../../../crates/cellar/durability/raft/README.md)
+Status: **Experimental** · [Usage](#write-a-replicated-class) · [Example](../../../examples/raft-counter/README.md) · [Code](../../../crates/cellar/durability/raft/hosting.rs)
 
-![Consensus execution, read proofs, and archive recovery](../../diagrams/consensus-contract.svg)
+A replicated class keeps every cell on three nodes. A leader runs your code, and a
+majority stores the result on disk before the client gets a reply. If a node stops, the
+other two elect a leader and continue with every acknowledged write.
 
-Leaders execute private commands; replicas publish committed SQLite/LTX images. Quorum and S3 requests require their respective durability proofs. S3 recovery does not restore votes, leadership, or quorum.
+![Two Raft groups on three nodes. Group 1 has its leader on node A and followers on nodes B and C. Group 2 has its leader on node B and followers on nodes A and C. Every replica holds the SQLite databases of the cells in its group. A range directory maps a cell to its group, and a router sends a call to the group's leader.](diagrams/cell-group-architecture.svg)
 
-## Shared cell-group replacement
+Many cells share one Raft group, so a small cell does not pay for a group of its own.
+Groups are independent: each has its own leader, log and voters.
 
-The [density decision](density-decision.md) selects multiple independent SQLite
-cells per Raft group. The [cell-group package](cell-groups/README.md) specifies
-17 tasks. Shared execution, routing, archive, split/merge, wake and public
-SQL have historical native passes. A dedicated hot cell uses the same
-machinery at occupancy one. The [qualification backlog](cell-groups/remaining-work.md#qualification-order)
-separates the remaining recovery, primitive, fault and cutover gates from
-the [fleet operations](fleet-operations/README.md) gates. The MR evidence
-below retains the earlier one-cell implementation's scope.
+## Decide between the modes
 
-## Delivery status
+| | Fleet, the default | Bucket | Quorum |
+| --- | --- | --- | --- |
+| A reply waits for | All followers' disks, or the upload | The upload | Two of three voters' disks |
+| Copies on node disks | Live cells, plus recent writes on followers | Live cells | Complete databases on three nodes |
+| After a node fails | Another node waits for the lease to expire, then loads the cell | The same | The other voters elect a leader in seconds |
+| The object store fails | Writes continue until the node's lease expires | Writes stop | Writes continue until the node's lease expires or the log is full |
+| You choose it for | A whole node | A whole node | One class |
 
-The [task inventory](tasks.json) records these package boundaries:
+Choose quorum when a short failover and reads from several nodes are worth three full
+copies. Keep the default when you have many large cells, or want the simplest operation.
 
-| Packages | Status | Remaining boundary |
-| --- | --- | --- |
-| MR-01–MR-12 | DONE at recorded native boundaries | Preserve each evidence record’s source and scope |
-| MR-13 | IN_PROGRESS | Complete resource, lifecycle, management, and recovery qualification |
-| MR-14 | IN_PROGRESS | Complete batching and workload qualification |
-| MR-15 | TODO | First-release failure histories and release acceptance |
-| MR-16–MR-17 | TODO | Density, larger physical tiers, and federation |
+> Interfaces and stored formats can change, and Cellar's authors have not qualified
+> quorum durability for production.
 
-MR-01–MR-15 define first-release acceptance. The complete delivery goal remains open. Physical capacity and recovery-time targets require measured qualification.
+## Write a replicated class
 
-## Contract and implementation map
+Register named commands and queries. A command is one synchronous SQLite transaction
+that runs on the leader:
 
-| Read when implementing | Owning document |
-| --- | --- |
-| Authority, identity, commit, storage, and recovery | [Technical design](technical-design.md) |
-| Package dependencies, invariants, named tests, and stop conditions | [Implementation plan](implementation-plan.md) |
-| Commands, queries, receipts, versions, and effects | [Application contract](application-contract.md) |
-| Storage ownership and filesystem adaptation | [Storage audit](storage-integration.md) |
-| Host admission and command output | [Host audit](host-audit.md) |
-| Read barriers, image ownership, and origin identity | [Read audit](read-audit.md) |
-| Archive publication and output proofs | [Archive audit](archive-audit.md) |
-| Snapshot authorization and installation | [Snapshot audit](snapshot-audit.md) |
-| Placement, repair, and trusted processes | [Membership](membership-design.md), [node directory](node-directory-design.md) |
-| Committed Blob, alarms, outbox, and receiver receipts | [Business effects](effects-design.md) |
-| Node admission, readiness, drain, and production startup | [Operations](operations-design.md), [receipt maintenance](receipt-maintenance-design.md) |
-| Fleet balancing, scaling, and intact maintenance | [Fleet package](fleet-operations/README.md) |
+```rust
+use cellar::sdk::RaftClass;
 
-## Recovery and performance records
-
-| Topic | Contract or experiment | Evidence boundary |
-| --- | --- | --- |
-| Large images | [Large-cell design](large-cell-recovery.md), [10 GB implementation](10gb-implementation.md) | Implemented components and open release requirements |
-| Bounded recovery time | [Plan 010](010-large-cell-recovery-time.md) | RT-01–RT-05 in progress; RT-06 TODO; time targets unqualified |
-| Demand reads | [Extent-root contract](extent-root-contract.md) | Component verification and public integration boundaries |
-| Zero quorum | [Disaster recovery](disaster-recovery.md) | Explicit fencing and admission; independent production adapter gates |
-| Owner disk loss | [Separate-process trial](process-recovery-qualification.md) | Frozen 10 GB RustFS trial |
-| All-voter disk loss | [Full-quorum trial](full-quorum-recovery-qualification.md) | Frozen 10 GB RustFS trial |
-| Log reclamation | [RustFS experiment](log-reclamation-benchmark.md) | Correctness observations; contended timing |
-| Control scheduling | [Window experiment](control-window-performance.md) | Matched runs and remaining performance work |
-| Quorum performance | [Qualification plan](quorum-performance-plan.md) | Proposed per-operation targets, independent-host experiments and acceptance gates |
-| TiKV comparison | [Investigation record](tikv-performance.md) | Accepted and rejected candidates with retained failures |
-| Scale targets | [Scaling](scaling.md), [capacity profiles](capacity-profiles.json) | Illustrative arithmetic and required measurement tiers |
-
-## Inspect and validate the package
-
-Use Python 3.10+ from the repository root. These commands inspect requirements without running the listed runtime commands:
-
-```sh
-python3 docs/design/multi-raft/plan.py validate
-python3 docs/design/multi-raft/plan.py preflight
-python3 docs/design/multi-raft/plan.py ready
-python3 docs/design/multi-raft/plan.py show MR-13
-python3 -m unittest discover -s docs/design/multi-raft -p 'test_*.py'
+let counter = RaftClass::new("Counter", 1, [21; 32])?
+    .initializer([24; 32], |_, sql| {
+        sql.execute_batch(
+            "CREATE TABLE counter(value INTEGER NOT NULL); INSERT INTO counter VALUES(0)",
+        )?;
+        Ok(())
+    })?
+    .command("Increment", [22; 32], |context, input| {
+        let delta = i64::from_be_bytes(input.try_into()?);
+        context.sql().execute("UPDATE counter SET value = value + ?1", [delta])?;
+        let value: i64 =
+            context.sql().query_row("SELECT value FROM counter", [], |row| row.get(0))?;
+        Ok(value.to_be_bytes().to_vec())
+    })?
+    .query("Get", [23; 32], |context, _| {
+        let value: i64 =
+            context.query_row("SELECT value FROM counter", [], |row| row.get(0))?;
+        Ok(value.to_be_bytes().to_vec())
+    })?;
 ```
 
-| Command | Expected contract |
+| Rule | Reason |
 | --- | --- |
-| `validate` | Check dependencies, required cases, source paths, links, and completion evidence |
-| `preflight` | Compare pinned hashes; fail on source drift without rewriting the baseline |
-| `ready` / `show` | Print eligible work or task requirements after package validation |
-| `check-list` | Require each named test exactly once; test execution remains required |
+| Do not call the network in a command | The leader holds the cell's only write slot while it runs |
+| Give each operation a digest, and change it when the meaning changes | Two versions of your code then never mistake each other's calls |
+| Treat the schema digest as permanent | Stored cells belong to it. There is no automatic migration |
 
-A relocated source uses `current_path`; its original `path`, hash, and baseline revision retain their provenance. DONE requires completed dependencies, passing named cases, exact command records, and retained evidence.
+An ordinary [`Cell`](../../04-cell-modeling.md) can also run on a group. Register it
+with `Registry::raft_cell`, then choose its entry points, alarms and storage on the
+`RaftClass`. [Primitives on cell groups](primitives.md) shows what each one keeps when
+the leader changes.
 
-## Qualification and compatibility boundaries
+## Call it
 
-- Use the [qualification plan](qualification.md) for failure oracles and release gates.
-- Use [implementation history](implementation-history.md) for the former overview’s detailed component evidence and source pins.
-- Use [validation history](validation.md) and [evidence schema](evidence/README.md) to interpret retained records.
-- Keep Fleet-mode authority separate from Raft membership. Quorum loss cannot authorize a bucket-only fallback.
-- Retain immutable namespace identity and capability digests. Numeric format markers remain `1`; hard cutovers require fresh compatible experimental prefixes.
+Take a handle from the node's `RaftCells`. Any node accepts the call and forwards it to
+the leader:
 
-Local fixtures and Colima reports retain their recorded scope. They do not qualify independent physical failure domains, production capacity, or federation.
+```rust
+let cell = cells.cell(history)?;
+let mut options = CommandOptions::new(CommandId::new(client, 1)?, retry_until_ms);
+options.durability = Durability::S3; // Also wait for the archive. Quorum is the default.
+let receipt = cell
+    .command(&cell.contract("Increment")?, 7i64.to_be_bytes().to_vec(), options)
+    .await?;
+```
+
+**Keep the command ID until you have a reply.** After a timeout, send the same ID and
+input again. The cell returns the stored receipt and does not run the command twice.
+Number the commands of one client 1, 2, 3 and so on, and send them one at a time.
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant N as Any node
+    participant L as Leader
+    participant F as Followers
+    C->>N: Increment, command 1
+    N->>L: Forward
+    L->>L: Run the command on a private copy
+    L->>F: Changed pages and receipt
+    F-->>L: Synced to disk by one of two
+    L-->>N: Receipt and version token
+    N-->>C: Receipt and version token
+```
+
+## Read consistency
+
+Each query chooses how fresh its answer must be:
+
+| `QueryConsistency` | You get | It costs |
+| --- | --- | --- |
+| `Linearizable`, the default | Every write that was acknowledged before the read began | One check with a majority |
+| `AtLeast(token)` | This version or a later one, so you can read your own write | Nothing, if the replica has applied it |
+| `LinearizableAfter(token)` | A newer version than this one, for example to wait for a change | A majority check, and a wait |
+| `Stale` | A committed version, which may be old | Nothing |
+
+```rust
+let read = cell
+    .query(
+        query_id, // Fresh random 16 bytes for each query.
+        &cell.contract("Get")?,
+        vec![],
+        QueryOptions {
+            consistency: QueryConsistency::AtLeast(receipt.version_token),
+            ..Default::default()
+        },
+    )
+    .await?;
+```
+
+A stale read still fails when its node has heard nothing from a leader for five seconds,
+because the answer could be very old. Set `StaleReadPolicy::DisconnectedHistorical` to
+accept such an answer.
+
+## Host it
+
+You configure groups in Rust. There are no environment variables for them.
+
+1. Give each of three nodes a private address, a disk that survives restarts, and a
+   TLS certificate for its Raft traffic.
+2. Register the class in your [`Application`](../../../crates/cellar/application/README.md).
+3. Fill in `RaftCellsConfig`: the namespace, its first groups, the peers and the limits.
+4. Call `NodeRaft::new(&node).start_raft_cells(config, services)` on each node.
+
+The [counter example](../../../examples/raft-counter/README.md) does this for three nodes
+in one process, and its [configuration](../../../examples/raft-counter/configuration.rs)
+is a starting point. To add and remove nodes in production, use a
+[fleet catalog](fleet-operations.md).
+
+## Guarantees
+
+| Concern | Behavior |
+| --- | --- |
+| Acknowledged at `Quorum` | Two voters synced it to disk. It survives the loss of any one node. |
+| Acknowledged at `S3` | The group's archive also holds it. It survives the loss of all three disks. |
+| Two leaders | A leader of an old term cannot commit, and cannot answer a linearizable read. |
+| Unknown outcome | Retry with the same command ID. The receipt says what happened. |
+| No majority | The group refuses writes and fresh reads. It never falls back to one copy. |
+
+![Four steps of a command and the proof that each one gives. The private execution proves nothing yet. A committed image is durable at quorum. A read needs its own proof of freshness. The archive adds durability in the object store.](../../diagrams/consensus-contract.svg)
+
+## Limits
+
+- Three full copies of each cell use three times the disk of one copy.
+- A transaction covers one cell, also when two cells share a group.
+- Cellar does not convert existing cells to Raft. A namespace has one durability mode.
+- Not every feature works on a group. [What a group refuses](primitives.md#what-cellar-refuses) lists
+  them.
+
+## Decisions
+
+| Decision | Reason | Rejected alternative |
+| --- | --- | --- |
+| A quorum mode beside the default, not instead of it | Most cells do not need three copies | Raft for every cell |
+| Run a command once and replicate its pages | Your code may use time and randomness freely | Replay each command on every replica |
+| Make freshness a choice for each read | Most reads do not need a majority check | One mode for a whole class |
+| Put the archive beside the quorum, as a second proof | A slow store then delays only the writes that ask for it | Count the object store as a voter |
+
+## Continue with
+
+| Topic | Page |
+| --- | --- |
+| How cells share a group, split and merge | [Cell groups](cell-groups.md) |
+| Alarms, queues, sockets and containers | [Primitives on cell groups](primitives.md) |
+| Lost voters, snapshots and archives | [Recovery](recovery.md) |
+| The cost of cells that nobody uses | [Idle cells and groups](idle-state.md) |
+| Nodes that join, move or leave | [Fleet operations](fleet-operations.md) |
+
+## Code map
+
+| Concern | Source |
+| --- | --- |
+| Classes, commands and queries | [class.rs](../../../crates/cellar/application/consensus/class.rs) |
+| Handles, options and receipts | [group_client](../../../crates/cellar/application/consensus/group_client/mod.rs) |
+| Types for hosts and operators | [hosting.rs](../../../crates/cellar/durability/raft/hosting.rs) |
+| Consensus rules without I/O | [consensus.rs](../../../crates/cellar-logic/consensus.rs) |
+| Log, network and storage | [durability/raft](../../../crates/cellar/durability/raft/README.md) |

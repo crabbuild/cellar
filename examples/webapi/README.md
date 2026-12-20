@@ -1,55 +1,66 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# Native web primitives
+# Web primitives
 
-Use native URL/header primitives alongside normal Rust hashing code.
+Parse a URL, build headers and hash a value with the SDK's web types and an
+ordinary Rust crate.
 
-## How it works
-
-Uses owned URL and Headers values and computes a SHA-256 digest in Rust.
-
-Read the [Rust source](main.rs) and [project configuration](project.json). The
-handler is a module compiled into `cellar-native-examples` by
-[main.rs](../main.rs), rather than a standalone `rustc` input.
-
-## Run end to end
-
-Prerequisites: Rust 1.94.1 or newer, Cargo, the workspace's native C/C++ build tools,
-and curl. Run commands from the repository root. Follow [AGENTS.md](../../AGENTS.md)
-for local builds. The local walkthrough needs no
-external service or cloud credential.
-
-In terminal 1:
+## Run it
 
 ```sh
 cargo run -p cellar-main --bin cellar --locked -- \
-  dev examples/webapi/project.json --no-watch --clean
+  dev examples/webapi/project.json
 ```
 
-Wait for the `ready` URL before sending requests. The first run compiles the native
-executable. `--clean` resets only this project's local tutorial state; omit it when
-restarting to test persistence.
+When it prints `ready`, open a second terminal.
+[Run an example](../README.md#run-an-example) lists prerequisites and options.
 
-In terminal 2:
+## Try it
 
 ```sh
-curl -sS -w '\n' http://127.0.0.1:9876/webapi
+# The path in the reply leaves out the query string.
+curl -sS 'http://127.0.0.1:9876/webapi?name=cellar'
+# {"header":"rust","pathname":"/webapi","sha256":"c9c8eb8fa9d1b03bcf0b61ac478a66ed91a224bde86ade4297065c0d3cc5b3ca"}
+
+# The same digest from your shell.
+printf cellar | shasum -a 256
+# c9c8eb8fa9d1b03bcf0b61ac478a66ed91a224bde86ade4297065c0d3cc5b3ca  -
 ```
 
-## Expected output and interpretation
+## The key code
 
-The response is HTTP 200 with `pathname:"/webapi"`, `header:"rust"` and
-`sha256:"c9c8eb8fa9d1b03bcf0b61ac478a66ed91a224bde86ade4297065c0d3cc5b3ca"`. The hash
-always uses the fixed input `cellar`; query parameters do not change it. This separates
-SDK HTTP values from computation by an ordinary Rust library.
+The whole handler, from [main.rs](main.rs):
 
-## Stop, restart and cleanup
+```rust
+pub fn fetch(context: &Context, request: Request) -> Result<Output> {
+    support::method(&request, &["GET"])?;
+    let url = request.parsed_url()?;
+    let headers = Headers::from_pairs([("x-example", "rust")])?;
+    support::json(
+        context,
+        serde_json::json!({
+            "pathname": url.pathname(),
+            "header": headers.get("x-example")?,
+            "sha256": format!("{:x}", Sha256::digest(b"cellar")),
+        }),
+    )
+}
+```
 
-Press Ctrl-C in terminal 1 and let the host stop. Local state lives in
-`examples/webapi/.cellar`. Restart with the same command without `--clean` to
-retain it; add `--clean` on the next start to reset this example. Stop before running
-another example on port 9876, or choose another `--port` and change the request URLs.
-JSON field order is not significant.
+## How it works
 
-The [catalog](../README.md) includes automated verification, packaging and the
-[application-builder roadmap](../ROADMAP.md).
+- `request.parsed_url()` returns a `Url` that follows the WHATWG rules browsers use.
+- `Headers` ignores the case of a name and refuses invalid names and values.
+- `Sha256` comes from the `sha2` crate. Handlers compile into your executable, so
+  they call ordinary Rust libraries. No JavaScript engine is involved.
+
+## Adapt it
+
+| Concern | Change |
+| --- | --- |
+| Client headers | Read them with `request.header_list()`, and treat every value as untrusted. |
+| Large bodies | Stream them instead of collecting them. See [bodies](../body/README.md). |
+| Slow work | Move it out of the request. A handler holds its request slot until it finishes. See [background work](../async/README.md). |
+
+The [SDK guide](../../docs/05-sdk-and-lifetimes.md) covers handlers, and
+[`cellar-native`](../../crates/cellar-native/README.md) owns the web types.

@@ -1,90 +1,81 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# Durable report workflow
+# Workflow
 
-Checkpoint a multi-step job and publish a repeatable external effect.
+Build a report in named steps. After a crash, finished steps keep their results.
 
-## How it works
-
-POST starts a named report. The workflow journals prepare-report, captures its
-rendered bytes in a durable stream, sleeps durably, then writes a Blob under a
-stable instance-derived key. GET observes status and output. The
-same external effect can be retried if a crash precedes its step checkpoint: stable keys
-make this overwrite repeatable. Step names and semantics are persisted contracts;
-version workflow classes when changing them. Registered `RollbackOptions`
-provide durable compensation when a workflow fails or termination requests it;
-compensation effects also need receiver-side idempotency.
-
-The handler receives a `Step` and uses `step.run("prepare-report", callback)`,
-`step.run_stream("render-report", callback)`, `step.sleep("delivery-delay", 100.0)`
-and `step.run("publish-report", callback)`. The saved `StreamOutput` becomes a
-fresh readable stream on replay and feeds `Blob::put_stream`.
-Durations can also be strings such as `"1 minute"`. Configured steps use
-`run_with` with `StepConfig`; event waits use `wait_for_event` with a type string
-or `WaitOptions::new("approve").timeout("1 hour")`.
-
-The binding supports batch creation, retention defaults, cron schedules and
-cursor-based instance event subscriptions. See the [async work guide](../../docs/08-asynchronous-work.md)
-for their Rust signatures and lifecycle contracts.
-This project's defaults retain successful or terminated reports for seven days
-and errored reports for thirty days.
-
-Read the [Rust source](main.rs) and [project configuration](project.json). The
-handler is a module compiled into `cellar-native-examples` by
-[main.rs](../main.rs), rather than a standalone `rustc` input.
-
-## Run end to end
-
-Prerequisites: Rust 1.94.1 or newer, Cargo, the workspace's native C/C++ build tools,
-and curl. Run commands from the repository root. Follow [AGENTS.md](../../AGENTS.md)
-for local builds. The local walkthrough needs no
-external service or cloud credential.
-
-In terminal 1:
+## Run it
 
 ```sh
 cargo run -p cellar-main --bin cellar --locked -- \
-  dev examples/workflow/project.json --no-watch --clean
+  dev examples/workflow/project.json
 ```
 
-Wait for the `ready` URL before sending requests. The first run compiles the native
-executable. `--clean` resets only this project's local tutorial state; omit it when
-restarting to test persistence.
+When it prints `ready`, open a second terminal.
+[Run an example](../README.md#run-an-example) lists prerequisites and options.
 
-In terminal 2:
+## Try it
 
 ```sh
-curl -sS -w '\n' -X POST -H 'Content-Type: application/json' -d '{"title":"Cellar report"}' http://127.0.0.1:9876/workflows/report1
-sleep 1
-curl -sS -w '\n' http://127.0.0.1:9876/workflows/report1
-curl -sS -w '\n' http://127.0.0.1:9876/blobs/report-report1
+curl -sS http://127.0.0.1:9876/workflows/report1 -d '{"title":"Cellar report"}'
+# {"id":"report1"}
+
+sleep 2
+curl -sS http://127.0.0.1:9876/workflows/report1
+# {"output":{"key":"report-report1","report":{"format":"json","report":{"title":"Cellar report"}}},"state":"Complete"}
+
+# The last step stored the report in Blob.
+curl -sS http://127.0.0.1:9876/blobs/report-report1
+# {"format":"json","report":{"title":"Cellar report"}}
 ```
 
-## Expected output and interpretation
+## The key code
 
-Creation returns HTTP 202 with `{"id":"report1"}`. Poll GET until `state` is `Complete`.
-The final response is:
+A workflow is a function whose steps have names, from [main.rs](main.rs):
 
-```json
-{"state":"Complete","output":{"key":"report-report1","report":{"format":"json","report":{"title":"Cellar report"}}}}
+```rust
+let prepared = step
+    .run("prepare-report", move |_| async move {
+        StructuredValue::from_json(serde_json::json!({
+            "report": payload,
+            "format": "json",
+        }))
+    })
+    .await?;
+// "render-report" saves the report as a byte stream here.
+step.sleep("delivery-delay", 100.0).await?;
+// "publish-report" then stores that stream in Blob.
 ```
 
-The Blob contains `{"format":"json","report":{"title":"Cellar report"}}`. Its key links
-workflow status to the actual external effect. Stop and restart without `--clean`, then
-read status and Blob again. Use another instance name for another report.
+The handler starts it with `binding.create` and your ID, and reads the state with
+`status`.
 
-## Stop, restart and cleanup
+## How it works
 
-Press Ctrl-C in terminal 1 and let the host stop. Local state lives in
-`examples/workflow/.cellar`. Restart with the same command without `--clean`
-to retain it; add `--clean` on the next start to reset this example. Stop before running
-another example on port 9876, or choose another `--port` and change the request URLs.
-JSON field order is not significant.
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant W as Workflow function
+    participant J as Instance journal
+    participant B as BLOBS
+    C->>W: POST /workflows/report1
+    W->>J: prepare-report, save its result
+    W->>J: render-report, save its stream
+    W->>J: delivery-delay, save the wake time
+    Note over W,J: Crash, then run again from the top
+    J-->>W: Return the saved results
+    W->>B: publish-report, put report-report1
+    W->>J: Save the output, state Complete
+```
 
-The [catalog](../README.md) includes automated verification, packaging and the
-[application-builder roadmap](../ROADMAP.md).
+## Adapt it
 
-The project declares a `reports-v1` diagram for the dashboard. Open its workflow
-workspace to preview the definition, then inspect a retained instance’s execution
-path and activity timeline. Definition snapshots follow each execution’s retention
-and remain distinct from executable version pinning.
+| Concern | Change |
+| --- | --- |
+| External calls | A step can run again after its effect. Write to a stable key, as `publish-report` does, or send `step.idempotency_key(&attempt)`. |
+| Retries and timeouts | Pass a `StepConfig` to `step.run_with`. |
+| Repeated starts | Creating an ID that exists is an error. Call `get` with the same ID. |
+| Retention | Set `default_retention` in the [project file](project.json). An expired instance is deleted, and its ID is free again. |
+
+Read [workflows](../../docs/08-asynchronous-work.md#workflows) for replay rules,
+events and compensation.

@@ -47,8 +47,7 @@ async fn release_all_modes_and_shutdown() -> Result<()> {
 
 #[test]
 fn release_evidence_single_source() -> Result<()> {
-    let plan =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/design/multi-raft/cell-groups");
+    let plan = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/multi-raft/release");
     // Run the validator's positive and negative controls without recursively
     // requiring this test's own finished release record.
     let output = Command::new("python3").current_dir(plan)

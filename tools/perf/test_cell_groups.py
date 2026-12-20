@@ -431,7 +431,7 @@ class Profiles(unittest.TestCase):
         self.assertEqual(campaign.object_requests(operations), 11)
 
     def frozen(self, identifier='mixed_quorum'):
-        path = Path(__file__).resolve().parents[2] / 'docs/design/multi-raft/cell-groups/profiles.json'
+        path = Path(__file__).resolve().parents[2] / 'tools/multi-raft/release/profiles.json'
         return copy.deepcopy(next(row for row in read_json(path)['profiles'] if row['id'] == identifier))
 
     def settings(self, root):

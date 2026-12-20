@@ -256,7 +256,7 @@ class NativePlatform:
 
 
 def development_cohort(scenario, cells, occupancy, seconds, rate, mode):
-    catalog = read_json(ROOT / 'docs/design/multi-raft/cell-groups/profiles.json')
+    catalog = read_json(ROOT / 'tools/multi-raft/release/profiles.json')
     profile = copy.deepcopy(next(row for row in catalog['profiles'] if row['id'] == disaster.PROFILE))
     profile.update(cells=cells, occupancies=[occupancy], gate_occupancies=[occupancy],
                    duration_seconds=seconds * len(disaster.SCENARIOS), offered_requests_per_second=rate,

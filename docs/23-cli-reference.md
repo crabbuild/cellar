@@ -1,539 +1,330 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# CLI reference and operator boundaries
+# CLI reference
 
-Use the `cellar` command-line interface (CLI) to develop and package applications
-or inspect a fleet through authenticated operator commands. A compiled
-application executable starts nodes with its registered factories. This reference
-describes command families, output conventions and guarded resource changes.
+Every `cellar` command, what it does, and the flags you use most.
 
-[Packaging](#verified-packaging-syntax) ·
-[Command families](#operator-command-families) ·
-[Metrics](#fleet-event-state-metrics) · [Inventory](#fleet-event-inventory) ·
-[Outbox](#outbox-source-controls) ·
-[Subscriptions](#stream-and-subscription-controls) ·
-[Retirement](#stream-retirement-and-proof) ·
-[Source lifecycle](#source-destruction-and-recreation)
-
-![Build and activation](diagrams/deployment-flow.svg)
-
-## Verified packaging syntax
+[Deliver an application](#deliver-an-application) ·
+[Start a node](#start-a-node) ·
+[Check a fleet](#check-a-fleet) ·
+[Application data](#read-and-change-application-data) ·
+[Events](#manage-event-delivery) ·
+[Raft fleets](#manage-a-raft-fleet) ·
+[Managed control plane](#connect-to-the-managed-control-plane) ·
+[Scripts](#use-commands-in-scripts)
 
 ```text
-cellar --help
-cellar --version
-cellar build PROJECT.json --output DIRECTORY
-cellar dev PROJECT.json [--host IP] [--port PORT] [--logs] [--no-watch]
-cellar candidate DIRECTORY --package-sha256 HEX
-cellar deploy DIRECTORY --bucket NAME [--endpoint URL] [--region REGION]
-cellar install DIRECTORY --bucket NAME --output EXECUTABLE [--target TRIPLE]
-cellar supervise --health-url URL [OPTIONS] -- PROGRAM [ARG...]
+ cellar                                  your application executable
+ ├─ build  candidate  deploy  install    ├─ [NODE OPTIONS]   starts a node
+ ├─ dev  supervise  rpc                  ├─ --provision-sql-namespace
+ ├─ diagnose  cell                       ├─ diagnose  cell
+ ├─ sql  kv  queue  blob                 ├─ sql  kv  queue  blob
+ ├─ event  outbox  stream  subscription  ├─ event  outbox  stream  subscription
+ ├─ connect  credentials  token          └─ connect  credentials  token
+ │  disconnect                              disconnect
+ └─ raft fleet
 ```
 
-`dev --clean` intentionally resets the selected project's local state. The
-project stores state under `.cellar/<project-hash>` beside its configuration;
-the hash identifies the canonical project path. Earlier development-state
-layouts are left untouched and are not automatically migrated. Project paths
-resolve relative to the project file. Use the checked-in counter project for
-the full native configuration shape. Build's default project profile is release;
-the counter project explicitly chooses dev.
+Your cells are compiled into your own executable, so only that executable can
+start a node. It also accepts the fleet commands, so a production host needs no
+separate `cellar` binary.
 
-The development object store keeps FULL-synchronous commits in SQLite's WAL
-between requests. Preserve the entire local state directory, including `-wal`
-sidecars; copying only a `.sqlite` file can omit committed state. SQLite's normal
-automatic checkpoints remain enabled. A request connection closing does not
-force an extra checkpoint that could block lease renewal.
-
-`candidate` runs the [offline registration check](12-packaging-deployment.md#check-a-candidate-before-activation)
-for a trusted, staged package. Supply the lowercase SHA-256 digest of the
-release builder's `package.json`. The command emits JSON and takes no fleet
-or activation options.
-
-`deploy` publishes a verified package to a bucket, including executable/assets
-and configuration. `install` reads `package.json` from the supplied directory,
-fetches and verifies the target executable, and writes a new output path. It
-does not overwrite an existing executable or activate it through your supervisor.
-Store operations accept the endpoint/region options handled by the packaging
-CLI; use the actual binary's help for the full command.
-
-When running from source, prefix commands with:
+From a checkout, replace `cellar` with this prefix:
 
 ```sh
 cargo run -p cellar-main --bin cellar --locked --
 ```
 
-Follow the [repository build rules](../AGENTS.md#build-and-validation). Native
-package builds select locked dependencies and reject JavaScript-engine dependency
-graphs.
+`cellar --help` lists the commands. `cellar FAMILY --help`, for example
+`cellar sql --help`, prints every flag of one family. `build`, `deploy` and
+`install` have no help page of their own.
 
-On Unix, `supervise` owns a child process group and probes its runtime-dispatched
-health endpoint. The handler must echo `CELLAR_SUPERVISOR_INSTANCE` in the
-`x-cellar-supervisor-instance` response header. Startup deadlines, bounded probes,
-consecutive failure thresholds and a lifetime restart cap prevent endless silent
-restarts. TERM/INT requests a cooperative stop; the shutdown deadline or a second
-signal escalates to KILL. The child is joined before another starts. JSON stdout
-contains flushed lifecycle records; child output goes to stderr. Process exit
-alone does not prove application drain. See the [supervisor contract and service
-template](../tools/python/README.md#process-supervision) for policy,
-supported platforms and qualification commands.
+**Destructive** marks a command that discards state. Nothing undoes it.
 
-## Managed Raft replica placement
+## Shared flags
 
-The dedicated `cellar` binary exposes `raft fleet status`, `rebalance`, and
-`operation status|progress|wait|cancel`. Connect it to the authenticated admin
-server with `--fleet`, `--admin-url` (or `CELLAR_ADMIN_URL`) and a token from
-`CELLAR_ADMIN_TOKEN` or `--token-file`. First read fleet status; all operation
-commands require its `--catalog-id` generation pin. Rebalance also requires an
-explicit `--keep` node set, policy file, operation ID and expected root revision.
+Commands that talk to a fleet share these flags. A flag wins over its variable.
 
-Use the [runnable keep-set workflow](design/multi-raft/fleet-operations/operator-workflows.md#delivered-keep-set-workflow)
-for complete syntax, response phases, permissions and exact retry rules. These
-commands operate on an already enrolled fleet with an explicitly started
-node-owned topology controller. Admission, historical placement convergence and
-cancelled partial work have distinct results. Wait expiry leaves work running.
-
-A logical cell ID selects business state. Placement, split, merge, park and
-wake operate on the physical group history. Keep the namespace, group ID,
-incarnation and catalog ID with each reviewed request. Use the authenticated
-fleet flags above on every command.
-
-| Operation | Command after `cellar raft fleet` | Confirmation |
+| Flag | Variable | Meaning |
 | --- | --- | --- |
-| Inspect source ranges | `transition basis NAMESPACE_HEX` | Check current routes and revision before preparing a split or adjacent merge. |
-| Follow a transition | `transition status NAMESPACE_HEX --operation-id OP_HEX` | Verify source seals, the published routes and active children before retirement. |
-| Park | `group park NAMESPACE_HEX --plan REQUEST.json` | Use distinct admission and settlement request IDs for the same operation. |
-| Inspect park | `group park-status NAMESPACE_HEX --plan REQUEST.json` | Read the recorded generation. A pending negotiation still needs settlement. |
-| Wake | `group wake NAMESPACE_HEX --plan REQUEST.json` | Wait for a fresh quorum read at or beyond that generation. |
+| `--bucket SPEC` | `CELLAR_BUCKET` | Fleet storage: `s3://NAME`, `gs://NAME` or `az://CONTAINER`, each with an optional `/PREFIX` |
+| `--endpoint URL` | `S3_ENDPOINT` | An S3-compatible endpoint. Refused with `gs://` and `az://` |
+| `--region REGION` | `AWS_REGION`, `AWS_DEFAULT_REGION` | Storage region, `us-east-1` when unset |
+| `--json` | | Machine-readable output |
+| `--limit N`, `--after CURSOR`, `--all` | | Bound, resume or complete a `cell`, `kv` or `blob` listing |
+| `--entrance NODE=HOST:PORT` | | Reach these nodes instead of the ones that hold leases. `sql`, `kv` and `queue` only, repeatable |
+| `--unsafe-public-advertise` | | Trust a node that advertises a public address |
 
-Park status requires metadata read permission. Park and wake require fleet topology
-permission. After an unknown outcome, retain the original plan and principal.
-Follow the [split and merge protocol](design/multi-raft/cell-groups/protocols.md#split-and-merge)
-for the individual transition requests. After complete voter disk loss, follow
-[fenced S3 recovery](design/multi-raft/cell-groups/protocols.md#zero-quorum-recovery-and-transition-closure)
-before bringing up replacements. The [release runbook](design/multi-raft/cell-groups/qualification.md#runtime-cutover-checks)
-covers fresh roots, retained disks and rollback after new writes.
+Storage credentials come from the [process environment](11-configuration.md#storage),
+never from a flag.
 
-## Offline typed RPC checks
+## Deliver an application
 
-Check a generated contract before packaging an application:
+| Command | What it does | Key flags |
+| --- | --- | --- |
+| `cellar build PROJECT.json` | Compiles the application and writes a package directory | `--output DIR`, `--target TRIPLE` |
+| `cellar candidate DIR` | Runs a private copy of a trusted package to list the code it registers | `--package-sha256 HEX` |
+| `cellar deploy DIR` | Uploads the package, then moves the fleet's deployment pointer | `--bucket`, `--endpoint`, `--region` |
+| `cellar install DIR` | Downloads one verified executable to a new path | `--bucket`, `--output FILE`, `--target`, `--python-root`, `--node-root` |
+| `cellar rpc check` | Compares a generated RPC contract with its descriptor, offline | `--descriptor FILE`, `--inventory FILE`, `--catalog FILE` |
 
 ```sh
-cellar rpc check \
-  --descriptor generated/contracts.binpb \
-  --inventory generated/rpc.json
+cellar build examples/native-counter/project.json --output counter-package
+cellar deploy counter-package --bucket "$BUCKET" --region "$REGION"
+cellar install counter-package --bucket "$BUCKET" --region "$REGION" \
+  --output ./counter-v1
 ```
 
-```text
-descriptor -> native profile validation -> canonical digest/methods/types
-                                                 |
-generated rpc.json -------------------------- exact match
-                                                 |
-optional native catalog ---------------- complete service registrations
-                                                 |
-                                         one JSON success record
-```
+- `deploy` and `install` require `--bucket`. They do not read `CELLAR_BUCKET`.
+- `install` never overwrites a file, and never starts or replaces a process.
+- `candidate` runs the application's own startup code with your permissions, so use
+  it only on binaries you trust.
 
-The command uses the native validator and current generator defaults. It checks
-the exact canonical `rpc.json` produced by the generator, including its trailing
-newline. Formatting changes, duplicate keys, extra fields and altered limits or
-codec metadata count as drift: regenerate the inventory rather than editing it.
-Descriptor reads are limited to 4 MiB and each JSON input to 64 MiB. Inputs and
-unrelated files remain unchanged on both success and failure. Checking needs
-the Cellar executable and local artifacts; it works with build tools absent
-from `PATH`.
+[Packaging and deployment](12-packaging-deployment.md) explains the rollout, and
+[typed RPC](design/typed-rpc.md) explains the contract files.
 
-To check provider registrations too, export the application's native catalog
-after its services have been registered:
+## Develop and supervise
 
-```rust
-fn write_rpc_catalog(catalog: &cellar::sdk::rpc::Catalog) -> anyhow::Result<()> {
-    std::fs::write(
-        "catalog.json",
-        format!("{}\n", serde_json::to_string_pretty(&catalog.inventory())?),
-    )?;
-    Ok(())
-}
-```
+| Command | What it does | Key flags |
+| --- | --- | --- |
+| `cellar dev PROJECT.json` | Builds, runs and reloads the application on one local node | `--host IP`, `--port PORT`, `--logs`, `--no-watch`, `--watch-ignore GLOB` |
+| `cellar dev PROJECT.json --clean` | **Destructive.** Deletes this project's local state first | |
+| `cellar supervise -- PROGRAM [ARG...]` | Restarts a process that stops answering its health probe. Unix only | `--health-url URL`, `--max-restarts N`, `--shutdown-ms N`, `--json` |
+
+`dev` keeps its state in `.cellar/` beside the project file. A build that fails
+leaves the running node alone.
+
+The process behind `supervise` must return the value of
+`CELLAR_SUPERVISOR_INSTANCE` in the `x-cellar-supervisor-instance` header of its
+health response. See [`examples/python/app.py`](../examples/python/app.py) for one.
+Its exit status does not prove that work drained, so read the
+[shutdown report](17-operations.md).
+
+## Start a node
 
 ```sh
-cellar rpc check \
-  --descriptor generated/contracts.binpb \
-  --inventory generated/rpc.json \
-  --catalog catalog.json
+./counter-v1 \
+  --bucket "s3://$BUCKET" --region "$REGION" \
+  --data-dir /var/lib/counter \
+  --listen 0.0.0.0:8080 \
+  --internal-listen 10.0.0.5:8081 \
+  --advertise 10.0.0.5:8081
 ```
 
-The catalog snapshot must use that descriptor bundle. The native `Catalog`
-validates class/service names and complete method sets; the checker also requires
-matching digest, input/output types and limits. Successful output includes the
-digest, method count and checked class/registration counts. Without `--catalog`,
-registration counts are `null` because registrations were not observed.
-
-This checks the supplied snapshots. Executable/package identity and consumer
-binding validation remain separate delivery requirements. See the
-[RPC ledger](design/named-typed-rpc/implementation-status.md) for their status.
-
-## Compiled node storage and Raft startup
-
-`APPLICATION --data-dir /absolute/persistent/node-directory [NODE OPTIONS]`
-selects the node's working directory. Duplicate flags and relative paths are
-refused. Startup creates the directory and syncs its canonical path and every
-ancestor once; when the flag already names that canonical path, directories
-created below it sync only up to it. A compiled application can register one node-owned Raft host with
-`HostRaft::raft_cells`; its Rust startup adapter supplies explicit catalog,
-replication, identity, TLS, version-key and cell policies. Public ingress opens
-after the host starts and its handles bind to the active application instance.
-Raft-enabled daemons require this flag and reject `CELLAR_TEST_DATA_DIR` and
-`CELLAR_WATCH` overrides. They pin the initial deployment and refuse `/reload`;
-restart the supervised process for a compatible deployment change. See the
-[Raft startup and retained-disk contract](design/multi-raft/operations-design.md#production-cli-startup).
-
-## Operator command families
-
-| Family | Scope | Implementation |
+| Option | Variable | Meaning |
 | --- | --- | --- |
-| `cell` | Cell-oriented authenticated operator work | [cell CLI](../crates/cellar/cli/cell_cli.rs) |
-| `sql` | Owner-routed SQL database operations | [SQL CLI](../crates/cellar/cli/sql_cli.rs) |
-| `kv` | Owner-routed KV operations | [KV CLI](../crates/cellar/cli/kv_cli.rs) |
-| `queue` | Owner-routed queue operations | [Queue CLI](../crates/cellar/cli/queue_cli.rs) |
-| `outbox` | Owner-routed source inspection, retry, destruction and recreation (under development) | [Outbox CLI](../crates/cellar/cli/outbox_cli.rs) |
-| `stream`, `subscription` | Granted stream reads and guarded subscription administration (under implementation) | [Stream CLI](../crates/cellar/cli/stream_cli.rs) |
-| `event` | Bounded fleet event inventory and durable state metrics | [Event CLI](../crates/cellar/cli/event_cli.rs) |
-| `blob` | Shared Blob backend operations | [Blob CLI](../crates/cellar/cli/blob_cli.rs) |
-| `diagnose` | Diagnostics through the process adapter | [CLI dispatch](../crates/cellar/cli/native_deploy/cli.rs) |
-| `connect`, `credentials`, `token`, `disconnect` | Managed connection and credential commands | [managed host](../crates/cellar/node/managed.rs) |
+| `--bucket SPEC` | `CELLAR_BUCKET` | Fleet storage |
+| `--data-dir PATH` | | Absolute path of the node's disk state. Without it, a node uses a temporary directory |
+| `--listen IP:PORT` | `CELLAR_ADDR` | Public application listener, `127.0.0.1:8080` when unset |
+| `--internal-listen IP:PORT` | `CELLAR_INTERNAL_ADDR` | Peer and operator listener. Required when `--listen` is not loopback |
+| `--advertise HOST:PORT` | `CELLAR_ADVERTISE` | The address that other nodes dial. Needs an explicit internal listener |
+| `--trust-forwarded-headers` | `CELLAR_TRUST_FORWARDED_HEADERS` | Take the request's scheme and host from your proxy |
+| `--unsafe-public-advertise` | `CELLAR_UNSAFE_PUBLIC_ADVERTISE` | Allow a public advertised address |
+| `--control-plane`, `--no-control-plane` | `CELLAR_CLOUD` | Use the managed control plane's configuration, or not |
 
-These families have their own options and authenticated connection requirements.
-Consult `cellar FAMILY --help` on the exact release before issuing mutations.
-Use the family's documented identity guards and confirmation flags for
-mutations. Record the target and operation ID so an ambiguous response can be
-reconciled without issuing a different change.
+Keep the internal listener on a private network, because
+[some of its routes need no credentials](14-security-tenancy.md#keep-the-internal-listener-private).
+[Configuration](11-configuration.md) lists the remaining variables.
 
-CLI stdout carries command data; diagnostics/progress belong on stderr. Preserve
-JSON output, bounded listings and continuation information when integrating
-automation. Treat truncated pages as incomplete, and do not parse progress logs
-as the command result. Do not place secrets in committed command examples.
-See [operations](17-operations.md), [security](14-security-tenancy.md), and
-[packaging implementation](../crates/cellar/cli/native_deploy/cli.rs).
+`APPLICATION --provision-sql-namespace PLAN.json` creates a Raft SQL namespace from
+a plan, prints the result and exits. It starts no node.
 
-## Fleet event state metrics
+## Check a fleet
 
-```text
-cellar event metrics --max-roots 10000 --json [FLEET OPTIONS]
-cellar event metrics --max-roots 10000 [FLEET OPTIONS]
+| Command | What it does | Key flags |
+| --- | --- | --- |
+| `cellar diagnose` | Tests the bucket's conditional writes, then sends every live node a signed probe | `--peer NODE_ID`, `--read-only` |
+| `cellar cell list [CLASS]` | Lists the cells that have state in the bucket | Listing flags |
+| `cellar cell gc --dry-run [CLASS]` | Reports superseded epochs that could be reclaimed. It deletes nothing | `--grace-secs N` |
+
+```sh
+cellar diagnose --bucket "s3://$BUCKET"
+cellar cell list Counter --bucket "s3://$BUCKET" --limit 20
 ```
 
-The collector samples source backlog/blocked reasons, stream rows/bytes/offsets,
-retention protection, live leases, subscription lag and root SQLite page allocation
-through signed owner RPCs. It walks bounded root-directory pages with four probes
-at a time. The default root/page cap is 10,000; the hard cap is 100,000. Cold
-inspection can restore cells and progress existing work. Stream counts include
-retained retired partitions, reported separately by `retired_streams`.
+`diagnose` writes and deletes one small object, unless you pass `--read-only`. It
+prints one row per check and exits with a failure when any check fails.
 
-JSON gauges are exact decimal strings. Ages take the maximum; other values sum,
-including stream offsets (diagnostic sums, not a resumable cursor). Default output
-is Prometheus text with fixed names and no resource/cell/subscription labels.
-Incomplete collection exits unsuccessfully: JSON has `gauges: null` and separate
-partial `observed_gauges`; Prometheus emits coverage metrics only. Check complete
-coverage before using fleet totals. A successful live directory traversal is not
-a snapshot or drain proof. Facet/WAL/LTX/bucket allocation, historical producer
-inventory and resident-host aggregate gauges remain separate work.
+Nodes reclaim superseded epochs only when you set
+[`CELLAR_LTX_RETENTION_SECS`](11-configuration.md#durability).
 
-## Fleet event inventory
+## Read and change application data
 
-```text
-cellar event inventory --limit 100 --json [FLEET OPTIONS]
-cellar event inventory --cursor TOKEN --limit 100 --json [FLEET OPTIONS]
-cellar event inventory CATALOG_SCOPE --page resources --limit 100 --json [FLEET OPTIONS]
-cellar event inventory STREAM_SCOPE --page producers --cursor TOKEN --limit 100 --json [FLEET OPTIONS]
-cellar event inventory SOURCE_SCOPE --page history --cursor TOKEN --limit 100 --json [FLEET OPTIONS]
+`sql`, `kv` and `queue` reach the cell's owner through a signed request, so at least
+one node must be running. `blob` reads and writes the bucket directly.
+
+### SQL
+
+| Command | What it does | Key flags |
+| --- | --- | --- |
+| `cellar sql execute DATABASE` | Runs SQL and prints the rows. **It can change or drop data** | `--command SQL` or `--file PATH` |
+| `cellar sql migrations list DATABASE` | Lists migrations that are not applied | |
+| `cellar sql migrations apply DATABASE` | Applies `NNNN_description.sql` files in order | |
+
+```sh
+cellar sql execute orders --command "SELECT count(*) FROM orders" \
+  --bucket "s3://$BUCKET"
 ```
 
-Without a scope, one provider page discovers catalog namespaces, retained stream
-identities and current root sources through four concurrent signed owner probes.
-Empty catalogs have no recoverable namespace identity. Continue with the printed
-fleet-bound token until next is null; failed probes remain unavailable rows and
-return a failed exit after printing the page. Cold reads may restore cells and
-progress existing work. Directory observations are live, without snapshot or drain
-proof; facet inventory remains separate.
+`DATABASE` is a `database_name` that `sql_databases` declares in a `wrangler.jsonc` or
+`wrangler.json` file. Pass that file's directory as the last argument, or run the
+command there. A native `project.json` is not read.
 
-Scoped pages return at most 100 retained metadata records. Resource pages include
-catalog tombstones. Producer pages show destination-observed watermarks while
-retained; retirement intentionally purges those rows, so retired and cleanup_complete
-make terminal absence explicit. Source history projects destruction/recreation and
-retry receipt metadata, retaining old/new incarnations and loss counts across
-supported recreation. It excludes full receipts, operator reasons, tokens,
-configuration grants and event bodies. No page authorizes a mutation or proves that
-all producers have drained. Arbitrary historical backup restore remains unsupported.
+### KV
 
-## Outbox source controls
+| Command | What it does | Key flags |
+| --- | --- | --- |
+| `cellar kv get NAMESPACE KEY` | Writes the value to stdout, byte for byte | |
+| `cellar kv put NAMESPACE KEY [VALUE]` | Stores a value | `--path FILE`, `--ttl SECONDS`, `--expiration SECONDS`, `--metadata JSON` |
+| `cellar kv delete NAMESPACE KEY...` | **Destructive.** Deletes keys | |
+| `cellar kv list NAMESPACE` | Lists keys | `--prefix P`, listing flags |
+| `cellar kv info NAMESPACE` | Counts live keys, their bytes and stored rows | |
+| `cellar kv bulk get\|put NAMESPACE [FILE]` | Exports or imports keys in Wrangler's JSON format | |
+| `cellar kv bulk delete NAMESPACE FILE` | **Destructive.** Deletes every key named in a JSON array | |
 
-The event primitive remains under implementation; the
-[implementation status](design/outbox-implementation-status.md) records its
-remaining release gates. Current source commands use the existing fleet
-credentials and reach the authoritative owner:
+### Queue
 
-```text
-cellar outbox census [CLASS] --limit 100 --json [FLEET OPTIONS]
-cellar outbox census [CLASS] --cursor TOKEN --json [FLEET OPTIONS]
-cellar outbox inspect SCOPE --limit 100 --json [FLEET OPTIONS]
-cellar outbox retry SCOPE --expected REVISION.json --operation UUID --reason TEXT [FLEET OPTIONS]
-cellar outbox status SCOPE --operation UUID --json [FLEET OPTIONS]
-cellar outbox audit SCOPE --limit 100 --after POSITION --json [FLEET OPTIONS]
+| Command | What it does | Key flags |
+| --- | --- | --- |
+| `cellar queue info QUEUE` | Reports the backlog and delivery state | |
+| `cellar queue peek QUEUE` | Reads the head messages without consuming them | `--limit N`, up to 100 |
+| `cellar queue pause\|resume QUEUE` | Stops or restarts delivery. Producers keep sending | |
+| `cellar queue redrive QUEUE` | Returns dead-lettered messages to the queues they came from | `--limit N`, up to 100 |
+| `cellar queue purge QUEUE --force` | **Destructive.** Deletes the backlog | `--force` is required |
+
+### Blob
+
+| Command | What it does | Key flags |
+| --- | --- | --- |
+| `cellar blob get BUCKET KEY` | Writes the object to stdout, byte for byte | |
+| `cellar blob head BUCKET KEY` | Prints the object's metadata | `--json` |
+| `cellar blob put BUCKET KEY` | Stores an object | `--path FILE` or `--pipe`, `--content-type VALUE`, `--metadata JSON` |
+| `cellar blob list BUCKET` | Lists objects | `--prefix P`, listing flags |
+| `cellar blob delete BUCKET KEY...` | **Destructive.** Deletes objects | |
+
+`BUCKET` is the binding's `bucket_name`, not the fleet bucket.
+
+## Manage event delivery
+
+Start here when [events](26-event-delivery.md) are late or blocked. A source is the
+cell that publishes, and its `SCOPE` is its class and ID. A binding file holds the
+stream binding that your application deploys.
+
+| Command | What it does |
+| --- | --- |
+| `cellar event inventory [SCOPE]` | Lists catalogs, streams and sources. With a scope, one `--page` of `resources`, `producers` or `history` |
+| `cellar event metrics` | Samples backlog, lag and retention across the fleet, as Prometheus text or `--json` |
+| `cellar outbox census [CLASS]` | Finds sources that still hold unsent events |
+| `cellar outbox inspect SCOPE` | Shows each lane's backlog and the reason that it is blocked |
+| `cellar outbox retry SCOPE` | Resumes a blocked lane. It never skips an event |
+| `cellar stream list` | Lists the streams of a `--tenant` and an `--application` |
+| `cellar stream describe\|sources\|read` | Shows one stream, the sources that it has seen, or its events |
+| `cellar subscription list\|describe` | Shows checkpoints, lag and leases |
+| `cellar subscription pause\|resume NAME` | Stops or restarts one subscription |
+| `cellar outbox\|stream status\|audit` | Looks up the receipt of an earlier change |
+
+```sh
+cellar outbox census --bucket "s3://$BUCKET"
+cellar outbox inspect "$SCOPE" --json --bucket "s3://$BUCKET" \
+  | jq 'first(.lanes[] | select(.blocked_reason)) | .revision' > revision.json
+OPERATION=$(openssl rand -hex 16)   # reuse it if the reply is lost
+cellar outbox retry "$SCOPE" --expected revision.json --operation "$OPERATION" \
+  --reason "destination grant restored" --bucket "s3://$BUCKET"
 ```
 
-`census` reads exactly one bounded cell-directory page from the fleet bucket,
-then uses signed owner-routed inspection for each candidate source. It can find
-pending producers that have never appended to a destination. A call scans at
-most 100 prefixes and probes four sources concurrently, preserving key order.
-Catalog/stream cells are excluded; other framework cells remain candidates.
-The `census1` continuation binds backend, bucket/prefix, endpoint and optional
-class. Continue until `next` is null; a filtered empty page can still have a next
-page. Listings and source observations are live, without snapshot/drain proof.
+These commands discard events or state, and each one needs its confirmation flag:
 
-Rows distinguish `source` (current incarnation and whole-source pending counts),
-`empty` (no current outbox identity) and `unavailable` (no valid owner observation).
-No event payload, lane/grant metadata or receipt tokens are returned. Failed
-probes remain explicit rows; the page has `complete_probes: false` and the CLI
-exits unsuccessfully after printing rows/continuation. Cold inspection can
-restore a source and let its existing durable work progress. The bucket listing
-does not directly read or mutate business SQLite state, and observations do not
-constitute fleet aggregate gauges or historical source/tombstone inventory.
+| Destructive command | What is lost | Confirmation |
+| --- | --- | --- |
+| `cellar outbox destroy SCOPE` | The source cell's state and its unsent events | `--confirm-destroy`, `--data-loss TEXT` |
+| `cellar outbox recreate SCOPE` | What remains of a destroyed source. It starts again, empty | `--confirm-recreate` |
+| `cellar subscription reset NAME` | The old position. Events are skipped or delivered again | `--confirm-reset`, `--cursor TOKEN` |
+| `cellar subscription delete NAME` | The checkpoint. `--force` also drops pending progress | `--confirm-delete` |
+| `cellar stream retire` | The stream. `--force` can strand events that sources still hold | `--confirm-retire`, and `--procedure TEXT` or `--force --data-loss TEXT` |
 
-`SCOPE` is the exact cell scope, including its class and ID. Inspection returns
-metadata and an optional continuation for `--cursor`; it excludes event bodies.
-Its `observation` includes sampled wall time, whole-source oldest pending event
-age, and blocked lane counts for a fixed seven-code permanent failure set. Lane
-metadata includes transactional pending rows/bytes, oldest pending age and typed
-`blocked_reason`. Blocked terminal seals count even without pending event rows.
-Age is null with no pending events, and wall-clock skew clamps negative age to
-zero. Every page repeats live source totals, including on continuation; integers
-use decimal strings. Retry clears the current blocked reason while preserving
-the prior human error diagnostic until successful delivery.
-Save the selected lane's `revision` object as `REVISION.json` before retrying.
-The guard includes source incarnation, dispatch generation, next sequence and
-settled watermark. Retry advances dispatch authority and commits wake work
-without removing events or changing their identity. A changed producer revision
-is refused; inspect again before starting a new operation.
-Replies from attempts that were already in flight cannot settle or block the
-retried work. Replaying the retained operation receipt does not advance dispatch
-authority again, including after delivery completes.
+Every change carries an `--operation` ID of 32 lowercase hexadecimal digits and a
+`--reason`. When a reply is lost, repeat the identical command or ask for its status.
+A new ID is a new change.
 
-Operation UUIDs are 32 lowercase hexadecimal characters. Repeat the same UUID,
-reason and revision after an ambiguous reply, or query its status. The retained
-receipt reports whether work was re-armed and the original time the operation was applied;
-it does not establish destination delivery. Different arguments with the same
-UUID conflict. A settled lane records `rearmed: false` and retains its seal.
-Receipts survive business reset and have no automatic expiry. New operations
-stop at the smaller of the captured operation-receipt limit and 10,000 retained
-receipts per source; existing receipts remain replayable. An unknown operation
-returns `OperationUnknown`.
+`event`, `outbox` and `stream` reads can restore cold cells, and delivery then
+continues. Their pages show live state. They are not a snapshot, and they do not
+prove that everything drained.
 
-The authenticated HTTP equivalent is `POST /outbox/SCOPE` on a live node's
-internal listener. JSON operations are `inspect`, `retry` (with a `change`
-containing `operation`, `reason` and `expected`), `status`, and `audit`. The
-ingress verifies the signed method, path and body before minting source RPC
-authority. Ordinary application RPC cannot invoke that control method. Requests
-are limited to 16 KiB, revision files to 4 KiB and pages to 100 records. The CLI
-bounds source replies to 1 MiB and prints command data on stdout.
+## Manage a Raft fleet
 
-## Stream and subscription controls
+`cellar raft fleet` talks to the [management API](../crates/cellar-admin/README.md),
+not to the bucket. [Multi-Raft](design/multi-raft/README.md) is experimental.
 
-These commands use the same fleet credentials and owner route. `BINDING.json`
-contains the deployed stream `Binding` object, including resource identity,
-principal, grant and permission flags. The signed operator request delegates
-that grant; its current durable permissions are checked by the receiver.
-A fleet signature and supplied permission flags cannot restore a revoked grant.
-
-```text
-cellar stream list --tenant TENANT --application APPLICATION [--cursor TOKEN] [--limit N] [FLEET OPTIONS]
-cellar stream sources --binding BINDING.json [--cursor TOKEN] [--limit N] [FLEET OPTIONS]
-cellar stream describe --binding BINDING.json --json [FLEET OPTIONS]
-cellar stream read --binding BINDING.json --limit 100 --json [FLEET OPTIONS]
-cellar stream read --binding BINDING.json --cursor TOKEN --payload --json [FLEET OPTIONS]
-cellar stream audit --binding BINDING.json --after POSITION --limit 100 --json [FLEET OPTIONS]
-cellar stream status --binding BINDING.json --operation UUID --json [FLEET OPTIONS]
-cellar subscription list --binding BINDING.json --limit 100 --json [FLEET OPTIONS]
-cellar subscription list --binding BINDING.json --cursor TOKEN --json [FLEET OPTIONS]
-cellar subscription describe NAME --binding BINDING.json --json [FLEET OPTIONS]
-cellar subscription pause NAME --binding BINDING.json --expected IDENTITY.json --operation UUID --reason TEXT [FLEET OPTIONS]
-cellar subscription resume NAME --binding BINDING.json --expected IDENTITY.json --operation UUID --reason TEXT [FLEET OPTIONS]
-cellar subscription reset NAME --binding BINDING.json --expected IDENTITY.json --operation UUID --reason TEXT --cursor TOKEN --confirm-reset [FLEET OPTIONS]
-cellar subscription delete NAME --binding BINDING.json --expected IDENTITY.json --operation UUID --reason TEXT --confirm-delete [--force] [FLEET OPTIONS]
+```sh
+export CELLAR_ADMIN_URL=https://console.internal.example
+export CELLAR_ADMIN_TOKEN=...
+cellar raft fleet status --fleet production --json
 ```
 
-Reads require a read grant. Describe, source inventory, audit, status and subscription controls
-require an administration grant. Read defaults to event metadata, removes the
-encoded envelope, and returns a resumable `cursor`; `--payload` includes bodies.
-Read, audit, source and subscription inventory pages contain at most 100 records.
-`--max-bytes` bounds copied event bytes to at most 256 KiB. History expiration returns `CursorExpired`.
+| Command | What it does |
+| --- | --- |
+| `status` | Shows the catalog ID, its revision and the nodes |
+| `rebalance --keep NODE,... --policy FILE` | Moves replicas onto the nodes that you keep |
+| `operation status\|progress\|wait\|cancel ID` | Follows or cancels one operation |
+| `nodes add\|qualify\|activate` | Adds a node to the fleet |
+| `nodes evacuate\|prepare-removal` | Moves replicas off a node |
+| `nodes stop\|remove` | **Destructive.** Ends a node's membership |
+| `nodes prepare-maintenance\|stop-maintenance\|return-maintenance\|resume-maintenance` | Takes a node out for maintenance, then brings it back |
+| `first-group standby\|reserve\|publish\|archive\|apply` | Creates a namespace's first group |
+| `transition basis\|admit\|prepare\|...\|activate` | Splits or merges cell groups |
+| `transition retire-source` | **Destructive.** Removes the source group after a transition |
+| `group park\|park-status\|wake` | Parks an idle group in the bucket, or wakes it |
 
-Stream description includes owner-sampled lease, age, and retention observations.
-`protected_bytes` covers all payload pinned by required checkpoints/live leases;
-`retention_blocked_bytes` covers its age-expired subset. SQLite allocated/used
-page bytes are separate from retained payload bytes, WAL, LTX and bucket storage.
-All integer metrics use decimal strings. The SDK equivalent is
-`stream.stats(&context)`; grants and response resource identity are checked.
+- Pass `--fleet` and a token, from `CELLAR_ADMIN_TOKEN` or `--token-file`, every time.
+- Copy `--catalog-id` from `status` into every other command. It stops an old command
+  from reaching a replacement fleet.
+- After an unknown outcome, repeat the same IDs, revision and file. The CLI never
+  retries a change for you.
+- When `--wait` expires, the operation keeps running.
 
-Subscription inventory includes every retained incarnation, including deleted
-records, ordered by subscription UUID. It returns identity/generation, lifecycle,
-checkpoint, retry deadline and lease range/expiry; it excludes lease tokens and
-event payloads. Its opaque `cursor` belongs to the exact stream UUID and differs
-from the stream-read cursor. Pages are live observations rather than a snapshot:
-new lower UUIDs require a fresh traversal. The receiver checks the current
-administration grant on every page, including continuation after owner handoff.
-The SDK equivalent is `stream.subscriptions(&context, SubscriptionListOptions)`.
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Success |
+| 2 | Invalid input |
+| 3 | Conflict, such as a stale revision |
+| 4 | Blocked, cancelled, not authorized or not supported |
+| 5 | Unavailable, busy or not found, or the outcome is unknown |
+| 6 | The wait timed out |
 
-Status and inventory also return `observation`: sampled owner time, lag in
-unacknowledged offsets, retained unread records, oldest retained unread age,
-`history_expired`, and `lease_active`. Age is measured since append; it is null
-when no unread record remains retained. Lost offsets still count toward lag.
-An expired lease can remain stored with `lease_active: false`. The diagnostic
-read does not expire leases or advance the stream's durable logical clock.
-Integers are canonical decimal strings; inventory pages share a sample time.
+[Fleet operations](design/multi-raft/fleet-operations.md) has the order of the steps.
 
-Catalog listing requires fleet administration through a separate namespace
-capability; a stream administration grant cannot list its tenant/application.
-It returns bounded identity/lifecycle metadata, current operation and accepted/
-desired revision strings, including retained deleted resources. Configuration
-bodies, grants, credentials and event payloads are absent. Its `catalog1` cursor
-binds the exact tenant/application catalog and page tail. Pages are live
-observations, not a snapshot or whole-fleet resource/producer discovery.
-The owner reads at most 101 scalar metadata rows for a 100-record page, through
-the ordinary recovery and output gates. Every page verifies fleet authentication
-and the namespace/method capability. The signed HTTP equivalent is
-`POST /catalogs/SCOPE` with `{"namespace":{"tenant":"TENANT","application":"APPLICATION"},"cursor":null,"limit":100}`.
+## Connect to the managed control plane
 
-Source inventory lists destination-observed producer lanes, ordered by lane digest.
-Each record contains the source scope/incarnation, captured principal/grant,
-accepted sequence watermark and terminal seal state. Watermarks use decimal
-strings. Records remain visible after payload expiry while producer metadata is
-retained. This list excludes event bodies, bearer tokens and source-side retry
-state; it cannot discover sources whose obligations have not reached the stream
-or prove an all-producer drain. Pages read at most 101 rows to return at most 100
-records and check current administration authority on every continuation.
-The `sources1` cursor binds tenant, application and stream identity; live pages
-are not a snapshot. The SDK equivalent is `stream.sources(&context, SourceListOptions)`.
+These commands matter only when you use the hosted service. A self-managed fleet
+needs none of them.
 
-Save the subscription description's `identity` object to `IDENTITY.json` before
-a change. A changed resource, subscription ID or generation refuses the change.
-Reset and deletion invalidate delivery authority; receipts report any skipped
-range. Non-forced deletion refuses pending progress or an active lease. The
-last required subscription cannot be deleted. Repeat identical changes after
-an ambiguous response, or use stream status to retrieve the immutable receipt.
-Current grant authorization also applies to receipt replay. Both CLI families
-use the authenticated label `events-operator`; another operator label cannot
-reuse or retrieve a change receipt. The label is fleet-authenticated provenance,
-not an independently verified human account identity.
+| Command | What it does | Key flags |
+| --- | --- | --- |
+| `cellar connect` | Enrolls this installation | `--env`, `--control-url`, `--force` |
+| `cellar credentials refresh` | Rotates the installation's credential. Running processes reload | |
+| `cellar token` | Prints the fleet's deploy token. Treat the output as a secret | `--format shell` |
+| `cellar disconnect --yes` | **Destructive.** Revokes the installation. Stop its processes first | `--yes` is required |
 
-The HTTP equivalent is `POST /streams/SCOPE` on the internal listener with
-`{"binding": BINDING, "command": COMMAND}`. The scope is derived from the exact
-stream resource identity. Command kinds are `describe`, `read`, `subscription`,
-`subscriptions`, `sources`, `change`, `status`, and `audit`. Inventory uses `cursor` (null for the first
-page) and `limit`. A change carries the SDK `Change` shape. Signed
-method/path/body verification precedes authority minting. Operator RPC authority
-is restricted to these stream methods and cannot configure a catalog or append
-events. Requests and binding files are bounded to 16 KiB, expected identity
-files to 4 KiB and replies to 1 MiB.
+## Use commands in scripts
 
-Event delivery remains under development. Fleet inventory and metrics cover
-bounded root-directory traversals; facet discovery, complete historical coverage
-and physical-storage profiles remain open qualification work.
+- Stdout carries only the answer. Progress, warnings and notes go to stderr.
+- A listing that stops at `--limit` says so on stderr and prints the cursor that
+  continues it.
+- Any command except `raft fleet` signals failure with a nonzero exit status and no
+  further meaning.
+- A timeout leaves the outcome of a change unknown. Read the state before you repeat
+  it. No command retries a change on its own.
 
-## Stream retirement and proof
+## Code map
 
-Stream retirement uses the same binding and administration grant, but routes to
-the resource's catalog scope. Save `stream describe`'s revision before starting:
-
-```text
-cellar stream retire --binding BINDING.json --revision N --operation UUID --reason TEXT --procedure TEXT --confirm-retire [FLEET OPTIONS]
-cellar stream retire --binding BINDING.json --revision N --operation UUID --reason TEXT --force --data-loss TEXT --confirm-retire [FLEET OPTIONS]
-cellar stream retirement-status --binding BINDING.json --operation UUID --json [FLEET OPTIONS]
-```
-
-The coordinated procedure must quiesce every producer, including sources that
-have never contacted this stream. Seal source lanes through `tx.seal` and drain
-subscriptions first. The procedure is an external attestation; the catalog's
-preflight independently checks observed producer seals, checkpoints and leases.
-Forced retirement requires a bounded textual data-loss acknowledgment and may
-leave source obligations permanently blocked. Both forms require explicit
-`--confirm-retire`, the exact resource incarnation, current revision, operation
-UUID and a bounded reason.
-
-`retiring` records recoverable intent; `deleted` confirms terminal closure and
-bounded cleanup. Query retirement status to distinguish them. Terminal results
-retain the operator label, captured records/bytes and the affected retained
-payload offset range, even after payload cleanup. An empty retained range is
-null. The terminal receipt is immutable; repeat the original retirement request
-after an ambiguous response. Another operator or changed request cannot reuse
-it. Current administration grants are checked on every replay/status request.
-An unknown operation returns `OperationUnknown`. A retired UUID cannot be revived
-by replaying historic deployment configuration.
-
-HTTP command kinds `retire` and `retirement_status` use the catalog scope derived
-from the binding resource's tenant/application. `retire` carries the SDK
-`Retirement` shape, whose nested mode is coordinated or force. Operator authority
-permits catalog retirement/status and its partition preflight/closure, while
-configuration and append remain unavailable to this capability. Catalog and partition schemas stay at version 1 and include nullable provenance.
-Internal development uses hard cutovers with recreated state, without legacy migrations.
-
-Fleet administrators can inspect terminal retirement evidence independently of
-the resource's current grants:
-
-```text
-cellar stream retirement-proof --resource RESOURCE.json --json [FLEET OPTIONS]
-```
-
-The resource file contains its exact `tenant`, `application`, `family`, `name`
-and UUID `id`. The catalog owner returns only that identity, terminal `deleted`
-state, retirement operation, digest and accepted revision after checking the
-matching committed retirement receipt. Live or unfinished retirement returns
-`PendingDelivery`. This read-only platform capability does not grant resource
-administration or source deletion. Use the separately guarded
-[source controls](#source-destruction-and-recreation) to destroy a source.
-
-## Source destruction and recreation
-
-These fleet-administration commands affect the exact source incarnation:
-
-```text
-cellar outbox destroy SCOPE --incarnation UUID --operation UUID --reason TEXT --data-loss TEXT --confirm-destroy [FLEET OPTIONS]
-cellar outbox recreate SCOPE --incarnation UUID --operation UUID --reason TEXT --confirm-recreate [FLEET OPTIONS]
-cellar outbox status SCOPE --operation UUID --json [FLEET OPTIONS]
-```
-
-Save the incarnation returned by `outbox inspect`. Destruction closes business
-admission durably and captures the current lane/work generations. A pending or
-unsealed destination needs exact terminal retirement evidence; a fully settled,
-accepted sealed lane can retain its live destination. Evidence checks run through
-the catalog owner outside a source transaction. A live destination returns
-`PendingDelivery` with no discarded obligations; the accepted closure intent
-remains recoverable and business admission remains closed. Drain and seal live
-lanes before requesting destruction, or retire every affected destination through
-its independent administration capability before repeating the exact request.
-
-Status progresses through `checking`, `verified`, `cleaning` and `deleted`.
-An intermediate state is not a deletion proof. The terminal receipt retains the
-source incarnation, original operator/request, captured and discarded event rows/
-bytes, reason and loss acknowledgment. Repeat the same arguments after an
-ambiguous reply. Another operator or changed request cannot reuse its operation.
-Cleanup preserves source administration receipts and destination watermarks.
-Repeating an unfinished destruction request re-arms durable cleanup immediately,
-including after storage recovers from an outage. Terminal replays return the old
-receipt without scheduling work against a successor.
-
-Recreation requires the deleted incarnation and a new operation. It clears the
-base source's business state and mints a fresh producer incarnation. A retained
-storage handle or suspended context cannot become valid again in that activation.
-Replaying an old destruction operation returns its original receipt and leaves
-the successor intact. Source event/inbox/lane reclamation is batched; existing
-business SQL table reset has separate transaction cost. Top-level facet names are registered before opening; source cleanup removes
-those independent subtrees, including children absent from the current process.
-A registry row stays until cleanup completes. Each remote batch deletes at most
-100 objects; local cleanup subsequently removes at most 100 files or directories
-per batch on the blocking executor. The root replica and sibling streams remain
-intact. Custom filesystems must provide resumable bounded directory deletion. Recreated
-sources use incarnation-qualified physical facet names while retaining public
-logical names and startup identity. Warm and owner-handoff nested-facet cases
-are qualified. Large local-directory/SQL reset capacity and the full source
-fault/lease/policy matrix remain unqualified. This feature is still under
-implementation and is not ready for release.
+| Commands | Source |
+| --- | --- |
+| Dispatch, `build`, `deploy`, `install` | [native_deploy/cli.rs](../crates/cellar/cli/native_deploy/cli.rs) |
+| `candidate`, `dev`, `rpc` | [native_deploy](../crates/cellar/cli/native_deploy) |
+| Node options and `diagnose` | [daemon.rs](../crates/cellar/cli/daemon.rs) |
+| Shared flags | [cli_options.rs](../crates/cellar/cli/cli_options.rs) |
+| `cell`, `sql`, `kv`, `queue`, `blob` | [cell_cli.rs](../crates/cellar/cli/cell_cli.rs), [sql_cli.rs](../crates/cellar/cli/sql_cli.rs), [kv_cli.rs](../crates/cellar/cli/kv_cli.rs), [queue_cli.rs](../crates/cellar/cli/queue_cli.rs), [blob_cli.rs](../crates/cellar/cli/blob_cli.rs) |
+| `event`, `outbox`, `stream`, `subscription` | [event_cli.rs](../crates/cellar/cli/event_cli.rs), [outbox_cli.rs](../crates/cellar/cli/outbox_cli.rs), [stream_cli.rs](../crates/cellar/cli/stream_cli.rs) |
+| `raft fleet` | [raft_cli](../crates/cellar/cli/raft_cli) |
+| `supervise` | [supervise](../crates/cellar/cli/supervise) |
+| Managed control plane | [managed.rs](../crates/cellar/node/managed.rs) |

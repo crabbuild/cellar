@@ -1,89 +1,66 @@
-# Namespace birth admission inventory
+<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-Every Raft namespace has an authoritative mutable admission root and immutable
-hash-radix pages. A canonical birth intent enters that root before its live or
-cancelled decision can be published. The index reserves each cell name
-permanently and retains pending, live and cancelled intents. It never infers
-completeness from object listing or currently serving nodes.
+# Namespace admission inventory
 
-The fleet catalog's [namespace import runtime](../fleet_catalog/imports/README.md)
-uses this frozen set to settle decisions, verify committed group enrollment and
-execute an exact-owner handoff. The inventory alone does **not** certify complete
-fleet enrollment, authorize evacuation or release reservations. Fleet-wide
-namespace coverage and lifecycle gates remain required for maintenance.
+Keep the authoritative list of the groups in a Raft namespace, so that importing
+the namespace into a fleet can never miss one.
 
-## Admission and immutable decisions
+[Cell groups](../../../../../docs/design/multi-raft/cell-groups.md) · [Fleet imports](../fleet_catalog/imports/README.md) · [Range directory](../cell_groups/directory/mod.rs)
 
-Admission confirms the permanent namespace group-ID claim, writes a canonical
-intent object and bounded index pages, then conditionally replaces the inventory
-root. Only an intent observed in that root may publish a decision. Orphan claims,
-intent objects and pages grant no birth or voting authority. Never delete them
-to reuse an identity after a losing or ambiguous admission.
+Each namespace has one inventory head in object storage. Every change replaces
+that head with a conditional write, so births, imports and recovery have one
+order. The head's mode decides which of them may proceed:
 
-The first admitted intent chooses the cell's canonical scope and initial
-placement. Concurrent creators follow it. Birth and cancellation still contend
-at the existing immutable per-cell decision key. A cancellation naming a
-different incarnation cannot cancel a pending canonical intent; it must resolve
-the admitted identity first. An existing decision returns its exact winner.
+```mermaid
+stateDiagram-v2
+    state "Open, recovered" as Recovered
+    [*] --> Open: standalone namespace
+    [*] --> Owned: created by a fleet
+    Open --> Open: admit a group
+    Open --> Recovered: claim a zero-quorum recovery
+    Open --> Freezing: begin an import
+    Freezing --> Frozen: bind the range directory
+    Frozen --> Importing: a fleet claims the exact set
+    Importing --> Adopted: every group is accounted for
+```
 
-Decoding a decision also checks its canonical intent, index and permanent group
-claim. Validly framed bucket objects without an indexed intent cannot mint a
-`GroupBirth`. Already obtained capabilities retain their ordinary scope/owner
-checks; this inventory adds no object-store call to business write acknowledgement.
+| Mode | A new group | A fleet import |
+| --- | --- | --- |
+| Open | Admitted | May begin |
+| Open, recovered | Admitted | Refused for good |
+| Freezing, frozen, importing | `BirthsFrozen` | Continues under the same operation ID |
+| Owned, adopted | `ManagedAdmissionRequired`. The fleet catalog admits it | Already done |
 
-## Freeze and reconciliation
+## Invariants
 
-`freeze_births(operation, timeout)` CAS-orders freeze against new admission.
-If admission wins, its canonical intent appears in the frozen set even when its
-writer has not published yet. If freeze wins, a delayed admission cannot publish
-a new birth. Existing admitted writers may finish. Resolve every intent at its
-exact decision key, or conditionally cancel its exact pending proposal, before
-using the set as an import input. Missing replies and missing decision keys are
-not absence proof.
+| Rule | Reason |
+| --- | --- |
+| Admit a birth before publishing it | An index entry is the only proof of admission. An intent or a group ID claim without one grants nothing |
+| Never delete a losing claim or intent | Its identity must not be used again |
+| Never derive the set from an object listing | A listing can miss a pending birth and shows losing writers |
+| Retry a freeze with the same operation ID | Another ID conflicts. There is no unfreeze |
+| Keep import and zero-quorum recovery exclusive | One conditional write lets a single side win, for good |
+| Treat a missing pin, head, intent or page as corruption | It must never read as an empty inventory |
+| Refuse a store without version tags | The conditional write is the only fence |
+| Return `Unconfirmed` when the outcome is unknown | The caller reconciles the same identity |
 
-Retry the same freeze operation after an uncertain response or adapter restart.
-A different operation conflicts. The fleet runtime can claim the exact cut and
-adopt it after rooted quorum-coverage verification; stopping retains the claim
-and frozen references. There is no automatic unfreeze. Fresh managed namespaces
-retain their immutable fleet owner and refuse ordinary freeze.
+A frozen set proves which groups were admitted. It does not prove their current
+members, and it does not permit starting, removing or releasing a replica.
 
-`frozen_birth_page` reads only the fixed root through opaque cuts and cursors.
-Entries expose the canonical proposal and expected **live** decision digest; a
-cancellation tombstone has a different digest and must be reconciled as such.
-The reported count includes pending and cancelled names. A frozen birth cut is
-neither a complete-import certificate nor a current-membership proof.
+## Module map
 
-## Bounds and storage failures
+| File | Owns |
+| --- | --- |
+| [groups.rs](groups.rs) | Group admission, freeze, import and paging. The range directory and fleet imports call it |
+| [mod.rs](mod.rs) | Head storage, the genesis pin, the recovery claim, and births of single-cell histories |
+| [import.rs](import.rs) | The import of single-cell histories |
+| [wire.rs](wire.rs) | The stored head, its modes and their validation |
 
-- Checked `u64` counts retain all permanent names, including cancelled names.
-  Per-call work stays bounded independently of that count. The fleet catalog's
-  separate 10,000-history limit still constrains managed import admission.
-- At most eight CAS attempts per admission/freeze call; an operation deadline
-  also covers freeze and page reads. Unresolved results retain their identities.
-- At most sixteen intents per returned page. Logical namespace, intent, birth
-  and claim records obey `CatalogOptions.max_record_bytes`; immutable index
-  pages have a separate fixed 64-KiB bound and depth/shape validation.
-- The namespace and fleet catalogs share the same bounded radix implementation.
-  Their storage adapters keep separate key spaces, error types and CAS roots.
+Both kinds of birth share one head and the bounded index pages of
+[coordination_index.rs](../coordination_index.rs). Running hosts admit only groups.
 
-The inventory head and permanent genesis pin are prepared before publishing a
-fresh namespace root. An existing namespace cannot recreate missing inventory
-state. Missing heads, pins, intent objects or pages refuse authority; a missing
-occupied namespace root cannot be replaced with an empty namespace. Initialization
-can resume only its exact unoccupied genesis. A backend without a usable CAS
-token refuses admission. Conditional-write and exact-read semantics still need
-deployed-backend qualification.
+## Test a change
 
-The embedding supplies a conditional-capable provider client without hidden
-mutation retries, as in the native Raft performance harness. The adapter itself
-does not overwrite or silently replace a failed CAS with another identity.
-
-After adoption, the immutable namespace configuration remains unchanged. New
-intents require the adopted fleet's rooted birth authorization and carry its
-explicit owner in their canonical birth record. New managed births cannot use
-bare bootstrap. Original imported births retain their earlier identity and
-replay their committed enrollment during intact-engine recovery.
-
-The internal protocol hard-cuts to `/fleet-quorum-1/fleet-cuts-1/empty-archives-1/archive-cuts-1/fleet-finalization-1`. Use fresh fleet roots,
-fresh namespaces and matching binaries. Numeric format markers stay at 1;
-there is no compatibility reader or state migration.
+```sh
+cargo nextest run --locked -p cellar-main --test native_cell_groups_catalog --test-threads=1
+```

@@ -1,61 +1,68 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# Per-cell vector search
+# Vector search
 
-Keep a real vector index with its business cell and query nearest neighbors.
+Find the nearest vectors with a SQL query, inside one cell's database.
 
-## How it works
-
-Each palette cell owns a sqlite-vec vec0 index. The seed data is red, green and blue.
-GET performs nearest-neighbor search on the RGB vector; three integer components must be
-in 0..255.
-
-Read the [Rust source](main.rs) and [project configuration](project.json). The
-handler is a module compiled into `cellar-native-examples` by
-[main.rs](../main.rs), rather than a standalone `rustc` input.
-
-## Run end to end
-
-Prerequisites: Rust 1.94.1 or newer, Cargo, the workspace's native C/C++ build tools,
-and curl. Run commands from the repository root. Follow [AGENTS.md](../../AGENTS.md)
-for local builds. The local walkthrough needs no
-external service or cloud credential.
-
-In terminal 1:
+## Run it
 
 ```sh
 cargo run -p cellar-main --bin cellar --locked -- \
-  dev examples/vectordb/project.json --no-watch --clean
+  dev examples/vectordb/project.json
 ```
 
-Wait for the `ready` URL before sending requests. The first run compiles the native
-executable. `--clean` resets only this project's local tutorial state; omit it when
-restarting to test persistence.
+When it prints `ready`, open a second terminal.
+[Run an example](../README.md#run-an-example) lists prerequisites and options.
 
-In terminal 2:
+## Try it
 
 ```sh
-curl -sS -w '\n' 'http://127.0.0.1:9876/vectors/palette?rgb=250,20,20'
-curl -sS -i 'http://127.0.0.1:9876/vectors/palette?rgb=bad'
+# The cell stores red, green and blue. Distances are shortened here.
+curl -sS 'http://127.0.0.1:9876/vectors/palette?rgb=250,20,20'
+# {"columns":["label","distance"],"rows":[["red",28.72],["green",343.69],["blue",343.69]]}
+
+curl -sS 'http://127.0.0.1:9876/vectors/palette?rgb=20,20,250'
+# {"columns":["label","distance"],"rows":[["blue",28.72],["red",343.69],["green",343.69]]}
+
+# A bad color returns status 400.
+curl -sS 'http://127.0.0.1:9876/vectors/palette?rgb=bad'
+# {"error":"rgb must be three integers in 0..255"}
 ```
 
-## Expected output and interpretation
+The two distant colors are equally far away, so their order can differ.
 
-The valid response has `columns:["label","distance"]` and three `rows`. The first row is
-`["red", approximately 28.72]`: red has the smallest Euclidean distance to
-`[250,20,20]`. Equal-distance rows need not have a fixed tie order. Invalid RGB input
-returns HTTP 400. This is a real sqlite-vec index query, not a hard-coded nearest label.
+## The key code
 
-The project explicitly enables the `sqlite_vec` compatibility flag. Keep it when
-adapting the recipe; without it, the `vec0` module is unavailable.
+Create a vector table, then ask for the three nearest rows, from [main.rs](main.rs):
 
-## Stop, restart and cleanup
+```rust
+tx.storage().sql(
+    "CREATE VIRTUAL TABLE IF NOT EXISTS colors USING vec0(embedding float[3], label text)",
+    &[],
+)?;
+```
 
-Press Ctrl-C in terminal 1 and let the host stop. Local state lives in
-`examples/vectordb/.cellar`. Restart with the same command without `--clean`
-to retain it; add `--clean` on the next start to reset this example. Stop before running
-another example on port 9876, or choose another `--port` and change the request URLs.
-JSON field order is not significant.
+```rust
+let (columns, rows, _) = storage.sql(
+    "SELECT label,distance FROM colors WHERE embedding MATCH vec_f32(?) AND k=3 ORDER BY distance",
+    &[serde_json::json!(vector)],
+)?;
+```
 
-The [catalog](../README.md) includes automated verification, packaging and the
-[application-builder roadmap](../ROADMAP.md).
+## How it works
+
+- `"compatibility_flags": ["sqlite_vec"]` in the [project file](project.json) turns
+  the extension on. Without it, `vec0` does not exist.
+- The first request creates the table and adds the colors in one transaction.
+- Vectors are ordinary cell data. They commit with the cell's other rows, and they
+  move with the cell.
+
+## Adapt it
+
+| Concern | Change |
+| --- | --- |
+| Embeddings | Compute them before the transaction. Store the model name with each vector, and rebuild the table when you change models. |
+| Size | A query compares its vector with every row. Split large collections across cells, for example by tenant. |
+| Upgrades | `sqlite-vec` is not at version 1.0. Test an upgrade against a copy of your data. |
+
+Next: [storage and transactions](../../docs/06-storage-transactions.md).
