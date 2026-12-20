@@ -892,6 +892,8 @@ struct Cell {
     direct: Arc<DirectUploads>,
     direct_gate: tokio::sync::Mutex<()>,
     req_seq: AtomicU64,
+    // Only the background uploader waits here. This carries no proof.
+    followup: Notify,
     synced_seq: AtomicU64,
     /// Highest ticket whose write is fsync'd on every ensemble member —
     /// the log tier's proof. The gate accepts either proof, so this stays 0
@@ -2892,6 +2894,7 @@ impl LtxRepl {
             direct: self.direct.clone(),
             direct_gate: tokio::sync::Mutex::new(()),
             req_seq: AtomicU64::new(0),
+            followup: Notify::new(),
             synced_seq: AtomicU64::new(0),
             shipped_seq: AtomicU64::new(0),
             bucket_through: AtomicU64::new(0),
@@ -3242,6 +3245,9 @@ impl LtxRepl {
         let ticket = handle.req_seq.fetch_add(1, Ordering::SeqCst) + 1;
         #[cfg(all(test, cellar_internal_tests))]
         handle.record_durability_ticket_for_world(position, ticket);
+        if ticket.saturating_sub(handle.synced_seq.load(Ordering::SeqCst)) >= DIRECT_GROUP {
+            handle.followup.notify_waiters();
+        }
         self.dirty.notify_one();
         self.dirty_ship.notify_one();
         let source = self
@@ -3271,6 +3277,7 @@ impl LtxRepl {
             anyhow::bail!("ltx cell not resident: {cell} epoch {epoch}");
         };
         let ticket = handle.req_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        handle.followup.notify_waiters();
         self.dirty.notify_one();
         self.dirty_ship.notify_one();
         self.wait_for_durability_ticket(&handle, cell, epoch, ticket)
@@ -5187,6 +5194,36 @@ pub(crate) fn compaction_config_from_env() -> anyhow::Result<Option<CompactionCo
     }))
 }
 
+const DIRECT_GROUP: u64 = 8;
+
+// A direct upload that finished with more tickets already waiting is
+// competing with the incoming writes. Give that cell one bounded chance
+// to share the next capture. The first upload, idle cells, explicit syncs
+// and fleet tiering do not wait here. Neither a slot nor a database lock
+// is held. The next capture still samples and proves its own prefix.
+async fn collect_followup(
+    requested: &AtomicU64,
+    synced: &AtomicU64,
+    full: &Notify,
+    stop: &StopToken,
+) {
+    // Register before sampling the queue. A concurrent ticket can either
+    // satisfy the count or wake this future, including before its first poll.
+    let ready = full.notified();
+    let pending = requested
+        .load(Ordering::SeqCst)
+        .saturating_sub(synced.load(Ordering::SeqCst));
+    if pending == 0 || pending >= DIRECT_GROUP {
+        return;
+    }
+    asyncrt::select_biased! {
+        "shutdown and a full group release a follow-up before its timer";
+        _ = stop.stopped() => {},
+        _ = ready => {},
+        _ = asyncrt::sleep(Duration::from_millis(1)) => {},
+    }
+}
+
 /// The node's background sync loop: wake on a dirty cell (or a slow tick) and
 /// launch a sync for every cell whose committed position runs ahead of its
 /// durable one. Each cell's sync is an independent, self-rescheduling task —
@@ -5287,6 +5324,7 @@ async fn sync_loop(
             }
             let dirty = dirty.clone();
             let worker_stop = stop.clone();
+            let direct_only = registered.is_none();
             sync_tasks.spawn_owned("ltx_cell_sync", async move {
                 // Yield to the rest of the page even when this cell stays hot.
                 let ok = sync_cell(cell.clone(), slot).await;
@@ -5295,6 +5333,15 @@ async fn sync_loop(
                     // leave a sleeping task behind for every resident cell.
                     cell.retry_after_ms
                         .store(asyncrt::mono_ms().saturating_add(50), Ordering::Release);
+                }
+                if direct_only && ok == Some(true) {
+                    collect_followup(
+                        &cell.req_seq,
+                        &cell.synced_seq,
+                        &cell.followup,
+                        &worker_stop,
+                    )
+                    .await;
                 }
                 cell.syncing.store(false, Ordering::SeqCst);
                 if !worker_stop.is_stopped()
@@ -6636,6 +6683,10 @@ mod eviction_tests;
 #[cfg(test)]
 #[path = "backend_fleet_tests.rs"]
 mod fleet_work_tests;
+
+#[cfg(test)]
+#[path = "backend_followup_tests.rs"]
+mod followup_tests;
 
 #[cfg(test)]
 #[path = "backend_hydration_tests.rs"]
