@@ -1097,6 +1097,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[allow(clippy::disallowed_methods)] // The test creates the local file it reads.
     fn immutable_extent_reads_preserve_access_time_on_owned_local_files() {
         use std::time::SystemTime;
         let root = tempfile::tempdir().unwrap();

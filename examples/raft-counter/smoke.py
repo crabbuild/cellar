@@ -22,8 +22,9 @@ import urllib.request
 
 def late_failure_listener(ports):
     # Reserve the actual non-reusing socket. A reusing bind can succeed while
-    # TIME_WAIT still prevents the deliberate conflict on the final port.
-    deadline = time.monotonic() + 60
+    # TIME_WAIT still prevents the deliberate conflict on the final port. Linux
+    # holds a port closed by an earlier drill for a minute, so wait for longer.
+    deadline = time.monotonic() + 120
     while True:
         listeners = []
         try:

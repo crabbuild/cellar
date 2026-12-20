@@ -39,31 +39,47 @@ for cross-adapter storage and Workers behavior. The
 [S3 benchmark](../tools/perf/README.md#physical-s3-requests) runs a disposable
 fleet against RustFS to measure request traffic and acknowledgment latency.
 
-The [PR workflow](../.github/workflows/ci.yml) runs one Linux job for formatting,
-module layout, documentation, native dependency policy, native test assignments,
-CLI and host Clippy, and the decision-core and native-values unit tests. Console
-changes also run the Chromium suite. A new commit cancels the previous run for
-that PR. Closing the PR, including by merging it, cancels remaining work and
-skips all jobs. Ordinary pushes do not start CI. Dispatch `ci.yml` to run the
-same native checks and the console suite on a branch without a PR.
+CI has three tiers. Each adds what the one before it leaves out:
 
-The [SDK qualification workflow](../.github/workflows/native-sdk.yml) runs
-on demand. It runs three campaigns as parallel jobs in both Python threading modes:
-Python ABI and package qualification, the Rust SDK checks and examples, and the
-serial native campaign in shards. Each job retains the original commands,
-assertions and job ceiling; individual request and test deadlines stay unchanged.
-[`native_test_shards.py`](../tools/native_test_shards.py) assigns every library,
-binary and test target of the native campaign to exactly one shard. Its `check`
-fails CI on a target that no shard runs, that two shards run, or that the
-campaign does not test, so assign a new test target to a shard there. Each shard
-keeps the campaign's package and feature selection, runs its targets serially
-and continues past a failing binary. `native_cell_groups_primitives` alone runs
-longer than one job may, so each shard also runs a round-robin share of its
+| Tier | Runs | Covers |
+| --- | --- | --- |
+| [Pull request](../.github/workflows/ci.yml) | On every PR commit | Formatting, module layout, documentation, dependency policy and test assignments; Clippy on every target outside the JavaScript engine, and on the CLI as it ships; unit tests and the quick integration targets; the Chromium suite when the console changes |
+| [Nightly](../.github/workflows/native-sdk.yml) | On `main` at 09:20 UTC | The pull request checks, every native test, doctests, Axum feature modes, the Rust examples, the Python 3.14 adapter and package, and the performance tool and scale-in model tests |
+| [Release qualification](../.github/workflows/native-sdk.yml) | On request | The nightly campaign without reruns, free-threaded Python 3.14, the reviewed SDK export and plan records, and release builds on three platforms |
+
+The pull request jobs run in parallel. A new commit cancels the previous run for
+that PR. Closing the PR, including by merging it, cancels remaining work and
+skips all jobs. Pushes to `main` start nothing; the next nightly run covers them.
+Only runs on `main` save dependency builds, which every PR can restore. Dispatch
+`ci.yml` to run the same checks and the console suite on a branch without a PR.
+
+[`native_test_shards.py`](../tools/native_test_shards.py) selects the native tests.
+It assigns every library, binary and test target of the campaign to exactly one
+shard. Its `check` fails CI on a target that no shard runs, that two shards run, or
+that the campaign does not test, so assign a new test target to a shard there.
+The target then also runs on pull requests. Add it to `SLOW` in that file if it
+takes over ten seconds on a hosted runner or its live fixture misses deadlines
+there. To run the pull request's tests locally, all or only the `unit` or
+`integration` half that each test job runs:
+
+```sh
+python3 tools/native_test_shards.py quick
+```
+
+Each shard keeps the campaign's package and feature selection, runs its targets
+serially and continues past a failing binary. `native_cell_groups_primitives` alone
+runs longer than one job may, so each shard also runs a round-robin share of its
 listed tests by exact name. Shards print and upload per-binary and per-test
-durations for rebalancing. Native CI sets `CARGO_PROFILE_TEST_OPT_LEVEL=1`,
+durations for rebalancing. The shards set `CARGO_PROFILE_TEST_OPT_LEVEL=1`,
 `CARGO_PROFILE_TEST_DEBUG_ASSERTIONS=true` and
 `CARGO_PROFILE_TEST_OVERFLOW_CHECKS=true`. Use these same settings when
-reproducing its bounded native campaign locally.
+reproducing the native campaign locally.
+
+Live fixtures sometimes miss a deadline on a hosted runner. The nightly run repeats
+each failed test once, by itself. A test that passes then does not fail the run,
+but the job summary lists it as passed when rerun; treat it as a defect to fix at
+its owning boundary. More than ten failures point at a regression and are not
+repeated. Pull requests and release qualification repeat nothing.
 
 Dispatch full qualification and the relevant specialist campaigns against the
 release candidate. The native SDK workflow also offers diagnostic modes for
@@ -74,8 +90,9 @@ runs native containers through a real Docker Engine under runc, two gVisor
 configurations and gVisor as Docker's default runtime. Each gVisor scenario
 lists the checks where gVisor is known to differ from runc; any other failure,
 or a listed check that now passes, fails it. Use `gh workflow run native-sdk.yml --ref <ref> -f mode=qualification`
-for the full native and Python qualification. Record the tested SHA and results
-in the [release checklist](templates/release-checklist.md).
+for the full native and Python qualification, or `-f mode=nightly` to run the
+nightly campaign on a branch. Record the tested SHA and results in the
+[release checklist](templates/release-checklist.md).
 
 The packaged Node delivery restart campaign uses the same test-profile settings
 for its repeated cold-start fixture. Its 250 ms handler budget and all 100 fresh

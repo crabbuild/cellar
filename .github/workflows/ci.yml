@@ -6,6 +6,8 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, closed]
   workflow_dispatch:
+  # The SDK workflow runs these checks nightly on main and on release candidates.
+  workflow_call:
 
 permissions:
   contents: read
@@ -16,12 +18,20 @@ concurrency:
   group: cellar-ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
   cancel-in-progress: true
 
+env:
+  # Linking two hundred test binaries with symbols only costs time here.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+# Only the console suite needs another job, so the rest wait for a runner once.
+# Only runs on main save their dependency builds, which every PR can restore;
+# PR caches would crowd main's out of the repository's 10 GB.
 jobs:
-  native:
+  repository:
     if: github.event.action != 'closed'
-    name: Native checks
+    name: Repository checks
     runs-on: ubuntu-22.04
-    timeout-minutes: 25
+    timeout-minutes: 15
     outputs:
       console: ${{ steps.changes.outputs.console }}
     steps:
@@ -46,8 +56,11 @@ jobs:
       - name: Install the pinned Rust toolchain
         run: |
           rust=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
-          rustup toolchain install "$rust" --profile minimal --component clippy --component rustfmt
+          rustup toolchain install "$rust" --profile minimal --component rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: repository
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Check formatting, module layout, and documentation
         run: |
           cargo format --check
@@ -56,14 +69,74 @@ jobs:
       - name: Check native dependencies and test assignments
         run: |
           python3 tools/check_native_dependencies.py
+          python3 tools/test_native_dependencies.py
           python3 tools/test_native_test_shards.py
           python3 tools/native_test_shards.py check
-      - name: Lint the native CLI and host
+
+  clippy:
+    if: github.event.action != 'closed'
+    name: Clippy
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+      - name: Install the pinned Rust toolchain
+        run: |
+          rust=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$rust" --profile minimal --component clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: clippy
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+      - name: Lint the native CLI and host with the features they ship with
+        # Every other check enables all features, including fault injection
+        # that released builds leave out.
         run: cargo clippy --locked -p cellar-main --bin cellar -- -D warnings
-      - name: Test the decision core and native values
-        run: cargo test --locked -p cellar-logic -p cellar-native --lib -- --test-threads=1
+      - name: Lint every target outside the JavaScript engine
+        # The one check that compiles every test and example. Dead code stays a
+        # visible warning during the cell-group cutover.
+        run: |
+          PYO3_PYTHON=$(command -v python) cargo clippy --workspace --exclude cellar-javascript \
+            --exclude cellar-rpc-qualification --all-targets --all-features --locked \
+            -- -D warnings --force-warn dead_code
+
+  tests:
+    if: github.event.action != 'closed'
+    name: Quick tests (${{ matrix.kind }})
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        # The host's unit tests are one long compile. Integration tests build
+        # and run beside it instead of waiting for it.
+        kind: [unit, integration]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+      - name: Install the pinned Rust toolchain
+        run: |
+          rust=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$rust" --profile minimal --component rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: tests
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+      - name: Run every campaign target that SLOW does not list
+        run: python3 tools/native_test_shards.py quick ${{ matrix.kind }}
 
   console:
-    needs: native
-    if: needs.native.outputs.console == 'true'
+    needs: repository
+    if: needs.repository.outputs.console == 'true'
     uses: ./.github/workflows/console.yml

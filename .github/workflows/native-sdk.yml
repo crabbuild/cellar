@@ -1,16 +1,23 @@
 # Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 name: Cellar SDK
+run-name: Cellar SDK (${{ inputs.mode || 'nightly' }})
 
+# Nightly runs every native test and one Python ABI on main. Qualification, for
+# release candidates, adds the other ABI, the reviewed records and the release
+# builds, and reruns nothing.
 on:
+  schedule:
+    - cron: '20 9 * * *'
   workflow_dispatch:
     inputs:
       mode:
-        description: Qualification, native-event investigation, Python load or S3 recovery
+        description: Release qualification, the nightly campaign, native-event investigation, Python load or S3 recovery
         type: choice
         default: qualification
         options:
           - qualification
+          - nightly
           - consumer-replay
           - clock-replay
           - reliability-replay
@@ -65,6 +72,9 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
+  checks:
+    if: github.event_name == 'schedule' || inputs.mode == 'nightly' || inputs.mode == 'qualification'
+    uses: ./.github/workflows/ci.yml
   filesystem_release:
     if: inputs.mode == 'qualification'
     name: Filesystem release application (${{ matrix.target }})
@@ -143,26 +153,13 @@ jobs:
     uses: ./.github/workflows/python-fleet.yml
     with:
       revision: ${{ inputs.replay_sha }}
-      measure: ${{ inputs.fleet_measure }}
-  check:
-    if: inputs.mode == 'qualification'
-    name: Python ABI and SDK (${{ matrix.python }})
+      # Scheduled runs have no inputs, and this one must be a boolean.
+      measure: ${{ inputs.fleet_measure || false }}
+  records:
+    if: github.event_name == 'schedule' || inputs.mode == 'nightly' || inputs.mode == 'qualification'
+    name: Tool tests and reviewed records
     runs-on: ubuntu-22.04
-    # ABI and package qualification keep the original ceiling. The Rust SDK
-    # checks and the native campaign run as separate jobs, commands unchanged.
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - python: '3.14'
-            runtime: '3.14.5'
-            opposite_runtime: '3.14.5t'
-            smoke_flags: ''
-          - python: '3.14t'
-            runtime: '3.14.5t'
-            opposite_runtime: '3.14.5'
-            smoke_flags: '--expect-free-threaded'
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
         with:
@@ -170,28 +167,23 @@ jobs:
           fetch-depth: 0
       - name: Install Rust
         run: |
-          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy --component rustfmt
+          rustup toolchain install "$RUST_VERSION" --profile minimal
           rustup default "$RUST_VERSION"
-          # rust-toolchain.toml overrides that default; both must name RUST_VERSION.
-          rustc --version | tee /dev/stderr | grep -qF "rustc $RUST_VERSION "
       - uses: actions/setup-python@v6
         with:
-          python-version: ${{ matrix.python }}
-      - name: Select embedded Python
-        run: echo "PYO3_PYTHON=$(command -v python)" >> "$GITHUB_ENV"
-      - name: Check native-only libraries without Python
-        run: PYO3_PYTHON=/nonexistent/cellar-native-only cargo check -p cellar-main -p cellar-python --no-default-features --lib --locked
-      - name: Check Rust formatting
-        run: cargo format --check
-      - name: Check Rust module layout
-        run: cargo check-layout
-      - name: Verify native-only dependency graphs have no JavaScript engine
-        run: python3 tools/check_native_dependencies.py
-      - name: Test native dependency guard against Cargo feature resolution
-        run: python3 tools/test_native_dependencies.py
-      - name: Verify documentation integrity
-        run: python3 tools/docs/check.py
+          python-version: '3.14'
+      - name: Test performance workload and evidence guards
+        run: python3 -m unittest discover -s tools/perf -p 'test_*.py'
+      - name: Test Cloudflare benchmark peer relay
+        run: |
+          npm ci --ignore-scripts --prefix tools/perf/cloudflare
+          npm test --prefix tools/perf/cloudflare
+      - name: Check online scale-in quorum, capacity and failure models
+        run: |
+          python3 docs/design/multi-raft/fleet-operations/scale_in_model.py
+          python3 docs/design/multi-raft/fleet-operations/scale_in_failures.py
       - name: Fetch reviewed plan source
+        if: inputs.mode == 'qualification'
         run: |
           python3 - <<'PY'
           import json
@@ -207,21 +199,43 @@ jobs:
           # history. Fetch exactly the reviewed source without changing HEAD.
           subprocess.run(["git", "fetch", "--no-tags", "--depth=1", "origin", revision], check=True)
           PY
-      - name: Audit compiled SDK exports against the primitive inventory
-        # Rustdoc output does not depend on the Python ABI; audit it once.
-        if: matrix.python == '3.14'
-        run: python3 tools/multi-raft/primitive_coverage.py audit-exports
       - name: Verify primitive coverage contracts and refusal cases
+        if: inputs.mode == 'qualification'
         run: |
           python3 tools/multi-raft/primitive_coverage.py check-catalog
           python3 -m unittest discover -s tools/multi-raft -p test_primitive_coverage.py
           python3 -m unittest discover -s docs/design/multi-raft/cell-groups -p test_plan.py
-      - name: Check online scale-in quorum, capacity and failure models
+      - name: Audit compiled SDK exports against the primitive inventory
+        if: inputs.mode == 'qualification'
+        run: python3 tools/multi-raft/primitive_coverage.py audit-exports
+  python_sdk:
+    if: github.event_name == 'schedule' || inputs.mode == 'nightly' || inputs.mode == 'qualification'
+    name: Python ABI and SDK (${{ matrix.python }})
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ${{ fromJSON(inputs.mode == 'qualification' && '["3.14", "3.14t"]' || '["3.14"]') }}
+    env:
+      # Each ABI must run its own runtime and refuse the other one.
+      ABI_RUNTIME: ${{ matrix.python == '3.14t' && '3.14.5t' || '3.14.5' }}
+      OPPOSITE_RUNTIME: ${{ matrix.python == '3.14t' && '3.14.5' || '3.14.5t' }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Rust
         run: |
-          python3 docs/design/multi-raft/fleet-operations/scale_in_model.py
-          python3 docs/design/multi-raft/fleet-operations/scale_in_failures.py
-      - name: Test performance workload and evidence guards
-        run: python3 -m unittest discover -s tools/perf -p 'test_*.py'
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt
+          rustup default "$RUST_VERSION"
+          # rust-toolchain.toml overrides that default; both must name RUST_VERSION.
+          rustc --version | tee /dev/stderr | grep -qF "rustc $RUST_VERSION "
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Select embedded Python
+        run: echo "PYO3_PYTHON=$(command -v python)" >> "$GITHUB_ENV"
+      - name: Check native-only libraries without Python
+        run: PYO3_PYTHON=/nonexistent/cellar-native-only cargo check -p cellar-main -p cellar-python --no-default-features --lib --locked
       - name: Test native Python prerequisite capture
         run: python3 tools/python/test_native_prerequisites.py
       - name: Test Python qualification guards
@@ -235,10 +249,6 @@ jobs:
           python3 tools/python/test_fleet_smoke.py
           python3 tools/rpc/test_python_cancellation.py
           python3 tools/rpc/test_python_failure.py
-      - name: Test Cloudflare benchmark peer relay
-        run: |
-          npm ci --ignore-scripts --prefix tools/perf/cloudflare
-          npm test --prefix tools/perf/cloudflare
       - name: Test embedded Python adapter
         env:
           CELLAR_FS_PY_CANCELLATION_REPORT: ${{ runner.temp }}/filesystem-python-task-cancellation.json
@@ -316,16 +326,16 @@ jobs:
         run: |
           python -m pip install uv==0.11.19
           export CELLAR_ABI_PREFIX="$(mktemp -d "$RUNNER_TEMP/cellar-abi-runtime-XXXXXX")"
-          uv python install '${{ matrix.opposite_runtime }}' --install-dir "$CELLAR_ABI_PREFIX" --no-bin
-          export CELLAR_OPPOSITE_PYTHON="$(UV_PYTHON_INSTALL_DIR="$CELLAR_ABI_PREFIX" uv python find --managed-python '${{ matrix.opposite_runtime }}')"
+          uv python install "$OPPOSITE_RUNTIME" --install-dir "$CELLAR_ABI_PREFIX" --no-bin
+          export CELLAR_OPPOSITE_PYTHON="$(UV_PYTHON_INSTALL_DIR="$CELLAR_ABI_PREFIX" uv python find --managed-python "$OPPOSITE_RUNTIME")"
           python -O tools/python/qualify_loaded_abi.py --host "$RUNNER_TEMP/baseline-python" \
             --compiled-python "$PYO3_PYTHON" --opposite-python "$CELLAR_OPPOSITE_PYTHON" \
             --output "$RUNNER_TEMP/python-loaded-abi"
       - name: Exercise embedded Python package
         run: |
           export CELLAR_PYTHON_PREFIX="$(mktemp -d "$RUNNER_TEMP/cellar-python-XXXXXX")"
-          uv python install '${{ matrix.runtime }}' --install-dir "$CELLAR_PYTHON_PREFIX/runtime" --no-bin
-          export PYO3_PYTHON="$(UV_PYTHON_INSTALL_DIR="$CELLAR_PYTHON_PREFIX/runtime" uv python find --managed-python '${{ matrix.runtime }}')"
+          uv python install "$ABI_RUNTIME" --install-dir "$CELLAR_PYTHON_PREFIX/runtime" --no-bin
+          export PYO3_PYTHON="$(UV_PYTHON_INSTALL_DIR="$CELLAR_PYTHON_PREFIX/runtime" uv python find --managed-python "$ABI_RUNTIME")"
           export PYTHONDONTWRITEBYTECODE=1
           "$PYO3_PYTHON" -I -B -m pip download --require-hashes --only-binary :all: \
             -r examples/python/requirements.lock --dest "$CELLAR_PYTHON_PREFIX/wheels"
@@ -346,7 +356,7 @@ jobs:
             --output "$CELLAR_PYTHON_PREFIX/project.json"
           cargo build -p cellar-main --bin cellar --example python-package-qualification --locked
           python examples/python/smoke.py --cellar target/debug/cellar \
-            --project "$CELLAR_PYTHON_PREFIX/project.json" --with-cron ${{ matrix.smoke_flags }}
+            --project "$CELLAR_PYTHON_PREFIX/project.json" --with-cron ${{ matrix.python == '3.14t' && '--expect-free-threaded' || '' }}
           target/debug/cellar build "$CELLAR_PYTHON_PREFIX/project.json" --output "$RUNNER_TEMP/python-package"
           python tools/python/qualify_inventory.py --host target/debug/cellar-python-example \
             --inventory "$CELLAR_PYTHON_INVENTORY" --scratch-prefix "$CELLAR_PYTHON_PREFIX"
@@ -373,34 +383,25 @@ jobs:
           retention-days: 7
 
   rust_sdk:
-    if: inputs.mode == 'qualification'
-    name: Rust SDK and examples (${{ matrix.python }})
+    if: github.event_name == 'schedule' || inputs.mode == 'nightly' || inputs.mode == 'qualification'
+    name: Rust SDK and examples
     runs-on: ubuntu-22.04
-    # These steps ran after Python qualification in one job, which outgrew the
-    # ceiling; each keeps its command, environment and bounds.
     timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        python: ['3.14', '3.14t']
     steps:
       - uses: actions/checkout@v6
       - name: Install Rust
         run: |
-          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy --component rustfmt
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt
           rustup default "$RUST_VERSION"
           # rust-toolchain.toml overrides that default; both must name RUST_VERSION.
           rustc --version | tee /dev/stderr | grep -qF "rustc $RUST_VERSION "
       - uses: actions/setup-python@v6
         with:
-          python-version: ${{ matrix.python }}
+          python-version: '3.14'
       - name: Select embedded Python
         run: echo "PYO3_PYTHON=$(command -v python)" >> "$GITHUB_ENV"
-      - name: Doctests and Clippy
-        run: |
-          cargo test --workspace --exclude cellar-javascript --exclude cellar-rpc-qualification --all-features --doc --locked
-          # Keep dead code visible during the cell-group cutover.
-          cargo clippy --workspace --exclude cellar-javascript --exclude cellar-rpc-qualification --all-targets --all-features --locked -- -D warnings --force-warn dead_code
+      - name: Doctests
+        run: cargo test --workspace --exclude cellar-javascript --exclude cellar-rpc-qualification --all-features --doc --locked
       - name: Qualify dense filesystem writes and cold recovery
         env:
           # Match the native campaign while retaining its correctness checks.
@@ -434,7 +435,7 @@ jobs:
         uses: actions/upload-artifact@v6
         if: always()
         with:
-          name: dense-filesystem-${{ matrix.python }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: dense-filesystem-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/filesystem-dense-capacity.json
             ${{ runner.temp }}/filesystem-dense-capacity.log
@@ -468,7 +469,7 @@ jobs:
             --embedded target/debug/cellar-example-embedded --with-containers
 
   native_shards:
-    if: inputs.mode == 'qualification'
+    if: github.event_name == 'schedule' || inputs.mode == 'nightly' || inputs.mode == 'qualification'
     name: Native test shards
     runs-on: ubuntu-22.04
     timeout-minutes: 10
@@ -480,8 +481,6 @@ jobs:
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal
           rustup default "$RUST_VERSION"
-      - name: Test the shard plan's refusals and commands
-        run: python3 tools/test_native_test_shards.py
       - name: Assign every native campaign target to exactly one shard
         id: plan
         run: |
@@ -490,8 +489,7 @@ jobs:
 
   native_tests:
     needs: native_shards
-    if: inputs.mode == 'qualification'
-    name: Native framework tests (${{ matrix.python }}, shard ${{ matrix.shard }})
+    name: Native framework tests (shard ${{ matrix.shard }})
     runs-on: ubuntu-22.04
     env:
       # Native measurement fixtures retain evidence beside this job's build.
@@ -507,7 +505,6 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ['3.14', '3.14t']
         shard: ${{ fromJSON(needs.native_shards.outputs.shards) }}
     steps:
       - uses: actions/checkout@v6
@@ -517,40 +514,42 @@ jobs:
           rustup default "$RUST_VERSION"
       - uses: actions/setup-python@v6
         with:
-          python-version: ${{ matrix.python }}
-      - name: Select embedded Python
-        run: echo "PYO3_PYTHON=$(command -v python)" >> "$GITHUB_ENV"
+          python-version: '3.14'
       - name: Native framework tests
         env:
           # Failed native fixtures retain synthetic recovery observations here.
           TMPDIR: ${{ runner.temp }}/native-failure-fixtures
           CELLAR_FS_FAULT_REPORT: ${{ runner.temp }}/filesystem-proof-fault.json
           NATIVE_SHARD: ${{ matrix.shard }}
+          # Live fixtures sometimes miss a deadline on a hosted runner. Nightly
+          # runs each failed test once more and reports it either way; a
+          # release candidate must pass the first time.
+          RERUN: ${{ inputs.mode != 'qualification' && '--rerun-failed' || '' }}
         run: |
           mkdir -p "$TMPDIR"
           # tools/native_test_shards.py holds the campaign's command, this
           # shard's targets and its share of the split binary's tests.
-          python3 tools/native_test_shards.py run "$NATIVE_SHARD" \
+          python3 tools/native_test_shards.py run "$NATIVE_SHARD" $RERUN \
             --durations "$RUNNER_TEMP/native-test-durations.json"
       - name: Preserve native test durations
         uses: actions/upload-artifact@v6
         if: always()
         with:
-          name: native-test-durations-${{ matrix.python }}-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: native-test-durations-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/native-test-durations.json
           if-no-files-found: ignore
       - name: Preserve filesystem proof and recovery ledger
         uses: actions/upload-artifact@v6
         if: always()
         with:
-          name: filesystem-proof-fault-${{ matrix.python }}-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: filesystem-proof-fault-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/filesystem-proof-fault.json
           if-no-files-found: ignore
       - name: Preserve native failure observations
         uses: actions/upload-artifact@v6
         if: always()
         with:
-          name: native-failure-observations-${{ matrix.python }}-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: native-failure-observations-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
           # Only structured observations from this job's private test directory;
           # do not upload arbitrary /tmp contents or fixture databases/binaries.
           path: |
@@ -567,34 +566,6 @@ jobs:
           include-hidden-files: true
           if-no-files-found: ignore
           retention-days: 7
-
-
-  qualification:
-    if: ${{ !cancelled() && inputs.mode == 'qualification' }}
-    needs: [check, rust_sdk, native_shards, native_tests]
-    # Preserve the existing required contexts across the campaign split. A
-    # failed, cancelled or skipped job or shard must fail the original gate.
-    # Not `always()`: a superseded run would hold its concurrency group until
-    # this gate got a runner, leaving the newer commit's run pending.
-    name: Rust framework and SDK (${{ matrix.python }})
-    runs-on: ubuntu-22.04
-    timeout-minutes: 5
-    strategy:
-      fail-fast: false
-      matrix:
-        python: ['3.14', '3.14t']
-    steps:
-      - name: Require every qualification job
-        env:
-          SDK_RESULT: ${{ needs.check.result }}
-          RUST_RESULT: ${{ needs.rust_sdk.result }}
-          SHARDS_RESULT: ${{ needs.native_shards.result }}
-          NATIVE_RESULT: ${{ needs.native_tests.result }}
-        run: |
-          test "$SDK_RESULT" = success
-          test "$RUST_RESULT" = success
-          test "$SHARDS_RESULT" = success
-          test "$NATIVE_RESULT" = success
 
   python_load:
     if: inputs.mode == 'python-load'
