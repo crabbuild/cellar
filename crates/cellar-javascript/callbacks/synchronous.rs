@@ -9,7 +9,7 @@ use cellar_guest::{failure, operations};
 use futures_util::FutureExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::sync::{atomic::Ordering, mpsc, Arc};
+use std::sync::{atomic::Ordering, Arc};
 use tokio::sync::{mpsc as channel, OwnedSemaphorePermit};
 
 struct Call {
@@ -18,7 +18,7 @@ struct Call {
     payload: String,
     callback_scope: Option<u64>,
     blocking: bool,
-    synchronous: Option<mpsc::SyncSender<Reply>>,
+    synchronous: Option<channel::Sender<Reply>>,
     _bytes: OwnedSemaphorePermit,
 }
 

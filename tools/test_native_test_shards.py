@@ -1,6 +1,6 @@
 # Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-"""Exercise the native shard plan's refusals, test shares and commands."""
+"""Exercise the native shard plan's refusals, test shares, commands and reruns."""
 import contextlib
 import io
 import os
@@ -55,6 +55,15 @@ class Plan(unittest.TestCase):
             with self.subTest(name), self.assertRaisesRegex(shards.ShardError, message):
                 plan(*assigned, **kwargs)
 
+    def test_quick_runs_every_campaign_target_that_is_not_listed_as_slow(self):
+        slow = "--test=slow --test=pair"
+        self.assertEqual(shards.quick(METADATA, slow), ["--lib", "--bin=tool", "--test=fast"])
+        self.assertEqual(shards.quick(METADATA, slow, "unit"), ["--lib", "--bin=tool"])
+        self.assertEqual(shards.quick(METADATA, slow, "integration"), ["--test=fast"])
+        for slow in ("--test=missing", "--bin=untested", "--test=python"):
+            with self.subTest(slow), self.assertRaisesRegex(shards.ShardError, f"no campaign target: {slow}"):
+                shards.quick(METADATA, slow)
+
     def test_shares_cover_each_listed_test_once(self):
         names = ["e", "a", "d", "b", "c"]
         self.assertEqual(shards.shares(names, 3), [["a", "d"], ["b", "e"], ["c"]])
@@ -80,8 +89,9 @@ class Run(unittest.TestCase):
             cli.touch()
             failed = shards.run(1, {"target_directory": str(target)}, Path(scratch) / "durations.json")
         self.assertFalse(failed)
-        self.assertEqual(commands[1][1]["CELLAR_RAFT_OPERATOR_CLI"], str(cli))
-        self.assertTrue(all(env is None for _, env in commands[:1] + commands[2:]))
+        [(argv, env)] = [(argv, env) for argv, env in commands if env]
+        self.assertEqual(argv, shards.command(shards.CAMPAIGN, ["--test=native_raft_daemon"]))
+        self.assertEqual(env["CELLAR_RAFT_OPERATOR_CLI"], str(cli))
 
     def run_shard(self, number, listing):
         commands = []
@@ -91,7 +101,7 @@ class Run(unittest.TestCase):
             return 0, listing if capture else None
 
         with tempfile.TemporaryDirectory() as scratch, mock.patch.object(shards, "SHARDS", VALID), \
-                mock.patch.object(shards, "SPLIT", ("slow",)), \
+                mock.patch.object(shards, "SPLIT", ("slow",)), mock.patch.object(shards, "PERF_SHARD", 1), \
                 mock.patch.object(shards, "SHARED", frozenset({"--test=pair"})), \
                 mock.patch.object(shards, "execute", execute), contextlib.redirect_stdout(io.StringIO()):
             failed = shards.run(number, METADATA, Path(scratch) / "durations.json")
@@ -103,21 +113,106 @@ class Run(unittest.TestCase):
         listing = [*campaign, "--test=slow", "--locked", "--", "--list", "--format", "terse"]
         self.assertEqual(self.run_shard(1, "c: test\nb: test\na: test\n"), [
             [*campaign, "--lib", "--bin=tool", "--test=fast", "--test=slow", "--locked", "--no-run"],
-            [*campaign, "--lib", "--bin=tool", "--test=fast", *serial],
-            shards.PERF,
             listing,
+            [*campaign, "--lib", "--bin=tool", "--test=fast", *serial],
+            [*shards.PERF, *shards.PERF_TARGETS, *serial],
             [*campaign, "--test=slow", *serial, "--exact", "a", "c"]])
         # An empty share must not run the binary without filters.
         self.assertEqual(self.run_shard(2, "a: test\n"), [
             [*campaign, "--test=pair", "--test=slow", "--locked", "--no-run"],
-            [*campaign, "--test=pair", *serial],
-            listing])
+            listing,
+            [*campaign, "--test=pair", *serial]])
 
     def test_campaign_command_is_the_unsharded_one_without_fail_fast(self):
         self.assertEqual(shards.CAMPAIGN + ["--lib", "--tests"] + shards.SERIAL, [
             "cargo", "test", "--workspace", "--exclude", "cellar-python", "--exclude", "cellar-javascript",
             "--exclude", "cellar-rpc-qualification", "--all-features", "--lib", "--tests", "--locked",
             "--no-fail-fast", "--", "--test-threads=1"])
+
+
+FAILURE = """
+test a::one ... FAILED
+test two ... ok
+test three ... FAILED
+
+failures:
+
+---- a::one stdout ----
+failures:
+    printed::by_a_child_test_process
+
+test result: FAILED. 0 passed; 1 failed
+
+failures:
+    a::one
+    three
+
+test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+
+error: test failed, to rerun pass `-p app --test fast`
+     Running tests/harness.rs (target/debug/deps/harness-0123456789abcdef)
+Error: fixture refused to start
+error: test failed, to rerun pass `-p app --test harness`
+
+Caused by:
+  process didn't exit successfully: `harness-0123456789abcdef --test-threads=1` (exit status: 1)
+error: 2 targets failed:
+    `-p app --test fast`
+    `-p app --test harness`
+"""
+
+
+class Failures(unittest.TestCase):
+    def settle(self, output, *reruns, rerun=True, ran=True):
+        """Fail one command, give each rerun an exit code; return its commands, summary rows and verdict."""
+        commands, codes = [], list(reruns)
+
+        def execute(argv, timings=None, capture=False, env=None):
+            commands.append(argv)
+            self.assertEqual(env, {"KEPT": "1"})
+            if len(commands) == 1:
+                return 101, output
+            if ran and "--exact" in argv:
+                timings.observe(f"test {argv[-1]} ... ", 0)
+                timings.close(1)
+            return codes.pop(0), ""
+
+        with tempfile.TemporaryDirectory() as scratch, mock.patch.object(shards, "execute", execute), \
+                mock.patch.dict(os.environ, GITHUB_STEP_SUMMARY=str(Path(scratch) / "summary.md")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            _, failed = shards.test([(["base"], ["--lib"], (), {"KEPT": "1"})], rerun)
+            rows = (Path(scratch) / "summary.md").read_text().splitlines()[2:]
+        self.assertFalse(codes, "every expected rerun ran")
+        return commands[1:], [row.strip("| ").split(" | ") for row in rows], failed
+
+    def test_names_each_failed_target_and_the_tests_it_listed(self):
+        self.assertEqual(shards.failures(FAILURE), [("--test=fast", ["a::one", "three"]), ("--test=harness", [])])
+        self.assertEqual(shards.failures("error: test failed, to rerun pass `-p app --lib`\n"), [("--lib", [])])
+
+    def test_reruns_each_failed_test_by_itself_and_reports_every_one(self):
+        serial = shards.SERIAL
+        commands, rows, failed = self.settle(FAILURE, 0, 0, 0)
+        self.assertEqual(commands, [["base", "--test=fast", *serial, "--exact", "a::one"],
+                                    ["base", "--test=fast", *serial, "--exact", "three"],
+                                    ["base", "--test=harness", *serial]])
+        self.assertEqual(rows, [["`--test=fast`", "`a::one`", shards.PASSED], ["`--test=fast`", "`three`", shards.PASSED],
+                                ["`--test=harness`", "`(whole target)`", shards.PASSED]])
+        self.assertFalse(failed)
+
+    def test_a_failure_stands_unless_its_test_ran_again_and_passed(self):
+        again, passed, once = shards.FAILED_AGAIN, shards.PASSED, shards.FAILED
+        many = "failures:\n" + "".join(f"    t{n}\n" for n in range(shards.RERUN_LIMIT + 1)) \
+            + "\ntest result: FAILED\nerror: test failed, to rerun pass `--lib`\n"
+        for name, output, reruns, options, outcomes in (
+                ("failed twice", FAILURE, (0, 101, 0), {}, [passed, again, passed]),
+                ("rerun matched no test", FAILURE, (0, 0, 0), {"ran": False}, [again, again, passed]),
+                ("strict campaign", FAILURE, (), {"rerun": False}, [once] * 3),
+                ("build failure", "error: could not compile `app`\n", (), {}, [once]),
+                ("too many to be chance", many, (), {}, [once] * (shards.RERUN_LIMIT + 1))):
+            with self.subTest(name):
+                _, rows, failed = self.settle(output, *reruns, **options)
+                self.assertEqual([row[2] for row in rows], outcomes)
+                self.assertTrue(failed)
 
 
 class Durations(unittest.TestCase):

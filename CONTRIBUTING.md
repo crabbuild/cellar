@@ -46,11 +46,13 @@ runs:
 cargo format --check
 cargo check-layout
 cargo clippy --locked -p cellar-main --bin cellar -- -D warnings
-cargo test --locked -p cellar-logic -p cellar-native --lib
 python3 tools/check_native_dependencies.py
 python3 tools/native_test_shards.py check
 python3 tools/docs/check.py
 ```
+
+CI also lints every target, and runs the quick tests that
+`python3 tools/native_test_shards.py quick` runs.
 
 [Testing and qualification](docs/19-testing-qualification.md) maps each kind of change
 to its tests, including the fleet, container and fault campaigns.

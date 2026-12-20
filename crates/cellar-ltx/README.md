@@ -83,6 +83,7 @@ old files may go.
 | --- | --- | --- |
 | `Db::open`, then `sync` | You want one call for capture and checkpoints | Capture continues from the saved position |
 | `Db::open`, then `capture` and `checkpoint_if_due` | You schedule checkpoints yourself | The same |
+| `Db::open_replicated_with_host` | You prove every write elsewhere before you acknowledge it. Capture then skips the sync of each file | Recover from the replica. Reuse the local copy only after a final `sync_replication_cursor` |
 | `Db::open_disposable_with_host` | The database is a scratch copy of an image that is safe elsewhere | Discard the copy and its files |
 
 ## Rules for contributors
@@ -92,7 +93,8 @@ Break one of these and a cell can lose data:
 - **Open `Db` first.** After a crash, a connection that writes before `Db::open` can
   make capture skip commits.
 - **Capture is not proof.** Never acknowledge a write because an LTX file exists.
-  Disposable capture skips local syncs, so its bytes need a separate proof.
+  Replicated and disposable capture skip local syncs, so their bytes need a separate
+  proof.
 - **Verify before use.** Check an image's digest, checksums and geometry before you
   read it. Reopening a file by name proves nothing about its content.
 - **Never change a published image.** Build a new one beside it.

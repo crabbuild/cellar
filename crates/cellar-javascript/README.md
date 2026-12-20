@@ -156,6 +156,10 @@ list the defaults.
 Startup fails when `max_bridge_bytes` cannot hold one value of `max_value_bytes`
 and its copies.
 
+An idle V8 engine sleeps until an event wakes it, and waiting uses no budget. When
+writes to one cell overlap, V8 receives their replies in groups. That can hold a reply
+for up to two milliseconds.
+
 ## Deploy
 
 | Step | Embedded V8 | Node.js |

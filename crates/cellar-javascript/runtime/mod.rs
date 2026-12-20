@@ -118,7 +118,7 @@ pub(crate) enum Event {
         blocking: bool,
         // Embedded synchronous calls have a private reply slot. Node routes
         // its replies through the existing authenticated transport.
-        synchronous: Option<mpsc::SyncSender<Reply>>,
+        synchronous: Option<channel::Sender<Reply>>,
         body: Option<Vec<u8>>,
         signal: Option<cellar::sdk::web::AbortSignal>,
         budget: Option<cellar::sdk::rpc::CallBudget>,
@@ -134,6 +134,8 @@ pub(crate) enum Event {
 
 /// Encoded SDK outcome returned to one operation within one invocation.
 pub(crate) struct Reply {
+    #[cfg(feature = "embed")]
+    pub wrote: bool,
     pub invocation: u64,
     pub id: u64,
     pub payload: String,
@@ -164,6 +166,8 @@ pub(crate) struct Runtime {
     starts: mpsc::SyncSender<Start>,
     replies: mpsc::SyncSender<Reply>,
     completion_bytes: usize,
+    #[cfg(feature = "embed")]
+    signals: Option<engine::Signals>,
 }
 
 impl Runtime {
@@ -222,7 +226,25 @@ impl Runtime {
         }
         self.starts
             .try_send(start)
-            .map_err(|_| anyhow::anyhow!("JavaScript admission exhausted"))
+            .map_err(|_| anyhow::anyhow!("JavaScript admission exhausted"))?;
+        self.schedule();
+        Ok(())
+    }
+
+    fn schedule(&self) {
+        #[cfg(feature = "embed")]
+        if let Some(signals) = &self.signals {
+            signals.schedule();
+        }
+    }
+
+    pub(crate) fn revoke(&self, life: &Life) {
+        if life.swap(false, Ordering::AcqRel) {
+            #[cfg(feature = "embed")]
+            if let Some(signals) = &self.signals {
+                signals.revoke();
+            }
+        }
     }
 
     #[cfg(test)]
@@ -235,9 +257,9 @@ impl Runtime {
         invocation: u64,
         id: u64,
         payload: String,
-        synchronous: Option<mpsc::SyncSender<Reply>>,
+        synchronous: Option<channel::Sender<Reply>>,
     ) -> Result<()> {
-        self.respond_parts(invocation, id, (payload, None), synchronous)
+        self.respond_parts(invocation, id, (payload, None), synchronous, false)
     }
 
     #[cfg(test)]
@@ -247,7 +269,7 @@ impl Runtime {
         id: u64,
         parts: (String, Option<Vec<u8>>),
     ) -> Result<()> {
-        self.respond_parts(invocation, id, parts, None)
+        self.respond_parts(invocation, id, parts, None, false)
     }
 
     pub fn respond_parts(
@@ -255,24 +277,39 @@ impl Runtime {
         invocation: u64,
         id: u64,
         (payload, body): (String, Option<Vec<u8>>),
-        synchronous: Option<mpsc::SyncSender<Reply>>,
+        synchronous: Option<channel::Sender<Reply>>,
+        wrote: bool,
     ) -> Result<()> {
+        #[cfg(not(feature = "embed"))]
+        let _ = wrote;
         ensure!(
             synchronous.is_none() || body.is_none(),
             "synchronous replies cannot carry attachments"
         );
         let bytes = self.reserve(value_size(&payload, body.as_deref())?)?;
-        synchronous
-            .as_ref()
-            .unwrap_or(&self.replies)
-            .try_send(Reply {
+        self.deliver(
+            Reply {
+                #[cfg(feature = "embed")]
+                wrote,
                 invocation,
                 id,
                 payload,
                 body,
                 _bytes: bytes,
-            })
-            .map_err(|_| anyhow::anyhow!("JavaScript reply capacity exhausted"))
+            },
+            synchronous,
+        )
+    }
+
+    fn deliver(&self, reply: Reply, synchronous: Option<channel::Sender<Reply>>) -> Result<()> {
+        let exhausted = || anyhow::anyhow!("JavaScript reply capacity exhausted");
+        if let Some(sender) = synchronous {
+            sender.try_send(reply).map_err(|_| exhausted())?;
+        } else {
+            self.replies.try_send(reply).map_err(|_| exhausted())?;
+            self.schedule();
+        }
+        Ok(())
     }
 
     fn record_stop(&self, reason: StopReason) {
@@ -286,6 +323,10 @@ impl Runtime {
         self.closed.store(true, Ordering::Release);
         self.permits.close();
         self.stopped.send_replace(true);
+        #[cfg(feature = "embed")]
+        if let Some(signals) = &self.signals {
+            signals.stop();
+        }
     }
 
     #[cfg(feature = "embed")]
@@ -525,6 +566,8 @@ fn run_with<T>(
         starts,
         replies,
         completion_bytes,
+        #[cfg(feature = "embed")]
+        signals: matches!(backend, EngineBackend::Embedded).then(Default::default),
     });
     let (ready, startup) = mpsc::sync_channel(1);
     let worker_runtime = runtime.clone();

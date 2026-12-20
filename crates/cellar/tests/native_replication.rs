@@ -140,7 +140,7 @@ async fn idle_replica_maintains_aged_wal_and_releases_its_database_on_close() ->
     Ok(())
 }
 
-async fn write(replica: &Replication, value: i64) -> Result<()> {
+async fn write(replica: &Replication, value: i64) -> Result<std::path::PathBuf> {
     let active = replica
         .ltx()
         .activate(ActivationOptions {
@@ -152,7 +152,7 @@ async fn write(replica: &Replication, value: i64) -> Result<()> {
             prior: None,
         })
         .await?;
-    let connection = rusqlite::Connection::open(active.path)?;
+    let connection = rusqlite::Connection::open(&active.path)?;
     connection.execute_batch("CREATE TABLE accounts(value INTEGER, payload BLOB)")?;
     connection.execute(
         "INSERT INTO accounts VALUES (?1, zeroblob(262144))",
@@ -168,6 +168,111 @@ async fn write(replica: &Replication, value: i64) -> Result<()> {
         ),
         "a real bucket upload must prove the committed SQLite state"
     );
+    Ok(active.path)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn surviving_tip_does_not_hide_a_damaged_unpublished_cut() -> Result<()> {
+    let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
+    let directory = tempfile::tempdir()?;
+    let storage = ReplicaStorage::new(
+        Arc::new(object_store::memory::InMemory::new()),
+        Default::default(),
+    )?;
+    let replica = start(&domain, directory.path(), storage).await?;
+    domain
+        .run(async {
+            let path = write(&replica, 7).await?;
+            replica.ltx().close_in_place(CELL, 1).await?;
+            // Leave two unshipped cuts above the bucket watermark. Substitute a
+            // complete but wrongly numbered cut, so validating only CRCs fails.
+            let mut db =
+                cellar_ltx::Db::open_replicated_with_host(&path, Default::default(), None)?;
+            let writer = rusqlite::Connection::open(&path)?;
+            writer.execute("UPDATE accounts SET value=8", [])?;
+            db.capture()?;
+            let first = db.pos()?.txid;
+            writer.execute("UPDATE accounts SET value=9", [])?;
+            db.capture()?;
+            let last = db.pos()?.txid;
+            assert!(last > first);
+            drop(writer);
+            std::fs::copy(db.ltx_path(0, last, last), db.ltx_path(0, first, first))?;
+            db.close()?;
+            let result = replica
+                .ltx()
+                .activate(ActivationOptions {
+                    cell: CELL,
+                    epoch: 1,
+                    fresh: true,
+                    took_over: false,
+                    resume_local: false,
+                    prior: None,
+                })
+                .await;
+            let error = result.err().context("unverified staging was admitted")?;
+            ensure!(error.to_string().contains("replay position"), "{error:#}");
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+    domain.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_staging_cannot_rewind_the_writer_and_durable_state_survives_takeover() -> Result<()> {
+    let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
+    let directory = tempfile::tempdir()?;
+    let storage = ReplicaStorage::new(
+        Arc::new(object_store::memory::InMemory::new()),
+        Default::default(),
+    )?;
+    let replica = start(&domain, directory.path(), storage).await?;
+    domain
+        .run(async {
+            let path = write(&replica, 41).await?;
+            replica.ltx().close_in_place(CELL, 1).await?;
+            // Model a lost staging directory while the SQLite image remains.
+            std::fs::remove_dir_all(cellar_ltx::Db::meta_path_for_path(&path))?;
+            let activation = |epoch| ActivationOptions {
+                cell: CELL,
+                epoch,
+                fresh: epoch == 1,
+                took_over: epoch == 2,
+                resume_local: false,
+                prior: None,
+            };
+            let result = replica.ltx().activate(activation(1)).await;
+            let error = result
+                .err()
+                .context("a missing cursor rewound the writer")?;
+            ensure!(
+                error.to_string().contains("behind durable prefix"),
+                "{error:#}"
+            );
+            let restored = replica.ltx().activate(activation(2)).await?;
+            let connection = rusqlite::Connection::open(restored.path)?;
+            assert_eq!(
+                connection
+                    .query_row("SELECT value FROM accounts", [], |row| row.get::<_, i64>(0))?,
+                41
+            );
+            connection.execute("UPDATE accounts SET value=value+1", [])?;
+            drop(connection);
+            replica.ltx().close_for_reload(CELL, 2).await?;
+            let snapshot = replica
+                .restore_snapshot(CELL)
+                .await?
+                .context("missing successor")?;
+            let reader = rusqlite::Connection::open(snapshot.path())?;
+            assert_eq!(
+                reader.query_row("SELECT value FROM accounts", [], |row| row.get::<_, i64>(0))?,
+                42
+            );
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+    domain.shutdown().await;
     Ok(())
 }
 

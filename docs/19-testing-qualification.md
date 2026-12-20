@@ -27,16 +27,28 @@ cargo check-layout
 python3 tools/docs/test_docs.py
 python3 tools/docs/check.py
 python3 tools/check_native_dependencies.py
-python3 tools/test_native_test_shards.py
 python3 tools/native_test_shards.py check
 cargo clippy --locked -p cellar-main --bin cellar -- -D warnings
-cargo test --locked -p cellar-logic -p cellar-native --lib -- --test-threads=1
+cargo clippy --workspace --exclude cellar-javascript --exclude cellar-rpc-qualification \
+  --all-targets --all-features --locked -- -D warnings --force-warn dead_code
+python3 tools/native_test_shards.py quick
 ```
 
-A change to `packages/console` also builds, lints and tests the console.
+- `quick` runs the unit tests and the faster integration tests. Add `unit` or
+  `integration` to run one half.
+- The commands that cover the workspace need Python 3.14. Set `PYO3_PYTHON` to its path.
+- A change to `packages/console` also builds, lints and tests the console.
 
-**This is not the whole suite.** You run the tests that your change affects, and list them
-in the pull request.
+**This is not the whole suite.** Run the tests that your change affects, and list them in
+the pull request. The rest runs later:
+
+| When | It adds |
+| --- | --- |
+| Every night, on `main` | Every native test, doctests, the Axum feature modes, the Rust examples, the Python adapter, and the tests of the tools |
+| On request, for a release | Free-threaded Python, the reviewed release records, and release builds on three platforms |
+
+The nightly run tries a failed test a second time, and lists it if it then passes. Treat
+such a test as a bug.
 
 ## Find the tests for your change
 
@@ -106,7 +118,7 @@ runtimes and holds a short lease, so a busy machine can make it lose the lease.
   [clippy.toml](../clippy.toml) rejects the direct calls.
 - **Assign a new test target to a shard** in
   [native_test_shards.py](../tools/native_test_shards.py). CI fails until each target runs
-  in exactly one.
+  in exactly one. List the target in `SLOW` there if it takes over ten seconds in CI.
 - **Never weaken a check** or extend a deadline to make a test pass.
 - Leave `cellar_internal_tests` off. It needs a harness outside this repository.
 
@@ -120,7 +132,7 @@ gh workflow run native-sdk.yml --ref my-branch -f mode=qualification
 
 | Workflow | What it runs |
 | --- | --- |
-| `native-sdk.yml` | The full native suite, Clippy on every target, doctests, the Python versions and the examples |
+| `native-sdk.yml` | The nightly campaign and the release checks. Pass `-f mode=nightly` for the nightly part alone |
 | `javascript-sdk.yml` | JavaScript and Node.js handlers, agents and recovery |
 | `typed-rpc.yml` | Every pair of languages, with failures of peers and guest runtimes |
 | `python-examples.yml`, `python-fleet.yml` | Packaged Python applications, and Python fleets that recover from S3 storage |

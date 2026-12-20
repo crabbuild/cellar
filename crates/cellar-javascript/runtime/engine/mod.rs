@@ -6,6 +6,8 @@ use super::*;
 mod codec;
 mod completion;
 mod progress;
+mod wake;
+mod writes;
 use anyhow::Context as _;
 use progress::{Observation, Phase, Progress};
 use std::{
@@ -15,6 +17,7 @@ use std::{
     sync::{Mutex, Once},
     time::Instant,
 };
+pub(super) use wake::Signals;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Interruption {
@@ -26,6 +29,8 @@ enum Interruption {
 #[derive(Default)]
 struct WatchState {
     deadline: Option<Instant>,
+    sleeping_until: Option<Instant>,
+    done: bool,
     // The first observed cause survives deadline clearing and host teardown.
     interruption: Option<Interruption>,
     progress: Option<Progress>,
@@ -33,9 +38,15 @@ struct WatchState {
 }
 
 impl WatchState {
-    fn arm(&mut self, budget: Duration, phase: Phase) {
+    fn arm(&mut self, budget: Duration, phase: Phase, signals: &Signals) {
         let now = Instant::now();
-        self.deadline = Some(now + budget);
+        let end = now + budget;
+        self.deadline = Some(end);
+        // A stale earlier alarm is safe. The watchdog rechecks the current
+        // deadline under this lock before it can interrupt a later turn.
+        if self.sleeping_until.is_none_or(|alarm| end < alarm) {
+            signals.watchdog.notify();
+        }
         self.progress = Some(Progress::new(phase, now, progress::thread_cpu()));
     }
 
@@ -104,6 +115,8 @@ struct InvocationState {
     response: bool,
     response_pending: bool,
     mutation: bool,
+    storage_pending: bool,
+    wrote: bool,
 }
 
 struct Operation {
@@ -466,7 +479,7 @@ fn dispatch_operation(
         return refuse(scope, "RuntimeFailed");
     };
     let (synchronous_sender, synchronous_reply) = if synchronous {
-        let (sender, receiver) = mpsc::sync_channel(1);
+        let (sender, receiver) = channel::channel(1);
         (Some(sender), Some(receiver))
     } else {
         (None, None)
@@ -493,6 +506,7 @@ fn dispatch_operation(
     {
         return refuse(scope, "ContextExpired");
     }
+    let storage = matches!(name.as_str(), "storage.sql" | "storage.apply");
     if active
         .start
         .sender
@@ -521,13 +535,19 @@ fn dispatch_operation(
     }
     active.pending += 1;
     active.mutation |= mutation;
-    if let Some(receive) = synchronous_reply {
+    active.storage_pending |= storage && !synchronous;
+    if let Some(mut receive) = synchronous_reply {
         let life = active.start.active.clone();
         let owner = active.start.owner.clone();
         // Release isolate state before blocking; no runtime thread touches cell
         // storage. The host future still owns all SDK authority and effects.
         drop(state);
         let until = Instant::now() + runtime.options.turn_timeout;
+        // Register for both delivery and sender drop. Revocation and shutdown
+        // signal the same waiter even if the host still holds its reply slot.
+        let signal = &runtime.signals.as_ref().unwrap().synchronous;
+        let waker = std::task::Waker::from(signal.clone());
+        let mut context = std::task::Context::from_waker(&waker);
         let reply = loop {
             if runtime.closed.load(Ordering::Acquire)
                 || !life.load(Ordering::Acquire)
@@ -537,10 +557,10 @@ fn dispatch_operation(
                 life.store(false, Ordering::Release);
                 return unknown(scope, rv);
             }
-            match receive.recv_timeout(Duration::from_millis(1)) {
-                Ok(reply) => break reply,
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
+            match receive.poll_recv(&mut context) {
+                std::task::Poll::Ready(Some(reply)) => break reply,
+                std::task::Poll::Pending => signal.wait(Some(until)),
+                std::task::Poll::Ready(None) => {
                     life.store(false, Ordering::Release);
                     return unknown(scope, rv);
                 }
@@ -650,13 +670,21 @@ pub(super) fn run(
     // The watchdog holds this mutex only while observing/terminating the isolate;
     // clearing it synchronizes against termination of a subsequent idle turn.
     let watch = Arc::new(Mutex::new(WatchState::default()));
-    let (end, watchdog_end) = mpsc::channel::<()>();
+    let signals = runtime.signals.as_ref().unwrap();
     let watch_state = watch.clone();
     let watchdog_runtime = runtime.clone();
     let watchdog = std::thread::spawn(move || {
-        while watchdog_end.recv_timeout(Duration::from_millis(2)).is_err() {
+        let signal = &watchdog_runtime.signals.as_ref().unwrap().watchdog;
+        let mut alarm = None;
+        loop {
+            signal.wait(alarm);
             let mut state = watch_state.lock().unwrap();
-            let Some(end) = state.deadline else { continue };
+            if state.done {
+                break;
+            }
+            alarm = state.deadline;
+            state.sleeping_until = alarm;
+            let Some(end) = alarm else { continue };
             // Expiry wins if both conditions are observed together. A host
             // shutdown cannot hide an already expired startup or turn budget.
             let now = Instant::now();
@@ -682,21 +710,31 @@ pub(super) fn run(
             }
             handle.terminate_execution();
             watchdog_runtime.close();
+            break;
         }
     });
 
     // Always stop/join the watchdog before dropping its isolate, including errors.
-    struct Watchdog(mpsc::Sender<()>, Option<std::thread::JoinHandle<()>>);
+    struct Watchdog<'a> {
+        state: &'a Mutex<WatchState>,
+        signal: &'a wake::Signal,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
 
-    impl Drop for Watchdog {
+    impl Drop for Watchdog<'_> {
         fn drop(&mut self) {
-            let _ = self.0.send(());
-            if let Some(thread) = self.1.take() {
+            self.state.lock().unwrap().done = true;
+            self.signal.notify();
+            if let Some(thread) = self.thread.take() {
                 let _ = thread.join();
             }
         }
     }
-    let _watchdog = Watchdog(end, Some(watchdog));
+    let _watchdog = Watchdog {
+        state: &watch,
+        signal: &signals.watchdog,
+        thread: Some(watchdog),
+    };
     let state = Rc::new(RefCell::new(State {
         runtime: runtime.clone(),
         invocations: HashMap::new(),
@@ -708,7 +746,7 @@ pub(super) fn run(
     watch
         .lock()
         .unwrap()
-        .arm(runtime.options.startup_timeout, Phase::Startup);
+        .arm(runtime.options.startup_timeout, Phase::Startup, signals);
     v8::scope!(let scope, &mut isolate);
     let context = v8::Context::new(scope, Default::default());
     let scope = &mut v8::ContextScope::new(scope, context);
@@ -815,11 +853,18 @@ pub(super) fn run(
     let cancel = v8::Global::new(scope, function(scope, runner, "cancel")?);
     let background = v8::Global::new(scope, function(scope, runner, "background")?);
     watch.lock().unwrap().clear();
+    // Run an initial checkpoint for jobs queued during application startup.
+    signals.schedule();
     let _ = ready.send(Ok(()));
+    let mut writes = writes::Writes::default();
+    let mut flush_at = None;
     loop {
+        signals.turn.wait(flush_at);
         if runtime.closed.load(Ordering::Acquire) {
             break;
         }
+        #[cfg(test)]
+        signals.turns.fetch_add(1, Ordering::Relaxed);
         // One fresh handle scope per pump iteration: no retained transient handles.
         let parent: &mut v8::PinScope = scope;
         v8::scope!(let turn, parent);
@@ -828,7 +873,7 @@ pub(super) fn run(
         watch
             .lock()
             .unwrap()
-            .arm(runtime.options.turn_timeout, Phase::Replies);
+            .arm(runtime.options.turn_timeout, Phase::Replies, signals);
         // Service replies before admission. Never wait for one invocation to finish.
         for reply in replies
             .try_iter()
@@ -851,6 +896,8 @@ pub(super) fn run(
                             }
                             if operation.mutation {
                                 inv.mutation = false;
+                                inv.storage_pending = false;
+                                inv.wrote |= reply.wrote;
                             }
                             inv.start.active.load(Ordering::Acquire)
                                 && inv.start.owner.load(Ordering::Acquire)
@@ -912,6 +959,8 @@ pub(super) fn run(
                     response: false,
                     response_pending: false,
                     mutation: false,
+                    storage_pending: false,
+                    wrote: false,
                 },
             );
             let token = v8::Number::new(turn, id as f64);
@@ -1006,7 +1055,7 @@ pub(super) fn run(
             // Both the mailbox slot and its small error payload are reserved
             // independently of capacity held by ordinary operations.
             let completed = completion::event(turn, &runtime, outcome, reservation);
-            let _ = invocation.start.sender.try_send(completed);
+            writes.complete(invocation, completed);
             finished.push(id);
         }
         watch.lock().unwrap().phase(Phase::Cancellation);
@@ -1031,10 +1080,14 @@ pub(super) fn run(
                 .map(|(_, operation)| operation)
                 .collect::<Vec<_>>()
         };
+        flush_at = writes.flush(&state.borrow().invocations, Instant::now());
         // Dropping a PromiseResolver leaves awaiters suspended forever. Remove
         // native authority first, then settle every abandoned operation. Its
         // continuations run at the next bounded microtask checkpoint, including
         // cleanup that awaits a separate application promise before resuming.
+        if !abandoned.is_empty() || (source.workers_lifetimes && !finished.is_empty()) {
+            signals.schedule();
+        }
         for operation in abandoned {
             expire(turn, operation)?;
         }
@@ -1049,6 +1102,7 @@ pub(super) fn run(
             .collect();
         for id in retired {
             state.borrow_mut().objects.remove(&id);
+            writes.retire(id);
             let id = v8::Number::new(turn, id as f64);
             let retire = v8::Local::new(turn, &retire);
             retire
@@ -1056,7 +1110,6 @@ pub(super) fn run(
                 .ok_or_else(|| v8_failure(turn, &watch, "JavaScript object retirement failed"))?;
         }
         watch.lock().unwrap().clear();
-        std::thread::sleep(Duration::from_millis(1));
     }
     let expired = watch.lock().unwrap().interruption == Some(Interruption::ExecutionBudget);
     if expired {

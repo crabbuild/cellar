@@ -149,7 +149,7 @@ fn retirement(app: Arc<JavaScriptApplication>) -> Result<()> {
     else {
         anyhow::bail!("RPC did not begin before retirement");
     };
-    active.store(false, Ordering::Release);
+    app.runtime.revoke(&active);
     drop(reservation);
     drained(&app.runtime)?;
     // Revocation removes native ownership first. Its queued JS catch/finally
