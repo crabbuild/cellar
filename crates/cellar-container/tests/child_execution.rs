@@ -568,9 +568,43 @@ fn exercise_placement(separate_ingress: bool) -> Result<()> {
             .timeout(Duration::from_secs(20))
             .build()?;
         let address = &nodes[0].1.clone();
+        let ownership = cellar::ownership_store::BucketOwnership::new(
+            bucket.clone(),
+            bucket.clone(),
+            "observer".into(),
+            String::new(),
+        );
+        let observer = ExecutionDomain::new(tokio::runtime::Handle::current());
+        let wait_slots = async |available: u64| -> Result<()> {
+            tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    let (now, peers) = observer
+                        .run(ownership.read_shared_capacity_peers(50))
+                        .await??;
+                    let advertised = peers
+                        .iter()
+                        .filter(|peer| {
+                            peer.expires_ms > now
+                                && peer.sampled_ms != 0
+                                && !peer.draining
+                                && !peer.pressured
+                                && peer
+                                    .native_container_slots
+                                    .as_ref()
+                                    .and_then(|classes| classes.get("Sandbox"))
+                                    == Some(&available)
+                        })
+                        .count();
+                    if advertised == if separate_ingress { 1 } else { 2 } {
+                        return Ok(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await?
+        };
         let result = async {
-            // Give the peers a chance to publish their first load sample.
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            wait_slots(if separate_ingress { 2 } else { 1 }).await?;
             ensure!(request(&client, address, "start").await? == true);
             let creates = || {
                 (
@@ -584,8 +618,10 @@ fn exercise_placement(separate_ingress: bool) -> Result<()> {
             ensure!(request(&client, address, "capacity").await? == true);
             ensure!(request(&client, address, "unauthorized").await? == true);
             if separate_ingress {
-                // Inspection of the refused generation has no prior owner.
-                // It needs the full runner without creating a third container.
+                // A stale creation sample can still be marked refused. Prove
+                // that the fleet advertises zero slots before testing whether
+                // inspection can reach a full runner with no prior child owner.
+                wait_slots(0).await?;
                 let observed = request(&client, address, "inspect-refused").await?;
                 ensure!(observed["state"] == "unstarted");
                 ensure!(observed["provider"]["state"] == "stopped");
@@ -616,15 +652,7 @@ fn exercise_placement(separate_ingress: bool) -> Result<()> {
                     .find(|child| child["name"] == "build")
                     .unwrap();
                 let scope = build["execution_scope"].as_str().unwrap();
-                let ownership = cellar::ownership_store::BucketOwnership::new(
-                    bucket.clone(),
-                    bucket.clone(),
-                    "observer".into(),
-                    String::new(),
-                );
-                let observer = ExecutionDomain::new(tokio::runtime::Handle::current());
                 let owner = observer.run(ownership.read_owner(scope)).await;
-                observer.shutdown().await;
                 ensure!(
                     owner??.is_some_and(|record| record.node.as_deref() == Some("runner")),
                     "the controller claimed the child without an Engine"
@@ -664,6 +692,7 @@ fn exercise_placement(separate_ingress: bool) -> Result<()> {
             Ok::<_, anyhow::Error>(())
         }
         .await;
+        observer.shutdown().await;
         for (node, _) in nodes {
             let shutdown = node.shutdown(ShutdownMode::Preserve).await?;
             ensure!(matches!(shutdown, NodeOutcome::Stopped(report)
