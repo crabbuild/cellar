@@ -390,7 +390,7 @@ def illustrations():
         (48, 152, '1  Source transaction', ['Business state + outbox row', 'db.tx / tx.emit'], 'violet'),
         (348, 152, '2  Durable dispatch', ['Resume stored obligation', 'Prove destination append'], 'green'),
         (648, 152, '3  Stream + lease', ['Ordered retained records', 'next leaves checkpoint intact'], 'cyan'),
-        (648, 418, '4  Consumer transaction', ['Local effect + inbox receipt', 'Commit in the same database'], 'violet'),
+        (648, 418, '4  Consumer transaction', ['Effect + inbox receipt', 'In the same database'], 'violet'),
         (348, 418, '5  Prove local effects', ['db.sync().await', 'Before remote settlement'], 'green'),
         (48, 418, '6  Acknowledge batch', ['Exact receipt', 'Advance stream checkpoint'], 'cyan'),
     ]:

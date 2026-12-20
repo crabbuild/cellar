@@ -55,7 +55,7 @@ Commands that talk to a fleet share these flags. A flag wins over its variable.
 | `--entrance NODE=HOST:PORT` | | Reach these nodes instead of the ones that hold leases. `sql`, `kv` and `queue` only, repeatable |
 | `--unsafe-public-advertise` | | Trust a node that advertises a public address |
 
-Storage credentials come from the [provider's standard chain](11-configuration.md#storage),
+Storage credentials come from the [process environment](11-configuration.md#storage),
 never from a flag.
 
 ## Deliver an application

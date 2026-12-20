@@ -1,6 +1,6 @@
 # Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-# Runtime closure for the example (CPython 3.14, GIL enabled).
+# Runtime closure for the example (CPython 3.14).
 annotated-types==0.7.0
 pydantic==2.12.3
 pydantic-core==2.41.4

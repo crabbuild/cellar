@@ -1,94 +1,121 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# Distributed Rust fleet and recovery
+# Recover a three-node fleet
 
-Use this example to verify acknowledged cell writes through owner loss,
-handoff and preserving restart, while measuring bounded fleet capacity.
+Kill a node while it takes writes, and check that no acknowledged write is lost. A
+script runs a small counter application on three nodes with a real object store, then
+breaks them in three ways.
+
+[All examples](../README.md) · [Fleet durability](../../docs/design/fleet-durability.md) · [Performance tools](../../tools/perf/README.md) · [Application](../../tools/perf/cells.rs) · [Node setup](../../tools/perf/embedded.rs)
+
+```mermaid
+sequenceDiagram
+    participant C as Load client
+    participant O as Node that owns a cell
+    participant P as Other nodes
+    participant S as Object store
+    C->>O: Write
+    O->>P: Copy the log entry
+    P-->>O: Stored
+    O-->>C: Acknowledged
+    O->>S: Upload in the background
+    Note over O: Killed
+    C->>P: Read the cell
+    P->>P: Take ownership, replay the copy
+    P-->>C: Every acknowledged write
+```
+
+## Run it
+
+You need Docker, Colima, jq, Python 3.11 or later, and a VM with eight CPUs. From the
+repository root:
+
+```sh
+colima start --cpu 8 --memory 16 --disk 80
+docker build -f tools/perf/Dockerfile \
+  --build-arg TARGET_CACHE_ID=cellar-example-fleet \
+  --build-arg SOURCE_REVISION="$(git rev-parse HEAD)" \
+  -t cellar-example-fleet:local .
+docker pull "$(sed -n 's/.*--rustfs-image", default="\([^"]*\)".*/\1/p' tools/perf/run.py)"
+python3 tools/perf/run.py --image cellar-example-fleet:local \
+  --scenario three_node_fleet --cells 200 --concurrency 32 --repeats 1 \
+  --output .cellar/fleet-example
+```
+
+The second image is the object store that the script names. The first build compiles
+Cellar, so it takes a while. Each node gets one CPU, 2 GiB of memory and its own disk.
+The output directory must not exist yet.
+
+## Read the result
+
+```sh
+jq -c '{completed, failures, checks: (.recovery | length)}' .cellar/fleet-example/results.json
+# {"completed":true,"failures":[],"checks":9}
+```
+
+`checks` counts how often the client compared every cell with the writes that were
+acknowledged to it. One mismatch fails the whole run:
+
+| When | What must still be there |
+| --- | --- |
+| Before any fault | Every acknowledged write |
+| After a `SIGKILL` of the first node | The same, read through the two survivors |
+| After each node restarts in turn | The same, and once more after new writes |
+| After only one node starts again from its own disk | The same, without help from a peer |
+
+Add `three_node_bucket` after `--scenario` for the harder case. There the script kills
+all three nodes, deletes their disks, and reads everything back from the object store.
+
+## The key code
+
+Each node is an ordinary program that embeds Cellar. One field chooses when a write is
+acknowledged:
+
+```rust
+let fleet = NodeFleet {
+    bucket,
+    lease_bucket,
+    replica_storage,
+    replication: ReplicationOptions::default(),
+    log_transport,
+    log: LogOptions::default(),
+    fleet_durability: true, // Acknowledge once a peer holds the entry.
+};
+```
+
+With `false`, a write waits for the object store. Either way the store clients must not
+retry by themselves, because a retried conditional write can hide who owns a cell:
+
+```rust
+RetryConfig { max_retries: 0, ..Default::default() }
+```
 
 ## How it works
 
-The runnable reference is the existing
-[Rust application](../../tools/perf/cells.rs) and
-[embedded Node host](../../tools/perf/embedded.rs). It supplies storage clients,
-disables retries on conditional ownership writes, injects authenticated peer
-transports, captures bounded policy and checks shutdown proofs. The
-[harness guide](../../tools/perf/README.md) explains prerequisites and results.
+| Step | Code |
+| --- | --- |
+| Count writes and keep a payload in one transaction | [cells.rs](../../tools/perf/cells.rs) |
+| Start a node, and report how it stopped | [embedded.rs](../../tools/perf/embedded.rs) |
+| Start, kill and restart the containers | [run.py](../../tools/perf/run.py) |
+| Remember every acknowledgment and check each cell | [load.rs](../../tools/perf/load.rs) |
 
-## Run end to end
+A planned restart uses a handoff: the node gives its cells to the others, drains its
+requests and proves it in a shutdown report. `results.json` keeps these reports in
+`shutdown_outcomes`. An exit code of zero alone proves nothing.
 
-Prerequisites: Docker CLI, Colima CLI with a running Linux VM, Python 3 and at
-least eight VM CPUs. The harness uses Colima to create private ext4 loop disks;
-a plain Docker installation without Colima is insufficient for this harness.
-Allow at least 15 GiB for its three node disks plus images/results. Builds need
-network access for base images and Rust dependencies. Rust code is compiled in
-the application image; Python orchestrates infrastructure and verification.
-Run from the repository root. Use a private tag and target cache:
+## Adapt it
 
-```sh
-docker build -f tools/perf/Dockerfile \
-  --build-arg TARGET_CACHE_ID=cellar-example-fleet-target \
-  --build-arg SOURCE_REVISION="$(git rev-parse HEAD)" \
-  -t cellar-example-fleet:local .
-python3 -m unittest discover -s tools/perf -p 'test_*.py'
-python3 tools/perf/run.py --image cellar-example-fleet:local \
-  --cells 1000 --max-resident 512 --max-cached-routes 32 \
-  --max-requests 512 --warmup-seconds 30 --seconds 20 --repeats 2 \
-  --concurrency 32 128 --shutdown-ms 60000 \
-  --scenario three_node_bucket three_node_fleet \
-  --output examples/.cellar/fleet-walkthrough
-```
+- Replace `cells.rs` with your own cells, and keep the client's rule: count a write only
+  after its complete successful reply.
+- Copy the node setup from the [embedded node](../embedded-node/README.md) example. It
+  is shorter, and explains each part.
+- To cut the network, or to kill a node in the middle of a write, use
+  [`faults.py`](../../tools/perf/README.md#inject-faults).
 
-The output directory must not already exist. Choose an unused `--port` base
-if ports near 39000 are occupied. Both selected scenarios take several minutes.
-The harness creates a private network, fresh RustFS bucket, temporary credentials
-and per-node storage, and removes only its own resources. It kills nodes,
-verifies acknowledged counters after recovery, rolls handoffs and checks
-preserving restart. Do not use a production bucket.
+## Limits
 
-## Expected output and interpretation
+All nodes share one machine and one store, so this says nothing about zones or cloud
+latency. The numbers in `results.json` fit only comparisons on the same VM.
 
-The runner prints `Artifacts: <absolute results directory>` and exits zero only
-after all selected checks pass. Inspect the machine-readable outcome:
-
-```sh
-python3 - <<'PY'
-import json
-from pathlib import Path
-result = json.loads(Path('examples/.cellar/fleet-walkthrough/results.json').read_text())
-print('completed:', result['completed'])
-print('failures:', result['failures'])
-print('recovery checks:', len(result['recovery']))
-print('shutdown proofs:', len(result['shutdown_outcomes']))
-assert result['completed'] and not result['failures']
-PY
-python3 tools/perf/analyze.py examples/.cellar/fleet-walkthrough \
-  examples/.cellar/fleet-walkthrough/summary
-```
-
-Expect `completed: True`, `failures: []` and nonzero recovery/proof counts.
-Every recovery read must equal the number of writes that received a complete
-successful response; HTTP errors and mismatches fail the run. Bucket mode
-discards local data after killing all nodes; fleet mode recovers a lost owner
-on surviving nodes. Subsequent checks cover handoff and preserving reload.
-
-`shutdown_outcomes` contains the returned SDK proofs. Successful proofs require
-`outcome: stopped`, drained ingress/application/cells, a quiesced log, closed
-local durability, live caller executors, zero pending events/dispatches and no
-timeout. Preserve also requires `clean_reload_prepared: true`. Exit code alone
-is not proof. Required routing snapshots must respect the captured cache bound.
-
-The analyzer writes `summary.json` and prints scenario, concurrency, writes per
-second and p99 latency ranges. Throughput and latency vary by machine; compare
-them with `metadata.json`, captured limits and resource samples. A passing local run is
-bounded evidence; multi-machine partitions, hot-cell skew, independent arrivals
-and long soaks remain in the [roadmap](../ROADMAP.md).
-
-## Cleanup
-
-The runner's `finally` block removes only its own containers, private network
-and Colima loop disks, including when a check fails. Logs/results remain for
-inspection. After the process exits, remove `examples/.cellar/fleet-walkthrough`
-to repeat using that output path. Remove `cellar-example-fleet:local` only if
-it belongs to this walkthrough; do not prune shared engine resources. The
-[harness guide](../../tools/perf/README.md) links previously recorded runs and
-explains the evidence and workload limits.
+The script removes its containers, network and disks, also after a failure. Delete
+`.cellar/fleet-example` and the image yourself when you no longer need them.

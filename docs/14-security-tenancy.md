@@ -156,6 +156,8 @@ those files out of Git.
 - **Outbound requests:** Cellar does not filter destinations. Check URLs that come from
   users against an allowlist, and block internal addresses in your network. Only a worker
   that you load can be cut off, with [`Outbound::Deny`](../examples/facets/README.md#adapt-it).
+- **Error replies:** an error that your root handler returns reaches the client as the
+  text of a 500 reply, with all its causes. Catch it, log it, and answer in your own words.
 - **Logs and traces:** they can contain cell names and URLs. Restrict who reads them.
 
 ## Give people narrow access

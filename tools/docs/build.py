@@ -84,7 +84,7 @@ FLOWS = [
          steps=[
              ("Build the executable", "cellar build", "Compile the application's registered cells for one target with locked dependencies. A JavaScript engine in the dependency graph fails the build unless the project opts in."),
              ("Verify the package", "Package manifest", "Check the format, host protocol, target, executable digest and size, assets and configuration."),
-             ("Publish the package", "cellar deploy", "Upload the verified package to the bucket. Publishing does not change what any node runs."),
+             ("Publish the package", "cellar deploy", "Upload the package, then move the deployment pointer. A running node adopts it only if the package names that node's exact executable."),
              ("Install the executable", "cellar install", "Download and verify the executable for one target into a new path. An existing file is never overwritten."),
              ("Roll out gradually", "Your supervisor", "Start the new executable on a few nodes, check compatibility and failure handling, then continue. Cellar leaves process supervision to you."),
              ("Observe and keep", "Operator", "Watch readiness, business probes and shutdown reports. Keep the previous package until the new one has proved itself.")],

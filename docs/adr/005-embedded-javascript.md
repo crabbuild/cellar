@@ -2,7 +2,7 @@
 
 # ADR 005: Run JavaScript above the native SDK
 
-Status: Accepted · [Design](../design/language-runtimes.md) · [Usage](../../crates/cellar-javascript/README.md)
+Status: Accepted · Recorded 2026-10-22 · [Design](../design/language-runtimes.md) · [Guide](../../crates/cellar-javascript/README.md) · [Code](../../crates/cellar-javascript/lib.rs)
 
 This record extends [ADR 001](001-native-applications.md), which keeps JavaScript
 engines out of the native host.

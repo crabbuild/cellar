@@ -71,12 +71,14 @@ fleet nodes activate "$NODE" --attestation capacity.json --operation-id "$ACTIVA
 fleet rebalance --keep "$OLD_NODES,$NODE" --policy policy.json --operation-id "$MOVE" --expected-revision "$REV" --wait
 ```
 
+`policy.json` holds the rules for every move:
+
 ```json
 {"revision": 1, "distinct_zones": true, "distinct_regions": false, "max_work": 1000000}
 ```
 
-`policy.json` is above. [`RaftFleetNodeDescriptor`](../../../crates/cellar/fleet/management/raft/nodes.rs)
-and [`FleetCapacityAttestation`](../../../crates/cellar/durability/raft/fleet_catalog/capacity.rs)
+[`RaftFleetNodeDescriptor`](../../../crates/cellar/fleet/management/raft/nodes.rs) and
+[`FleetCapacityAttestation`](../../../crates/cellar/durability/raft/fleet_catalog/capacity.rs)
 define the other two files. Cellar does not guess a host's limits: you state them, and
 keep the evidence.
 

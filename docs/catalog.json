@@ -540,6 +540,18 @@
       "category": "Design"
     },
     {
+      "path": "design/multi-raft/README.md",
+      "title": "Multi-Raft",
+      "summary": "Acknowledge writes from a majority of three nodes, without waiting for the object store.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design"
+    },
+    {
       "path": "design/multi-raft/cell-groups.md",
       "title": "Cell groups",
       "summary": "Let many small databases share one Raft log, one leader and one set of voters.",
@@ -579,6 +591,18 @@
       "path": "design/multi-raft/primitives.md",
       "title": "Primitives on cell groups",
       "summary": "See what alarms, queues, streams, workflows, sockets and containers keep when a cell group changes its leader.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design"
+    },
+    {
+      "path": "design/multi-raft/recovery.md",
+      "title": "Recovery of cell groups",
+      "summary": "Know which losses a cell group repairs by itself, and how to restore it when the majority is gone for good.",
       "roles": [
         "builder",
         "platform",

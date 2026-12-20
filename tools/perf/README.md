@@ -56,13 +56,15 @@ colima start --cpu 8 --memory 16 --disk 80
 ## Measure a fleet
 
 [`run.py`](run.py) increments durable counters from a closed-loop client: each
-worker waits for its reply. A failed write is never retried.
+worker waits for its reply. A failed write is never retried. The second command below
+pulls the object store that the script names.
 
 ```sh
 docker build -f tools/perf/Dockerfile \
   --build-arg TARGET_CACHE_ID=cellar-my-checkout-perf \
   --build-arg SOURCE_REVISION="$(git rev-parse HEAD)" \
   -t cellar-embedded-perf:my-checkout .
+docker pull "$(sed -n 's/.*--rustfs-image", default="\([^"]*\)".*/\1/p' tools/perf/run.py)"
 python3 tools/perf/run.py --image cellar-embedded-perf:my-checkout \
   --cells 1000 --max-resident 512 --seconds 20 --repeats 2 \
   --concurrency 32 128 --output .cellar/perf/baseline
