@@ -578,8 +578,13 @@ fn exercise_placement(separate_ingress: bool) -> Result<()> {
         let wait_slots = async |available: u64| -> Result<()> {
             tokio::time::timeout(Duration::from_secs(15), async {
                 loop {
+                    // Observe the leases directly. A shared sample read can claim
+                    // the refresh and contend with the very placement under test.
                     let (now, peers) = observer
-                        .run(ownership.read_shared_capacity_peers(50))
+                        .run(async {
+                            let peers = ownership.read_capacity_peers().await?;
+                            Ok::<_, anyhow::Error>((cellar::ownership_store::now_ms(), peers))
+                        })
                         .await??;
                     let advertised = peers
                         .iter()
@@ -606,6 +611,26 @@ fn exercise_placement(separate_ingress: bool) -> Result<()> {
         let result = async {
             wait_slots(if separate_ingress { 2 } else { 1 }).await?;
             ensure!(request(&client, address, "start").await? == true);
+            // This fleet flushes immediately without compaction. A fresh
+            // child publishes its creation intent and then its ready result.
+            let allocations = request(&client, address, "allocations").await?;
+            let children = allocations.as_array().unwrap();
+            ensure!(children.len() == 2);
+            for child in children {
+                let scope = child["execution_scope"].as_str().unwrap();
+                let prefix = format!("cells/{scope}/ltx/");
+                let files = observer.run(bucket.list(&prefix)).await??;
+                let checkpoints = files
+                    .iter()
+                    .filter(|file| file.location.as_ref().ends_with(".ltx"))
+                    .count();
+                let bytes: u64 = files.iter().map(|file| file.size).sum();
+                eprintln!("child startup: {checkpoints} checkpoints, {bytes} bytes");
+                ensure!(
+                    checkpoints == 2,
+                    "unexpected child startup checkpoints: {checkpoints}"
+                );
+            }
             let creates = || {
                 (
                     left_peer.engine.app_creates(),
