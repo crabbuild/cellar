@@ -156,9 +156,10 @@ list the defaults.
 Startup fails when `max_bridge_bytes` cannot hold one value of `max_value_bytes`
 and its copies.
 
-An idle V8 engine sleeps until an event wakes it, and waiting uses no budget. When
-writes to one cell overlap, V8 receives their replies in groups. That can hold a reply
-for up to two milliseconds.
+An idle V8 engine sleeps until an event wakes it, and waiting uses no budget.
+When writes to one cell overlap, V8 [groups successful replies](https://github.com/crabbuild/cellar/blob/v0.2.4/crates/cellar-javascript/runtime/engine/writes.rs)
+for up to two milliseconds. Smaller recent groups shorten that window. Reads
+and failed writes bypass grouping. Each successful write still waits for durability.
 
 ## Deploy
 

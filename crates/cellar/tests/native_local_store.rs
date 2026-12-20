@@ -261,12 +261,14 @@ async fn small_writes_recycle_checkpointed_wal_between_operations() -> Result<()
                 std::fs::File::open(&wal)?.read_exact(&mut bytes)?;
                 Ok(bytes)
             };
-            // Warm the same bounded overwrite workload through multiple automatic
-            // checkpoint cycles. An arbitrary handful of one-byte writes after
-            // the staged upload need not cross the 1,000-page checkpoint threshold.
+            let staged = header()?;
+            // SQLite stores ETags above 127 in a wider integer. Rewriting the
+            // last one-byte ETags can add a frame to a checkpoint cycle even
+            // when the WAL recycles. Warm all 16 keys past that transition
+            // and through a full automatic checkpoint at the new record size.
             // No external connection or explicit checkpoint may preserve the WAL
             // index on behalf of the public store under test.
-            for round in 0..8 {
+            for round in 0..16 {
                 for index in 0..16 {
                     bucket
                         .put(
@@ -277,12 +279,16 @@ async fn small_writes_recycle_checkpointed_wal_between_operations() -> Result<()
                 }
             }
             let before = header()?;
+            ensure!(
+                staged[16..24] != before[16..24],
+                "warmup did not recycle the staged WAL"
+            );
             let initial_size = std::fs::metadata(&wal)?.len();
             // The WAL-index lifetime must follow surviving clones, rather than
             // just the handle that created the store.
             let cloned = bucket.clone();
             drop(bucket);
-            for round in 8..16 {
+            for round in 0..8 {
                 for index in 0..16 {
                     cloned
                         .put(
@@ -299,9 +305,10 @@ async fn small_writes_recycle_checkpointed_wal_between_operations() -> Result<()
                 before[16..24] != after[16..24],
                 "small writes did not recycle the checkpointed WAL"
             );
+            let final_size = std::fs::metadata(&wal)?.len();
             ensure!(
-                std::fs::metadata(&wal)?.len() <= initial_size,
-                "small writes appended to the old large WAL"
+                final_size <= initial_size,
+                "small writes grew the warmed WAL from {initial_size} to {final_size} bytes"
             );
             drop(cloned);
 
@@ -320,7 +327,7 @@ async fn small_writes_recycle_checkpointed_wal_between_operations() -> Result<()
                     .await?
                     .context("small object disappeared after reopen")?;
                 ensure!(
-                    saved.as_ref() == vec![15 * 16 + index as u8; 64 << 10],
+                    saved.as_ref() == vec![7 * 16 + index as u8; 64 << 10],
                     "small object changed"
                 );
             }

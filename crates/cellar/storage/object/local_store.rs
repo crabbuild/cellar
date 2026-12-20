@@ -19,6 +19,11 @@
 //! One idle connection keeps the WAL index alive between operations. Without
 //! it, reopening recovers the index and loses checkpoint progress, repeatedly
 //! scanning and checkpointing a large WAL for even a one-byte write.
+//!
+//! PUTs reuse one idle write connection. Up to 16 inline creates and
+//! overwrites can share a FULL commit when they overlap during admission.
+//! Lease updates and staged bodies retain independent transactions. A
+//! checkpoint on a checked-out connection never owns writer admission.
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -52,6 +57,8 @@ mod bodies;
 mod bodies_tests;
 #[path = "local_store_timing.rs"]
 mod timing;
+#[path = "local_store_writer.rs"]
+mod writer;
 
 #[cfg(test)]
 #[path = "local_store_timing_tests.rs"]
@@ -71,6 +78,7 @@ pub(crate) struct LocalStore {
     // automatic checkpoint must not block unrelated lease writers behind it.
     // Other instances/processes still arbitrate through SQLite's write lock.
     writer: Arc<parking_lot::FairMutex<()>>,
+    puts: Arc<writer::Puts>,
     #[cfg(all(test, unix, not(cellar_internal_tests)))]
     checkpoint_vfs: Option<Arc<checkpoint_tests::CheckpointVfs>>,
     #[cfg(test)]
@@ -211,6 +219,7 @@ impl LocalStore {
             multipart_policy,
             _wal_index: Arc::new(Mutex::new(connection)),
             writer: Arc::new(parking_lot::FairMutex::new(())),
+            puts: Arc::default(),
             #[cfg(all(test, unix, not(cellar_internal_tests)))]
             checkpoint_vfs: None,
             #[cfg(test)]
@@ -426,127 +435,6 @@ impl LocalStore {
         self.put_sync_timed(key, body, options, &timing::Timing::default())
     }
 
-    fn put_sync_timed(
-        &self,
-        key: String,
-        body: Bytes,
-        options: PutOptions,
-        timing: &timing::Timing,
-    ) -> object_store::Result<PutResult> {
-        let attributes = encode_attributes(&options.attributes)?;
-        let modified_ms = crate::asyncrt::wall_ms();
-        let mut connection = self.connect()?;
-        timing.mark("connected");
-        // The fixture observes a real entered SQLite connection without
-        // locking out unrelated metadata/claim I/O while the worker pauses.
-        #[cfg(test)]
-        if let Some((prefix, gate)) = &self.put_gate {
-            if key.starts_with(prefix) {
-                gate.wait();
-            }
-        }
-        if matches!(options.mode, PutMode::Update(_)) {
-            // A cancelled lease renewal may commit before its retry arrives.
-            // A WAL read can reject that retry's obsolete ETag even while a
-            // different transaction holds the writer lock. A matching read
-            // grants no permission to write; check again in the transaction.
-            check_put_mode(&connection, &key, &options.mode)?;
-        }
-        let staged = if body.len() > READ_CHUNK_BYTES {
-            timing.mark("body_staging");
-            let id = self.stage_body(&mut connection, &key, &body)?;
-            timing.mark("body_staged");
-            Some(id)
-        } else {
-            None
-        };
-        let published = (|| {
-            let writer = self.writer.lock();
-            timing.mark("writer_admitted");
-            let transaction = connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(db_error)?;
-            timing.mark("transaction_started");
-            check_put_mode(&transaction, &key, &options.mode)?;
-            let retired = Self::retire_body_for_key(&transaction, &key)?;
-            if let Some(id) = staged {
-                Self::publish_body(&transaction, id)?;
-            }
-            let etag = transaction
-                .query_row(
-                    "UPDATE __sys_local_sequence SET next_etag = next_etag + 1
-                 WHERE singleton = 1 RETURNING next_etag - 1",
-                    [],
-                    |row| row.get::<_, i64>(0),
-                )
-                .map_err(db_error)?;
-            // Reserve the body without binding a full-size copy. Incremental
-            // writes share the transaction with the ETag check and metadata.
-            let rowid = transaction
-            .query_row(
-                "INSERT INTO __sys_local_objects(key, body, etag, modified_ms, attributes, body_id, body_size)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                 ON CONFLICT(key) DO UPDATE SET
-                   body = excluded.body,
-                   etag = excluded.etag,
-                   modified_ms = excluded.modified_ms,
-                   attributes = excluded.attributes,
-                   body_id = excluded.body_id,
-                   body_size = excluded.body_size
-                 RETURNING rowid",
-                params![
-                    key,
-                    rusqlite::blob::ZeroBlob(if staged.is_some() { 0 } else { i32::try_from(body.len()).map_err(db_error)? }),
-                    etag,
-                    modified_ms,
-                    attributes,
-                    staged,
-                    staged.map(|_| body.len())
-                ],
-                |row| row.get::<_, i64>(0),
-            )
-            .map_err(db_error)?;
-            if staged.is_none() {
-                let mut blob = transaction
-                    .blob_open(
-                        rusqlite::MAIN_DB,
-                        "__sys_local_objects",
-                        "body",
-                        rowid,
-                        false,
-                    )
-                    .map_err(db_error)?;
-                blob.write_all_at(&body, 0).map_err(db_error)?;
-            }
-            // SQLite still owns the write lock, so the CAS remains atomic. Release
-            // only our admission guard: COMMIT's post-transaction checkpoint can
-            // stall on main-file I/O after SQLite has already allowed new writers.
-            drop(writer);
-            timing.mark("commit_started");
-            transaction.commit().map_err(db_error)?;
-            timing.mark("committed");
-            Ok::<_, object_store::Error>((
-                PutResult {
-                    e_tag: Some(etag.to_string()),
-                    version: None,
-                },
-                retired,
-            ))
-        })();
-        if published.is_err() {
-            if let Some(id) = staged {
-                self.retire_staged_body(&mut connection, id)?;
-                self.drain_body(&mut connection, id)?;
-            }
-        }
-        let (result, retired) = published?;
-        if let Some(id) = retired {
-            self.drain_body(&mut connection, id)?;
-        }
-        self.maintain_bodies(&mut connection)?;
-        Ok(result)
-    }
-
     fn copy_sync(&self, from: &str, to: &str, create: bool) -> object_store::Result<()> {
         let source = self.read(from)?;
         let attributes = decode_attributes(&source.attributes)?;
@@ -567,33 +455,8 @@ impl LocalStore {
     }
 }
 
-fn check_put_mode(connection: &Connection, key: &str, mode: &PutMode) -> object_store::Result<()> {
-    if matches!(mode, PutMode::Overwrite) {
-        return Ok(());
-    }
-    let current = connection
-        .query_row(
-            "SELECT etag FROM __sys_local_objects WHERE key = ?1",
-            [key],
-            |row| row.get::<_, i64>(0),
-        )
-        .optional()
-        .map_err(db_error)?;
-    match mode {
-        PutMode::Create if current.is_some() => Err(already_exists(key)),
-        PutMode::Update(version)
-            if !current.is_some_and(|etag| {
-                version.e_tag.as_deref() == Some(etag.to_string().as_str())
-            }) =>
-        {
-            Err(precondition(key))
-        }
-        _ => Ok(()),
-    }
-}
-
 fn configure_connection(connection: &Connection) -> object_store::Result<()> {
-    // Every request owns a connection, including metadata reads. A last-close
+    // Write connections can be reused across requests. A last-close
     // checkpoint takes an exclusive lock and can make new connections back off
     // through a lease's entire renewal window. Retain the WAL between requests;
     // automatic checkpoints still run, and FULL still syncs each commit.
@@ -606,8 +469,8 @@ fn configure_connection(connection: &Connection) -> object_store::Result<()> {
     connection
         .pragma_update(None, "synchronous", "FULL")
         .map_err(db_error)?;
-    // Each operation owns a connection. Its freed page cache can remain in
-    // a blocking worker's allocator arena; cap it at one read chunk.
+    // Cap the page cache at one read chunk. Freed pages can remain in
+    // a blocking worker's allocator arena.
     connection
         .pragma_update(None, "cache_size", -(READ_CHUNK_BYTES as i64 / 1024))
         .map_err(db_error)?;
