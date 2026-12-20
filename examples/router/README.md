@@ -1,58 +1,74 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# Business identity routing
+# Router
 
-Route by business identity through the authoritative cell owner.
+Send requests to the right cell by deriving its name from the URL.
 
-## How it works
-
-The stateless handler resolves COUNTERS.get_by_name and dispatches through the owning
-node. Equal names address equal cells; different names are independent.
-
-Read the [Rust source](../counter/main.rs) and [project configuration](project.json). The
-handler is a module compiled into `cellar-native-examples` by
-[main.rs](../main.rs), rather than a standalone `rustc` input.
-
-## Run end to end
-
-Prerequisites: Rust 1.94.1 or newer, Cargo, the workspace's native C/C++ build tools,
-and curl. Run commands from the repository root. Follow [AGENTS.md](../../AGENTS.md)
-for local builds. The local walkthrough needs no
-external service or cloud credential.
-
-In terminal 1:
+## Run it
 
 ```sh
 cargo run -p cellar-main --bin cellar --locked -- \
-  dev examples/router/project.json --no-watch --clean
+  dev examples/router/project.json
 ```
 
-Wait for the `ready` URL before sending requests. The first run compiles the native
-executable. `--clean` resets only this project's local tutorial state; omit it when
-restarting to test persistence.
+When it prints `ready`, open a second terminal.
+[Run an example](../README.md#run-an-example) lists prerequisites and options.
 
-In terminal 2:
+## Try it
 
 ```sh
-curl -sS -w '\n' -X POST http://127.0.0.1:9876/router/alpha
-curl -sS -w '\n' http://127.0.0.1:9876/counters/alpha
-curl -sS -w '\n' http://127.0.0.1:9876/router/beta
+curl -sS -X POST http://127.0.0.1:9876/router/alpha
+# {"count":1}
+
+# A second route leads to the same cell.
+curl -sS http://127.0.0.1:9876/counters/alpha
+# {"count":1}
+
+curl -sS http://127.0.0.1:9876/router/beta
+# {"count":0}
 ```
 
-## Expected output and interpretation
+## The key code
 
-The responses are `{"count":1}`, `{"count":1}` and `{"count":0}`. `/router/alpha` and
-`/counters/alpha` select the same class/name in this application. Beta selects another
-cell. A local run exercises the real routing API with one owner; the fleet recipe adds
-peer routing and owner recovery.
+The stateless handler checks the name and forwards the request, from
+[counter/main.rs](../counter/main.rs):
 
-## Stop, restart and cleanup
+```rust
+let name = support::name(url.path().split('/').nth(2).unwrap_or_default())?;
+// Requests under /rpc/ branch off here.
+Ok(Output::Http(
+    context
+        .namespace("COUNTERS")?
+        .get_by_name(name)
+        .fetch(context, request)
+        .await?,
+))
+```
 
-Press Ctrl-C in terminal 1 and let the host stop. Local state lives in
-`examples/router/.cellar`. Restart with the same command without `--clean` to
-retain it; add `--clean` on the next start to reset this example. Stop before running
-another example on port 9876, or choose another `--port` and change the request URLs.
-JSON field order is not significant.
+## How it works
 
-The [catalog](../README.md) includes automated verification, packaging and the
-[application-builder roadmap](../ROADMAP.md).
+```text
+ /router/alpha ───┐
+                  ├──► COUNTERS.get_by_name("alpha") ──► cell alpha
+ /counters/alpha ─┘
+ /router/beta ───────► COUNTERS.get_by_name("beta") ───► cell beta
+```
+
+- The cell's identity is its class and its name. The URL that led there does not
+  matter.
+- `get_by_name` only builds a handle. Cellar finds the owner when you await `fetch`,
+  on this node or another one.
+- A handler reaches only the bindings that its [project file](project.json)
+  declares. Any other name is an error.
+
+## Adapt it
+
+| Concern | Change |
+| --- | --- |
+| Identity | Derive the cell name from authenticated data, as in [multi-tenant accounts](../multi-tenant/README.md). |
+| Stable names | Keep the rule that turns a business key into a cell name. A new rule leads to new, empty cells. |
+| Lost replies | A timeout does not prove that the cell did nothing. Retry a mutation with the same command ID. |
+| Cancellation | Use `fetch_with_signal`. A canceled call may still have committed. |
+
+Next: [routing and RPC](../../docs/07-routing-rpc.md) and
+[cell modeling](../../docs/04-cell-modeling.md).

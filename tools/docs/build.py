@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 # Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-"""Generate Cellar's offline documentation catalog and interactive SVG diagrams."""
+"""Generate the documentation catalog, explorer, diagrams and crates.io READMEs.
+
+check.py compares every file that outputs() returns with the one on disk.
+"""
 import html
 import json
+import os
 from pathlib import Path
 import re
 import textwrap
@@ -12,96 +16,97 @@ from illustrations import illustrations, visual_catalog
 
 ROOT = Path(__file__).resolve().parents[2]
 DOCS = ROOT / "docs"
-BASELINE = "c24feb25057793e6d6b18502c96eccbfcac2bdf4"
+REPOSITORY = 'crabbuild/cellar'
+COPYRIGHT = '<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->\n\n'
 
-# Metadata is deliberately explicit: roles describe readers, not API guarantees.
+# (file name, summary, readers). Titles come from each document's heading.
 GUIDES = [
-    ("overview", "Overview and application fit", "Product boundaries, capabilities and evidence limits.", "builder platform team"),
-    ("quickstart", "Run and package your first application", "A runnable counter, persistence check and native package.", "builder"),
-    ("architecture", "Architecture and ownership boundaries", "Pure decisions, effect adapters and four owning lifetimes.", "builder platform"),
-    ("cell-modeling", "Model cells and application boundaries", "Stable identity, invariants, partitioning and cross-cell coordination.", "builder team"),
-    ("sdk-and-lifetimes", "SDK contracts, concurrency and lifetimes", "Context authority, transactions, handles and background work.", "builder"),
-    ("storage-transactions", "Storage, transactions and schema changes", "Local atomicity, command receipts, outbox and migrations.", "builder"),
-    ("routing-rpc", "Routing, RPC and command contracts", "Owner routing, structured calls and ambiguous-response handling.", "builder platform"),
-    ("asynchronous-work", "Alarms, queues, workflows and scheduled work", "Durable intent, retries, replay and settlement.", "builder operations"),
-    ("integrations", "Integrations and resource ownership", "HTTP, Blob, sockets, containers, facets and compiled loaders.", "builder platform"),
-    ("embedding", "Embed an application-owned node", "Caller-owned services, explicit policies and returned outcomes.", "builder platform"),
-    ("configuration", "Configuration and policy reference", "Verified defaults, CLI differences and captured limits.", "platform operations"),
-    ("packaging-deployment", "Native packaging, deployment and rollback", "Artifacts, promotion, compatibility and gradual rollout.", "platform operations team"),
-    ("fleet-topology", "Fleet topology and infrastructure contract", "Proposed failure domains and required dependency evidence.", "platform operations"),
-    ("security-tenancy", "Security and multi-tenant application design", "Trust boundaries, credentials, authorization and isolation.", "builder platform team"),
-    ("observability", "Observability and service objectives", "Health, typed outcomes, telemetry and business indicators.", "operations platform"),
-    ("capacity-scaling", "Capacity planning and scaling", "Admission, skew, state growth and measured operating envelopes.", "platform operations"),
-    ("operations", "Operating a Cellar application", "Startup, stop proofs, failure triage and maintenance.", "operations"),
-    ("recovery-backup", "Recovery, backup and disaster drills", "Predecessor logs, coherent recovery sets and reconciliation.", "operations platform"),
-    ("testing-qualification", "Testing and deployment qualification", "CI, contract tests, load and failure acceptance.", "builder platform operations"),
-    ("team-delivery", "Team delivery for distributed applications", "Ownership, contracts, vertical slices and change review.", "team"),
-    ("production-readiness", "Production readiness and evidence ledger", "Release-specific go/no-go gates and unproven scope.", "builder platform operations team"),
-    ("api-reference", "SDK API map", "Public entry points linked to their actual implementation.", "builder platform"),
-    ("cli-reference", "CLI reference and operator boundaries", "Verified packaging syntax and authenticated operator families.", "builder platform operations"),
-    ("glossary", "Shared glossary", "Precise language for authority, durability and lifecycle.", "builder platform operations team"),
-    ("documentation-maintenance", "Maintain the documentation library", "Source provenance, generated visuals and integrity checks.", "team"),
-    ("event-delivery", "Outbox, streams and subscriptions", "Atomic publication, resumable consumption, typed outcomes and operations.", "builder platform operations"),
-    ("streaming-and-websockets", "Streaming HTTP, SSE and WebSockets", "Native transport, language APIs, forwarding, backpressure and lifetime rules.", "builder platform"),
+    ("overview", "What a cell is, when Cellar fits, and what it provides.", "builder platform team"),
+    ("quickstart", "Run a counter, restart it to see durability, then package it.", "builder"),
+    ("architecture", "SDK, host, decision core and durability, and one write from request to reply.", "builder platform"),
+    ("cell-modeling", "Choose identities and boundaries, avoid hot cells, coordinate across cells.", "builder team"),
+    ("sdk-and-lifetimes", "Handlers, context, transactions, background work and what survives a restart.", "builder"),
+    ("storage-transactions", "Choose a storage API, keep changes atomic, migrate a schema.", "builder"),
+    ("routing-rpc", "Find a cell's owner, make structured calls, resolve a lost reply.", "builder platform"),
+    ("asynchronous-work", "Alarms, cron, queues and workflows: how to choose, retry and settle.", "builder operations"),
+    ("integrations", "Outbound HTTP, Blob, sockets, containers, facets and loaders.", "builder platform"),
+    ("embedding", "Run a node inside your own process: start, supervise and stop it.", "builder platform"),
+    ("configuration", "Policies, flags and environment variables by area.", "platform operations"),
+    ("packaging-deployment", "Build, verify, publish, install, roll out and roll back.", "platform operations team"),
+    ("fleet-topology", "Choose a topology and know which failures it survives.", "platform operations"),
+    ("security-tenancy", "Trust boundaries, credentials, authorization and tenant isolation.", "builder platform team"),
+    ("observability", "Health endpoints, logs, metrics, traces and the signals to alert on.", "operations platform"),
+    ("capacity-scaling", "Find what limits a node, measure your workload, spot hot cells.", "platform operations"),
+    ("operations", "Start, check, roll, drain and stop nodes; handle a fenced node.", "operations"),
+    ("recovery-backup", "What each failure can lose, how recovery works, how to run a drill.", "operations platform"),
+    ("testing-qualification", "Which test to run for which change, and the commands CI runs.", "builder platform operations"),
+    ("team-delivery", "Who owns what, and how to change a contract safely.", "team"),
+    ("production-readiness", "What to prove before production, and how to prove it.", "builder platform operations team"),
+    ("api-reference", "Public entry points by task, linked to their source.", "builder platform"),
+    ("cli-reference", "Every command family with its purpose and key flags.", "builder platform operations"),
+    ("glossary", "One definition per term.", "builder platform operations team"),
+    ("documentation-maintenance", "What to write, the limits, and how to check a change.", "team"),
+    ("event-delivery", "Publish, consume, deduplicate and acknowledge events.", "builder platform operations"),
+    ("streaming-and-websockets", "Streaming responses, SSE and WebSockets in each language.", "builder platform"),
 ]
 
-# Six steps per flow keep diagrams readable. Failure edges are simplified
-# outcomes at a named decision boundary, not a complete internal state machine.
+# Six steps per flow keep diagrams readable. A failure edge shows the outcome at
+# one decision boundary, not a complete state machine.
 FLOWS = [
-    dict(id="routing", title="Request routing", guide="07-routing-rpc.md", kind="Framework behavior · conceptual path",
+    dict(id="routing", title="Request routing", guide="07-routing-rpc.md", kind="From a cell's name to its owner and back",
          steps=[
-             ("Authenticate and name", "Application", "Authenticate the caller, authorize the operation, and derive the canonical tenant and entity identity. Cellar does not supply business authorization."),
-             ("Resolve route", "Actor", "A namespace stub asks the actor to resolve the cell's owner. Cached routing history is not ownership authority."),
-             ("Establish authority", "Fleet / owner", "Forward to the valid peer owner, or acquire local authority and complete required recovery. Epochs prevent stale work from authorizing a later activation."),
-             ("Admit invocation", "Runtime", "The owning runtime applies pool and cell limits and creates an event context bound to the execution domain and activation."),
-             ("Execute the handler", "Compiled cell", "Read or mutate cell state with the current context. Protect state invariants with transactions or the appropriate input gate."),
-             ("Settle output", "Output gate", "Required ownership and durability proof settle before externally visible success. Clients reconcile an ambiguous response using their command receipt.")],
-         fail_at=2, failure=("Authority unavailable", "Fail / reconcile", "A lease, peer protocol, recovery or authority failure cannot grant local ownership. Return failure; mutation outcomes may require application receipt reconciliation.")),
-    dict(id="write", title="Write durability", guide="06-storage-transactions.md", kind="Framework behavior · conceptual path",
+             ("Authenticate and name", "Application", "Authenticate the caller, authorize the operation, and derive the cell's name from a stable business identity. Cellar does not decide who may call."),
+             ("Resolve the route", "Actor", "A namespace stub asks the actor which node owns the cell. A cached route is a hint, never proof of ownership."),
+             ("Establish authority", "Owner or peer", "Forward to the live owner, or take ownership here and finish recovery first. Epochs keep a former owner's work from counting as the new owner's."),
+             ("Admit the invocation", "Runtime", "The owner applies its node and cell limits, then creates a context that is bound to this activation."),
+             ("Run the handler", "Compiled cell", "Read and change this cell's state through the context. Use one transaction for changes that belong together."),
+             ("Release the reply", "Output gate", "The reply leaves after ownership and the durability proof are settled. If it is lost, retry with the same command ID.")],
+         fail_at=2, failure=("No authority", "Refuse the call", "A failed lease, peer or recovery step never grants ownership. The caller gets an error, and checks the command's receipt before it assumes anything about the result.")),
+    dict(id="write", title="Write durability", guide="06-storage-transactions.md", kind="From a command to a proven reply",
          steps=[
-             ("Validate the command", "Application", "Authenticate, validate the payload and check the command ID. A proposed receipt protocol binds each ID to a request digest and result."),
-             ("Commit SQLite state", "Cell storage", "Apply local state and receipt atomically. A SQLite commit is not yet the externally acknowledged durability proof."),
-             ("Capture the write", "LTX / replication", "Capture committed SQLite writes and retain the write position needed by the output gate. Replication mechanics preserve the cell's owning lifetime."),
-             ("Prove durability", "Bucket / followers", "Bucket posture waits for upload proof. Fleet posture can use follower disk proof before upload and can fall back to bucket proof. Apply the actual loss model."),
-             ("Verify output authority", "Output gate", "The gate must retain valid ownership and the required write proof. A stale epoch or unproven write cannot release success."),
-             ("Release the result", "Client", "The client receives the gated result. A lost response can remain ambiguous even when the mutation survived; retry the same command ID or query its receipt.")],
-         fail_at=3, failure=("Proof fails or fence", "No success proof", "Do not acknowledge success when proof or authority fails. Local state may have changed; the caller resolves uncertainty through the application command contract.")),
-    dict(id="recovery", title="Recovery and startup", guide="18-recovery-backup.md", kind="Framework behavior · node bootstrap",
+             ("Validate the command", "Application", "Authenticate, validate the payload, and look up the command ID. A receipt binds each ID to its request and its result."),
+             ("Commit to SQLite", "Cell storage", "Change state and store the receipt in one transaction. The commit is local, so the caller does not hear of it yet."),
+             ("Capture the write", "LTX replication", "Copy the committed pages from the SQLite write-ahead log into an LTX segment, and note the position that needs proof."),
+             ("Prove durability", "Bucket, peers or quorum", "Bucket mode waits for the object-store upload. Fleet mode waits for follower disks, or for the bucket instead. A Raft cell waits for a majority of voters, or for its archive."),
+             ("Check authority", "Output gate", "Confirm that this node still owns the cell in this epoch, and that the proof covers the write. A fenced node cannot answer."),
+             ("Release the reply", "Client", "The client receives the result. If the reply is lost, the write may still have survived: retry the same command ID to read its receipt.")],
+         fail_at=3, failure=("No proof", "No success reply", "Cellar does not report success without proof. The local change may still exist, so the caller resolves the outcome through the command's receipt.")),
+    dict(id="recovery", title="Recovery and startup", guide="18-recovery-backup.md", kind="How a node starts after a crash",
          steps=[
-             ("Validate and lock", "Node / host", "Validate the explicit configuration and distinct listeners. Acquire exclusive ownership of the node data directory through completion."),
-             ("Inspect predecessor", "Lease / log", "Identify prior generation and recovery pointers. Retain predecessor evidence, including log history that may contain fleet acknowledgements."),
-             ("Recover prior log", "Durability", "Recover the predecessor's complete required history before replacing the node lease. Entries-only tails and legacy aliases are not accepted."),
-             ("Install node authority", "Conditional store", "Establish replacement node authority only after recovery succeeds. This node bootstrap is distinct from each cell's own activation and restore."),
-             ("Serve cell restores", "Runtime / LTX", "As routed cells activate, restore or hydrate their durable state under valid ownership. Confirm required alarms and async obligations for the application."),
-             ("Verify readiness", "Host / operator", "Use the actual readiness gate and business probes, then reconcile receipts and exercise new writes. Startup time alone is not the recovery objective.")],
-         fail_at=2, failure=("Recovery incomplete", "Preserve predecessor", "A failed recovery cannot replace its predecessor generation. Keep traffic out, retain logs and pointers, and investigate store, peer, credential and disk failures.")),
-    dict(id="deployment", title="Native deployment", guide="12-packaging-deployment.md", kind="CLI behavior + proposed team rollout",
+             ("Validate and lock", "Node", "Check the configuration and lock the data directory, so that no second process can use it."),
+             ("Find the predecessor", "Lease and log", "Read this node's previous generation and the log history that may hold acknowledged writes."),
+             ("Recover its log", "Durability", "Bring the predecessor's complete history to the bucket before this process replaces its lease."),
+             ("Take the node lease", "Object store", "Write the new lease with a conditional request, which succeeds only if no other process got there first."),
+             ("Restore cells on demand", "Runtime and LTX", "A cell restores its own state when it is first called, under its own ownership record and a new epoch."),
+             ("Check readiness", "Operator", "Send traffic once the readiness endpoint and a business probe both pass. A running process alone does not prove recovery.")],
+         fail_at=2, failure=("Recovery incomplete", "Keep the predecessor", "A node never replaces a generation that it could not recover. Keep traffic away, keep the logs, and fix the store, peer, credential or disk problem.")),
+    dict(id="deployment", title="Native deployment", guide="12-packaging-deployment.md", kind="From source code to running nodes",
          steps=[
-             ("Build the executable", "Cargo / project", "Compile registered Rust factories with locked dependencies and the chosen profile and target. Reject JavaScript-engine dependency graphs."),
-             ("Verify the package", "Artifact protocol", "Validate format, host protocol, target, executable digest and size, plus assets and configuration. Retain the exact source and artifact identity."),
-             ("Publish the package", "cellar deploy", "Publish verified artifacts and configuration to the selected bucket. Publication does not activate a new process across the fleet."),
-             ("Install verified bytes", "cellar install", "Download and verify the target executable into a new path. Installation refuses to overwrite an existing executable."),
-             ("Qualify and roll out", "Team / supervisor", "Run compatibility, security, capacity, failure and restore gates on the exact candidate. The process supervisor starts nodes and advances a gradual rollout."),
-             ("Observe and retain", "Release / SRE", "Require readiness, business probes and complete drain proofs. Keep a compatible prior artifact and record the evidence-backed operating envelope.")],
-         fail_at=4, failure=("Release gate fails", "Stop promotion", "Halt rollout and preserve the candidate evidence. Roll back only when data, workflow and peer compatibility are proven; otherwise contain and correct forward.")),
-    dict(id="async", title="Asynchronous delivery", guide="26-event-delivery.md", kind="Framework event delivery · under development",
+             ("Build the executable", "cellar build", "Compile the application's registered cells for one target with locked dependencies. A JavaScript engine in the dependency graph fails the build unless the project opts in."),
+             ("Verify the package", "Package manifest", "Check the format, host protocol, target, executable digest and size, assets and configuration."),
+             ("Publish the package", "cellar deploy", "Upload the verified package to the bucket. Publishing does not change what any node runs."),
+             ("Install the executable", "cellar install", "Download and verify the executable for one target into a new path. An existing file is never overwritten."),
+             ("Roll out gradually", "Your supervisor", "Start the new executable on a few nodes, check compatibility and failure handling, then continue. Cellar leaves process supervision to you."),
+             ("Observe and keep", "Operator", "Watch readiness, business probes and shutdown reports. Keep the previous package until the new one has proved itself.")],
+         fail_at=4, failure=("A check fails", "Stop the rollout", "Halt, and keep the failed package for diagnosis. Roll back only if the older version can read the current data and talk to its peers. Otherwise fix forward.")),
+    dict(id="async", title="Event delivery", guide="26-event-delivery.md", kind="From a transaction to an acknowledged batch",
          steps=[
-             ("Commit state and event", "Source cell", "db.tx and tx.emit share one transaction. Access and commit recheck domain admission; forced closure rolls back the unfinished transaction. Output gates prove recoverable intent."),
-             ("Prove and append", "Framework dispatch", "Durable wakes resume delivery. The stream appends a contiguous source prefix and retains deduplication watermarks; proven acceptance permits source cleanup."),
-             ("Lease a batch", "Named subscription", "next returns bounded records and an exact receipt without advancing the checkpoint. Caller-owned invocations or supervision drive the consumer."),
-             ("Commit local effects", "Consumer transaction", "tx.inbox.accept and business effects commit together. Retained receipts suppress repeated local effects; external receivers still need idempotency."),
-             ("Prove consumer state", "Storage sync", "db.sync proves local effects before changing the remote checkpoint. A failed or lost result does not establish rollback."),
-             ("Acknowledge exact receipt", "Subscription checkpoint", "batch.ack settles the exact lease. After response loss, reuse its receipt. Required retention protects unacknowledged records and can backpressure sources.")],
-         fail_at=4, failure=("Result uncertain", "Reconcile saved identity", "Retain the command, fetch or exact acknowledgment receipt. Audit before replay; a committed inbox receipt can suppress a repeated local effect. Full failure qualification remains open.")),
-    dict(id="shutdown", title="Graceful shutdown", guide="17-operations.md", kind="Framework behavior · both stop modes",
+             ("Commit state and event", "Source cell", "One transaction stores the business change and the event. Both commit, or neither does."),
+             ("Append to the stream", "Framework dispatch", "A durable wake resumes delivery after a crash. The stream appends each source's events in order and skips the ones it already has."),
+             ("Lease a batch", "Named subscription", "next returns a bounded batch and its receipt. The subscription's checkpoint does not move yet."),
+             ("Apply the effect", "Consumer transaction", "Record the event in the inbox and change local state in one transaction. A repeated delivery then has no second effect."),
+             ("Prove the effect", "Storage sync", "db.sync waits until the local effect is durable, before the remote checkpoint moves."),
+             ("Acknowledge the batch", "Subscription checkpoint", "batch.ack settles exactly that batch. If its reply is lost, send the same receipt again.")],
+         fail_at=4, failure=("Outcome unknown", "Reuse the receipt", "Keep the receipt and ask again. A redelivered event finds its inbox record and changes nothing. An external system needs its own idempotency key.")),
+    dict(id="shutdown", title="Graceful shutdown", guide="17-operations.md", kind="Handoff and Preserve share these phases",
          steps=[
-             ("Close public admission", "Ingress", "Request Handoff for a leaving logical node or Preserve for a same-node restart. Stop accepting new public work while retaining accepted events."),
-             ("Drain complete events", "Application drivers", "Drain root handlers, post-response wait_until, nested SDK calls, alarms and old-generation events. Task retirement alone is not a durability proof."),
-             ("Drain cells and calls", "Actor / runtime", "Complete cell work and queued dispatches before changing lifecycle. Record pending events and dispatches at the semantic drain boundary."),
-             ("Settle durability", "Durability owner", "Quiesce logs and close local durability while preserving required authority and recovery evidence. Preserve also requires clean-reload preparation."),
-             ("Close and join", "Execution domain", "Close remaining owned work and join it with both caller executors still alive. Already-started blocking work can outlast the semantic budget."),
-             ("Inspect the report", "Host supervisor", "Require complete phase flags, zero pending work and no exhausted budget for a graceful proof. Stopped or zero process exit alone is insufficient.")],
-         fail_at=2, failure=("Drain budget expires", "Report incomplete", "Record incomplete phases and pending work before forced closure. Closing the domain retires work without a graceful proof; normal lease-expiry recovery remains responsible.")),
+             ("Stop new work", "Ingress", "Choose Handoff when the node is leaving, or Preserve when the same node will restart. New public requests are refused, and accepted ones continue."),
+             ("Drain events", "Application", "Wait for handlers, their wait_until work, nested calls, alarms, and events from older generations."),
+             ("Drain cells", "Actor and runtime", "Finish queued dispatches. Handoff then releases the cells, and Preserve keeps them for the restart."),
+             ("Settle durability", "Durability owner", "Quiesce the node log and close local durability. Preserve also prepares a clean reload."),
+             ("Close and join", "Execution domain", "Stop the remaining tasks and join them. Keep both executors alive until this returns."),
+             ("Read the report", "Your supervisor", "A graceful stop has every phase complete, nothing pending and no expired budget. A zero exit code alone does not prove that.")],
+         fail_at=2, failure=("Budget expires", "Report what is left", "The report names the unfinished phases and the pending work. The domain still closes, and normal recovery takes over once the lease expires.")),
 ]
 
 def esc(value):
@@ -164,12 +169,17 @@ def flow_svg(flow):
     fy = 140 + flow["fail_at"] * 115
     result += edge(f'M360 {fy+35}H400', "failure", 470, fy-16, True)
     for i, (title, subtitle, detail) in enumerate(flow["steps"]):
-        attrs = f'id="step-{i}" class="node{ " active" if i == 0 else ""}" tabindex="0" role="button" aria-pressed="{str(i == 0).lower()}" aria-label="Step {i+1}: {esc(title)}" data-step="{i}"'
+        attrs = f'id="step-{i}" class="node" tabindex="0" role="button" aria-pressed="{str(i == 0).lower()}" aria-label="Step {i+1}: {esc(title)}" data-step="{i}"'
         result += box(60, 140+i*115, 300, title, f'{i+1} · {subtitle}', "violet" if i in (1, 3) else "cyan", attrs=attrs)
     result += box(400, fy, 200, flow["failure"][0], flow["failure"][1], "rose",
                   attrs='id="failure-node" class="node error" tabindex="0" role="button" aria-pressed="false" aria-label="Inspect failure branch" data-step="failure"')
     first = flow["steps"][0]
     result += '<rect x="660" y="108" width="510" height="704" rx="12" fill="#152135" stroke="#334155"/>'
+    # An image in Markdown never runs the script, so it shows a note for every step.
+    result += '<g id="notes">'
+    for i, (_, _, detail) in enumerate(flow["steps"]):
+        result += lines(detail, 690, 152 + i*115, width=58, size=13, gap=20)
+    result += '</g><g id="inspector" display="none">'
     result += '<text class="label" x="690" y="151">STEP INSPECTOR</text><text id="step-number" class="subtitle" x="690" y="185" role="status" aria-live="polite">Step 1 of 6</text>'
     result += f'<text id="step-title" class="name" x="690" y="226">{esc(first[0])}</text>'
     result += lines(first[2], 690, 272, width=43, gap=28).replace('<text ', '<text id="detail" ', 1)
@@ -177,9 +187,9 @@ def flow_svg(flow):
     for ident, title, x, y, w in [('prev', 'Previous', 690, 600, 140), ('next', 'Next', 850, 600, 140),
                                   ('reset', 'Reset', 690, 666, 140), ('failure', 'Inspect failure', 850, 666, 280)]:
         result += f'<g id="{ident}" class="control" role="button" tabindex="0" aria-label="{title}"><rect x="{x}" y="{y}" width="{w}" height="46" rx="6" fill="#1e293b" stroke="#64748b"/><text x="{x+w/2}" y="{y+29}" font-size="15" text-anchor="middle">{title}</text></g>'
-    result += f'<a href="../{esc(flow["guide"])}" target="_top"><text x="690" y="766" fill="#22d3ee" font-size="14" text-decoration="underline">Open the related guide →</text></a>'
+    result += f'<a href="../{esc(flow["guide"])}" target="_top"><text x="690" y="766" fill="#22d3ee" font-size="14" text-decoration="underline">Open the related guide →</text></a></g>'
     result += '<text class="label" x="40" y="852">Cyan: application / execution · Violet: persistence / proof · Rose: failure outcome</text>'
-    result += '<text class="label" x="40" y="876">Conceptual path; detailed implementation and evidence limits are in the guide.</text>'
+    result += '<text class="label" x="40" y="876">A conceptual path. The related guide has the details and limits.</text>'
     data = json.dumps({"steps": flow["steps"], "failure": flow["failure"]}, ensure_ascii=True).replace('</', '<\\/')
     result += '''<script><![CDATA[
 (() => {
@@ -187,6 +197,8 @@ def flow_svg(flow):
   let selected = 0;
   const nodes = Array.from(document.querySelectorAll('[data-step]'));
   const root = document.documentElement;
+  document.getElementById('notes').setAttribute('display', 'none');
+  document.getElementById('inspector').removeAttribute('display');
   function select(value) {
     selected = value;
     const failed = value === 'failure';
@@ -264,7 +276,7 @@ def static_diagrams():
     s += '<text class="label" x="40" y="778">Cyan: callers · Green: execution · Violet: persistence · Amber: policy · Rose: output safety</text></svg>'
     diagrams['architecture'] = s
 
-    s = svg_start('Cells: local atomicity, explicit coordination', 'Proposed inventory and order domain. Transactions remain within each cell; workflow calls and external effects need receipts.', height=720)
+    s = svg_start('Cells: local atomicity, explicit coordination', 'An order cell and an inventory cell each keep their own transactions. A workflow coordinates them with command IDs and receipts.', height=720)
     s += '<rect x="30" y="150" width="430" height="350" rx="12" fill="none" stroke="#22d3ee" stroke-dasharray="8 4"/><rect x="740" y="150" width="430" height="350" rx="12" fill="none" stroke="#34d399" stroke-dasharray="8 4"/>'
     s += edge('M400 235H800','command ID + receipt',600,210) + edge('M955 290V390') + edge('M245 290V390')
     s += edge('M245 460V615H450') + edge('M750 615H955V460','replay-safe calls',1020,555)
@@ -273,11 +285,11 @@ def static_diagrams():
     s += box(90,390,310,'Order SQLite','State + command receipts','violet')
     s += box(800,390,310,'Inventory SQLite','Stock invariant + receipts','violet')
     s += box(450,580,300,'Workflow / outbox','Intent, retry, compensation','amber')
-    s += '<text class="title" x="40" y="45">Cells: local atomicity, explicit coordination</text><text class="subtitle" x="40" y="77">Proposed application model · Cellar does not establish a global ACID transaction</text>'
+    s += '<text class="title" x="40" y="45">Cells: local atomicity, explicit coordination</text><text class="subtitle" x="40" y="77">An order and its stock · Cellar has no transaction across cells</text>'
     s += '<text class="label" x="55" y="178">TRANSACTION BOUNDARY A</text><text class="label" x="765" y="178">TRANSACTION BOUNDARY B</text><text class="label" x="40" y="685">State invariants stay local. Cross-cell and external effects require an application protocol.</text></svg>'
     diagrams['cell-boundaries'] = s
 
-    s = svg_start('Fleet: qualify the intended failure domains', 'Proposed multi-zone topology. Shared object storage, ingress and peers must be qualified for the claimed failure model.', height=780)
+    s = svg_start('Fleet: nodes in separate failure domains', 'Three nodes in separate failure domains sit behind one ingress, share an object store and reach each other over an authenticated peer network.', height=780)
     for x, label in [(40,'FAILURE DOMAIN A'),(430,'FAILURE DOMAIN B'),(820,'FAILURE DOMAIN C')]:
         s += f'<rect x="{x}" y="250" width="340" height="280" rx="12" fill="none" stroke="#fbbf24" stroke-dasharray="8 4"/><text class="label" x="{x+20}" y="278">{label}</text>'
         s += edge(f'M600 200V230H{x+170}V310') + edge(f'M{x+170} 380V440') + edge(f'M{x+170} 500V555H600V610')
@@ -285,70 +297,108 @@ def static_diagrams():
     for x, label in [(70,'Node A'),(460,'Node B'),(850,'Node C')]:
         s += box(x,310,280,label,'Owner / runtime / peer auth','green') + box(x,440,280,'Persistent local disk','SQLite + follower / node logs','violet',h=60)
     s += box(400,610,400,'Shared object-store authority','Conditional ownership, LTX and recovery','violet',h=90)
-    s += '<text class="title" x="40" y="45">Fleet: qualify the intended failure domains</text><text class="subtitle" x="40" y="77">Proposed topology · independent zones and regions are not certified by the local reports</text>'
-    s += '<text class="label" x="40" y="747">Authenticated peer network links the nodes. Correlated store/network/disk failures need explicit tests.</text></svg>'
+    s += '<text class="title" x="40" y="45">Fleet: nodes in separate failure domains</text><text class="subtitle" x="40" y="77">Nodes share an object store and an authenticated peer network</text>'
+    s += '<text class="label" x="40" y="747">Peers copy logs to each other. Test any store, network or disk failure that can span domains.</text></svg>'
     diagrams['fleet-topology'] = s
 
-    s = svg_start('Teams: evidence travels with the release', 'Proposed team delivery loop from domain contract to implementation, qualification, operation and observed feedback.', height=650)
+    s = svg_start('Teams: evidence travels with the release', 'A loop from domain contract to implementation, qualification, rollout, operation and review.', height=650)
     for path in ['M330 220H430','M760 220H860','M1025 255V390','M860 425H760','M430 425H330','M165 390V255']:
         s += edge(path)
     for x,y,w,title,sub,c in [(40,185,290,'Domain contract','Invariant, identity and owner','cyan'),(430,185,330,'Native vertical slice','Receipts, schema and tests','green'),(860,185,290,'Release qualification','Exact artifact + failure evidence','amber'),(860,390,290,'Controlled rollout','Readiness + complete drain','green'),(430,390,330,'Operate and recover','SLO, command ledger, restore','violet'),(40,390,290,'Review observations','Incidents and changed assumptions','rose')]:
         s += box(x,y,w,title,sub,c)
-    s += '<text class="title" x="40" y="45">Teams: evidence travels with the release</text><text class="subtitle" x="40" y="77">Proposed ownership loop · a passing build is one input to a go/no-go decision</text>'
+    s += '<text class="title" x="40" y="45">Teams: evidence travels with the release</text><text class="subtitle" x="40" y="77">A passing build is one input to a go or no-go decision</text>'
     s += '<text class="label" x="40" y="556">Each boundary needs a named owner, versioned contract and reviewable evidence.</text><text class="label" x="40" y="588">Failed qualification remains visible. Runtime observations feed the next contract and test.</text></svg>'
     diagrams['team-delivery'] = s
     return diagrams
 
+# (path, summary, category) for documents outside the numbered guides and docs/design/.
+OTHERS = [
+    ('README.md', 'Every document, by task and by reader.', 'Reference'),
+    ('adr/README.md', 'When to record a decision, and the decisions so far.', 'Decision'),
+    ('adr/001-native-applications.md', 'Applications compile into native executables.', 'Decision'),
+    ('adr/002-cell-authority-and-proof.md', 'One owner per cell, and no reply without durability proof.', 'Decision'),
+    ('adr/003-explicit-host-lifetimes.md', 'Hosts pass configuration in and receive outcomes back.', 'Decision'),
+    ('adr/004-embedded-python.md', 'Trusted CPython runs inside the native host.', 'Decision'),
+    ('adr/005-embedded-javascript.md', 'JavaScript and TypeScript run in embedded V8 or Node.js.', 'Decision'),
+    ('templates/application-brief.md', 'Define the domain, workload, correctness and recovery needs.', 'Template'),
+    ('templates/service-contract.md', 'Publish identity, calls, retries and compatibility rules.', 'Template'),
+    ('templates/release-checklist.md', 'Check an exact release before it ships.', 'Template'),
+    ('templates/incident-record.md', 'Keep the facts of an incident and its recovery.', 'Template'),
+]
+READERS = ['builder', 'platform', 'operations', 'team']
+
+def heading(path):
+    """A document's own heading is its title everywhere."""
+    match = re.search(r'^# (.+)$', (DOCS / path).read_text(), re.M)
+    if not match:
+        raise ValueError(f'{path}: a document needs a heading')
+    return match[1].replace('`', '')
+
+def purpose(path):
+    match = re.search(r'^Purpose: (.+(?:\n.+)*)', (DOCS / path).read_text(), re.M)
+    if not match:
+        raise ValueError(f'{path}: a design document needs a Purpose line')
+    return re.sub(r'\[([^]]+)\]\([^)]+\)', r'\1', ' '.join(match[1].splitlines())).replace('`', '')
+
 def catalog():
-    entries = []
-    for n, (slug, title, summary, roles) in enumerate(GUIDES, 1):
-        entries.append(dict(path=f'{n:02}-{slug}.md', title=title, summary=summary,
-                            roles=roles.split(), category='Guide' if n < 22 else 'Reference'))
-    extras = [
-        ('README.md', 'Documentation library', 'Complete document list, visuals and role-based reading paths.', 'Reference'),
-        ('sources.md', 'Sources and evidence provenance', 'Reviewed baseline, source map and retained validation scope.', 'Reference'),
-        ('adr/README.md', 'Architecture decisions', 'Baseline records and rules for future decisions.', 'Decision'),
-        ('adr/001-native-applications.md', 'ADR 001 · Native applications', 'Factories compiled into verified native executables.', 'Decision'),
-        ('adr/002-cell-authority-and-proof.md', 'ADR 002 · Authority and proof', 'Epochs, local authority and output durability proof.', 'Decision'),
-        ('adr/003-explicit-host-lifetimes.md', 'ADR 003 · Explicit host lifetimes', 'Captured policies and returned lifecycle evidence.', 'Decision'),
-        ('adr/004-embedded-python.md', 'ADR 004 · Embedded Python', 'Trusted CPython, original invocation authority and verified process replacement.', 'Decision'),
-        ('adr/005-embedded-javascript.md', 'ADR 005 · Embedded JavaScript and TypeScript', 'Compiled npm business logic, scoped V8 promises and native SDK effects.', 'Decision'),
-        ('templates/application-brief.md', 'Application brief template', 'Define the domain, workload, correctness and recovery requirements.', 'Template'),
-        ('templates/service-contract.md', 'Service contract template', 'Publish identity, schemas, retry and compatibility semantics.', 'Template'),
-        ('templates/release-checklist.md', 'Release checklist template', 'Record candidate identity, gate evidence and go/no-go decision.', 'Template'),
-        ('templates/incident-record.md', 'Incident record template', 'Preserve outcomes, command ledger and recovery evidence.', 'Template'),
-    ]
-    for path, title, summary, category in extras:
-        entries.append(dict(path=path,title=title,summary=summary,
-                            roles=['builder','platform','operations','team'],category=category))
-    for path in sorted((DOCS / 'design').rglob('*.md')):
-        source = path.read_text()
-        title = re.search(r'^# (.+)$', source, re.M)
-        # Some design summaries wrap across lines in the source paragraph.
-        purpose = re.search(r'^Purpose: (.+(?:\n.+)*)', source, re.M)
-        if not title or not purpose:
-            raise ValueError(f'{path}: design documents need a title and Purpose line')
-        summary = re.sub(r'\[([^]]+)\]\([^)]+\)', r'\1', ' '.join(purpose[1].splitlines()))
-        entries.append(dict(path=str(path.relative_to(DOCS)), title=title[1],
-                            summary=summary,
-                            roles=['builder', 'platform', 'operations', 'team'],
-                            category='Design and evidence'))
-    return dict(schema_version=1, baseline=BASELINE, reviewed_date='2026-10-12',
-                documents=entries, visuals=visual_catalog(), flows=[{k:f[k] for k in ('id','title','guide','kind')} for f in FLOWS])
+    entries = [(f'{n:02}-{slug}.md', summary, readers.split(), 'Guide' if n not in (22, 23, 24, 25) else 'Reference')
+               for n, (slug, summary, readers) in enumerate(GUIDES, 1)]
+    entries += [(path, summary, READERS, category) for path, summary, category in OTHERS]
+    for file in sorted((DOCS / 'design').rglob('*.md')):
+        path = file.relative_to(DOCS).as_posix()
+        entries.append((path, purpose(path), READERS, 'Design'))
+    return dict(schema_version=1,
+                documents=[dict(path=path, title=heading(path), summary=summary, roles=readers, category=category)
+                           for path, summary, readers, category in entries],
+                visuals=visual_catalog(),
+                flows=[{key: flow[key] for key in ('id', 'title', 'guide', 'kind')} for flow in FLOWS])
+
+def crates_io_readme(readme):
+    """The README that crates.io shows, where a relative link has nothing to resolve against."""
+    version = re.search(r'^version = "([^"]+)"$', readme.with_name('Cargo.toml').read_text(), re.M)[1]
+    folder = readme.parent.relative_to(ROOT).as_posix()
+
+    def absolute(target, image):
+        if target.startswith('#') or re.match(r'[a-z][a-z0-9+.-]*:', target):
+            return target
+        path, mark, fragment = target.partition('#')
+        path = os.path.normpath(f'{folder}/{path}')
+        if image:
+            base = f'https://raw.githubusercontent.com/{REPOSITORY}/v{version}'
+        else:
+            kind = 'tree' if (ROOT / path).is_dir() else 'blob'
+            base = f'https://github.com/{REPOSITORY}/{kind}/v{version}'
+        return f'{base}/{path}{mark}{fragment}'
+
+    def convert(text):
+        text = re.sub(r'(!?)\[((?:[^\[\]]|\[[^\]]*\])*)\]\(([^)\s]+)\)',
+                      lambda m: f'{m[1]}[{m[2]}]({absolute(m[3], bool(m[1]))})', text)
+        return re.sub(r'(<(img|a)\b[^>]*\b(?:src|href)=")([^"]+)',
+                      lambda m: m[1] + absolute(m[3], m[2] == 'img'), text)
+
+    # Leave fenced code alone: indexing and calls can look like links.
+    parts = re.split(r'(^```.*?^```[ \t]*$)', readme.read_text(), flags=re.M | re.S)
+    return ''.join(part if index % 2 else convert(part) for index, part in enumerate(parts))
+
+def outputs():
+    """Map every generated file to its content."""
+    diagrams = {**static_diagrams(), **illustrations(), **{f'{flow["id"]}-flow': flow_svg(flow) for flow in FLOWS}}
+    files = {DOCS / 'diagrams' / f'{slug}.svg': COPYRIGHT + svg + '\n' for slug, svg in diagrams.items()}
+    data = catalog()
+    files[DOCS / 'catalog.json'] = json.dumps(data, indent=2, ensure_ascii=False) + '\n'
+    serialized = json.dumps(data, ensure_ascii=True).replace('</', '<\\/')
+    template = (ROOT / 'tools/docs/explorer.html').read_text()
+    files[DOCS / 'index.html'] = template.replace('/*CATALOG*/null', serialized)
+    for published in sorted((ROOT / 'crates').glob('*/README.crates.io.md')):
+        files[published] = crates_io_readme(published.with_name('README.md'))
+    return files
 
 def build():
-    (DOCS / 'diagrams').mkdir(parents=True, exist_ok=True)
-    diagrams = {**static_diagrams(), **illustrations()}
-    for slug, svg in diagrams.items():
-        (DOCS / 'diagrams' / f'{slug}.svg').write_text('<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->\n\n' + svg + '\n')
-    for flow in FLOWS:
-        (DOCS / 'diagrams' / f'{flow["id"]}-flow.svg').write_text('<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->\n\n' + flow_svg(flow) + '\n')
-    data = catalog()
-    (DOCS / 'catalog.json').write_text(json.dumps(data, indent=2, ensure_ascii=False) + '\n')
-    template = (ROOT / 'tools/docs/explorer.html').read_text()
-    serialized = json.dumps(data, ensure_ascii=True).replace('</', '<\\/')
-    (DOCS / 'index.html').write_text(template.replace('/*CATALOG*/null', serialized))
-    print(f'Generated {len(data["documents"])} catalog entries, {len(diagrams) + len(FLOWS)} SVGs and offline explorer.')
+    files = outputs()
+    for path, content in files.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+    print(f'Wrote {len(files)} generated files.')
 
 if __name__ == '__main__':
     build()

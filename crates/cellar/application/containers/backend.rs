@@ -166,7 +166,7 @@ impl ContainerSessionRequest {
 }
 
 /// Provider-owned interactive process opened by one invocation; see
-/// `docs/design/multi-raft/cell-groups/container-sessions.md`. The provider
+/// `docs/design/multi-raft/primitives.md`. The provider
 /// keeps the process streams and ends them at the opening deadline and on
 /// revocation. Nothing reconnects: a later invocation opens a new session.
 pub trait ContainerSession: Send + Sync {
@@ -194,7 +194,7 @@ pub trait ContainerSession: Send + Sync {
 /// actual execution fencing and preserve original uncertain-operation identities.
 /// Identity and body limits are immutable and participate in the class schema.
 /// Interactive processes and ports need provider-owned sessions
-/// (`docs/design/multi-raft/cell-groups/container-sessions.md`); only an
+/// (`docs/design/multi-raft/primitives.md`); only an
 /// adapter declaring `supports_sessions` receives `Exec`, `WaitPort` or
 /// `FetchPort`. A provider with leased relay custody can also opt in to
 /// `UpgradePort` for the shared WebSocket owner.

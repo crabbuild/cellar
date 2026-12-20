@@ -5,7 +5,7 @@
 //! A shared parent opens a named child cell whose class the adapter declared
 //! with the parent. The native facet manager owns the child's database inside
 //! the parent image; this module only validates guest values and keeps the
-//! invocation's handles. See `docs/design/multi-raft/cell-groups/facets.md`.
+//! invocation's handles. See `docs/design/multi-raft/primitives.md`.
 
 use crate::values::{self, field};
 use anyhow::{ensure, Context as _, Result};

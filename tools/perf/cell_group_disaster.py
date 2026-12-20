@@ -760,7 +760,7 @@ def verify(root):
         cohorts.append({**{key: cohort[key] for key in ('ordinal', 'repetition', 'image_mode', 'occupancy')},
                         'metrics': metrics, 'scenarios': scenarios,
                         'gates': campaign.numeric_gates(profile, metrics)})
-    catalog = campaign.ROOT / 'docs/design/multi-raft/cell-groups/profiles.json'
+    catalog = campaign.ROOT / 'tools/multi-raft/release/profiles.json'
     release = settings['profiles_sha256'] == campaign.digest(catalog)
     qualified = release and all(gate['status'] == 'passed' for row in cohorts for gate in row['gates'].values())
     return {'verified': True, 'profile': PROFILE, 'cohorts': cohorts, 'qualified': qualified,

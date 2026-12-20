@@ -1,68 +1,131 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# Capacity planning and scaling
+# Capacity and scaling
 
-Size a fleet from measured traffic, active cells, state growth and recovery
-cost. Independent cells can distribute work across nodes; one hot cell retains
-one owner. Budget admission, memory, disk and proof latency together, then
-test the intended workload and failure conditions.
+Find what limits your fleet, measure it with your own workload, and change the
+setting that matters.
 
-![Fleet capacity boundaries](diagrams/fleet-topology.svg)
+Every request passes these steps. Any one of them can be the limit:
 
-## Budget the whole system
+```mermaid
+flowchart LR
+    A["Application slot"] --> C["Cell slot"]
+    C --> R{"Cell in memory?"}
+    R -->|No| V["Activation slot, then restore"]
+    R -->|Yes| S["Handler and SQLite"]
+    V --> S
+    S --> P["Durability proof"]
+    P --> O["Reply"]
+```
 
-| Budget | Includes | Common mistaken assumption |
+More nodes hold more cells. They do not make one cell faster, because a cell has
+one owner at a time.
+
+## Know the limits of a node
+
+| Limit | Option | What happens at the limit |
 | --- | --- | --- |
-| Request admission | Root events, nested calls and post-response work | A completed response has released every slot |
-| Cell admission | Concurrent calls and transaction contention | More nodes split a single hot cell |
-| Residency / routes | Residents, idle cache, owned/alarmed/inflight records | Route-cache bound is total memory bound |
-| Memory | Workers, buffers, streams, DB pages, logs and filesystem cache | RSS alone describes cgroup pressure |
-| Disk | SQLite, WAL/LTX, local logs, restore workspace and caches | Object storage removes local disk requirements |
-| Store/network | CAS, proofs, upload, range hydration, peer logs | All S3-shaped backends have identical semantics |
+| Application requests | `CELLAR_MAX_REQUESTS`, unlimited when unset | 503, `Worker refused: node is at its stateless request limit` |
+| Requests in one cell | `CELLAR_MAX_CELL_REQUESTS` | 503 with `Retry-After` and `x-cellar-overload: cell` |
+| Cold starts at once | `CELLAR_ACTIVATIONS` | Cold cells queue |
+| Cells in memory | `CELLAR_MAX_RESIDENT_CELLS`, unlimited when unset | A new cell starts on a node with room, or waits until an idle cell leaves |
+| Memory | `CELLAR_MAX_RSS_MB`, 80% of memory when unset | The node takes no new cells and gives up idle ones |
+| Local copies of idle cells | `CELLAR_LOCAL_CACHE_MAX_BYTES` | Old copies are deleted. The next start restores from the bucket |
+| Open files | Your operating system | The log shows `file_limit_bounds_residency` |
 
-Explicitly set finite stateless admission for production candidates. Library
-default is 64 per script pool; CLI admission is unbounded when its request
-limit is unset. Pools in old/new generations can coexist. Background work
-retains slots, so nested call chains need a realistic saturation test.
+- **Set `CELLAR_MAX_REQUESTS` in production.** An unlimited node accepts work that
+  it cannot finish.
+- A slot stays taken until background work ends, not only until the reply leaves.
+- An embedded host sets the same limits with `RuntimePolicy` and `ActorPolicy`. See
+  [configuration](11-configuration.md).
 
-## Establish the operating envelope
+Plan disk space for three things: the databases of cells in memory, the local
+copies of idle cells, and the follower logs that this node keeps for its peers.
 
-Record offered arrivals independently of completion, concurrency, queue depth,
-success/rejection/ambiguity and per-operation latency. A closed-loop generator
-slows arrivals when responses slow and can conceal overload. Test independently
-arriving load, bounded bursts, large bodies, slow clients, skewed keys, growing
-data and background activity. Report sample duration, warmup, percentile method,
-repetitions and failed runs.
+## See what limits you
 
-For initial estimates, use average in-flight work ≈ arrival rate × average
-time in system for a stable interval. This is a planning estimate, not a safety
-bound or a p99 sizing formula. Measure memory per active workload shape and
-reserve headroom for recovery, rolling generations and dependency outages.
-Measure separate hot-cell capacity; use domain-safe partition changes when a
-single authority saturates.
+Ask the node, on its internal listener:
 
-Define a maximum sustainable envelope only after the target workload meets its
-SLO, correctness ledger, resource headroom and recovery objectives through a
-soak and failure run. Scale-out can increase shared-store contention and
-handoff activity. Add one dimension at a time and preserve evidence.
+```sh
+curl -s http://10.0.1.11:8081/state | jq '{
+  owned_cells, occupied, activation_waiting, capacity_waiting,
+  shedding, in_use_bytes, output_proofs
+}'
+```
 
-## What the repository's reference demonstrates
+| Signal | The limit is | Change this first |
+| --- | --- | --- |
+| `activation_waiting` stays above zero | Cold starts | Keep cells in memory longer, then raise `CELLAR_ACTIVATIONS` |
+| `capacity_waiting` stays above zero | Cells in memory, or memory itself | Add a node, or raise `CELLAR_MAX_RESIDENT_CELLS` if memory allows |
+| `shedding` is `"memory"` or `"rss-hard"` | Memory | Add memory or a node, and count what your containers reserve |
+| `output_proofs.elapsed_us` grows faster than `started` | Durability proofs | Check followers and the object store. See [fleet durability](design/fleet-durability.md) |
+| Clients get 503 with `Worker refused` | Application requests | Shorten handlers, then raise `CELLAR_MAX_REQUESTS` |
+| Clients get `x-cellar-overload: cell` | One busy cell | [Split the cell](#relieve-a-hot-cell) |
+| Clients get `x-cellar-overload: application` | The [Python or JavaScript runtime](design/language-runtimes.md) | Raise that runtime's own limits |
 
-The retained 10,000-cell run acknowledged 34,230 writes in bucket mode and
-23,314 in fleet mode, reconciled all counters, and passed 14 SDK stop proofs.
-Three nodes shared one VM, disk and RustFS server; each node had one CPU and
-2 GiB RAM. State overwrote small 1-KiB payloads. The earlier image predates
-route-cache and typed-fencing changes. Its 82.6–134.8 acknowledged writes/s
-observations are workload measurements, not a sizing recommendation. Fleet
-proof can fall back to bucket proof, so these timings do not isolate follower
-proof performance.
+`output_proofs` counts waits since the node started. Read it twice and compare the
+two samples to get the average wait between them.
 
-The later zero-cache 1,000-cell run provides narrower routing/recovery evidence.
-Neither run establishes arbitrary production fleet size, multi-zone resilience,
-hot-key capacity, growing datasets or long-soak stability. Re-run the exact
-release image on the proposed infrastructure. See [evidence](sources.md) and
-[qualification matrix](19-testing-qualification.md).
+## Relieve a hot cell
 
-Sources: [runtime policy](../crates/cellar/runtime/policy.rs),
-[performance harness](../tools/perf/README.md),
-[reference report](../tools/perf/results/2026-10-12-embedded-10000-reference.md).
+In the [console](../crates/cellar-admin/README.md), open a node and choose **Inspect
+owned cells**. The **Active requests** column shows which cells are busy.
+
+No setting makes one cell use two nodes. Change the model instead:
+
+| The busy cell holds | Change |
+| --- | --- |
+| Independent items under one key | Use a narrower key, such as `tenant/order` in place of `tenant` |
+| A counter or an aggregate | Write to several shard cells, and combine them on read |
+| Slow outbound calls | Move them to a [queue or workflow](08-asynchronous-work.md) |
+| Many readers of the same value | Cache it outside the cell, with a lifetime that your business accepts |
+
+See [cell modeling](04-cell-modeling.md) for how to choose a key.
+
+## Measure your own workload
+
+Numbers from another machine or another application do not transfer. Build your own
+baseline:
+
+1. **Write down the target**: arrival rate, read and write mix, payload sizes, cell
+   count, and how requests spread over cells.
+2. **Send requests at that rate**, whether or not earlier ones have finished. A
+   client that waits for each reply slows down with the server and hides overload.
+3. **Count replies by kind**: success, refusal, error and unknown outcome. A fast
+   refusal is not throughput.
+4. **Add the awkward cases**: one hot cell, cold cells, large bodies, slow clients,
+   background work.
+5. **Run until data has grown** and alarms, compaction and evictions have happened.
+6. **Remove a node under load.** The rest must still meet the target.
+
+For a first estimate, requests in flight equal the arrival rate multiplied by the
+average time per request. At 400 requests each second and 50 ms each, plan for 20 at
+once on average, then leave room for bursts.
+
+The [fleet load tool](../tools/perf/README.md#measure-a-fleet) runs one and three
+nodes on your machine and checks every write that it was promised. Use it to compare
+two builds, not to size production.
+
+## Scale the fleet
+
+Keep enough headroom to lose one node. Scale out before the remaining nodes would
+reach a limit in the first table.
+
+| Change | What happens | Watch |
+| --- | --- | --- |
+| Add a node | Balanced nodes hand idle cells to it, a few at a time | `owned_cells` on each node, and `rebalanced` |
+| Remove a node | Its cells move to the others. Follow the [drain steps](17-operations.md#stop-a-node) | `activation_waiting` on the survivors |
+| Use nodes of different sizes | Each node gets a share set by `CELLAR_PLACEMENT_WEIGHT`, its CPU count when unset | Memory on the smallest node |
+| Pause movement | `POST /rebalance/pause` on the internal listener of each node | Resume with `POST /rebalance/resume` |
+
+- Balancing moves idle cells only. A busy cell stays where it is.
+- Every cold start and every move costs object-store requests, so a fleet that keeps
+  evicting cells can slow the store for everyone.
+- `CELLAR_PRESSURE_OWNERSHIP=sticky` keeps ownership on a node under memory pressure.
+  Its cells restart faster there, but the load does not move away.
+
+## Limits
+
+- Cellar does not add or remove machines. Your platform does.
+- Cells in a [Raft cell group](design/multi-raft/README.md) are placed by the
+  [fleet catalog](design/multi-raft/fleet-operations.md), not by this balancer.

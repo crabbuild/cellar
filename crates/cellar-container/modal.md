@@ -1,47 +1,98 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# Modal sandbox provider
+# Modal provider
 
-`modal::Modal` runs portable Linux sandbox operations through an authenticated
-[Modal gateway](../../examples/modal-sandbox-gateway/README.md). It supports
-lifecycle, durable reconciliation, bounded binary stdout and stderr, and file
-read, write, stat and direct-child listing.
+Run bounded commands and file operations for a cell in a Modal Sandbox, behind a
+gateway that you deploy.
+
+Status: **Experimental** · [Gateway](../../examples/modal-sandbox-gateway/README.md) · [Operation matrix](compatibility.md) · [Recovery](bindings.md) · [Scheduled cleanup](supervision.md)
+
+```mermaid
+flowchart LR
+    C["Cell"] --> H["Cellar host"]
+    H -->|"HTTPS and bearer secret"| G["Your Modal gateway function"]
+    G --> D["Modal Dict reservation"]
+    G --> S["Modal Sandbox"]
+```
+
+Test your own account, image and failure handling before you depend on this
+provider in production.
+
+## When to choose it
+
+| You need | Choose |
+| --- | --- |
+| Commands and files in a Modal Sandbox whose image and policy you control in Python | Modal |
+| Interactive processes, terminals or ports | [Cloudflare](cloudflare.md) or the [local engine](docker.md) |
+| A hosted service without a gateway to deploy | [E2B](e2b.md), [Daytona](daytona.md), [Runloop](runloop.md) or [Vercel](vercel.md) |
+
+## Configure it
+
+1. Deploy the [gateway app](../../examples/modal-sandbox-gateway/README.md) with your
+   image and network policy.
+2. Allow the host's outbound HTTP to reach the gateway URL.
+3. Register the provider under a slot name:
 
 ```rust,no_run
 use cellar_container::{modal::{Config, Modal}, Bindings, Ownership};
 use std::sync::Arc;
 
 fn configure(endpoint: &str, secret: String) -> anyhow::Result<Bindings> {
-    let config = Config::new(endpoint, "build-fleet", secret, "cellar-modal-python-v1",
-        Ownership::LocalChecksAndExpiry)?
-        .binding("builds")?;
+    let config = Config::new(
+        endpoint,
+        "build-fleet",
+        secret,
+        "cellar-modal-python-v1",
+        Ownership::LocalChecksAndExpiry,
+    )?
+    .binding("builds")?;
     let mut bindings = Bindings::default();
     bindings.insert("builds", Arc::new(Modal::new(config)))?;
     Ok(bindings)
 }
 ```
 
-Enable host SDK fetch access to the HTTPS gateway URL. Keep the gateway
-profile and deployment available while its Cellar bindings remain active.
-The image needs Python 3 for file operations. Each operation has a 1 MiB
-payload limit in addition to the host's byte limit.
+Application code selects the slot by name. [Named slots](bindings.md) shows the calls
+in each language.
 
-Modal Sandboxes use blocked outbound networking by default in this profile.
-Internet access requires opt-in in the host configuration, the gateway and the
-start request. Modal enforces the sandbox lifetime, which defaults to five minutes.
-Each command has its own execution deadline. If output exceeds the limit the
-gateway stops collecting it and the Modal execution deadline still applies.
+## Options
 
-The gateway reserves each generated name in a Modal Dict before creating the
-sandbox. It uses the original sandbox ID and binding tags for subsequent
-operations. After a lost create reply, a surviving sandbox can be recovered
-by name and tags. If neither the gateway record nor Modal can provide identity
-evidence, Cellar retains the unresolved journal entry. Reconciliation never
-re-creates a missing sandbox.
+| Option | Default | Meaning |
+| --- | --- | --- |
+| Endpoint, profile | Required | The gateway's HTTPS URL, ending in `/`, and the profile it was deployed with |
+| Namespace | Required | A stable name that is unique to this Cellar installation |
+| `binding` | `container` | Slot name |
+| `lifetime_seconds` | 300 | 1 to 86,400. Modal stops the sandbox at this age. |
+| `request_timeout_ms` | 30 seconds | 1 to 120 seconds for each operation |
+| `allow_internet` | `false` | Also needs the gateway's opt-in and `enable_internet` at start |
+| `helper_python` | `/usr/local/bin/python3` | Python 3 in the image, used for file operations |
 
-The profile requires `LocalChecksAndExpiry` ownership. Work already accepted by
-Modal can outlive a Cellar ownership change. The provider exposes a
-[maintenance backend](supervision.md) for supervised cleanup.
+## What it supports
 
-See [Modal Sandboxes](https://modal.com/docs/guide/sandboxes) and the
-[provider matrix](compatibility.md).
+| Capability | Behavior |
+| --- | --- |
+| Lifecycle | `start`, `running`, `reconcile`, `destroy` |
+| Commands | `exec_output` as the image's user. The working directory must be absolute. |
+| Files | Read, write, stat and list |
+| Payload | Up to 1 MiB for each operation, within the host's own limit |
+| Start options | Custom entrypoint, environment, up to eight labels |
+| Everything else | Refused before any request, including an exec `user` |
+
+## Cleanup and recovery
+
+- The gateway records each reservation in a Modal Dict before it creates a sandbox.
+  After a lost reply, `reconcile` finds the sandbox by name and tags.
+- If neither the Dict nor Modal can identify the sandbox, the reservation stays
+  pending. Cellar never creates a replacement on its own.
+- Cellar checks ownership around each request, but it cannot revoke a request that
+  Modal already accepted.
+- Register the [maintenance backend](supervision.md) to delete sandboxes after
+  application activity stops.
+
+## Credentials
+
+The host and the gateway share one bearer secret. Store it in the host's secret store
+and in a Modal Secret. It reaches neither guest code nor the cell's journal.
+
+Keep the app, its profile and its Dict deployed until every sandbox that uses them is
+destroyed. Deploy image or policy changes as a separate app with a new profile.

@@ -2,58 +2,75 @@
 
 # Static assets
 
-Package a website with its native application and access it through an asset binding.
+Package files with your application, and choose which requests your code sees first.
 
-## How it works
-
-`project.json` packages `assets/` as `ASSETS`. Normal asset requests serve the
-website directly; `/assets-binding/index.html` enters the Rust handler and fetches
-the same index through `Context::assets`.
-
-Read the [Rust source](../main.rs) and [project configuration](project.json). The
-handler is a module compiled into `cellar-native-examples` by
-[main.rs](../main.rs), rather than a standalone `rustc` input.
-
-## Run end to end
-
-Prerequisites: Rust 1.94.1 or newer, Cargo, the workspace's native C/C++ build tools,
-and curl. Run commands from the repository root. Follow [AGENTS.md](../../AGENTS.md)
-for local builds. The local walkthrough needs no
-external service or cloud credential.
-
-In terminal 1:
+## Run it
 
 ```sh
 cargo run -p cellar-main --bin cellar --locked -- \
-  dev examples/static-assets/project.json --no-watch --clean
+  dev examples/static-assets/project.json
 ```
 
-Wait for the `ready` URL before sending requests. The first run compiles the native
-executable. `--clean` resets only this project's local tutorial state; omit it when
-restarting to test persistence.
+When it prints `ready`, open a second terminal.
+[Run an example](../README.md#run-an-example) lists prerequisites and options.
 
-In terminal 2:
+## Try it
 
 ```sh
-curl -sS -w '\n' http://127.0.0.1:9876/
-curl -sS -w '\n' http://127.0.0.1:9876/assets-binding/index.html
+# Cellar answers with the file. Your code does not run.
+curl -sS http://127.0.0.1:9876/ | grep '<h1>'
+# <h1>Assets served by Cellar</h1>
+
+# Your handler runs, and reads the same file through its binding.
+curl -sS http://127.0.0.1:9876/assets-binding/index.html | grep '<h1>'
+# <h1>Assets served by Cellar</h1>
 ```
 
-## Expected output and interpretation
+## The key code
 
-Both requests return HTTP 200 and HTML containing `<title>Cellar native assets</title>`
-and `<h1>Assets served by Cellar</h1>`. Open `http://127.0.0.1:9876/` in a browser to
-view it. Matching content proves normal asset routing and Rust binding access reach the
-same packaged file. The asset directory is project-local so packaging can stage it
-safely.
+The [project file](project.json) names the directory, the binding and the routes
+that run your code first:
 
-## Stop, restart and cleanup
+```json
+{
+  "primary": {
+    "assets": {
+      "directory": "assets",
+      "binding": "ASSETS",
+      "run_worker_first": ["/assets-binding/*"]
+    }
+  }
+}
+```
 
-Press Ctrl-C in terminal 1 and let the host stop. Local state lives in
-`examples/static-assets/.cellar`. Restart with the same command without
-`--clean` to retain it; add `--clean` on the next start to reset this example. Stop
-before running another example on port 9876, or choose another `--port` and change the
-request URLs. JSON field order is not significant.
+The handler changes the path, then fetches the file, from
+[examples/main.rs](../main.rs):
 
-The [catalog](../README.md) includes automated verification, packaging and the
-[application-builder roadmap](../ROADMAP.md).
+```rust
+let mut request = request;
+let mut url = url;
+url.set_path("/");
+request.url = url.into();
+Ok(Output::Http(
+    context.assets("ASSETS")?.fetch(&context, request).await?,
+))
+```
+
+## How it works
+
+| Request | Answered by |
+| --- | --- |
+| `GET` or `HEAD` for a path that has a file | The file |
+| Any path under `/assets-binding/` | Your handler, because `run_worker_first` lists it |
+| Everything else | Your handler |
+
+## Adapt it
+
+| Concern | Change |
+| --- | --- |
+| Private files | Cellar serves assets to anyone. List the path in `run_worker_first`, check the caller, then fetch the file. |
+| Single-page apps | Set `not_found_handling` to `single-page-application`, so unknown paths return `index.html`. |
+| Headers and redirects | Add a `_headers` or a `_redirects` file to the directory. |
+| Releases | `cellar build` copies the files into the package and records their digests. |
+
+Next: [packaging and deployment](../../docs/12-packaging-deployment.md).

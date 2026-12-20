@@ -2,70 +2,84 @@
 
 # cellar-native
 
-Rust values, codecs and web primitives shared by Cellar's runtime adapters.
-This crate operates on caller-owned values without a JavaScript engine.
-The host supplies invocation dispatch, cell authority and durability; application
-code normally accesses these primitives through [`cellar::sdk`](../cellar/README.md).
+Values, codecs and web primitives that Cellar's runtime and language adapters share:
+structured values, RPC envelopes, hashing, compression, streams, URLs and forms.
+
+They work on plain Rust values, without a node, a cell or a JavaScript engine.
+Applications reach them through [`cellar::sdk`](../cellar/README.md).
 
 ![Caller-owned Rust values pass through native primitives to owned results; the host separately supplies runtime authority.](../../docs/diagrams/native-primitives.svg)
 
-These primitives transform values. Use the SDK when an operation also needs
-cell authority, tracked work or durability proof.
+## Use a primitive
 
-## Find a primitive
+Compress and hash a text in chunks, then read it back. From
+[examples/primitives.rs](examples/primitives.rs):
 
-| Module | Responsibility |
-| --- | --- |
-| [`cell_id`](cell_id.rs) | Namespace-derived cell IDs and identity validation |
-| [`clone`](clone/mod.rs) | Structured values, graph encoding and decoding |
-| [`rpc`](rpc.rs) | Structured response and remote-error envelopes |
-| [`json`](json.rs) | JSON conversion for structured values |
-| [`sql`](sql/mod.rs) | SQL values and parameter binding |
-| [`streams`](streams.rs) | Owned byte streams |
-| [`web`](web/mod.rs) | HTTP-related values, blobs, forms and URL patterns |
-| [`encoding`](encoding.rs) | Text encoding and decoding |
-| [`compression`](compression.rs) | Whole-buffer and streaming compression |
-| [`crypto`](crypto.rs) | Hashing, keys, signatures and cryptographic operations |
-| [`call_order`](call_order.rs) / [`event_context`](event_context.rs) | Call ordering and event-context primitives |
-
-Resource state belongs to the caller and is released on drop. Primitive values
-do not grant permission to access a cell or extend an invocation's lifetime.
-Use SDK contexts and handles for operations that require runtime authority.
-
-## Run the example
-
-The [primitives example](examples/primitives.rs) compresses text, computes a
-SHA-256 digest, matches an upload route and round-trips a multipart form.
-Run it from the repository root, following
-[build guidance](../../AGENTS.md#build-and-validation):
+```rust
+let mut compressor = CompressionStream::new("gzip", false).unwrap();
+let mut compressed = Vec::new();
+let mut digest = DigestStream::new(HashAlgorithm::Sha256.into());
+for chunk in source.as_bytes().chunks(7) {
+    digest.update(chunk);
+    compressed.extend(compressor.push(chunk)?);
+}
+compressed.extend(compressor.finish()?);
+let decoded = transform("gunzip", &compressed)?;
+assert_eq!(decoded, source.as_bytes());
+```
 
 ```sh
 cargo run -p cellar-native --example primitives --locked
 ```
 
-The program verifies the decoded content and prints the upload size and digest.
-It needs no node, bucket or running Cellar application.
+The program also matches a URL pattern and round-trips a multipart form. It needs no
+bucket and no running application.
 
-## Use codecs at their owning boundary
+## Find a module
 
-Validate untrusted input and handle decoding failures. Structured values have
-encoding and graph limits; a host may impose lower application budgets.
-Preserve the distinction between an encoded remote failure and a malformed
-response. For application-facing calls, use the SDK's `encode_rpc`, `decode_rpc`
-and `decode_rpc_result` helpers rather than inventing another envelope.
+| Module | Provides |
+| --- | --- |
+| [`cell_id`](cell_id.rs) | Cell IDs, derived from a namespace and a name |
+| [`clone`](clone/mod.rs) | Structured values: graphs, cycles, typed buffers and dates |
+| [`rpc`](rpc.rs) | The envelope that carries a result or a remote error |
+| [`json`](json.rs), [`sql`](sql/mod.rs) | Conversion to JSON and to SQL parameters |
+| [`streams`](streams.rs), [`web`](web/mod.rs) | Byte streams, URLs, headers, forms, abort signals and events |
+| [`encoding`](encoding.rs), [`compression`](compression.rs), [`crypto`](crypto.rs) | Text encodings, compression, hashes, keys and signatures |
+| [`call_order`](call_order.rs), [`event_context`](event_context.rs) | The order of calls, and the state of one event |
 
-See [routing and RPC](../../docs/07-routing-rpc.md),
-[integrations](../../docs/09-integrations.md) and the
-[SDK API map](../../docs/22-api-reference.md) for the host contracts.
+## What belongs here
 
-## Validate changes
+| Here | In the host, not here |
+| --- | --- |
+| Turn bytes into values and back | Decide who may read a cell |
+| Enforce size and depth limits that the caller passes in | Choose those limits |
+| Keep state in a value that the caller owns and drops | Track tasks, invocations and shutdown |
+| Return an error for malformed input | Retry, route or prove durability |
 
-Run the crate's unit and documentation tests from the repository root:
+## Change it safely
+
+- **Treat every input as untrusted.** Return an error, and never panic on bad bytes.
+- **Encoded values outlive the process.** Cells store structured values, and nodes send
+  them to each other. A change to the encoding in `clone`, `cell_id` or `rpc` can make
+  stored data unreadable or address another cell.
+- **Keep two failures apart:** a remote error that was decoded correctly, and a response
+  that could not be decoded.
+- **Reuse the envelope.** Call `encode_rpc`, `decode_rpc` and `decode_rpc_result` from the
+  SDK instead of adding another format.
+- **Add no JavaScript engine**, directly or through a dependency.
+
+## Test it
 
 ```sh
-cargo test -p cellar-native --locked
+cargo nextest run -p cellar-native --locked
+cargo test -p cellar-native --doc --locked
+python3 tools/check_native_dependencies.py
 ```
 
-Changes to value encoding, identity or error envelopes also need the relevant
-SDK integration tests. Follow the [SDK CI workflow](../../.github/workflows/native-sdk.yml)
-for full workspace validation.
+A change to an encoding, an identity or an error envelope also needs the
+[SDK integration tests](../../docs/19-testing-qualification.md), because the Python and
+JavaScript adapters read the same bytes.
+
+[Routing and RPC](../../docs/07-routing-rpc.md) and
+[integrations](../../docs/09-integrations.md) show these values from the application's
+side.

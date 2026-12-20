@@ -1,29 +1,62 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# Incident and recovery record template
+# Incident record template
 
-Preserve observations before changing authority or deleting state. Keep secrets
-and customer payloads out of the incident record. Complete the timeline and
-command reconciliation before closing the incident; assign an owner and due
-date to every follow-up.
+Use it from the first minute of an incident that affects data, ownership or availability.
 
-| Field | Required content |
+**Save the facts before you change anything.** Do not delete leases, logs, disks or bucket
+objects to make a node start. Keep secrets and customer data out of this record.
+
+## Summary
+
+| Item | Value |
 | --- | --- |
-| Incident ID / lead / severity | Business-impact classification and accountable responder |
-| Start/detection/containment/recovery times | Timestamp with timezone and evidence source |
-| Affected artifact/environment | SHA/digest, effective policies, store, topology and nodes |
-| Customer impact | Failed, delayed and ambiguous operations; affected tenants |
-| Framework outcome | Exact `NodeOutcome`, typed fence reason and relevant errors |
-| Drain evidence | Every phase, pending events/dispatches, timeout/deadline and stop mode |
-| Recovery set | Lease/log/LTX/local/object evidence preserved and access location |
-| Command ledger | Acknowledged versus ambiguous; receipt reconciliation method/results |
-| Actions | Ordered commands/changes, owner, intent and observed outcome |
-| Resume criteria | Valid authority, reconciled state, business probes and new writes |
-| RPO/RTO outcome | Measured against agreed objectives |
-| Follow-ups | Root-cause evidence, test/runbook changes, owners and dates |
+| ID, severity and lead | |
+| Started, detected, contained and recovered | Times with a time zone |
+| Version, nodes and object store | |
+| Who was affected | Tenants and operations |
+| Operations that failed, were late, or have an **unknown** result | One count for each |
 
-Record uncertainty explicitly. A lost report channel is not evidence of a fence;
-forced closure is not a graceful durability proof. Link
-[operations](../17-operations.md), [recovery](../18-recovery-backup.md) and
-[recovery flow](../diagrams/recovery-flow.svg). Review which release gate would
-have detected the failure and update that evidence requirement.
+## What Cellar reported
+
+| Item | Value |
+| --- | --- |
+| [Outcome of each node](../17-operations.md#read-the-shutdown-report) | `stopped`, `cancelled`, `fenced`, `core_failed` or `replication_failed`, with the reason |
+| Shutdown report | The whole report. Note a missing one too, because it proves nothing |
+| `GET /state` from the other nodes | |
+| Logs around the first failure | |
+
+## What you kept
+
+| Item | Where it is |
+| --- | --- |
+| Local disks of the affected nodes | |
+| Bucket objects: leases, node logs and cell history | |
+| List of commands that clients sent | |
+
+## Timeline
+
+| Time | Who | What they saw or changed | Result |
+| --- | --- | --- | --- |
+| | | | |
+
+## Resume
+
+Let traffic back only when each line is true:
+
+- [ ] The node reports ready, and the cause is known.
+- [ ] Every acknowledged command is present.
+- [ ] Every command without an answer is resolved, or listed with an owner.
+- [ ] A new write succeeds and survives a restart.
+
+## Afterwards
+
+| Item | Value |
+| --- | --- |
+| Data lost and time to recover, against the RPO and RTO | |
+| Cause, and how you know | |
+| Check that would have caught it | A row in [production readiness](../21-production-readiness.md) |
+| Follow-ups | Task, owner and date |
+
+Guides: [operations](../17-operations.md#triage-a-failure) and
+[recovery](../18-recovery-backup.md).

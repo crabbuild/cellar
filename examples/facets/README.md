@@ -1,60 +1,74 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# Loaded child facets
+# Facets
 
-Give a root cell a durable child component under the same owner.
+Give a cell a private child with its own code and its own database.
 
-## How it works
-
-A root Supervisor lazily loads a compiled child class as a named facet. The child has
-its own counter storage and lifetime under the root activation. POST increments; GET
-reads. The startup callback runs in root context and supplies only the loaded class.
-Facets are not independent fleet owners.
-
-Read the [Rust source](main.rs) and [project configuration](project.json). The
-handler is a module compiled into `cellar-native-examples` by
-[main.rs](../main.rs), rather than a standalone `rustc` input.
-
-## Run end to end
-
-Prerequisites: Rust 1.94.1 or newer, Cargo, the workspace's native C/C++ build tools,
-and curl. Run commands from the repository root. Follow [AGENTS.md](../../AGENTS.md)
-for local builds. The local walkthrough needs no
-external service or cloud credential.
-
-In terminal 1:
+## Run it
 
 ```sh
 cargo run -p cellar-main --bin cellar --locked -- \
-  dev examples/facets/project.json --no-watch --clean
+  dev examples/facets/project.json
 ```
 
-Wait for the `ready` URL before sending requests. The first run compiles the native
-executable. `--clean` resets only this project's local tutorial state; omit it when
-restarting to test persistence.
+When it prints `ready`, open a second terminal.
+[Run an example](../README.md#run-an-example) lists prerequisites and options.
 
-In terminal 2:
+## Try it
 
 ```sh
-curl -sS -w '\n' -X POST http://127.0.0.1:9876/facets/demo
-curl -sS -w '\n' http://127.0.0.1:9876/facets/demo
-curl -sS -w '\n' http://127.0.0.1:9876/facets/another
+# The supervisor cell "demo" forwards the request to its child.
+curl -sS -X POST http://127.0.0.1:9876/facets/demo
+# {"count":1}
+
+curl -sS http://127.0.0.1:9876/facets/demo
+# {"count":1}
+
+# Another supervisor has its own child.
+curl -sS http://127.0.0.1:9876/facets/another
+# {"count":0}
 ```
 
-## Expected output and interpretation
+## The key code
 
-The responses are `{"count":1}`, `{"count":1}` and `{"count":0}`. POST lazily loads and
-increments the child facet; GET reads the same child's storage. Another Supervisor has
-its own child state. Restart without `--clean` and GET `/facets/demo` to see 1 again.
-Durable facet storage remains under its root's ownership.
+The supervisor names a facet and says how to start it, from [main.rs](main.rs):
 
-## Stop, restart and cleanup
+```rust
+let child = facets.get(&context, "counter", |startup| {
+    Box::pin(async move {
+        let application = Registry::new(|_, _| Box::pin(async { Ok(Output::Done) }))
+            .cell("Leaf", |_, _| Ok(Arc::new(counter::Counter)))?;
+        let mut code = WorkerCode::new(Arc::new(application));
+        code.outbound = Outbound::Deny;
+        let worker = startup.loader("WORKERS")?.load(&startup, code)?;
+        Ok(Startup::new(worker.cell_class("Leaf")))
+    })
+})?;
+Ok(Output::Http(child.fetch(&context, request).await?))
+```
 
-Press Ctrl-C in terminal 1 and let the host stop. Local state lives in
-`examples/facets/.cellar`. Restart with the same command without `--clean` to
-retain it; add `--clean` on the next start to reset this example. Stop before running
-another example on port 9876, or choose another `--port` and change the request URLs.
-JSON field order is not significant.
+## How it works
 
-The [catalog](../README.md) includes automated verification, packaging and the
-[application-builder roadmap](../ROADMAP.md).
+```text
+ SUPERVISORS "demo"           one owner, one activation
+ ├── its own database
+ └── facet "counter"          class Leaf, loaded through WORKERS
+     └── its own database     count = 1
+```
+
+- The closure runs on the first use after the supervisor activates. Later calls reach
+  the running child.
+- The facet moves with its supervisor and keeps its database.
+- No other cell can address the facet. Every call goes through the supervisor.
+
+## Adapt it
+
+| Concern | Change |
+| --- | --- |
+| Trust | Loaded code is compiled Rust in your process. A facet is not a sandbox for untrusted code. |
+| Network access | `Outbound::Deny` refuses calls out of the child. `Outbound::Broker` sends them through a service that you choose. |
+| Removal | `facets.delete` erases the child's database and its own facets for good. `facets.abort` stops the child and keeps its data. |
+| Shared entities | Give something that others must reach [its own cell](../router/README.md) instead. |
+
+Next: [cell primitives](../../docs/design/cell-primitives.md) and
+[SDK and lifetimes](../../docs/05-sdk-and-lifetimes.md).

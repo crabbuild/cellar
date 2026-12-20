@@ -1,23 +1,23 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# JavaScript and TypeScript bridge throughput
+# JavaScript bridge benchmark
 
-This opt-in benchmark runs the **same typechecked TypeScript application** on
-embedded V8 and a Node.js child process. TypeScript is compiled before the test;
-there is no separate TypeScript interpreter or runtime tax to measure.
+Compare embedded V8 with Node.js by running one TypeScript application on both.
 
-The standalone Rust host uses the repository's shipped `release` profile and
-normal `Host::local` startup, routing, ownership, storage and replication. The
-benchmark creates a private SQLite development bucket, uses bucket durability,
-and never reads credentials or connects to a production fleet. Both backends
-use default bridge limits and two Tokio workers. The host binary includes both
-optional adapters solely to permit identical builds/configuration in this probe.
-Native-only Cellar binaries remain unchanged.
+[Other performance tools](../README.md) · [JavaScript adapter](../../../crates/cellar-javascript/README.md) · [Capacity planning](../../../docs/16-capacity-scaling.md)
 
-## Run
+```text
+ load client ──HTTP──► cellar-javascript-perf ──► app.ts on V8 or Node
+ 1 request per         release build, default        │ ctx.storage
+ connection            bridge limits                 ▼
+                                             local SQLite development bucket
+```
 
-Use Node 24+ and the repository Rust toolchain, following the
-[build rules](../../../AGENTS.md#build-and-validation). From the repository root:
+The benchmark runs on your machine only. It needs no credentials and no fleet.
+
+## Run it
+
+You need Node 24 or later and the repository's Rust toolchain:
 
 ```sh
 npm ci --prefix tools/javascript --ignore-scripts
@@ -25,65 +25,59 @@ node tools/perf/javascript/build.mjs
 cargo build --locked --release -p cellar-javascript --features embed,node \
   --bin cellar-javascript-perf
 node tools/perf/javascript/run.mjs
-python3 tools/perf/javascript/summarize.py .cellar/javascript-perf-<timestamp>
 ```
 
-The runner uses the host in the target directory that `cargo metadata` reports;
-set `CELLAR_PERF_HOST` to an executable's absolute path to use another one.
-Optional environment settings:
+Then summarize the directory that the run created:
 
-| Setting | Default |
+```sh
+python3 tools/perf/javascript/summarize.py "$(ls -td .cellar/javascript-perf-[0-9]* | head -1)"
+```
+
+To check the setup first, make a short run:
+
+```sh
+CELLAR_PERF_SECONDS=1 CELLAR_PERF_WARMUP=0 CELLAR_PERF_REPEATS=1 \
+  node tools/perf/javascript/run.mjs
+```
+
+## Choose what to measure
+
+| Workload | One request | What it tells you |
+| --- | --- | --- |
+| `echo-1k`, `echo-64k` | Returns the request body. The client checks every byte. | Cost of HTTP, encoding and the bridge |
+| `read` | Calls a cell, which reads its counter | Cost of a cell call and a read |
+| `write-sharded` | Increments a counter. Each client has its own cell. | Durable writes without contention |
+| `write-hot` | Increments a counter. All clients share one cell. | Conflicts. A refused write returns 409 and counts as a failure. |
+
+| Variable | Sets |
 | --- | --- |
-| `CELLAR_PERF_SECONDS` | 5 seconds per measured trial |
-| `CELLAR_PERF_WARMUP` | 1 second before each trial |
-| `CELLAR_PERF_REPEATS` | 3 |
-| `CELLAR_PERF_CONCURRENCY` | `1,8,32` |
-| `CELLAR_PERF_BACKENDS` | `v8,node` |
-| `CELLAR_PERF_WORKLOADS` | `echo-1k,echo-64k,read,write-sharded,write-hot` |
-| `CELLAR_PERF_APP` | `.cellar/javascript-perf-app` |
-| `CELLAR_PERF_OUTPUT` | fresh timestamped `.cellar/javascript-perf-*` directory |
+| `CELLAR_PERF_BACKENDS` | `v8`, `node`, or both with a comma |
+| `CELLAR_PERF_WORKLOADS` | Workload names, with commas |
+| `CELLAR_PERF_CONCURRENCY` | Client counts, up to 64 each |
+| `CELLAR_PERF_SECONDS`, `CELLAR_PERF_WARMUP`, `CELLAR_PERF_REPEATS` | Length and number of trials |
+| `CELLAR_PERF_HOST`, `CELLAR_PERF_APP` | Another host executable or application build |
+| `CELLAR_PERF_OUTPUT` | A results directory that does not exist yet |
 
-Each run requires a new output directory. A short harness check can use
-`CELLAR_PERF_SECONDS=1 CELLAR_PERF_WARMUP=0 CELLAR_PERF_REPEATS=1`.
-The default full matrix takes approximately ten minutes after compilation.
-Do not compile or run other benchmarks concurrently with the measured campaign.
+[run.mjs](run.mjs) holds the defaults and limits.
 
-## Workloads and evidence
+## Read the results
 
-- `echo-1k` and `echo-64k`: stateless buffered HTTP echo. Validate every response
-  byte. Includes HTTP, SDK byte encoding and bridge serialization; this is not a
-  direct V8 function-call microbenchmark.
-- `read`: route through the JS stateless handler into a cell and read its counter.
-- `write-sharded`: one cell per concurrent client. Read, checked atomic apply,
-  await `storage.sync()`, then acknowledge one increment.
-- `write-hot`: all clients contend on one cell using the same checked apply.
-  Proven `Conflict / not_committed` refusals return HTTP 409 and are counted as failures; no retries conceal contention or inflate TPS.
+| File | Content |
+| --- | --- |
+| `summary.md`, `summary.json` | Median rate, latency percentiles, processor and memory use for each combination |
+| `report.json` | Machine, settings, build hashes, every trial and the recovery check |
+| `trials.jsonl` | Every trial, with warmup |
 
-Cells are activated before the timed matrix. Each client maintains one outstanding
-HTTP request over keep-alive connections. Duration includes the last request's
-drain; TPS counts only validated successful write responses. Error counts and
-samples accompany every trial. Warmup writes are included in the reconciliation
-ledger but excluded from measured TPS. After every write trial, stored counts must
-match all acknowledged increments, including warmup. After each backend, the host
-shuts down gracefully and starts with a fresh node identity and empty local data
-using the same bucket. Every counter must recover exactly. This recovery check
-is not a SIGKILL or power-loss test.
+The run also checks correctness. After each write trial, the stored counts must equal
+the acknowledged increments. Then the host stops, starts as a new node with empty local
+data, and must recover the same counts. A mismatch fails the run and keeps its logs.
 
-`report.json` records source/build hashes, platform, settings, resource samples,
-trial summaries and recovery results. `trials.jsonl` also retains warmup results.
-Separate JSON files preserve every successful request's latency. Host logs and
-private disposable state remain beside the report. On an exception the partial
-report and diagnostics remain available, and the owned process is stopped.
+## Limits
 
-Percentiles use nearest rank over successful full request/response latencies.
-These are closed-loop capacity measurements, with no coordinated-omission
-correction. Body MiB/s counts request plus response payload, excluding HTTP/TCP
-headers, JSON/base64 expansion on internal channels and replication traffic.
-Resource observations use `ps` on macOS/Linux: aggregate host/descendant CPU and
-RSS, plus client CPU and system load. RSS sums shared pages and periodic samples
-can miss short peaks. CPU cores are CPU seconds divided by wall seconds.
-
-These local results do not establish cloud-object-store, multi-node, independent
-arrival-rate SLOs, soak performance or a workload-independent maximum capacity.
-A busy development machine is especially unsuitable for authoritative capacity
-claims. Compare repeated trials and rerun on isolated deployment hardware.
+- Each client waits for its reply before it sends again. The result is throughput at a
+  fixed concurrency, not latency at a fixed arrival rate.
+- The store is a local SQLite file, so the numbers say nothing about S3 latency or
+  several nodes.
+- The recovery check follows a clean shutdown. It does not test a killed process or a
+  power loss.
+- Other work on the machine changes the numbers. Compare runs from one idle machine.

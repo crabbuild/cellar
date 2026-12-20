@@ -5,7 +5,7 @@
 //! later download of the exact same object only while the hold of the coverage
 //! that read it stays in the registry. Physical receive, replay and every cut
 //! comparison still consume the complete closure. See
-//! `docs/design/multi-raft/cell-groups/archive-verification-reuse.md`.
+//! `docs/design/multi-raft/recovery.md`.
 use super::{
     graph::{Key, Kind},
     objects::Object,

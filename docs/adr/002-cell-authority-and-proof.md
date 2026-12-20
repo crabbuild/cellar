@@ -2,27 +2,42 @@
 
 # ADR 002: Preserve single-cell authority and output proof
 
-Status: observed baseline. Source: `c24feb2`. Recorded: 2026-10-12.
+Status: Accepted · Recorded 2026-10-12 · [Guide](../03-architecture.md) · [Code](../../crates/cellar/actor/mod.rs)
 
-## Context and decision
+## Context
 
-A conditional object-store write assigns cell ownership. One authoritative
-owner and epoch control its state. Versioned completion events cannot authorize
-later activations. Externally visible writes/egress require the output gate's
-durability and authority proof. Recovery accounts for predecessor log history
-before takeover.
+Every node can reach every cell's data, and any node can pause, lose its network or
+restart. Two nodes that both act as the owner would split the cell's history. A reply that
+leaves too early would promise a write that a failure can still erase.
 
-![Write proof](../diagrams/write-flow.svg)
+## Decision
+
+![A handler commits to SQLite. The commit is copied, ownership is checked, and only then does the output gate release the reply.](../diagrams/write-flow.svg)
+
+- **One owner.** A conditional write to the object store gives each cell one owner and one
+  epoch.
+- **No authority from the past.** Completion events carry a version, so work from an
+  earlier activation cannot authorize a later one.
+- **Nothing visible without proof.** Replies, messages and outbound calls wait at the
+  output gate until the write is durable and the node still owns the cell.
+- **Recovery before takeover.** A new owner first accounts for the log of the previous one.
 
 ## Consequences
 
-Do not introduce a second ownership policy in effect adapters or bypass gates
-with direct database/network work. Cached routes are reclaimable history, not
-authority. Fleet proof may precede bucket upload and has explicit recovery/loss
-assumptions. Failed responses can remain ambiguous to the business client.
+- Adapters do not decide ownership. No code may bypass the gate with its own database or
+  network work.
+- A cached route is a hint, never authority.
+- A [fleet proof](../design/fleet-durability.md) can release a reply before the bucket
+  holds the write. Its guarantee depends on the followers' disks until then.
+- A caller that gets no reply cannot know the result. It needs a command ID and a receipt.
+- The proof covers one cell. Work across cells, or in another system, needs receipts and
+  coordination in the application.
+- A change in this area must test old epochs, old handles, failed proofs and recovery.
 
-Cross-cell atomicity and external exactly-once effects require application
-coordination and receipts; neither follows from a per-cell proof. Test identity,
-epochs, stale handles, proof failures and acknowledged/ambiguous recovery for
-any change. See [architecture](../03-architecture.md),
-[actor](../../crates/cellar/actor/mod.rs), [logic](../../crates/cellar-logic/lib.rs).
+## Alternatives
+
+| Alternative | Why it does not fit |
+| --- | --- |
+| A second ownership service beside the object store | The two could disagree, and each would look correct |
+| Reply first, replicate later | A failure could erase a write that the client was told about |
+| Transactions across cells | Cells would wait for each other, and one lost node could block many |

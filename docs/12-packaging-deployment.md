@@ -1,198 +1,228 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# Native packaging, deployment and rollback
+# Packaging and deployment
 
-Package your compiled application, publish it to object storage, then install
-and start its executable through your process supervisor. Each step has a
-separate role: publishing a package does not replace running fleet processes.
-This guide covers artifacts, rollout and rollback compatibility.
+Build your application into one executable, verify it, publish it, and roll it through
+the fleet. Roll it back the same way.
 
-![Interactive deployment flow](diagrams/deployment-flow.svg)
+[Configuration](11-configuration.md) · [Operations](17-operations.md) · [CLI reference](23-cli-reference.md) · [Code](../crates/cellar/cli/native_deploy/mod.rs)
 
-## Project and artifact contract
+![Build the executable, verify the package, publish it, install the verified bytes, roll out with your supervisor, then observe. A failed gate stops the promotion.](diagrams/deployment-flow.svg)
 
-The project JSON selects `cargo_manifest`, `package`, `binary`, `profile`,
-optional `target`/`features`, a `primary` application and optional `cohosted`
-applications. Paths resolve relative to the project file. Application records
-include script/version, cells, bindings and optional compatibility settings,
-cron, Queue consumers, assets and containers. See the
-[counter project](../examples/native-counter/project.json) for a runnable shape.
+Three things change separately. Keep them apart:
 
-Build uses locked Cargo dependencies with explicitly selected features and
-rejects JavaScript engine dependencies in the application's normal/build graph.
-Native artifacts carry target, SHA-256 and byte length; package protocol also
-validates executable format/host protocol. Installation verifies downloaded
-bytes and refuses to overwrite an existing executable. Preserve immutable
-artifacts and the corresponding package manifest for rollback.
+| Thing | Where it lives | What changes it |
+| --- | --- | --- |
+| Package | A local directory | `cellar build` |
+| Deployment pointer | One object in the bucket. It names the package that the fleet should serve | `cellar deploy` |
+| Running executable | The disk of each node | `cellar install`, then your process supervisor |
+
+**Cellar never replaces its own executable.** New Rust code runs only after you install
+it and restart each node.
+
+## Follow the steps
 
 ```sh
-cellar build examples/native-counter/project.json --output counter-package
-cellar deploy counter-package --bucket your_bucket --region your_region
-cellar install counter-package --bucket your_bucket \
-  --region your_region --output ./counter-v1
+# 1. Build: compile the application and write a package directory.
+cellar build project.json --output release-v2
+
+# 2. Verify: pin the package digest, then check the executable against it.
+digest=$(shasum -a 256 release-v2/package.json | cut -d ' ' -f 1)
+cellar candidate release-v2 --package-sha256 "$digest"
+
+# 3. Publish: upload everything, then move the deployment pointer.
+cellar deploy release-v2 --bucket s3://cells/production --region us-west-2
+
+# 4. Install: on each host, download the executable to a new path.
+cellar install release-v2 --bucket s3://cells/production --region us-west-2 \
+  --output /opt/my-app/v2
 ```
 
-Use an installed CLI or the `cargo run -p cellar-main --bin cellar --locked --`
-prefix. Replace `your_bucket` and `your_region` with your deployment values.
-Custom stores can use `--endpoint URL`. Supply credentials through supported
-providers.
+5. **Roll out:** replace one node at a time, as [operations](17-operations.md#roll-a-new-version)
+   describes.
+6. **Observe:** watch the [signals](15-observability.md#alert-on-these-signals), and keep
+   the previous package and executable until you no longer need to roll back.
 
-The optional [Python adapter](../crates/cellar-python/README.md) embeds Python
-source and its SDK facade in the executable, so those bytes participate in native
-artifact verification. A `python_environment` declaration also transports the
-verified libpython, standard library, packages and bundled native libraries.
-Build pairs the runtime inventory with the executable; install restores its
-immutable prefix before publishing the host. System libraries outside that
-closure remain OS prerequisites. Changing Python source, registrations or
-inventory requires rebuilding and replacing the process. See the
-[environment workflow](../tools/python/README.md).
+Build once, then promote the same directory from staging to production. A second build
+can produce different bytes, and then your tests describe another executable.
 
-## Check a candidate before activation
+| Step | Guarantees | Does not prove |
+| --- | --- | --- |
+| `build` | Locked dependencies, and no JavaScript engine unless the project asks for one | That the application works |
+| `candidate` | Every file matches its digest, and the executable contains the declared applications | That handlers are correct, or that they can read existing data |
+| `deploy` | The pointer moves last, so nobody sees a partial upload. Of two deploys at once, one fails | That a node can run the executable |
+| `install` | The downloaded bytes match the package. An existing file is never overwritten | That the node starts |
 
-The release builder should record the SHA-256 digest of the exact
-`package.json` bytes and deliver it through a trusted channel. This pins
-the primary manifest, cohosted manifests and their artifact digests together.
-For example, run `shasum -a 256 counter-package/package.json` on the builder.
-Before publishing, use that trusted digest on a host matching the target.
+`candidate` runs your executable on the current machine, with an empty environment and
+without opening a fleet. Use it only with code that you trust.
 
-```sh
-cellar candidate counter-package --package-sha256 "$RELEASE_PACKAGE_SHA256"
+## Describe the application
+
+A project file names the Cargo target, the cells and the bindings. This is
+[native-counter](../examples/native-counter/project.json):
+
+```json
+{
+  "cargo_manifest": "../../Cargo.toml",
+  "package": "cellar-main",
+  "binary": "cellar-native-counter",
+  "profile": "dev",
+  "primary": {
+    "script_name": "native-counter",
+    "application_version": "v1",
+    "cells": ["Counter"],
+    "bindings": [
+      { "type": "durable_object_namespace", "name": "COUNTERS", "class_name": "Counter" }
+    ],
+    "assets": {
+      "directory": "assets",
+      "binding": "ASSETS",
+      "run_worker_first": ["/counters/*", "/assets-binding/*"]
+    }
+  }
+}
 ```
 
-Cellar validates the package and staged resource references, checks the native
-executable for the current target, and verifies that all scripts use the same
-executable. It runs a private, verified copy with a cleared environment, no
-stdin and a 30-second registration deadline. A matching host confirms the
-package digest only after checking the executable identity, runtime inventories
-and every script/version registration. Successful JSON output contains the
-package and executable digests, target and registrations. The original staging
-directory stays unchanged.
+Paths are relative to the project file. An unknown field is an error.
 
-**Run only trusted application binaries.** A digest establishes identity.
-The subprocess still has the operator's OS permissions, and application
-startup code before the SDK host entry point still runs. Use a separate
-unprivileged account without fleet access for isolated release checks.
+| Field | Meaning |
+| --- | --- |
+| `cargo_manifest`, `package`, `binary` | The Cargo target to build |
+| `profile`, `target`, `features` | Cargo options. The profile is `release` unless you set it |
+| `primary` | The application that receives public requests |
+| `cohosted` | Other applications in the same executable, reached through `service` bindings or queues |
+| `javascript`, `python_environment`, `node_environment` | Optional [language runtimes](design/language-runtimes.md) |
 
-The host check stops before constructing application factories, opening a
-fleet client, starting listeners or dispatching requests. It cannot prove
-handler behavior, class support, or compatibility with live data. A failed
-check or a missing acknowledgment stops this diagnostic. No command is
-retried or published. Use a separate deployment step after reviewing the
-report. The diagnostic accepts no migration, URL or arbitrary command.
+Inside `primary` and each entry of `cohosted`:
 
-## Running workers and upgrading code
+| Field | Meaning |
+| --- | --- |
+| `script_name`, `application_version` | The pair that your code registers |
+| `cells`, `bindings` | Cell classes, and the names through which handlers reach resources |
+| `crons`, `queue_consumers`, `streams`, `stream_bindings` | Schedules, queue consumers and [event delivery](26-event-delivery.md) |
+| `assets`, `containers` | Static files, and [container](design/containers.md) images |
 
-Cellar supplies the worker runtime and fleet coordination inside each application
-executable: cells, SQLite state, routing, ownership, replication, alarms and
-shutdown. The CLI builds and publishes that executable. Production servers need
-the executable for their OS and architecture and its runtime dependencies; Rust,
-Cargo and native build tools belong on the development machine or build runner.
+Every binding has a `name`. Its `type` decides what else it needs:
 
-Fleet hosts watch the shared deployment pointer and construct a replacement
-generation before adopting it. Adoption requires every application version to
-be registered in the running executable and its artifact identity to match the
-manifest. A failed build or validation keeps the serving generation. New requests
-use an adopted generation; existing requests retain their generation, and cells
-transition under the configured generation-age policy. Embedded `sdk::Node`
-hosts select updates explicitly through `Node::adopt`.
+| Type | Also needs | Type | Also needs |
+| --- | --- | --- | --- |
+| `durable_object_namespace` | `class_name` | `queue` | `queue` |
+| `workflow` | `class_name`, `workflow_name` | `service` | `service` |
+| `sql` | `database_id` | `plain_text` | `text` |
+| `kv` | `id` | `worker_loader` | |
+| `blob_bucket` | `bucket_name` | | |
 
-A configuration update or selection of code already compiled into the same
-executable can use generation adoption. Changing Rust code requires building and
-publishing a new executable, installing it at a new path, and having the process
-supervisor roll nodes to that executable with graceful drain and readiness
-checks. Cellar does not download and replace its running executable automatically.
-Keep cell and resource identities stable to retain durable state; application
-schema and workflow compatibility still need explicit migration and rollout
-decisions.
+**Do not put a secret in `plain_text`.** It is stored unencrypted in the bucket. See
+[where secrets belong](14-security-tenancy.md#keep-secrets-out-of-the-package).
 
-## Proposed promotion procedure
+## Register the code
 
-1. Record the source SHA, locked dependency set, target and release profile.
-   Run CI, verify the package and publish a candidate to an isolated environment.
-2. Exercise state compatibility, workflows, peer protocol, recovery and complete
-   stop reports for that executable. Record the actual image/digest tested.
-3. Approve the [release checklist](templates/release-checklist.md). Keep the
-   previous package/executable and rollback-compatible state available.
-4. Start one candidate node with distinct local storage and correct logical
-   identity semantics. Wait for the real readiness gate and business probes.
-5. Advance gradually while inspecting error/latency, durability, drain reports
-   and pending work. Handoff each retiring node; do not remove surviving recovery
-   evidence to make a rollout appear complete.
-6. Verify new writes and restoration after takeover. Record the outcome and
-   promote the same verified artifacts through environments.
+The executable hosts a node by itself. `main` registers each application under the name
+and version from the project file:
 
-This is a release practice, not a supplied Kubernetes/Helm controller. Platform
-teams own the orchestrator, image construction, secrets, mounts and grace periods.
-The generic Docker image contains the CLI; application images must copy their
-compiled executable into a compatible runtime and use it as their entrypoint.
-
-## Framework release artifacts
-
-Dispatch [Release](../.github/workflows/release.yml) on the reviewed candidate
-ref, or push that commit to `candidate`. Store the release notes in
-`.github/releases/v<version>.md`. The workflow verifies the CLI version on each
-release target and runs the Linux AMD64 image before uploading the attested
-`release-candidate` bundle.
-The default Docker target builds the runtime image. Use `docker build --target
-test .` to run the containerized tests and Clippy explicitly.
-
-Run the [qualification campaigns](19-testing-qualification.md#repository-checks)
-against the same candidate and review the evidence. Use the successful Release
-run ID to download the bundle and draft the release with an authenticated
-maintainer account. A candidate that changes workflows relative to the default
-branch requires a token that can modify workflows.
-
-```sh
-gh run download RUN_ID --name release-candidate --dir release-candidate
-cd release-candidate
-tag=$(cat tag.txt)
-gh release create "$tag" --draft --target "$(cat source.txt)" --title "$tag" \
-  --notes-file release-notes.md LICENSE NOTICE cellar-*.gz
+```rust
+fn main() -> Result<()> {
+    Host::fleet()
+        .register("native-container", "v1", application)?
+        .run()
+}
 ```
 
-Publishing the draft starts the AMD64 and ARM64 GHCR builds from the release tag.
+| Constructor | Serves | Use it for |
+| --- | --- | --- |
+| `Host::fleet()` | The published deployment, and waits for the first one | Production |
+| `Host::local(graph)` | The configuration compiled into the executable, and ignores the pointer | Local runs, tests, or a fixed configuration |
 
-Publish Rust crates in dependency order. For 0.2.4, the first group is
-`cellar-logic`, `cellar-native`, `cellar-ltx`, `cellar-egress`, `cellar-raft`,
-and `cellar-raft-engine`. Then publish `cellar-main`, followed by `cellar-axum`,
-`cellar-admin`, and `cellar-container`. Publish `cellar-guest` before
-`cellar-javascript` and `cellar-python`.
-Run `cargo publish --dry-run --locked` for each crate after its dependencies
-are visible in the registry. The Raft forks use their own manifests under
-`vendor/`. `cellar-raft-proto` stays at its existing `0.1.1` release.
+Set `CELLAR_NATIVE_FLEET=1` to make a `Host::local` executable follow the published
+deployment instead.
 
-## Compatibility and rollback
+## Know what a running node does
 
-Compiled versions, manifests, persisted protocol, cell identities, LTX, schema
-and running workflow steps are coupled contracts. Prefer additive changes and
-explicit expand/contract migrations. A failed `Node::adopt` factory keeps the
-current generation serving; successful adoption does not erase schema risk.
+A node looks at the deployment pointer every `CELLAR_DEPLOY_POLL_S`:
 
-Stop rollout on rising ambiguous commands, proof failures, fencing, incomplete
-drains or failed business probes. Revert to the retained executable only when
-its data/protocol compatibility is demonstrated. Otherwise contain traffic and
-apply a forward correction or restore plan. Use [operations](17-operations.md)
-and [recovery](18-recovery-backup.md).
+```mermaid
+flowchart TD
+    P["The pointer changed"] --> R{"Name and version registered here?"}
+    R -->|Yes| D{"This exact executable declared?"}
+    R -->|No| K["Keep serving the current version and log the failure"]
+    D -->|Yes| A["Adopt in place, without a restart"]
+    D -->|No| K
+```
 
-Sources: [builder](../crates/cellar/cli/native_deploy/build.rs),
-[packaging](../crates/cellar/cli/native_deploy/mod.rs),
-[protocol](../crates/cellar/deployment/protocol.rs).
+| You changed | Running nodes | You do |
+| --- | --- | --- |
+| Configuration, bindings or static files, with the same executable | Adopt it in place | `cellar deploy` |
+| `application_version`, and the executable registers both versions | Adopt it in place | `cellar deploy` |
+| Rust code, dependencies or a language environment | Keep serving the previous version | `cellar deploy`, then replace each node |
 
-Embedded CPython projects can declare a target-specific `python_environment` inventory/archive. Native build/publish/install verifies and transports the closure using the `embedded-python-v1` feature gate; the installer requires an explicit immutable `--python-root`. Generation admission also checks the process-bound inventory digest. See the [environment workflow](../tools/python/README.md) and [qualification gates](design/007-embedded-python-pyo3.md#implementation-milestones-and-acceptance-gates).
+- Requests in flight finish on the version that admitted them. A cell that stays busy
+  longer than `CELLAR_DEPLOY_MAX_AGE_S` is moved anyway: its work is cancelled and its
+  WebSockets close.
+- `POST /reload` on the internal listener looks at the pointer at once and answers
+  `adopted`, `unchanged`, `failed` or `unavailable`.
+- A node that hosts [Raft cell groups](design/multi-raft/README.md) keeps its deployment
+  until it restarts, and refuses `/reload`.
 
+**After you publish new code, an old executable keeps serving but cannot start again.**
+At startup, a node refuses to serve a deployment that does not declare its executable.
+Finish the rollout soon, or publish the previous package again.
 
-## Node.js runtime resources
+## Roll back
 
-Projects using the optional Node backend can declare `node_environment` with an
-immutable root, Node executable, application entry and working directory.
-`cellar build` captures the full regular-file tree before compilation and embeds
-its inventory in the host. `cellar deploy` verifies and publishes the runtime
-archive before the deployment selector; `cellar install --node-root PREFIX`
-restores the exact compiled prefix before publishing the executable. Existing
-runtime directories are verified and never overwritten. The `node-runtime-v1`
-feature gate and process inventory check prevent admission with a mismatched
-runtime or npm graph. Native-only hosts retain no JavaScript engine dependency.
+1. Publish the previous package, so that the previous executable may start again:
 
-See the [Node.js fleet workflow](../examples/node/README.md#native-fleet-packaging-and-installation)
-for runtime preparation and target-platform constraints. The separate relocatable
-Node directory format remains available for local-graph delivery.
+   ```sh
+   cellar deploy release-v1 --bucket s3://cells/production --region us-west-2
+   ```
+
+2. Replace the nodes one at a time with the previous executable.
+3. Check the same signals as after a rollout.
+
+A rollback changes code, not data. Rows, schema changes and messages from the new version
+stay, and so do its effects on other systems. Check that the previous code can read them
+before you need it.
+
+## Keep both versions compatible
+
+During a rollout, old and new nodes serve the same fleet, and a cell can move from one to
+the other.
+
+| Contract | Rule |
+| --- | --- |
+| Script and class names, and how you build cell names | Never change them. A new name leads to a new, empty cell |
+| SQL tables and stored values | Add first. Remove a column or key only when no node runs the old code |
+| RPC messages | Make new fields optional, and keep accepting the old form. See [typed RPC](design/typed-rpc.md) |
+| Queue messages and events | Expect old payloads for as long as they are retained |
+| Workflow steps | Keep the name and kind of each step while instances run |
+| Peer protocol | Nodes that speak different versions refuse each other's calls with 426. Plan a full stop for a release that changes it |
+| Cellar's own stored formats | Before 1.0, a release may change them without a migration. Read its release notes |
+
+## Release Cellar itself
+
+Maintainers release the CLI and the container images with
+[release.yml](../.github/workflows/release.yml), and publish the crates by hand:
+
+1. Write `.github/releases/v<version>.md`, and push the commit to the `candidate` branch.
+   CI builds each platform and uploads a `release-candidate` bundle.
+2. Download the bundle, qualify it, then create a draft from the same commit:
+
+   ```sh
+   gh run download RUN_ID --name release-candidate --dir release-candidate
+   cd release-candidate
+   gh release create "$(cat tag.txt)" --draft \
+     --target "$(cat source.txt)" --title "$(cat tag.txt)" \
+     --notes-file release-notes.md LICENSE NOTICE cellar-*.gz
+   ```
+
+3. Publish the draft. CI then builds and pushes the container images from the tag.
+4. Publish the crates in dependency order. Run `cargo publish --dry-run --locked` for
+   each one first.
+
+## Limits
+
+- One build produces an executable for one target. Build on each platform that you run,
+  or set `target`.
+- Cellar does not start machines or processes. [`cellar supervise`](23-cli-reference.md)
+  restarts one unhealthy process on one host and nothing more.
+- A package carries no schema changes. Your cells create and upgrade their own tables. See
+  [storage](06-storage-transactions.md).

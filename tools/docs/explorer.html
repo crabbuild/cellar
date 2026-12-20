@@ -14,7 +14,7 @@ a{color:var(--teal);text-underline-offset:3px}button,input,select{font:inherit}b
 .skip{position:absolute;left:20px;top:-80px;background:white;padding:12px;z-index:10}.skip:focus{top:12px}
 header{max-width:1440px;margin:auto;padding:42px 40px 25px}.brand{display:flex;align-items:center;gap:12px;font:700 18px var(--mono);letter-spacing:1px}.mark{width:30px;height:30px;border:3px solid var(--teal);box-shadow:inset 0 0 0 5px var(--paper);background:var(--teal);border-radius:7px}
 .kicker{font:12px var(--mono);letter-spacing:1.2px;text-transform:uppercase;color:var(--teal)}h1{font:normal clamp(38px,4.5vw,64px)/1.08 Georgia,"Times New Roman",serif;max-width:1000px;margin:30px 0 20px;letter-spacing:-1.2px}header p{max-width:880px;color:var(--muted);margin:0 0 20px}
-.baseline{display:flex;gap:16px;flex-wrap:wrap;align-items:center;font:12px/1.5 var(--mono);border-top:1px solid var(--rule);padding-top:20px}.state{color:var(--rust);font-weight:bold}
+.baseline{display:flex;gap:16px;flex-wrap:wrap;align-items:center;font:12px/1.5 var(--mono);border-top:1px solid var(--rule);padding-top:20px}
 main{max-width:1440px;margin:auto;padding:8px 40px 50px}h2{font-size:24px;line-height:1.25;margin:0 0 9px}.intro{margin:0;color:var(--muted)}.section-head{display:flex;justify-content:space-between;gap:20px;align-items:end;margin:36px 0 18px}
 .flow-controls{display:flex;gap:12px;align-items:center;flex-wrap:wrap}.flow-controls label{font:12px var(--mono)}select{min-width:245px;background:white;border:1px solid var(--rule);border-radius:5px;padding:9px 12px;color:var(--ink)}
 .flow-frame{background:#0f172a;color:#e2e8f0;border-radius:12px;padding:8px;box-shadow:0 9px 28px #24354415}.flow-frame a{color:#67e8f9}.flow-frame object{width:100%;height:auto;aspect-ratio:4/3;display:block;border-radius:8px}.flow-caption{display:flex;gap:20px;flex-wrap:wrap;justify-content:space-between;margin:12px 0 0;font-size:14px;color:var(--muted)}.flow-caption p{margin:0}.flow-caption a{white-space:nowrap}
@@ -33,23 +33,23 @@ main{max-width:1440px;margin:auto;padding:8px 40px 50px}h2{font-size:24px;line-h
 <header>
 <div class="brand"><span class="mark" aria-hidden="true"></span>CELLAR <span class="kicker">/ field guide</span></div>
 <h1>Build around durable cells.<br>Operate with proof.</h1>
-<p>Run a Rust application, understand cell boundaries, and operate a fleet. Start with the quickstart or choose a visual explanation below.</p>
-<div class="baseline"><span>ORIGINAL EVIDENCE REVIEW · 2026-10-12 · c24feb2</span><span class="state">Production scale requires release qualification</span><a href="README.md">Complete document list</a></div>
+<p>Run an application, learn how cells work, and operate a fleet. Start with the quickstart, or choose a visual explanation below.</p>
+<div class="baseline"><a href="README.md">Complete document list</a><a href="21-production-readiness.md">Production readiness</a></div>
 </header>
 <main id="main">
-<nav class="jump-links" aria-label="Documentation sections"><a href="02-quickstart.md">Run the counter</a><a href="README.md#crate-guides">Choose a crate</a><a href="design/README.md">Designs and evidence</a><a href="#visuals-heading">Visual guides</a><a href="#flows-heading">Interactive flows</a><a href="#catalog-heading">Document library</a></nav>
+<nav class="jump-links" aria-label="Documentation sections"><a href="02-quickstart.md">Run the counter</a><a href="README.md#crates">Choose a crate</a><a href="design/README.md">Designs</a><a href="#visuals-heading">Visual guides</a><a href="#flows-heading">Interactive flows</a><a href="#catalog-heading">Document library</a></nav>
 <section class="visuals" aria-labelledby="visuals-heading">
 <h2 id="visuals-heading">Choose a visual guide</h2><p class="intro">Preview a concept, open its SVG at full size, or read the guide for the complete contract.</p>
 <div id="visual-gallery" class="visual-gallery"></div>
-<noscript><p>Use the <a href="README.md#visual-concept-guides">visual index</a> for SVG and PNG links.</p></noscript>
+<noscript><p>Use the <a href="README.md#diagrams">diagram index</a> for links to every SVG.</p></noscript>
 </section>
 <section aria-labelledby="flows-heading">
 <div class="section-head"><div><h2 id="flows-heading">Follow an execution path</h2><p class="intro">Inspect each step and the failure boundary that changes its outcome.</p></div><div class="flow-controls"><label for="flow-select">FLOW</label><select id="flow-select"></select></div></div>
 <div class="flow-frame" tabindex="0" role="region" aria-label="Interactive SVG flow; scroll horizontally on narrow screens">
 <object id="flow" type="image/svg+xml" data="diagrams/write-flow.svg" aria-label="Interactive write durability flow"><p>Open <a href="diagrams/write-flow.svg">the standalone write flow</a> or read <a href="06-storage-transactions.md">the storage guide</a>.</p></object>
 </div>
-<div class="flow-caption"><p id="flow-kind">Framework behavior · conceptual path</p><div><a id="flow-guide" href="06-storage-transactions.md">Read the guide</a> · <a id="flow-download" href="diagrams/write-flow.svg" download>Download SVG</a> · <a id="flow-standalone" href="diagrams/write-flow.svg" target="_blank" rel="noopener">Open standalone</a></div></div>
-<div class="notice"><p>Guides distinguish implemented framework behavior, proposed application practices, and evidence still required. Local recovery reports do not certify a production fleet size. <a href="21-production-readiness.md">Review the release gates.</a></p></div>
+<div class="flow-caption"><p id="flow-kind">From a command to a proven reply</p><div><a id="flow-guide" href="06-storage-transactions.md">Read the guide</a> · <a id="flow-download" href="diagrams/write-flow.svg" download>Download SVG</a> · <a id="flow-standalone" href="diagrams/write-flow.svg" target="_blank" rel="noopener">Open standalone</a></div></div>
+<div class="notice"><p>These flows are conceptual. Qualify your own application, workload and topology before production. <a href="21-production-readiness.md">See the checklist.</a></p></div>
 </section>
 <section aria-labelledby="catalog-heading">
 <h2 id="catalog-heading">The document library</h2><p class="intro">Choose your role, find a topic, and open its Markdown source in your editor or repository viewer.</p>
@@ -59,8 +59,8 @@ main{max-width:1440px;margin:auto;padding:8px 40px 50px}h2{font-size:24px;line-h
 <p id="count" role="status" aria-live="polite"></p><div id="documents"></div>
 <noscript><p>Enable browser scripting for catalog filters and step inspection, or use <a href="README.md">the complete Markdown index</a>. SVGs retain labeled static paths.</p></noscript>
 </section>
-<section class="visuals" aria-labelledby="architecture-heading"><h2 id="architecture-heading">System views</h2><div class="visual-links"><a href="diagrams/architecture.svg">Framework architecture</a><a href="diagrams/architecture@2x.png">Shareable architecture PNG</a><a href="diagrams/cell-boundaries.svg">Cell boundaries</a><a href="diagrams/fleet-topology.svg">Fleet topology</a><a href="diagrams/team-delivery.svg">Team delivery</a></div><p>SVGs work offline. Markdown previews are static; open the SVG as a document for interaction. Narrow screens can scroll the flow to keep its labels readable.</p></section>
-<footer>Source-backed reference · <a href="sources.md">Evidence provenance</a> · <a href="catalog.json">Machine-readable catalog</a> · <a href="25-documentation-maintenance.md">Maintain these docs</a><br>Qualify the application, exact release bytes, workload, store and topology before making a production commitment.</footer>
+<section class="visuals" aria-labelledby="architecture-heading"><h2 id="architecture-heading">System views</h2><div class="visual-links"><a href="diagrams/architecture.svg">Framework architecture</a><a href="diagrams/cell-boundaries.svg">Cell boundaries</a><a href="diagrams/fleet-topology.svg">Fleet topology</a><a href="diagrams/team-delivery.svg">Team delivery</a></div><p>SVGs work offline. Markdown previews are static; open the SVG as a document for interaction. Narrow screens can scroll the flow to keep its labels readable.</p></section>
+<footer><a href="catalog.json">Machine-readable catalog</a> · <a href="25-documentation-maintenance.md">Maintain these docs</a></footer>
 </main>
 <script>
 const catalog = /*CATALOG*/null;
@@ -78,10 +78,8 @@ for (const visual of catalog.visuals) {
   title.textContent = visual.title; heading.appendChild(title);
   const summary = document.createElement('p'); summary.textContent = visual.summary;
   const actions = document.createElement('div'); actions.className = 'visual-actions';
-  for (const [label, href] of [['Read guide', visual.guide], ['PNG preview', `diagrams/${visual.id}@2x.png`]]) {
-    const link = document.createElement('a'); link.textContent = label; link.href = href;
-    link.setAttribute('aria-label', `${label}: ${visual.title}`); actions.appendChild(link);
-  }
+  const guide = document.createElement('a'); guide.textContent = 'Read the guide'; guide.href = visual.guide;
+  guide.setAttribute('aria-label', `Read the guide: ${visual.title}`); actions.appendChild(guide);
   caption.append(heading, summary, actions); figure.append(preview, caption); gallery.appendChild(figure);
 }
 let role = 'all';

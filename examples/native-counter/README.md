@@ -1,55 +1,75 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# Standalone native counter host
+# Native counter
 
-Use the original small Rust host when learning packaging, asset routing and
-application-version headers independently of the combined cookbook.
+A complete application in one file: a cell, its routes, its assets and its own
+`main`. Copy it to start your own package.
 
-## How it works
-
-[main.rs](main.rs) registers Counter factories for v1
-and v2. The [project](project.json) selects v1, declares the
-counter namespace and packages the existing counter website. Each named cell
-stores its count in SQLite. HTTP responses include `x-native-version` and
-`x-native-instance`, identifying the application version and runtime instance.
-
-## Run end to end
-
-Prerequisites: Rust 1.94.1 or newer, Cargo, native C/C++ build tools and curl.
-Run from the repository root; follow [AGENTS.md](../../AGENTS.md) for local
-builds. In terminal 1:
+## Run it
 
 ```sh
 cargo run -p cellar-main --bin cellar --locked -- \
-  dev examples/native-counter/project.json --no-watch --clean
+  dev examples/native-counter/project.json
 ```
 
-Wait for `ready`. The clean start resets this project's tutorial state. In
-terminal 2:
+When it prints `ready`, open a second terminal.
+[Run an example](../README.md#run-an-example) lists prerequisites and options.
+
+## Try it
 
 ```sh
-curl -sS -i -X POST http://127.0.0.1:9876/counters/alpha
-curl -sS -i http://127.0.0.1:9876/counters/alpha
-curl -sS http://127.0.0.1:9876/
-curl -sS -i http://127.0.0.1:9876/assets-binding/index.html
+curl -sS -X POST http://127.0.0.1:9876/counters/alpha
+# {"count":1}
+
+# Another name is another cell.
+curl -sS http://127.0.0.1:9876/counters/beta
+# {"count":0}
+
+# The page is a packaged asset.
+curl -sS http://127.0.0.1:9876/ | grep '<h1>'
+# <h1>Native Cellar counter</h1>
 ```
 
-## Expected output and interpretation
+Stop the server with Ctrl-C, start it again, and read `alpha`: the count is still
+there.
 
-POST and GET both return HTTP 200 with `{"count":1}` and
-`x-native-version: v1`. `x-native-instance` is a runtime identifier and can
-change; it is not a durable business id. Both asset routes return the packaged
-counter HTML; the binding route also includes the application version header.
-Open `http://127.0.0.1:9876/` in a browser to use the interactive counter page.
+## The key code
 
-Stop, restart **without `--clean`**, and GET alpha: the count remains 1. The
-version header describes code selection while the count describes durable state.
-The [cookbook counter](../counter/README.md) adds transactions and native RPC.
+`main` registers each code version and runs the host, from [main.rs](main.rs):
 
-## Stop and cleanup
+```rust
+fn main() -> Result<()> {
+    NativeDaemon::local(graph())
+        .register(SCRIPT, "v1", || application("v1"))?
+        .register(SCRIPT, "v2", || application("v2"))?
+        .run()
+}
+```
 
-Press Ctrl-C and let the host stop. State is in
-`examples/native-counter/.cellar`.
-Add `--clean` on the next start to reset this project. Stop before another host
-uses port 9876, or select another `--port` and adjust the URLs. The
-[catalog](../README.md) covers packaging and deployment.
+`NativeDaemon` is this file's name for `cellar::sdk::Host`.
+
+## How it works
+
+```text
+ main.rs
+ ├── Counter          the cell: reads and writes its own count
+ ├── application()    the routes: /counters/NAME and /assets-binding/
+ ├── graph()          classes and bindings, for a start without a package
+ └── main()           registers the versions and runs the process
+ project.json         classes, bindings and assets, for dev, build and deploy
+```
+
+The [project file](project.json) picks the version to run. With both versions in one
+executable, a node can finish old requests while new ones use the new code.
+
+## Adapt it
+
+| Concern | Change |
+| --- | --- |
+| Your own package | Rename the script, the class and the binding, in `main.rs` and in the project file. |
+| Retries | A POST has no command ID, so retrying a lost reply can count twice. [Save a receipt](../../docs/06-storage-transactions.md#make-a-command-safe-to-retry) with the change. |
+| Access | Anyone who knows a name can change its count. See [multi-tenant accounts](../multi-tenant/README.md). |
+| Release | Set `"profile": "release"`, then run `cellar build` with `--output counter-package`. |
+
+Next: the [quickstart](../../docs/02-quickstart.md), then
+[packaging and deployment](../../docs/12-packaging-deployment.md).

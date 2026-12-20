@@ -1391,7 +1391,7 @@ impl RaftClass {
     /// handler. Inbound frames and closes run as framework commands on the
     /// cell's leader; output leaves only after its durability proof. Declare
     /// `durable_callbacks` first: session leases use its scheduler. See
-    /// `docs/design/multi-raft/cell-groups/websocket-sessions.md`.
+    /// `docs/design/multi-raft/primitives.md`.
     pub fn cell_websockets(mut self) -> Result<Self, RegistrationError> {
         if !self
             .commands

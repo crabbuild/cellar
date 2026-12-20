@@ -119,11 +119,13 @@ impl DeliveryError {
         }
     }
 
-    /// Whether automatic outbox dispatch stops this lane until repair.
+    /// Whether automatic outbox dispatch marks this lane as blocked.
+    ///
+    /// A blocked lane keeps its events and needs a repair, such as a restored
+    /// grant. Until then, dispatch tries it again only every five minutes.
     ///
     /// This is not a general retry policy for SDK calls. For example, an
-    /// ambiguous result may already have committed, and a revoked grant can be
-    /// repaired even though it stops automatic delivery.
+    /// ambiguous result may already have committed.
     pub fn is_permanent(&self) -> bool {
         self.code.is_permanent()
     }

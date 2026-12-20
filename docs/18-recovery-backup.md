@@ -1,143 +1,181 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# Recovery, backup and disaster drills
+# Recovery and backup
 
-Cellar recovers prior owners' replicated logs before allowing takeover. Your
-backup policy must also preserve the data, artifacts and configuration needed
-after the failures your business chooses to cover. Test the complete recovery
-set through restored reads, new writes and a verified stop.
+Know what each failure can lose, what Cellar repairs by itself, and what only a
+backup can bring back.
 
-![Interactive recovery flow](diagrams/recovery-flow.svg)
-
-## Framework recovery contract
-
-`Node::start` recovers a predecessor log before installing a replacement lease.
-Failed recovery must preserve the predecessor generation. Lease records require
-an explicit `generation`; logs require `may_have_fleet_acks`. Recovery accepts
-complete ranged tails; original aliases and entries-only tails are rejected.
-Expired node leases become CAS tombstones after sealing their logs, retaining
-recovery pointers and protecting successor generations.
-
-Cellar reads up to two followers concurrently during predecessor recovery
-and when rebuilding a single cell from a live leader's log. The recovering
-node renews its claim while waiting for leases, seals and tail transfers.
-Each dead-session witness must supply its own matching seal and verified
-tail. A live leader's followers remain unsealed. Both paths merge snapshots
-in ensemble order so response timing cannot change duplicate selection.
-Allow local scratch space for two staged follower snapshots in addition to
-the recovery spool. A returning witness can wake a retry, but the new pass
-must still establish the complete recovery proof.
-
-Do not erase tombstones, logs or ownership data because a node appears offline.
-Cell restore/hydration and takeover require the correct write history and
-authority. Follower proof can acknowledge before bucket upload; losing all
-required follower/local evidence at that moment may violate the deployment's
-loss assumptions. A bucket-only snapshot cannot simply be assumed to contain
-every fleet-acknowledged write.
-
-For bucket ownership, keep each `cells/<cell>/own.json` record with its
-`cells/<cell>/ltx/` history, including released records and retirement markers.
-When the owner is absent, Cellar checks that prefix at lookup and again
-before first creation. If history exists, Cellar looks for a concurrent
-owner and refuses a fresh claim if the record is still absent. A failed
-listing also blocks creation. Stop writers and restore a coherent recovery
-set before retrying. Never clear the history to force a fresh claim.
-These checks cannot detect missing ownership when the only remaining evidence
-is in a follower log. They also cannot make an external deletion atomic with
-the claim.
-
-During eviction or handoff, the node can release an owner record with one
-conditional PUT using the version token returned by its successful claim.
-The token belongs to that bucket, node lineage, cell and epoch. The store
-must reject a conditional update if the record changed or disappeared.
-If the token is unavailable or the store rejects it, Cellar reads the record
-and checks the node, lineage and epoch before attempting a conditional
-release. An ambiguous write stops the attempt. The next release reads the
-record again. These in-memory tokens never authorize a write acknowledgment,
-a fresh claim or a takeover.
-
-Background cleanup for older log generations backs off to ten minutes when
-a complete sweep finds nothing safe to reclaim. A two-second pass reserves
-the final half second for deleting objects already proven safe, even if a
-later read stalls. Explicit cleanup after recovery can run immediately.
-Every retry needs fresh coverage for every row. Current-session bundles
-are outside this sweep.
-
-Dead-leader discovery still lists node records each tick. It skips the body
-read only when a previously verified, expired-at-zero record had no log and
-the listing still carries the same storage token. A changed or missing token
-requires another read. This optimization grants no lease or deletion rights.
-
-## Proposed backup policy
-
-The machine-local development object store can retain committed data in SQLite
-WAL sidecars after clients close. An offline backup must stop every client and
-preserve the database with its sidecars; copying only the main file can lose
-acknowledged objects. Use SQLite's backup API for an online copy. This local
-development backend is separate from a production object-store backup policy.
-
-No turnkey point-in-time backup/restore product or arbitrary timestamp recovery
-guarantee is established by this documentation. Design and qualify a procedure
-for your store, durability posture and retention policy:
-
-1. Define the recovery point objective (RPO), recovery time objective (RTO),
-   loss cases and source of authority.
-2. Preserve package manifests/executables, application configuration, identity
-   conventions and schema/workflow versions alongside the relevant data history.
-3. Capture a coherent ownership/log/LTX/object set, accounting for acknowledged
-   writes not yet in the bucket. A quiesced, fully proven fleet stop is one
-   candidate boundary; online capture needs a separately verified protocol.
-4. Preserve application Blob objects and outbox/receipt state consistently with
-   cell references. Protect backup credentials, encryption and retention.
-5. Record inventory, digests, source version, write/receipt ledger and completion
-   evidence. Copy to the chosen independent recovery authority/storage.
-6. Restore into an isolated bucket/prefix and distinct node directories using
-   matching application versions and credentials. Verify through owner-routed
-   reads, then exercise new writes, async work and a complete stop.
-
-For [protected Fleet commands](design/fleet-durability/fd-11-13.md),
-keep the entire `fleet/commands/` prefix with the corresponding cell
-receipts and LTX history. These objects bind the minimum before execution
-and cannot tell you whether a mutation committed. For example, after a
-lost bucket-required reply, restore the predecessor witness, finish the
-session fold and retry the original ID and payload. Even a verified
-per-cell upload cannot replace a missing session witness. Keep both the
-binding and the receipt for the full retry lifetime. There is no automatic
-expiry.
-
-Never copy live SQLite files and assume that is a fleet-consistent backup.
-Do not run a drill against the live production prefix, reuse production node
-identity while active, or mutate a recovered database behind its owner.
-
-## Qualification matrix
-
-| Loss case | State to verify | Additional criterion |
+| What failed | Writes you can lose | What to do |
 | --- | --- | --- |
-| One node killed | Acknowledged receipts/counters on survivors | Takeover and subsequent writes |
-| All nodes lost in bucket posture | Fresh local restore | Every required cell, payload and alarm |
-| Local cache lost | Bucket/log restoration and hydration | Bounded disk/memory and restore time |
-| Crash during writes | Acknowledged versus ambiguous commands | Acknowledged effects present; ambiguous receipts reconciled |
-| Shared store or zone lost | Independently retained recovery set | Business-approved RPO/RTO and traffic steering |
-| Version rollback | Old executable against resulting state | Schema and workflow compatibility |
+| One node, or its disk | None | Start a replacement. The other nodes recover its log and take its cells |
+| Every node, but the disks survive | None | Start the same nodes with the same names and directories |
+| Every node and every disk | None with `CELLAR_DURABILITY=bucket`. Otherwise, writes not uploaded yet | Start new nodes. See [a blocked recovery](#when-recovery-is-blocked) |
+| An owner and all of its followers, within moments | Writes not uploaded yet | Keep every disk. See [a blocked recovery](#when-recovery-is-blocked) |
+| The object store, for a while | None | Fix it. Nodes that outlive their lease stop, so restart them |
+| The object store's data | Everything since your last backup | [Restore](#restore-a-backup) |
+| A bug or a person deletes data | Everything that was deleted | [Restore](#restore-a-backup) beside production, and copy the data back |
 
-Measure RTO through business readiness and state reconciliation, not just
-process launch. Measure RPO against a durable client command ledger. Retain
-failed drills and their artifacts. The [original baseline reports](sources.md#retained-validation-reports)
-do not establish in-flight network-partition or ambiguous-acknowledgment recovery.
-Any newer result must identify its exact code and image before it can qualify
-a release.
+"Lose" means losing a write that a client was told had succeeded. A client that got
+no answer must reconcile by command ID in every case.
 
-For the experimental native 10 GB Raft path, [Plan 010](design/multi-raft/010-large-cell-recovery-time.md#targets-and-measurement-contract)
-sets proposed p95 targets of 120 seconds for complete cold recovery, with a
-60-second stretch, and 30 seconds for a declared hot workload under incremental
-activation. None is qualified. The timer includes failure detection, replacement
-startup, source/archive waits, verification, replay, promotion and the first
-verified read and acknowledged small write. Full hydration is measured
-separately when activation can precede it. These targets assume a surviving
-quorum and a declared infrastructure profile; a warm-replica failover result
-cannot establish cold-node recovery time.
+## How nodes recover each other
 
-Sources: [SDK recovery contract](../crates/cellar/sdk.rs),
-[node logs](../crates/cellar/durability/log/mod.rs),
-[reference recovery](../tools/perf/results/2026-10-12-embedded-10000-reference.md),
-[LTX format](../crates/cellar-ltx/reference/ltx-format.md).
+![A starting node validates and locks its directory, inspects the predecessor, recovers the prior log, installs its own authority, then serves cell restores and verifies readiness. If recovery is incomplete, the predecessor's records are preserved.](diagrams/recovery-flow.svg)
+
+Nobody has to start this. When a node's lease expires, a peer or the restarted node:
+
+1. Claims the dead node's log, so that only one node recovers it.
+2. Asks each follower to seal its copy, which shuts the old owner out.
+3. Uploads every acknowledged write that the bucket does not hold yet.
+4. Marks the log as sealed. Only then can another node claim the cells.
+
+Expect a pause for the affected cells: the lease must expire first, and then the log
+must be read. [Fleet durability](design/fleet-durability.md) explains why this order
+is safe.
+
+**Never delete** leases, logs or ownership records because a node looks dead.
+Recovery needs them, and so do later recoveries.
+
+## When recovery is blocked
+
+If every copy of some acknowledged writes is gone, Cellar stops instead of guessing.
+The affected cells stay unavailable, and the bucket holds a record that says so:
+
+```sh
+aws s3 ls --recursive s3://cells/production/log/ | grep 'loss.json'
+```
+
+```json
+{
+  "leader": "node-a/...",
+  "ensemble": ["node-b", "node-c"],
+  "recovery_blocked": true,
+  "note": "no complete true witness is available; acknowledged writes may be missing and recovery must not seal this log"
+}
+```
+
+1. Stop any cleanup or replacement that could erase a disk.
+2. Start a node from `ensemble` again, with **its original disk and name**. One
+   complete copy is enough.
+3. Wait. Recovery tries again by itself and continues when it finds the copy.
+
+Cellar has no option to accept the loss and go on. If no copy exists any more,
+restore your last backup into a new prefix.
+
+## Back up a fleet
+
+Cellar has no backup command and no point-in-time restore. Copy the whole bucket
+prefix while the fleet is stopped:
+
+```sh
+# 1. Stop every node, and let each one keep its cells.
+for node in 10.0.1.11 10.0.2.11 10.0.3.11; do
+  curl -X POST "http://$node:8081/shutdown?handoff=preserve"
+done
+
+# 2. Test every shutdown report before you go on.
+
+# 3. Copy everything under the prefix.
+aws s3 sync s3://cells/production "s3://cells-backup/$BACKUP_ID"
+
+# 4. Start the same nodes again.
+```
+
+Step 2 matters. Only a
+[graceful report](17-operations.md#read-the-shutdown-report) with
+`clean_reload_prepared` proves that the bucket holds every acknowledged write.
+
+Copy the whole prefix, because its parts depend on each other:
+
+| Under the prefix | Holds |
+| --- | --- |
+| `cells/` | The history of every cell, and who owns it |
+| `log/`, `nodes/` | Writes on their way to a cell's history, and node leases |
+| `blob/` | Objects that your application stored through Blob |
+| `deploy/` | Application packages and the deployed version |
+| `fleet/` | The key that nodes use to sign requests, and records of protected commands |
+
+Keep these with the copy: your configuration, the executable, and the node names.
+
+| Do not | Because |
+| --- | --- |
+| Copy a running fleet and call it a backup | Object-store copies are not atomic. A cell can arrive without its newest history |
+| Copy SQLite files from a live node | They are not consistent across files, and the owner can change |
+| Let a lifecycle rule expire objects under the prefix | Cellar cannot tell that they are gone until it needs them |
+| Leave the copy open to more people than production | It holds customer data and the signing key |
+
+For a project that you run with `cellar dev`, stop it and copy its whole `.cellar`
+directory. The database there has sidecar files that can hold recent writes.
+
+## Restore a backup
+
+Restore into a **new** bucket or prefix, never over the one in use:
+
+```sh
+aws s3 sync "s3://cells-backup/$BACKUP_ID" s3://cells-restore/drill
+CELLAR_NODE=restore-a ./my-app \
+  --bucket s3://cells-restore/drill \
+  --data-dir /var/lib/cellar-restore \
+  --listen 127.0.0.1:8080
+```
+
+- **Cut off the outside world first.** A restored fleet runs overdue alarms, queue
+  jobs and event deliveries at once, with whatever credentials you give it.
+- **Keep it away from production.** It holds the production signing key, so run it on
+  a network that cannot reach production nodes.
+- Use the same executable version, with new node names and empty directories.
+- If an ownership record is missing but the cell has history, Cellar refuses to start
+  that cell. Restore the record. Never delete the history to get past this.
+
+To replace production, stop the old fleet for good, then point clients and nodes to
+the restored prefix.
+
+## Practice it
+
+Start with a drill on your own machine. It kills a cell's owner and lets a second
+node take over:
+
+```sh
+cargo build --locked -p cellar-main --bin cellar --bin cellar-native-examples
+python3 examples/repository/recovery.py --cellar target/debug/cellar \
+  --binary target/debug/cellar-native-examples
+```
+
+```text
+PASS repository activity and command receipt survived owner kill and bucket recovery
+```
+
+Then rehearse a full restore, and write down two numbers: how long it took, and how
+much was missing.
+
+1. Note the IDs of the last commands that clients saw succeed.
+2. Restore the latest backup into an empty prefix, on an isolated network.
+3. Compare the number of cells with `cellar cell list --all --json`.
+4. Read business data through the application, not from the files.
+5. Look up the commands from step 1. The newest one present shows how much you lose.
+6. Write new data, stop cleanly, start again and read it back.
+7. Stop the clock only now. Process start is not recovery.
+
+Repeat after every change of store, topology or version. Use the
+[incident template](templates/incident-record.md) for the record.
+
+| To practice | Use |
+| --- | --- |
+| A killed, isolated or partitioned node | [`faults.py`](../tools/perf/README.md#inject-faults) |
+| The loss of every Raft voter | [Raft disaster drill](../tools/perf/recovery.md) |
+
+## Limits
+
+- A backup restores every cell to the moment of the copy. You cannot pick a time for
+  one cell.
+- Each node judges lease expiry with its own clock, so keep clocks synchronized.
+- Superseded history grows forever unless you set `CELLAR_LTX_RETENTION_SECS`. Try
+  `cellar cell gc --dry-run` first.
+- Raft cell groups have [their own recovery](design/multi-raft/recovery.md), which
+  needs proof that the old voters can never return.
+
+| Concern | Source |
+| --- | --- |
+| Log recovery and sealing | [durability/log](../crates/cellar/durability/log/mod.rs) |
+| Ownership, leases and claims | [ownership.rs](../crates/cellar/fleet/ownership.rs) |
+| Cell history format | [LTX format](../crates/cellar-ltx/reference/ltx-format.md) |

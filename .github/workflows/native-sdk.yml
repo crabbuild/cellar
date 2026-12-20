@@ -199,7 +199,7 @@ jobs:
           import re
           import subprocess
 
-          baseline = json.loads(Path("docs/design/multi-raft/cell-groups/baseline.json").read_text())
+          baseline = json.loads(Path("tools/multi-raft/release/baseline.json").read_text())
           revision = baseline["source_revision"]
           if not re.fullmatch(r"[0-9a-f]{40}", revision):
               raise SystemExit("Invalid reviewed plan source revision")
@@ -215,11 +215,11 @@ jobs:
         run: |
           python3 tools/multi-raft/primitive_coverage.py check-catalog
           python3 -m unittest discover -s tools/multi-raft -p test_primitive_coverage.py
-          python3 -m unittest discover -s docs/design/multi-raft/cell-groups -p test_plan.py
+          python3 -m unittest discover -s tools/multi-raft/release -p test_plan.py
       - name: Check online scale-in quorum, capacity and failure models
         run: |
-          python3 docs/design/multi-raft/fleet-operations/scale_in_model.py
-          python3 docs/design/multi-raft/fleet-operations/scale_in_failures.py
+          python3 tools/multi-raft/models/scale_in_model.py
+          python3 tools/multi-raft/models/scale_in_failures.py
       - name: Test performance workload and evidence guards
         run: python3 -m unittest discover -s tools/perf -p 'test_*.py'
       - name: Test native Python prerequisite capture

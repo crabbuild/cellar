@@ -1,81 +1,85 @@
-# Namespace import runtime
+<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-This component imports one authoritative frozen physical-group admission set. Fleet
-capacity activation, global namespace coverage, maintenance/removal certificates,
-automatic reconciliation and operator surfaces remain separate delivery work.
-Keep automatic fleet management default-off until its qualification gates pass.
+# Namespace imports
 
-The namespace's immutable configuration and schema stay fixed. Call
-`RangeDirectory::freeze_group_births` with a persisted operation identity. The
-namespace admission CAS first closes new group intents and arbitrates against
-disaster recovery. The directory-head CAS then locks topology; a writer holding
-an earlier expected head loses. The exact locked directory is retained by digest.
-Retrying that operation recovers the same cut after a lost reply or reopen.
+An import brings the groups of an existing namespace under the control of a fleet. Client
+writes continue while it runs.
 
-The cut includes every admitted physical request, including never-served,
-unselected reservations. An unadmitted global identity claim remains permanently
-reserved and grants no birth or voter permission. Fleet import claims this exact
-cut under one catalog scope, then adopts only after every intent is settled and
-every live group has committed enrollment. Business writes continue through their
-existing Raft acknowledgement path. This does not import predecessor per-cell
-inventories or create a compatibility path.
+[Fleet catalog](../README.md) · [Namespaces](../namespaces/README.md) · [Cell groups](../../../../../../docs/design/multi-raft/cell-groups.md)
 
-## Durable steps
+You need one only for a namespace that was created without a fleet. For a new namespace,
+use [provisioning](../namespaces/README.md#create-a-namespace).
 
-| Root phase | Effect and admission boundary |
+```mermaid
+stateDiagram-v2
+    [*] --> Preparing: freeze, then begin
+    Preparing --> Inventory: claim the namespace
+    Inventory --> Coverage: every group is recorded
+    Coverage --> Handoff: every live group has proved its quorum
+    Handoff --> Complete: the fleet owns new births
+```
+
+## Run an import
+
+Freeze the namespace first. It stops new groups, splits and merges, and fixes the set
+that the import must cover. Then advance in small steps:
+
+```rust
+let frozen = directory.freeze_group_births(operation).await?;
+let root = catalog.read(timeout).await?;
+catalog
+    .begin_namespace_import(&root, &request, &directory, &frozen, timeout)
+    .await?;
+
+loop {
+    let root = catalog.read(timeout).await?;
+    let import = catalog.namespace_import(&root, &directory, timeout).await?;
+    if import.phase() == FleetImportPhase::Complete {
+        break;
+    }
+    let request = FleetRequestIdentity {
+        id: new_request_id(), // save it before the call
+        expected_revision: root.revision(),
+        ..request.clone()
+    };
+    // In Coverage, `proof` is a fresh quorum observation of the next live group.
+    catalog
+        .advance_namespace_import(&root, &request, &directory, proof.as_ref(), timeout)
+        .await?;
+}
+```
+
+`next_namespace_import_birth` names the group that the next step needs. Every request
+carries the operation ID of the freeze.
+
+| Phase | One step |
 | --- | --- |
-| `Preparing` | `begin_namespace_import` roots the exact cut, operation and catalog owner. The next step conditionally claims that same frozen namespace. A competing catalog can retain a harmless Preparing intent but cannot replace the winner's claim. |
-| `Inventory` | Traverse the rooted cursor, one canonical intent at a time. Reconcile the immutable birth decision; conditionally cancel an unselected pending group at the same exact key that materialization uses. A selected lazy birth stays live. Root the history and permanent range/group references with progress in one CAS. Existing exact histories retain their original admission identity. |
-| `Coverage` | Traverse the same cut again. Cancelled histories retain their tombstones. Each live physical history requires its own opaque `CellGroupQuorumMembership` safe-ReadIndex observation with the exact catalog binding, birth/schema, stable RF3 configuration, committed guard and no active repair. Verify current voter enrollment, engine pins and permanent member/disk claims. |
-| `Handoff` | The last coverage CAS admits irreversible handoff. Before changing namespace ownership, read and validate the complete retained witness set against the canonical cut, actual histories and immutable decisions/claims. Independently traverse every frozen selected range and require its exact admission and coverage witness. Unresolved namespace admissions block handoff. |
-| `Complete` | After namespace adoption is confirmed, unlock topology with another CAS, then CAS the terminal fleet-root state. Both head changes advance revision, so an old expected head cannot become current again. Only this state plus the exact namespace adoption marker permits new managed birth reservations in the imported namespace. |
+| `Preparing` | Claims the namespace. A second fleet loses |
+| `Inventory` | Records one group, or cancels a birth that was never selected |
+| `Coverage` | Checks one live group: three enrolled voters and no repair in progress |
+| `Handoff` | Checks the whole set again, then gives new births to the fleet |
 
-Progress comes from the fleet root, never a caller-provided manifest, cursor or
-reachable-node scan. Every turn is deadline-bound and owns one bounded catalog
-admission. Inventory steps change at most four root projections. Index pages
-remain bounded at 64 KiB and records/witnesses at 4 KiB. The 10,000-history fleet
-bound also applies to imported histories; it is not a deployed capacity claim.
-The handoff verification streams the complete witness set under the same turn
-and deadline. Missing/corrupt metadata refuses completion and retains progress.
+## Rules to keep
 
-## Stop, resume and uncertain outcomes
+- **Progress lives in the fleet root.** Never accept a list or a cursor from the caller.
+- **After a lost reply, call `retry_namespace_import_request`** with the same request. It
+  replays the stored one, with the original observation.
+- **A group without a quorum blocks the import.** A timeout never cancels it.
+- **`set_namespace_import_stopped` pauses and resumes.** It releases nothing, and the
+  namespace stays frozen. After `Handoff` starts, the import must finish.
+- **An import never recreates a group.** A missing disk stays missing.
+- **`Complete` is not a health check.** It proves neither current quorums nor archives.
 
-`set_namespace_import_stopped` stops or explicitly resumes the same operation
-during Preparing, Inventory or Coverage. Stopping retains its cut, namespace
-claim, histories and all physical references. Already-started conditional effects
-can still settle; their stale root CAS cannot advance stopped progress. There is
-no automatic unfreeze, un-enrollment, capacity release or timeout-based cleanup.
-Once Handoff wins, cancellation refuses and that exact handoff must finish.
+## Module map
 
-Persist each `FleetRequestIdentity` before invoking a step. After a lost reply or
-adapter restart, `retry_namespace_import_request` reconciles/replays its exact
-stored candidate and permanent journal entry. It does not reconstruct or change
-the original quorum observation. Request ID, operation, principal and expected
-revision remain bound. A missing candidate is ambiguous, never successful
-admission. An unadmitted stale candidate cannot overwrite a later root revision.
+| Concern | Source |
+| --- | --- |
+| Phases, stop and retry | [`mod.rs`](mod.rs) |
+| Recording each group | [`inventory.rs`](inventory.rs) |
+| Quorum checks and the final pass | [`coverage.rs`](coverage.rs) |
+| Stored record | [`records.rs`](records.rs) |
+| Freezing a namespace | [`directory/import.rs`](../../cell_groups/directory/import.rs) |
 
-## Birth and group fencing
-
-Imported original births retain their original unmanaged birth identity. Their
-enrollment is a committed Raft configuration entry, which intact original engines
-can replay during recovery. New births after adoption require a rooted fleet reservation and the exact
-adopted catalog owner; ordinary birth and bootstrap calls refuse that namespace.
-They initialize with their configuration guard in the first engine sync, even
-though the immutable `managed_fleet` configuration remains absent. Observed
-histories may only resume an existing matching local guard: import does not turn
-a missing disk into permission to recreate genesis. A selected lazy group without
-an enrolled quorum therefore blocks completion; timeout does not cancel it.
-
-Group bindings now include the catalog-scope fingerprint as well as fleet and
-physical group/incarnation identity. Use `FleetCatalog::group_binding` for that descriptor.
-Constructing a descriptor grants no authority. Changing catalog prefixes cannot
-reuse a cached authorization or permit to mutate the already-enrolled group.
-The experimental protocol includes `/cell-group-fleet-1/group-import-1`; earlier namespace,
-fleet and group records require fresh experimental prefixes and matching binaries.
-Numeric format markers remain 1, with no migration or compatibility reader.
-
-A Complete import is evidence that this frozen namespace entered managed birth
-and membership admission. It is not current quorum health, archive coverage,
-complete fleet/compiled-namespace inventory, a capacity-ready receipt or proof
-that a physical node is empty. Those decisions need their own current rooted
-operations, full inventories, quorum observations and physical-work joins.
+```sh
+cargo nextest run --locked -p cellar-main --test native_cell_groups_catalog --test-threads=1
+```

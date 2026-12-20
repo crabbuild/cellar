@@ -1,71 +1,181 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# Security and multi-tenant application design
+# Security and tenancy
 
-Design public authentication, business authorization and tenant isolation in
-your host and application. Cellar authenticates peer traffic and checks runtime
-authority, but native application code executes as trusted code in the host
-process. Use this guide to review each trust boundary before deployment.
+Know which checks Cellar makes, which ones you must add, and how to keep tenants apart.
 
-![Trust and failure domains](diagrams/fleet-topology.svg)
+```mermaid
+flowchart LR
+    C["Clients"] --> P["Your proxy, TLS"]
+    P --> L["Public listener"]
+    L --> H["Your handler: who is calling, and may they?"]
+    H --> K["Cells"]
+    O["Operators"] --> I["Internal listener, private network"]
+    N["Other nodes"] -->|signed| I
+    I --> K
+    K --> B["Object store"]
+```
 
-## Threat model and controls
+Cellar decides **where** a cell runs. Your code decides **who** may use it.
 
-| Boundary / threat | Proposed control | Acceptance test |
+| Boundary | Cellar checks | You provide |
 | --- | --- | --- |
-| Public caller reaches another tenant | Authenticate first; derive tenant server-side; authorize each command/read | Cross-tenant ID and forged route attempts |
-| Untrusted peer reaches internal ingress | Private network plus `PeerAuth`/probe identity; validate custom transports at both ends | Missing/wrong credential, identity and protocol |
-| Credential theft or excess authority | Least-privilege store/telemetry permissions; provider-managed credentials | Expiry, revocation, rotation and denied prefix tests |
-| User URL accesses internal services | Host egress policy, redirect and resolution validation | Local/private destination and redirect attempts |
-| Noisy tenant exhausts resources | Edge quotas, measured tenant fairness, finite event/body/loader budgets | One tenant overload while others receive service |
-| Logs reveal customer data | Redaction and minimal payloads, access/retention policy | Automated secret/PII fixture checks |
-| Compromised artifact changes application | Verify digest/target/protocol; protect build and promotion authority | Corrupt/wrong-target artifact rejected |
+| Client to application | Size, concurrency and time limits | TLS, authentication and authorization |
+| Handler to cell | One owner at a time, and reserved classes refused | Permission to use this cell |
+| Node to node | Signature, target, age, replay and protocol version | A private or encrypted network |
+| Operator to node | Nothing on most routes | Network access to the internal listener |
+| Node to bucket | Conditional writes for ownership | Credentials, encryption, retention and backups |
+| Your code to the host | Nothing. It runs in the same process | Trust in your code and its dependencies |
 
-Peer authentication is not end-user authentication. A route cache, cell name,
-namespace or structured capability is not evidence that a public caller is
-authorized. Validate authority at the service's business boundary and avoid
-trusting client-supplied tenant IDs. Keep error messages from revealing another
-tenant's existence or state.
+## Keep the internal listener private
 
-## Isolation choices
+**Several internal routes need no credentials.** Anyone who can reach the port can use
+them:
 
-Cells provide state/ownership separation. They share host processes and
-infrastructure unless deployed otherwise. Runtime quotas are per cell, host or
-script pool, not a built-in enterprise tenant quota system. Define admission
-fairness and billing separately. Use distinct fleet credentials, processes or
-infrastructure for stronger customer/regulated boundaries when required.
+| Route | What it allows |
+| --- | --- |
+| `GET /state` | Read cell names, load and ownership |
+| `/do/<scope>` | Call any of your cells directly, past your handler and its authorization |
+| `/cell/<scope>`, `/evict/<scope>` | Start a cell, or remove it from memory |
+| `POST /reload`, `POST /rebalance/pause` | Change which deployment runs, or stop balancing |
+| `POST /shutdown` | Stop the node |
 
-Compiled loaders and facets are lifecycle mechanisms, not a demonstrated sandbox
-for hostile code. Do not accept arbitrary tenant native binaries in a trusted
-process based only on loader budgets. An untrusted-code product needs a separate
-isolation design and security review.
+- Bind `--internal-listen` to a private address, and let only peers and operators through
+  your firewall.
+- Never route the port through a public load balancer or an application proxy.
+- Cellar refuses a public IP address in `--advertise` unless you add
+  `--unsafe-public-advertise`. It does not resolve DNS names, so check where a name points.
 
-## Operator and data access
+The remaining routes carry cell data, commits and management calls between nodes. Each
+request is signed with a key that the fleet shares:
 
-Separate artifact publication, fleet operation, database inspection and
-credential administration roles. Use authenticated owner-routed SQL/KV/Queue
-operations; direct mutation behind a live owner bypasses authority/durability.
-Keep internal listeners out of public ingress. Leave forwarded-header trust
-disabled unless an authenticated edge controls those headers.
+| Property | Behavior |
+| --- | --- |
+| Key | One per fleet. The first node creates it in the bucket, at `fleet/peer-auth.json` |
+| Signature covers | Method, path, query, body, source, target and time |
+| Refused | A bad or old signature (401), a replay or another target (409), another protocol version (426) |
+| Clocks | Signatures expire after 30 seconds, so synchronize the clocks of all nodes |
 
-Document encryption and key ownership for object storage, local volumes,
-backups and transport in the actual environment. No certification, compliance
-coverage or universal encryption-at-rest claim follows from these docs. Record
-data categories, location, retention, deletion and audit requirements with a
-named security owner.
+Signing does not encrypt. Use a private network, or a proxy or overlay that encrypts
+peer traffic.
 
-## Review before release
+**Bucket access is fleet access.** Whoever can read the fleet's prefix can read every
+cell and sign as any node. You cannot revoke one node alone.
 
-Record the following evidence in the release checklist:
+## Put a proxy in front of the public listener
 
-- Trust boundaries, credential holders and privileges
-- Rejected public and peer requests with invalid authority
-- Dependency and license review
-- Credential rotation during requests and recovery
-- Secret and customer-data checks for logs and backups
-- Tenant quota behavior under load
+| Task | Why it is yours |
+| --- | --- |
+| Terminate TLS | Cellar serves plain HTTP |
+| Replace `X-Forwarded-Host` and `X-Forwarded-Proto` | Cellar ignores them unless you set `--trust-forwarded-headers`. Set it only when the proxy overwrites both, because a client can send them too |
+| Remove `traceparent` from untrusted clients | A client could otherwise join your traces or switch off their sampling |
+| Limit request rates for each client | Cellar's limits apply to a node, an application or a cell, not to a caller |
 
-Sources: [peer authentication](../crates/cellar/fleet/peer/auth.rs),
-[probe signing](../crates/cellar/fleet/peer/probe.rs),
-[Node validation](../crates/cellar/node/embedded.rs),
-[artifact protocol](../crates/cellar/deployment/protocol.rs).
+## Authorize before you name a cell
+
+Cell names are addresses, not secrets. Take the tenant from a verified credential, compare
+it with the request, then build the name:
+
+```rust
+let allowed = identities
+    .get(token)
+    .and_then(|v| v.as_str())
+    .ok_or_else(|| support::reject(401, "invalid token"))?;
+if allowed != tenant {
+    return Err(support::reject(403, "token belongs to another tenant"));
+}
+// Include the authenticated tenant in the durable business identity.
+let entity = format!("{tenant}:{account}");
+Ok(Output::Http(
+    context
+        .namespace("ACCOUNTS")?
+        .get_by_name(&entity)
+        .fetch(context, request)
+        .await?,
+))
+```
+
+The [full example](../examples/multi-tenant/main.rs) uses local teaching tokens. Verify
+real claims in production. [Cell modeling](04-cell-modeling.md) explains how to build
+names that cannot collide.
+
+Authorize these too, because each one reaches a cell in its own way:
+
+- WebSocket upgrades. Check again when a permission ends while the socket is open.
+- Queue messages, events and workflow inputs that carry a tenant name.
+- RPC methods that another application in the fleet can call.
+
+## Choose how strongly to separate tenants
+
+| You need | Use | What tenants still share |
+| --- | --- | --- |
+| Separate data | The tenant in every cell name | Processes, credentials, bucket and capacity |
+| Separate capacity, credentials or failures | One fleet for each tenant group, with its own prefix and credentials | Whatever your platform shares |
+| To run a tenant's own code | A separate [container or sandbox](design/containers.md), with no fleet credentials | What that sandbox allows |
+
+Use credentials that are limited to one prefix. A prefix alone separates names, not
+access.
+
+**Cellar is not a sandbox.** Cells, loaded workers, facets and embedded Python or V8 code
+run in the node's process, with its files, network and environment. A resource limit stops
+accidents, not attackers.
+
+## Keep secrets out of the package
+
+`plain_text` bindings are stored unencrypted in the bucket, and native projects have no
+secret binding. Read secrets at startup and hand them to the application:
+
+```rust
+fn main() -> Result<()> {
+    let config = Arc::new(AppConfig::from_env()?); // FLEETCARE_TOKEN, checked once
+    let graph = fleetcare::deployment::graph(&config);
+    Host::local(graph)
+        .register(SCRIPT, VERSION, move || {
+            fleetcare::application(config.clone())
+        })?
+        .run()
+}
+```
+
+See [fleetcare](../examples/fleetcare/src/config.rs) for the checks. For local work,
+`cellar dev` fills text bindings from `.dev.vars`, or from `.env` and `.env.local`. Keep
+those files out of Git.
+
+| Secret | Who needs it | Rotate by |
+| --- | --- | --- |
+| Object-store credentials | Every node, and operators who run commands on the fleet | Restarting one node first, then the others. A machine role refreshes by itself |
+| Application secrets | The executable | A restart with the new value |
+| Management tokens | The console process, and the people who use it | [Changing its configuration](../crates/cellar-admin/README.md) and restarting it |
+
+## Protect data and outbound calls
+
+- **At rest:** Cellar does not encrypt. Turn on encryption for the bucket and for node
+  disks. A node's disk also holds the commits of other nodes' cells.
+- **In the bucket:** never edit or delete fleet objects by hand while nodes run. That
+  bypasses ownership and can lose data.
+- **Outbound requests:** Cellar does not filter destinations. Check URLs that come from
+  users against an allowlist, and block internal addresses in your network. Only a worker
+  that you load can be cut off, with [`Outbound::Deny`](../examples/facets/README.md#adapt-it).
+- **Logs and traces:** they can contain cell names and URLs. Restrict who reads them.
+
+## Give people narrow access
+
+Operators do not need the bucket or the internal listener for daily work. The
+[management console](design/management-console.md) authenticates each person, grants
+permissions for each fleet, and records every change before it sends it.
+
+## Limits
+
+- Cellar has no user accounts, sessions or per-tenant quotas.
+- The peer key has no rotation command, and it identifies the fleet, not a person.
+- A signed request proves which fleet sent it. It does not carry the end user's identity,
+  so pass that in your own message when a cell needs it.
+
+## Code map
+
+| Concern | Source |
+| --- | --- |
+| Peer signatures and replay checks | [auth.rs](../crates/cellar/fleet/peer/auth.rs) |
+| Listeners and advertised addresses | [listeners.rs](../crates/cellar/node/listeners.rs) |
+| Internal routes | [mod.rs](../crates/cellar/node/mod.rs) |
+| Console users, grants and audit | [auth.rs](../crates/cellar-admin/auth.rs) |

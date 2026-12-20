@@ -4,42 +4,33 @@
 
 # Cellar
 
-Build Rust applications around durable business cells.
+Build applications around durable business cells.
 
-Give each account, cart, room or workflow its own SQLite state. Write the
-business logic in Rust; Cellar handles ownership, routing, replication and
-recovery.
+Give each account, cart, room or workflow its own SQLite state and its own code.
+You write the business logic. Cellar finds the cell's owner, proves its writes
+durable, and recovers it on another node after a failure.
 
-The optional [embedded Python adapter](examples/python/README.md) runs Python
-business logic in a native Rust host using CPython 3.14 and PyO3, with Cellar
-storage, alarms, KV, SQL, queues and cron.
-The [FastAPI order example](examples/python-fastapi/README.md) includes OpenAPI,
-durable creation receipts and verified Python dependency packaging/deployment.
-
-[Quickstart](#quickstart) · [Write code](#work-with-cells) ·
-[Architecture](#how-cellar-works) · [Examples](#explore-the-sdk) ·
+[Quickstart](#quickstart) · [Write a cell](#write-a-cell) ·
+[How it works](#how-cellar-works) · [Examples](#explore-the-examples) ·
 [Documentation](docs/README.md)
 
 ![A namespace routes business names to separate cells, each with its own SQLite state.](diagram/cells.svg)
 
 ## Why cells?
 
-A cell brings a business object's behavior and state together:
+A cell keeps one business object's behavior and state together:
 
 - A **cart** keeps its items and checkout state in one place.
 - An **account** owns its balance, settings and transaction history.
-- A **room** coordinates participants and live connections.
+- A **room** coordinates its participants and live connections.
 
-Choose boundaries around data that changes together. Transactions stay within
-a cell; cells communicate through calls or durable events.
+Draw the boundary around data that changes together. A transaction stays inside
+one cell, and cells reach each other through calls or durable events.
 
 ## Quickstart
 
-You need Rust 1.94.1 or later, Cargo, native C/C++ build tools, and curl. Run
-these commands from a checkout of this repository. See [build guidance](AGENTS.md#build-and-validation)
-for local build setup.
-
-Start the counter application:
+You need [rustup](https://rustup.rs), native C/C++ build tools and curl. The
+checkout pins its own Rust toolchain. Start the counter application:
 
 ```sh
 cargo run -p cellar-main --bin cellar --locked -- \
@@ -53,27 +44,18 @@ Once the server is ready, open another terminal:
 curl -sS -X POST http://127.0.0.1:9876/counters/alice
 # {"count":1}
 
-# Read the same cell.
-curl -sS http://127.0.0.1:9876/counters/alice
-# {"count":1}
-
-# A different name has separate state.
+# A different name is a different cell.
 curl -sS http://127.0.0.1:9876/counters/bob
 # {"count":0}
 ```
 
-These values assume fresh state. Stop with Ctrl-C, restart with the same
-command, and read `alice` again: its count remains. `dev` watches the project
-and keeps local state beside its configuration under `.cellar/`.
+Stop the server with Ctrl-C, start it again, and read `alice`: the count is still
+there. The [quickstart guide](docs/02-quickstart.md) continues from here to a
+deployable package.
 
-Open [the counter source](examples/native-counter/main.rs) or follow its
-[walkthrough](examples/native-counter/README.md) for routing, assets and cleanup.
+## Write a cell
 
-## Work with cells
-
-### Update a cell's state
-
-Inside a cell handler, use its SDK context to access storage. This helper
+Inside a handler, the context gives access to this cell's storage. This helper
 increments a counter in one transaction:
 
 ```rust
@@ -95,13 +77,8 @@ fn increment(context: &Context) -> anyhow::Result<u64> {
 }
 ```
 
-The storage belongs to the current cell. Cellar checks ownership and durability
-before releasing a successful handler response.
-See [storage and transactions](docs/06-storage-transactions.md).
-
-### Call a cell by name
-
-In a gateway handler, resolve a declared namespace and forward the request:
+Another handler calls the cell by name. The same name always reaches the same
+cell, even after its owner changes:
 
 ```rust
 use cellar::sdk::{Context, Invocation, Output, Registry};
@@ -117,146 +94,116 @@ let application = Registry::new(|context: Context, invocation| {
 });
 ```
 
-`COUNTERS` is a namespace binding declared in your
-[project configuration](examples/native-counter/project.json).
-The same name finds the same cell within that namespace, even when its owner
-changes. The [complete counter](examples/native-counter/main.rs) also registers
-its cell factory; this gateway snippet shows only request forwarding.
+`COUNTERS` is a binding in the [project file](examples/native-counter/project.json).
+The [complete counter](examples/native-counter/main.rs) also registers the cell.
 
-### Use Axum or embed the runtime
+### Choose a language and a host
 
-[cellar-axum](crates/cellar-axum/README.md) lets you use Axum handlers, middleware
-and optional OpenAPI. Run the same counter in an Axum-owned HTTP server:
-
-```sh
-# Stop the earlier server before reusing port 9876.
-cargo run -p cellar-axum-counter --bin axum-host --locked -- \
-  127.0.0.1:9876 examples/.cellar/axum-counter
-```
-
-POST to `/counters/alice`, or open `/docs` for Swagger UI. The
-[two-host example](examples/axum-counter/README.md) includes both hosting modes
-and a generated Rust client.
-
-To own listeners, executors and node lifecycle directly, start with the
-[embedded Node example](examples/embedded-node/README.md).
+| Use | Start here |
+| --- | --- |
+| Rust | [Counter walkthrough](examples/native-counter/README.md) |
+| Python | [Embedded Python](crates/cellar-python/README.md), [FastAPI service](examples/python-fastapi/README.md) |
+| TypeScript or JavaScript | [TypeScript SDK](packages/cellar-sdk/README.md), [embedded V8 and Node.js](crates/cellar-javascript/README.md) |
+| Axum handlers, middleware and OpenAPI | [cellar-axum](crates/cellar-axum/README.md) |
+| A node inside your own process | [Embedded node](examples/embedded-node/README.md) |
 
 ## How Cellar works
-
-### Four concepts
 
 | Concept | Meaning |
 | --- | --- |
 | **Cell** | Business behavior with its own durable SQLite state. |
-| **Namespace** | A binding used to find and call cells by name or ID. |
-| **Node** | A process running compiled applications and hosting cells. |
-| **Fleet** | Nodes sharing an object store for ownership and durable data. |
-
-### Inside a node
-
-![Cellar's internal architecture: a native application uses the runtime; an actor owns the pure decision core, while adapters connect storage and fleet services to peer logs and object storage.](diagram/internal-architecture.svg)
-
-Applications use `cellar::sdk`. Inside the host, a serial actor owns the pure
-decision core; adapters execute effects and return completion events. The
-execution domain owns tasks, services and shutdown.
-
-Arrows show component relationships. For the request lifecycle and component
-boundaries, see [architecture and ownership](docs/03-architecture.md).
+| **Namespace** | A binding that finds cells by name or ID. |
+| **Node** | A process that runs compiled applications and hosts cells. |
+| **Fleet** | Nodes that share an object store for ownership and durable data. |
 
 ### Route to the owner
 
 ![An application reaches a fleet of Cellar nodes. Nodes route calls to the owner, replicate peer logs, and share object storage.](diagram/architecture.svg)
 
-Each cell has one authoritative owner. A request can arrive at another node;
-Cellar routes it to the owner. Before a replacement owner serves the cell,
-Cellar recovers the required state and log history.
+Each cell has one owner at a time. A request can arrive at any node, and Cellar
+routes it to the owner. A replacement owner recovers the cell's state and log
+history before it serves the cell.
 
 ### Prove a write before replying
 
 ![Cell code commits SQLite changes, Cellar proves durability through peer logs or bucket upload, and the output gate releases success.](diagram/durability.svg)
 
-SQLite writes are captured as **LTX**, the replication format. A single
-bucket-backed node waits for upload proof. A fleet can prove durability through
-peer logs before uploading to the bucket.
+Cellar captures SQLite writes as LTX segments, and an output gate holds the reply
+until the write is proven durable:
 
-The output gate checks the required proof before releasing success. If a reply
-is lost, the caller may still have an ambiguous outcome; use an explicit
-[idempotency and retry contract](docs/07-routing-rpc.md).
+| Durability | A reply waits for |
+| --- | --- |
+| Bucket | The upload to the object store |
+| Fleet | Follower nodes that store the log on disk, or the upload |
+| Quorum, [experimental](docs/design/multi-raft/README.md) | A majority of Raft voters |
 
-## Explore the SDK
+A lost reply does not tell the caller whether the write happened. Use a
+[command receipt](docs/07-routing-rpc.md) to retry safely.
 
-Pick a working example for the part you need:
+### Keep decisions separate from effects
+
+![Cellar's internal architecture: a native application uses the runtime; an actor owns the pure decision core, while adapters connect storage and fleet services to peer logs and object storage.](diagram/internal-architecture.svg)
+
+Inside a node, a serial actor owns a pure decision core with no I/O. Adapters run
+the effects it returns and report back. See
+[architecture and ownership](docs/03-architecture.md).
+
+## Explore the examples
 
 | Build | Start here |
 | --- | --- |
-| Stored data and transactions | [SQL](examples/sql/README.md), [KV](examples/kv/README.md), [Blob](examples/blob/README.md) |
+| Stored data and transactions | [SQL](examples/sql/README.md), [KV](examples/kv/README.md), [Blob](examples/blob/README.md), [files](examples/filesystem/README.md) |
 | Calls between cells | [RPC](examples/rpc/README.md) |
 | Background jobs | [Alarms](examples/alarm/README.md), [queues](examples/queues/README.md), [workflows](examples/workflow/README.md) |
 | Event delivery | [Transactional outbox](examples/transactional-outbox/README.md), [durable streams](examples/durable-streams/README.md) |
 | Web applications | [Static assets](examples/static-assets/README.md), [WebSockets](examples/native-websocket/README.md) |
-| Fleet management | [Fleet console](crates/cellar-admin/README.md), [FleetCare lab](examples/fleetcare/README.md) |
+| Containers and agents | [Containers](examples/container/README.md), [durable agent](examples/durable-agent/README.md) |
+| Fleets | [Local fleet](examples/distributed-fleet/README.md), [FleetCare](examples/fleetcare/README.md) |
 
-See the [full example catalog](examples/README.md) for more recipes.
-Event-delivery work and its remaining qualification gates are tracked in the
-[implementation status](docs/design/outbox-implementation-status.md).
+The [example catalog](examples/README.md) lists all of them.
 
 ## Package and deploy
-
-Build a package containing your compiled application:
 
 ```sh
 cargo run -p cellar-main --bin cellar --locked -- \
   build examples/native-counter/project.json --output counter-package
 ```
 
-The CLI can publish a package with `deploy` and download a verified executable
-with `install`. Run that application executable on your nodes; the generic CLI
-does not contain your application's factories.
+`cellar deploy` publishes the package, and `cellar install` downloads the verified
+executable to a node. Follow [packaging and deployment](docs/12-packaging-deployment.md)
+for credentials, storage and rollout.
 
-Follow [packaging and deployment](docs/12-packaging-deployment.md) for credentials,
-shared storage, installation and rollout. The
-[distributed fleet example](examples/distributed-fleet/README.md) covers local
-recovery and handoff drills.
-
-## Workspace crates
-
-Start with `cellar` to build an application. The other crates separate HTTP
-integration, fleet administration and runtime internals:
+## Crates
 
 | Crate | Purpose |
 | --- | --- |
 | [cellar](crates/cellar/README.md) | Application SDK, production host and CLI |
-| [cellar-axum](crates/cellar-axum/README.md) | Axum handlers, external ingress and optional OpenAPI |
-| [cellar-admin](crates/cellar-admin/README.md) | Authenticated fleet management API and dashboard service |
+| [cellar-axum](crates/cellar-axum/README.md) | Axum handlers, external ingress and OpenAPI |
+| [cellar-python](crates/cellar-python/README.md) | Embedded CPython handlers |
+| [cellar-javascript](crates/cellar-javascript/README.md) | Embedded V8 and Node.js handlers |
+| [cellar-guest](crates/cellar-guest/README.md) | Invocation layer shared by the language adapters |
+| [cellar-container](crates/cellar-container/README.md) | Container and sandbox providers |
+| [cellar-egress](crates/cellar-egress/README.md) | Policy for outbound container traffic |
+| [cellar-admin](crates/cellar-admin/README.md) | Fleet management API and console |
 | [cellar-logic](crates/cellar-logic/README.md) | Pure runtime decisions and state transitions |
-| [cellar-native](crates/cellar-native/README.md) | Rust values, codecs and web primitives |
-| [cellar-ltx](crates/cellar-ltx/README.md) | SQLite write capture, LTX replication and restore |
+| [cellar-native](crates/cellar-native/README.md) | Values, codecs and web primitives |
+| [cellar-ltx](crates/cellar-ltx/README.md) | SQLite capture, LTX replication and restore |
 
 ## Documentation
 
-| Learn about | Guide |
-| --- | --- |
-| Modeling cells and choosing boundaries | [Cell modeling](docs/04-cell-modeling.md) |
-| Application contexts and resource lifetimes | [SDK and lifetimes](docs/05-sdk-and-lifetimes.md) |
-| Owning the runtime in your application | [Embedding](docs/10-embedding.md) |
-| Running and recovering a fleet | [Operations](docs/17-operations.md), [recovery](docs/18-recovery-backup.md) |
-| Evidence and remaining release gates | [Production readiness](docs/21-production-readiness.md) |
-| Technical contracts, delivery plans, and qualification records | [Design library](docs/design/README.md) |
+The [documentation index](docs/README.md) lists every guide by task, and the
+[designs](docs/design/README.md) explain why each feature works the way it does.
+Open [docs/index.html](docs/index.html) from a checkout for interactive request,
+write, recovery and shutdown flows.
 
-The [documentation library](docs/README.md) contains the full guides. Open the
-[visual explorer](docs/index.html) locally for crate maps, hosting and lifetime
-diagrams, plus interactive request, write, recovery and shutdown flows.
+Cellar is pre-1.0. A release may change configuration and stored formats without a
+migration path, so read its [release notes](.github/releases) before you upgrade, and
+[production readiness](docs/21-production-readiness.md) before you depend on it.
 
 ## Contributing
 
-Read [AGENTS.md](AGENTS.md) for repository boundaries and Rust conventions.
-Use `cargo format` to format code and `cargo check-layout` to check module
-placement. The [SDK CI workflow](.github/workflows/native-sdk.yml) defines the
-full validation commands.
-
-Cellar executes native Rust applications without a JavaScript engine. Current
-Cellar development uses fresh configuration and state; legacy Celld aliases and
-persisted-state migration are unsupported.
+[CONTRIBUTING.md](CONTRIBUTING.md) takes you from a clone to a pull request, and
+[AGENTS.md](AGENTS.md) holds the full conventions.
 
 ## License
 

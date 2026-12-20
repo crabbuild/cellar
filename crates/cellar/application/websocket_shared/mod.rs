@@ -6,7 +6,7 @@
 //! after its owner prepared it, a framework checkpoint proved the invocation's
 //! writes, and the executing leader term is still current. The node-level
 //! [`Prober`] renews owners between lease commands. See
-//! `docs/design/multi-raft/cell-groups/websocket-sessions.md`.
+//! `docs/design/multi-raft/primitives.md`.
 use super::{consensus::CommandFailure, Context};
 use crate::raft::cell_groups::CellActivationFence;
 use crate::storage::websocket_sessions::{self as rows, SessionRow};

@@ -1,93 +1,155 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# One Cellar cell per repository
+# Repository service
 
-`/repos/alpha/...` and `/repos/beta/...` resolve through the `REPOSITORIES`
-namespace to different instances of the `Repository` class. In each instance,
-`context.storage()` accesses that repository's SQLite database. Issues and pull
-requests share a numbering sequence within the repository. Projects have their
-own numbers, and a project card links to a work item in the same database.
+Give every code repository its own cell and database, with issues, pull requests,
+project boards, an activity log and commands that are safe to repeat.
 
-The router resolves the repository ID from the path and forwards the request.
+```mermaid
+flowchart LR
+    client["Client"] --> router["Handler reads the repository name"]
+    router -->|"/repos/alpha"| alpha["Cell alpha"]
+    router -->|"/repos/beta"| beta["Cell beta"]
+    alpha --> a[("Items, boards, activity, receipts")]
+    beta --> b[("Items, boards, activity, receipts")]
+```
+
+## Run it
+
+```sh
+cargo run -p cellar-main --bin cellar --locked -- \
+  dev examples/repository/project.json
+```
+
+When it prints `ready`, open a second terminal.
+[Run an example](../README.md#run-an-example) lists prerequisites and options.
+
+## Try it
+
+You choose the `id` of each command:
+
+```sh
+REPO=http://127.0.0.1:9876/repos/alpha
+
+curl -sS "$REPO/commands" \
+  -d '{"id":"issue-1","command":{"type":"create_issue","title":"Fix pagination"}}'
+# {"number":1}
+
+curl -sS "$REPO/commands" \
+  -d '{"id":"pr-1","command":{"type":"open_pull_request","title":"Add cursor","head":"pagination","base":"main"}}'
+# {"number":2}
+
+curl -sS "$REPO/commands" \
+  -d '{"id":"board-1","command":{"type":"create_project","title":"Release"}}'
+# {"number":1}
+
+curl -sS "$REPO/commands" \
+  -d '{"id":"card-1","command":{"type":"set_project_card","project":1,"item":2,"column":"doing"}}'
+# {"column":"doing","item":2,"project":1}
+
+curl -sS "$REPO/projects/1/cards"
+# {"items":[{"column":"doing","kind":"pull_request","number":2,"title":"Add cursor"}],"next_after":null}
+
+# Sending a command again returns its first result and changes nothing.
+curl -sS "$REPO/commands" \
+  -d '{"id":"issue-1","command":{"type":"create_issue","title":"Fix pagination"}}'
+# {"number":1}
+
+# Another repository is another cell, with its own numbers.
+curl -sS http://127.0.0.1:9876/repos/beta/items
+# {"items":[],"next_after":null}
+```
+
+## Requests
+
+| Request | Returns |
+| --- | --- |
+| `POST /repos/NAME/commands` | The result of one command |
+| `GET /repos/NAME/items` | Issues and pull requests, which share one sequence of numbers |
+| `GET /repos/NAME/projects` | Project boards, with numbers of their own |
+| `GET /repos/NAME/projects/N/cards` | The cards of one board |
+| `GET /repos/NAME/activity` | What changed, oldest first |
+
+Every list is paged. Pass `next_after` back as `?after=` to read the next page.
+
+| Command | Fields |
+| --- | --- |
+| `create_issue` | `title`. Add `project` to put the issue on a board in the same transaction. |
+| `open_pull_request` | `title`, `head` and `base` |
+| `create_project` | `title` |
+| `set_project_card` | `project`, `item`, and a `column`: `todo`, `doing` or `done` |
+
+| Status | Meaning |
+| --- | --- |
+| 400 | The command is malformed, or a text is empty or longer than 256 bytes |
+| 404 | The board or the item does not exist. Nothing changed. |
+| 409 | The command ID belongs to a different command |
+| 410 | The activity cursor is too old |
+
+## The key code
+
+The change, its activity event and its receipt commit together, trimmed from
+[main.rs](main.rs):
 
 ```rust
-let repository = context.namespace("REPOSITORIES")?.get_by_name(repo_id);
-let response = repository.fetch(&context, request).await?;
+let result = storage.tx(|tx| {
+    if let Some(receipt) = tx.get_json(&key)? {
+        let receipt: Receipt = serde_json::from_value(receipt)?;
+        if receipt.digest != digest {
+            return Err(support::reject(
+                409,
+                "command id already belongs to a different command",
+            ));
+        }
+        return Ok(receipt.result);
+    }
+    let result = command.apply(tx)?;
+    activity::append(tx, &id, kind, &result)?;
+    tx.put_json(
+        &key,
+        &serde_json::to_value(Receipt {
+            digest,
+            result: result.clone(),
+        })?,
+    )?;
+    Ok(result)
+})?;
+storage.sync().await?;
 ```
 
-The [handler](main.rs) uses [local SQL tables](schema.sql). A mutation, its
-activity event and its retry receipt commit in the same transaction. Resending
-a command ID with the same command returns its original result. Reusing that ID
-with a changed command returns HTTP 409. A project-card command returns HTTP 404 if the repository
-lacks the project or work item. GET requests use bounded, indexed pages ordered
-by item number. Pass `?after=<next_after>` when the response includes a cursor.
+## How it works
 
-The demo uses URL names as stable repository IDs and accepts local requests
-without authentication. An application serving users should resolve slugs to
-immutable repository IDs and authorize reads and commands. The pull request
-command records branch names as metadata. Git refs, objects and merge execution
-belong to the application's Git integration.
+- A lost reply does not tell you whether the command committed. Send the same command
+  with the same ID, and you get its first result.
+- The first command of a repository creates its [tables](schema.sql) in the same
+  transaction, and a stored version says which tables exist.
+- The [activity log](activity.rs) numbers its events from 1 and keeps only the newest
+  ones. A receipt outlives its event.
 
-## Run locally
+To follow a repository, save `next_after` and poll `activity` with it. A 410 reply means
+that events after your cursor are gone:
 
-From the workspace root, with the repository Rust toolchain, native build tools
-and curl installed:
-
-```sh
-cargo run --locked -p cellar-main --bin cellar -- \
-  dev examples/repository/project.json --no-watch
+```json
+{"error": "cursor_expired", "first_available": 3}
 ```
 
-Wait for `ready`, then open another terminal. These commands assume fresh demo
-state. On an existing demo, choose two repository IDs you have not used before.
+Page through the activity again without `after` to get a new cursor, then read the
+lists again.
 
-```sh
-base=http://127.0.0.1:9876
+## Adapt it
 
-command() {
-  curl -sS -w '\n' -H 'content-type: application/json' \
-    --data "$2" "$base/repos/$1/commands"
-}
+| Concern | Change |
+| --- | --- |
+| Names | The name in the URL is the cell's name. Look up an ID that never changes instead, so that renaming a repository keeps its data. |
+| Permissions | The example has no authentication. Authorize each read and each command. |
+| Git data | A pull request stores branch names only. Objects and merges belong to your Git service. |
+| Views across repositories | One cell cannot query another. Publish events with an [outbox](../transactional-outbox/README.md), and build the view from them. |
+| Receipts | The example keeps all of them. Delete each one after your clients stop retrying. |
 
-command alpha '{"id":"issue-1","command":{"type":"create_issue","title":"Fix pagination"}}'
-command alpha '{"id":"pr-1","command":{"type":"open_pull_request","title":"Add cursor","head":"pagination","base":"main"}}'
-command alpha '{"id":"board-1","command":{"type":"create_project","title":"Release"}}'
-command alpha '{"id":"card-1","command":{"type":"set_project_card","project":1,"item":2,"column":"todo"}}'
-command alpha '{"id":"move-1","command":{"type":"set_project_card","project":1,"item":2,"column":"doing"}}'
+## Test it
 
-curl -sS -w '\n' "$base/repos/alpha/items"
-curl -sS -w '\n' "$base/repos/alpha/items?after=1"
-curl -sS -w '\n' "$base/repos/alpha/projects"
-curl -sS -w '\n' "$base/repos/alpha/projects/1/cards"
-curl -sS -w '\n' "$base/repos/alpha/activity?after=1"
-curl -sS -w '\n' "$base/repos/beta/items"
-command beta '{"id":"issue-1","command":{"type":"create_issue","title":"Separate state"}}'
-```
-
-`alpha` creates issue `#1`, PR `#2`, and project `#1`. The board shows PR `#2`
-in `doing`. `beta` initially has an empty item list and then assigns `#1` to its
-first issue. Repeating `alpha`'s first command returns `{"number":1}` without
-adding another issue. Ctrl-C stops the host. Run the same launch command again
-to read the saved data and replay the receipts.
-
-## Read repository activity
-
-`GET /repos/:id/activity` starts at the first retained event. Each page holds
-up to 50 events ordered by repository-local sequence. Pass `next_after` as
-`after` to resume, including when `has_more` is false and you want to poll for
-future events. Keep the cursor with the repository ID. `HTTP 410` with
-`{"error":"cursor_expired","first_available":N}` means pruning removed records
-after your cursor. Refresh the relevant repository state and start from the
-retained window.
-
-Each repository retains its newest 128 activity events. Pruning and append
-share the command transaction. A replay can still return its receipt after the
-corresponding activity event expires. For existing demo databases, the next
-new command installs the activity table. Earlier commands keep their receipts.
-Use `create_issue` with `"project":1` to insert an issue and add it to that
-project's `todo` column atomically. A missing project rolls back the issue.
-
-## Verify and measure
+The second script kills the owner, then checks that another node recovers the activity
+and the receipts from the bucket:
 
 ```sh
 cargo build --locked -p cellar-main --bin cellar --bin cellar-native-examples
@@ -96,17 +158,16 @@ python3 examples/repository/recovery.py --cellar target/debug/cellar \
   --binary target/debug/cellar-native-examples
 ```
 
-The recovery drill uses two loopback nodes with separate runtime directories
-and a shared local development bucket. It kills the first owner and checks that
-the successor recovers the saved event and receipt before accepting another
-write. To sample write cost against a private development instance, run:
+To measure writes to one busy repository, start the example and run:
 
 ```sh
 python3 examples/repository/benchmark.py http://127.0.0.1:9876
 ```
 
-Each of its three runs uses one fresh repository, four workers, 20 warmup writes and 200 timed
-writes split equally between issues and pull requests. Repeat on a build of the
-example from before the activity log for a baseline. See the
-[framework proposal](../../docs/design/per-cell-primitives.md)
-for capability and wake requirements.
+It prints `writes_per_s`, `p50_ms`, `p95_ms` and `p99_ms` for each of three new
+repositories.
+
+Next:
+[safe retries](../../docs/06-storage-transactions.md#make-a-command-safe-to-retry),
+[schema changes](../../docs/06-storage-transactions.md#change-a-schema) and
+[cell primitives](../../docs/design/cell-primitives.md).

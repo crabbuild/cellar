@@ -3,7 +3,7 @@
 //! Shared-group WebSocket sessions through ordinary public native ingress.
 //! The ingress process that holds a transport owns its session, so sessions
 //! survive leader moves; see
-//! `docs/design/multi-raft/cell-groups/websocket-sessions.md`.
+//! `docs/design/multi-raft/primitives.md`.
 
 use super::*;
 use cellar::engine_api::RequestBody;

@@ -15,9 +15,8 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY vendor ./vendor
 COPY examples ./examples
+# The test executable compiles in tools/multi-raft/release/primitive-inventory.json.
 COPY tools ./tools
-# The test executable compiles the reviewed inventory in.
-COPY docs/design/multi-raft/cell-groups/primitive-inventory.json ./docs/design/multi-raft/cell-groups/
 COPY packages/cellar-sdk ./packages/cellar-sdk
 RUN find Cargo.toml Cargo.lock crates vendor examples tools packages/cellar-sdk \
     \( -name .git -o -name .cellar -o -name node_modules -o -name __pycache__ \) -prune -o \

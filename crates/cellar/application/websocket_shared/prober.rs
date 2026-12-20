@@ -9,7 +9,7 @@
 //! can lag a command's rows; only lease commands probe authoritatively. A
 //! missing id, a replaced owner process or a failed renewal submits a lease
 //! event, so the cell's lease command probes at once. See
-//! `docs/design/multi-raft/cell-groups/websocket-sessions.md`.
+//! `docs/design/multi-raft/primitives.md`.
 use super::{exchange, exchange_deadline, key, shared, Delivery, Scope};
 use crate::application::consensus::native_websocket;
 use crate::ws_shared::{Action, Outcome, Owner};

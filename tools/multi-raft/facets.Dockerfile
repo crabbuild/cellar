@@ -16,7 +16,6 @@ COPY vendor ./vendor
 COPY examples ./examples
 COPY tools ./tools
 COPY packages/cellar-sdk ./packages/cellar-sdk
-COPY docs/design/multi-raft/cell-groups/primitive-inventory.json ./docs/design/multi-raft/cell-groups/
 RUN --mount=type=cache,id=facet-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=facet-target,target=/src/target \
     find crates vendor examples tools packages -type f -exec touch {} + && \

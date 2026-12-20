@@ -3,7 +3,7 @@
 //! Python facets on a shared group: a parent cell opens a `Ledger` child that
 //! opens a nested `audit` child, on native RF3 voters across a leader move.
 //! CPython starts once per process, so one application serves both
-//! configurations in turn. See `docs/design/multi-raft/cell-groups/facets.md`.
+//! configurations in turn. See `docs/design/multi-raft/primitives.md`.
 #![allow(clippy::disallowed_methods)]
 #![recursion_limit = "256"]
 

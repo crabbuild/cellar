@@ -6,7 +6,7 @@
 //! across a leader move, leader loss and owner loss, on V8 and Node, through
 //! native ingress and an Axum `CellarService`. The scenario follows
 //! `crates/cellar/tests/support/cell_group_websocket.rs`; see
-//! `docs/design/multi-raft/cell-groups/language-adapters.md`, increment 2.
+//! `docs/design/language-runtimes.md`.
 #![cfg(any(feature = "embed", feature = "node"))]
 #![allow(clippy::disallowed_methods)]
 #![recursion_limit = "256"]

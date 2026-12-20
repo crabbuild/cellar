@@ -839,7 +839,7 @@ pub struct State {
     /// each cell. `is_active` reads it in O(1) where scanning the values was
     /// O(active_requests), and `worker_request` calls `is_active` once per
     /// resident cell — the product wedged cold-cell activation, the rate
-    /// falling with the cell count (engine/pathological-load.md).
+    /// falling with the cell count.
     active_cells: BTreeMap<CellId, usize>,
     /// The active requests that `gate_request` admitted past a quiescing
     /// cell, and how many each cell holds. A gate cannot admit the next gate:

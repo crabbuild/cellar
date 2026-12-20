@@ -2,7 +2,7 @@
 
 //! Shared-group egress interception refuses before any provider effect, as do
 //! `exec` and ports through an adapter that declares no sessions; see
-//! docs/design/multi-raft/cell-groups/container-sessions.md. Normal SDK calls
+//! docs/design/multi-raft/primitives.md. Normal SDK calls
 //! run on actual RF3 groups. The Docker profile adds the real provider, whose
 //! backend and workspace observe that nothing entered. Sessions and ports of a
 //! declaring adapter are covered by `cell_group_docker_exec_sessions.rs` and

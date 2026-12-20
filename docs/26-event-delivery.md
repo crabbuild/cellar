@@ -2,51 +2,43 @@
 
 # Outbox, streams and subscriptions
 
-Use a transactional outbox when a cell mutation must create a recoverable event
-obligation. Use a durable stream for ordered history and independent consumers.
-Use a subscription when a consumer needs a durable checkpoint and leased work.
-These primitives share identities and proof boundaries, but each has a distinct
-job. Their implementation is under development; the
-[qualification ledger](design/outbox-implementation-status.md) records open gates.
+Publish an event in the same transaction as your data, then let each consumer read
+it in order, at its own pace, without applying it twice.
 
-[Choose an API](#choose-the-right-surface) ·
-[Configure](#declare-and-resolve-once) ·
-[Publish](#commit-the-business-command-and-obligation) ·
-[Consume](#process-prove-acknowledge) ·
-[Handle errors](#handle-outcomes-by-operation) ·
-[Operate](#operate-the-whole-path)
+The [durable streams example](../examples/durable-streams/README.md) runs the whole path
+on your machine. To hand each job to one worker, use a
+[queue](08-asynchronous-work.md#queues) instead.
 
-![Source commit, durable dispatch, stream lease, consumer transaction, local sync and exact-batch acknowledgment form separate stages.](diagrams/event-delivery.svg)
+Event delivery is experimental. It works end to end, but its tests do not cover every
+failure and load. The [design](design/event-delivery.md) explains its guarantees.
 
-Follow the top row left to right, then the bottom row right to left. The source
-output gates prove committed state and recoverable intent. The consumer proves
-local effects before acknowledging the remote checkpoint. These stages can
-succeed independently.
+```mermaid
+sequenceDiagram
+    participant P as Source cell
+    participant D as Dispatcher
+    participant S as Stream
+    participant C as Consumer cell
+    P->>P: Commit state and event together
+    P->>D: Durable wake
+    D->>S: Append with the source sequence
+    S-->>D: Accepted
+    C->>S: next
+    S-->>C: Leased batch with a receipt
+    C->>C: Commit inbox receipt and effect together
+    C->>C: sync proves the commit
+    C->>S: ack the exact receipt
+    S-->>C: Checkpoint advanced
+```
 
-## Choose the right surface
+A successful response from the source cell proves that the state and the event are
+saved. The stream and its consumers receive the event later.
 
-| Surface | Owns | Success establishes |
-| --- | --- | --- |
-| `db.tx` and `tx.emit` | Business state and a source outbox row | One database transaction; successful output proves a recoverable obligation |
-| Framework dispatch | Delivery of the stored obligation to its bound stream | Proven append lets the source settle its accepted prefix |
-| `Stream::read` | Bounded history inspection with an opaque cursor | A page; no lease or consumer checkpoint change |
-| `Subscription::next` | One named consumer's processing authority | A leased batch or `None` after an empty poll; no checkpoint change |
-| `tx.inbox(...).accept` | Deduplication of local effects | Receipt and local effect commit together |
-| `Batch::ack` | Settlement of the exact leased batch | Durable checkpoint advancement or an explicit settlement result |
+## Declare the stream
 
-The outbox destination is a bound Cellar stream. Connect email, webhooks or
-external brokers through a subscription consumer. External delivery needs the
-receiver's idempotency key or a reconciliation protocol.
-
-## Declare and resolve once
-
-Define an event with a stable application schema family and version:
+Give the event a family, a version and a key:
 
 ```rust
-use cellar::sdk::event_stream::Event;
-use serde::{Deserialize, Serialize};
-
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct OrderConfirmed {
     order_id: String,
     amount_cents: i64,
@@ -62,277 +54,192 @@ impl Event for OrderConfirmed {
 }
 ```
 
-Declare `streams` and `stream_bindings` in native application configuration.
-The [runnable example](../examples/durable-streams/application.rs) shows a
-`Definition`, separate business/administrative grants, and a required
-`projection` subscription. Definitions provision a specific resource UUID.
-A binding can select that UUID or resolve an existing catalog name at activation.
-Resolved handles and stored outbox rows pin the UUID; name recreation never
-redirects old work. Each receiver independently checks current durable grants.
+Then add the stream and a binding to the `primary` object of the project file:
 
-Resolve the application binding with
-`context.stream::<OrderConfirmed>("EVENTS")?`. Handles belong to their execution
-domain. A declared binding, an active catalog entry and successful readiness
-checks are required. Bucket-backed storage, replication and durable wake
-discovery currently are required even for a single deployed node.
-
-Shared Raft applications compile resource ownership with
-`Registry::raft_event_stream(Definition)` and register its broker/catalog classes
-as managed namespaces. Their stream bindings currently require explicit UUIDs.
-The same publishing, subscription and inbox APIs use independently proved source
-and destination commands. See [shared EventStream durable work](design/multi-raft/cell-groups/event-stream-durable-work.md)
-for setup, proof boundaries and qualification limits.
-
-### Resource readiness and development formats
-
-`Node::start` waits for resource activation while supervising the node. If the
-node exits first, startup fails with its error or outcome. A completed supervisor
-also fails startup when resource readiness is already ready. A reported activation
-failure closes and joins the node before returning.
-
-Application event versions identify payload schemas. All Cellar-owned protocol,
-format and schema markers stay at **1** during internal development. Layout
-changes require rebuilt participants and recreated development state.
-
-## Commit the business command and obligation
-
-This handler fragment uses the source cell's database:
-
-```rust
-let db = context.storage()?;
-let stream = context.stream::<OrderConfirmed>("EVENTS")?;
-db.tx(|tx| {
-    tx.put_json("order", &serde_json::to_value(&order)?)?;
-    tx.emit(&stream, order)?;
-    Ok(())
-})?;
-```
-
-Emission performs no network I/O. Rollback removes the business change and event
-together; nested transactions follow the existing savepoint rules. Returning a
-successful response passes the source output proof gates. The stream or consumer
-may still be unavailable. An operation that updates a separate SQL binding must
-emit inside that database's owning cell to share the atomic boundary.
-
-Retained storage handles stay bound to their execution domain and activation.
-Storage access and transaction commit recheck admission, including when forced
-domain closure happens inside an already-entered synchronous callback. A refused
-commit rolls back business changes and emitted events together. Rollback cleanup
-can still use the original connection after closure; it grants no new business
-or delivery authority. Local writes already executed before closure remain
-subject to the ordinary durability and discovery gates.
-
-Application commands still need stable command IDs and digest-checked receipts.
-A retried business request can otherwise emit twice. Stream append deduplication
-protects retries of the same stored obligation, not repeated business commands.
-
-## Process, prove, acknowledge
-
-Run consumers through bounded invocations, cron, workflow activities or explicitly
-supervised tasks. A subscription does not install a function trigger or create a
-background consumer. Resolve the consumer binding in its invocation:
-
-```rust
-use cellar::sdk::event_stream::BatchOptions;
-
-let db = context.storage()?;
-let stream = context.stream::<OrderConfirmed>("EVENTS")?;
-let subscription = stream.subscription("projection")?;
-```
-
-Process one leased batch, prove the local changes, then acknowledge it:
-
-```rust
-if let Some(batch) = subscription.next(&context, BatchOptions {
-    max_records: 100,
-    max_bytes: 1 << 20,
-    wait_ms: 0,
-}).await? {
-    for record in &batch.records {
-        db.tx(|tx| {
-            if tx.inbox("order-projection-v1")?.accept(record)? {
-                let event = record.event.decode::<OrderConfirmed>()?;
-                tx.put_json(&format!("orders/{}", event.order_id),
-                    &serde_json::to_value(event)?)?;
-            }
-            Ok(())
-        })?;
-    }
-    db.sync().await?;
-    batch.ack(&context).await?;
+```json
+{
+  "streams": [{
+    "resource": { "tenant": "example", "application": "stream-example", "name": "orders",
+      "family": "order-confirmed", "id": "00000000000000000000000000000100" },
+    "revision": 1, "retention": "required",
+    "max_bytes": 1048576, "max_records": 1000, "max_age_ms": 86400000,
+    "grants": [
+      { "id": "business", "principal": "stream-example",
+        "publish": true, "read": true, "subscriptions": ["projection"] },
+      { "id": "management", "principal": "stream-example", "administer": true }
+    ],
+    "subscriptions": [{ "name": "projection", "start": { "kind": "earliest" }, "required": true }]
+  }],
+  "stream_bindings": [{
+    "environment": "EVENTS", "principal": "stream-example", "grant": "business",
+    "resource": { "tenant": "example", "application": "stream-example",
+      "name": "orders", "family": "order-confirmed" },
+    "publish": true, "read": true, "subscriptions": ["projection"]
+  }]
 }
 ```
 
-If decoding or applying an effect fails, that transaction rolls back its inbox
-receipt too. Earlier records may already have committed; retained receipts make
-replaying the batch safe for those local effects. Inbox pruning ends that
-protection. Sync before acknowledgment so the remote checkpoint cannot outrun
-proven effects. Acknowledgment is for the entire exact batch, not a partial prefix.
-
-### Recover a fetch or acknowledgment result
-
-Keep fetch identity and batch settlement separate:
-
-| Operation | Identity to retain | Replay behavior |
-| --- | --- | --- |
-| Fetch | Save a 32-digit lowercase hexadecimal fetch ID before calling `next_with_id` | While the lease is live, the same ID recovers its receipt, expiry and batch; a different ID receives `LeaseBusy` |
-| Acknowledge | Keep the exact returned batch receipt | Retry that receipt after an ambiguous result; handle expired, reset or obsolete authority explicitly |
-| Retry later | Use the current batch receipt with `retry` | Releases processing authority without advancing the checkpoint |
-| Extend | Use `extend_until` with a bounded absolute expiry | Repeating the extension does not continually add time |
-
-A fetch ID is not a permanent batch receipt. After acknowledgment or expiry,
-the same ID can obtain a fresh lease. Retained inbox receipts protect local
-effects when records repeat.
-
-### Share a subscription across workers
-
-Several workers sharing a subscription compete for one live batch. Expiry allows
-another worker to receive the same records with a new receipt; it does not stop
-the old worker's effects. A delayed acknowledgment or extension cannot settle or
-extend that replacement lease. Reset changes the subscription incarnation even
-when replay starts at the same offset, so old receipts return `SubscriptionReset`.
-A subscription handle also pins the identity from a successful fetch, including
-an empty result. Create a new handle to adopt a replacement after reset; an
-existing long poll cannot silently switch incarnations.
-A replayed successful acknowledgment may return `AlreadyAcknowledged` while a
-later batch is leased; that result describes only the original receipt. Keep
-inbox receipts and business effects in the same stable consumer database and
-processing scope across redelivery. Separate worker databases do not share inbox
-deduplication; external effects still require destination idempotency.
-
-### Lease deadlines and retained history
-
-Stream deadline decisions use a captured, persisted logical clock. Authorized
-append, configuration and retirement attempts retain their time observation even
-when the requested change is refused; duplicate appends retain it too. Scheduling
-uses that captured time. Once a mutation's time observation is proven, rolling
-the host clock backward cannot make that receipt live again, including after
-owner handoff. A typed refusal after a clock write uses the same ownership and
-data output proof as other results. An `Ambiguous` result establishes neither
-the recovered clock nor rollback; reconcile the current owner before proceeding.
-Read-only status clamps its observation without advancing that clock; denied
-callers cannot advance it. Exact configuration-receipt replay returns the recorded
-result without a new deadline decision. Live leases protect their
-batch from age and capacity reclamation; after expiry, required checkpoints
-continue protecting unacknowledged history. Bounded-history subscriptions can
-instead become expired and require an explicit reset after reclamation.
-
-The SDK returns `Acknowledgment::Obsolete` for an older receipt whose range is
-already behind the checkpoint. Like `AlreadyAcknowledged`, this is settled
-progress, not an instruction to apply the events again.
-
-### Polling budgets
-
-`BatchOptions` defaults to 100 records, 1 MiB and a 30-second poll. Host policy
-caps the requested budgets. Polling stops when work is available or its wait
-elapses; caller cancellation can stop it earlier. The pending RPC deadline
-implementation reserves the validated poll wait in addition to the host transport
-budget, then uses one captured deadline across routing, retries, execution and
-response collection. Deadline failure after possible submission is ambiguous.
-
-## Handle outcomes by operation
-
-Inspect `anyhow::Error::downcast_ref::<DeliveryError>()` even when an application
-adds error context. Match `error.code`; use `code.as_str()` for the same canonical
-name used in JSON. Display text is diagnostic, not a retry decision.
-
-| Outcome | Application response |
+| Field | Rule |
 | --- | --- |
-| `InvalidRequest`, `TransactionRequired`, `WrongDomain`, `EventFamilyMismatch`, `PayloadTooLarge` | Correct input, transaction scope, handle ownership or payload |
-| `OutboxFull`, `StreamFull`, `InboxFull`, `ProducerLimit`, `TooManyWaiters` | Apply backpressure and inspect the constrained resource; do not discard obligations |
-| `Unavailable` | This attempt was refused before submission or never connected; follow the operation's retry contract |
-| `OwnershipLost` | Resolve current authority; a prior commit may still exist |
-| `Ambiguous` | Reconcile using the saved command ID, operation ID, fetch ID or exact receipt before repeating effects |
-| `LeaseBusy`, `SubscriptionPaused` | Wait for eligible work or an authorized lifecycle change |
-| `LeaseExpired`, `StaleReceipt`, `SubscriptionReset` | Stop treating the old receipt as current processing authority |
-| `CursorExpired` | Inspect the earliest retained offset and explicitly choose whether to restart or rebuild |
-| `InvalidCursor` | Use a cursor for the same resource and inspect its retained range before selecting another position |
-| `BatchTooSmall` | Increase record/byte budgets within host policy; preserve the fetch ID when retrying a leased batch |
-| `NotInitialized` | Verify declared bindings, resource provisioning and readiness; an identifier alone cannot provision or authorize a resource |
-| `SubscriptionLimit` | Inspect live and retained subscription/lease identities and captured limits; use an explicit administrative lifecycle rather than discarding checkpoints |
-| `OperationLimit` | Inspect retained operation-receipt capacity and the explicit source/resource lifecycle; preserve saved operation identities |
-| `OperationUnknown` | Check the resource/incarnation and saved operation ID; follow the original guarded operation's replay contract rather than assuming business state is absent |
-| `PendingDelivery` | Drain/settle obligations or follow the guarded retirement/destruction contract; ordinary reset cannot discard pending work |
-| `UnsupportedProtocol` | Rebuild matching participants and recreate unsupported development state; owned markers stay at 1 with no compatibility mode |
-| `Forbidden`, `ConfigConflict`, `DestinationDeleted`, `SequenceGap`, `ProducerSealed` | Inspect grants, lifecycle and producer state; operator repair may be needed |
+| `resource.id` | The stream's permanent identity, 32 lowercase hexadecimal digits. A new stream with an old name never receives events meant for the old one. |
+| `revision` | Starts at 1. Raise it with every change. |
+| `max_records`, `max_bytes`, `max_age_ms` | How much history to keep. An event leaves when it is too old or when space is needed. |
+| `grants` | What each `principal` (an application's `script_name`) may do. The stream checks them on every call. Give your own application `administer` in one of them. |
+| `stream_bindings` | Names the stream in your code. The `principal` is always your own. Without `resource.id`, the name finds the stream at startup. |
 
-### Invalid responses and local refusal
+Choose what happens when a consumer falls behind:
 
-An invalid success body after a submitted fetch or mutation is `Ambiguous`,
-even if the underlying metadata validator detects an invalid field or receipt.
-It cannot establish that a lease, acknowledgment, configuration or lifecycle
-change failed to commit. Valid broker error branches keep their exact typed
-code and metadata. Local preflight errors occur before this acceptance boundary.
-An invalid configuration definition or subscription name is `InvalidRequest`;
-a well-formed operation denied by the local binding is `Forbidden`. These local
-refusals do not contact the destination, and a local permission check never
-replaces the destination's current durable-grant check.
+| `retention` | Keeps | When the stream is full |
+| --- | --- | --- |
+| `required` | Every event that a required subscription has not acknowledged, even while it is paused | Refuses new events with `StreamFull`. Sources keep theirs and retry. |
+| `bounded` | The newest events within the limits. No subscription can be required. | Removes the oldest |
 
-`DeliveryError::is_permanent()` describes whether automatic outbox delivery blocks
-that lane. It is not a general SDK retry policy, and it does not mean that an
-operator cannot repair the cause. No helper automatically replays ambiguous
-business calls.
+A subscription that is not required can lose history in either mode. It then gets
+`CursorExpired` until you reset it.
 
-## Operate the whole path
+## Publish with your data
 
-Required subscriptions protect their unacknowledged history and can backpressure
-producers. After acknowledgment frees capacity, producers resume on their saved
-retry schedule; acknowledgment does not immediately wake a remote producer.
-Transient delivery failures use jittered exponential backoff capped at 60 seconds.
-Bounded history can expire lagging readers. Choose this policy before
-deployment, monitor backlog and lag, and define how to rebuild a consumer whose
-history has expired. Correctness receipts and watermarks do not expire
-automatically. Retiring resources and destroying sources require explicit controls.
+```rust
+let db = context.storage()?;
+let events = context.stream::<OrderConfirmed>("EVENTS")?;
+let outcome = db.tx(|tx| {
+    if let Some(existing) = tx.get_json("order")? {
+        return Ok(if existing == encoded { "duplicate" } else { "conflict" });
+    }
+    tx.put_json("order", &encoded)?;
+    tx.emit(&events, event.clone())?;
+    Ok("created")
+})?;
+```
 
-The [CLI reference](23-cli-reference.md) documents authenticated, owner-routed
-operations. Inspect source backlog with `cellar outbox inspect`, resource state
-with `cellar stream describe`, and consumer checkpoint/lease state with
-`cellar subscription describe`. These are live observations, not snapshot or
-drain proofs. Save operation IDs and expected revisions for mutations; query
-status after a lost response. Diagnostics omit payloads and lease tokens by
-default. Fleet root metrics report coverage failures rather than inventing totals.
+`emit` writes only to the cell's own database, so a rollback removes the event too. A
+full outbox fails with `OutboxFull` and rolls back the whole transaction.
 
-### Retry a blocked lane
+Keep the check for an existing order. Without it, a client that repeats a lost request
+publishes a second event.
 
-After repairing a blocked lane, retry against its freshly inspected revision.
-Retry fences attempts already in flight: their later success or refusal cannot
-clear or block the retried work. Reuse the same operation ID, reason and expected
-revision when resolving an ambiguous retry response; replay returns its retained
-receipt and does not schedule another attempt, even after delivery completes.
-That receipt proves the retry obligation, not destination acceptance.
+## Consume and acknowledge
 
-### Preserve node recovery evidence
+![Source commit, durable dispatch, stream lease, consumer transaction, local sync and exact-batch acknowledgment form separate stages.](diagrams/event-delivery.svg)
 
-Node lease objects retain folded log recovery evidence even after expiry or
-retirement. An expired lease is eligible for recovery; a missing lease is not
-proof that bucket data is complete. When a cell names that displaced owner,
-takeover requires the retained node lineage and recovery metadata. Each owned
-cell and node root carries that lineage; log sessions and follower directories
-use node/lineage/process-generation. Reusing a node name after deleting its root
-creates a fresh lineage and refuses the existing cell. Preserving restarts reuse
-the retained lineage and recover the previous process session before admission.
-If identity capture observed a root, its later disappearance cannot become first
-boot. Startup refuses before collecting predecessor proof or installing a lease;
-changing the lineage between those reads also refuses.
-This remains true after recovery seals the old log: a stale lease write followed
-by an absent readback cannot recreate the retained root. Return the actual
-retained metadata before expecting that restart to acquire authority.
-Do not delete node lease objects as a recovery or garbage-collection procedure.
-Returning metadata must preserve the original lineage, generation, ensemble and
-acknowledgment history. Metadata rollback, independent-process and physical
-store-loss behavior remain separate release qualifications.
+```rust
+let subscription = events.subscription("projection")?;
+let Some(batch) = subscription.next(&context, BatchOptions::default()).await? else {
+    return Ok(());
+};
+for record in &batch.records {
+    db.tx(|tx| {
+        if !tx.inbox("order-projection-v1")?.accept(record)? {
+            return Ok(()); // This inbox already applied the event.
+        }
+        let event = record.event.decode::<OrderConfirmed>()?;
+        let total = tx.get_json("total_cents")?.and_then(|v| v.as_i64()).unwrap_or(0);
+        tx.put_json("total_cents", &json!(total + event.amount_cents))
+    })?;
+}
+db.sync().await?;
+batch.ack(&context).await?;
+```
 
-A process generation change does not retire its acknowledged bundles. Historical
-bundle cleanup independently checks that per-cell storage covers every row, or
-that a persisted epoch-retirement certificate supersedes it. Startup lease
-observations and recovery checkpoints alone do not authorize deletion. Cleanup
-rechecks storage progress in bounded maintenance passes after recovery uploads;
-unavailable coverage preserves the proof.
+- A subscription starts no background consumer. Call `next` from a cron schedule, an
+  alarm, a workflow step or a request.
+- `next` waits for an event. Set `wait_ms` to 0 in `BatchOptions` to return at once.
+- Call `sync` before `ack`, so the checkpoint never passes an effect that can still
+  be lost.
+- Keep the inbox and the effect in one cell. Workers with separate databases do not
+  share deduplication.
+- Inbox receipts never expire. `Inbox::prune_before` removes old ones and ends their
+  protection.
+- For an external effect, send `record.event.id` as the idempotency key.
+- There is no dead-letter queue. When an event can never be applied, save it in your
+  own data and acknowledge it, or the subscription stops there.
+- Workers can share a subscription, but only one batch is leased at a time.
+  `batch.retry` releases it without acknowledgment. `batch.extend_until` keeps it
+  longer.
 
-## Validate the delivery path
+To browse history without moving a checkpoint, use `Stream::read` and save `page.next`.
 
-Start with the [executable walkthrough](../examples/durable-streams/README.md).
-Its smoke test checks publication, retry, preserving restart, inbox suppression
-and acknowledgment. Its process-fault harnesses retain independent ledgers and
-audit before replay. Those cases do not establish the full follower, expired
-owner, power, store-outage, physical-capacity or release failure matrix.
+## Recover from a lost reply
+
+![The delivery path from commit to acknowledgment, with a branch that reconciles a saved identity when a result is uncertain.](diagrams/async-flow.svg)
+
+| Lost reply | Keep | Then |
+| --- | --- | --- |
+| Your own command | Its order or command ID | Send it again. The source cell finds its record and does not emit twice. |
+| `next` | The fetch ID passed to `next_with_id` | Repeat it for the same batch. Another ID gets `LeaseBusy` until the lease expires. |
+| `ack` | `batch.receipt().encode()?` | Repeat it. `Acknowledged`, `AlreadyAcknowledged` and `Obsolete` all mean settled. |
+| `retry` | The same receipt | Repeat it. `StaleReceipt` means that the lease is gone, so fetch again. |
+| An operator command | Its operation ID and every argument | Repeat it unchanged to get the original receipt. |
+
+A consumer that crashes needs none of these. It fetches again after the lease
+expires, and the inbox skips what it already applied.
+
+## Handle errors
+
+Failures carry a [`DeliveryError`](../crates/cellar/application/event_stream/error.rs).
+Decide by its `code`, not by its message. `cellar outbox inspect` shows the same codes
+for a blocked source:
+
+| Code | What to do |
+| --- | --- |
+| `InvalidRequest`, `InvalidCursor`, `TransactionRequired`, `WrongDomain`, `EventFamilyMismatch`, `PayloadTooLarge` | Fix the call. |
+| `OutboxFull`, `StreamFull`, `InboxFull`, `ProducerLimit`, `TooManyWaiters` | Slow down and find the full resource. Do not drop the event. |
+| `Unavailable` | The call was refused or never arrived, so it changed nothing. Retry it. |
+| `Ambiguous`, `OwnershipLost` | An earlier commit may exist. Use the table above before you repeat an effect. |
+| `LeaseBusy`, `SubscriptionPaused` | Wait for the other worker or the operator. |
+| `LeaseExpired`, `StaleReceipt`, `SubscriptionReset` | Drop the batch and fetch again. After a reset, create a new handle. |
+| `CursorExpired` | History is gone. Rebuild the consumer, then reset the subscription. |
+| `BatchTooSmall` | Raise `max_bytes` and keep the fetch ID. |
+| `NotInitialized`, `Forbidden`, `ConfigConflict`, `DestinationDeleted`, `SequenceGap`, `ProducerSealed`, `UnsupportedProtocol` | An operator must repair the declaration, grant or stream. The source keeps its events. For a blocked source, `PayloadTooLarge` belongs here too. |
+
+## Operate the path
+
+Set `CELLAR_BUCKET` or pass `--bucket`. The commands find a live node through the
+bucket and call it, so run them inside the fleet's network. `admin.json` holds one
+binding with an `administer` grant and a `resource.id`:
+
+```sh
+cellar outbox census Order                                    # sources and pending events
+cellar outbox inspect "$SCOPE"                                # lanes, ages, blocked reasons
+cellar stream describe --binding admin.json                   # retained history
+cellar subscription describe projection --binding admin.json  # checkpoint, lease and lag
+```
+
+`census` prints the `SCOPE` of each source. The results are live observations.
+`unavailable` does not mean empty, and no page proves that every source has drained.
+
+After you repair the cause of a blocked lane, retry its exact revision. If the reply
+is lost, run the last command again with the same values:
+
+```sh
+OPERATION=$(openssl rand -hex 16)
+cellar outbox inspect "$SCOPE" --json \
+  | jq 'first(.lanes[] | select(.blocked_reason)) | .revision' > revision.json
+cellar outbox retry "$SCOPE" --expected revision.json \
+  --operation "$OPERATION" --reason "restored the publish grant"
+```
+
+Some commands [discard events or state](23-cli-reference.md#manage-event-delivery).
+`cellar outbox destroy` deletes the whole source cell, not only its events.
+
+### Retire a stream
+
+1. Stop publishing to it everywhere, and let each outbox drain.
+2. Call `tx.seal(&events, operation_id)` in each source cell. It ends that source's
+   events for good, and is refused while some are pending. `cellar stream sources`
+   lists the sources that the stream knows, and which are sealed.
+3. Let every subscription acknowledge the last event.
+4. Run `cellar stream retire` with `--procedure`, and describe how you made sure that
+   no other producer exists. The stream cannot see a source that never reached it.
+
+## Know the limits
+
+- The host needs a bucket, replication and durable wakes, even for one node. A host
+  without them refuses the deployment.
+- Order holds for one source cell and one stream. Events from different sources
+  interleave.
+- Facets cannot publish events or keep inbox receipts.
+- Quotas are in [`Limits`](../crates/cellar-logic/event_stream.rs). An embedding host
+  sets them through `NodeConfig.cell_limits`.
+
+Raft cells use the same API. See [multi-Raft primitives](design/multi-raft/primitives.md).

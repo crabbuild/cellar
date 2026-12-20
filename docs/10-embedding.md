@@ -1,188 +1,168 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# Embed an application-owned node
+# Embed a node
 
-Use `sdk::Node` when your application owns the process, executors, listeners
-and supervision. Supply services and policies explicitly, then inspect the
-returned lifecycle outcome. If the CLI can own those responsibilities, use
-`sdk::Host` instead.
+Run a Cellar node inside your own process. You keep the runtimes, listeners,
+credentials and signals. Cellar keeps cell ownership, durability and an orderly stop.
 
-The library receives bound listeners and leaves signals and process exits to
-you. Node configuration and runtime, loader and HTTP policy defaults do not
-read environment variables.
+![Cellar-owned HTTP and an application-owned Axum server dispatch into the same node and cells.](diagrams/hosting-modes.svg)
 
-![A Cellar public listener or an application-owned Axum server dispatches into the same durable cell runtime.](diagrams/hosting-modes.svg)
+## Choose a host
 
-`Node::start` uses Cellar's public HTTP path. For an external Axum listener,
-`Node::start_external` returns the ingress handle used by `CellarService`.
-Startup must complete recovery in either mode; see the
-[recovery sequence](diagrams/recovery-flow.svg).
+| Start with | When | Public HTTP | Signals and exit |
+| --- | --- | --- | --- |
+| `Host` | Cellar is the whole program | Cellar | Cellar |
+| `Node::start` | Your program does other work too | Cellar, on a listener that you bind | You |
+| `Node::start_external` | You already run an [Axum server](design/http-hosting.md) | Your server | You |
 
-## Construction contract
+`Host` reads flags and `CELLAR_*` variables. A `Node` reads neither, so every setting
+comes from your code.
 
-1. Own and keep alive the host and core executors. Bind distinct public and
-   internal listeners, and select a unique data directory for each node.
-2. Build an `ActorIdentity` and `ActorOptions`, then `NodeConfig`. Select actor,
-   runtime, HTTP, cell API limits, loader, startup, maintenance and shutdown
-   policies explicitly. `config.cell_limits = CellLimits::unrestricted()` lifts
-   the inherited API ceilings for trusted native applications; see
-   [configuration](11-configuration.md) for backend and protocol ceilings.
-3. Supply `NodeServices`: executor handles, listeners, peer HTTP client,
-   `PeerAuth`, `PeerProbeSigner`, optional `NodeFleet`, container engine and
-   metrics sampler, optional UTC clock, and optional SDK HTTP client factory.
-   Node and peer-auth identity must agree.
-4. Provide a `DeploymentGraph` and `CompiledApplications` whose factories match
-   the graph. Configure policy before generations are built.
-5. Await `Node::start`, then supervise with `run_until` and inspect the outcome.
+## Start a node
 
-The following startup function uses the exact public signature. Infrastructure
-construction is deliberately caller-specific; use the
-[complete measuring host](../tools/perf/embedded.rs) for a runnable reference.
+Bind the listeners, create the runtimes, and pass them in. This is the shape of the
+[embedded node example](../examples/embedded-node/README.md):
 
 ```rust
-use cellar::sdk::{CompiledApplications, DeploymentGraph, Node, NodeConfig,
-    NodeOutcome, NodeServices, ShutdownMode};
+let services = NodeServices {
+    host_executor: host.handle().clone(), // runs handlers and network I/O
+    core_executor: core.handle().clone(), // runs the actor that decides ownership
+    listener,                             // public HTTP
+    internal_listener,                    // other nodes and operators only
+    peer_http,
+    peer_auth: Arc::new(PeerAuth::new(key, "embedded-example")?),
+    probe_signer: signer,
+    fleet: None, // a single node: its disk holds the only copy
+    wall_clock: None,
+    http_client: None,
+    containers: None,
+    metrics: None,
+};
+let applications = CompiledApplications::default()
+    .register("embedded-example", "v1", application)?;
 
-async fn serve(config: NodeConfig, services: NodeServices,
-    graph: DeploymentGraph, applications: CompiledApplications,
-    stop: impl std::future::Future<Output = ShutdownMode>)
-    -> anyhow::Result<NodeOutcome>
-{
-    let node = Node::start(config, services, graph, applications).await?;
-    node.run_until(stop).await
-}
+let node = Node::start(config, services, graph(), applications).await?;
+let outcome = node
+    .run_until(async {
+        let _ = tokio::signal::ctrl_c().await;
+        ShutdownMode::Preserve
+    })
+    .await?;
 ```
 
-## Executor progress during synchronous turns
+`Node::start` returns when the node is ready to serve. It first recovers what the last
+run left in the data directory, and returns an error if it cannot.
+[Configuration](11-configuration.md#start-a-node-from-rust) shows how to build `config`.
 
-Use a Tokio multi-thread runtime for the host executor, even when configured
-with one async worker. Cellar-owned tasks hand the worker back while a
-synchronous application/SQLite turn runs. The turn keeps its slot permit,
-thread-local context and original task lifetime; shutdown still joins it.
+Run the example and change a counter:
 
-```text
-Cellar task                 Tokio async worker
-  acquire turn permit         hand off to replacement
-  synchronous SQLite  <----> timers / replies / lease renewal
-  return and release          continue ordinary async work
+```sh
+cargo run -p cellar-main --bin cellar-example-embedded --locked
 ```
 
-This preserves independent task progress; it does not interrupt synchronous
-code or extend handler, lease or shutdown deadlines. Keep a separate core
-executor when application work needs stronger isolation. Current-thread
-runtimes and caller-owned futures (including a `LocalSet`) retain inline turn
-execution and cannot promise timer progress while that turn blocks. Size the
-caller's blocking pool for its workload; exhausting that pool can prevent a
-replacement worker from starting.
+```sh
+curl -sS -X POST http://127.0.0.1:9876/counters/alpha
+# {"count":1}
+```
 
-## Configure HTTP and clocks
+## Know who does what
 
-`NodeConfig::http` sets the SDK request deadline, including response-body reads.
-`NodeServices::http_client` optionally supplies an `HttpClientFactory` for TLS,
-DNS, credentials, proxies and connection-pool settings. Set it to `None` for
-library defaults: 120 seconds and no ambient proxy configuration. Cellar applies
-each redirect mode's policy after the factory callback and retains invocation
-subrequest accounting. Lower-level hosts call `HostServices::configure_http`
-before their first fetch. HTTP configuration stays fixed across generations;
-closing the domain releases cached pools and prevents reconstruction.
+| You | Cellar |
+| --- | --- |
+| Keep two Tokio multi-thread runtimes alive until the node has stopped | Runs its work on them and joins every task |
+| Bind two listeners, and keep the internal one off the public network | Serves both, and authenticates other nodes |
+| Give each node its own data directory | Locks it, and refuses one that is in use |
+| Supply storage clients and the key that all peers share | Renews the lease, claims cells and replicates writes |
+| Decide when to stop, and whether to exit | Drains, stops and reports what finished |
 
-Set `NodeServices::wall_clock` and `ExternalNodeServices::wall_clock` to
-`None` for system UTC. Supply `Some(Arc<WallClock>)` to capture a
-caller-owned provider before bootstrap. It returns UTC milliseconds, may move
-backward, and must sample quickly without blocking; negative samples clamp to
-zero. Tasks, blocking work and cleanup retain their originating node's clock.
-It affects runtime wall time, including ownership, alarms and stream expiry.
-Monotonic deadlines/timers and peer signature timestamps retain their separate
-host clocks. Keep fleet UTC sources consistent. Lower-level hosts use
-`ExecutionDomain::with_wall_clock`; this never installs a process-wide override.
+Use a multi-threaded runtime for the host. SQLite work is synchronous, and on a
+current-thread runtime it would also hold up timers.
 
-## Load deployment assets
+## Join a fleet
 
-Build a bucket-backed graph with an explicit `AssetCache`:
+Set `fleet` to a [`NodeFleet`](../crates/cellar/node/embedded.rs) to add an object store,
+replication and takeover:
+
+- Give every node the same bucket, prefix and peer key, and a unique name.
+- Use the same name in `ActorIdentity` and `PeerAuth`.
+- Set `generation` in `ActorOptions` to `signer.public_key_hex()`.
+- Give `lease_bucket` a client of its own, without automatic retries. Cellar must see
+  every unclear lease write, and other traffic could delay a renewal.
+- Choose the proof with `fleet_durability`: `true` waits for followers, `false` for the
+  bucket. See [fleet topology](13-fleet-topology.md).
+
+## Deploy new code without a restart
+
+`adopt` builds a new generation beside the old one. New calls use the new generation, and
+calls in progress finish on the old one:
 
 ```rust
-use cellar::sdk::{AssetCache, AssetCacheOptions, DeploymentGraph};
-
-async fn deployment(bucket: &cellar::bucket::Bucket, node: String,
-    directory: std::path::PathBuf) -> anyhow::Result<DeploymentGraph>
-{
-    let cache = AssetCache::new(AssetCacheOptions::new(directory))?;
-    DeploymentGraph::load(bucket, node, &cache).await
-}
+node.adopt(graph, applications).await?;
 ```
 
-`AssetCache::with_filesystem` accepts a caller-owned `FileSystem`. Its exclusive
-creation operation must be atomic; cache recency updates are best effort. Each
-resolver retains the cache for its generation and fallback indexes. Clone the
-capability to share its download coordination and cleanup target deliberately.
-Choose separate directories to isolate hosts. File reads are bounded to 64 KiB
-chunks and retain the serving host when another runtime polls the body. Closing
-that host rejects later reads and joins file operations already running.
+If a factory fails, the current generation keeps serving. The new code must already be
+compiled into your process, because Cellar does not load code at run time.
 
-`Node::start_with_filesystem` captures a caller-owned durability filesystem in
-its execution domain before startup. Async tasks, blocking I/O and cancellation
-cleanup retain that exact provider. `ExecutionDomain::with_filesystem` provides
-the same contract for lower-level hosts and accepts an optional wall clock.
-Providers must implement atomic exclusive creation, locking, rename and file/
-directory sync against the same host paths used by SQLite and node directory
-locks. Unsupported operations fail closed. Ordinary `Node::start` and external
-Node startup continue to use `DirectFileSystem`. Startup syncs the canonical
-data directory and every ancestor once through the provider; directories
-created below it then sync only up to it.
+## Stop a node
 
-## Fleet services and startup safety
+```mermaid
+stateDiagram-v2
+    [*] --> Starting: Node start
+    Starting --> Serving: recovered and listening
+    Starting --> [*]: refused, with an error
+    Serving --> Draining: your stop future ends
+    Draining --> Stopped: report returned
+    Serving --> Fenced: lease lost
+    Serving --> Failed: a component failed
+    Stopped --> [*]
+    Fenced --> [*]
+    Failed --> [*]
+```
 
-`NodeFleet` takes ordinary and lease buckets, `ReplicaStorage`,
-`ReplicationOptions`, an authenticated `LogTransport`, `LogOptions`, and
-`fleet_durability`. Ownership and replication must identify the same fleet
-prefix. Ordinary and lease clients must agree on bucket/backend. The supplied
-CAS client should not automatically retry ambiguous writes. Fleet generation
-must match the supplied probe signer's public key.
+Your stop future returns a mode:
 
-A node with a fleet lease runs every lease request on its own `cellar-lease`
-thread, from the lineage read at startup to each renewal and read-back, and
-stops that thread after its execution domain shuts down. A pooled connection is
-driven by the runtime that opened it, so do not issue requests on the supplied
-lease bucket from other runtimes: a connection they open could later carry a
-renewal and leave it waiting on a busy host.
+| Mode | Use it when | Effect |
+| --- | --- | --- |
+| `ShutdownMode::Handoff` | The node leaves the fleet | Releases its cells, so other nodes can take them at once |
+| `ShutdownMode::Preserve` | The same node comes back with the same address and directory | Keeps its cells and local data. The cells are unavailable until it returns or its lease expires. |
 
-Startup recovers predecessor logs before replacing the node lease. Failed
-recovery preserves the predecessor generation. An exclusive directory lock
-remains held through completion, including failed/cancelled startup. Do not
-reuse a directory or retire executors merely because the startup future was
-cancelled; owned work must finish joining.
+Then check how it ended. A stop is clean only if every phase finished:
 
-## Supervision, adoption and shutdown
+```rust
+let NodeOutcome::Stopped(report) = outcome else {
+    anyhow::bail!("node failed: {outcome:?}");
+};
+ensure!(
+    report.ingress_drained
+        && report.application_work_drained
+        && report.cells_drained
+        && report.pending_dispatches == 0
+        && !report.drain_timed_out,
+    "incomplete shutdown: {report:?}"
+);
+```
 
-`Node::adopt` explicitly installs compiled generations; a failing factory leaves
-the current generation serving. It does not fetch or dynamically execute
-arbitrary source code. Plan old/new state and workflow compatibility.
+In a fleet, also check `log_quiesced` and `local_durability_closed`, as
+[operations](17-operations.md#read-the-shutdown-report) does. An incomplete stop loses no
+acknowledged write, but other nodes must recover the log before they take the cells.
 
-`NodeOutcome` distinguishes `Stopped(ShutdownReport)`, `Cancelled`,
-`Fenced { code, reason }`, `CoreFailed` and `ReplicationFailed`. Only the CLI
-maps these to process exits. A stopped report can contain incomplete phases.
-`shutdown` requests drain; `cancel` forces closure. Dropping a node forces
-closure and claims no graceful proof. After a `Preserve` stop,
-`node_lease_expires_ms` is the latest expiry of every node-lease write the node
-issued, read after its domain joined. The stored lease expires no later, so a
-host that must not route to a successor before then can wait it out without
-reading the bucket.
+| Outcome | It means | Do this |
+| --- | --- | --- |
+| `Stopped(report)` | You asked the node to stop | Read the report |
+| `Cancelled` | The node was closed without a drain, for example by `cancel` | Start again. The node recovers first. |
+| `Fenced` | It lost its lease and stopped serving at once | Exit, then start a new process |
+| `CoreFailed`, `ReplicationFailed` | A part of the node failed | Log the error, exit, then start a new process |
 
-For shared-group Raft, the close report checks local producer quiescence after
-the controller, SQL and runtime owners have joined, with new admission sealed.
-Held responses, poisoned admission, failed groups or failed joins leave that
-proof unavailable. `retained_calls_at_shutdown` records consumer admission still
-retained at that joined boundary; a nonzero count also withholds proof.
-Quiescence does not establish that a
-caller received its result, that S3 covers every write, or that old disks can be
-deleted. Retain individual command identities after unknown outcomes.
+## Avoid these mistakes
 
-Keep both executors alive until returned completion. The semantic stop has an
-absolute budget and a separate no-progress window; progress cannot extend the
-absolute deadline. Already-started blocking work must finish before joining
-completes, so the semantic budget is not a guaranteed wall-clock return bound.
-Tasks spawned outside the Cellar event lifecycle need host supervision too.
+- **Dropping a `Node`.** It closes at once, without a drain or a durability proof. Call
+  `shutdown` or `run_until`.
+- **Ending a runtime early.** The stop limit covers the drain. Blocking work that has
+  already started must still finish, so wait for the outcome.
+- **Stopping Axum in the wrong order.** Call `ingress.close_admission()`, stop your
+  server, then call `node.shutdown(mode)`. See
+  [stop without losing work](design/http-hosting.md#stop-without-losing-work).
+- **Spawning work outside Cellar.** A node reports only its own work. Supervise your own
+  tasks, or use `Context::wait_until`.
 
-Sources: [SDK](../crates/cellar/sdk.rs), [Node](../crates/cellar/node/embedded.rs),
-[outcomes](../crates/cellar/node/lifecycle.rs). Next:
-[configuration](11-configuration.md), [operations](17-operations.md).
+Next: [configuration](11-configuration.md).

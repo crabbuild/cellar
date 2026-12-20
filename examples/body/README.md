@@ -1,60 +1,77 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# Bytes and streaming
+# Request and response bodies
 
-Compare bounded buffering with an owned, backpressured binary stream.
+Collect a small body under your own limit, or stream a large one straight through.
 
-## How it works
-
-POST /body buffers at most 64 KiB; /body/stream forwards an owned stream without
-collection. Dropping the stream cancels its source. Streaming bypasses the recipe buffer
-limit and relies on the host input limit.
-
-Read the [Rust source](main.rs) and [project configuration](project.json). The
-handler is a module compiled into `cellar-native-examples` by
-[main.rs](../main.rs), rather than a standalone `rustc` input.
-
-## Run end to end
-
-Prerequisites: Rust 1.94.1 or newer, Cargo, the workspace's native C/C++ build tools,
-curl and Python 3 for generating the test payload. Run commands from the repository root. Follow [AGENTS.md](../../AGENTS.md)
-for local builds. The local walkthrough needs no
-external service or cloud credential.
-
-In terminal 1:
+## Run it
 
 ```sh
 cargo run -p cellar-main --bin cellar --locked -- \
-  dev examples/body/project.json --no-watch --clean
+  dev examples/body/project.json
 ```
 
-Wait for the `ready` URL before sending requests. The first run compiles the native
-executable. `--clean` resets only this project's local tutorial state; omit it when
-restarting to test persistence.
+When it prints `ready`, open a second terminal.
+[Run an example](../README.md#run-an-example) lists prerequisites and options.
 
-In terminal 2:
+## Try it
 
 ```sh
-curl -sS -w '\n' -X POST --data-binary 'hello Rust' http://127.0.0.1:9876/body
-curl -sS -w '\n' -X POST --data-binary 'streamed Rust' http://127.0.0.1:9876/body/stream
-python3 -c 'import sys; sys.stdout.buffer.write(b"x" * 65537)' | \
-  curl -sS -i --data-binary @- http://127.0.0.1:9876/body
+curl -sS http://127.0.0.1:9876/body --data-binary 'hello body'
+# hello body
+
+# This handler refuses more than 64 KiB with status 413.
+head -c 100000 /dev/zero | curl -sS http://127.0.0.1:9876/body --data-binary @-
+# {"error":"example request limit is 64 KiB"}
+
+# The streaming route passes the same bytes through.
+head -c 100000 /dev/zero | curl -sS http://127.0.0.1:9876/body/stream --data-binary @- | wc -c
+# 100000
 ```
 
-## Expected output and interpretation
+## The key code
 
-The first responses are HTTP 200 with exactly `hello Rust` and `streamed Rust`. The
-oversized buffered request returns HTTP 413. The automated smoke test also compares NUL
-and non-UTF-8 bytes byte for byte. This endpoint handles bytes without decoding them as
-text. Python 3 is used only to generate the oversized test payload.
+The streaming route returns the request body as the response, from
+[main.rs](main.rs):
 
-## Stop, restart and cleanup
+```rust
+// No collection: preserve transport backpressure and cancellation.
+return Ok(Output::Http(
+    Response::streaming(
+        200,
+        context.take_body(request.body)?,
+        vec![("content-type".into(), "application/octet-stream".into())],
+    )
+    .into_http(context)?,
+));
+```
 
-Press Ctrl-C in terminal 1 and let the host stop. Local state lives in
-`examples/body/.cellar`. Restart with the same command without `--clean` to
-retain it; add `--clean` on the next start to reset this example. Stop before running
-another example on port 9876, or choose another `--port` and change the request URLs.
-JSON field order is not significant.
+The other route counts bytes as they arrive, from [support/mod.rs](../support/mod.rs):
 
-The [catalog](../README.md) includes automated verification, packaging and the
-[application-builder roadmap](../ROADMAP.md).
+```rust
+while let Some(chunk) = stream.next().await {
+    let chunk = chunk.map_err(anyhow::Error::msg)?;
+    if chunk.len() > 64 * 1024 - bytes.len() {
+        return Err(reject(413, "example request limit is 64 KiB"));
+    }
+    bytes.extend(chunk);
+}
+```
+
+## How it works
+
+| | `/body` | `/body/stream` |
+| --- | --- | --- |
+| In memory | The whole body | A few chunks |
+| A slow reader | Changes nothing. The body has already arrived | Slows the upload down |
+| Use it when | You must parse or check the whole body | You pass bytes along |
+
+## Adapt it
+
+| Concern | Change |
+| --- | --- |
+| Limits | Set a limit for each route, as `/body` does. `CELLAR_MAX_REQUEST_BODY_BYTES` caps every request to the node. |
+| Uploads | Give the stream to [Blob](../blob/README.md) with `put_stream`. |
+| Errors in mid-stream | The status line is already sent. The client sees a broken body, so check its length or digest. |
+
+Next: [streaming and WebSockets](../../docs/27-streaming-and-websockets.md).

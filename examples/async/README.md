@@ -1,59 +1,70 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# Event-owned background work
+# Background work
 
-Return a response while short work remains owned by the request event.
+Answer the client first, then finish a short task in the same cell.
 
-## How it works
-
-POST responds while wait_until retains a timer and a storage sync. GET observes
-completed work. Graceful shutdown drains the event. Process failure can lose this work;
-use alarms, queues or workflows for durable jobs.
-
-Read the [Rust source](main.rs) and [project configuration](project.json). The
-handler is a module compiled into `cellar-native-examples` by
-[main.rs](../main.rs), rather than a standalone `rustc` input.
-
-## Run end to end
-
-Prerequisites: Rust 1.94.1 or newer, Cargo, the workspace's native C/C++ build tools,
-and curl. Run commands from the repository root. Follow [AGENTS.md](../../AGENTS.md)
-for local builds. The local walkthrough needs no
-external service or cloud credential.
-
-In terminal 1:
+## Run it
 
 ```sh
 cargo run -p cellar-main --bin cellar --locked -- \
-  dev examples/async/project.json --no-watch --clean
+  dev examples/async/project.json
 ```
 
-Wait for the `ready` URL before sending requests. The first run compiles the native
-executable. `--clean` resets only this project's local tutorial state; omit it when
-restarting to test persistence.
+When it prints `ready`, open a second terminal.
+[Run an example](../README.md#run-an-example) lists prerequisites and options.
 
-In terminal 2:
+## Try it
 
 ```sh
-curl -sS -w '\n' -X POST http://127.0.0.1:9876/async/demo
+# The reply arrives before the work is done.
+curl -sS -X POST http://127.0.0.1:9876/async/demo
+# {"completed":0}
+
 sleep 1
-curl -sS -w '\n' http://127.0.0.1:9876/async/demo
+curl -sS http://127.0.0.1:9876/async/demo
+# {"completed":1}
 ```
 
-## Expected output and interpretation
+## The key code
 
-POST usually returns `{"completed":0}`; it may already show 1 if background work wins
-the race. GET eventually returns `{"completed":1}`. A second POST eventually raises it
-to 2. This separates response completion from background completion. The finished count
-persists, but the pending in-memory timer is not a durable job.
+`wait_until` hands the work to the event that is running, from [main.rs](main.rs):
 
-## Stop, restart and cleanup
+```rust
+let background = context.clone();
+context.wait_until(async move {
+    cellar::asyncrt::sleep(Duration::from_millis(100)).await;
+    let storage = background.storage()?;
+    let count = storage
+        .get_json("completed")?
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    storage.put_json(
+        "completed",
+        &serde_json::json!(count
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("count overflow"))?),
+    )?;
+    storage.sync().await
+})?;
+```
 
-Press Ctrl-C in terminal 1 and let the host stop. Local state lives in
-`examples/async/.cellar`. Restart with the same command without `--clean` to
-retain it; add `--clean` on the next start to reset this example. Stop before running
-another example on port 9876, or choose another `--port` and change the request URLs.
-JSON field order is not significant.
+## How it works
 
-The [catalog](../README.md) includes automated verification, packaging and the
-[application-builder roadmap](../ROADMAP.md).
+- The response leaves at once. The event stays open until the work finishes, so the
+  cell stays in memory.
+- A graceful shutdown waits for this work, up to its deadline.
+- `storage.sync()` returns when the write is durable. The client never sees an error
+  from this work, because it already has its response.
+- A crash loses the work. Nothing starts it again.
+
+## Adapt it
+
+| Your work | Change |
+| --- | --- |
+| Must finish | Save the intent in the request's transaction, then use an [alarm](../alarm/README.md), a [queue](../queues/README.md) or a [workflow](../workflow/README.md). |
+| Takes long | Move it to a queue. Background work keeps its request slot after the response. |
+| Runs per request | Deduplicate by request ID. Every POST here adds one more task. |
+
+[Asynchronous work](../../docs/08-asynchronous-work.md) compares the choices, and
+[SDK and lifetimes](../../docs/05-sdk-and-lifetimes.md) explains what an event owns.

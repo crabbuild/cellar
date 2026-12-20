@@ -1,29 +1,55 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# E2B protocol reference
+# E2B protocol pins
 
-| Input | Pin |
-| --- | --- |
-| Upstream source | [e2b-dev/E2B at a2b2cae](https://github.com/e2b-dev/E2B/tree/a2b2caea4498766aee8fd33d3280b56744070e99) |
-| SDK source reviewed | JavaScript SDK `2.59.0`; no SDK runtime is embedded |
-| Vendored inputs | Control OpenAPI, envd gateway OpenAPI, process/filesystem protobufs, repository license |
-| Integrity | Exact Git blob identities in [manifest.json](manifest.json) |
-| Qualification | Local HTTP/Connect peer; live E2B and published SDK conformance remain `not_run` |
+Keeps a copy of the E2B API definitions that Cellar's E2B provider was written
+against, and checks that nobody changed them by accident.
 
 ```sh
 node tools/sandbox/e2b/check.mjs
-node --test tools/sandbox/e2b/check.test.mjs
+```
+
+```text
+Verified 5 E2B protocol inputs at COMMIT; live qualification: not_run.
+```
+
+`reference/` holds the upstream control API, the sandbox daemon API, the two
+protobuf services and the license. [manifest.json](manifest.json) records the
+upstream commit, the SDK version that was reviewed and the Git blob ID of each file.
+
+## Test the provider
+
+The provider tests talk to a local server that speaks the E2B protocol. They need no
+E2B account and start no sandbox, so they do not prove that the hosted service
+accepts the same requests.
+
+```sh
 cargo test --locked -p cellar-container --test e2b
 cargo test --locked -p cellar-javascript --features node,embed --test e2b
 cargo test --locked -p cellar-python --features embed --test e2b
 ```
 
-The peer checks native invocation routing, control/envd credential separation,
-durable create/delete reconciliation, metadata ownership, binary process and
-file framing, bounds and stream cleanup. It executes no VM or real commands.
-Keep upstream inputs byte-for-byte; do not run a formatter on `reference/`.
-The process protobuf retains upstream trailing whitespace; whitespace checks of
-Cellar changes exclude `reference/`, while the identity check covers every byte.
+## Read a failure
 
-See the [provider guide](../../../crates/cellar-container/e2b.md) for configuration,
-the weaker ownership profile and unsupported operations.
+| Message | Meaning | Do this |
+| --- | --- | --- |
+| `upstream bytes changed: <file>` | A file in `reference/` differs from its pin | Restore it. Never run a formatter there |
+| `ENOENT` | A pinned file is missing | Restore it |
+| A provider test fails, the check does not | Cellar's code changed, not the protocol | Fix the [provider](../../../crates/cellar-container/e2b/) |
+
+## Move to a newer E2B API
+
+1. Copy the new files from [e2b-dev/E2B](https://github.com/e2b-dev/E2B) into
+   `reference/`, unchanged. The manifest names the upstream path of each one.
+2. Update the commit, the SDK version and each `git_blob`. Run
+   `git hash-object <file>` to get a blob ID.
+3. Update the same commit and version in `check.test.mjs`, then run it:
+
+   ```sh
+   node --test tools/sandbox/e2b/check.test.mjs
+   ```
+
+4. Compare the changes with the provider, and run the provider tests.
+
+The [provider guide](../../../crates/cellar-container/e2b.md) covers configuration,
+guarantees and unsupported operations.

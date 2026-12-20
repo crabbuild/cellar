@@ -1,62 +1,75 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# Standalone WebSocket ownership host
+# WebSocket ownership in Rust
 
-Compare event-owned and cell-owned socket handling using the original Rust
-WebSocket host, with a local self-check requiring no external WebSocket service.
+Compare a WebSocket that one handler owns with one that belongs to a hibernating cell.
 
-## How it works
+[Streaming guide](../../docs/27-streaming-and-websockets.md) · [WebSocket room](../wsecho/README.md) · [WebSocket client](../wsclient/README.md)
 
-[main.rs](main.rs) registers a Worker handler,
-hibernating EchoRoom cells and persistent outbound Peer cells. `/bind/worker`
-consumes a Worker upgrade; `/bind/cell` consumes a room upgrade. Both send text
-and non-UTF-8 binary bytes, observe the replies and record the close event.
-The source also demonstrates declined upgrades and cell-owned outbound events.
+```mermaid
+flowchart LR
+    worker["curl /bind/worker"] --> h["Handler acts as the client"]
+    cell["curl /bind/cell"] --> h
+    h <-->|"Open for one invocation"| a["Application endpoint"]
+    h <-->|"Open while the cell sleeps"| r["EchoRoom cell"]
+```
 
-## Run end to end
+Both ends of each connection run in this process, so `curl` is all you need.
 
-Prerequisites: Rust 1.94.1 or newer, Cargo, native C/C++ build tools and curl.
-Run from the repository root and follow [AGENTS.md](../../AGENTS.md) for local
-builds. In terminal 1:
+## Run it
+
+The host requires the address of a WebSocket server, even for the local routes below:
 
 ```sh
 CELLAR_WEBSOCKET_PEER=ws://127.0.0.1:9876 \
-  cargo run -p cellar-main --bin cellar --locked -- \
-  dev examples/native-websocket/project.json --no-watch --clean
+  cargo run --locked -p cellar-main --bin cellar -- \
+  dev examples/native-websocket/project.json --no-watch
 ```
 
-The environment variable is required by this host's startup even when using
-its local routes. The local self-checks below do not contact that peer URL.
-Wait for `ready`, then in terminal 2:
+## Try it
+
+When it prints `ready`, open a second terminal. The order of the JSON keys can differ:
 
 ```sh
-curl -sS -w '\n' http://127.0.0.1:9876/bind/worker
-curl -sS -w '\n' http://127.0.0.1:9876/bind/cell
-curl -sS -w '\n' http://127.0.0.1:9876/room-state
+curl http://127.0.0.1:9876/bind/worker
+# {"close":[4001,"complete",true],"messages":["worker greeting","reply:client hello",[0,128,255]]}
+
+curl http://127.0.0.1:9876/bind/cell
+# {"close":[4001,"complete",true],"messages":["room greeting","reply:client hello",[0,128,255]]}
+
+# What the room saved. "owner" names the node.
+curl http://127.0.0.1:9876/room-state
+# {"close":4001,"owner":"...","received":[0,128,255]}
 ```
 
-## Expected output and interpretation
+Stop the server with Ctrl-C and start it again: the room's state is still there, but its
+connection is not. Add `--clean` to start from zero.
 
-The Worker response contains `messages` with `"worker greeting"`,
-`"reply:client hello"` and `[0,128,255]`; the cell response uses
-`"room greeting"` instead. Both include `close:[4001,"complete",true]`.
-The room state contains `received:[0,128,255]` and its owner identifier;
-the close field appears after the close event is processed. These demonstrate
-upgrade consumption, binary preservation, event-owned background work and
-persisted cell effects. JSON key order and generated owner values vary.
+## The key code
 
-For a separate-process outbound handshake, follow the
-[wsclient guide](../wsclient/README.md). For this older host's `/echo` and
-`/cells/NAME` paths, set `CELLAR_WEBSOCKET_PEER` to the origin of a peer that
-provides `/echo`; declined-upgrade tests additionally need its `/decline`
-endpoint. The local walkthrough above exercises real sockets without those
-additional peer contracts.
+The handler takes the connection out of the cell's response, then reads from it. This is
+shortened from [main.rs](main.rs):
 
-## Stop, restart and cleanup
+```rust
+let mut response = context.namespace("ROOMS")?.get_by_name("shared")
+    .fetch(&context, upgrade_request())
+    .await?;
+let socket = context.accept_websocket(&mut response).await?;
 
-Press Ctrl-C and let the host drain. State is under
-`examples/native-websocket/.cellar`. Restart without `--clean` and
-GET `/room-state` to observe the persisted received bytes. A closed network
-connection does not survive restart. Add `--clean` on the next start to reset
-this example, or use another `--port` when another host occupies 9876.
-See the [catalog](../README.md) for the complete example set.
+socket.send_text(&context, "client hello")?;
+while let SocketEvent::Text(text) = socket.next(&context).await? {
+    messages.push(text);
+}
+```
+
+## How it works
+
+- For `/bind/worker`, the endpoint calls `accept` and loops on `next` in its own invocation.
+  The connection ends with that invocation.
+- For `/bind/cell`, `EchoRoom` calls `accept_hibernating`. It gets one invocation for each
+  message, saves the bytes, replies and closes with code 4001.
+- `accept_websocket` works once for each response. To forward a connection to the client
+  instead, return the response unchanged.
+- `/echo`, `/decline` and `/cells/<name>/connect` open connections to
+  `CELLAR_WEBSOCKET_PEER`. Point it at another server before you call them, because this host
+  would dial itself.

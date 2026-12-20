@@ -3,7 +3,7 @@
 //! A JavaScript counter cell on a shared group: native RF3 in both image forms
 //! and both durability minima, across a leader move. The state, the declarative
 //! initializer, durable alarms and a typed refusal survive the move.
-//! See `docs/design/multi-raft/cell-groups/language-adapters.md`.
+//! See `docs/design/language-runtimes.md`.
 #![cfg(any(feature = "embed", feature = "node"))]
 #![recursion_limit = "256"]
 #![allow(clippy::disallowed_methods)]

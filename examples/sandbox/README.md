@@ -1,63 +1,80 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# Bounded native tool execution
+# Sandbox
 
-Execute a fixed Rust tool in a cell-owned container and interpret its completion.
+Run a tool inside a cell's container, and return its exit code and output.
 
-## How it works
+[Processes, ports and streams](../../crates/cellar-container/streams.md) · [Files](../../crates/cellar-container/files.md) · [Local engine guide](../../crates/cellar-container/docker.md)
 
-The [Rust handler](../native-container/main.rs) resolves a named `Sandbox` cell,
-starts its container once, waits for port 8080 and forwards HTTP. For `/exec`
-it runs `/app/server --tool` and bounds collected output to 4096 bytes.
-The [Rust peer](../native-container/server.rs) and [Dockerfile](../native-container/Dockerfile)
-are shared with the [container host guide](../native-container/README.md).
-
-## Run end to end
-
-Prerequisites: Rust 1.94.1 or newer, Cargo, native C/C++ build tools, curl and
-a running Linux Docker/Podman engine with network/iptables support. Run from
-the repository root. Base-image builds require network access. Follow
-[AGENTS.md](../../AGENTS.md) for local builds. With Docker/Colima:
-
-```sh
-docker info
-export DOCKER_HOST="$(docker context inspect --format '{{.Endpoints.docker.Host}}')"
+```mermaid
+sequenceDiagram
+    participant U as curl
+    participant S as Sandbox cell
+    participant C as Container
+    U->>S: POST /sandboxes/alice/exec
+    S->>C: Run /app/server --tool
+    C-->>S: Output and exit code
+    S-->>U: JSON result
 ```
 
-Cellar needs a reachable `unix://` socket. For Podman, set `DOCKER_HOST` to its
-running service socket. In terminal 1:
+## Run it
+
+This example uses the [native-container](../native-container/README.md) project. Its
+page covers Docker setup:
 
 ```sh
 cargo run -p cellar-main --bin cellar --locked -- \
-  dev examples/native-container/project.json --no-watch --clean
+  dev examples/native-container/project.json
 ```
 
-Wait for `ready`. This builds the Rust host, peer image and fence image.
-`--clean` resets only this project's local tutorial state. In terminal 2:
+## Try it
+
+When it prints `ready`, run the tool from a second terminal. The order of the JSON keys
+can differ:
 
 ```sh
 curl -sS -w '\n' -X POST http://127.0.0.1:9876/sandboxes/alice/exec
-curl -sS -i http://127.0.0.1:9876/sandboxes/alice/exec
+# {"exit_code":0,"stdout":"{\"tool\":\"native-rust\",\"ok\":true}\n","stderr":""}
+
+# Only POST runs it.
+curl -sS -w '\n%{http_code}\n' http://127.0.0.1:9876/sandboxes/alice/exec
+# use POST
+# 405
 ```
 
-## Expected output and interpretation
+## The key code
 
-POST returns HTTP 200 with:
+The cell starts one process and collects its output, from
+[main.rs](../native-container/main.rs):
 
-```json
-{"exit_code":0,"stdout":"{\"tool\":\"native-rust\",\"ok\":true}\n","stderr":""}
+```rust
+let output = container
+    .exec(
+        &context,
+        ExecOptions {
+            cmd: vec!["/app/server".into(), "--tool".into()],
+            ..Default::default()
+        },
+    )
+    .await?
+    .output(&context, 4096)
+    .await?;
 ```
 
-The exit code proves completion, stdout contains the tool's result and stderr
-is empty. GET returns HTTP 405 with `use POST`. The command is fixed rather
-than caller-provided. This ports the container/tool pattern; it does not
-provide Cloudflare Sandbox SDK compatibility or a complete job service.
+## How it works
 
-## Stop, restart and cleanup
+- `cmd` is a list of arguments, not a shell line. The command is fixed, so a caller
+  cannot choose what runs.
+- `output` collects at most 4096 bytes, and fails if the tool writes more.
+- A nonzero `exit_code` is a normal result. An error means that Cellar does not know how
+  the command ended, and it never runs the command again.
 
-Press Ctrl-C and let the host release its containers. State is under
-`examples/native-container/.cellar`; omit `--clean` on restart to retain cell state.
-Container disks remain ephemeral: store durable business data in the cell or
-a binding. Add `--clean` on the next start to reset this project. Built images
-remain cached; remove only your own images if needed. Do not prune shared
-engine resources. The [roadmap](../ROADMAP.md) describes a fuller build-job service.
+## Adapt it
+
+| To | Use |
+| --- | --- |
+| Follow a long command as it runs | `read_stdout` and `write` on the process, as [streams](../../crates/cellar-container/streams.md) shows |
+| Pass files in and out | `write_file` and `read_file`, from the [files guide](../../crates/cellar-container/files.md) |
+| Run code that you do not trust | The `runsc` runtime, and no internet access. Read the [security notes](../../crates/cellar-container/docker.md#security) first. |
+| Give each job its own sandbox | [Named sandboxes](../../crates/cellar-container/allocations.md) |
+| Write the cell in Python or TypeScript | `exec_output` or `execOutput`, from the [container guide](../../crates/cellar-container/README.md#use-it) |

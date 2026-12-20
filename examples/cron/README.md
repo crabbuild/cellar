@@ -1,60 +1,73 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# Scheduled occurrences
+# Cron
 
-Perform periodic work from real scheduler invocations.
+Run a handler on a calendar, and count each occurrence once even when it is
+delivered twice.
 
-## How it works
-
-A real minute cron invokes the compiled application. The handler routes to a counter
-cell and deduplicates by expression plus scheduled timestamp. GET /cron observes
-completed occurrences. No HTTP request fabricates a cron event.
-
-Read the [Rust source](../main.rs) and [project configuration](project.json). The
-handler is a module compiled into `cellar-native-examples` by
-[main.rs](../main.rs), rather than a standalone `rustc` input.
-
-## Run end to end
-
-Prerequisites: Rust 1.94.1 or newer, Cargo, the workspace's native C/C++ build tools,
-and curl. Run commands from the repository root. Follow [AGENTS.md](../../AGENTS.md)
-for local builds. The local walkthrough needs no
-external service or cloud credential.
-
-In terminal 1:
+## Run it
 
 ```sh
 cargo run -p cellar-main --bin cellar --locked -- \
-  dev examples/cron/project.json --no-watch --clean
+  dev examples/cron/project.json
 ```
 
-Wait for the `ready` URL before sending requests. The first run compiles the native
-executable. `--clean` resets only this project's local tutorial state; omit it when
-restarting to test persistence.
+When it prints `ready`, open a second terminal.
+[Run an example](../README.md#run-an-example) lists prerequisites and options.
 
-In terminal 2:
+## Try it
 
 ```sh
-curl -sS -w '\n' http://127.0.0.1:9876/cron
-sleep 65
-curl -sS -w '\n' http://127.0.0.1:9876/cron
+curl -sS http://127.0.0.1:9876/cron
+# {"count":0}
+
+# The schedule runs every minute, so wait for the next one to begin.
+sleep 60
+curl -sS http://127.0.0.1:9876/cron
+# {"count":1}
 ```
 
-## Expected output and interpretation
+## The key code
 
-The first response is normally `{"count":0}`, but may already be positive if a minute
-boundary passed during startup. After 65 seconds the count should increase by at least
-one. A retry of the same scheduled occurrence does not double-count it. Reading this
-route does not fabricate a cron event. The smoke runner's `--with-cron` check waits for
-a real minute boundary.
+The [project file](project.json) declares the schedule:
 
-## Stop, restart and cleanup
+```json
+{ "primary": { "crons": ["* * * * *"] } }
+```
 
-Press Ctrl-C in terminal 1 and let the host stop. Local state lives in
-`examples/cron/.cellar`. Restart with the same command without `--clean` to
-retain it; add `--clean` on the next start to reset this example. Stop before running
-another example on port 9876, or choose another `--port` and change the request URLs.
-JSON field order is not significant.
+Each occurrence arrives as an event, from [examples/main.rs](../main.rs):
 
-The [catalog](../README.md) includes automated verification, packaging and the
-[application-builder roadmap](../ROADMAP.md).
+```rust
+Invocation::Scheduled(event) => {
+    // Occurrences can retry: the sink deduplicates by cron + scheduled time.
+    let args = cellar::engine_api::RpcData::Json(
+        serde_json::json!({ "key": format!("{}:{}", event.cron, event.scheduled_ms) })
+            .to_string(),
+    );
+    context
+        .namespace("COUNTERS")?
+        .get_by_name("cron-ticks")
+        .rpc(&context, "increment_once", args)
+        .await?;
+    Ok(Output::Done)
+}
+```
+
+## How it works
+
+- One reserved cell owns the calendar, so an occurrence runs once for the whole
+  fleet, not once on each node.
+- Expressions use UTC and have a resolution of one minute.
+- If the handler fails, the occurrence runs again with the same `scheduled_ms`. The
+  [counter](../counter/main.rs) saves the key with the count, so it counts once.
+
+## Adapt it
+
+| Concern | Change |
+| --- | --- |
+| Weekdays | `1` is Sunday and `0` is refused. Write names, such as `MON-FRI`. |
+| Missed runs | After downtime only one overdue occurrence runs. If every period matters, work out the missing ones from your own data. |
+| Long jobs | Send a [queue](../queues/README.md) message or start a [workflow](../workflow/README.md) from the handler. |
+
+Read [cron schedules](../../docs/08-asynchronous-work.md#cron-schedules) for retries
+and what a new deployment changes.

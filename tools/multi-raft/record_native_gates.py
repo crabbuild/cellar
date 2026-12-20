@@ -20,7 +20,7 @@ import tempfile
 from cell_groups import cargo_target_directory
 
 ROOT = Path(__file__).resolve().parents[2]
-SPEC = importlib.util.spec_from_file_location("cell_group_plan", ROOT / "docs/design/multi-raft/cell-groups/plan.py")
+SPEC = importlib.util.spec_from_file_location("cell_group_plan", ROOT / "tools/multi-raft/release/plan.py")
 plan = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(plan)
 NATIVE = {f"CG-{n:02}" for n in (*range(1, 13), 14)}

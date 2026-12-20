@@ -1,65 +1,77 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# Durable counter
+# Counter
 
-Model durable business entities and verify their state survives a restart.
+Keep one durable count for each name, and change it in a transaction.
 
-## How it works
-
-GET reads; POST increments. Each name selects its own SQLite cell. Concurrent writes
-serialize through the cell and commit atomically.
-GET uses a single lookup without reserving SQLite's writer lock. POST keeps
-the read and increment in one transaction.
-
-Read the [Rust source](main.rs) and [project configuration](project.json). The
-handler is a module compiled into `cellar-native-examples` by
-[main.rs](../main.rs), rather than a standalone `rustc` input.
-
-## Run end to end
-
-Prerequisites: Rust 1.94.1 or newer, Cargo, the workspace's native C/C++ build tools,
-and curl. Run commands from the repository root. Follow [AGENTS.md](../../AGENTS.md)
-for local builds. The local walkthrough needs no
-external service or cloud credential.
-
-In terminal 1:
+## Run it
 
 ```sh
 cargo run -p cellar-main --bin cellar --locked -- \
-  dev examples/counter/project.json --no-watch --clean
+  dev examples/counter/project.json
 ```
 
-Wait for the `ready` URL before sending requests. The first run compiles the native
-executable. `--clean` resets only this project's local tutorial state; omit it when
-restarting to test persistence.
+When it prints `ready`, open a second terminal.
+[Run an example](../README.md#run-an-example) lists prerequisites and options.
 
-In terminal 2:
+## Try it
 
 ```sh
-curl -sS -w '\n' http://127.0.0.1:9876/counters/alpha
-curl -sS -w '\n' -X POST http://127.0.0.1:9876/counters/alpha
-curl -sS -w '\n' -X POST http://127.0.0.1:9876/counters/alpha
-curl -sS -w '\n' http://127.0.0.1:9876/counters/beta
+curl -sS -X POST http://127.0.0.1:9876/counters/alpha
+# {"count":1}
+
+curl -sS -X POST http://127.0.0.1:9876/counters/alpha
+# {"count":2}
+
+# Another name is another cell, with its own database.
+curl -sS http://127.0.0.1:9876/counters/beta
+# {"count":0}
 ```
 
-## Expected output and interpretation
+Stop the server with Ctrl-C, start it again, and read `alpha`: the count is still
+there. Add `--clean` to the command to start from zero.
 
-The four responses are `{"count":0}`, `{"count":1}`, `{"count":2}` and `{"count":0}`.
-Alpha and beta are separate business identities. POST increments in a SQLite
-transaction; GET does not change state. The framework output gate settles required
-writes before releasing the response.
+## The key code
 
-Stop with Ctrl-C, rerun the start command **without `--clean`**, then GET
-`/counters/alpha`: it returns `{"count":2}`. This proves local restart persistence. The
-fleet recipe adds distributed recovery checks.
+The cell checks, changes and records in one transaction, from [main.rs](main.rs):
 
-## Stop, restart and cleanup
+```rust
+storage.transaction_sync(|tx| {
+    let mut count = tx.get_json("count")?.and_then(|v| v.as_u64()).unwrap_or(0);
+    let duplicate = match &key {
+        Some(key) => tx.get_json(key)?.is_some(),
+        None => false,
+    };
+    if !duplicate {
+        count = count
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("counter overflow"))?;
+        tx.put_json("count", &serde_json::json!(count))?;
+        if let Some(key) = &key {
+            tx.put_json(key, &serde_json::json!(true))?;
+        }
+    }
+    Ok(count)
+})?
+```
 
-Press Ctrl-C in terminal 1 and let the host stop. Local state lives in
-`examples/counter/.cellar`. Restart with the same command without `--clean`
-to retain it; add `--clean` on the next start to reset this example. Stop before running
-another example on port 9876, or choose another `--port` and change the request URLs.
-JSON field order is not significant.
+## How it works
 
-The [catalog](../README.md) includes automated verification, packaging and the
-[application-builder roadmap](../ROADMAP.md).
+- The `COUNTERS` binding finds the cell for a name. The same name always reaches
+  the same cell.
+- An error or a panic inside the callback rolls back every change.
+- `key` comes from the `increment_once` method. The [cron](../cron/README.md),
+  [queue](../queues/README.md) and [outbox](../transactional-outbox/README.md)
+  examples call it, so a repeated delivery counts once.
+- A GET reads one value, so it needs no transaction.
+
+## Adapt it
+
+| Concern | Change |
+| --- | --- |
+| Retries | A plain POST has no key, so retrying a lost reply can count twice. [Give each command an ID](../../docs/06-storage-transactions.md#make-a-command-safe-to-retry) and save its result with the change. |
+| Identity | Anyone can change any name. Authenticate the caller, then derive the name, as in [multi-tenant accounts](../multi-tenant/README.md). |
+| Growth | Nothing deletes the `seen:` keys. Remove them after your retry window. |
+
+Next: [storage and transactions](../../docs/06-storage-transactions.md) and
+[cell modeling](../../docs/04-cell-modeling.md).

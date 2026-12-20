@@ -8,7 +8,7 @@
 //! it runs the writer stays installed and no other invocation of the cell
 //! enters. The command joins the work before its receipt, so it also survives a
 //! dropped result future. See
-//! `docs/design/multi-raft/cell-groups/auxiliary-apis.md`.
+//! `docs/design/multi-raft/primitives.md`.
 
 use super::*;
 use crate::native_worker::Ready;

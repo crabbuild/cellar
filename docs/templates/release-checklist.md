@@ -1,37 +1,49 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# Release qualification record template
+# Release checklist template
 
-Record the candidate and link actual evidence. Mark every applicable gate
-pass / fail / open, with owner, date and scope. A checkbox or process exit is
-not proof of acknowledged-write recovery. Resolve each failed or open gate
-before recording a go decision, or document a scoped exception below.
+Use it to decide whether one exact build goes to production.
 
-| Candidate | Value |
+Copy it into the release record, outside this repository. Mark each gate **pass**, **fail**
+or **open**, and link the proof. A green build is not proof that data survives a failure.
+
+## What you are releasing
+
+| Item | Value |
 | --- | --- |
-| Source SHA / artifact digest / target | Exact built and measured bytes |
-| Toolchain / lockfile / CI run | Build provenance and check links |
-| Environment / store version / topology | Actual dependencies and failure domains |
-| Redacted effective policies | Admission, residency, route cache, loader, proof and shutdown |
-| Approved workload and SLO/RPO/RTO | Traffic, skew, growth, durations, limits and loss assumptions |
+| Source commit, and package digest | |
+| Target platform and toolchain | |
+| Object store, and its version | |
+| Nodes, zones and durability mode | |
+| Options that differ from the last release | Leave out every secret |
+| Load, RPO and RTO that it must meet | |
 
-| Gate | Status | Evidence / accountable reviewer |
+## Gates
+
+| Gate | Result | Proof, and who checked it |
 | --- | --- | --- |
-| Domain/receipt/auth correctness | Open | Required |
-| CI and package verification | Open | Required |
-| Mixed-version/schema/workflow compatibility | Open | Required |
-| Store CAS/range/pagination and credentials | Open | Required |
-| Capacity, saturation and soak | Open | Required |
-| In-flight failure and ambiguous reconciliation | Open | Required |
-| Independent failure-domain loss | Open | Required for claimed topology |
-| Tenant/security and credential rotation | Open | Required |
-| Probes/dashboards/alerts/export coverage | Open | Required |
-| Backup/restore RPO/RTO drill | Open | Required |
-| Handoff, Preserve reload and full stop reports | Open | Required |
-| On-call and rollback plan | Open | Required |
+| Business rules, repeated commands and permissions | Open | |
+| The package in production is the one that you tested | Open | |
+| Old and new versions work together, and rollback works | Open | |
+| `cellar diagnose` passes with the production credentials | Open | |
+| Expected load, overload, and one node missing | Open | |
+| A node, a zone and the object store fail during writes | Open | |
+| Every acknowledged command is found after the failures | Open | |
+| Tenants stay apart, and credentials can be rotated | Open | |
+| Dashboards and alerts work | Open | |
+| A backup was restored, within the RPO and RTO | Open | |
+| Shutdown reports are complete | Open | |
+| On-call and rollback owners are named | Open | |
 
-Decision: go / no-go / scoped exception. Record decision owner, timestamp,
-allowed envelope, exception rationale/expiry and rollout stop conditions.
-Retain previous compatible artifacts and failed runs. See
-[readiness](../21-production-readiness.md) and
-[deployment flow](../diagrams/deployment-flow.svg).
+[Production readiness](../21-production-readiness.md) explains how to prove each gate.
+
+## Decision
+
+| Item | Value |
+| --- | --- |
+| Result | Go, no-go, or go with exceptions |
+| Decided by, and when | |
+| Allowed load and scope | |
+| Exceptions | Reason, owner, and the date when each one ends |
+| Stop the rollout when | The signals and limits that halt it |
+| Previous package, kept for rollback | |

@@ -1,80 +1,126 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# Architecture and ownership boundaries
+# Architecture
 
-Cellar separates decisions from effects. A serial actor passes state and events
-to `cellar-logic::on_event`, then executes the returned effects through adapters.
-Adapters report versioned completion events; they never mutate core state.
-The core has no I/O, asynchronous work, clocks, randomness, locks or dependencies.
+Cellar separates four questions: what your application does, where it runs, what
+happens next, and which writes survive. Each question belongs to one layer.
 
-![Application adapters integrate with the Cellar host; logic, native primitives and LTX own separate runtime responsibilities.](diagrams/workspace-crates.svg)
+```text
+ ┌───────────────────────────────────────────────────────────────┐
+ │ SDK              handlers, Context, storage, bindings         │
+ ├───────────────────────────────────────────────────────────────┤
+ │ Host             routing, activations, gates, network, disk   │
+ ├───────────────────────────────┬───────────────────────────────┤
+ │ Decision core                 │ Durability                    │
+ │ events in, effects out        │ SQLite, LTX, logs, uploads    │
+ └───────────────────────────────┴───────────────────────────────┘
+```
 
-Start with `cellar` for application code. Follow the ownership table below when
-changing runtime behavior. For a broader system view, open the
-[framework architecture](diagrams/architecture.svg).
-
-## Component responsibilities
-
-| Component | Responsibility | Boundary to preserve |
+| Layer | It answers | Source |
 | --- | --- | --- |
-| `cellar-logic` | Lifecycle, ownership, scheduling, routing, proof decisions | Policy lives here; adapter futures do not mutate core state |
-| `cellar/actor` | Serialize events and execute returned effects | Completions retain versions, epochs and request ownership |
-| `cellar/execution` | Execution domains and injected services | Tasks retain their domain; closure cancels rather than proves a drain |
-| `cellar/runtime` | Generations, pools, cells, invocation gates | Event and activation authority outlive neither owner |
-| `cellar/application` | Native contracts and SDK binding adapters | `sdk` is the application-facing facade |
-| `cellar/storage` + `cellar-ltx` | SQLite, WAL/LTX capture, restore, Blob/store clients | Replication mechanics do not define fleet authority |
-| `cellar/durability` + `cellar/fleet` | Logs, proof, leases, handoff, wakes | Recovery pointers and predecessor logs survive transitions |
-| `cellar-native` | Owned values, structured clone, crypto/web primitives | No JavaScript engine dependency |
-| `cellar/node` + `cellar/transport` | Startup, ingress, supervision, network adapters | Listeners, sockets and streams retain invocation/domain ownership |
+| SDK | What does the application do? | [sdk.rs](../crates/cellar/sdk.rs), [application](../crates/cellar/application/README.md) |
+| Host | Where does an event run, and when may its reply leave? | [node](../crates/cellar/node/mod.rs), [actor](../crates/cellar/actor/mod.rs), [runtime](../crates/cellar/runtime/mod.rs) |
+| Decision core | What happens next? | [cellar-logic](../crates/cellar-logic/README.md) |
+| Durability | Which writes survive the loss of this node? | [logs](../crates/cellar/durability/log/mod.rs), [ownership](../crates/cellar/fleet/ownership.rs), [cellar-ltx](../crates/cellar-ltx/README.md) |
 
-The physical component layout does not rename public Rust modules. `lib.rs`
-uses `#[path]` declarations; for example `cellar::daemon` resides in
-`node/mod.rs`. [API reference](22-api-reference.md) links through the public
-facade and actual files.
+## One write, from request to reply
 
-Application building blocks live in `cellar/application`. Each component keeps
-its values, codecs and validation beside its binding and service-cell adapters.
-Applications use `cellar::sdk`; execution, authority and durability checks remain
-inside the host. See the [building-block guide](../crates/cellar/application/README.md).
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant N as Any node
+    participant O as Owner node
+    participant H as Cell handler
+    participant Q as SQLite
+    participant D as Followers or bucket
+    C->>N: POST /counters/alpha
+    N->>O: Forward to the owner
+    Note over O: Cold cell: claim an epoch, restore state
+    O->>H: Fetch, with a Context
+    H->>Q: Commit count = 1
+    H-->>O: Response
+    Note over O: The output gate holds the response
+    Q->>D: The write, as LTX
+    D-->>O: Proven durable
+    O-->>N: Released response
+    N-->>C: 200, count 1
+```
 
-## A request and a write
+- **The commit is local.** The client does not hear of it until the proof arrives.
+- **A failed proof is an error, not a rollback.** The owner discards the activation
+  and restores the cell from durable state, which may already contain the write.
+- **A lost reply looks the same to the client.** Commands that must not run twice need
+  an [ID and a receipt](07-routing-rpc.md#retry-after-a-lost-reply).
 
-A state-changing request follows these boundaries:
+## Ownership and epochs
 
-1. Ingress admits an event to a compiled application generation.
-2. The application resolves a cell identity through a namespace.
-3. The actor routes to the owner or acquires ownership and recovers state locally.
-4. The cell executes under its current activation epoch.
-5. SQLite commits produce a write position captured in LTX.
-6. The output gate proves that position and authority before releasing success.
+Several nodes can reach a cell, but only one may run it. Four rules make that safe:
 
-A single-node bucket posture waits for object-store proof. A fleet can use
-follower disk proof before bucket upload, with fallback to bucket proof. A lost
-proof or fence fails the operation. An application-level timeout can still be
-ambiguous about whether state changed; use a command ID to resolve it.
-Explore [the write flow](diagrams/write-flow.svg).
+1. **One record names the owner.** It lives in the object store and holds the owner's
+   name and an epoch. Nodes change it only with conditional writes, so two nodes cannot
+   both win a claim.
+2. **Every claim takes a higher epoch.** Cellar refuses work that carries an older
+   epoch, however late it arrives.
+3. **One lease proves that a node is alive.** It covers every cell the node owns. A node
+   that cannot renew it fences itself, and stops serving instead of risking two owners.
+4. **Recovery comes before takeover.** A dead owner's log is recovered before anyone
+   claims its cells, so every acknowledged write comes along. If recovery fails, the
+   cells stay unavailable.
 
-## Resource lifetimes
+[Routing](07-routing-rpc.md) shows how a call finds the owner.
+[Fleet durability](design/fleet-durability.md#when-the-owner-is-lost) shows a takeover.
 
-The node's execution domain owns its tasks and policies. An application
-generation owns its compiled workers and pools. A cell activation owns state
-authority, resources and an epoch. An event owns its context, driver and
-background work. These are related lifetimes, not interchangeable handles.
-New generations can coexist with draining events from old generations.
+## The output gate
 
-Retiring an activation invalidates its state handles and wakes/cancels waiting
-work. Shutdown drains full event drivers, including `wait_until` and nested
-SDK calls, before changing cell lifecycle. The caller keeps supplied executors
-alive until the node closes and joins its work.
+Nothing that reveals a cell's state may leave the node while the cell has a write
+that is not proven durable. One gate covers every way out:
 
-## Extending Cellar
+| Way out | For example |
+| --- | --- |
+| Replies | HTTP responses, RPC results, each chunk of a streamed body |
+| Live connections | WebSocket messages, server-sent events, raw sockets |
+| Calls | Outbound HTTP, other cells, services, Blob, queues and containers |
 
-Put a new decision in the core, an external mechanism in its adapter, and
-application semantics in the application. Search persisted-field readers and
-writers before changing formats. Keep one `DurabilityOwner` for coupled log and
-replication tasks. Do not create a competing lease authority, bypass the output
-gate, mutate a cell database behind its live owner, or move process environment
-parsing into library defaults.
+A read waits too, when an earlier write in the same cell is still unproven.
 
-Sources: [repository guidance](../AGENTS.md), [logic](../crates/cellar-logic/lib.rs),
-[actor](../crates/cellar/actor/mod.rs), [SDK](../crates/cellar/sdk.rs).
+The deployment chooses the [proof](01-overview.md#choose-how-writes-become-durable).
+After a bucket proof, the node also reads the ownership record again. A fleet proof
+needs no such read, because a takeover seals the followers before it can claim a cell.
+
+## The decision loop
+
+![The actor calls the pure decision core, executes effects through adapters and receives versioned completion events.](diagrams/decision-loop.svg)
+
+One serial actor owns the state of a node. It gives each event to the decision core,
+which answers with effects. Adapters run the effects and report back with new events:
+
+```rust
+let effects = on_event(&mut state, Event::Request { request: 1, cell: "Counter:alpha".into() });
+
+// The core cannot read the object store, so it asks for the ownership record:
+// Effect::ReadOwner { op, cell: "Counter:alpha" }
+```
+
+The core has no I/O, clock, randomness or dependencies. Every decision can therefore
+be tested and replayed from its inputs. An effect that takes time carries an operation
+number, and the core ignores a completion that arrives after its operation was abandoned.
+
+## Keep these boundaries
+
+| Never | Because |
+| --- | --- |
+| Add a second lease or ownership authority | Two authorities can name two owners |
+| Send output around the gate | A caller could see a write that is later lost |
+| Write to the database file of a live cell | The change carries no epoch and no proof |
+| Parse settings from the environment below the command-line boundary | An embedded `Node` takes every setting from the program around it |
+| Give `cellar-logic` I/O, a clock or a dependency | Its decisions could no longer be replayed |
+
+## Where a change belongs
+
+![Axum and administration integrate with the Cellar host, which uses logic, native primitives and LTX replication.](diagrams/workspace-crates.svg)
+
+Put a new decision in the core, a new mechanism in an adapter, and a business rule in
+the application. The [API map](22-api-reference.md#find-the-code) links each concern to
+its source, and [AGENTS.md](../AGENTS.md) lists the checks to run.
+
+Next: [model your cells](04-cell-modeling.md).

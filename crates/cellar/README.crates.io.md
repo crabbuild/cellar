@@ -2,117 +2,149 @@
 
 # cellar
 
-Build native Rust applications around durable cells. Each cell owns SQLite
-state; Cellar routes calls to its owner, replicates committed writes and recovers
-state before a replacement owner serves requests. This crate contains the
-application SDK, production host and `cellar` command-line interface (CLI).
+Build Rust applications from durable cells. A cell is one business object, such as an
+account or a room, with its own code and its own SQLite database.
 
-![Axum and administration integrate with the Cellar host, which uses logic, native primitives and LTX replication.](https://raw.githubusercontent.com/crabbuild/cellar/v0.2.4/docs/diagrams/workspace-crates.svg)
+This crate contains the application SDK, the node that runs your cells, and the `cellar`
+command.
 
-Use `cellar` for application contracts and hosting. The adapter crates add HTTP
-and management interfaces; the lower-level crates own runtime decisions, values
-and replication mechanics.
+[Overview](https://github.com/crabbuild/cellar/blob/v0.2.4/docs/01-overview.md) · [Quickstart](https://github.com/crabbuild/cellar/blob/v0.2.4/docs/02-quickstart.md) · [Examples](https://github.com/crabbuild/cellar/blob/v0.2.4/examples/README.md) · [API map](https://github.com/crabbuild/cellar/blob/v0.2.4/docs/22-api-reference.md)
 
-## Add the SDK
+## Write an application
 
-Depend on the published `cellar-main` package under the `cellar` alias:
+The package is named `cellar-main`. Depend on it as `cellar`, next to `anyhow` and
+`serde_json`:
 
 ```toml
 [dependencies]
+anyhow = "1"
 cellar = { package = "cellar-main", version = "0.2.4" }
+serde_json = "1"
 ```
 
-Application imports remain `cellar::sdk`. Install the command-line tool with:
+This `main.rs` is a complete application. The root handler receives HTTP requests and
+forwards them to a cell, which counts them:
+
+```rust
+use cellar::sdk::{
+    http::Response, Cell, Context, HandlerFuture, Host, Invocation, Output, Registry,
+};
+use std::sync::Arc;
+
+struct Counter;
+
+impl Cell for Counter {
+    fn invoke(self: Arc<Self>, context: Context, event: Invocation) -> HandlerFuture<Output> {
+        Box::pin(async move {
+            let Invocation::Fetch(_) = event else {
+                return Ok(Output::Done);
+            };
+            let storage = context.storage()?;
+            let count = storage.get_json("count")?.and_then(|v| v.as_u64()).unwrap_or(0) + 1;
+            storage.put_json("count", &serde_json::json!(count))?;
+            let body = serde_json::json!({ "count": count });
+            Ok(Output::Http(Response::from_json(&body)?.into_http(&context)?))
+        })
+    }
+}
+
+fn main() -> anyhow::Result<()> {
+    Host::fleet()
+        .register("my-counter", "v1", || {
+            let registry = Registry::new(|context, event| {
+                Box::pin(async move {
+                    let Invocation::Fetch(request) = event else {
+                        return Ok(Output::Done);
+                    };
+                    let counter = context.namespace("COUNTERS")?.get_by_name("alice");
+                    Ok(Output::Http(counter.fetch(&context, request).await?))
+                })
+            })
+            .cell("Counter", |_, _| Ok(Arc::new(Counter)))?;
+            Ok(Arc::new(registry))
+        })?
+        .run()
+}
+```
+
+Declare the cell class and its binding in `project.json`, beside `Cargo.toml`:
+
+```json
+{
+  "cargo_manifest": "Cargo.toml",
+  "package": "my-counter",
+  "binary": "my-counter",
+  "primary": {
+    "script_name": "my-counter",
+    "application_version": "v1",
+    "cells": ["Counter"],
+    "bindings": [
+      { "type": "durable_object_namespace", "name": "COUNTERS", "class_name": "Counter" }
+    ]
+  }
+}
+```
+
+Then install the command, and run the application on a local node:
 
 ```sh
 cargo install cellar-main --version 0.2.4 --locked --bin cellar
+cargo generate-lockfile
+cellar dev project.json
 ```
 
-The installed command is `cellar`.
+`curl http://127.0.0.1:9876/` prints `{"count":1}`, then `{"count":2}`, also after a
+restart. `cellar` builds with `--locked`, so keep `Cargo.lock` in your repository.
+[native-counter](https://github.com/crabbuild/cellar/blob/v0.2.4/examples/native-counter/README.md) adds cell names, methods and
+static files.
 
-## Run an application
+## Library or command
 
-From the repository root, use Rust and Cargo with native C/C++ build tools.
-Follow [build setup](https://github.com/crabbuild/cellar/blob/v0.2.4/AGENTS.md#build-and-validation), then start the counter:
-
-```sh
-cargo run -p cellar-main --bin cellar --locked -- \
-  dev examples/native-counter/project.json
-```
-
-In another terminal, increment and read the same named cell:
-
-```sh
-curl -sS -X POST http://127.0.0.1:9876/counters/alice
-curl -sS http://127.0.0.1:9876/counters/alice
-```
-
-Both requests return `{"count":1}` on fresh state. Restarting `dev` preserves the
-count. See the [counter walkthrough](https://github.com/crabbuild/cellar/blob/v0.2.4/examples/native-counter/README.md)
-for routing, assets and local-state cleanup.
-
-## Define handlers and cells
-
-Import application contracts through `cellar::sdk`. A `Registry` connects your
-root handler to cell factories and workflow handlers. The deployment graph
-declares the matching classes, versions and bindings.
-
-| Contract | Use it to |
+| You want to | Use |
 | --- | --- |
-| `Application` / `Registry` | Register application handlers and factories |
-| `Cell` | Handle invocations for one durable entity |
-| `Context` | Access bindings, storage and the current invocation's authority |
-| `Invocation` / `Output` | Receive typed events and return supported results |
-| `Storage` | Read and update cell-local state, use transactions and schedule alarms |
-| Namespace / cell stub | Resolve a cell by name or ID and call its owner |
+| Write cells, call them, store data | `cellar::sdk` |
+| Run your cells as a server | `sdk::Host` in your `main`, as above |
+| Run a node inside a larger program | `sdk::Node`. See [embedding](https://github.com/crabbuild/cellar/blob/v0.2.4/docs/10-embedding.md). |
+| Build, test and publish a package | [`cellar dev`, `build`, `deploy`](https://github.com/crabbuild/cellar/blob/v0.2.4/docs/12-packaging-deployment.md) |
+| Inspect a fleet or its data | [`cellar diagnose`, `sql`, `kv`, `queue`](https://github.com/crabbuild/cellar/blob/v0.2.4/docs/23-cli-reference.md) |
 
-A transaction protects a local state change. The output gate checks ownership
-and the required durability proof before releasing success. A lost response can
-still leave a committed mutation; use stable command IDs and retained receipts
-for retryable business operations. Read [SDK lifetimes](https://github.com/crabbuild/cellar/blob/v0.2.4/docs/05-sdk-and-lifetimes.md),
-[storage](https://github.com/crabbuild/cellar/blob/v0.2.4/docs/06-storage-transactions.md) and
-[routing and retries](https://github.com/crabbuild/cellar/blob/v0.2.4/docs/07-routing-rpc.md) before designing that contract.
+Your cells are compiled into your own executable. The `cellar` command builds and starts
+that executable, and cannot run cells by itself.
 
-## Choose a host
+## Features
 
-| Host | Responsibility | Example |
+The default build has everything that this page shows.
+
+| Feature | Default | Purpose |
 | --- | --- | --- |
-| `sdk::Host` | Run a compiled application with CLI configuration and process lifecycle | [Native counter](https://github.com/crabbuild/cellar/blob/v0.2.4/examples/native-counter/main.rs) |
-| `sdk::Node` | Supply executors, listeners, services, policies and supervision | [Embedded node](https://github.com/crabbuild/cellar/blob/v0.2.4/examples/embedded-node/README.md) |
-| `cellar-axum` | Use Axum handlers or an application-owned Axum listener | [Two-host counter](https://github.com/crabbuild/cellar/blob/v0.2.4/examples/axum-counter/README.md) |
+| `qualification-sql-reply-loss` | Off | Test probes for lost replies. Do not enable it in an application. |
 
-Application factories compile into the executable that serves them. The generic
-CLI builds and publishes packages; it cannot serve factories absent from its
-binary. Follow [packaging and deployment](https://github.com/crabbuild/cellar/blob/v0.2.4/docs/12-packaging-deployment.md)
-when promoting an application to a fleet.
+Axum routes, Python and JavaScript live in separate crates:
+[cellar-axum](https://github.com/crabbuild/cellar/blob/v0.2.4/crates/cellar-axum/README.md), [cellar-python](https://github.com/crabbuild/cellar/blob/v0.2.4/crates/cellar-python/README.md) and
+[cellar-javascript](https://github.com/crabbuild/cellar/blob/v0.2.4/crates/cellar-javascript/README.md).
 
-Compiled applications can opt into one node-owned Raft cell host through
-`cellar::raft::hosting::HostRaft::raft_cells`. Preparation supplies explicit Raft
-resources and policies; the daemon resolves the active compiled application and
-binds SDK handles before public ingress. Run with an absolute persistent
-`--data-dir`, retain claimed disks, and restart the process for deployment
-changes. See the
-[production Raft startup contract](https://github.com/crabbuild/cellar/blob/v0.2.4/docs/design/multi-raft/operations-design.md#production-cli-startup)
-for startup failure, cancellation, resume and qualification boundaries.
+## Work on this crate
 
-## Find the implementation
+![Axum and administration integrate with the Cellar host, which uses logic, native primitives and LTX replication.](https://raw.githubusercontent.com/crabbuild/cellar/v0.2.4/docs/diagrams/workspace-crates.svg)
 
-The crate separates application contracts, runtime execution, storage, fleet
-coordination and transport. [lib.rs](https://github.com/crabbuild/cellar/blob/v0.2.4/crates/cellar/lib.rs) maps physical files to public Rust
-modules, so a public module name may differ from its directory. Start with the
-[architecture guide](https://github.com/crabbuild/cellar/blob/v0.2.4/docs/03-architecture.md) and
-[SDK API map](https://github.com/crabbuild/cellar/blob/v0.2.4/docs/22-api-reference.md) when extending the host.
+| Directory | Contents |
+| --- | --- |
+| [application](https://github.com/crabbuild/cellar/blob/v0.2.4/crates/cellar/application/README.md) | Handlers, storage, bindings and everything else in the SDK |
+| `actor`, `runtime`, `execution` | The decision loop, activations and task ownership |
+| `node`, `transport`, `fleet` | Startup, HTTP, peers, leases and ownership |
+| `storage`, `durability` | SQLite, object stores, logs, replication and Raft |
+| `cli`, `deployment` | Commands and the package format |
 
-## Validate changes
-
-Run the SDK integration tests and documentation tests from the repository root:
+[lib.rs](https://github.com/crabbuild/cellar/blob/v0.2.4/crates/cellar/lib.rs) maps these files to public module paths, so a module name can differ
+from its directory. Keep those paths when you move code.
 
 ```sh
-cargo test -p cellar-main --lib --tests --locked
+cargo check -p cellar-main --locked
+cargo nextest run -p cellar-main --lib --locked
 cargo test -p cellar-main --doc --locked
 ```
 
-Use the [SDK CI workflow](https://github.com/crabbuild/cellar/blob/v0.2.4/.github/workflows/native-sdk.yml) for workspace
-checks and the [qualification guide](https://github.com/crabbuild/cellar/blob/v0.2.4/docs/19-testing-qualification.md)
-for lifecycle, durability or recovery changes. Internal simulation tests require
-an external harness; do not enable `cellar_internal_tests` in an ordinary build.
+Read [architecture](https://github.com/crabbuild/cellar/blob/v0.2.4/docs/03-architecture.md) first, then
+[contributing](https://github.com/crabbuild/cellar/blob/v0.2.4/CONTRIBUTING.md). Changes to lifecycle, durability or recovery also
+need the [fleet harnesses](https://github.com/crabbuild/cellar/blob/v0.2.4/docs/19-testing-qualification.md). Do not enable
+`cellar_internal_tests`, which needs an external harness.

@@ -1,64 +1,84 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# Durable alarms
+# Alarm
 
-Schedule durable cell work and commit an occurrence effect with its deduplication
-marker.
+Wake a cell at a chosen time, even if the process restarts before then.
 
-## How it works
-
-POST persists a pending status and a wake in one transaction; after 500 ms GET returns
-fired. DELETE cancels the wake. Effects and occurrence deduplication commit together.
-
-Read the [Rust source](main.rs) and [project configuration](project.json). The
-handler is a module compiled into `cellar-native-examples` by
-[main.rs](../main.rs), rather than a standalone `rustc` input.
-
-## Run end to end
-
-Prerequisites: Rust 1.94.1 or newer, Cargo, the workspace's native C/C++ build tools,
-and curl. Run commands from the repository root. Follow [AGENTS.md](../../AGENTS.md)
-for local builds. The local walkthrough needs no
-external service or cloud credential.
-
-In terminal 1:
+## Run it
 
 ```sh
 cargo run -p cellar-main --bin cellar --locked -- \
-  dev examples/alarm/project.json --no-watch --clean
+  dev examples/alarm/project.json
 ```
 
-Wait for the `ready` URL before sending requests. The first run compiles the native
-executable. `--clean` resets only this project's local tutorial state; omit it when
-restarting to test persistence.
+When it prints `ready`, open a second terminal.
+[Run an example](../README.md#run-an-example) lists prerequisites and options.
 
-In terminal 2:
+## Try it
 
 ```sh
-curl -sS -w '\n' -X POST http://127.0.0.1:9876/alarms/demo
+# Set an alarm for half a second from now. It prints the time in Unix milliseconds.
+curl -sS -X POST http://127.0.0.1:9876/alarms/demo
+# {"alarm":1766188800500,"status":"pending"}
+
 sleep 1
-curl -sS -w '\n' http://127.0.0.1:9876/alarms/demo
+curl -sS http://127.0.0.1:9876/alarms/demo
+# {"alarm":null,"status":"fired"}
 ```
 
-## Expected output and interpretation
+`DELETE` cancels a pending alarm, and leaves the status as it is.
 
-POST normally returns `{"alarm":<epoch milliseconds>,"status":"pending"}`. After the
-wake, GET returns `{"alarm":null,"status":"fired"}`. Timestamps vary. If a busy machine
-delays the wake, repeat GET until `fired`.
+## The key code
 
-For cancellation, POST to `/alarms/cancel`, immediately DELETE the same URL, wait one
-second and GET it. If DELETE arrives before the 500 ms wake, `alarm` is null and
-`status` stays `pending`. The stored business status is not proof that a wake still
-exists. The persisted alarm survives eviction/restart; this walkthrough observes its
-normal delivery.
+The cell sets its alarm in the transaction that records the work, then handles it,
+from [main.rs](main.rs):
 
-## Stop, restart and cleanup
+```rust
+storage.transaction_sync(|tx| {
+    tx.put_json("status", &serde_json::json!("pending"))?;
+    tx.set_alarm(support::now_ms() + 500)
+})?;
+```
 
-Press Ctrl-C in terminal 1 and let the host stop. Local state lives in
-`examples/alarm/.cellar`. Restart with the same command without `--clean` to
-retain it; add `--clean` on the next start to reset this example. Stop before running
-another example on port 9876, or choose another `--port` and change the request URLs.
-JSON field order is not significant.
+```rust
+Invocation::Alarm { scheduled_ms } => {
+    // Keep the effect and its deduplication marker in one transaction.
+    storage.transaction_sync(|tx| {
+        if tx.get_json("last")?.and_then(|v| v.as_i64()) != Some(scheduled_ms) {
+            tx.put_json("last", &serde_json::json!(scheduled_ms))?;
+            tx.put_json("status", &serde_json::json!("fired"))?;
+        }
+        Ok(())
+    })?;
+    Ok(Output::Done)
+}
+```
 
-The [catalog](../README.md) includes automated verification, packaging and the
-[application-builder roadmap](../ROADMAP.md).
+## How it works
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant A as Alarm cell
+    participant S as Scheduler
+    C->>A: POST /alarms/demo
+    Note over A: Commit "pending" and the alarm together
+    A-->>C: pending
+    Note over A,S: The alarm survives eviction and restart
+    S->>A: Alarm with its scheduled_ms
+    Note over A: Commit "fired" and the marker together
+    A--xS: Crash before the handler returns
+    S->>A: The same scheduled_ms again
+    Note over A: The marker matches, so nothing changes
+    A-->>S: Ok consumes the alarm
+```
+
+## Adapt it
+
+| Concern | Change |
+| --- | --- |
+| Failing handlers | A retry after an error carries a new `scheduled_ms`. Key the marker on your own job ID instead. |
+| Several deadlines | A cell has one alarm, and a new one replaces it. Store every deadline, and arm the earliest. |
+
+Read [alarms](../../docs/08-asynchronous-work.md#alarms) for delivery, retries and
+their limit.

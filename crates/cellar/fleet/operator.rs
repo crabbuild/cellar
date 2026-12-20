@@ -10,8 +10,8 @@
 //! cell's owner. Neither can open the object in the bucket instead: that writes
 //! behind the fence, and the owner's next flush overwrites it. Neither can name
 //! one node either, because an operator's internal listener has an ephemeral
-//! port by default. Both constraints are `sql.md` decision 4's, and neither
-//! becomes less true for the second command that meets them.
+//! port by default. Neither constraint becomes less true for the second command
+//! that meets them.
 //!
 //! So this is that machinery, once. It was `sql_cli`'s, and it was already
 //! generic in everything but the noun in its messages and the label it signs

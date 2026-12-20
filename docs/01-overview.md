@@ -1,69 +1,111 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# Overview and application fit
+# Cellar overview
 
-Cellar is a Rust framework for applications built from durable business cells,
-such as accounts, rooms and workflows. Each cell owns SQLite state and has one
-authoritative owner. Nodes sharing an object-store bucket form a fleet that
-routes calls, replicates writes and recovers state before takeover.
+Cellar runs each business object, such as an account, a cart or a room, as a *cell*:
+your Rust code together with its own SQLite database, owned by one node at a time.
 
-Start with the [counter quickstart](02-quickstart.md) to run an application,
-or use the capability map below to assess fit.
+![A namespace routes business names to separate cells, each with its own SQLite state.](../diagram/cells.svg)
 
-![Architecture](diagrams/architecture.svg)
+## What a cell solves
 
-## What an application supplies
+In a typical service, many servers share one database. They need locks, caches and
+retries to agree about a single cart. A cell keeps the cart's code and data in one
+place:
 
-Implement `cellar::sdk::Application` and `Cell`, or use `Registry` for handler
-and factory registration. Compile these factories into a native executable.
-Use the CLI's `Host` runner or embed `sdk::Node` with explicit configuration,
-listeners, executors, clients, peer authentication and optional fleet services.
-The generic `cellar` executable packages and manages applications; it cannot
-serve factories that were never compiled into it.
+| With a shared database | With a cell |
+| --- | --- |
+| Two servers race for the same row | One owner runs the cell. A node that lost ownership cannot acknowledge a write. |
+| A cache drifts away from the database | State is local SQLite, next to the code that reads it |
+| A server confirms a change, then dies | The reply waits until the change is proven durable |
+| Timers and jobs live in another system | Alarms, queues and workflows are durable parts of the same fleet |
 
-| Need | Cellar surface | Application responsibility |
+## What a cell looks like
+
+```rust
+use cellar::sdk::{http::Response, Cell, Context, HandlerFuture, Invocation, Output};
+use std::sync::Arc;
+
+struct Counter;
+
+impl Cell for Counter {
+    fn invoke(self: Arc<Self>, context: Context, event: Invocation) -> HandlerFuture<Output> {
+        Box::pin(async move {
+            let Invocation::Fetch(request) = event else {
+                return Ok(Output::Done);
+            };
+            let storage = context.storage()?;
+            let mut count = storage.get_json("count")?.and_then(|v| v.as_u64()).unwrap_or(0);
+            if request.method == "POST" {
+                count = count.checked_add(1).ok_or_else(|| anyhow::anyhow!("counter overflow"))?;
+                storage.put_json("count", &serde_json::json!(count))?;
+            }
+            let body = serde_json::json!({ "count": count });
+            Ok(Output::Http(Response::from_json(&body)?.into_http(&context)?))
+        })
+    }
+}
+```
+
+Any handler, on any node, reaches a counter by its name:
+
+```rust
+let counter = context.namespace("COUNTERS")?.get_by_name("alice");
+let response = counter.fetch(&context, request).await?;
+```
+
+The [quickstart](02-quickstart.md) runs this application.
+
+## What Cellar provides
+
+| For | You get | Guide |
 | --- | --- | --- |
-| Entity state | Cell-local SQLite, KV-shaped storage, SQL, transactions | Aggregate boundaries, schema, invariants, migrations |
-| Calls | Named namespaces, HTTP and structured RPC, service bindings | Authorization, API compatibility, idempotency |
-| Durable execution | Alarms, wakes, Queue, Workflow, cron | Replay-safe side effects, retry limits and reconciliation |
-| External systems | HTTP, Blob, streams, sockets, containers | Credentials, timeouts, resource budgets and external consistency |
-| Fleet lifecycle | Ownership, fencing, replication, recovery, drain reports | Infrastructure, supervision, capacity and recovery qualification |
+| State | Keys, SQL tables and files that change in one transaction | [Storage](06-storage-transactions.md) |
+| Calls | HTTP, structured RPC and typed RPC, routed to the owner | [Routing and RPC](07-routing-rpc.md) |
+| Background work | Alarms, cron schedules, queues and workflows | [Asynchronous work](08-asynchronous-work.md) |
+| Events | A transactional outbox, streams and subscriptions | [Event delivery](26-event-delivery.md) |
+| Live connections | Streamed responses, server-sent events and WebSockets | [Streaming and WebSockets](27-streaming-and-websockets.md) |
+| Outside systems | HTTP, Blob objects, sockets and containers | [Integrations](09-integrations.md) |
+| Other languages | Python, JavaScript and TypeScript handlers, through optional adapters | [Language runtimes](design/language-runtimes.md) |
+| Hosting | Cellar's HTTP server, your Axum server, or a node inside your process | [Embedding](10-embedding.md) |
+| Operations | Health checks, metrics, draining, recovery, a CLI and a console | [Operations](17-operations.md) |
 
-The workspace excludes JavaScript engines even with all features enabled.
-Source JavaScript, Node.js modules and former Python/Wasm wrappers are not
-executable application formats. A Python process inside the container example
-is a container workload; it is not a Cellar application loader. The optional
-[embedded CPython adapter](../crates/cellar-python/README.md) instead implements
-the native Rust contracts through PyO3. It runs trusted Python request and cell
-handlers inside a compiled host; see the [Python example](../examples/python/README.md)
-for its explicit runtime dependencies and supported SDK surface.
+## Choose how writes become durable
 
-## Choose cell boundaries before choosing fleet size
+A reply never leaves before its write is proven durable. You choose the proof:
 
-Good candidates include accounts, projects, rooms, devices and workflows with
-clear per-entity invariants. Independent entities can distribute work across
-nodes. A global singleton cell concentrates contention; adding nodes does not
-split its authority or transaction boundary. A requirement for an atomic
-transaction across arbitrary cells needs application coordination or a
-different data architecture. No cross-cell ACID guarantee is established here.
+| Durability | A reply waits for | Choose it when |
+| --- | --- | --- |
+| Fleet, the default | Every follower node to store the write on disk, or the upload if it finishes first | You run two or more nodes, and upload latency matters |
+| Bucket | The upload to the object store | The object store must hold every acknowledged write |
+| Quorum, [experimental](design/multi-raft/README.md) | A majority of Raft voters | You want to try majority replication for one class |
 
-Native in-process application code is trusted host code. Loader quotas and
-execution domains provide lifetime and resource controls; they are not evidence
-of a security sandbox for untrusted tenant code. Tenant isolation and public
-authentication must be designed by the host and application.
+A single node always waits for the upload. A node without an object store keeps the
+only copy on its own disk, which suits local development and tests.
 
-## Evidence and development status
+## Decide whether it fits
 
-The repository contains broad SDK integration tests and bounded local recovery
-reports. The 10,000-cell report used three nodes in one VM, small overwritten
-values, closed-loop load and an earlier image. It is useful recovery evidence,
-not a supported maximum fleet size or a production service-level objective (SLO).
-See [the evidence ledger](21-production-readiness.md) before making scale claims.
+| Cellar fits when | Look elsewhere when |
+| --- | --- |
+| Most changes touch one object, such as an account, a device or an agent | One transaction must change many objects at once |
+| Objects are independent, so they can spread over nodes | One object receives most of the traffic |
+| State, timers and live connections belong together | You mostly run reports over all of the data |
+| You build and operate your own service | You must run untrusted code inside the process |
 
-Cellar starts with fresh configuration and state. Celld aliases and persisted
-state migration are unsupported. Reserve the `__sys_` SQLite prefix for the
-framework, and keep persisted cell identity stable across releases.
+## What stays your job
 
-Next: [quickstart](02-quickstart.md), [cell modeling](04-cell-modeling.md), and
-[architecture](03-architecture.md). Implementation:
-[SDK facade](../crates/cellar/sdk.rs), [application contracts](../crates/cellar/application/mod.rs).
+- **Access control.** Cellar finds a cell by name. It does not decide who may call
+  it. See [security and tenancy](14-security-tenancy.md).
+- **Safe retries.** A lost reply does not say whether the write happened. Give each
+  command an [ID and a receipt](07-routing-rpc.md#retry-after-a-lost-reply).
+- **Consistency across cells.** No transaction spans two cells. Use calls, events or
+  workflows, as [cell modeling](04-cell-modeling.md#coordinate-across-cells) shows.
+- **Trust.** Cells run inside the node's process with its permissions. Cellar's
+  resource limits are not a sandbox, so run untrusted code in a separate
+  [container or sandbox](design/containers.md).
+
+Cellar is pre-1.0. A release may change configuration and stored formats without a
+migration path. Check [production readiness](21-production-readiness.md) before you
+depend on it.
+
+Next: [run the quickstart](02-quickstart.md).

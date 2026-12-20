@@ -1,110 +1,99 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# Local Sandbox HTTP previews
+# Sandbox preview URLs
 
-[Workers facade](README.md) · [Pinned qualification inputs](../../tools/sandbox/compat/README.md)
+Give a service inside a Cloudflare Sandbox its own URL, with the published
+Sandbox SDK and no changes to its preview helper.
 
-The local Node profile runs the published Sandbox 0.12.9 preview helper and its
-Durable Object authorization. The selected container provider must support native
-queued lifecycle, running observations and port forwarding.
+```mermaid
+sequenceDiagram
+    participant B as Browser
+    participant W as Your Worker
+    participant S as Sandbox object
+    participant P as Container port
+    B->>W: GET on the preview hostname
+    W->>S: proxyToSandbox(request, env)
+    Note over S: Check the token and the running container
+    S->>P: Forward HTTP or WebSocket
+    P-->>W: Response or frames
+    W-->>B: Response or frames
+```
 
-## Application wiring
+**Experimental.** Previews need the Node.js backend, the native Docker or Podman
+provider, and the Sandbox SDK version that the
+[compatibility harness](../../tools/sandbox/compat/package.json) pins.
 
-Route previews before ordinary application endpoints. The SDK parses the
-hostname, replaces internal proxy headers, checks its token and verifies that
-exposure belongs to the active sandbox runtime.
+## Expose a port
+
+Call `proxyToSandbox` before your own routes, so that preview hostnames reach the
+sandbox:
 
 ```js
 import { getSandbox, proxyToSandbox, Sandbox } from "@cloudflare/sandbox";
 import { workersApplication } from "@cellar/cloudflare";
 
-export default workersApplication({
-  Sandbox,
-  default: {
-    async fetch(request, env) {
-      const preview = await proxyToSandbox(request, env);
-      if (preview) return preview;
+const worker = {
+  async fetch(request, env) {
+    const preview = await proxyToSandbox(request, env);
+    if (preview) return preview;
 
-      const sandbox = getSandbox(env.Sandbox, "demo");
-      // Start your application on port 8080 before exposing it.
-      const { url } = await sandbox.exposePort(8080, {
-        hostname: "preview.example.com",
-      });
-      return Response.json({ url });
-    },
+    const url = new URL(request.url);
+    if (url.pathname !== "/preview") return new Response("Not found", { status: 404 });
+    const sandbox = getSandbox(env.Sandbox, "demo");
+    // Any server in the image that listens on 0.0.0.0:8080
+    const server = await sandbox.startProcess("bun run /workspace/server.ts");
+    await server.waitForPort(8080, { mode: "tcp" });
+    return Response.json(await sandbox.exposePort(8080, { hostname: url.host }));
   },
-}, {
-  namespaces: { Sandbox: "Sandbox" },
-  containers: ["Sandbox"],
-});
+};
+
+export default workersApplication(
+  { Sandbox, default: worker },
+  { namespaces: { Sandbox: "Sandbox" }, containers: ["Sandbox"] },
+);
 ```
 
-The operator must route the preview domain and its wildcard subdomains to this
-application. Local qualification uses an isolated ingress with explicit hostname
-resolution; it does not publish DNS or deploy a hosted Cloudflare gateway.
+The response contains the preview URL. Route your domain and its wildcard
+subdomains to the Cellar host, because each preview has its own hostname. The
+[test fixture](../../tools/sandbox/compat/fixtures/sandbox-preview.mjs) is a
+complete module.
 
-## Declare additional container ports
+## Make the port reachable
 
-Linux reaches container bridge addresses directly. A macOS host uses ports
-published by its Docker VM. Add `exposed_ports` when a preview port is absent
-from the pinned image's `EXPOSE` metadata:
+On Linux, Cellar reaches any port of the container. On other systems it needs a
+published port. Name the port in the project file when the image has no `EXPOSE`
+instruction for it:
 
 ```json
 {
-  "containers": [{
-    "class_name": "Sandbox",
-    "image": "cloudflare/sandbox:0.12.9",
-    "exposed_ports": [8080]
-  }]
+  "containers": [
+    {
+      "class_name": "Sandbox",
+      "image": "your-sandbox-image",
+      "instance_type": "basic",
+      "max_instances": 4,
+      "exposed_ports": [8080]
+    }
+  ]
 }
 ```
 
-Use the versioned image reference selected by your deployment. Qualification
-pins the exact package, control-server image digest and platform.
+`exposed_ports` makes a port reachable from the host and opens no public address.
+The sandbox code cannot add to it, and the SDK still checks every preview token.
 
-| Rule | Behavior |
+## What a preview URL does
+
+| Situation | Result |
 | --- | --- |
-| Configuration | Per-class deployment configuration; guest start options cannot add publications |
-| Bounds | At most 64 additional distinct TCP ports, each 1–65535 |
-| Image identity | Preserves the original image; Docker merges additional declarations with image ports |
-| Publication | Off Linux, additional ports bind loopback with daemon-assigned host ports |
-| Admission | Packaged deployments require `container-ports-v1`; unsupported hosts refuse the feature |
-| Authorization | This declares reachability. SDK token/runtime checks and native cell/port authority still govern forwarding |
+| The token matches and the port is exposed | Cellar forwards the request or WebSocket |
+| The token is wrong, or the port was unexposed | 404 |
+| The container stopped or was replaced | 410. The request does not start a container |
+| You call `exposePort` again after a restart | The preview works again |
+| You call `unexposePort` or `destroy` | The URL stops working |
 
-## Preview lifetime
+## Limits
 
-| Situation | Published SDK behavior |
-| --- | --- |
-| Matching token and active exposure | Forward method, path/query and bounded binary body; stream the response |
-| Invalid token or revoked port | Return 404 |
-| Stopped/replaced runtime with retained authorization | Return 410; do not wake a container for preview traffic |
-| Explicit `exposePort` after restart | Reactivate retained authorization for the new runtime |
-| `unexposePort` | Revoke the port in DO storage |
-| SDK `destroy` | Revoke authorization and tear down the sandbox |
-
-The Node profile supplies Workers promise-rejection events and
-`crypto.subtle.timingSafeEqual` using Node's native comparison. This permits the
-unchanged SDK's process-readiness stream cancellation and preview token checks.
-Floating rejections are reported unless an event listener prevents default;
-awaited failures and explicit `waitUntil` work retain their failure semantics.
-Ordinary Node applications retain Node's fatal unhandled-rejection behavior.
-
-The published Containers idle alarm also uses the native lifecycle: `sleepAfter`
-expires, `onActivityExpired` signals the process, its monitor records exit and
-`onStop` completes before a later wake. Start/stop hooks may persist DO state.
-Concurrency callbacks may issue queued controls; the native input gate remains
-held until those controls settle. Transaction callbacks, including nested blocks,
-still refuse admission before effects.
-Asynchronous alarm controls yield while native callback admission is held. The
-[overlapping callback/alarm regression](../../docs/design/sandbox-provider-progress.md#resolved-callbackalarm-qualification-failure)
-passes with the original stop barrier; the complete callback profile remains open.
-
-The same published preview helper now forwards WebSocket upgrades through Worker,
-Durable Object and container boundaries. The pinned-image fixture runs a small
-HTTP/WebSocket echo service using its included Bun 1.3.12; it checks text/binary
-frames, routing-header removal, clean close and abrupt disconnect before and
-after explicit re-exposure. It does not replace the SDK or change the image.
-
-These are selected Node preview paths. Tunnels, bucket mounts, full slow-peer,
-ownership-loss and remote-node qualification, hibernation and Sandbox 1.x require
-separate evidence.
+- Anyone who has the URL can open the preview until you unexpose the port.
+- Tunnels, bucket mounts and hibernating WebSockets are not supported.
+- The Sandbox 1.x SDK has no preview support here. See its
+  [profile](../../tools/sandbox/cloudflare-v1/README.md).

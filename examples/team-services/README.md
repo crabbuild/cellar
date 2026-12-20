@@ -1,62 +1,74 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# Team service boundaries
+# Team services
 
-Make service boundaries explicit and keep state with the service that owns it.
+Call another team's application through a declared binding, while both ship in one
+executable.
 
-## How it works
-
-The API application receives HTTP and forwards through LEDGER to a separately registered
-cohosted ledger application. The ledger owns COUNTERS. The project packages both
-application manifests in one compiled executable; this demonstrates a service contract,
-not independent release of the two services. Keep application versions and cell identity
-stable during rollout.
-
-Read the [Rust source](main.rs) and [project configuration](project.json). The
-handler is a module compiled into `cellar-native-examples` by
-[main.rs](../main.rs), rather than a standalone `rustc` input.
-
-## Run end to end
-
-Prerequisites: Rust 1.94.1 or newer, Cargo, the workspace's native C/C++ build tools,
-and curl. Run commands from the repository root. Follow [AGENTS.md](../../AGENTS.md)
-for local builds. The local walkthrough needs no
-external service or cloud credential.
-
-In terminal 1:
+## Run it
 
 ```sh
 cargo run -p cellar-main --bin cellar --locked -- \
-  dev examples/team-services/project.json --no-watch --clean
+  dev examples/team-services/project.json
 ```
 
-Wait for the `ready` URL before sending requests. The first run compiles the native
-executable. `--clean` resets only this project's local tutorial state; omit it when
-restarting to test persistence.
+When it prints `ready`, open a second terminal.
+[Run an example](../README.md#run-an-example) lists prerequisites and options.
 
-In terminal 2:
+## Try it
 
 ```sh
-curl -sS -w '\n' -X POST http://127.0.0.1:9876/counters/alpha
-curl -sS -w '\n' http://127.0.0.1:9876/counters/alpha
-curl -sS -w '\n' http://127.0.0.1:9876/counters/beta
+# The public API forwards to the ledger, which owns the counter.
+curl -sS -X POST http://127.0.0.1:9876/counters/alpha
+# {"count":1}
+
+curl -sS http://127.0.0.1:9876/counters/alpha
+# {"count":1}
+
+curl -sS http://127.0.0.1:9876/counters/beta
+# {"count":0}
 ```
 
-## Expected output and interpretation
+## The key code
 
-The responses are `{"count":1}`, `{"count":1}` and `{"count":0}`. Public ingress is the
-API; the state belongs to the ledger application's namespace. Restart without `--clean`
-and read alpha to see 1 again. This is a real service binding across two manifests. Both
-factories are currently in one executable/package; independently deployed teams need the
-rollout work in the roadmap.
+The API application knows the ledger only by its binding, from [main.rs](main.rs):
 
-## Stop, restart and cleanup
+```rust
+pub fn api() -> Result<Arc<dyn Application>> {
+    Ok(Arc::new(Registry::new(|context, event| {
+        Box::pin(async move {
+            let Invocation::Fetch(request) = event else {
+                return Ok(Output::Done);
+            };
+            Ok(Output::Http(
+                context.service("LEDGER")?.fetch(&context, request).await?,
+            ))
+        })
+    })))
+}
+```
 
-Press Ctrl-C in terminal 1 and let the host stop. Local state lives in
-`examples/team-services/.cellar`. Restart with the same command without
-`--clean` to retain it; add `--clean` on the next start to reset this example. Stop
-before running another example on port 9876, or choose another `--port` and change the
-request URLs. JSON field order is not significant.
+## How it works
 
-The [catalog](../README.md) includes automated verification, packaging and the
-[application-builder roadmap](../ROADMAP.md).
+```text
+ client ──► team-api ──── LEDGER ───► team-ledger ── COUNTERS ──► Counter "alpha"
+            serves public HTTP        has no public route         durable state
+```
+
+- The [project file](project.json) lists `team-api` as `primary` and `team-ledger`
+  under `cohosted`. Public HTTP reaches only the primary application.
+- Only the ledger binds `COUNTERS`, so the API cannot touch the counters directly.
+- The service call stays inside the process. The cell call may travel to the node
+  that owns the counter.
+
+## Adapt it
+
+| Concern | Change |
+| --- | --- |
+| Contract | Agree on routes, errors and retry rules. Start from the [service contract](../../docs/templates/service-contract.md). |
+| Identity | Cellar does not tell the ledger which client called the API. Pass on the identity that the API checked, and authorize it again in the ledger. |
+| Retries | A lost reply does not prove that the ledger did nothing. Pass one command ID through both applications. |
+| Release timing | Cohosted applications deploy together. Use separate deployments when teams must release on their own. |
+
+Next: [routing and RPC](../../docs/07-routing-rpc.md) and
+[team delivery](../../docs/20-team-delivery.md).

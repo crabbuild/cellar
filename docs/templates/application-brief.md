@@ -2,29 +2,51 @@
 
 # Application brief template
 
-Copy this template into the team's application repository and replace each
-decision field with a named owner, requirement or evidence link. An unfilled
-field remains open. Complete the brief before choosing capacity targets or
-starting deployment qualification.
+Use it before you write code for a new application, or before you change its cells.
 
-| Decision | Team answer |
+Copy this page into your repository and fill in the right column. A blank answer is an
+open question.
+
+| Question | Your answer |
 | --- | --- |
-| Application / accountable domain owner | Name and escalation contact |
-| Users and business operations | Commands, reads and async completion |
-| Cells and local invariants | One row per aggregate and invariant |
-| Canonical identity algorithm | Namespace/class/name encoding and collision tests |
-| Tenant authorization | Identity source and checks before routing |
-| State and growth | Schema, bytes per cell, daily growth and retention |
-| Idempotency | Command ID/digest, receipt retention and ambiguous-response protocol |
-| Cross-cell / external effects | Participant keys, outbox/workflow, compensation and reconciliation |
-| SLO | Indicator, threshold, window and admission/ambiguity accounting |
-| Recovery | RPO/RTO, failure/loss model and coherent recovery set |
-| Capacity | Offered arrivals, skew, payloads, residents, background work and headroom |
-| Deployment | Artifact, topology, effective policy, schema/step compatibility and rollback |
-| Operations | On-call, probes, dashboards, complete drain and incident process |
+| Who owns the application, and who decides? | Name and contact |
+| What can users do? | Commands, reads, and work that finishes later |
+| Which numbers define success? | Availability and latency, with the time window |
 
-Attach a domain diagram using [cell boundaries](../diagrams/cell-boundaries.svg)
-as a starting point, then a tested vertical slice. Define pass criteria before
-measurement. Link [production gates](../21-production-readiness.md), the service
-contracts, qualification evidence and decision records. The review outcome is
-approve / revise / defer with a reviewer, date and concrete scope.
+## Cells
+
+Add one row for each kind of cell. [Cell modeling](../04-cell-modeling.md) explains how to
+choose.
+
+| Cell | Rule that it protects | Name is built from | Largest expected size | Kept for |
+| --- | --- | --- | --- | --- |
+| `Inventory` | Stock never goes below zero | Tenant, SKU | 2 MiB | Life of the SKU |
+| | | | | |
+
+## Correctness
+
+| Question | Your answer |
+| --- | --- |
+| Where does the tenant come from, and where do you check it? | Verified claim, and the check before the cell is named |
+| How is a command made safe to repeat? | Command ID, stored receipt, and how long you keep it |
+| What does a client do after a lost reply? | Look up the receipt, or retry with the same ID |
+| What crosses cells or leaves the system? | [Workflow, outbox or receipt](../04-cell-modeling.md#coordinate-across-cells), and how you undo it |
+
+## Load and recovery
+
+| Question | Your answer |
+| --- | --- |
+| How much traffic, and how uneven? | Requests each second, the busiest cell, payload sizes |
+| How much data may you lose, and how long may recovery take? | RPO and RTO |
+| Which failures must it survive? | Node, zone, region, or the object store |
+
+## Delivery
+
+| Question | Your answer |
+| --- | --- |
+| How do you deploy and roll back? | Package, topology, and the versions that must work together |
+| Who is on call, and what do they watch? | Contact, [signals](../15-observability.md#alert-on-these-signals) and runbook |
+
+**Review result:** approve, revise or postpone. Reviewer, date and scope.
+
+Next: a [service contract](service-contract.md) for each API that another team calls.

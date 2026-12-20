@@ -1,75 +1,65 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# ADR 005: Embed compiled JavaScript above the native SDK
+# ADR 005: Run JavaScript above the native SDK
 
-Status: implemented adapter; production qualification remains open.
-Recorded: 2026-10-22.
+Status: Accepted · [Design](../design/language-runtimes.md) · [Usage](../../crates/cellar-javascript/README.md)
+
+This record extends [ADR 001](001-native-applications.md), which keeps JavaScript
+engines out of the native host.
+
+## Context
+
+Teams want to write business logic in TypeScript and reuse npm packages. Cells
+depend on native ownership, SQLite transactions and durability proof, which a
+JavaScript event loop cannot provide. npm code also comes in two kinds:
+
+| Code | What it needs |
+| --- | --- |
+| Business logic and pure libraries | ECMAScript and the Cellar SDK |
+| Vendor SDKs, agents and native addons | Node APIs, timers, sockets and a module loader |
 
 ## Decision
 
-Use optional `cellar-javascript` with pinned `rusty_v8` 152.2.0. Keep V8 out of
-`cellar`, `cellar-logic`, and native-only/Python-only dependency paths. Compile
-TypeScript and closed npm dependency graphs at build time. Embed the bundle
-into the existing native executable; executable digests cover its engine, SDK
-facade and source. Deployment does not load JavaScript from remote manifests.
-A project must explicitly set `javascript: true` to package an engine dependency.
-In this embedded V8 profile, the native protocol format remains unchanged because
-the executable remains the entire serving runtime artifact. The build inventory is informational provenance,
-not a separately loaded artifact or an attestation of arbitrary external inputs.
+```mermaid
+flowchart LR
+    code["TypeScript or JavaScript"] --> q{"Needs Node APIs?"}
+    q -->|No| v8["Bundle into the executable and run in V8"]
+    q -->|Yes| node["Ship the modules and run in a Node child process"]
+    v8 --> inv["Original Rust invocation"]
+    node --> inv
+```
 
-Direct V8 was selected after the Deno team's announced runtime maintenance
-transition; `deno_core` is not a dependency. See the linked design for official
-sources and the alternatives considered. This choice means Cellar owns its
-promise pump, SDK facade, quotas and module build contract. It does not inherit
-Node's standard library, npm addon loader or browser Web APIs.
+- Keep both runtimes in the optional `cellar-javascript` crate, behind features
+  that are off by default. A project that embeds an engine must also set
+  `"javascript": true`.
+- Embed V8 directly for code that fits in one bundle.
+- Run a real Node.js process for code that needs Node. Rust starts it,
+  authenticates it, watches its event loop and ends it with the host.
+- Execute every SDK call in the Rust invocation that admitted the event, through
+  the operation layer that Python also uses.
+- Check and compile TypeScript at build time. A node never loads JavaScript that
+  the deployment did not verify.
 
-## Execution boundary
+## Consequences
 
-A dedicated engine thread multiplexes invocation promises. Native futures run
-inside their original Rust invocation. Continuation-preserved embedder data and
-private captured context IDs enforce scope across async continuations. Native
-liveness flags revoke invocation/activation authority without entering V8.
-Bounded admission and separate reply capacity prevent new work from consuming
-all completion capacity. One native mutation per invocation is admitted at a
-time. Returning without awaiting effects fails the handler.
+- The native host, the decision core and Python applications build without a
+  JavaScript engine.
+- Cellar maintains its own SDK facade, bundle format, limits and promise loop. V8
+  handlers have no Node or browser APIs.
+- Both runtimes run trusted code. A blocked handler stops the whole application,
+  which then needs a supervised restart.
+- Cellar never replays an interrupted handler, because its effects are unknown.
+- A Node application ships more files: the Node executable, modules and
+  dependencies.
+- On a cell group, V8 and Node have different voting identities. Moving a class
+  from one to the other needs a new namespace.
 
-Python's native storage/operations/value/failure boundary is moved into the
-engine-free `cellar-guest` crate. Both adapters call this shared implementation;
-Rust still owns synchronous transactions, routing and durability acknowledgement.
-JS constructors have no context and object identity follows native activation.
+## Alternatives
 
-The initial runtime uses one isolate per compiled application bootstrap, with
-persistent activation objects. A watchdog interrupts an excessive engine turn;
-this fails the whole application and requires supervised restart. It never
-replays interrupted mutations. Heap exhaustion can be process-fatal. These
-bounds are for trusted application operation, not hostile tenant isolation.
-
-## Consequences and delivery gates
-
-The implemented buffered V8 profile covers the same event and operation categories
-as the existing Python bridge. It is deliberately explicit about unsupported
-Node APIs, streams, workflows, RPC and JavaScript Raft handlers. The delivery
-contract, runnable commands and verification matrix live in the
-[adapter guide](../../crates/cellar-javascript/README.md). The broader
-[design](../design/008-embedded-javascript-typescript.md) retains production
-gates for multi-node fencing, ambiguous outcomes, saturation, memory behavior,
-packaged cross-target qualification and performance before fleet rollout.
-
-## Node compatibility backend
-
-An optional `node` feature now runs an actual Node.js process, reusing the native
-application proxy and engine-free guest operations. Direct V8 remains available
-for closed bundles. Node support uses ordinary module loading for ESM, CommonJS,
-dynamic imports and native addons, with an explicit absolute entry module and
-installed dependencies. The Rust host uses a bounded, authenticated loopback
-channel; AsyncLocalStorage and native liveness checks preserve invocation scope.
-Application stdout and stderr are independent of the protocol.
-
-This is a trusted OS process, not an implementation of Node APIs inside V8. Direct
-Node effects are outside Cellar durability. Unix process-group teardown and a
-heartbeat bound worker shutdown and event-loop stalls. No effects are replayed
-when a worker fails. External Node resources can use a relocatable directory or
-a native fleet package. Fleet builds embed the captured inventory, declare `node-runtime-v1`,
-publish content-addressed runtime archives, and restore the exact compiled prefix
-with `--node-root`. Admission refuses a mismatched process inventory.
-See the [Node guide](../../examples/node/README.md) for delivery and limits.
+| Alternative | Why it was not chosen |
+| --- | --- |
+| `deno_core` | Its long-term maintenance was uncertain. |
+| QuickJS or Boa | Each needs its own compatibility, performance and maintenance assessment. |
+| Node embedded as a library | Its embedding API changes between major versions, and a crash would end the host. |
+| A Rust addon inside a Node-owned process | Node would own startup, signals and shutdown, which the host must control. |
+| JavaScript compiled to WebAssembly | It adds tooling without a benefit for trusted code. |

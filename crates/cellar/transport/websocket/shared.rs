@@ -8,7 +8,7 @@
 //! no longer be known closes its targeted sessions instead of losing frames,
 //! so a client sees its frames in order or a close. The owner refuses output
 //! from an older leader term than one it already accepted for the cell. See
-//! `docs/design/multi-raft/cell-groups/websocket-sessions.md`.
+//! `docs/design/multi-raft/primitives.md`.
 use crate::ws_registry::WsOut;
 use anyhow::{ensure, Result};
 use std::collections::{HashMap, HashSet};

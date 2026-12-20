@@ -1,7 +1,7 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 720" role="img" aria-labelledby="title desc">
-<title id="title">Cells: local atomicity, explicit coordination</title><desc id="desc">Proposed inventory and order domain. Transactions remain within each cell; workflow calls and external effects need receipts.</desc>
+<title id="title">Cells: local atomicity, explicit coordination</title><desc id="desc">An order cell and an inventory cell each keep their own transactions. A workflow coordinates them with command IDs and receipts.</desc>
 <defs>
 <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse"><path d="M40 0H0V40" fill="none" stroke="#1e293b" stroke-width=".5"/></pattern>
 <marker id="arrow" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto"><path d="M0 0L10 3.5L0 7Z" fill="#94a3b8"/></marker>
@@ -33,4 +33,4 @@ text { font-family: 'SF Mono', 'Cascadia Code', Menlo, monospace; fill:#e2e8f0; 
 <text class="label" style="font-size:12.00px" x="955.0" y="440" text-anchor="middle">Stock invariant + receipts</text></g><g ><rect x="450" y="580" width="300" height="70" rx="7" fill="#0f172a"/>
 <rect class="surface" x="450" y="580" width="300" height="70" rx="7" fill="#3d3020" stroke="#fbbf24" stroke-width="1.5"/>
 <text class="name" style="font-size:16.00px" x="600.0" y="609" text-anchor="middle">Workflow / outbox</text>
-<text class="label" style="font-size:12.00px" x="600.0" y="630" text-anchor="middle">Intent, retry, compensation</text></g><text class="title" x="40" y="45">Cells: local atomicity, explicit coordination</text><text class="subtitle" x="40" y="77">Proposed application model · Cellar does not establish a global ACID transaction</text><text class="label" x="55" y="178">TRANSACTION BOUNDARY A</text><text class="label" x="765" y="178">TRANSACTION BOUNDARY B</text><text class="label" x="40" y="685">State invariants stay local. Cross-cell and external effects require an application protocol.</text></svg>
+<text class="label" style="font-size:12.00px" x="600.0" y="630" text-anchor="middle">Intent, retry, compensation</text></g><text class="title" x="40" y="45">Cells: local atomicity, explicit coordination</text><text class="subtitle" x="40" y="77">An order and its stock · Cellar has no transaction across cells</text><text class="label" x="55" y="178">TRANSACTION BOUNDARY A</text><text class="label" x="765" y="178">TRANSACTION BOUNDARY B</text><text class="label" x="40" y="685">State invariants stay local. Cross-cell and external effects require an application protocol.</text></svg>

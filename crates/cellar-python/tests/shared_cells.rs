@@ -7,7 +7,7 @@
 //! The quorum fixture also parks a live callback after `storage.sync()` and
 //! verifies cancellation revokes its retained context and preserves the proof.
 //! A separate interpreter run covers saturation and reuse through RF3 ingress.
-//! See `docs/design/multi-raft/cell-groups/language-adapters.md`, increments 3 and 5.
+//! See `docs/design/language-runtimes.md`.
 #![allow(clippy::disallowed_methods)]
 #![recursion_limit = "256"]
 

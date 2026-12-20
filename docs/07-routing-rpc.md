@@ -1,172 +1,190 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# Routing, RPC and command contracts
+# Routing and RPC
 
-Call cells through a declared namespace so Cellar can route each request to
-its authoritative owner. Use HTTP-shaped fetch calls or structured remote
-procedure calls (RPC), with explicit identity and retry contracts for requests
-whose results may be lost.
+Call a cell by name from any node. Cellar finds the one node that may run it, and you
+decide what a lost reply means.
 
-`Context::namespace` resolves the binding. `get_by_name` selects a stable named
-cell; `id_from_name`, `id_from_string` and `get` support explicit IDs. Bindings
-and identity configuration must match the compiled classes.
+## How a call finds its cell
 
-![Interactive routing flow](diagrams/routing-flow.svg)
-
-Try the [runnable binding examples](../examples/bindings/README.md) for namespace
-aliases, independent cell identities and configuration-only rebinding in Rust,
-Python, JavaScript and TypeScript.
-
-## Route authority
-
-The actor resolves ownership and can dispatch locally or through an
-authenticated peer path. Conditional bucket writes establish cell ownership.
-Ownership carries an epoch, so stale completions and handles cannot authorize
-a new activation. A cached route is a hint with lifecycle controls; it is not a
-second source of authority.
-
-`ActorPolicy::max_cached_routes` limits idle, unowned routing history. Zero
-disables that cache. Owned cells, alarms, queued calls and unfinished work keep
-their records independently. Route-cache size does not bound residents or
-whole-process memory. Applications select this policy explicitly; the CLI
-defaults to 2,048.
-
-A placement route carries the exact peer load-sample timestamp used to select
-its epoch-zero candidate. The dispatcher returns that timestamp with a capacity
-refusal even if the idle route has already been evicted. The core then excludes
-the rejected sample without retaining per-cell history. A delayed refusal cannot
-invalidate a newer sample's route or reservations, or act as an ownership epoch.
-
-## Choose the call shape
-
-| Surface | Appropriate use | Contract to define |
-| --- | --- | --- |
-| Cell `fetch` | HTTP-shaped entity interface | Method, route, body bounds, status and response schema |
-| Cell `rpc` / `call` | Structured internal entity operation | Method, argument/result schema, remote errors |
-| Generated typed cell client | Named unary business methods across languages | Protobuf service/messages, exact contract digest and command receipts |
-| Service `fetch` / `rpc` | A declared application/entrypoint boundary | Service version, capabilities, props and authorization |
-| Outbound `Context::fetch` | External HTTP service | Deadline, idempotency and ambiguous outcomes |
-
-Use `encode_rpc`, `decode_rpc` and `decode_rpc_result` for the framework's
-structured value and remote-error envelopes. The structured decoder has a
-64 MiB ceiling; set lower business payload budgets. Service capabilities retain
-their originating execution domain, and copied props are subject to its loader
-policy. Cancellation-aware variants are available on cell and service calls.
-
-Service HTTP, RPC and Queue dispatch preserve the selected deployment graph:
-
-| Route generation | Dispatch behavior |
-| --- | --- |
-| Current or still draining | Resolve that exact graph; its pool and invocation lifetimes still apply |
-| Absent nonzero generation | Refuse before entering application or consumer code |
-| Explicit unversioned host route (`0`) | Select the current graph |
-
-An unavailable version never silently redirects a captured service capability
-to a newer deployment. Reacquire a route under fresh authority when changing
-its target version; a failed call does not establish an earlier effect's outcome.
-
-The [named, typed RPC design](design/009-named-typed-rpc.md) defines Protobuf
-contracts and generated cell clients/handlers for Rust, JavaScript/TypeScript
-and Python over this native path. Named unary APIs run across all four backends
-through local and authenticated-peer routes;
-[runnable fixtures and qualification commands](../tools/rpc/README.md)
-show generation, explicit registration and receipt recovery. Remote routing,
-failure, schema and packaging qualification remain open in the
-[implementation ledger](design/named-typed-rpc/implementation-status.md).
-
-Check generated metadata before starting a node:
-
-```sh
-cellar rpc check --descriptor generated/contracts.binpb --inventory generated/rpc.json
+```mermaid
+flowchart TD
+    A["A call reaches any node"] --> B{"Who owns the cell?"}
+    B -->|This node| R["Run it here"]
+    B -->|Another live node| F["Forward it to the owner"]
+    B -->|Nobody| C["A node with room claims the next epoch and restores the state"]
+    B -->|A node whose lease expired| L["Recover that node's acknowledged writes"]
+    L --> C
+    C --> R2["The new owner runs it"]
 ```
 
-The [offline checker](23-cli-reference.md#offline-typed-rpc-checks) validates the
-descriptor and exact generated digest, methods, limits and codec types. Add a
-native catalog snapshot with `--catalog` to check complete service registrations.
-This checks local metadata; the runtime still validates live codecs, invocation
-authority and output proof on actual calls.
+- **The ownership record decides.** Nodes cache routes to avoid reading it for every
+  call. A cached route is only a hint, and the owner checks itself before it runs
+  anything.
+- **The caller does not move.** A forwarded call is authenticated between nodes, and
+  your code looks the same on every node.
+- **Takeover waits for recovery.** Until the old owner's writes are recovered, calls
+  wait, then fail. Cellar never starts a cell from state that may be incomplete.
 
-Typed Rust calls start their timeout budget before request encoding. Native
-local dispatch carries that deadline into the target invocation. Peer dispatch
-sends the remaining duration and the receiver caps it with its own host policy
-before reading the body; nested typed calls cannot extend it. Expiry refuses new SDK access, cached storage writes
-and transaction commits, while transaction rollback can still clean up the
-original connection. A timeout after submission leaves the effect outcome
-unknown. The deadline fixture verifies native remote/nested calls and receiver
-caps. Broader cancellation, failure provenance and full guest/lifecycle qualification
-remain open in the ledger.
+## Call a cell
 
-Native RPC signals are watched by the host independently of application turns.
-Processed cancellation permanently revokes the invocation's SDK authority,
-including cached storage writes and commits, and reaches pending nested calls.
-Queued RPCs can leave worker/input-gate admission without waiting for that gate
-to open. Rollback remains available on the original connection. Cancellation
-after submission is `Cancelled/unknown`; a write synced beforehand can survive.
-Completed callees detach from their caller's cancellation tree so valid
-background work keeps its own lifetime. Full guest cancellation controls and
-proof/lifecycle qualification remain open.
+Open the namespace by its binding name, pick the cell, and pass the current `Context`:
 
-### Native result lifetimes
+```rust
+let counter = context.namespace("COUNTERS")?.get_by_name(name);
+let response = counter.fetch(&context, request).await?;
+```
 
-Native adapters can attach `sdk::rpc::Lease::for_context(&context)` to a raw
-`RpcData` result with `with_lease`. This retains the producer's original event
-under its existing lifetime limits. The finite value and lease travel through
-the native RPC route, including the authenticated peer tunnel.
-
-| Action | Result |
+| Call | Use it for |
 | --- | --- |
-| Clone a lease | Share ownership of the same result lifetime |
-| Drop the last alias or call `close()` | Release the transport and notify the producer |
-| Retire/cancel the producer or stop its execution domain | Revoke retained aliases |
-| Decode with a value-only codec | Refuse the result instead of discarding its lifetime |
+| `stub.fetch` | HTTP requests, streamed bodies and WebSocket upgrades |
+| `stub.call` | Methods with structured arguments and results |
+| `stub.rpc` | The same methods, when you already hold encoded JSON |
+| A [generated client](#call-through-a-typed-contract) | One contract shared by several languages or teams |
+| `context.service("NAME")` | Another application in the same deployment |
+| `context.fetch` | [HTTP services outside Cellar](09-integrations.md) |
 
-A lease grants no SDK authority. The optional Workers adapter builds returned
-function stubs above it, dispatching through the original native event with
-bounded handles/mailboxes, disposal and producer-side output proof. Returned
-`RpcTarget`, callback arguments and streaming RPC still require further work.
-The peer format bounds the finite value at 64 MiB; adapters must impose their
-own tighter profile budgets. Closing a result does not roll back earlier effects.
+A stub is a lightweight handle, and creating one loads nothing. If the cell aborts, its
+stub stays broken, so get a new one from the namespace.
 
-## Design for ambiguous responses
+## Call a method
 
-![A client retries the same command ID and digest after a lost reply; the cell reads its retained receipt and returns the stored result.](diagrams/command-retries.svg)
+The caller names a method and passes an array of arguments:
 
-The first mutation may commit even when the reply is lost. Retrying the same
-command identity lets the application return its stored result without applying
-the mutation again. Cellar still checks output proof before releasing that result.
+```rust
+let args = StructuredValue::from_json(serde_json::json!([]))?;
+let counter = context.namespace("COUNTERS")?.get_by_name(name);
+let reply = counter.call(&context, "increment", &args).await?.to_json()?;
+```
 
-The following is a proposed application protocol, not a built-in envelope:
+The cell receives the call as a `CellRpc` event:
 
-```json
-{
-  "api_version": 1,
-  "command_id": "tenant_scoped_command_id",
-  "expected_version": 7,
-  "operation": "reserve",
-  "payload": {"units": 2}
+```rust
+Invocation::CellRpc { method, args } => {
+    let input = decode_rpc(&args)?.to_json()?;
+    let count = match method.as_str() {
+        "increment" => increment(&storage, &input)?,
+        "get" => read(&storage)?,
+        _ => anyhow::bail!("unknown counter method"),
+    };
+    Ok(Output::Rpc(RpcData::Json(serde_json::json!({ "count": count }).to_string())))
 }
 ```
 
-Authenticate the caller, derive the tenant and cell, validate the payload, then
-atomically compare/store the command digest, mutation and result. A duplicate
-ID with the same digest returns the receipt; a different digest is a conflict.
-An expected version is an application optimistic-concurrency convention.
+- An `Err` in the cell reaches the caller as an `Err`, with its message.
+- Refuse method names that you do not know. Cellar passes every name to your code.
+- `call_with_limits` bounds the size of arguments and results. A result that is too
+  large fails after the method ran, so its writes stay.
 
-A timeout, connection loss, fencing or failed durability proof does not imply
-the business mutation never happened. Query the command status or retry with
-the same ID. Retry only failures permitted by the contract, with bounded
-attempts, backoff, jitter and an overall deadline. Avoid retry amplification
-across multiple call layers. Validation and authorization failures should not
-be retried without a change in input or authority.
+The [RPC example](../examples/rpc/README.md) runs this code.
 
-## Dependency cycles and rollout
+## Call another application
 
-Keep the service call graph shallow. A call chain retains upstream request
-slots while downstream calls settle; cycles and mutual waits can exhaust
-admission. Exercise nested calls with the actual configured limits. Record
-version compatibility, error mapping and retry ownership in the
-[service contract](templates/service-contract.md). Deploy additive changes
-before consumers require them, and retain old readers during rolling upgrades.
+One package can hold several applications. Declare a service binding, then call it by
+name:
 
-Sources: [cell stubs](../crates/cellar/application/cells.rs),
-[services](../crates/cellar/application/service/mod.rs), [actor](../crates/cellar/actor/mod.rs).
+```json
+{ "type": "service", "name": "LEDGER", "service": "team-ledger" }
+```
+
+```rust
+let response = context.service("LEDGER")?.fetch(&context, request).await?;
+```
+
+The call stays on the deployment that the caller started on. If that deployment is no
+longer loaded, Cellar refuses the call instead of sending it to a newer one. See
+[team services](../examples/team-services/README.md).
+
+## Call through a typed contract
+
+With [typed RPC](design/typed-rpc.md) you describe methods once in Protobuf and generate
+clients and handlers for Rust, Python and TypeScript. It is **experimental**: its
+interface can change, and it is not qualified for production.
+
+```rust
+let counter = CounterClient::bind(&context, "COUNTERS", "alice")?;
+let reply = counter
+    .increment(IncrementRequest { delta: Some(1), operation_id: "order-123".into() })
+    .await?;
+```
+
+Each failure carries a code and an outcome: `NotCommitted` means that the handler did
+not run, and `Unknown` means that a write may exist. A generated client never retries.
+
+## Retry after a lost reply
+
+A command can commit and still lose its reply. The client cannot tell that apart from a
+command that never arrived. Give each command an ID, and store the result under it:
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant A as Account cell
+    C->>A: Debit 40, ID pay-7
+    Note over A: Commit balance 60 and receipt pay-7 together
+    A--xC: Reply lost
+    C->>A: Debit 40, ID pay-7
+    Note over A: Receipt pay-7 exists, so change nothing
+    A-->>C: Balance 60
+```
+
+The [multi-tenant example](../examples/multi-tenant/README.md) keeps the balance and the
+receipt in one transaction:
+
+```rust
+let result = storage.transaction_sync(|tx| {
+    let receipt_key = format!("receipt:{operation}");
+    if let Some(receipt) = tx.get_json(&receipt_key)? {
+        if receipt["delta"] != delta {
+            return Err(support::reject(409, "id already used with a different delta"));
+        }
+        return Ok(receipt);
+    }
+    let balance = tx.get_json("balance")?.and_then(|v| v.as_i64()).unwrap_or(0)
+        .checked_add(delta)
+        .ok_or_else(|| support::reject(409, "balance overflow"))?;
+    let receipt = json!({ "id": operation, "delta": delta, "balance": balance });
+    tx.put_json("balance", &json!(balance))?;
+    tx.put_json(&receipt_key, &receipt)?;
+    Ok(receipt)
+})?;
+```
+
+[Storage](06-storage-transactions.md#make-a-command-safe-to-retry) shows the same pattern
+for larger commands, and how long to keep receipts.
+
+| The client sees | It means | It should |
+| --- | --- | --- |
+| A reply | The write is proven durable | Continue |
+| A timeout, a disconnect or a 5xx reply | The write may exist | Send the same command with the same ID |
+| 503 with `x-cellar-overload: cell` | That cell did not start the call. A handler before it may have written. | Wait for `Retry-After`, then send the same ID |
+| A refusal from your own code, such as 409 | Your rule rejected the command | Change the command. Do not repeat it. |
+
+Set a deadline for the whole operation, limit the attempts, and wait longer after each
+one, with some randomness. Retry in one layer only. If every service in a chain retries
+three times, the last one sees the product of those attempts.
+
+**What Cellar retries for you:** it sends a forwarded call again only when nothing can
+have run, because the other node no longer owned the cell or never accepted the
+connection. Every other failure comes back to you.
+
+## Limits
+
+- A call holds a slot in every cell that it passed through. Cells that call each other in
+  a circle can use up all of their slots, so keep call chains short and one-directional.
+- During a rolling release, old and new versions call each other. Add a method before
+  anyone needs it, and remove it after the last caller is gone.
+- A cell name does not authorize anyone. Check the caller first, as
+  [cell modeling](04-cell-modeling.md#name-a-cell) shows.
+
+## Code map
+
+| Concern | Source |
+| --- | --- |
+| Namespaces, stubs and calls | [cells.rs](../crates/cellar/application/cells.rs) |
+| Service bindings | [service](../crates/cellar/application/service/mod.rs) |
+| Typed RPC | [rpc](../crates/cellar/application/rpc/mod.rs) |
+| Which failures may be sent again | [routing.rs](../crates/cellar-logic/routing.rs) |
+| Dispatch on the owner | [dispatch.rs](../crates/cellar/runtime/cells/dispatch.rs) |
+
+Next: [alarms, queues and workflows](08-asynchronous-work.md).

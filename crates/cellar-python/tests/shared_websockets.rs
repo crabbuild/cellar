@@ -6,7 +6,7 @@
 //! through Axum on isolated RustFS. The same leader and owner faults apply. CPython
 //! starts once per process, so one process runs one case and one application
 //! serves every configuration's cluster in turn.
-//! See `docs/design/multi-raft/cell-groups/language-adapters.md`, increment 3.
+//! See `docs/design/language-runtimes.md`.
 #![allow(clippy::disallowed_methods)]
 #![recursion_limit = "256"]
 

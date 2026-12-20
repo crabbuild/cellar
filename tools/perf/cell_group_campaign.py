@@ -412,7 +412,7 @@ def verify(root):
     qualified = bool(gated) and all(gate['status'] == 'passed' for checks in all_safety for gate in checks.values()) and all(gate['status'] == 'passed' for row in gated for gate in row['gates'].values())
     # Replacement occupancy-one is a control; it does not stand in for the
     # historical per-cell implementation at a different pinned revision.
-    release_profiles = ROOT / 'docs/design/multi-raft/cell-groups/profiles.json'
+    release_profiles = ROOT / 'tools/multi-raft/release/profiles.json'
     release_catalog = settings['profiles_sha256'] == digest(release_profiles)
     from cell_group_controls import validate as validate_control
     controls = []

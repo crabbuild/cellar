@@ -7,9 +7,8 @@
 //! fence changes, so no socket carries over to another invocation or leader.
 //!
 //! The owner needs only an opened byte transport behind a socket ID, which
-//! `host_tcp` keeps. This increment opens TCP and TLS dials; see
-//! `docs/design/multi-raft/cell-groups/auxiliary-apis.md#increment-4-tcp-sockets`
-//! for the provider stream that can sit behind the same `Socket`.
+//! `host_tcp` keeps. This module opens TCP and TLS dials; a provider stream
+//! could sit behind the same `Socket`. See `docs/design/multi-raft/primitives.md`.
 
 use super::*;
 use crate::application::consensus::CommandFailure;

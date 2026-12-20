@@ -1,56 +1,109 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# Shared glossary
+# Glossary
 
-Use these definitions when reading the guides, designing service contracts or
-reviewing an incident. They distinguish cell authority, durability, event delivery
-and operational evidence.
+One definition per term. The guides, the designs and the code use these words in
+this sense.
 
-![Ownership relationships](diagrams/architecture.svg)
+The ownership terms fit together in the life of one cell:
 
-| Term | Meaning |
+```mermaid
+stateDiagram-v2
+    [*] --> Unowned
+    Unowned --> Resident: claim with a new epoch, restore state
+    Resident --> Dormant: evict from memory
+    Dormant --> Resident: next event
+    Dormant --> Unowned: release ownership
+    Resident --> Unowned: handoff
+    Resident --> Fenced: node loses its lease
+    Dormant --> Fenced: node loses its lease
+```
+
+## Cells and calls
+
+| Term | Definition |
 | --- | --- |
-| Application | Compiled Rust handlers and factories registered for a deployment |
-| Cell | Business authority with its own durable SQLite state |
-| Identity / scope | Persisted addressing derived from namespace, class and cell identity |
-| Namespace / stub | Binding that identifies cells / handle that calls one through its owner |
-| Owner | Node authorized by the ownership protocol to serve a cell |
-| Epoch | Activation authority version; stale work cannot authorize a later activation |
-| Node lease generation | Explicit node generation tied to recovery/authority; distinct from application generation |
-| Application generation | A loaded set of compiled applications/configuration; old work may drain beside a new generation |
-| Execution domain | Node-owned task/service context that retains policy and resource lifetime |
-| Event driver | Complete invocation execution, including tracked background work and nested calls |
-| Input gate | Controls execution/concurrency around state-sensitive work |
-| Output gate | Holds externally visible output until required proof and authority are established |
-| Write position | Commit position whose durability the relevant gate must prove |
-| LTX | SQLite transaction replication format/mechanics owned by `cellar-ltx` |
-| Bucket proof | Durability proof through the configured object-store path |
-| Fleet proof | Durability proof through follower disk/log replication, potentially before bucket upload |
-| Recovery pointer | Retained reference needed to account for predecessor log history |
-| Compare-and-swap (CAS) | Conditional write that succeeds only if the observed storage version still matches |
-| Tombstone | Retained expired node-lease record after log sealing; protects recovery pointers and successor generations |
-| Fencing | Actual loss of authority reported by the core, with a typed reason |
-| Ambiguous command | Client did not receive a conclusive result, so receipt/state must be reconciled |
-| Command receipt | Proposed application record binding command ID/digest to its result |
-| Resident | Cell currently occupying runtime residency resources |
-| Cached route | Idle, unowned routing history retained within `max_cached_routes` |
-| Durable wake | Framework discovery of persisted work that needs activation |
-| Handoff | Stop mode for a departing logical node that releases ownership for successors |
-| Preserve | Stop mode for the same logical node to resume with retained local state/ownership |
-| Clean reload | Framework-certified preparation used for preserving same-node startup |
-| Shutdown proof | Returned phase evidence; process exit and task retirement alone are insufficient |
-| Service-level indicator (SLI) | Measurement of a service outcome, such as successful requests or completion latency |
-| Service-level objective (SLO) | Approved target and measurement window for an SLI |
-| Recovery point objective (RPO) | Maximum acceptable data loss, measured against the client command ledger |
-| Recovery time objective (RTO) | Maximum acceptable time to restore business readiness and reconcile state |
-| Qualification envelope | Tested workload, limits, topology, artifact and failure assumptions for a claim |
-| Aggregate | Proposed application grouping of data needed for a local business invariant |
-| Transactional outbox | Recoverable event obligation committed atomically with business state in the source cell |
-| Stream | Ordered retained event history with a stable resource identity and resumable cursors |
-| Subscription | Named consumer checkpoint with leased processing authority over a batch |
-| Inbox receipt | Consumer-side deduplication record committed with its local business effect |
-| Saga / compensation | Application protocol for coordinating steps across cells or external systems and correcting completed effects |
+| Cell | A business object, such as an account or a room, with its own identity, code and SQLite database. See [cell modeling](04-cell-modeling.md). |
+| Class | The registered type of a cell, such as `Counter`. |
+| Identity | The application, class and name (or generated ID) that address one cell. |
+| Binding | A name in the project file that gives a handler access to a resource, such as a namespace, a queue or a bucket. |
+| Namespace | A binding that finds the cells of one class by name or ID. |
+| Stub | A handle that calls one cell through its current owner. See [routing](07-routing-rpc.md). |
+| Invocation | One event delivered to a handler: a request, a call, an alarm, a queue batch or a WebSocket message. |
+| Context | The authority of one invocation: its storage, its bindings and its lifetime. See [SDK and lifetimes](05-sdk-and-lifetimes.md). |
+| Facet | A child cell with its own storage that always runs on its root cell's owner. |
 
-See [architecture](03-architecture.md) and [sources](sources.md). Avoid using
-“exactly once,” “quorum,” “sandbox,” “bounded memory,” or “production ready”
-without specifying the scope and evidence supporting that claim.
+## Nodes and ownership
+
+| Term | Definition |
+| --- | --- |
+| Node | A process that runs compiled applications and hosts cells. |
+| Fleet | The nodes that share one object store for ownership and durable data. |
+| Owner | The one node that a cell's ownership record names, and the only one that may serve the cell. |
+| Conditional write | A write to the object store that succeeds only if nobody changed the object first. Ownership changes in no other way. |
+| Epoch | The number of an ownership claim. Each new claim takes a higher one, and Cellar refuses work that carries an older one. |
+| Activation | One in-memory instance of a cell, built by its factory and bound to one epoch. |
+| Resident, dormant | A resident cell is in memory. A dormant cell is not, but this node still owns it. |
+| Lease | The record that a node renews to prove that it is alive. One node lease covers every cell that the node owns. |
+| Fence | To stop serving because the node can no longer prove its lease. A fenced node acknowledges nothing more. |
+| Generation | Of a node: the identity of one process, recorded in its lease. Of an application: one loaded version, which finishes its work beside a newer one. |
+| Cached route | A remembered owner that saves a lookup. It is a hint, never proof of ownership. |
+
+## Durability
+
+| Term | Definition |
+| --- | --- |
+| Input gate | Keeps other events out of a cell during a transaction or a critical section. |
+| Output gate | Holds every reply, message and outbound call until the writes before it are proven durable. See [architecture](03-architecture.md#the-output-gate). |
+| Durability proof | The evidence that a write survives the loss of its owner: a bucket proof, a fleet proof or a quorum. |
+| Bucket proof | The object store holds the write, and the node still owns the cell. |
+| Fleet proof | Every follower holds the write on disk. See [fleet durability](design/fleet-durability.md). |
+| LTX | The file format that carries committed SQLite pages to replicas and back. See [cellar-ltx](../crates/cellar-ltx/README.md). |
+| Node log | The ordered stream of every write that one node accepts for its cells. |
+| Follower | A node that stores another node's log. |
+| Follower log | The copy of a node log on a follower's disk. Recovery reads it when the owner is lost. |
+| Seal | To close a node log for good, so that recovery reads its final content and the old owner can add nothing. |
+
+## Stopping a node
+
+| Term | Definition |
+| --- | --- |
+| Handoff | A stop that releases ownership, for a node that is leaving. Other nodes take over without waiting for its lease to expire. |
+| Preserve | A stop that keeps ownership and local data, for a node that restarts with the same name and address. |
+| Shutdown report | The result of each stop phase. A graceful stop has every phase complete. See [operations](17-operations.md). |
+
+## Raft cell groups
+
+[Multi-Raft](design/multi-raft/README.md) is experimental.
+
+| Term | Definition |
+| --- | --- |
+| Cell group | Several cells that share one Raft log and replicate together. |
+| Voter | A group member whose stored log counts toward the majority. |
+| Learner | A group member that receives the log but has no vote until it is promoted. |
+| Leader | The voter that orders the group's commands and runs its cells. |
+| Quorum | A majority of the group's voters. |
+
+## Commands and events
+
+| Term | Definition |
+| --- | --- |
+| Command ID | The name a client gives to one intended change. Every retry repeats it. |
+| Command receipt | The saved result of a command, committed in the same transaction as its change. See [safe retries](07-routing-rpc.md#retry-after-a-lost-reply). |
+| Ambiguous outcome | What a lost reply leaves behind: the write may or may not have happened. |
+| Transactional outbox | Events that commit with the state change and are delivered afterward. See [event delivery](26-event-delivery.md). |
+| Stream | An ordered, retained history of events that consumers can replay. |
+| Subscription | A named consumer's saved position in a stream. |
+| Inbox receipt | A consumer's record that it applied an event, committed with the effect. |
+| Saga | A process made of one local transaction per cell, with a compensating step for each one that may need to be undone. |
+
+## Recovery objectives
+
+| Term | Definition |
+| --- | --- |
+| RPO | Recovery point objective: the largest data loss that the business accepts. |
+| RTO | Recovery time objective: the longest outage that the business accepts. |
+| SLO | Service-level objective: the target for a measured service outcome, such as latency or success rate. |
+
+Next: [find the code behind a term](22-api-reference.md#find-the-code), or go back to the
+[overview](01-overview.md).

@@ -1,70 +1,69 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# Team delivery for distributed applications
+# Team delivery
 
-Assign an owner to each durable boundary, publish its API contract and qualify
-changes before rollout. Deliver vertical slices with compatibility tests and
-release evidence. Adapt the roles and templates below to your team.
+Decide who owns each part of a Cellar application, and change shared contracts without
+breaking callers.
 
-![Team delivery loop](diagrams/team-delivery.svg)
+![A loop of six steps: domain contract, vertical slice, qualification, rollout, operation, and review of what you observed.](diagrams/team-delivery.svg)
 
-## Assign ownership by durable boundary
+## Give every decision one owner
 
-| Responsibility | Accountable role | Required artifact |
+| Decision | Owner | Write it in |
 | --- | --- | --- |
-| Cell identity, invariant and schema | Domain team | Application brief and migration plan |
-| Service API and retries | API owner | Versioned service contract and compatibility fixtures |
-| Host, store, network and executor policy | Platform team | Effective config and infrastructure contract |
-| Authorization and tenant boundaries | Security owner with domain team | Threat model and negative-test evidence |
-| Workload capacity and failure acceptance | Performance/quality owner | Qualification report on exact release |
-| On-call, restore and rollout | SRE/release owner | Runbooks, drills and signed go/no-go record |
+| Cell names, business rules and schema | Domain team | [Application brief](templates/application-brief.md) |
+| Operations, errors and retries | The team that provides the API | [Service contract](templates/service-contract.md) |
+| Who may call what, and how tenants stay apart | Security, with the domain team | [Service contract](templates/service-contract.md) |
+| Nodes, object store, network and limits | Platform team | [Configuration](11-configuration.md) in version control |
+| Load and failure targets, rollout, restore | Operations | [Release checklist](templates/release-checklist.md) |
 
-A role can be one person in a small team, but each decision needs one named
-accountable owner. Shared code does not imply shared database mutation
-authority. Consumers call the owner through a contract; they do not edit another
-team's cell SQLite state.
+One person can hold several roles. Each decision still needs one name.
 
-## Deliver vertical slices
+## Call the owner, never its data
 
-For an inventory/order example, first deliver authenticated reserve for one
-inventory cell, command deduplication, a concurrent invariant test, one deployment
-and one restore drill. Then add an order workflow with stable participant
-command IDs, receipt reconciliation and compensation. Add read projections and
-scale only after correctness evidence exists for the slice.
+Only the owning application binds its cells. Every other team calls it through a service:
 
-Keep service dependencies explicit. Avoid circular synchronous call graphs and
-hidden shared tables. A team contract includes identity algorithm, payload/error
-schema, retry owner, idempotency retention, deadlines, authorization, version
-compatibility, data retention, observable business outcomes and an escalation
-owner. Use [the service template](templates/service-contract.md).
+```rust
+// The public API knows the ledger by its binding, and cannot reach its cells.
+context.service("LEDGER")?.fetch(&context, request).await?
+```
 
-## Change review
+The [team services example](../examples/team-services/README.md) runs this with two
+applications. The ledger must check the caller's rights again, because a binding does not
+say who the end user is.
 
-Review application changes for invariants, schema compatibility, hot partitions,
-async replay, command ambiguity and authorization. Review framework changes for
-core/effect ownership, epochs, output gates, task/resource lifetimes, persisted
-protocol and recovery pointers. Review configuration changes for admission,
-whole-system resources and the measured failure envelope.
+## Change a contract safely
 
-Write an ADR when changing a durable boundary, identity algorithm, externally
-visible contract, proof posture, store assumption or migration/rollback policy.
-The [baseline ADRs](adr/README.md) record observed framework constraints; they
-are not approvals of a team's proposed production architecture.
+1. Add the new form, and keep accepting the old one.
+2. Release the provider first. Check that old callers still work.
+3. Move each consumer to the new form.
+4. Remove the old form when no caller, stored message or running workflow uses it.
 
-## Release and operation agreements
+Cell names never change, because a new name leads to a new, empty cell. The
+[compatibility rules](12-packaging-deployment.md#keep-both-versions-compatible) cover
+schemas, messages and workflows.
 
-Pin the source and artifact tested. Promote the same bytes across environments;
-record compatible old/new APIs and state. Give operators a clear stop mode,
-grace-period policy, complete proof requirement and failure response. Define who
-can halt a rollout, who decides rollback compatibility and who owns recovery
-reconciliation. A successful build cannot overrule a failed business or
-durability gate.
+## Deliver one slice at a time
 
-Use the [application brief](templates/application-brief.md),
-[release checklist](templates/release-checklist.md) and
-[incident record](templates/incident-record.md) to turn these recommendations
-into project-specific decisions. Keep docs with the change: altered public
-behavior needs examples/contracts; altered persisted behavior needs migration
-and recovery evidence; altered limits need capacity evidence. Complete the
-release gates in [production readiness](21-production-readiness.md) before
-claiming a scale or availability commitment.
+Start with one command that works from end to end: authorized, safe to repeat, tested with
+concurrent callers, deployed, and restored from a backup once. Add workflows, read models
+and scale after that.
+
+## Ask these questions in review
+
+| The change touches | Ask |
+| --- | --- |
+| Business rules | Which cell owns this rule? What do a duplicate and a lost reply do? |
+| A cell's name or size | Can one key become too busy, or grow without end? |
+| A schema or a message | Can the previous version read what this one writes? |
+| Configuration | Which limit moves, and what did you measure? |
+
+Write a [decision record](adr/README.md) when you change cell identity, a transaction
+boundary, durability, isolation, the object store or the rollback policy.
+
+## Agree before a release
+
+- Test and ship the same bytes in every environment.
+- Name who can stop a rollout, who decides on a rollback, and who reconciles commands that
+  got no answer.
+- Work through [production readiness](21-production-readiness.md) first.

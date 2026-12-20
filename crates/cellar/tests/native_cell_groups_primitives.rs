@@ -120,7 +120,7 @@ fn primitives_coverage_manifest_and_rejection() -> Result<()> {
     // report, reads the contracts at the record's source and refuses a
     // partial inventory.
     acceptance::python_tests(
-        "docs/design/multi-raft/cell-groups",
+        "tools/multi-raft/release",
         &[
             "test_plan.PlanTests.test_named_passes_cannot_waive_primitive_report_in_any_acceptance_gate",
             "test_plan.PlanTests.test_outer_acceptance_reads_contracts_at_source_and_refuses_partial_inventory",
@@ -611,7 +611,7 @@ fn primitives_complete_coverage_evidence() -> Result<()> {
 
 /// Formal CG-17 cases with no delivered driver for any of their cells. Each
 /// is ignored with its blocker, so test output never shows it passing, and it
-/// fails when run. The case driver map in primitive-runner.md lists the gaps.
+/// fails when run.
 macro_rules! blocked_cases {
     ($($case:ident => $blocker:literal,)+) => {
         const BLOCKED_CASES: &[&str] = &[$(stringify!($case)),+];
@@ -681,7 +681,7 @@ blocked_cases! {
 fn primitive_formal_cases_are_named_entry_points() -> Result<()> {
     use std::collections::BTreeSet;
     let tasks: serde_json::Value = serde_json::from_slice(&std::fs::read(
-        acceptance::repository().join("docs/design/multi-raft/cell-groups/tasks.json"),
+        acceptance::repository().join("tools/multi-raft/release/tasks.json"),
     )?)?;
     let task = tasks["tasks"]
         .as_array()

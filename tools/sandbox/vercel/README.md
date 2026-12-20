@@ -1,31 +1,56 @@
 <!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
 
-# Vercel protocol reference and helper acceptance
+# Vercel Sandbox protocol pins
 
-| Input | Pin / scope |
-| --- | --- |
-| Source | [vercel/sandbox at 8910e62](https://github.com/vercel/sandbox/tree/8910e6205b1c72e1ad6ebaa2ceae236a3aa4d87f) |
-| SDK reference | `@vercel/sandbox` `3.9.0`; native provider does not embed the SDK |
-| Files | API client, validators, base client, archive writer, package metadata and Apache-2.0 license |
-| Integrity | Exact Git blob identities in [manifest.json](manifest.json) |
-| Live qualification | `not_run` |
+Keeps a copy of the Vercel Sandbox client sources that Cellar's Vercel provider was
+written against, and checks that nobody changed them by accident.
 
 ```sh
 node tools/sandbox/vercel/check.mjs
-node --test tools/sandbox/vercel/check.test.mjs
-python3 tools/sandbox/vercel/helper_test.py
-cargo test --locked -p cellar-container --test vercel
-cargo test --locked -p cellar-javascript --features node,embed --test vercel
-cargo test --locked -p cellar-python --features embed --test vercel
 ```
 
-The HTTP/NDJSON peer checks the published protocol through native invocations;
-it executes no VM or user command. A separate local test runs the actual
-[helper](../../../crates/cellar-container/vercel/helper.py) with owned temporary
-files and controlled subprocesses. Live VM, image and account qualification are
-separate requirements.
+```text
+Verified 6 Vercel protocol inputs at COMMIT; live qualification: not_run.
+```
 
-Upstream TypeScript retains its original bytes and is excluded from the owned
-formatter. The integrity tests reject tampering/missing sources. See the
-[provider guide](../../../crates/cellar-container/vercel.md) for guarantees,
-configuration and unsupported operations.
+`reference/` holds the upstream API client, its validators, the archive writer, the
+package metadata and the license. [manifest.json](manifest.json) records the upstream
+commit, the SDK version that was reviewed and the Git blob ID of each file.
+
+## Test the provider
+
+| Command | What it covers |
+| --- | --- |
+| `python3 tools/sandbox/vercel/helper_test.py` | The helper that Cellar runs inside a sandbox, with temporary files and local processes. macOS or Linux only |
+| `cargo test --locked -p cellar-container --test vercel` | The provider against a local server that speaks the Vercel protocol |
+| `cargo test --locked -p cellar-javascript --features node,embed --test vercel` | The same, from Node.js and embedded V8 |
+| `cargo test --locked -p cellar-python --features embed --test vercel` | The same, from Python |
+
+None of them needs a Vercel account or starts a sandbox, so they do not prove that the
+hosted service accepts the same requests.
+
+## Read a failure
+
+| Message | Meaning | Do this |
+| --- | --- | --- |
+| `upstream bytes changed: <file>` | A file in `reference/` differs from its pin | Restore it. Never run a formatter there |
+| `ENOENT` | A pinned file is missing | Restore it |
+| `helper_test.py` fails | The in-sandbox helper changed behavior | Fix [helper.py](../../../crates/cellar-container/vercel/helper.py) |
+| Another provider test fails | Cellar's code changed, not the protocol | Fix the [provider](../../../crates/cellar-container/vercel/) |
+
+## Move to a newer SDK
+
+1. Copy the new files from [vercel/sandbox](https://github.com/vercel/sandbox) into
+   `reference/`, unchanged. The manifest names the upstream path of each one.
+2. Update the commit, the SDK version and each `git_blob`. Run
+   `git hash-object <file>` to get a blob ID.
+3. Update the same commit and version in `check.test.mjs`, then run it:
+
+   ```sh
+   node --test tools/sandbox/vercel/check.test.mjs
+   ```
+
+4. Compare the changes with the provider, and run the provider tests.
+
+The [provider guide](../../../crates/cellar-container/vercel.md) covers configuration,
+guarantees and unsupported operations.
