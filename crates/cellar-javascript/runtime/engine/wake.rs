@@ -2,7 +2,10 @@
 
 //! Single-consumer notifications for the dedicated V8 and watchdog threads.
 use std::{
-    sync::{Arc, Condvar, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex,
+    },
     task::Wake,
     time::Instant,
 };
@@ -52,6 +55,7 @@ impl Wake for Signal {
 #[derive(Default)]
 pub(crate) struct Signals {
     pub(super) turn: Signal,
+    revoked: AtomicBool,
     // A synchronous call blocks inside a turn. It must never consume a wake
     // for queued starts or async replies that only the next turn can service.
     pub(super) synchronous: Arc<Signal>,
@@ -65,7 +69,14 @@ impl Signals {
         self.turn.notify();
     }
 
+    pub(super) fn take_revocation(&self) -> bool {
+        self.revoked.swap(false, Ordering::Acquire)
+    }
+
     pub(crate) fn revoke(&self) {
+        // Publish after clearing the owner flag and before waking the pump.
+        // A concurrent revocation either joins this scan or requests another.
+        self.revoked.swap(true, Ordering::AcqRel);
         self.schedule();
         self.synchronous.notify();
     }

@@ -25,7 +25,7 @@ fn invocation(
             budget_source: None,
             id,
             _bytes: runtime.reserve(payload.len())?,
-            payload,
+            payload: crate::runtime::Frame::fixture(payload),
             body: None,
             active,
             owner: Arc::new(AtomicBool::new(true)),
@@ -713,11 +713,11 @@ fn partial_write_batch_wakes_without_another_host_message() -> Result<()> {
             let id = runtime.id()?;
             let (mut start, mut receive) =
                 invocation(runtime, id, Arc::new(AtomicBool::new(true)))?;
-            let mut payload: serde_json::Value = serde_json::from_str(&start.payload)?;
+            let mut payload: serde_json::Value = serde_json::from_str(start.payload.encoded())?;
             payload["object"] = json!(100);
             payload["class"] = json!("Counter");
-            start.payload = payload.to_string();
-            start._bytes = runtime.reserve(start.payload.len())?;
+            start.payload = crate::runtime::Frame::fixture(payload.to_string());
+            start._bytes = runtime.reserve(start.payload.encoded().len())?;
             start.owner = owner.clone();
             runtime.start(start)?;
             let Event::Operation {
@@ -751,6 +751,46 @@ fn partial_write_batch_wakes_without_another_host_message() -> Result<()> {
         runtime.revoke(&owner);
         Ok(())
     })
+}
+
+#[test]
+fn retiring_one_invocation_preserves_another_pending_operation() -> Result<()> {
+    JavaScriptRuntime::run(
+        Options::default(),
+        source("return await ctx.variable('value');"),
+        |app| {
+            let runtime = &app.runtime;
+            let active = Arc::new(AtomicBool::new(true));
+            let first = runtime.id()?;
+            let second = runtime.id()?;
+            let mut a = start(runtime, first, active.clone());
+            let mut b = start(runtime, second, Arc::new(AtomicBool::new(true)));
+            let Event::Operation { id: abandoned, .. } = event(&mut a) else {
+                panic!()
+            };
+            let Event::Operation { id: live, .. } = event(&mut b) else {
+                panic!()
+            };
+            runtime.revoke(&active);
+            // The closed mailbox confirms retirement before either host reply.
+            assert!(a.blocking_recv().is_none());
+            runtime.reply(
+                first,
+                abandoned,
+                json!({"ok":true,"value":"late"}).to_string(),
+            )?;
+            runtime.reply(second, live, json!({"ok":true,"value":"live"}).to_string())?;
+            let Event::Complete {
+                payload, failed, ..
+            } = event(&mut b)
+            else {
+                panic!()
+            };
+            assert!(!failed);
+            assert_eq!(payload, r#""live""#);
+            Ok(())
+        },
+    )
 }
 
 #[test]
@@ -834,7 +874,7 @@ fn cancellation_settles_pending_operations_before_cleanup_loses_authority() -> R
                     budget_source: None,
                     id,
                     _bytes: runtime.reserve(payload.len())?,
-                    payload,
+                    payload: crate::runtime::Frame::fixture(payload),
                     body: None,
                     active: active.clone(),
                     owner: owner.clone(),
@@ -1056,7 +1096,7 @@ fn activation_objects_are_bounded_and_retired() {
         let invoke = |object, owner: Life| -> Result<(bool, serde_json::Value)> {
             let payload = json!({"kind":"fetch","event":{"url":"http://test/","method":"GET","headers":[],"body":""},"identity":null,"object":object,"class":"Counter"}).to_string();
             let (sender, mut receiver) = channel::channel(2);
-            runtime.start(Start { _completion: Default::default(), budget_source: None,id:runtime.id()?, _bytes:runtime.reserve(payload.len())?, payload, body:None, active:Arc::new(AtomicBool::new(true)), owner, sender})?;
+            runtime.start(Start { _completion: Default::default(), budget_source: None,id:runtime.id()?, _bytes:runtime.reserve(payload.len())?, payload: crate::runtime::Frame::fixture(payload), body:None, active:Arc::new(AtomicBool::new(true)), owner, sender})?;
             let Event::Complete {payload, failed, ..} = event(&mut receiver) else {panic!()};
             Ok((failed, serde_json::from_str(&payload)?))
         };
@@ -1102,7 +1142,7 @@ fn unsafe_queue_integer_is_rejected_before_native_effects() {
         let runtime = &app.runtime;
         let payload = json!({"kind":"queue","event":{"queue":"jobs","messages":[{"body":9_007_199_254_740_992_u64}]},"identity":null,"object":null,"class":null}).to_string();
         let (sender, mut receiver) = channel::channel(2);
-        runtime.start(Start { _completion: Default::default(), budget_source: None,id:runtime.id()?, _bytes:runtime.reserve(payload.len())?, payload, body:None, active:Arc::new(AtomicBool::new(true)), owner:Arc::new(AtomicBool::new(true)), sender})?;
+        runtime.start(Start { _completion: Default::default(), budget_source: None,id:runtime.id()?, _bytes:runtime.reserve(payload.len())?, payload: crate::runtime::Frame::fixture(payload), body:None, active:Arc::new(AtomicBool::new(true)), owner:Arc::new(AtomicBool::new(true)), sender})?;
         let Event::Complete {failed,..} = event(&mut receiver) else {panic!("unsafe queue value entered native operation")};
         assert!(failed);
         Ok(())

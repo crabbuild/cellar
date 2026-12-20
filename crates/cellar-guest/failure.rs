@@ -27,11 +27,19 @@ pub fn result_parts(
         crate::values::check_depth(&value)?;
         Ok((value, body))
     });
-    let (value, body) = match result {
-        Ok((value, body)) => (json!({"ok":true,"value":value}), body),
-        Err(error) => (envelope(name, &error), None),
+
+    // Serialize directly into the bounded writer. Building a second JSON
+    // tree here would copy every row of a successful SQL result.
+    #[derive(serde::Serialize)]
+    struct Success {
+        ok: bool,
+        value: Value,
+    }
+    let (encoded, body) = match result {
+        Ok((value, body)) => (encode(&Success { ok: true, value }, limit), body),
+        Err(error) => (encode(&envelope(name, &error), limit), None),
     };
-    let encoded = encode(&value, limit).and_then(|encoded| {
+    let encoded = encoded.and_then(|encoded| {
         let body_bytes = body.as_ref().map_or(0, Vec::len);
         let charged = if name == "cell.call" {
             encoded
@@ -54,7 +62,7 @@ pub fn result_parts(
     }
 }
 
-fn encode(value: &Value, limit: usize) -> anyhow::Result<String> {
+fn encode(value: &impl serde::Serialize, limit: usize) -> anyhow::Result<String> {
     struct Bounded {
         bytes: Vec<u8>,
         limit: usize,
@@ -74,7 +82,7 @@ fn encode(value: &Value, limit: usize) -> anyhow::Result<String> {
         }
     }
     let mut output = Bounded {
-        bytes: Vec::new(),
+        bytes: Vec::with_capacity(limit.min(MIN_RESULT_BYTES)),
         limit,
     };
     serde_json::to_writer(&mut output, value)?;

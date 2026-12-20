@@ -28,7 +28,7 @@ fn start(runtime: &Runtime, active: Life) -> (u64, channel::Receiver<Event>) {
             budget_source: None,
             id,
             _bytes: runtime.reserve(payload.len()).unwrap(),
-            payload,
+            payload: crate::runtime::Frame::fixture(payload),
             body: None,
             active,
             owner: Arc::new(AtomicBool::new(true)),

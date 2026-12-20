@@ -79,7 +79,7 @@ fn start_scope(
             budget_source: None,
             id,
             _bytes: runtime.reserve(payload.len()).unwrap(),
-            payload,
+            payload: crate::runtime::Frame::fixture(payload),
             active,
             owner,
             sender,

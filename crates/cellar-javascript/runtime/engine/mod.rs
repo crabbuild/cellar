@@ -858,6 +858,7 @@ pub(super) fn run(
     let _ = ready.send(Ok(()));
     let mut writes = writes::Writes::default();
     let mut flush_at = None;
+    let mut finished = Vec::new();
     loop {
         signals.turn.wait(flush_at);
         if runtime.closed.load(Ordering::Acquire) {
@@ -923,8 +924,7 @@ pub(super) fn run(
             if !start.active.load(Ordering::Acquire) || !start.owner.load(Ordering::Acquire) {
                 continue;
             }
-            let payload: serde_json::Value = serde_json::from_str(&start.payload)?;
-            if let Some(object) = payload["object"].as_u64() {
+            if let Some(object) = start.payload.object {
                 let mut state = state.borrow_mut();
                 if !state.objects.contains_key(&object)
                     && state.objects.len() >= runtime.options.max_objects
@@ -944,14 +944,14 @@ pub(super) fn run(
                 state.objects.insert(object, start.owner.clone());
             }
             let id = start.id;
-            let value = v8::String::new(turn, &start.payload)
+            let value = v8::String::new(turn, start.payload.encoded())
                 .context("JavaScript invocation allocation failed")?;
             let body = super::binary::value(turn, start.body.take())?;
             state.borrow_mut().invocations.insert(
                 id,
                 InvocationState {
-                    retained: source.workers_lifetimes && payload["kind"] != "rpc",
-                    activation: payload["object"].as_u64(),
+                    retained: source.workers_lifetimes && !start.payload.rpc,
+                    activation: start.payload.object,
                     start,
                     promise: None,
                     operations: 0,
@@ -1009,7 +1009,7 @@ pub(super) fn run(
                 backgrounds.insert(id, status);
             }
         }
-        let mut finished = Vec::new();
+        finished.clear();
         for (&id, invocation) in &state.borrow().invocations {
             if !invocation.start.active.load(Ordering::Acquire)
                 || !invocation.start.owner.load(Ordering::Acquire)
@@ -1024,7 +1024,8 @@ pub(super) fn run(
                     .as_ref()
                     .context("JavaScript invocation promise missing")?,
             );
-            if promise.state() == v8::PromiseState::Pending {
+            let status = promise.state();
+            if status == v8::PromiseState::Pending {
                 continue;
             }
             // A Workers dispatcher can resolve before a derived continuation
@@ -1035,7 +1036,7 @@ pub(super) fn run(
             {
                 continue;
             }
-            let rejected = promise.state() == v8::PromiseState::Rejected;
+            let rejected = status == v8::PromiseState::Rejected;
             let unsettled = invocation.pending != 0 || state.borrow().budgets.has(id);
             let failed = rejected || unsettled || backgrounds.get(&id) == Some(&2.0);
             invocation.start.active.store(false, Ordering::Release);
@@ -1059,26 +1060,43 @@ pub(super) fn run(
             finished.push(id);
         }
         watch.lock().unwrap().phase(Phase::Cancellation);
-        for id in &finished {
+        // Only Workers dispatch installs a JS lifetime. Native revocation
+        // and abandoned operation cleanup still run for every invocation.
+        if source.workers_lifetimes {
             let cancel = v8::Local::new(turn, &cancel);
-            let id = v8::Number::new(turn, *id as f64);
-            cancel
-                .call(turn, undefined.into(), &[id.into()])
-                .ok_or_else(|| {
-                    v8_failure(turn, &watch, "JavaScript lifetime cancellation failed")
-                })?;
+            for id in &finished {
+                let id = v8::Number::new(turn, *id as f64);
+                cancel
+                    .call(turn, undefined.into(), &[id.into()])
+                    .ok_or_else(|| {
+                        v8_failure(turn, &watch, "JavaScript lifetime cancellation failed")
+                    })?;
+            }
         }
         let abandoned = {
             let mut state = state.borrow_mut();
+            let mut pending = false;
             for id in &finished {
-                state.invocations.remove(id);
+                if let Some(invocation) = state.invocations.remove(id) {
+                    pending |= invocation.pending != 0;
+                }
                 state.budgets.retire(*id);
             }
-            state
-                .operations
-                .extract_if(|_, operation| finished.contains(&operation.invocation))
-                .map(|(_, operation)| operation)
-                .collect::<Vec<_>>()
+            if pending {
+                // All remaining operations belong to either a live invocation
+                // or one just removed. Check the live map once per operation.
+                let State {
+                    invocations,
+                    operations,
+                    ..
+                } = &mut *state;
+                operations
+                    .extract_if(|_, operation| !invocations.contains_key(&operation.invocation))
+                    .map(|(_, operation)| operation)
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            }
         };
         flush_at = writes.flush(&state.borrow().invocations, Instant::now());
         // Dropping a PromiseResolver leaves awaiters suspended forever. Remove
@@ -1093,21 +1111,27 @@ pub(super) fn run(
         }
 
         watch.lock().unwrap().phase(Phase::Retirement);
-        let retired: Vec<_> = state
-            .borrow()
-            .objects
-            .iter()
-            .filter(|(_, life)| !life.load(Ordering::Acquire))
-            .map(|(&id, _)| id)
-            .collect();
-        for id in retired {
-            state.borrow_mut().objects.remove(&id);
-            writes.retire(id);
-            let id = v8::Number::new(turn, id as f64);
-            let retire = v8::Local::new(turn, &retire);
-            retire
-                .call(turn, undefined.into(), &[id.into()])
-                .ok_or_else(|| v8_failure(turn, &watch, "JavaScript object retirement failed"))?;
+        // Activation owners are invalidated through Runtime::revoke.
+        // Ordinary turns need not walk every resident object.
+        if signals.take_revocation() {
+            let retired: Vec<_> = state
+                .borrow()
+                .objects
+                .iter()
+                .filter(|(_, life)| !life.load(Ordering::Acquire))
+                .map(|(&id, _)| id)
+                .collect();
+            for id in retired {
+                state.borrow_mut().objects.remove(&id);
+                writes.retire(id);
+                let id = v8::Number::new(turn, id as f64);
+                let retire = v8::Local::new(turn, &retire);
+                retire
+                    .call(turn, undefined.into(), &[id.into()])
+                    .ok_or_else(|| {
+                        v8_failure(turn, &watch, "JavaScript object retirement failed")
+                    })?;
+            }
         }
         watch.lock().unwrap().clear();
     }

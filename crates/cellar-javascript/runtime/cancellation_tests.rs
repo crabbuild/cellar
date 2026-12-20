@@ -54,7 +54,7 @@ fn start(runtime: &Runtime, path: &str, active: Life) -> Result<(u64, channel::R
         budget_source: None,
         id,
         _bytes: runtime.reserve(payload.len())?,
-        payload,
+        payload: crate::runtime::Frame::fixture(payload),
         body: None,
         active,
         owner: Arc::new(AtomicBool::new(true)),
