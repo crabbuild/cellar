@@ -4,7 +4,7 @@
 
 Catch the HTTP requests that leave a container, and answer them with your own handler.
 
-[Use it from a cell](https://github.com/crabbuild/cellar/blob/v0.2.4/crates/cellar-container/streams.md#intercept-outbound-http) · [Container design](https://github.com/crabbuild/cellar/blob/v0.2.4/docs/design/containers.md) · [Network checks](https://github.com/crabbuild/cellar/blob/v0.2.4/tools/sandbox/egress/README.md)
+[Use it from a cell](https://github.com/crabbuild/cellar/blob/v0.2.6/crates/cellar-container/streams.md#intercept-outbound-http) · [Container design](https://github.com/crabbuild/cellar/blob/v0.2.6/docs/design/containers.md) · [Network checks](https://github.com/crabbuild/cellar/blob/v0.2.6/tools/sandbox/egress/README.md)
 
 ```mermaid
 flowchart LR
@@ -17,9 +17,9 @@ flowchart LR
 ```
 
 This crate holds the parts: the routing rules, the private transport and the helper
-program. Cellar's [local container engine](https://github.com/crabbuild/cellar/blob/v0.2.4/crates/cellar-container/docker.md) joins them
+program. Cellar's [local container engine](https://github.com/crabbuild/cellar/blob/v0.2.6/crates/cellar-container/docker.md) joins them
 together. To intercept requests in a Cellar application, follow the
-[interception guide](https://github.com/crabbuild/cellar/blob/v0.2.4/crates/cellar-container/streams.md#intercept-outbound-http), and use
+[interception guide](https://github.com/crabbuild/cellar/blob/v0.2.6/crates/cellar-container/streams.md#intercept-outbound-http), and use
 this page to build the helper.
 
 > This crate is experimental. Cellar does not publish a helper image.
@@ -62,11 +62,11 @@ place. `commit` refuses a candidate that another commit overtook.
 | Module | Provides |
 | --- | --- |
 | Crate root | `Rules`, `HttpTarget`, `Host` and `Destination` |
-| [`control`](https://github.com/crabbuild/cellar/blob/v0.2.4/crates/cellar-egress/control.rs) | Install rules in a running helper, and wait until it applied them |
-| [`transport`](https://github.com/crabbuild/cellar/blob/v0.2.4/crates/cellar-egress/transport.rs) | Many streams over one private connection |
-| [`docker_io`](https://github.com/crabbuild/cellar/blob/v0.2.4/crates/cellar-egress/docker_io.rs) | That connection over Docker's attach stream |
-| [`dns`](https://github.com/crabbuild/cellar/blob/v0.2.4/crates/cellar-egress/dns.rs), [`firewall`](https://github.com/crabbuild/cellar/blob/v0.2.4/crates/cellar-egress/firewall.rs) | Name answers and `nftables` rules for the container's network |
-| [`wire`](https://github.com/crabbuild/cellar/blob/v0.2.4/crates/cellar-egress/wire.rs) | The messages between the engine and the helper |
+| [`control`](https://github.com/crabbuild/cellar/blob/v0.2.6/crates/cellar-egress/control.rs) | Install rules in a running helper, and wait until it applied them |
+| [`transport`](https://github.com/crabbuild/cellar/blob/v0.2.6/crates/cellar-egress/transport.rs) | Many streams over one private connection |
+| [`docker_io`](https://github.com/crabbuild/cellar/blob/v0.2.6/crates/cellar-egress/docker_io.rs) | That connection over Docker's attach stream |
+| [`dns`](https://github.com/crabbuild/cellar/blob/v0.2.6/crates/cellar-egress/dns.rs), [`firewall`](https://github.com/crabbuild/cellar/blob/v0.2.6/crates/cellar-egress/firewall.rs) | Name answers and `nftables` rules for the container's network |
+| [`wire`](https://github.com/crabbuild/cellar/blob/v0.2.6/crates/cellar-egress/wire.rs) | The messages between the engine and the helper |
 | `helper`, `linux` | The helper itself. Needs Linux and the `helper` feature. |
 
 ## Build the helper image
@@ -85,7 +85,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends nftables
 COPY --from=build /src/target/release/cellar-egress /opt/cellar-egress/bin/cellar-egress
 ```
 
-Build it, and print the ID that your [host configuration](https://github.com/crabbuild/cellar/blob/v0.2.4/crates/cellar-container/streams.md#turn-it-on)
+Build it, and print the ID that your [host configuration](https://github.com/crabbuild/cellar/blob/v0.2.6/crates/cellar-container/streams.md#turn-it-on)
 needs:
 
 ```sh
@@ -125,5 +125,5 @@ cargo nextest run -p cellar-egress --locked --lib
 cargo test -p cellar-egress --locked --doc
 ```
 
-The [network checks](https://github.com/crabbuild/cellar/blob/v0.2.4/tools/sandbox/egress/README.md) run the real helper, firewall
+The [network checks](https://github.com/crabbuild/cellar/blob/v0.2.6/tools/sandbox/egress/README.md) run the real helper, firewall
 and engine on Linux.
