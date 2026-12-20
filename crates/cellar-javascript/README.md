@@ -654,6 +654,25 @@ Defaults come from [Options](runtime/mod.rs) and [NodeOptions](runtime/node/mod.
 | `turn_timeout` | 100 ms | Entire V8 pump pass, including its calls and microtasks. |
 | `heartbeat_timeout` | 2 seconds | Node event-loop responsiveness; configured on `NodeOptions`. |
 
+Embedded V8 parks between turns. Queued starts, asynchronous replies, revocation
+and shutdown wake the engine. Each pass services replies before new starts.
+Cancellation that queues promise continuations schedules a follow-up checkpoint.
+A synchronous SDK call waits independently for its own reply, disconnection,
+revocation, shutdown or deadline. The watchdog tracks the active startup or turn
+deadline, and idle time between turns consumes no execution budget.
+
+Embedded V8 groups successful cell completions after asynchronous
+`storage.apply` or SQL that reports changed rows. A single completion passes
+through immediately unless another storage mutation on the same activation
+is outstanding or a recent group on that activation suggests more calls
+are in flight. Only a group of two or more refreshes that hint, which expires
+after 32 ms and is discarded when the activation retires. Overlapping writes
+can join across turns until the group reaches 16 completions or two milliseconds
+have elapsed from the first. The engine continues processing work during that
+window. Reads and failed completions bypass grouping. Each invocation keeps
+its own response and byte reservation and still passes through the native
+durability gate.
+
 The V8 turn budget is not a per-request wall-clock deadline. Node uses the
 heartbeat instead; slow asynchronous I/O can continue while its event loop
 remains responsive. A runaway V8 turn terminates the isolate, while a blocked

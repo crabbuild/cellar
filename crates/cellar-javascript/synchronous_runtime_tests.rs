@@ -170,8 +170,7 @@ fn synchronous_cancellation_releases_waiter_and_keeps_runtime_usable() -> Result
                 let active = Arc::new(AtomicBool::new(true));
                 let (_, mut receive) = start(runtime, active.clone());
                 let cancelled = event(&mut receive);
-                active.store(false, Ordering::Release);
-                drop(cancelled);
+                runtime.revoke(&active);
                 let until = Instant::now() + Duration::from_secs(5);
                 while !receive.is_closed() {
                     assert!(
@@ -180,6 +179,8 @@ fn synchronous_cancellation_releases_waiter_and_keeps_runtime_usable() -> Result
                     );
                     std::thread::sleep(Duration::from_millis(1));
                 }
+                // Revocation must wake V8 even with the reply sender still live.
+                drop(cancelled);
                 assert!(receive.try_recv().is_err());
                 let (invocation, mut receive) = start(runtime, Arc::new(AtomicBool::new(true)));
                 let Event::Operation {
@@ -207,6 +208,40 @@ fn synchronous_cancellation_releases_waiter_and_keeps_runtime_usable() -> Result
         )?;
     }
     Ok(())
+}
+
+#[cfg(feature = "embed")]
+#[test]
+fn synchronous_disconnect_preserves_a_queued_async_reply() -> Result<()> {
+    run(
+        Backend::Embedded,
+        Options {
+            turn_timeout: Duration::from_secs(2),
+            ..Default::default()
+        },
+        "if (globalThis.started) return ctx._sync('storage.read', {key:'value'}); globalThis.started = true; return ctx.variable('key');",
+        |app| {
+            let runtime = &app.runtime;
+            let (first, mut pending) = start(runtime, Arc::new(AtomicBool::new(true)));
+            let Event::Operation { id, synchronous: None, .. } = event(&mut pending) else {
+                anyhow::bail!("expected an asynchronous SDK call")
+            };
+            let (_, mut blocked) = start(runtime, Arc::new(AtomicBool::new(true)));
+            let Event::Operation { synchronous: Some(sender), .. } = event(&mut blocked) else {
+                anyhow::bail!("expected a synchronous SDK call")
+            };
+            // The reply phase has already passed. Disconnecting the private
+            // slot must leave the queued reply's wake for the next turn.
+            runtime.reply(first, id, json!({"ok":true,"value":42}).to_string())?;
+            drop(sender);
+            let Event::Complete { payload, failed, .. } = event(&mut pending) else {
+                anyhow::bail!("queued reply did not complete")
+            };
+            ensure!(!failed && payload == "42");
+            ensure!(blocked.is_closed() && blocked.try_recv().is_err());
+            Ok(())
+        },
+    )
 }
 
 #[test]
@@ -269,7 +304,7 @@ fn activation_facades_cannot_rebind_after_same_epoch_instance_reset() -> Result<
                 };
                 assert!(!failed);
                 assert_eq!(serde_json::from_str::<Value>(&payload)?["first"], true);
-                first_owner.store(false, Ordering::Release);
+                runtime.revoke(&first_owner);
                 // A native reset can replace an instance on the same resident DB
                 // and ownership epoch. Scope/epoch equality cannot authorize reuse.
                 let (invocation, mut receive) = start_scope(
