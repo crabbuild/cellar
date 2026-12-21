@@ -38,6 +38,8 @@ python3 tools/native_test_shards.py quick
   `integration` to run one half.
 - The commands that cover the workspace need Python 3.14. Set `PYO3_PYTHON` to its path.
 - A change to `packages/console` also builds, lints and tests the console.
+- A change to durability, LTX or the Raft code also runs the Raft suite, which takes one
+  to two hours. Wait for it before you merge.
 
 **This is not the whole suite.** Run the tests that your change affects, and list them in
 the pull request. The rest runs later:
@@ -47,8 +49,8 @@ the pull request. The rest runs later:
 | Every night, on `main` | Every native test, doctests, the Axum feature modes, the Rust examples, the Python adapter, and the tests of the tools |
 | On request, for a release | Free-threaded Python, the reviewed release records, and release builds on three platforms |
 
-The nightly run tries a failed test a second time, and lists it if it then passes. Treat
-such a test as a bug.
+The nightly run and the Raft suite try a failed test a second time, and list it if it
+then passes. Treat such a test as a bug.
 
 ## Find the tests for your change
 

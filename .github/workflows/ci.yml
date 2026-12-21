@@ -23,7 +23,7 @@ env:
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
 
-# Only the console suite needs another job, so the rest wait for a runner once.
+# Only the console and Raft suites need another job, so the rest wait for a runner once.
 # Only runs on main save their dependency builds, which every PR can restore;
 # PR caches would crowd main's out of the repository's 10 GB.
 jobs:
@@ -34,25 +34,38 @@ jobs:
     timeout-minutes: 15
     outputs:
       console: ${{ steps.changes.outputs.console }}
+      raft: ${{ steps.changes.outputs.raft }}
     steps:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 2
           persist-credentials: false
-      - name: Check for console changes
+      - name: Check for console and durability changes
         id: changes
         env:
           EVENT: ${{ github.event_name }}
         run: |
           set -euo pipefail
           console=true
+          # The nightly campaign runs every Raft shard itself.
+          raft='[]'
           if [[ "$EVENT" == pull_request ]]; then
             changes=$(git diff --name-only HEAD^1 HEAD -- packages/console .github/workflows/console.yml)
             if [[ -z "$changes" ]]; then
               console=false
             fi
+            changes=$(git diff --name-only HEAD^1 HEAD -- \
+              crates/cellar/durability crates/cellar/application/consensus \
+              crates/cellar/fleet/management/raft crates/cellar-ltx vendor \
+              'crates/cellar-logic/cell_group*' 'crates/cellar-logic/consensus*' 'crates/cellar-logic/raft_*' \
+              'crates/cellar/tests/native_cell_group*' 'crates/cellar/tests/native_raft*' \
+              'crates/cellar/tests/support/cell_group*' 'crates/cellar/tests/support/raft_*' ':!*.md')
+            if [[ -n "$changes" ]]; then
+              raft=$(python3 tools/native_test_shards.py raft)
+            fi
           fi
           echo "console=$console" >> "$GITHUB_OUTPUT"
+          echo "raft=$raft" >> "$GITHUB_OUTPUT"
       - name: Install the pinned Rust toolchain
         run: |
           rust=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
@@ -136,6 +149,56 @@ jobs:
           cache-on-failure: true
       - name: Run every campaign target that SLOW does not list
         run: python3 tools/native_test_shards.py quick ${{ matrix.kind }}
+
+  raft:
+    needs: repository
+    # GitHub cannot expand an empty matrix, so skip the job instead.
+    if: needs.repository.outputs.raft != '[]'
+    name: Raft suite (shard ${{ matrix.shard }})
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.repository.outputs.raft) }}
+    env:
+      # The nightly campaign's build, which the fixtures' deadlines assume.
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      CARGO_PROFILE_TEST_OPT_LEVEL: "1"
+      CARGO_PROFILE_TEST_DEBUG_ASSERTIONS: "true"
+      CARGO_PROFILE_TEST_OVERFLOW_CHECKS: "true"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+      - name: Install the pinned Rust toolchain
+        run: |
+          rust=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$rust" --profile minimal --component rustfmt
+      - name: Run the live Raft and cell-group targets
+        env:
+          TMPDIR: ${{ runner.temp }}/native-failure-fixtures
+          NATIVE_SHARD: ${{ matrix.shard }}
+        run: |
+          mkdir -p "$TMPDIR"
+          python3 tools/native_test_shards.py run "$NATIVE_SHARD" --rerun-failed \
+            --durations "$RUNNER_TEMP/native-test-durations.json"
+      - name: Preserve native failure observations
+        uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: raft-failure-observations-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+          # Structured observations only, never fixture databases or binaries.
+          path: |
+            ${{ runner.temp }}/native-failure-fixtures/**/failure.json
+            ${{ runner.temp }}/native-failure-fixtures/**/*-failure.json
+            ${{ runner.temp }}/native-failure-fixtures/**/*-failure-observations.json
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 7
 
   console:
     needs: repository
