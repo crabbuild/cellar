@@ -64,6 +64,11 @@ class Plan(unittest.TestCase):
             with self.subTest(slow), self.assertRaisesRegex(shards.ShardError, f"no campaign target: {slow}"):
                 shards.quick(METADATA, slow)
 
+    def test_raft_names_every_shard_that_holds_a_live_raft_target(self):
+        self.assertEqual(shards.raft(("--lib --test=raft_command", "--test=native_raft_host --test=web",
+                                      "--test=native_node", "--test=native_cell_groups_host")), [2, 4])
+        self.assertTrue(shards.raft(shards.SHARDS))
+
     def test_shares_cover_each_listed_test_once(self):
         names = ["e", "a", "d", "b", "c"]
         self.assertEqual(shards.shares(names, 3), [["a", "d"], ["b", "e"], ["c"]])

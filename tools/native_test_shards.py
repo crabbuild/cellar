@@ -11,7 +11,7 @@ unless every campaign target runs in exactly one shard. A SPLIT target needs
 longer than one job may run; each shard runs a round-robin share of its listed
 tests by exact name. Every test still runs once, serially, with its own
 deadlines unchanged. `quick` runs every campaign target outside SLOW for pull
-requests.
+requests. `raft` names the shards that durability pull requests also run.
 """
 
 import argparse
@@ -41,6 +41,9 @@ PERF = ["cargo", "test", "-p", "cellar-main"]
 PERF_TARGETS = ["--bin=cellar-perf-cells", "--bin=cellar-perf-load"]
 PERF_SHARD = 5
 SPLIT = ("native_cell_groups_primitives",)
+# Live Raft and cell-group fixtures. Pull requests run the slow ones only for
+# durability changes.
+RAFT = re.compile(r"--test=native_(?:cell_group|raft)")
 # Targets that take over ten seconds on a hosted runner, or whose live fixtures
 # have failed there intermittently. Pull requests run every other campaign
 # target, so a new test target runs on them until it is listed here.
@@ -219,6 +222,12 @@ def quick(metadata, slow, kind=None):
     named = sorted({f"--{target}={name}" for _, target, name in tested - skipped if target != "lib"})
     return [selector for selector in ("--lib", *named)
             if kind is None or selector.startswith("--test=") == (kind == "integration")]
+
+
+def raft(shards):
+    """The numbers of the shards that hold a live Raft or cell-group target."""
+    return [number for number, shard in enumerate(shards, 1)
+            if any(RAFT.match(selector) for selector in shard.split())]
 
 
 def describe(targets):
@@ -455,6 +464,7 @@ def main():
     commands.add_parser("check", help="verify the assignment and print the shard numbers as JSON")
     fast = commands.add_parser("quick", help="build and test every target outside SLOW, as pull requests do")
     fast.add_argument("kind", nargs="?", choices=("unit", "integration"), help="run only this half of them")
+    commands.add_parser("raft", help="print the numbers of the shards that hold the Raft suite as JSON")
     runner = commands.add_parser("run", help="build and test one shard")
     runner.add_argument("shard", type=int)
     runner.add_argument("--durations", required=True, help="write per-binary and per-test seconds here")
@@ -474,6 +484,9 @@ def main():
             return 0
         if arguments.command == "quick":
             return int(run_quick(metadata(), arguments.kind))
+        if arguments.command == "raft":
+            print(json.dumps(raft(SHARDS)))
+            return 0
         return int(run(arguments.shard, metadata(), arguments.durations, arguments.rerun_failed))
     except ShardError as error:
         print(f"native test shards: {error}", file=sys.stderr)
