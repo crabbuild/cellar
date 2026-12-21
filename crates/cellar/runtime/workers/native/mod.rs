@@ -412,6 +412,9 @@ impl NativeWorker {
         } else {
             self.retire_facet_descendants(scope);
             self.close_native_cell(scope);
+            // Only adoption publishes a snapshot. Sampling after release
+            // would report a missing wake source for every closed connection.
+            return Ok(cellar_logic::wake::AlarmSnapshot::without_wake(None));
         }
         Ok(observe_alarm(scope, storage::get_alarm(scope)))
     }
