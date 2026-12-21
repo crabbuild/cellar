@@ -1022,6 +1022,20 @@ impl BucketOwnership {
         Ok((view, peers))
     }
 
+    /// Observe the last published fleet sample without participating in refresh.
+    ///
+    /// Costs one GET, including during a refresh. The sample can be stale or
+    /// absent. Use it for diagnostics only, never to grant placement or ownership.
+    pub async fn published_capacity_sample(
+        &self,
+    ) -> anyhow::Result<Option<(u64, Vec<CapacityPeer>)>> {
+        let Some(sample) = published_sample(&self.bucket).await? else {
+            return Ok(None);
+        };
+        let (at, peers, _) = sample.taken()?;
+        Ok(Some((at, peers)))
+    }
+
     /// Read the periodic fleet sample shared by balancing and format checks.
     /// One conditional claim admits a refresher; other nodes read its result.
     /// This bounds periodic lease GETs to one fleet scan instead of one scan
@@ -1806,6 +1820,17 @@ pub(crate) async fn load_node_lease(
         }))
 }
 
+async fn published_sample(bucket: &Bucket) -> anyhow::Result<Option<CapacitySample>> {
+    Ok(
+        match load_json::<CapacitySampleWire>(bucket, CAPACITY_SAMPLE_KEY).await? {
+            Some((CapacitySampleWire::Ready(sample), _)) => Some(sample),
+            // A refresh temporarily displaces the last published sample.
+            Some((CapacitySampleWire::Refreshing { previous, .. }, _)) => previous,
+            None => None,
+        },
+    )
+}
+
 /// The running containers of `class` on every fleet node except
 /// `exclude_node`, summed from the shared capacity sample. The caller adds
 /// its own live count, which the sample may not carry yet, so a node always
@@ -1816,17 +1841,8 @@ pub(crate) async fn load_node_lease(
 /// the container design accepts. A missing or unreadable sample counts no
 /// peers.
 pub async fn fleet_class_instances(bucket: &Bucket, class: &str, exclude_node: &str) -> u64 {
-    let sample = match load_json::<CapacitySampleWire>(bucket, CAPACITY_SAMPLE_KEY).await {
-        Ok(Some((CapacitySampleWire::Ready(sample), _))) => sample,
-        // A reader inside a refresh window counts the displaced sample.
-        Ok(Some((
-            CapacitySampleWire::Refreshing {
-                previous: Some(previous),
-                ..
-            },
-            _,
-        ))) => previous,
-        _ => return 0,
+    let Ok(Some(sample)) = published_sample(bucket).await else {
+        return 0;
     };
     sample
         .leases
