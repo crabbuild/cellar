@@ -10,6 +10,7 @@ use crate::engine_api::HttpResponse;
 use crate::node_lifecycle::FenceReport;
 use crate::ownership_store::{now_ms, BucketOwnership, LeaseCasError};
 use crate::peer_auth::{self, PeerAuth};
+use crate::runtime::sandbox_execution::NativePlacement;
 use crate::runtime::RuntimeManager;
 use crate::ws_registry::WsBatch;
 use anyhow::Context as _;
@@ -485,6 +486,14 @@ pub enum Message {
         /// Work that can finish on a quiescing resident. Ordinary requests
         /// carry none and wait for the successor route.
         resident_work: Option<ResidentWork>,
+        reply: oneshot::Sender<Result<Routed, RequestError>>,
+    },
+    /// An authenticated native observation, command or retirement needs
+    /// an Engine but cannot consume a creation slot.
+    NativeSandboxService {
+        request: u64,
+        cell: String,
+        capacity_handoff: bool,
         reply: oneshot::Sender<Result<Routed, RequestError>>,
     },
     /// A caller disappeared before routing finished. The request identity is
@@ -1349,13 +1358,13 @@ pub struct AppHandle {
 
 impl AppHandle {
     pub async fn request(&self, cell: String) -> Result<Routed, RequestError> {
-        self.request_with_mode(cell, false, None, false).await
+        self.request_with_mode(cell, false, None, None).await
     }
 
     /// Route the output gate for an effect raised inside one of `cell`'s
     /// handlers. See `ResidentWork::OutputGate`.
     pub async fn gate_request(&self, cell: String) -> Result<Routed, RequestError> {
-        self.request_with_mode(cell, false, Some(ResidentWork::OutputGate), false)
+        self.request_with_mode(cell, false, Some(ResidentWork::OutputGate), None)
             .await
     }
 
@@ -1367,7 +1376,7 @@ impl AppHandle {
         &self,
         cell: String,
     ) -> RequestPathReceiptForTest {
-        let (request, outcome) = self.request_path(cell, false, None, false).await;
+        let (request, outcome) = self.request_path(cell, false, None, None).await;
         match outcome {
             RequestPathOutcome::SubmissionFailure => {
                 RequestPathReceiptForTest::SubmissionFailure { request }
@@ -1382,17 +1391,24 @@ impl AppHandle {
         }
     }
 
-    pub(crate) async fn native_sandbox_request(
+    pub(crate) async fn rpc_request(
         &self,
         cell: String,
         capacity_handoff: bool,
+        authority: Option<&crate::runtime::RpcAuthority>,
     ) -> Result<Routed, RequestError> {
-        self.request_with_mode(cell, capacity_handoff, None, true)
-            .await
+        let placement = authority.and_then(crate::runtime::RpcAuthority::native_placement);
+        self.request_with_mode(
+            cell,
+            capacity_handoff && placement.is_some(),
+            None,
+            placement,
+        )
+        .await
     }
 
     pub async fn capacity_request(&self, cell: String) -> Result<Routed, RequestError> {
-        self.request_with_mode(cell, true, None, false).await
+        self.request_with_mode(cell, true, None, None).await
     }
 
     pub async fn websocket_request(
@@ -1400,7 +1416,7 @@ impl AppHandle {
         cell: String,
         websocket: u64,
     ) -> Result<Routed, RequestError> {
-        self.request_with_mode(cell, false, Some(ResidentWork::WebSocket(websocket)), false)
+        self.request_with_mode(cell, false, Some(ResidentWork::WebSocket(websocket)), None)
             .await
     }
 
@@ -1409,7 +1425,7 @@ impl AppHandle {
         cell: String,
         capacity_handoff: bool,
         resident_work: Option<ResidentWork>,
-        native_container: bool,
+        native_container: Option<NativePlacement>,
     ) -> Result<Routed, RequestError> {
         if resident_work.is_none() {
             if let Some(runtime) = &self.runtime {
@@ -1444,23 +1460,29 @@ impl AppHandle {
         cell: String,
         capacity_handoff: bool,
         resident_work: Option<ResidentWork>,
-        native_container: bool,
+        native_container: Option<NativePlacement>,
     ) -> (u64, RequestPathOutcome) {
         let request = crate::asyncrt::next_core_request();
         let (reply, receive) = oneshot::channel();
-        if self
-            .tx
-            .send(Message::Request {
+        let message = if native_container == Some(NativePlacement::Service) {
+            Message::NativeSandboxService {
                 request,
                 cell,
                 capacity_handoff,
-                native_container,
+                reply,
+            }
+        } else {
+            Message::Request {
+                request,
+                cell,
+                capacity_handoff,
+                native_container: native_container == Some(NativePlacement::Start),
                 handoff_accept: None,
                 resident_work,
                 reply,
-            })
-            .is_err()
-        {
+            }
+        };
+        if self.tx.send(message).is_err() {
             return (request, RequestPathOutcome::SubmissionFailure);
         }
         let mut cancel = RouteCancelGuard::new(self.tx.clone(), request);
@@ -2954,14 +2976,54 @@ impl Actor {
         }
     }
 
+    fn route_request(
+        &mut self,
+        request: u64,
+        cell: String,
+        reply: oneshot::Sender<Result<Routed, RequestError>>,
+        event: Event,
+        out: &mut StepOutput,
+    ) {
+        self.pending.insert(request, reply);
+        self.begin_route_if_cold(&cell);
+        self.request_cells.insert(request, cell.clone());
+        self.drive(event, out);
+        self.observe_capacity_wait(&cell);
+    }
+
     fn handle_message(&mut self, message: Message, out: &mut StepOutput) {
         match message {
             Message::BeginPreserve => {
                 self.preserving = true;
                 self.drive(Event::BeginPreserve, out);
             }
-            Message::Request { reply, .. } if self.preserving => {
+            Message::Request { reply, .. } | Message::NativeSandboxService { reply, .. }
+                if self.preserving =>
+            {
                 let _ = reply.send(Err(RequestError::NodeFenced));
+            }
+            Message::NativeSandboxService {
+                request,
+                cell,
+                capacity_handoff,
+                reply,
+            } => {
+                // Embedded hosts default to a Docker socket even on API-only
+                // nodes. A deployed class must also have a local container
+                // spec. Removed classes use the child's retained spec.
+                let has_engine = cell.split_once(':').is_some_and(|(class, _)| {
+                    crate::container::spec(class).is_some()
+                        || matches!(&self.host, Some(CellHost::Engine(runtime))
+                            if runtime.generation().cell_config(class).is_none())
+                });
+                let event = Event::NativeSandboxServiceAt {
+                    request,
+                    cell: cell.clone(),
+                    capacity_handoff,
+                    has_engine,
+                    now_mono_ms: crate::asyncrt::mono_ms(),
+                };
+                self.route_request(request, cell, reply, event, out);
             }
             Message::Request {
                 request,
@@ -2972,67 +3034,61 @@ impl Actor {
                 resident_work,
                 reply,
             } => {
-                self.pending.insert(request, reply);
                 let ownership_handoff = handoff_accept.is_some();
                 if let Some(waiter) = handoff_accept {
                     self.handoff_accepts.insert(request, (cell.clone(), waiter));
                 }
-                self.begin_route_if_cold(&cell);
-                self.request_cells.insert(request, cell.clone());
-                self.drive(
-                    if let Some(ResidentWork::WebSocket(websocket)) = resident_work {
-                        Event::WebSocketRequestAt {
-                            request,
-                            cell: cell.clone(),
-                            websocket,
-                            now_ms: now_ms(),
-                            now_mono_ms: crate::asyncrt::mono_ms(),
-                        }
-                    } else if resident_work == Some(ResidentWork::OutputGate) {
-                        Event::GateRequestAt {
-                            request,
-                            cell: cell.clone(),
-                            now_mono_ms: crate::asyncrt::mono_ms(),
-                        }
-                    } else if ownership_handoff {
-                        Event::HandoffRequestAt {
-                            request,
-                            cell: cell.clone(),
-                            now_ms: now_ms(),
-                            now_mono_ms: crate::asyncrt::mono_ms(),
-                        }
-                    } else if native_container {
-                        let available = cell
-                            .split_once(':')
-                            .and_then(|(class, _)| {
-                                crate::container::available_instances_by_class()
-                                    .get(class)
-                                    .copied()
-                            })
-                            .unwrap_or(0);
-                        Event::NativeSandboxRequestAt {
-                            request,
-                            cell: cell.clone(),
-                            capacity_handoff,
-                            available,
-                            now_mono_ms: crate::asyncrt::mono_ms(),
-                        }
-                    } else if capacity_handoff {
-                        Event::CapacityRequestAt {
-                            request,
-                            cell: cell.clone(),
-                            now_mono_ms: crate::asyncrt::mono_ms(),
-                        }
-                    } else {
-                        Event::RequestAt {
-                            request,
-                            cell: cell.clone(),
-                            now_mono_ms: crate::asyncrt::mono_ms(),
-                        }
-                    },
-                    out,
-                );
-                self.observe_capacity_wait(&cell);
+                let event = if let Some(ResidentWork::WebSocket(websocket)) = resident_work {
+                    Event::WebSocketRequestAt {
+                        request,
+                        cell: cell.clone(),
+                        websocket,
+                        now_ms: now_ms(),
+                        now_mono_ms: crate::asyncrt::mono_ms(),
+                    }
+                } else if resident_work == Some(ResidentWork::OutputGate) {
+                    Event::GateRequestAt {
+                        request,
+                        cell: cell.clone(),
+                        now_mono_ms: crate::asyncrt::mono_ms(),
+                    }
+                } else if ownership_handoff {
+                    Event::HandoffRequestAt {
+                        request,
+                        cell: cell.clone(),
+                        now_ms: now_ms(),
+                        now_mono_ms: crate::asyncrt::mono_ms(),
+                    }
+                } else if native_container {
+                    let available = cell
+                        .split_once(':')
+                        .and_then(|(class, _)| {
+                            crate::container::available_instances_by_class()
+                                .get(class)
+                                .copied()
+                        })
+                        .unwrap_or(0);
+                    Event::NativeSandboxRequestAt {
+                        request,
+                        cell: cell.clone(),
+                        capacity_handoff,
+                        available,
+                        now_mono_ms: crate::asyncrt::mono_ms(),
+                    }
+                } else if capacity_handoff {
+                    Event::CapacityRequestAt {
+                        request,
+                        cell: cell.clone(),
+                        now_mono_ms: crate::asyncrt::mono_ms(),
+                    }
+                } else {
+                    Event::RequestAt {
+                        request,
+                        cell: cell.clone(),
+                        now_mono_ms: crate::asyncrt::mono_ms(),
+                    }
+                };
+                self.route_request(request, cell, reply, event, out);
             }
             Message::CancelRoute { request } => {
                 self.pending.remove(&request);

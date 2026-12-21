@@ -270,6 +270,13 @@ impl SourceAuthority {
 }
 
 impl RpcAuthority {
+    pub(crate) fn native_placement(&self) -> Option<super::sandbox_execution::NativePlacement> {
+        match self {
+            Self::Sandbox(authority) => authority.native_placement(),
+            _ => None,
+        }
+    }
+
     pub(crate) fn requires_native_capacity(&self) -> bool {
         matches!(self,Self::Sandbox(authority) if authority.requires_native_capacity())
     }

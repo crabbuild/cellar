@@ -18,6 +18,8 @@ use std::{
 mod native;
 #[path = "support/native_engine.rs"]
 mod peer;
+#[path = "../../cellar/tests/support/store_outage.rs"]
+mod store_outage;
 
 struct App {
     executor: Arc<ChildExecutor>,
@@ -214,6 +216,10 @@ impl Cell for Root {
                             == SandboxAllocationState::Deleting
                     );
                     json!(true)
+                }
+                "inspect-refused" => {
+                    let reserved = catalog.get(&context, "third")?.unwrap();
+                    catalog.inspect_child(&context, &reserved).await?
                 }
                 "capacity" => {
                     let error = catalog
@@ -461,6 +467,15 @@ fn uncertain_create_is_not_replayed_and_parent_cleanup_survives_restart() -> Res
 
 #[test]
 fn named_children_spill_to_a_peer_with_container_capacity_and_cleanup_when_full() -> Result<()> {
+    exercise_placement(false)
+}
+
+#[test]
+fn engine_less_ingress_waits_for_a_fenced_runner_before_cleanup() -> Result<()> {
+    exercise_placement(true)
+}
+
+fn exercise_placement(separate_ingress: bool) -> Result<()> {
     let core = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -478,79 +493,197 @@ fn named_children_spill_to_a_peer_with_container_capacity_and_cleanup_when_full(
             executor: Arc::new(ChildExecutor::new(Arc::new(Native), "c".repeat(64))?),
             factories: Arc::new(AtomicUsize::new(0)),
         });
-        let mut nodes = Vec::new();
-        for (name, engine) in [("child-left", &left_peer), ("child-right", &right_peer)] {
-            nodes.push(
-                native::start_named(
-                    &directory.path().join(name),
-                    app.clone(),
-                    name,
-                    |config, services, graph| {
+        let start = async |name: &str, engine: &peer::Peer, bucket: &cellar::bucket::Bucket| {
+            native::start_named(
+                &directory.path().join(name),
+                app.clone(),
+                name,
+                |config, services, graph| {
+                    if name == "controller" {
+                        // Bind the same class without a local container spec.
+                        config.runtime.handler_budget = Duration::from_secs(10);
+                    } else {
                         engine.configure(config, services, graph);
-                        config.actor.lease_ttl_ms = 5000;
-                        config.startup.recovery_retry_backoff = Duration::from_secs(5);
-                        config.actor.core.operation_deadline_ms = Some(15_000);
-                        config.maintenance.fleet_sample_period = Duration::from_millis(50);
-                        config.maintenance.wake_period = Duration::from_millis(100);
-                        config.startup.bootstrap_timeout = Duration::from_secs(20);
-                        services.core_executor = core.handle().clone();
                         services.containers.as_mut().unwrap().capacity = Some(
-                            cellar::container::CapacityLimits::new(1, 16 * 1024 * 1024 * 1024)
-                                .unwrap(),
-                        );
-                        services.fleet = Some(NodeFleet {
-                            replica_storage: ReplicaStorage::new(
-                                bucket.store.clone(),
-                                ReplicaStorageOptions {
-                                    prefix: bucket.prefix.clone(),
-                                    ..Default::default()
-                                },
+                            cellar::container::CapacityLimits::new(
+                                if separate_ingress { 2 } else { 1 },
+                                16 * 1024 * 1024 * 1024,
                             )
                             .unwrap(),
-                            lease_bucket: bucket.clone(),
-                            bucket: bucket.clone(),
-                            replication: ReplicationOptions {
-                                flush_interval: Duration::ZERO,
-                                compaction: None,
+                        );
+                    }
+                    config.actor.lease_ttl_ms = 5000;
+                    config.startup.recovery_retry_backoff = Duration::from_secs(5);
+                    config.actor.core.operation_deadline_ms = Some(15_000);
+                    config.maintenance.fleet_sample_period = Duration::from_millis(50);
+                    config.maintenance.wake_period = Duration::from_millis(100);
+                    config.startup.bootstrap_timeout = Duration::from_secs(20);
+                    services.core_executor = core.handle().clone();
+                    services.fleet = Some(NodeFleet {
+                        replica_storage: ReplicaStorage::new(
+                            bucket.store.clone(),
+                            ReplicaStorageOptions {
+                                prefix: bucket.prefix.clone(),
                                 ..Default::default()
                             },
-                            log_transport: Arc::new(SignedPeerTransport::from_clients(
-                                services.peer_http.clone(),
-                                services.peer_http.clone(),
-                                services.peer_auth.clone(),
-                            )),
-                            log: LogOptions {
-                                record_publish_timeout: Duration::from_secs(3),
-                                ..Default::default()
-                            },
-                            fleet_durability: true,
-                        });
-                        graph.primary.options.do_classes = vec!["Parent".into(), "Sandbox".into()];
-                        graph.primary.options.bindings = vec![
-                            ("PARENTS".into(), "Parent".into()),
-                            ("SANDBOXES".into(), "Sandbox".into()),
-                        ];
-                    },
-                )
-                .await?,
-            );
+                        )
+                        .unwrap(),
+                        lease_bucket: bucket.clone(),
+                        bucket: bucket.clone(),
+                        replication: ReplicationOptions {
+                            flush_interval: Duration::ZERO,
+                            compaction: None,
+                            ..Default::default()
+                        },
+                        log_transport: Arc::new(SignedPeerTransport::from_clients(
+                            services.peer_http.clone(),
+                            services.peer_http.clone(),
+                            services.peer_auth.clone(),
+                        )),
+                        log: LogOptions {
+                            record_publish_timeout: Duration::from_secs(3),
+                            ..Default::default()
+                        },
+                        fleet_durability: true,
+                    });
+                    graph.primary.options.do_classes = vec!["Parent".into(), "Sandbox".into()];
+                    graph.primary.options.bindings = vec![
+                        ("PARENTS".into(), "Parent".into()),
+                        ("SANDBOXES".into(), "Sandbox".into()),
+                    ];
+                },
+            )
+            .await
+        };
+        let mut nodes = Vec::new();
+        let (isolated, fault) = store_outage::Outage::wrap(&bucket)?;
+        if separate_ingress {
+            nodes.push(start("controller", &left_peer, &bucket).await?);
+            nodes.push(start("runner", &right_peer, &isolated).await?);
+        } else {
+            nodes.push(start("child-left", &left_peer, &bucket).await?);
+            nodes.push(start("child-right", &right_peer, &bucket).await?);
         }
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(20))
             .build()?;
-        let address = &nodes[0].1;
+        let address = &nodes[0].1.clone();
+        let ownership = cellar::ownership_store::BucketOwnership::new(
+            bucket.clone(),
+            bucket.clone(),
+            "observer".into(),
+            String::new(),
+        );
+        let observer = ExecutionDomain::new(tokio::runtime::Handle::current());
+        let wait_slots = async |available: u64| -> Result<()> {
+            tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    // Observe the leases directly. A shared sample read can claim
+                    // the refresh and contend with the very placement under test.
+                    let (now, peers) = observer
+                        .run(async {
+                            let peers = ownership.read_capacity_peers().await?;
+                            Ok::<_, anyhow::Error>((cellar::ownership_store::now_ms(), peers))
+                        })
+                        .await??;
+                    let advertised = peers
+                        .iter()
+                        .filter(|peer| {
+                            peer.expires_ms > now
+                                && peer.sampled_ms != 0
+                                && !peer.draining
+                                && !peer.pressured
+                                && peer
+                                    .native_container_slots
+                                    .as_ref()
+                                    .and_then(|classes| classes.get("Sandbox"))
+                                    == Some(&available)
+                        })
+                        .count();
+                    if advertised == if separate_ingress { 1 } else { 2 } {
+                        return Ok(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await?
+        };
         let result = async {
-            // Wait for peer membership/capacity publication, not a guessed node
-            // choice. The test below still requires one real create per Engine.
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            wait_slots(if separate_ingress { 2 } else { 1 }).await?;
             ensure!(request(&client, address, "start").await? == true);
-            ensure!(
-                left_peer.engine.app_creates() == 1 && right_peer.engine.app_creates() == 1,
-                "container capacity did not place across both hosts"
-            );
+            // This fleet flushes immediately without compaction. A fresh
+            // child publishes its creation intent and then its ready result.
+            let allocations = request(&client, address, "allocations").await?;
+            let children = allocations.as_array().unwrap();
+            ensure!(children.len() == 2);
+            for child in children {
+                let scope = child["execution_scope"].as_str().unwrap();
+                let prefix = format!("cells/{scope}/ltx/");
+                let files = observer.run(bucket.list(&prefix)).await??;
+                let checkpoints = files
+                    .iter()
+                    .filter(|file| file.location.as_ref().ends_with(".ltx"))
+                    .count();
+                let bytes: u64 = files.iter().map(|file| file.size).sum();
+                eprintln!("child startup: {checkpoints} checkpoints, {bytes} bytes");
+                ensure!(
+                    checkpoints == 2,
+                    "unexpected child startup checkpoints: {checkpoints}"
+                );
+            }
+            let creates = || {
+                (
+                    left_peer.engine.app_creates(),
+                    right_peer.engine.app_creates(),
+                )
+            };
+            let expected = if separate_ingress { (0, 2) } else { (1, 1) };
+            ensure!(creates() == expected, "unexpected native placement");
             ensure!(request(&client, address, "duplicate").await? == true);
             ensure!(request(&client, address, "capacity").await? == true);
             ensure!(request(&client, address, "unauthorized").await? == true);
+            if separate_ingress {
+                // A stale creation sample can still be marked refused. Prove
+                // that the fleet advertises zero slots before testing whether
+                // inspection can reach a full runner with no prior child owner.
+                wait_slots(0).await?;
+                let observed = request(&client, address, "inspect-refused").await?;
+                ensure!(observed["state"] == "unstarted");
+                ensure!(observed["provider"]["state"] == "stopped");
+                ensure!(creates() == expected);
+                let (runner, _) = nodes.pop().unwrap();
+                fault.isolate();
+                let fenced = tokio::time::timeout(
+                    Duration::from_secs(20),
+                    runner.run_until(std::future::pending()),
+                )
+                .await??;
+                ensure!(matches!(
+                    fenced,
+                    NodeOutcome::Fenced {
+                        reason: FenceReason::NodeLeaseExpired,
+                        ..
+                    }
+                ));
+                ensure!(fault.is_isolated() && fault.refused() > 0);
+                // An API-only survivor cannot prove retirement. Keep the
+                // original identity until the same Engine can reconcile it.
+                ensure!(request(&client, address, "delete-unproven").await? == true);
+                let allocations = request(&client, address, "allocations").await?;
+                let build = allocations
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|child| child["name"] == "build")
+                    .unwrap();
+                let scope = build["execution_scope"].as_str().unwrap();
+                let owner = observer.run(ownership.read_owner(scope)).await;
+                ensure!(
+                    owner??.is_some_and(|record| record.node.as_deref() == Some("runner")),
+                    "the controller claimed the child without an Engine"
+                );
+                nodes.push(start("runner", &right_peer, &bucket).await?);
+            }
             request(&client, address, "retire").await?;
             tokio::time::timeout(Duration::from_secs(45), async {
                 loop {
@@ -562,6 +695,7 @@ fn named_children_spill_to_a_peer_with_container_capacity_and_cleanup_when_full(
                 Ok::<_, anyhow::Error>(())
             })
             .await??;
+            ensure!(creates() == expected, "recovery replayed a create");
             ensure!(left_peer.engine.containers.lock().unwrap().is_empty());
             ensure!(right_peer.engine.containers.lock().unwrap().is_empty());
             let children = request(&client, address, "allocations").await?;
@@ -583,6 +717,7 @@ fn named_children_spill_to_a_peer_with_container_capacity_and_cleanup_when_full(
             Ok::<_, anyhow::Error>(())
         }
         .await;
+        observer.shutdown().await;
         for (node, _) in nodes {
             let shutdown = node.shutdown(ShutdownMode::Preserve).await?;
             ensure!(matches!(shutdown, NodeOutcome::Stopped(report)

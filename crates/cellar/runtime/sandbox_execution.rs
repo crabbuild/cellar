@@ -139,6 +139,12 @@ pub struct Authority {
     action: Action,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NativePlacement {
+    Start,
+    Service,
+}
+
 impl Authority {
     pub(crate) fn new(identity: Identity, action: Action, native_capacity: bool) -> Result<Self> {
         let authority = Self {
@@ -176,7 +182,14 @@ impl Authority {
     }
 
     pub(crate) fn requires_native_capacity(&self) -> bool {
-        self.native_capacity && matches!(self.action, Action::Start)
+        self.native_placement() == Some(NativePlacement::Start)
+    }
+
+    pub(crate) fn native_placement(&self) -> Option<NativePlacement> {
+        self.native_capacity.then_some(match self.action {
+            Action::Start => NativePlacement::Start,
+            _ => NativePlacement::Service,
+        })
     }
 
     pub(crate) fn action(&self) -> &Action {
@@ -319,9 +332,10 @@ async fn run(context: &Context, authority: Authority, input: Value) -> Result<Va
         identity: authority.identity,
         phase: Phase::Unstarted,
     });
-    // Attach before any provider I/O. A delete arriving first installs a durable
-    // tombstone, so a delayed start can never resurrect that execution identity.
-    if attach {
+    // The first start binds the full identity with Starting before provider
+    // entry. A destroy arriving first binds it with the Deleted tombstone.
+    // Neither needs a separate Unstarted checkpoint under the lifecycle lock.
+    if attach && !matches!(authority.action, Action::Start | Action::Destroy) {
         save(context, &record).await?;
     }
     if context.worker_config.source_recovery

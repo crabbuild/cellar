@@ -27,6 +27,37 @@ fn write(connection: &Connection, record: &Record) -> anyhow::Result<()> {
 }
 
 #[test]
+fn first_checkpoint_binds_creation_intent_or_pre_start_tombstone() -> anyhow::Result<()> {
+    for phase in [Phase::Starting, Phase::Deleted] {
+        let connection = Connection::open_in_memory()?;
+        let mut child = Record { phase, ..record() };
+        write(&connection, &child)?;
+        let mut foreign = child.clone();
+        foreign.identity.generation += 1;
+        assert!(write(&connection, &foreign).is_err());
+        assert_eq!(read(&connection)?, Some(child.clone()));
+        if phase == Phase::Starting {
+            child.phase = Phase::Ready;
+            write(&connection, &child)?;
+        } else {
+            child.phase = Phase::Starting;
+            assert!(write(&connection, &child).is_err());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn first_checkpoint_rejects_provider_results_without_creation_intent() -> anyhow::Result<()> {
+    let connection = Connection::open_in_memory()?;
+    for phase in [Phase::Ready, Phase::Deleting] {
+        assert!(write(&connection, &Record { phase, ..record() }).is_err());
+        assert_eq!(read(&connection)?, None);
+    }
+    Ok(())
+}
+
+#[test]
 fn deletion_before_start_tombstones_identity_and_rejects_delayed_commands() -> anyhow::Result<()> {
     let connection = Connection::open_in_memory()?;
     let mut original = record();

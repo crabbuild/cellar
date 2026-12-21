@@ -993,8 +993,8 @@ impl BucketOwnership {
     }
 
     /// The shared fleet sample at the configured interval, for a reader that
-    /// is not the balancing tick: a placement. Each costs one GET, and a
-    /// burst of them under a shed or a cap costs one GET each instead of one
+    /// is not the balancing tick: a placement. A hit costs one GET, and a
+    /// contended refresh permits one more GET per reader instead of one
     /// fleet scan each, which on a hundred nodes was a hundred GETs per
     /// queued activation at the moment the bucket was already busiest. A
     /// stale sample makes this reader the refresher, so the scan still
@@ -1009,7 +1009,7 @@ impl BucketOwnership {
     /// Read the periodic fleet sample shared by balancing and format checks.
     /// One conditional claim admits a refresher; other nodes read its result.
     /// This bounds periodic lease GETs to one fleet scan instead of one scan
-    /// per node. Placement, readiness and lease authority use direct reads.
+    /// per node. Readiness and lease authority use direct reads.
     /// An unavailable sample is an error, never permission to use stale data
     /// or fall back to a fleet scan on every reader.
     ///
@@ -1089,24 +1089,21 @@ impl BucketOwnership {
 
     pub(crate) async fn read_balance_view(&self, sample_ms: u64) -> anyhow::Result<BalanceView> {
         anyhow::ensure!(sample_ms > 0, "the fleet sample interval must be positive");
-        // Two attempts: a node that loses the claim race re-reads once, so it
-        // takes the winner's previous view or result instead of reporting the
-        // sample unavailable. Ticks on nodes started together stay aligned
-        // for hours, so the race is the common case, not the exception: on
-        // the 2026-09-05 fleet two of three nodes lost it every other tick
-        // and closed their format gate each time.
-        for attempt in 0..2 {
-            match self.read_or_claim_capacity_sample(sample_ms).await? {
-                Some(peers) => return Ok(peers),
-                None if attempt == 0 => continue,
-                None => anyhow::bail!("another node claimed the fleet sample refresh"),
-            }
+        if let Some(view) = self.read_or_claim_capacity_sample(sample_ms).await? {
+            return Ok(view);
         }
-        unreachable!("the attempt loop returns or bails")
+        // Aligned ticks can observe the same unfinished claim twice in a row.
+        // Give the winner half a sample interval (at most 50 ms) to publish
+        // before the one re-read. Never wait on a storage or decoding error.
+        let delay_ms = sample_ms.div_ceil(2).min(50);
+        crate::asyncrt::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        self.read_or_claim_capacity_sample(sample_ms)
+            .await?
+            .context("another node claimed the fleet sample refresh")
     }
 
-    /// One pass of `read_shared_capacity_peers`: `Ok(None)` when another
-    /// node won the claim in the same instant.
+    /// Returns None when another node won the claim or is refreshing
+    /// without a usable previous sample.
     async fn read_or_claim_capacity_sample(
         &self,
         sample_ms: u64,
@@ -1146,7 +1143,7 @@ impl BucketOwnership {
                     {
                         sample.taken().map(Some)
                     }
-                    _ => anyhow::bail!("the fleet sample is being refreshed"),
+                    _ => Ok(None),
                 };
             }
             Some((CapacitySampleWire::Ready(sample), token)) => (Some(token), Some(sample)),

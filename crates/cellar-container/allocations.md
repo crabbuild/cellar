@@ -142,7 +142,13 @@ parameters fails until then.
 
 - With the local engine, a new sandbox starts on another node when the cell's own node
   has no room. A running sandbox never moves.
-- After a node loss, the container and its files are gone. Save progress in your cell.
+- On an API-only node, bind the sandbox class and register its executor. Declare its
+  container image only on nodes that can run it.
+- A live owner handles commands, inspection and cleanup. After owner loss, a peer
+  advertising that class can handle them even with no free container slots. Without
+  an eligible peer, cleanup stays pending.
+- Save progress in your cell. A replacement node cannot restore a lost container's
+  files or prove that a disconnected host has stopped.
 - A failed deletion is retried until it succeeds, without application traffic. It
   continues even after you remove the class from your deployment.
 - Keep the executor registered with the same digest until its sandboxes are gone. A
