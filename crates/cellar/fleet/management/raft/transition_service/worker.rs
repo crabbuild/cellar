@@ -18,6 +18,28 @@ pub(super) struct Work {
     pub(super) quiesced: Vec<GroupHistory>,
     cursor: usize,
     operation: Option<[u8; 16]>,
+    budget: TurnBudget,
+}
+
+/// Preparing, capturing, installing and verifying all read the same parents, so
+/// a budget that one step needed also serves the operation's later steps.
+#[derive(Default)]
+struct TurnBudget {
+    expired: u32,
+}
+
+impl TurnBudget {
+    fn timeout(&self, configured: Duration) -> Duration {
+        configured
+            .saturating_mul(1 << self.expired.min(16))
+            .min(Turn::MAX)
+    }
+
+    fn observe(&mut self, turn: &Turn<'_>) {
+        if turn.remaining().is_err() {
+            self.expired = self.expired.saturating_add(1);
+        }
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -50,6 +72,7 @@ impl Work {
             quiesced: Vec::new(),
             cursor: 0,
             operation: None,
+            budget: TurnBudget::default(),
         }
     }
 
@@ -133,7 +156,14 @@ impl Work {
     }
 
     async fn turn(&mut self, control: &RaftFleetControl) -> Result<()> {
-        let turn = Turn::new(&control.domain, self.options.turn_timeout)?;
+        let budget = self.budget.timeout(self.options.turn_timeout);
+        let turn = Turn::new(&control.domain, budget)?;
+        let result = Box::pin(self.advance(control, &turn)).await;
+        self.budget.observe(&turn);
+        result
+    }
+
+    async fn advance(&mut self, control: &RaftFleetControl, turn: &Turn<'_>) -> Result<()> {
         let Some(active) = control
             .catalog
             .active_transition_execution(&control.namespaces, turn.remaining()?)
@@ -171,9 +201,9 @@ impl Work {
         };
         let index = self.cursor;
         self.cursor = self.cursor.wrapping_add(1);
-        let local = Box::pin(actions::local(&context, self, index, &turn)).await;
+        let local = Box::pin(actions::local(&context, self, index, turn)).await;
         let coordinated = if self.options.coordinate {
-            Box::pin(actions::coordinate(&context, self, index, &turn)).await
+            Box::pin(actions::coordinate(&context, self, index, turn)).await
         } else {
             Ok(())
         };
@@ -189,6 +219,7 @@ impl Work {
         self.initialized.clear();
         self.quiesced.clear();
         self.cursor = 0;
+        self.budget = TurnBudget::default();
         self.status.send_modify(|s| {
             s.operation_id = operation.map(hex::encode);
             s.phase = None;
@@ -200,5 +231,22 @@ impl Work {
 
     pub(super) fn action(&self, action: &'static str) {
         self.status.send_modify(|s| s.last_action = Some(action));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expired_turns_double_the_next_budget_up_to_the_catalog_limit() {
+        let after = |expired, configured| TurnBudget { expired }.timeout(configured);
+        let configured = Duration::from_secs(5);
+        assert_eq!(
+            [0, 1, 2, 3, 4].map(|expired| after(expired, configured).as_secs()),
+            [5, 10, 20, 40, 60]
+        );
+        assert_eq!(after(16, Duration::from_millis(1)), Turn::MAX);
+        assert_eq!(after(u32::MAX, Turn::MAX), Turn::MAX);
     }
 }

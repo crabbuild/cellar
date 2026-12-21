@@ -489,8 +489,11 @@ struct Turn<'a> {
 }
 
 impl<'a> Turn<'a> {
+    /// Catalog deadlines refuse a longer budget too.
+    const MAX: Duration = Duration::from_secs(60);
+
     fn new(domain: &'a DomainToken, timeout: Duration) -> Result<Self> {
-        if timeout.as_millis() == 0 || timeout > Duration::from_secs(60) {
+        if timeout.as_millis() == 0 || timeout > Self::MAX {
             return Err(RaftFleetFailure::invalid(
                 "operator timeout must be 1–60000 ms",
             ));

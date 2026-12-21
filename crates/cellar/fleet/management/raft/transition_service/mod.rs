@@ -39,6 +39,9 @@ pub struct RaftFleetTransitionServiceOptions {
     pub reclaim_retired_sources: bool,
     pub interval: Duration,
     pub retry_max_interval: Duration,
+    /// Initial budget of one turn. A step starts over when its turn expires, so
+    /// each expired turn doubles the budget for the rest of that operation, up
+    /// to sixty seconds. A step that needs more than that cannot finish.
     pub turn_timeout: Duration,
 }
 
@@ -164,7 +167,7 @@ impl RaftFleetControl {
     /// Start automatic execution against this node's exact installed boot.
     /// Each round discovers one consented operation from the disruption slot,
     /// performs at most one local voter step and one coordination step, and
-    /// shares one original turn budget. No per-cell task or inventory broadcast.
+    /// shares one turn budget. No per-cell task or inventory broadcast.
     pub async fn start_transition_service(
         &self,
         node: &RaftCells,

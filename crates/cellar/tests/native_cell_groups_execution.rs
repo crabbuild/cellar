@@ -2500,6 +2500,11 @@ async fn rooted_controller_replica_routing_keeps_one_invocation() -> Result<()> 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn expired_replica_queries_report_their_deadline() -> Result<()> {
+    Box::pin(runtime_fixture::expired_replica_queries_report_their_deadline()).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn automatic_queries_leave_blocked_local_replica() -> Result<()> {
     Box::pin(runtime_fixture::automatic_queries_leave_blocked_local(
         false,

@@ -136,7 +136,9 @@ impl CellQueryExecution {
             response = transport.query_cell(attempt.route(), &attempt.request().cell, member, call, crate::raft::transport::CellQueryContext { keys: self.dispatcher.keys.clone(), admission: self._admission.clone() }, attempt.deadline_ms()) => response,
             _ = timer => return Err(CellDispatchError::runtime(RuntimeError::DeadlineExceeded)),
         };
-        let response = response.map_err(|error| CellDispatchError::transport(error.for_read()))?;
+        let expired =
+            self.dispatcher.domain.mono_ms().map_err(|_| closed())? >= attempt.deadline_ms();
+        let response = response.map_err(|error| CellDispatchError::remote_read(error, expired))?;
         self.leader_hint = response.leader_hint;
         let response = response.result.map_err(|failure| {
             CellDispatchError::transport(crate::raft::transport::TransportError::Query(failure))

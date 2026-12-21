@@ -15,15 +15,13 @@ fn writer_disk_bank_admits_bounded_overlap_and_releases_physical_ownership() -> 
     let bounds = RootPrivateOptions::workspace_bounds(host.execution)?;
     let charge = bounds.reservation()?;
     let directory = tempfile::tempdir()?;
-    let legacy = raft_limits::extents(&host)?;
-    ensure!(
-        legacy.inventory.max_bytes < charge * 2,
-        "legacy control must refuse overlap"
-    );
+    // The control bank has room for one workspace, so it must refuse overlap.
+    let mut single = raft_limits::extents(&host)?;
+    single.inventory.max_bytes = charge * 2 - 1;
     let control = NodeExtentStore::open(
-        directory.path().join("legacy"),
+        directory.path().join("single"),
         Arc::new(DirectFileSystem),
-        legacy.inventory,
+        single.inventory,
     )?;
     let first = control.create_workspace([1; 32], bounds)?;
     assert!(matches!(

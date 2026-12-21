@@ -1,13 +1,17 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Demand-driven attachment of existing archives to already hosted groups.
-//! No initialization, membership admission, replica recovery or quorum fallback.
+//! Attachment of existing archives to already hosted groups, on demand and by a
+//! slow scan. No initialization, membership admission, replica recovery or quorum
+//! fallback.
 use super::*;
 use crate::raft::budget::Permit;
 use std::collections::BTreeSet;
 use std::ops::Bound::{Excluded, Unbounded};
 
 type Outcome = std::result::Result<CellGroupArchiveRegistration, CellGroupControllerError>;
+
+const SCAN_MS: u64 = 5_000;
+const MAX_SCAN_MS: u64 = 300_000;
 
 pub(in crate::raft::cell_groups::controller) struct Completed {
     group: GroupHistory,
@@ -21,6 +25,8 @@ pub(in crate::raft::cell_groups::controller) struct Manager {
     after: Option<GroupHistory>,
     job: Option<BoxFuture<'static, Completed>>,
     active_group: Option<GroupHistory>,
+    scan_at: u64,
+    scan_pause: u64,
 }
 
 impl Manager {
@@ -30,13 +36,57 @@ impl Manager {
         archives: &super::Manager,
         shared: &Shared,
     ) -> std::result::Result<(), CellGroupControllerError> {
-        if archives.contains(&group) || !shared.groups.contains(&group)? {
-            self.release(group, shared);
-        } else if self.pending.len() < shared.limits.max_groups {
+        if self.pending.len() < shared.limits.max_groups && detached(&group, archives, shared)? {
             self.pending.insert(group);
         } else {
             self.release(group, shared);
         }
+        Ok(())
+    }
+
+    /// Only S3 requests and an Active transition ask for an archive owner. A
+    /// voter that was slow during its transition would otherwise leave a Quorum
+    /// group without one until it restarts.
+    pub fn scan<'a>(
+        &mut self,
+        groups: impl Iterator<Item = &'a GroupHistory>,
+        archives: &super::Manager,
+        shared: &Shared,
+        now: u64,
+    ) -> std::result::Result<(), CellGroupControllerError> {
+        if now < self.scan_at {
+            return Ok(());
+        }
+        let configured = shared
+            .provisioning
+            .lock()
+            .map_err(|_| CellGroupControllerError::Closed)?
+            .as_ref()
+            .is_some_and(|config| config.archives.is_some());
+        let mut found = false;
+        if configured {
+            for group in groups {
+                if self.pending.len() >= shared.limits.max_groups {
+                    break;
+                }
+                if !detached(group, archives, shared)? {
+                    continue;
+                }
+                // A pending child has no archive yet, and a sealed source needs
+                // none. This only looks for work: it skips a closing group.
+                let marker = shared
+                    .runtime
+                    .log()
+                    .cell_group(group)
+                    .and_then(|group| group.group_manifest());
+                if matches!(marker, Ok(Some(marker)) if marker.is_active()) {
+                    self.pending.insert(*group);
+                    found = true;
+                }
+            }
+        }
+        self.scan_pause = scan_pause(self.scan_pause, found);
+        self.scan_at = now.saturating_add(self.scan_pause);
         Ok(())
     }
 
@@ -69,7 +119,7 @@ impl Manager {
             return Ok(());
         };
         self.after = Some(group);
-        if archives.contains(&group) || !shared.groups.contains(&group)? {
+        if !detached(&group, archives, shared)? {
             self.pending.remove(&group);
             self.release(group, shared);
             return Ok(());
@@ -223,5 +273,45 @@ impl Manager {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clear();
+    }
+}
+
+/// Every attempt reads the catalog, and a binding may never exist. Wait longer
+/// after each scan that still finds a group without an archive owner.
+fn scan_pause(previous: u64, found: bool) -> u64 {
+    if found {
+        previous.saturating_mul(2).clamp(SCAN_MS, MAX_SCAN_MS)
+    } else {
+        SCAN_MS
+    }
+}
+
+/// Hosted, serving and without an archive owner. One quarantined group must not
+/// fail the discovery that its node shares.
+fn detached(
+    group: &GroupHistory,
+    archives: &super::Manager,
+    shared: &Shared,
+) -> std::result::Result<bool, CellGroupControllerError> {
+    match shared.groups.contains(group) {
+        Ok(hosted) => Ok(hosted && !archives.contains(group)),
+        Err(RuntimeError::GroupQuarantined) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scans_back_off_while_a_group_stays_without_an_archive() {
+        let mut pause = 0;
+        let seconds = [true; 8].map(|found| {
+            pause = scan_pause(pause, found);
+            pause / 1_000
+        });
+        assert_eq!(seconds, [5, 10, 20, 40, 80, 160, 300, 300]);
+        assert_eq!(scan_pause(pause, false), SCAN_MS);
     }
 }

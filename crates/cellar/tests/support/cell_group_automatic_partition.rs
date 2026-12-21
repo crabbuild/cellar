@@ -52,6 +52,12 @@ fn configuration(reserve: u32) -> RaftFleetAutomaticPartitionOptions {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn automatic_partitions_split_merge_and_resume() -> Result<()> {
+    if let Ok(filter) = tracing_subscriber::EnvFilter::try_from_default_env() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_test_writer()
+            .try_init();
+    }
     for rooted in [false, true] {
         Box::pin(qualify(
             rooted,
@@ -622,8 +628,19 @@ async fn exercise(cluster: &ManagedCluster, reserve: u32, disjoint: bool) -> Res
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
-    .await
-    .with_context(|| format!("configured quiet merge: {:?}", statuses(cluster)))??;
+    .await;
+    let merged = match merged {
+        Ok(merged) => merged?,
+        Err(elapsed) => {
+            let inputs = merge_inputs(cluster, &histories).await;
+            return Err(elapsed).with_context(|| {
+                format!(
+                    "configured quiet merge: {:?}; inputs {inputs:?}",
+                    statuses(cluster)
+                )
+            });
+        }
+    };
     eprintln!("automatic RF3: different-leader merge retired");
     ensure!(
         statuses(cluster)
@@ -692,6 +709,34 @@ async fn exercise(cluster: &ManagedCluster, reserve: u32, disjoint: bool) -> Res
     }
     eprintln!("automatic RF3: full receipt ledger, SQL state and fresh quorum writes verified");
     Ok(())
+}
+
+/// The local facts that the merge policy reads, for a merge that never started.
+async fn merge_inputs(cluster: &ManagedCluster, histories: &[GroupHistory]) -> Vec<String> {
+    let mut inputs = Vec::new();
+    for (node, host) in cluster.hosts.iter().enumerate() {
+        for (child, history) in histories.iter().enumerate() {
+            let Ok(group) = RaftCellsOperator::new(host).group(*history) else {
+                continue;
+            };
+            let archive = group.archive_status().map(|status| {
+                status.map(|s| (s.published.is_some(), s.attempts, s.error, s.stopped))
+            });
+            let sample = group.observe_partition(TIMEOUT).await.map(|s| {
+                (
+                    s.stable_leader,
+                    s.cells,
+                    s.archive_lag_entries,
+                    s.workload,
+                    s.status,
+                )
+            });
+            inputs.push(format!(
+                "node {node} child {child}: sample {sample:?}, archive {archive:?}"
+            ));
+        }
+    }
+    inputs
 }
 
 // Child member numbers belong to their own fresh RF3 placement, not the

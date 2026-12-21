@@ -157,6 +157,19 @@ impl CellDispatchError {
         dispatch_error(DispatchFault::Transport(error))
     }
 
+    /// Classify a failed remote read. Its replica holds the same deadline, but the
+    /// remaining time travels in whole milliseconds: that replica can expire first
+    /// and close the stream without a reply. Once the caller's own clock has passed
+    /// the deadline, a lost stream and a transport timer both report that expiry.
+    pub(crate) fn remote_read(error: TransportError, expired: bool) -> Self {
+        match error {
+            TransportError::Io(_) | TransportError::Timeout if expired => {
+                Self::runtime(RuntimeError::DeadlineExceeded)
+            }
+            error => Self::transport(error.for_read()),
+        }
+    }
+
     pub(crate) fn archive(error: Arc<CellGroupArchiveControlError>) -> Self {
         dispatch_error(DispatchFault::Archive(error))
     }

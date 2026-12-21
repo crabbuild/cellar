@@ -132,13 +132,6 @@ pub(super) async fn progress(store: Arc<object_store::memory::InMemory>) -> Resu
             anyhow::bail!("rooted checkpoint retirement fixture");
         };
         let inventory = rooted.images.clone();
-        let initial = runtime
-            .reconciliation_authority(route.history, source.clone())
-            .await?;
-        let CellImagePin::Extents(image) = initial.image() else {
-            anyhow::bail!("initial extent image");
-        };
-        let extent = image.manifest().extent(0).context("first extent")?;
         let selected = reads::selected(&mut fixture, 0, &other, CellReadConsistency::Stale).await?;
         let held_selected =
             reads::selected(&mut fixture, 0, &other, CellReadConsistency::Stale).await?;
@@ -214,14 +207,17 @@ pub(super) async fn progress(store: Arc<object_store::memory::InMemory>) -> Resu
         let charge = inventory.usage()?;
         let admission_with_query = pool.usage()?;
         anyhow::ensure!(admission_with_query.retained_bytes > admission.retained_bytes);
-        let release = gate.arm(files::HOLD_EXTENT_READ);
-        let checking = inventory.clone();
-        physical = Some(
-            fixture
-                .cluster
-                .domain
-                .blocking(move || checking.verify_extent(extent))?,
-        );
+        // Retiring a preview waits only while the inventory reconciles or stages
+        // the same root. Hold a receiver that stages the checkpoint's root again.
+        let CellImagePin::Extents(image) = checkpoint.image() else {
+            anyhow::bail!("checkpoint extent image");
+        };
+        let manifest = image.manifest().clone();
+        let release = gate.arm(files::HOLD_ROOT_READ);
+        let staging = inventory.clone();
+        physical = Some(fixture.cluster.domain.blocking(move || {
+            files::held_root_read(|| staging.stage_transient_root(manifest).map(drop))
+        })?);
         tokio::time::timeout(Duration::from_secs(5), gate.entered.notified()).await?;
         anyhow::ensure!(inventory.usage()?.busy);
         drop(release_sql);
@@ -266,7 +262,7 @@ pub(super) async fn progress(store: Arc<object_store::memory::InMemory>) -> Resu
         drop(release);
         physical
             .take()
-            .context("inventory verification owner")?
+            .context("inventory staging owner")?
             .await??;
         let output = match early {
             Ok(result) => result,

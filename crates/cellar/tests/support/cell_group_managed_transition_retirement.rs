@@ -198,11 +198,16 @@ async fn release_parent(
         .context("archive outage keeps topology owned")?
         .1
         .parent_holds_released());
-    store.fail_head_confirmation.store(true, Ordering::Release);
-    let completed = fleet
-        .release_managed_transfer_parent_holds(transition, directory, &archives, observer, TIMEOUT)
-        .await?;
-    ensure!(!store.fail_head_confirmation.load(Ordering::Acquire));
+    // A background read can take a store-wide lost read, so lose only the one
+    // that confirms this release's directory CAS.
+    let work = fleet
+        .release_managed_transfer_parent_holds(transition, directory, &archives, observer, TIMEOUT);
+    let (completed, delivered) = Box::pin(fault::lose_directory_confirmation(work)).await;
+    let completed = completed?;
+    ensure!(
+        delivered,
+        "release did not lose its directory CAS confirmation"
+    );
     ensure!(completed.phase() == TransitionPhase::Retired && completed.parent_holds_released());
     ensure!(domain.run(directory.active_transition()).await??.is_none());
     ensure!(

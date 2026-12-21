@@ -2578,15 +2578,23 @@ async fn management_crons_report_pending_until_embedded_host_adopts() -> Result<
     let client = FleetClient::new(bucket.clone(), false);
     let saved = management
         .run(async {
-            let empty = client.cron_history("embedded-node", None, 50, None).await?;
-            ensure!(
-                empty["items"] == json!([]),
-                "future schedule fabricated execution history"
-            );
-            ensure!(
-                empty["active_alarm"].is_number(),
-                "inspection lost the active schedule observation"
-            );
+            // The node arms its schedules in the background once it holds
+            // authority, so readiness does not imply an armed alarm.
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let empty = client.cron_history("embedded-node", None, 50, None).await?;
+                    ensure!(
+                        empty["items"] == json!([]),
+                        "future schedule fabricated execution history"
+                    );
+                    if empty["active_alarm"].is_number() {
+                        return Ok(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .context("inspection lost the active schedule observation")??;
             let before = client.cron_configuration("embedded-node").await?;
             let before_nodes = client
                 .cron_propagation("embedded-node", PageRequest::default())

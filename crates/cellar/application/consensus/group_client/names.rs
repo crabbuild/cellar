@@ -404,9 +404,16 @@ impl Resolution {
                     .transport
                     .lookup_cell_name(&route, &self.candidate, member, deadline)
                     .await;
+                let expired = self
+                    .owner
+                    .handle
+                    .domain
+                    .mono_ms()
+                    .map_err(|_| CellDispatchError::runtime(RuntimeError::Closed))?
+                    >= deadline;
                 response
                     .map(|response| response.record().cloned())
-                    .map_err(|error| CellDispatchError::transport(error.for_read()))
+                    .map_err(|error| CellDispatchError::remote_read(error, expired))
             };
             tracing::debug!(
                 target: "cellar::raft::name_discovery",

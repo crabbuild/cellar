@@ -218,8 +218,13 @@ fn managed_config_refuses_unbacked_image_reservations_and_unknown_commands() -> 
     input.resources.durable_overhead_bytes = input.replay_extent_bytes;
     ensure!(input.validate().is_err());
     input = config();
-    input.extent_bytes = 512 << 20;
-    ensure!(input.validate().is_err());
+    // Room for every image charge, but none for a writer workspace.
+    input.extent_bytes =
+        input.image_bytes * 8 * u64::from(input.cells_per_group) * u64::from(input.group_capacity);
+    let refused = input.validate().expect_err("extents without a workspace");
+    ensure!(refused
+        .to_string()
+        .contains("native WAL, capture and image ownership"));
     input = config();
     input.storage.images_bytes = 64 << 20;
     ensure!(input.validate().is_err());
