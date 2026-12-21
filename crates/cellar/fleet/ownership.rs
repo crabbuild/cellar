@@ -69,7 +69,7 @@ const CAPACITY_SAMPLE_KEY: &str = "fleet/capacity-v1.json";
 const CAPACITY_REFRESH_TIMEOUT_MS: u64 = 30_000;
 
 /// How many sample intervals a reader still accepts the displaced sample
-/// for while a refresh claim stands. `read_or_claim_capacity_sample` applies
+/// for while a refresh claim stands. `read_capacity_sample` applies
 /// it to the previous sample, and `capacity_claim_ms` to the claim itself.
 const CAPACITY_PREVIOUS_INTERVALS: u64 = 3;
 
@@ -123,6 +123,22 @@ fn balance_view(start: u64, leases: Vec<NodeLeaseWire>) -> BalanceView {
 impl CapacitySample {
     fn age_ms(&self, now: u64) -> Option<u64> {
         now.checked_sub(self.started_ms)
+    }
+
+    // One point read must cover every remote member. Never choose a subset
+    // from old load data or turn a placement into a fleet-wide lease scan.
+    fn only_peer(&self, local: &str, now: u64) -> anyhow::Result<Option<String>> {
+        let [first, second] = self.leases.as_slice() else {
+            return Ok(None);
+        };
+        let first: NodeLeaseWire = serde_json::from_str(first.get())?;
+        let second: NodeLeaseWire = serde_json::from_str(second.get())?;
+        let peer = match (first.node == local, second.node == local) {
+            (true, false) => second,
+            (false, true) => first,
+            _ => return Ok(None),
+        };
+        Ok((self.started_ms <= now && peer.expires_ms > now).then_some(peer.node))
     }
 
     /// The instant this sample was taken, and its peers.
@@ -992,18 +1008,18 @@ impl BucketOwnership {
         Ok(peers)
     }
 
-    /// The shared fleet sample at the configured interval, for a reader that
-    /// is not the balancing tick: a placement. A hit costs one GET, and a
-    /// contended refresh permits one more GET per reader instead of one
-    /// fleet scan each, which on a hundred nodes was a hundred GETs per
-    /// queued activation at the moment the bucket was already busiest. A
-    /// stale sample makes this reader the refresher, so the scan still
-    /// happens once per interval whoever asks first. Follower recruitment
-    /// stays on the direct read: it is bounded by eviction events, and the
-    /// store operations a shared read adds inside the maintenance tick shift
-    /// every scripted fault ordinal in the generative S3 worlds.
+    /// Read the shared fleet sample for placement at the configured interval.
+    ///
+    /// A fresh hit costs one GET. Contention permits one re-read, then a
+    /// final GET only if the claim changed or a conditional write lost.
+    /// If a stale sample identifies exactly one other member, one fresh
+    /// lease GET can cover that peer without racing the periodic refresher.
+    /// Only the claim winner scans node leases.
     pub async fn read_shared_capacity_view(&self) -> anyhow::Result<(u64, Vec<CapacityPeer>)> {
-        self.read_shared_capacity_peers(self.fleet_sample_ms).await
+        let (view, peers, _) = self
+            .read_capacity_sample(self.fleet_sample_ms, true)
+            .await?;
+        Ok((view, peers))
     }
 
     /// Read the periodic fleet sample shared by balancing and format checks.
@@ -1088,70 +1104,107 @@ impl BucketOwnership {
     }
 
     pub(crate) async fn read_balance_view(&self, sample_ms: u64) -> anyhow::Result<BalanceView> {
-        anyhow::ensure!(sample_ms > 0, "the fleet sample interval must be positive");
-        if let Some(view) = self.read_or_claim_capacity_sample(sample_ms).await? {
-            return Ok(view);
-        }
-        // Aligned ticks can observe the same unfinished claim twice in a row.
-        // Give the winner half a sample interval (at most 50 ms) to publish
-        // before the one re-read. Never wait on a storage or decoding error.
-        let delay_ms = sample_ms.div_ceil(2).min(50);
-        crate::asyncrt::sleep(std::time::Duration::from_millis(delay_ms)).await;
-        self.read_or_claim_capacity_sample(sample_ms)
-            .await?
-            .context("another node claimed the fleet sample refresh")
+        self.read_capacity_sample(sample_ms, false).await
     }
 
-    /// Returns None when another node won the claim or is refreshing
-    /// without a usable previous sample.
-    async fn read_or_claim_capacity_sample(
+    async fn read_capacity_sample(
         &self,
         sample_ms: u64,
-    ) -> anyhow::Result<Option<BalanceView>> {
-        let current = load_json::<CapacitySampleWire>(&self.bucket, CAPACITY_SAMPLE_KEY).await?;
-        let now = now_ms();
-        let (token, previous) = match current {
-            Some((CapacitySampleWire::Ready(sample), _))
-                if sample.age_ms(now).is_some_and(|age| age < sample_ms) =>
-            {
-                return sample.taken().map(Some);
+        placement: bool,
+    ) -> anyhow::Result<BalanceView> {
+        anyhow::ensure!(sample_ms > 0, "the fleet sample interval must be positive");
+        let mut pending = None;
+        let delay_ms = sample_ms.div_ceil(2).min(50);
+
+        // Periodic readers have another tick. A placement can see two
+        // different refreshers or lose the second CAS. Give that winner a
+        // final read-only observation, never a third attempt to claim.
+        const CLAIM_ATTEMPTS: usize = 2;
+        let reads = CLAIM_ATTEMPTS + usize::from(placement);
+        for attempt in 0..reads {
+            if attempt != 0 {
+                crate::asyncrt::sleep(std::time::Duration::from_millis(delay_ms)).await;
             }
-            Some((
-                CapacitySampleWire::Refreshing {
-                    expires_ms,
-                    previous,
-                },
-                _,
-            )) if expires_ms > now => {
-                // A tick that lands inside a refresh keeps the sample the
-                // refresh replaces. Nodes started together tick in one
-                // cluster, so a sample the cluster found fresh at 4.9 s sits
-                // until the next cluster at 9.9 s, and the view the claim
-                // then carries is already two intervals old; readers in that
-                // cluster keep it while it is younger than three. Past that
-                // a stalled refresher cannot keep granting format permission
-                // from an old membership. On the 2026-09-05 fleet a
-                // two-interval bound failed about one tick a minute on the
-                // nodes that never won the claim. `capacity_claim_ms` retires
-                // the claim at the same bound, so a reader that refuses this
-                // sample can take the claim over instead of waiting.
-                return match previous {
-                    Some(sample)
-                        if sample
-                            .age_ms(now)
-                            .is_some_and(|age| age < CAPACITY_PREVIOUS_INTERVALS * sample_ms) =>
-                    {
-                        sample.taken().map(Some)
+            let current =
+                load_json::<CapacitySampleWire>(&self.bucket, CAPACITY_SAMPLE_KEY).await?;
+            let now = now_ms();
+            let (token, previous, refreshing) = match current {
+                Some((CapacitySampleWire::Ready(sample), token)) => {
+                    if sample.age_ms(now).is_some_and(|age| age < sample_ms) {
+                        return sample.taken();
                     }
-                    _ => Ok(None),
-                };
+                    (Some(token), Some(sample), false)
+                }
+                Some((
+                    CapacitySampleWire::Refreshing {
+                        expires_ms,
+                        previous,
+                    },
+                    token,
+                )) => {
+                    // Synchronized ticks can displace a sample already two
+                    // intervals old. Bound its use even under a stalled claim.
+                    let limit = sample_ms.saturating_mul(CAPACITY_PREVIOUS_INTERVALS);
+                    if let Some(sample) = previous.as_ref().filter(|sample| {
+                        expires_ms > now && sample.age_ms(now).is_some_and(|age| age < limit)
+                    }) {
+                        return sample.taken();
+                    }
+                    (Some(token), previous, expires_ms > now)
+                }
+                None => (None, None, false),
+            };
+            if attempt == CLAIM_ATTEMPTS {
+                break;
             }
-            Some((CapacitySampleWire::Ready(sample), token)) => (Some(token), Some(sample)),
-            Some((CapacitySampleWire::Refreshing { previous, .. }, token)) => {
-                (Some(token), previous)
+            if let Some(sample) = previous.as_ref().filter(|_| placement) {
+                if let Some(node) = sample.only_peer(&self.node, now)? {
+                    return self.read_placement_peer(&node, sample_ms).await;
+                }
             }
-            None => (None, None),
-        };
+            if refreshing {
+                if pending == token {
+                    break;
+                }
+                pending = token;
+                continue;
+            }
+            if let Some(view) = self
+                .refresh_capacity_sample(now, sample_ms, token.as_deref(), previous)
+                .await?
+            {
+                return Ok(view);
+            }
+        }
+        anyhow::bail!("another node claimed the fleet sample refresh")
+    }
+
+    // A slow publication can already be stale by the time a reader sees it.
+    // The old membership supplies only the key. Never reuse its address,
+    // load or slots, or return this observation to balancing or format checks.
+    async fn read_placement_peer(&self, node: &str, sample_ms: u64) -> anyhow::Result<BalanceView> {
+        let key = format!("nodes/{node}.json");
+        let start = now_ms();
+        let (lease, _) = load_json::<NodeLeaseWire>(&self.bucket, &key)
+            .await?
+            .context("placement peer lease disappeared")?;
+        let now = now_ms();
+        anyhow::ensure!(
+            lease.node == node
+                && lease.expires_ms > now
+                && now.checked_sub(start).is_some_and(|age| age < sample_ms),
+            "placement peer lease is mismatched or expired",
+        );
+        Ok(balance_view(start, vec![lease]))
+    }
+
+    async fn refresh_capacity_sample(
+        &self,
+        now: u64,
+        sample_ms: u64,
+        token: Option<&str>,
+        previous: Option<CapacitySample>,
+    ) -> anyhow::Result<Option<BalanceView>> {
         let expires_ms = now.saturating_add(capacity_claim_ms(sample_ms));
         let claim = CapacitySampleWire::Refreshing {
             expires_ms,
@@ -1159,11 +1212,7 @@ impl BucketOwnership {
         };
         let Some(claim_token) = self
             .bucket
-            .put_cas(
-                CAPACITY_SAMPLE_KEY,
-                serde_json::to_vec(&claim)?,
-                token.as_deref(),
-            )
+            .put_cas(CAPACITY_SAMPLE_KEY, serde_json::to_vec(&claim)?, token)
             .await?
         else {
             return Ok(None);

@@ -32,7 +32,7 @@ struct PinnedStore {
     driver: OnceLock<tokio::runtime::Handle>,
     served_on: Arc<Mutex<Vec<Option<String>>>>,
     miss_next_read: AtomicBool,
-    publish_after_read: Mutex<Option<Vec<u8>>>,
+    publish_after_read: Mutex<std::collections::VecDeque<Vec<u8>>>,
     refuse_listing: AtomicBool,
     stall: Mutex<Option<(&'static str, tokio::sync::oneshot::Sender<String>)>>,
     reads: AtomicUsize,
@@ -127,7 +127,7 @@ impl ObjectStore for PinnedStore {
             });
         }
         let (inner, path) = (self.inner.clone(), path.clone());
-        let publish = self.publish_after_read.lock().unwrap().take();
+        let publish = self.publish_after_read.lock().unwrap().pop_front();
         self.drive(async move {
             let result = inner.get_opts(&path, options).await?;
             // Return the claim this reader saw even if its owner finishes
@@ -223,6 +223,95 @@ async fn with_owner<F: Future<Output = anyhow::Result<()>>>(
     result?
 }
 
+fn capacity_lease(node: &str, expires_ms: u64) -> anyhow::Result<NodeLeaseWire> {
+    Ok(serde_json::from_value(serde_json::json!({
+        "lineage": "a".repeat(32), "node": node, "expires_ms": expires_ms,
+        "addr": "peer", "probe_public_key": PROBE_KEY, "peer_protocol": 1,
+        "paced_handoff": false, "generation": "first"
+    }))?)
+}
+
+fn ready_sample(started_ms: u64) -> anyhow::Result<Vec<u8>> {
+    let lease = capacity_lease(NODE, started_ms + 15_000)?;
+    let ready = CapacitySampleWire::Ready(CapacitySample {
+        started_ms,
+        leases: vec![serde_json::value::to_raw_value(&lease)?],
+    });
+    Ok(serde_json::to_vec(&ready)?)
+}
+
+#[tokio::test]
+async fn split_placement_uses_only_the_live_peer_lease_when_publication_is_late(
+) -> anyhow::Result<()> {
+    with_owner(|store, bucket, owner| async move {
+        let now = now_ms();
+        let mut remote = capacity_lease("runner", now + 30_000)?;
+        remote.load.native_container_slots = Some([("Sandbox".into(), 3)].into());
+        let mut sample = CapacitySample {
+            started_ms: now - 20_000,
+            leases: vec![
+                serde_json::value::to_raw_value(&remote)?,
+                serde_json::value::to_raw_value(&capacity_lease(NODE, now + 30_000)?)?,
+            ],
+        };
+        let pending = |sample| CapacitySampleWire::Refreshing {
+            expires_ms: now + 15_000,
+            previous: Some(sample),
+        };
+        store.refuse_listing.store(true, Ordering::SeqCst);
+        remote.addr = "replacement".into();
+        remote.load.native_container_slots = Some([("Sandbox".into(), 0)].into());
+        let key = "nodes/runner.json";
+        bucket.put(key, serde_json::to_vec(&remote)?).await?;
+        for wire in [
+            CapacitySampleWire::Ready(sample.clone()),
+            pending(sample.clone()),
+        ] {
+            bucket
+                .put(CAPACITY_SAMPLE_KEY, serde_json::to_vec(&wire)?)
+                .await?;
+            store.take_requests();
+            let (at, peers) = owner.read_shared_capacity_view().await?;
+            assert!(at >= now);
+            assert_eq!(peers.len(), 1);
+            assert_eq!(peers[0].addr, "replacement");
+            assert_eq!(
+                peers[0].native_container_slots,
+                remote.load.native_container_slots
+            );
+            assert_eq!(store.take_requests(), (2, 0));
+        }
+
+        // No point lookup may provide format approval or omit a second peer.
+        assert!(owner.read_balance_view(5_000).await.is_err());
+        assert_eq!(store.take_requests(), (2, 0));
+        for invalid in [
+            capacity_lease("other", now + 15_000)?,
+            capacity_lease("runner", now - 1)?,
+        ] {
+            bucket.put(key, serde_json::to_vec(&invalid)?).await?;
+            store.take_requests();
+            assert!(owner.read_shared_capacity_view().await.is_err());
+            assert_eq!(store.take_requests(), (2, 0));
+        }
+        sample
+            .leases
+            .push(serde_json::value::to_raw_value(&capacity_lease(
+                "other",
+                now + 30_000,
+            )?)?);
+        bucket
+            .put(CAPACITY_SAMPLE_KEY, serde_json::to_vec(&pending(sample))?)
+            .await?;
+        bucket.put(key, serde_json::to_vec(&remote)?).await?;
+        store.take_requests();
+        assert!(owner.read_shared_capacity_view().await.is_err());
+        assert_eq!(store.take_requests(), (2, 0));
+        Ok(())
+    })
+    .await
+}
+
 #[tokio::test]
 async fn placement_reads_a_competing_refresh_once_more_without_scanning() -> anyhow::Result<()> {
     with_owner(|store, bucket, owner| async move {
@@ -236,16 +325,11 @@ async fn placement_reads_a_competing_refresh_once_more_without_scanning() -> any
             .await?;
         store.take_requests();
         store.refuse_listing.store(true, Ordering::SeqCst);
-        let lease = serde_json::value::to_raw_value(&serde_json::json!({
-            "lineage": "a".repeat(32), "node": NODE, "expires_ms": now + 15_000,
-            "addr": "peer", "probe_public_key": PROBE_KEY, "peer_protocol": 1,
-            "paced_handoff": false, "generation": "first"
-        }))?;
-        let ready = CapacitySampleWire::Ready(CapacitySample {
-            started_ms: now,
-            leases: vec![lease],
-        });
-        *store.publish_after_read.lock().unwrap() = Some(serde_json::to_vec(&ready)?);
+        store
+            .publish_after_read
+            .lock()
+            .unwrap()
+            .push_back(ready_sample(now)?);
         let (sampled, peers) = owner.read_shared_capacity_view().await?;
         assert_eq!(
             (sampled, peers.len(), peers[0].node.as_str()),
@@ -254,6 +338,60 @@ async fn placement_reads_a_competing_refresh_once_more_without_scanning() -> any
         assert_eq!(store.take_requests(), (2, 0));
         owner.read_shared_capacity_view().await?;
         assert_eq!(store.take_requests(), (1, 0));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn placement_observes_a_successor_refresh_without_another_claim() -> anyhow::Result<()> {
+    with_owner(|store, bucket, owner| async move {
+        let now = now_ms();
+        let claim = |expires_ms| {
+            serde_json::to_vec(&CapacitySampleWire::Refreshing {
+                expires_ms,
+                previous: None,
+            })
+        };
+        store.refuse_listing.store(true, Ordering::SeqCst);
+        let stale = ready_sample(now - 15_000)?;
+        // Responses can race with a new claim, or even the conditional
+        // write against a stale sample. Only a fresh final GET may succeed.
+        for (second, last, succeeds, writes) in [
+            (claim(now + 15_000)?, ready_sample(now)?, true, 0),
+            (claim(now + 15_000)?, stale.clone(), false, 0),
+            (stale, ready_sample(now)?, true, 1),
+        ] {
+            bucket
+                .put(CAPACITY_SAMPLE_KEY, claim(now + 10_000)?)
+                .await?;
+            store.take_requests();
+            store
+                .publish_after_read
+                .lock()
+                .unwrap()
+                .extend([second, last]);
+            let result = owner.read_shared_capacity_view().await;
+            if succeeds {
+                let (sampled, peers) = result?;
+                assert_eq!((sampled, peers[0].node.as_str()), (now, NODE));
+            } else {
+                assert!(result.is_err());
+            }
+            assert_eq!(store.take_requests(), (3, writes));
+        }
+        // A balancing tick already has a later observation scheduled.
+        bucket
+            .put(CAPACITY_SAMPLE_KEY, claim(now + 10_000)?)
+            .await?;
+        store.take_requests();
+        store
+            .publish_after_read
+            .lock()
+            .unwrap()
+            .extend([claim(now + 15_000)?, ready_sample(now)?]);
+        assert!(owner.read_balance_view(5000).await.is_err());
+        assert_eq!(store.take_requests(), (2, 0));
         Ok(())
     })
     .await
