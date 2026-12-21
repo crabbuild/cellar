@@ -73,6 +73,9 @@ pub(crate) struct LocalStore {
     // after automatic checkpoints. Mutex provides Sync for the idle handle;
     // operations still own separate connections and never lock this mutex.
     _wal_index: Arc<Mutex<Connection>>,
+    // Only an idle, read-only handle. Concurrent readers never wait for a
+    // checked-out handle, and each lookup opens a fresh SQLite snapshot.
+    metadata_reader: Arc<parking_lot::Mutex<Option<Connection>>>,
     // Admit transaction starts fairly among clones. The SQLite write lock
     // protects the transaction after this guard is released for COMMIT, whose
     // automatic checkpoint must not block unrelated lease writers behind it.
@@ -218,6 +221,7 @@ impl LocalStore {
             database,
             multipart_policy,
             _wal_index: Arc::new(Mutex::new(connection)),
+            metadata_reader: Arc::default(),
             writer: Arc::new(parking_lot::FairMutex::new(())),
             puts: Arc::default(),
             #[cfg(all(test, unix, not(cellar_internal_tests)))]
@@ -299,11 +303,18 @@ impl LocalStore {
         key: &str,
         include_small_body: bool,
     ) -> object_store::Result<StoredObject> {
-        self.connect_reader()?
-            .query_row(
+        let idle = self.metadata_reader.lock().take();
+        let connection = idle
+            .filter(reader_still_attached)
+            .map_or_else(|| self.connect_reader(), Ok)?;
+        let object = connection
+            .prepare_cached(
                 "SELECT key, etag, modified_ms, attributes, COALESCE(body_size, length(body)),
                         CASE WHEN ?2 AND COALESCE(body_size, length(body)) <= ?3 THEN body ELSE NULL END
                  FROM __sys_local_objects WHERE key = ?1",
+            )
+            .map_err(db_error)?
+            .query_row(
                 params![key, include_small_body, READ_CHUNK_BYTES as i64],
                 |row| {
                     #[cfg(test)]
@@ -325,8 +336,15 @@ impl LocalStore {
                 },
             )
             .optional()
-            .map_err(db_error)?
-            .ok_or_else(|| not_found(key))
+            .map_err(db_error)?;
+        // The statement has reset, so this never pins the lease version or
+        // a WAL reader while the caller consumes the response body.
+        let mut idle = self.metadata_reader.lock();
+        if idle.is_none() {
+            *idle = Some(connection);
+        }
+        drop(idle);
+        object.ok_or_else(|| not_found(key))
     }
 
     fn read_chunk(
@@ -453,6 +471,24 @@ impl LocalStore {
         )?;
         Ok(())
     }
+}
+
+fn reader_still_attached(connection: &Connection) -> bool {
+    // A descriptor can outlive a removed or replaced store. If the VFS
+    // cannot verify its identity, fall back to a fresh read-only open.
+    use rusqlite::ffi;
+    let mut moved = 1_i32;
+    // SAFETY: this worker exclusively owns the live connection. HAS_MOVED
+    // writes a C int through the pointer only during this call.
+    let rc = unsafe {
+        ffi::sqlite3_file_control(
+            connection.handle(),
+            c"main".as_ptr(),
+            ffi::SQLITE_FCNTL_HAS_MOVED,
+            (&mut moved as *mut i32).cast(),
+        )
+    };
+    rc == ffi::SQLITE_OK && moved == 0
 }
 
 fn configure_connection(connection: &Connection) -> object_store::Result<()> {
@@ -1071,6 +1107,8 @@ mod schema_tests {
             Bytes::from_static(b"retained"),
             PutOptions::default(),
         )?;
+        assert_eq!(store.read("key")?.body, b"retained");
+        assert!(store.metadata_reader.lock().is_some());
         DirectFileSystem.rename(&path, &held).map_err(db_error)?;
         assert!(store.read("key").is_err());
         assert!(store.read_metadata("key", false).is_err());
@@ -1082,6 +1120,33 @@ mod schema_tests {
         );
         DirectFileSystem.rename(&held, &path).map_err(db_error)?;
         assert_eq!(store.read("key")?.body, b"retained");
+        Ok(())
+    }
+
+    #[test]
+    fn warm_metadata_reader_observes_other_writers_and_does_not_serialize_reads(
+    ) -> object_store::Result<()> {
+        let directory = tempfile::tempdir().map_err(db_error)?;
+        let path = directory.path().join("store.sqlite");
+        let store = LocalStore::open(&path)?;
+        let writer = LocalStore::open(&path)?;
+        let put = |value| {
+            writer.put_sync(
+                "key".into(),
+                Bytes::from_static(value),
+                PutOptions::default(),
+            )
+        };
+        put(b"first")?;
+        let first = store.read("key")?;
+        put(b"second")?;
+        let second = store.clone().read("key")?;
+        assert_ne!(first.etag, second.etag);
+        assert_eq!(second.body, b"second");
+        let checked_out = store.metadata_reader.lock().take().unwrap();
+        assert!(checked_out.is_autocommit());
+        assert_eq!(store.read_metadata("key", false)?.etag, second.etag);
+        assert!(store.metadata_reader.lock().is_some());
         Ok(())
     }
 
