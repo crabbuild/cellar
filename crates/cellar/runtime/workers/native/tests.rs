@@ -569,15 +569,13 @@ async fn source_recovery_retains_unavailable_application_alarms_without_consumin
                     "rejected recovery left a resident connection"
                 );
             }
-            worker.own_cell(
-                scope,
-                Some(CellStorage {
-                    path: path.to_str().unwrap(),
-                    epoch: 1,
-                    replicated_wake: false,
-                    vfs: None,
-                }),
-            )?;
+            let storage = |epoch| Some(CellStorage {
+                path: path.to_str().unwrap(),
+                epoch,
+                replicated_wake: false,
+                vfs: None,
+            });
+            worker.own_cell(scope, storage(1))?;
             {
                 let _installed = worker.cells.install();
                 storage::set_alarm(scope, 0)?;
@@ -609,7 +607,7 @@ async fn source_recovery_retains_unavailable_application_alarms_without_consumin
                 }
                 let _ = receive.try_recv();
             }
-            {
+            let deadline = {
                 let _installed = worker.cells.install();
                 let row = storage::system_sql(
                     scope,
@@ -625,8 +623,23 @@ async fn source_recovery_retains_unavailable_application_alarms_without_consumin
                     row.get("counted_retry"),
                     Some(&crate::application::storage::SqlValue::Integer(0))
                 );
-                assert!(storage::get_alarm(scope).is_some());
-            }
+                storage::get_alarm(scope).unwrap()
+            };
+            // The durable alarm belongs to the next adoption. Releasing a
+            // worker must not report a missing wake source from closed SQLite.
+            let warnings = Arc::new(AtomicUsize::new(0));
+            let count = warnings.clone();
+            let trace = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_writer(move || {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    std::io::sink()
+                })
+                .finish();
+            tracing::subscriber::with_default(trace, || worker.own_cell(scope, None))?;
+            assert_eq!(warnings.load(Ordering::Relaxed), 0);
+            let adopted = worker.own_cell(scope, storage(2))?;
+            assert_eq!(adopted.at_ms(), Some(deadline));
             worker.own_cell(scope, None)?;
             Ok::<_, anyhow::Error>(())
         })
