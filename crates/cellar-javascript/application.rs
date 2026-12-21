@@ -927,7 +927,9 @@ impl JavaScriptApplication {
         })?;
 
         let mut stopped = self.runtime.stopped.subscribe();
-        let mut pending = FuturesUnordered::new();
+        // Most operations complete on their initial poll. Allocate a
+        // readiness queue only for invocations that actually suspend.
+        let mut pending: Option<FuturesUnordered<_>> = None;
         let mut published = false;
         loop {
             ensure!(!*stopped.borrow(), "JavaScript runtime stopped");
@@ -935,7 +937,7 @@ impl JavaScriptApplication {
             // authority. Poll the mailbox while a nested SDK call awaits I/O.
             let event = cellar::asyncrt::select_biased! { "runtime shutdown revokes authority before queued operations";
                 _ = stopped.changed() => anyhow::bail!("JavaScript runtime stopped"),
-                result = pending.next(), if !pending.is_empty() => {
+                result = async { pending.as_mut().expect("pending operations").next().await }, if pending.as_ref().is_some_and(|ops| !ops.is_empty()) => {
                     let (id, encoded, synchronous, response_owner, wrote) = result.expect("nonempty native operation set");
                     // Bridge reservation precedes release of the native frame.
                     self.runtime.respond_parts(invocation, id, encoded?, synchronous, wrote)?;
@@ -1075,13 +1077,11 @@ impl JavaScriptApplication {
                     if !active.load(Ordering::Acquire) {
                         continue;
                     }
-                    let context = context.clone();
-                    let state = state.clone();
-                    let callbacks = callbacks.clone();
-                    let runtime = self.runtime.clone();
-                    let catalog = self.source.rpc.clone();
-                    let rpc_session = rpc_session.clone();
-                    let rpc_enabled = self.source.workers_lifetimes;
+                    let context = &context;
+                    let state = &state;
+                    let callbacks = &callbacks;
+                    let runtime = &self.runtime;
+                    let rpc_session = &rpc_session;
                     let mut operation = Box::pin(async move {
                         // The reservation is retained by the native future even
                         // if the awaiting JavaScript task has already been cancelled.
@@ -1124,7 +1124,7 @@ impl JavaScriptApplication {
                                         Ok(None)
                                     } else {
                                         callback_scope
-                                            .map(|id| callbacks.scope(&context, id))
+                                            .map(|id| callbacks.scope(context, id))
                                             .transpose()
                                     };
                                     match scope {
@@ -1156,12 +1156,19 @@ impl JavaScriptApplication {
                                             ))
                                         }
                                         Ok(scope) => {
+                                            // CallbackScope::run owns its future. Clone the
+                                            // handles only after native admission succeeds.
                                             let scoped_context = context.clone();
+                                            let state = state.clone();
+                                            let callbacks = callbacks.clone();
+                                            let catalog = self.source.rpc.clone();
+                                            let rpc_session = rpc_session.clone();
+                                            let rpc_enabled = self.source.workers_lifetimes;
                                             let operation_name = name.clone();
-                                            let options = runtime.options.clone();
                                             let scope_id = id;
                                             let payload_capacity = runtime.clone();
                                             let future = async move {
+                                                let options = &payload_capacity.options;
                                                 if operation_name == "cell.call" {
                                                     let digest = payload
                                                         .get("contract_digest")
@@ -1290,7 +1297,7 @@ impl JavaScriptApplication {
                                                     &name,
                                                 ) =>
                                             {
-                                                scope.run(&context, future).await
+                                                scope.run(context, future).await
                                             }
                                             _ => future.await,
                                         }
@@ -1341,7 +1348,9 @@ impl JavaScriptApplication {
                             )?;
                             drop(response_owner);
                         }
-                        std::task::Poll::Pending => pending.push(operation),
+                        std::task::Poll::Pending => pending
+                            .get_or_insert_with(FuturesUnordered::new)
+                            .push(operation),
                     }
                 }
                 Event::Complete {

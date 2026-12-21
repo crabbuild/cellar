@@ -35,7 +35,7 @@ pub struct Session {
     request_body: crate::request_body::Reader,
     authority: OnceLock<InvocationAuthority>,
     head: Mutex<Option<Head>>,
-    pipe: Option<(ByteReadable, ByteWriter)>,
+    pipe: Option<OnceLock<(ByteReadable, ByteWriter)>>,
     streaming: Mutex<bool>,
     body_started: AtomicBool,
     body_finished: AtomicBool,
@@ -176,49 +176,41 @@ where
     F: FnOnce(Arc<Session>) -> Fut + Send + 'static,
     Fut: Future<Output = Result<Output>> + Send + 'static,
 {
-    let pipe = IdentityTransformStream::new();
-    let writer = pipe.writable.get_writer()?;
     let (head, mut receive) = oneshot::channel();
     let owned = Arc::new(Session {
         head: Mutex::new(Some(head)),
-        pipe: Some((pipe.readable.clone(), writer)),
+        pipe: Some(OnceLock::new()),
         ..Default::default()
     });
+    let session = owned.clone();
     let producer_context = context.clone();
     let mut driver = Box::pin(async move {
-        struct Producer(ByteReadable, bool);
+        struct Producer<'a>(&'a Session, bool);
 
-        impl Drop for Producer {
+        impl Drop for Producer<'_> {
             fn drop(&mut self) {
-                if !self.1 {
-                    self.0.error(cellar::sdk::web::AbortReason::error(
+                if self.1 {
+                    return;
+                }
+                if let Some((readable, _)) = self.0.pipe() {
+                    readable.error(cellar::sdk::web::AbortReason::error(
                         "guest response producer failed or stopped",
                     ));
                 }
             }
         }
-        let mut producer = Producer(owned.pipe.as_ref().unwrap().0.clone(), false);
-        let writer = &owned.pipe.as_ref().unwrap().1;
-        let result = if retained {
-            make(owned.clone()).await
-        } else {
-            cellar::asyncrt::select_biased! { "disconnect revokes streaming invocation authority";
-                _ = async {
-                    // Producer EOF is distinct from consumer cancellation.
-                    if writer.closed().await.is_ok() {
-                        std::future::pending::<()>().await;
-                    }
-                } => bail!("guest response consumer closed"),
-                result = make(owned.clone()) => result,
-            }
-        };
+        let mut producer = Producer(&owned, false);
+        let result = make(owned.clone()).await;
         let head = owned.head.lock().unwrap().take();
         if let Some(head) = head {
             let _ = head.send(result);
         } else {
             result?;
         }
-        if !owned.body_finished.load(Ordering::Acquire) {
+        if let Some((_, writer)) = owned
+            .pipe()
+            .filter(|_| !owned.body_finished.load(Ordering::Acquire))
+        {
             if owned.body_started.load(Ordering::Acquire) {
                 producer_context.finish_stream(writer).await?;
             } else {
@@ -229,19 +221,8 @@ where
         Ok(())
     });
 
-    struct Cancel(ByteReadable, bool);
-
-    impl Drop for Cancel {
-        fn drop(&mut self) {
-            if self.1 {
-                let _ = self.0.cancel(None);
-            }
-        }
-    }
-    let mut cancel = Cancel(pipe.readable.clone(), true);
     if retained {
         context.wait_until(driver)?;
-        cancel.1 = false;
         return receive.await.context("guest response producer stopped")?;
     }
     // Before the response head, poll SDK operations through the actual handler
@@ -256,13 +237,41 @@ where
         },
     };
     if !completed {
-        context.wait_until_byte_stream(&pipe.readable, driver)?;
+        // The consumer cannot disconnect before we hand off the head. Only
+        // an early response needs a cancellation watcher and producer guard.
+        // Upgrades also use this guard for joined work on a shared group.
+        let (readable, writer) = session.open_pipe()?;
+        let closed = writer.closed();
+        context.wait_until_byte_stream(readable, async move {
+            cellar::asyncrt::select_biased! { "disconnect revokes streaming invocation authority";
+                _ = async {
+                    // Producer EOF is distinct from consumer cancellation.
+                    if closed.await.is_ok() {
+                        std::future::pending::<()>().await;
+                    }
+                } => bail!("guest response consumer closed"),
+                result = driver => result,
+            }
+        })?;
     }
-    cancel.1 = false;
     result
 }
 
 impl Session {
+    fn pipe(&self) -> Option<&(ByteReadable, ByteWriter)> {
+        self.pipe.as_ref()?.get()
+    }
+
+    fn open_pipe(&self) -> Result<&(ByteReadable, ByteWriter)> {
+        let slot = self.pipe.as_ref().context("streaming requires fetch")?;
+        if let Some(pipe) = slot.get() {
+            return Ok(pipe);
+        }
+        let stream = IdentityTransformStream::new();
+        let writer = stream.writable.get_writer()?;
+        Ok(slot.get_or_init(|| (stream.readable, writer)))
+    }
+
     /// Admit one native incoming body without consuming it. Per-read bounds,
     /// invocation checks and cancellation apply before every source pull.
     pub fn request(&self, context: &Context, request: cellar::sdk::Request) -> Result<Value> {
@@ -354,7 +363,7 @@ impl Session {
                 "response already published"
             );
             if output.is_err() {
-                if let Some((readable, _)) = &self.pipe {
+                if let Some((readable, _)) = self.pipe() {
                     // Fail the body immediately while independent retained
                     // work drains under the original invocation authority.
                     readable.error(cellar::sdk::web::AbortReason::error(
@@ -531,6 +540,7 @@ impl Session {
                 else {
                     bail!("upgrade required")
                 };
+                self.open_pipe()?;
                 self.head
                     .lock()
                     .unwrap()
@@ -548,7 +558,7 @@ impl Session {
                 );
                 if !self.body_finished.load(Ordering::Acquire) {
                     context
-                        .finish_stream(&self.pipe.as_ref().unwrap().1)
+                        .finish_stream(&self.pipe().context("response body has not started")?.1)
                         .await?;
                     self.body_finished.store(true, Ordering::Release);
                 }
@@ -559,7 +569,7 @@ impl Session {
                     self.body_started.load(Ordering::Acquire),
                     "response body has not started"
                 );
-                let writer = &self.pipe.as_ref().context("streaming requires fetch")?.1;
+                let writer = &self.pipe().context("streaming requires fetch")?.1;
                 // Both a clean close and a consumer cancellation end production.
                 let _ = writer.closed().await;
                 Ok(Value::Null)
@@ -570,7 +580,7 @@ impl Session {
                 let mut response =
                     values::output_body(context, &value, Vec::new(), limits.max_body_bytes)
                         .context(Validation)?;
-                let (readable, _) = self.pipe.as_ref().context("streaming requires fetch")?;
+                let (readable, _) = self.open_pipe()?;
                 response.stream = Some(cellar::sdk::streams::http_byte_stream(readable)?);
                 self.body_started.store(true, Ordering::Release);
                 let head = self
@@ -594,7 +604,10 @@ impl Session {
                     "stream chunk exceeds body limit"
                 );
                 context
-                    .write_stream_chunk(&self.pipe.as_ref().unwrap().1, bytes)
+                    .write_stream_chunk(
+                        &self.pipe().context("response body has not started")?.1,
+                        bytes,
+                    )
                     .await?;
                 Ok(Value::Null)
             }
@@ -837,6 +850,28 @@ mod tests {
             .reserve_response_slot(1)?
             .retain(response(), 3, false)?;
         Ok((session, field(&metadata, "forward")?.into()))
+    }
+
+    #[test]
+    fn only_streaming_fetches_need_a_response_pipe() -> Result<()> {
+        assert!(Session::default().open_pipe().is_err());
+        let (head, mut response) = oneshot::channel();
+        let buffered = Session {
+            head: Mutex::new(Some(head)),
+            pipe: Some(OnceLock::new()),
+            ..Default::default()
+        };
+        buffered.publish(Ok(Output::Done))?;
+        assert!(matches!(response.try_recv()?, Ok(Output::Done)));
+        assert!(buffered.pipe().is_none());
+
+        let streaming = Session {
+            pipe: Some(OnceLock::new()),
+            ..Default::default()
+        };
+        let first = streaming.open_pipe()?;
+        assert!(std::ptr::eq(first, streaming.open_pipe()?));
+        Ok(())
     }
 
     #[test]

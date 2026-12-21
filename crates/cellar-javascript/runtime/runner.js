@@ -606,7 +606,10 @@
 
             // Always await the original native acknowledgement. A local Promise
             // race would release the waiter before mutation/byte admission settles.
-            const [metadata, replyBody] = await pending;
+            // Embedded V8 can resolve plain replies directly. Node and
+            // attached RPC replies use a metadata/body pair.
+            const reply = await pending;
+            const metadata = typeof reply === "string" ? reply : reply[0];
             if (invalidSignal) throw rpcFailure("InvalidArgument", "unknown");
             const result = parse(metadata);
             if (name.startsWith("filesystem.")) fsEnvelope(result);
@@ -622,7 +625,7 @@
             }
 
             if (name === "cell.call") {
-              if (replyBody instanceof Uint8Array) return replyBody;
+              if (reply[1] instanceof Uint8Array) return reply[1];
               throw rpcFailure("InvalidResponse", "unknown");
             }
 
@@ -2317,7 +2320,10 @@
           failed = true;
         }
         const publish = (value) =>
-          context(id, null, null)._call("workers.lifetime.response", value);
+          (state.context ?? context(id, null, null))._call(
+            "workers.lifetime.response",
+            value,
+          );
         try {
           await publish({ value: encoded, failed });
         } catch {

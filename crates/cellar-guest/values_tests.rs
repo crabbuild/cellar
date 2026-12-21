@@ -115,6 +115,31 @@ fn known_invalid_responses_refuse_without_polling_and_release_the_stream() {
 }
 
 #[test]
+fn buffered_cell_replies_preserve_duplicate_headers_and_binary_bodies() {
+    for body in [vec![], vec![0, 255, 1]] {
+        let (mut response, _, _) = reply(body.clone(), None);
+        response.stream = None;
+        response.headers = vec![("x-test".into(), "a".into()), ("x-test".into(), "b".into())];
+        let status = response.status;
+        let encoded = super::response(response, 3)
+            .now_or_never()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            encoded,
+            json!({
+                "status": status, "headers": [["x-test","a"], ["x-test","b"]],
+                "body": STANDARD.encode(&body)
+            })
+        );
+        let mut request = json!({"url":"http://cell/","method":"POST","headers":encoded["headers"],"body":encoded["body"]});
+        assert_eq!(input(&request, 3).unwrap().headers.len(), 2);
+        request["headers"][1] = json!(["x-test", false]);
+        assert!(input(&request, 3).is_err());
+    }
+}
+
+#[test]
 fn streamed_responses_count_the_buffered_prefix_and_stop_at_first_overflow() {
     let (response, polls, drops) = reply(vec![1, 2], Some(vec![vec![3, 4], vec![5], vec![6]]));
     assert!(response_parts(response, 4).now_or_never().unwrap().is_err());

@@ -4,6 +4,7 @@ use anyhow::{ensure, Context as _, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use cellar::sdk::{http::Response, Context, Request};
 use futures_util::StreamExt;
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 /// An incoming body exceeded the configured limit. Adapters can preserve their
@@ -21,7 +22,9 @@ impl std::error::Error for RequestBodyLimit {}
 
 pub async fn request(context: &Context, request: Request, limit: usize) -> Result<Value> {
     let (mut metadata, bytes) = request_parts(context, request, limit).await?;
-    metadata["body"] = json!(STANDARD.encode(bytes));
+    if !bytes.is_empty() {
+        metadata["body"] = Value::String(STANDARD.encode(bytes));
+    }
     Ok(metadata)
 }
 
@@ -44,9 +47,23 @@ pub async fn request_parts(
         bytes.extend(chunk);
     }
     Ok((
-        json!({ "url":request.url, "method":request.method, "headers":request.headers, "body":"" }),
+        Value::Object(serde_json::Map::from_iter([
+            ("url".into(), Value::String(request.url)),
+            ("method".into(), Value::String(request.method)),
+            ("headers".into(), header_values(request.headers)),
+            ("body".into(), Value::String(String::new())),
+        ])),
         bytes,
     ))
+}
+
+fn header_values(headers: Vec<(String, String)>) -> Value {
+    Value::Array(
+        headers
+            .into_iter()
+            .map(|(name, value)| Value::Array(vec![Value::String(name), Value::String(value)]))
+            .collect(),
+    )
 }
 
 pub fn input(value: &Value, limit: usize) -> Result<Request> {
@@ -57,7 +74,7 @@ pub fn input(value: &Value, limit: usize) -> Result<Request> {
 /// Apply the shared request limits to already decoded, owned body bytes.
 pub fn input_body(value: &Value, bytes: Vec<u8>, limit: usize) -> Result<Request> {
     ensure!(bytes.len() <= limit, RequestBodyLimit);
-    let request_headers: Vec<(String, String)> = serde_json::from_value(value["headers"].clone())?;
+    let request_headers: Vec<(String, String)> = Vec::deserialize(&value["headers"])?;
     headers(&request_headers)?;
     Ok(Request {
         url: field(value, "url")?.into(),
@@ -92,14 +109,16 @@ pub fn output_body(
         "guest response status must be 200..599"
     );
     ensure!(bytes.len() <= limit, "guest response body exceeds limit");
-    let response_headers: Vec<(String, String)> = serde_json::from_value(value["headers"].clone())?;
+    let response_headers: Vec<(String, String)> = Vec::deserialize(&value["headers"])?;
     headers(&response_headers)?;
     Response::new(status as u16, bytes, response_headers).into_http(context)
 }
 
 pub async fn response(response: cellar::engine_api::HttpResponse, limit: usize) -> Result<Value> {
     let (mut metadata, bytes) = response_parts(response, limit).await?;
-    metadata["body"] = json!(STANDARD.encode(bytes));
+    if !bytes.is_empty() {
+        metadata["body"] = Value::String(STANDARD.encode(bytes));
+    }
     Ok(metadata)
 }
 
@@ -130,7 +149,11 @@ pub async fn response_parts(
         }
     }
     Ok((
-        json!({"status":response.status,"headers":response.headers,"body":""}),
+        Value::Object(serde_json::Map::from_iter([
+            ("status".into(), Value::from(response.status)),
+            ("headers".into(), header_values(response.headers)),
+            ("body".into(), Value::String(String::new())),
+        ])),
         response.body,
     ))
 }
