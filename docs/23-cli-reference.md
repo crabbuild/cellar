@@ -120,6 +120,7 @@ Its exit status does not prove that work drained, so read the
 | `--advertise HOST:PORT` | `CELLAR_ADVERTISE` | The address that other nodes dial. Needs an explicit internal listener |
 | `--trust-forwarded-headers` | `CELLAR_TRUST_FORWARDED_HEADERS` | Take the request's scheme and host from your proxy |
 | `--unsafe-public-advertise` | `CELLAR_UNSAFE_PUBLIC_ADVERTISE` | Allow a public advertised address |
+| `--expose-errors` | `CELLAR_EXPOSE_ERRORS` | Send a failed handler's error text to the client |
 | `--control-plane`, `--no-control-plane` | `CELLAR_CLOUD` | Use the managed control plane's configuration, or not |
 
 Keep the internal listener on a private network, because
@@ -166,9 +167,10 @@ cellar sql execute orders --command "SELECT count(*) FROM orders" \
   --bucket "s3://$BUCKET"
 ```
 
-`DATABASE` is a `database_name` that `sql_databases` declares in a `wrangler.jsonc` or
-`wrangler.json` file. Pass that file's directory as the last argument, or run the
-command there. A native `project.json` is not read.
+`DATABASE` is the `database_id` of an `sql` binding in a native `project.json`, or a
+`database_name` in the `sql_databases` of a `wrangler.jsonc`. Pass the file or its
+directory as the last argument, or run the command there. Migrations live in
+`migrations/`. A `project.json` with several databases cannot hold migrations.
 
 ### KV
 

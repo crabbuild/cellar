@@ -250,6 +250,8 @@ pub(super) fn run_observed(
             directory,
         );
         config.maintenance.rebalance = rebalance;
+        // The fault campaigns count outcomes by the text of a failed reply.
+        config.expose_errors = true;
         // Root requests retain admission while nested cell calls settle. Size
         // this finite application limit for the offered benchmark concurrency.
         config.runtime.max_stateless_requests = Some(requests);

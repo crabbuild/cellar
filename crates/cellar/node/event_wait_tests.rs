@@ -314,6 +314,7 @@ fn app() -> Result<(
             drain_pins: Default::default(),
             follower: None,
             trust_forwarded_headers: false,
+            expose_errors: false,
             max_request_body_bytes: 1024,
             operation_deadline_ms: 10,
         },

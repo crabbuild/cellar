@@ -35,17 +35,21 @@ from [main.rs](main.rs):
 
 ```rust
 storage.transaction_sync(|tx| {
+    let job = tx.get_json("job")?.and_then(|v| v.as_u64()).unwrap_or(0);
+    tx.put_json("job", &serde_json::json!(job + 1))?;
     tx.put_json("status", &serde_json::json!("pending"))?;
     tx.set_alarm(support::now_ms() + 500)
 })?;
 ```
 
 ```rust
-Invocation::Alarm { scheduled_ms } => {
-    // Keep the effect and its deduplication marker in one transaction.
+Invocation::Alarm { .. } => {
+    // The alarm can arrive again after a crash or an error. Commit
+    // the effect and the ID of its job together.
     storage.transaction_sync(|tx| {
-        if tx.get_json("last")?.and_then(|v| v.as_i64()) != Some(scheduled_ms) {
-            tx.put_json("last", &serde_json::json!(scheduled_ms))?;
+        let job = tx.get_json("job")?.unwrap_or_default();
+        if tx.get_json("done")?.as_ref() != Some(&job) {
+            tx.put_json("done", &job)?;
             tx.put_json("status", &serde_json::json!("fired"))?;
         }
         Ok(())
@@ -62,14 +66,14 @@ sequenceDiagram
     participant A as Alarm cell
     participant S as Scheduler
     C->>A: POST /alarms/demo
-    Note over A: Commit "pending" and the alarm together
+    Note over A: Commit "pending", the job ID and the alarm together
     A-->>C: pending
     Note over A,S: The alarm survives eviction and restart
-    S->>A: Alarm with its scheduled_ms
-    Note over A: Commit "fired" and the marker together
-    A--xS: Crash before the handler returns
-    S->>A: The same scheduled_ms again
-    Note over A: The marker matches, so nothing changes
+    S->>A: The alarm
+    Note over A: Commit "fired" and the job ID together
+    A--xS: Crash, or an error after the commit
+    S->>A: The alarm again
+    Note over A: This job is done, so nothing changes
     A-->>S: Ok consumes the alarm
 ```
 
@@ -77,7 +81,7 @@ sequenceDiagram
 
 | Concern | Change |
 | --- | --- |
-| Failing handlers | A retry after an error carries a new `scheduled_ms`. Key the marker on your own job ID instead. |
+| An effect outside the cell | Send the job ID as its idempotency key. The marker protects only this cell's state. |
 | Several deadlines | A cell has one alarm, and a new one replaces it. Store every deadline, and arm the earliest. |
 
 Read [alarms](../../docs/08-asynchronous-work.md#alarms) for delivery, retries and

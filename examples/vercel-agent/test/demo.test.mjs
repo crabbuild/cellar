@@ -3,6 +3,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createDemoServer } from "../script/server.mjs";
+import { schemas } from "../dist/tools.js";
 
 async function setup(t) {
   let observerToken = "private-test-token";
@@ -82,6 +83,12 @@ test("SSE sends provider progress before completion and reconnect restores previ
     signal: controller.signal,
   });
   assert.equal((await frame(again.body.getReader())).attempt, 2);
+});
+test("the observer shows the progress of every tool", async (t) => {
+  const { event } = await setup(t);
+  for (const tool of Object.keys(schemas))
+    assert.equal((await event({ type: "tool", tool })).status, 202, tool);
+  assert.equal((await event({ type: "tool", tool: "other" })).status, 400);
 });
 test("local observer authentication, origin protection and worker restart fencing", async (t) => {
   const { origin, event, post } = await setup(t);

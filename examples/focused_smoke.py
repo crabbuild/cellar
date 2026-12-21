@@ -283,7 +283,6 @@ def exercise(name, origin, with_cron):
 
 def run_one(cellar, entry, with_cron, profile=None):
     examples = Path(__file__).resolve().parent
-    extra = {"CELLAR_WEBSOCKET_PEER": "ws://127.0.0.1:9876"} if entry["name"] == "native-websocket" else None
     with tempfile.TemporaryDirectory(prefix="cellar-focused-example-") as temporary:
         root = Path(temporary)
         project = private_project(examples / entry["project"], root)
@@ -292,7 +291,7 @@ def run_one(cellar, entry, with_cron, profile=None):
             config["profile"] = profile
             project.write_text(json.dumps(config))
         selected_profile = config.get("profile", "release")
-        host = Host(cellar, project, root, extra)
+        host = Host(cellar, project, root)
         try:
             persisted = exercise(entry["name"], host.ready(), with_cron)
         except BaseException:
@@ -301,7 +300,7 @@ def run_one(cellar, entry, with_cron, profile=None):
         finally:
             host.stop()
         if persisted:
-            host = Host(cellar, project, root, extra)
+            host = Host(cellar, project, root)
             try:
                 origin = host.ready()
                 for path, options, expected in persisted:

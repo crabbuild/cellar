@@ -155,6 +155,8 @@ async fn start_graph(
         path.to_path_buf(),
     );
     config.maintenance.rebalance = false;
+    // The privacy and durability cases check the text that leaves a guest.
+    config.expose_errors = true;
     config.runtime.handler_budget = Duration::from_millis(250);
     let executor = tokio::runtime::Handle::current();
     let peer_http = reqwest::Client::new();

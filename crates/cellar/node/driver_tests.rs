@@ -266,6 +266,7 @@ async fn host_with_fence_input(
                 public_in_flight: Arc::new(AtomicUsize::new(0)),
                 drain_pins,
                 trust_forwarded_headers: false,
+                expose_errors: false,
                 max_outbound_websockets: 8,
                 max_request_body_bytes: 1 << 20,
                 operation_deadline_ms: 2_000,

@@ -16,7 +16,11 @@ fn main() -> Result<()> {
         options.module_paths = std::env::split_paths(&paths).collect();
     }
     let mut environment = vec![("PYDANTIC_AI_NO_BANNER".to_owned(), "1".to_owned())];
-    for name in ["CELLAR_AGENT_MODEL", "OPENAI_API_KEY"] {
+    for name in [
+        "CELLAR_AGENT_MODEL",
+        "CELLAR_SUPERVISOR_INSTANCE",
+        "OPENAI_API_KEY",
+    ] {
         if let Ok(value) = std::env::var(name) {
             environment.push((name.to_owned(), value));
         }

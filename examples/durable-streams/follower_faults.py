@@ -459,9 +459,11 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path)
     parser.add_argument("--rustfs-image")
     parser.add_argument("--restart-followers", action="store_true", help="SIGKILL every original process and restart followers from retained disks")
-    parser.add_argument("--peer-proof", choices=("bucket", "fleet"), default="fleet", help="explicit destination/consumer proof policy; source always uses fleet proof")
+    parser.add_argument("--peer-proof", choices=("bucket", "fleet"), help="destination/consumer proof policy; source always uses fleet proof (default: fleet, or bucket with --restart-followers)")
     args = parser.parse_args()
+    if args.restart_followers and args.peer_proof == "fleet":
+        parser.error("--restart-followers needs --peer-proof bucket: the drill deletes the producer's disk, which can hold the only other copy of a follower's writes")
     if args.audit:
         print(json.dumps(audit_evidence(args.audit.resolve())), flush=True)
     else:
-        exercise(args.binary.resolve(), (args.output or Path(tempfile.mkdtemp(prefix="cellar-follower-parent-")) / "evidence").resolve(), args.rustfs_image, args.restart_followers, args.peer_proof)
+        exercise(args.binary.resolve(), (args.output or Path(tempfile.mkdtemp(prefix="cellar-follower-parent-")) / "evidence").resolve(), args.rustfs_image, args.restart_followers, args.peer_proof or ("bucket" if args.restart_followers else "fleet"))

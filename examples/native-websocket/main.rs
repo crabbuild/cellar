@@ -1,9 +1,9 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! Outbound WebSockets with event-owned Workers and persistent business cells.
-//! Set CELLAR_WEBSOCKET_PEER to the peer's ws:// or wss:// origin before running.
+//! Set CELLAR_WEBSOCKET_PEER to a ws:// or wss:// origin for the routes that dial out.
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context as _, Result};
 use cellar::sdk::{
     http::Response,
     websocket::{Message, ReadyState, SocketEvent, UpgradeResponse},
@@ -204,7 +204,15 @@ impl Cell for EchoRoom {
     }
 }
 
-struct PeerCell(String);
+/// The address of a path on the server that this host dials.
+fn dial(peer: &Option<String>, path: &str) -> Result<String> {
+    let peer = peer
+        .as_deref()
+        .context("set CELLAR_WEBSOCKET_PEER to call this route")?;
+    Ok(format!("{peer}{path}"))
+}
+
+struct PeerCell(Option<String>);
 
 impl Cell for PeerCell {
     fn invoke(self: Arc<Self>, context: Context, invocation: Invocation) -> HandlerFuture<Output> {
@@ -238,7 +246,7 @@ impl Cell for PeerCell {
                     }
                     storage.put_json("opening", &serde_json::json!(true))?;
                     let socket = context
-                        .connect_websocket(format!("{}/echo", self.0), vec!["cell.v1".into()])
+                        .connect_websocket(dial(&self.0, "/echo")?, vec!["cell.v1".into()])
                         .await?;
                     assert_eq!(socket.ready_state(), ReadyState::Open);
                     socket.send_text(&context, "cell hello")?;
@@ -295,7 +303,7 @@ impl Cell for PeerCell {
     }
 }
 
-fn application(peer: String) -> Result<Arc<dyn Application>> {
+fn application(peer: Option<String>) -> Result<Arc<dyn Application>> {
     let worker_peer = peer.clone();
     Ok(Arc::new(
         Registry::new(move |context, invocation| {
@@ -360,7 +368,7 @@ fn application(peer: String) -> Result<Arc<dyn Application>> {
                     let headers =
                         Headers::from_pairs([("x-session", "first"), ("x-session", "second")])?;
                     return match context
-                        .upgrade_websocket(format!("{peer}/decline"), headers)
+                        .upgrade_websocket(dial(&peer, "/decline")?, headers)
                         .await?
                     {
                         UpgradeResponse::Declined(response) => Ok(Output::Http(response)),
@@ -369,7 +377,7 @@ fn application(peer: String) -> Result<Arc<dyn Application>> {
                 }
                 if url.path() != "/echo" {
                     let result = context
-                        .connect_websocket(format!("{peer}{}", url.path()), vec!["chat.v1".into()])
+                        .connect_websocket(dial(&peer, url.path())?, vec!["chat.v1".into()])
                         .await;
                     return output(
                         &context,
@@ -377,7 +385,7 @@ fn application(peer: String) -> Result<Arc<dyn Application>> {
                     );
                 }
                 let socket = context
-                    .connect_websocket(format!("{peer}/echo"), vec!["chat.v1".into()])
+                    .connect_websocket(dial(&peer, "/echo")?, vec!["chat.v1".into()])
                     .await?;
                 socket.send_text(&context, "hello 🦀")?;
                 socket.send_binary(&context, vec![0, 128, 255])?;
@@ -412,7 +420,7 @@ fn application(peer: String) -> Result<Arc<dyn Application>> {
 }
 
 fn main() -> Result<()> {
-    let peer = std::env::var("CELLAR_WEBSOCKET_PEER")?;
+    let peer = std::env::var("CELLAR_WEBSOCKET_PEER").ok();
     NativeDaemon::local(graph())
         .register("native-websocket-client", "test", move || {
             application(peer.clone())

@@ -72,11 +72,6 @@ impl RaftCellsConfig {
         let archive = &mut self.host.archive;
         archive.limits.max_image_bytes = bytes;
         archive.limits.max_snapshot_bytes = archive.limits.max_snapshot_bytes.max(encoded as u64);
-        let reservation = bytes
-            + self.host.execution.envelope.max_payload_bytes as u64
-            + self.host.execution.envelope.max_header_bytes as u64
-            + 1024;
-        archive.max_unarchived_bytes = archive.max_unarchived_bytes.max(4 * reservation);
 
         let transport = &mut self.infrastructure.transport;
         transport.max_snapshot_image_bytes = transport.max_snapshot_image_bytes.max(bytes);

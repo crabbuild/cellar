@@ -102,6 +102,10 @@ pub struct NodeConfig {
     pub startup: NodeStartupPolicy,
     pub maintenance: NodeMaintenancePolicy,
     pub trust_forwarded_headers: bool,
+    /// Sends the error text of a failed handler to the client. Use it only in
+    /// development, because the text can name SQL, paths and other cells. The
+    /// node logs the text either way.
+    pub expose_errors: bool,
     pub max_request_body_bytes: usize,
     pub generation_max_age: Duration,
 }
@@ -128,6 +132,7 @@ impl NodeConfig {
             startup,
             maintenance: NodeMaintenancePolicy::default(),
             trust_forwarded_headers: false,
+            expose_errors: false,
             max_request_body_bytes: DEFAULT_MAX_REQUEST_BODY_BYTES,
             generation_max_age: Duration::from_secs(60),
         }
@@ -1191,6 +1196,7 @@ async fn prepare(
         public_in_flight: Arc::new(AtomicUsize::new(0)),
         drain_pins,
         trust_forwarded_headers: config.trust_forwarded_headers,
+        expose_errors: config.expose_errors,
         max_outbound_websockets: config.actor.core.max_outbound_websockets,
         max_request_body_bytes: config.max_request_body_bytes,
         operation_deadline_ms: config.actor.core.operation_deadline_ms.unwrap(),

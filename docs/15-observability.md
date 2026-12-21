@@ -183,8 +183,9 @@ let work = node.services().application_work();
 - **Traces carry spans, not logs.** Collect the logs from standard output.
 - **Telemetry never slows requests.** A full queue drops spans and logs `telemetry shed`.
   A collector that stays down loses batches.
-- **A stop loses the last batch.** A missing span does not prove that the work did not
-  happen. Check a receipt or the cell's data.
+- **A crash loses the last batch.** A node that stops waits two seconds for the sink to
+  take it. A missing span does not prove that the work did not happen. Check a receipt or
+  the cell's data.
 
 ## Code map
 

@@ -15,6 +15,23 @@ const types = new Set([
   "completed",
   "failed",
 ]);
+// Every tool in tools.ts. The worker drops its queued previews when an event is
+// refused, so a missing name here stops the live progress of a whole turn.
+const tools = new Set([
+  "increment",
+  "calculate",
+  "lookup",
+  "saveNote",
+  "readState",
+  "createTicket",
+  "readFile",
+  "listFiles",
+  "writeFile",
+  "editFile",
+  "renameFile",
+  "deleteFile",
+  "searchFiles",
+]);
 
 function asset(path) {
   if (path === "/") return ["index.html", "text/html"];
@@ -129,16 +146,7 @@ export function createDemoServer({
             (typeof e.text !== "string" || e.text.length > 32000)) ||
           (e.step !== undefined &&
             (!Number.isInteger(e.step) || e.step < 0 || e.step > 15)) ||
-          (e.tool !== undefined &&
-            (typeof e.tool !== "string" ||
-              ![
-                "increment",
-                "calculate",
-                "lookup",
-                "saveNote",
-                "readState",
-                "createTicket",
-              ].includes(e.tool))) ||
+          (e.tool !== undefined && !tools.has(e.tool)) ||
           (e.count !== undefined &&
             (!Number.isSafeInteger(e.count) || e.count < 0))
         )

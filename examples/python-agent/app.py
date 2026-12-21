@@ -251,8 +251,12 @@ async def checkpoint(ctx, snapshot, state, *, filesystem_checks=(), filesystem_m
 
 async def fetch(request, ctx):
     if request.path == "/health" and request.method == "GET":
-        return Response.json({"framework": "pydantic-ai", "model": os.environ.get("CELLAR_AGENT_MODEL", "demo"),
-                              "free_threaded": "t" in sys.abiflags, "gil_enabled": sys._is_gil_enabled()})
+        response = Response.json({"framework": "pydantic-ai", "model": os.environ.get("CELLAR_AGENT_MODEL", "demo"),
+                                  "free_threaded": "t" in sys.abiflags, "gil_enabled": sys._is_gil_enabled()})
+        # `cellar supervise` accepts an answer only from the process it started.
+        if instance := os.environ.get("CELLAR_SUPERVISOR_INSTANCE"):
+            response.headers.append(("x-cellar-supervisor-instance", instance))
+        return response
     parts = request.path.strip("/").split("/")
     if len(parts) != 2 or parts[0] != "agents" or not NAME.fullmatch(parts[1]):
         return Response.json({"error": "use /agents/NAME"}, 404)

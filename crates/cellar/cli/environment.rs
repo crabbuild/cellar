@@ -203,6 +203,160 @@ const REMOVED_PREFIX: (&str, &str) = (
     "set `vars` in the Wrangler config, or `.dev.vars` for `cellar dev`",
 );
 
+/// Settings that are `0` or `1`.
+const FLAGS: &[&str] = &[
+    "CELLAR_CLOUD",
+    "CELLAR_EXPOSE_ERRORS",
+    "CELLAR_LTX_COMPACTION",
+    "CELLAR_LTX_PAGED",
+    "CELLAR_TRUST_FORWARDED_HEADERS",
+    "CELLAR_UNSAFE_PUBLIC_ADVERTISE",
+];
+
+/// Whole numbers above zero.
+const POSITIVE: &[&str] = &[
+    "CELLAR_ACTIVATIONS",
+    "CELLAR_DEPLOY_POLL_S",
+    "CELLAR_FETCH_TIMEOUT_S",
+    "CELLAR_HANDLER_BUDGET_S",
+    "CELLAR_IDLE_EVICT_S",
+    "CELLAR_LOG_PIPELINE",
+    "CELLAR_LTX_COMPACTIONS",
+    "CELLAR_LTX_COMPACTION_MIN_TXIDS",
+    "CELLAR_LTX_DURABILITY_TIMEOUT_SECS",
+    "CELLAR_MAX_ASSET_FILE_BYTES",
+    "CELLAR_MAX_CELL_REQUESTS",
+    "CELLAR_MAX_OUTBOUND_WEBSOCKETS",
+    "CELLAR_MAX_REQUESTS",
+    "CELLAR_MAX_REQUEST_BODY_BYTES",
+    "CELLAR_MAX_STATELESS_ISOLATES",
+    "CELLAR_OPERATION_DEADLINE_MS",
+    "CELLAR_PLACEMENT_WEIGHT",
+    "CELLAR_RECOVERY_RETRIES",
+    "CELLAR_RECOVERY_RETRY_MS",
+    "CELLAR_RELEASES",
+    "CELLAR_TOKIO_THREADS",
+    "CELLAR_TTL_MS",
+    "CELLAR_WAKER_TICK_MS",
+];
+
+/// Whole numbers that can be zero.
+const OPTIONAL: &[&str] = &[
+    "CELLAR_ADMISSION_WAIT_MS",
+    "CELLAR_ALARM_RESIDENT_MS",
+    "CELLAR_ASSET_CACHE_BYTES",
+    "CELLAR_DEPLOY_MAX_AGE_S",
+    "CELLAR_LOCAL_CACHE_MAX_BYTES",
+    "CELLAR_LOG_HEDGE_MS",
+    "CELLAR_LOG_WINDOW",
+    "CELLAR_LOG_WINDOW_BYTES",
+    "CELLAR_LTX_COVERAGE_CACHE_ENTRIES",
+    "CELLAR_LTX_RETENTION_SECS",
+    "CELLAR_LTX_TRUNCATE_PAGES",
+    "CELLAR_MAX_RESIDENT_CELLS",
+    "CELLAR_MAX_RSS_MB",
+    "CELLAR_READY_FLEET_GATE_MS",
+    "CELLAR_REBALANCE_INTERVAL_MS",
+];
+
+/// Every other name that Cellar reads: text, values that their reader parses,
+/// names that one Cellar process sets for another, and build settings. A test
+/// compares these lists with the source.
+const OTHER: &[&str] = &[
+    "CELLAR_LOG_TRANSPORT",
+    "CELLAR_NODE",
+    "CELLAR_NODE_INVENTORY",
+    "CELLAR_PRESENCE_HEARTBEAT_MS",
+    "CELLAR_PRESSURE_OWNERSHIP",
+    "CELLAR_PYTHON_BUILD_LAYOUT",
+    "CELLAR_PYTHON_INVENTORY",
+    "CELLAR_SHUTDOWN_TOTAL_MS",
+    "CELLAR_ADDR",
+    "CELLAR_ADMIN_TOKEN",
+    "CELLAR_ADMIN_URL",
+    "CELLAR_ADVERTISE",
+    "CELLAR_ASSET_CACHE_DIR",
+    "CELLAR_BUCKET",
+    "CELLAR_CONFIG_DIR",
+    "CELLAR_CONTAINER_DNS",
+    "CELLAR_CONTAINER_PLATFORM",
+    "CELLAR_CONTAINER_RUNTIME",
+    "CELLAR_CONTROL_URL",
+    "CELLAR_DOCKER",
+    "CELLAR_DRAIN_ACCEPT_FAILURE_CHILD",
+    "CELLAR_DRAIN_ACCEPT_FAILURE_LISTEN",
+    "CELLAR_DURABILITY",
+    "CELLAR_ENV",
+    "CELLAR_ESBUILD",
+    "CELLAR_FLEET_POLICY",
+    "CELLAR_FLEET_RECOVERY_ONLY",
+    "CELLAR_INSTANCE_NAME",
+    "CELLAR_LOADER_MAX_ENV_BYTES",
+    "CELLAR_LOADER_MAX_PROPS_BYTES",
+    "CELLAR_LOADER_MAX_WORKERS",
+    "CELLAR_LOADER_MAX_WORKERS_PER_PRINCIPAL",
+    "CELLAR_LOCAL_KV_BINDINGS",
+    "CELLAR_LOCAL_QUEUE_BINDINGS",
+    "CELLAR_LOCAL_WORKFLOW_BINDINGS",
+    "CELLAR_LOCK",
+    "CELLAR_LOG_EVICT_BACKSTOP_MS",
+    "CELLAR_LOG_EVICT_BUDGET_MS",
+    "CELLAR_LOG_EVICT_QUARANTINE_MS",
+    "CELLAR_LOG_EVICT_SUSTAIN_MS",
+    "CELLAR_LOG_FLUSH_MS",
+    "CELLAR_LTX_COMPACTION_MIN_MB",
+    "CELLAR_LTX_HYDRATE_MBPS",
+    "CELLAR_LTX_PAGED_MIN_MB",
+    "CELLAR_MAX_CACHED_ROUTES",
+    "CELLAR_MAX_INBOUND_RPC_BYTES",
+    "CELLAR_MAX_INBOUND_RPC_REQUESTS",
+    "CELLAR_MAX_INBOUND_RPC_TUNNELS",
+    "CELLAR_MAX_NATIVE_RPC_DECODE_BYTES",
+    "CELLAR_MAX_NATIVE_RPC_STACK_BYTES",
+    "CELLAR_MAX_OUTBOUND_RPC_BYTES",
+    "CELLAR_MAX_OUTBOUND_RPC_REQUESTS",
+    "CELLAR_MAX_RPC_RESPONSE_BYTES",
+    "CELLAR_MAX_RPC_TUNNELS_PER_PEER",
+    "CELLAR_NATIVE_DEV",
+    "CELLAR_NATIVE_FLEET",
+    "CELLAR_NATIVE_TARGET",
+    "CELLAR_OTEL",
+    "CELLAR_OTEL_BUCKET",
+    "CELLAR_OTEL_FLUSH_BYTES",
+    "CELLAR_OTEL_FLUSH_MS",
+    "CELLAR_OTEL_RETENTION",
+    "CELLAR_PORT_RELAY",
+    "CELLAR_PYTHON_RUNTIME_DIR",
+    "CELLAR_REEXEC_PROBE_SIGNING_KEY",
+    "CELLAR_RPC_TUNNEL_IDLE_MS",
+    "CELLAR_SHUTDOWN_REPORT_JSON",
+    "CELLAR_SUPERVISOR_INSTANCE",
+    "CELLAR_WATCH",
+];
+
+/// Names for this repository's own test and development processes.
+const INTERNAL: &[&str] = &["CELLAR_CONFORMANCE_", "CELLAR_INTERNAL_", "CELLAR_TEST_"];
+
+/// The `CELLAR_` variables of this process that no part of Cellar reads. A
+/// misspelled limit is one of them, and would otherwise look as if it applied.
+pub fn unread() -> Vec<String> {
+    let mut names: Vec<_> = std::env::vars_os()
+        .map(|(name, _)| name.to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("CELLAR_") && !is_read(name))
+        .collect();
+    names.sort();
+    names
+}
+
+fn is_read(name: &str) -> bool {
+    [FLAGS, POSITIVE, OPTIONAL, OTHER]
+        .iter()
+        .any(|names| names.contains(&name))
+        || REMOVED.iter().any(|removed| removed.name == name)
+        || name.starts_with(REMOVED_PREFIX.0)
+        || INTERNAL.iter().any(|prefix| name.starts_with(prefix))
+}
+
 /// Validate every typed production variable before the runtime starts.
 ///
 /// Some consumers cache a value or read it from a synchronous callback, so
@@ -228,61 +382,15 @@ pub fn validate() -> anyhow::Result<()> {
         bail!("{name} is removed; {replacement}");
     }
 
-    for name in [
-        "CELLAR_CLOUD",
-        "CELLAR_LTX_COMPACTION",
-        "CELLAR_LTX_PAGED",
-        "CELLAR_TRUST_FORWARDED_HEADERS",
-        "CELLAR_UNSAFE_PUBLIC_ADVERTISE",
-    ] {
+    for name in FLAGS {
         flag(name, false)?;
     }
 
-    for name in [
-        "CELLAR_ACTIVATIONS",
-        "CELLAR_DEPLOY_POLL_S",
-        "CELLAR_FETCH_TIMEOUT_S",
-        "CELLAR_HANDLER_BUDGET_S",
-        "CELLAR_IDLE_EVICT_S",
-        "CELLAR_LOG_PIPELINE",
-        "CELLAR_LTX_COMPACTIONS",
-        "CELLAR_LTX_COMPACTION_MIN_TXIDS",
-        "CELLAR_LTX_DURABILITY_TIMEOUT_SECS",
-        "CELLAR_MAX_CELL_REQUESTS",
-        "CELLAR_MAX_ASSET_FILE_BYTES",
-        "CELLAR_MAX_OUTBOUND_WEBSOCKETS",
-        "CELLAR_MAX_REQUEST_BODY_BYTES",
-        "CELLAR_MAX_REQUESTS",
-        "CELLAR_RECOVERY_RETRY_MS",
-        "CELLAR_RECOVERY_RETRIES",
-        "CELLAR_MAX_STATELESS_ISOLATES",
-        "CELLAR_OPERATION_DEADLINE_MS",
-        "CELLAR_PLACEMENT_WEIGHT",
-        "CELLAR_RELEASES",
-        "CELLAR_TOKIO_THREADS",
-        "CELLAR_TTL_MS",
-        "CELLAR_WAKER_TICK_MS",
-    ] {
+    for name in POSITIVE {
         positive::<u64>(name)?;
     }
 
-    for name in [
-        "CELLAR_ADMISSION_WAIT_MS",
-        "CELLAR_ALARM_RESIDENT_MS",
-        "CELLAR_ASSET_CACHE_BYTES",
-        "CELLAR_DEPLOY_MAX_AGE_S",
-        "CELLAR_LOCAL_CACHE_MAX_BYTES",
-        "CELLAR_LTX_TRUNCATE_PAGES",
-        "CELLAR_LTX_COVERAGE_CACHE_ENTRIES",
-        "CELLAR_LTX_RETENTION_SECS",
-        "CELLAR_LOG_HEDGE_MS",
-        "CELLAR_LOG_WINDOW",
-        "CELLAR_LOG_WINDOW_BYTES",
-        "CELLAR_MAX_RESIDENT_CELLS",
-        "CELLAR_MAX_RSS_MB",
-        "CELLAR_READY_FLEET_GATE_MS",
-        "CELLAR_REBALANCE_INTERVAL_MS",
-    ] {
+    for name in OPTIONAL {
         optional::<u64>(name)?;
     }
 
@@ -403,4 +511,72 @@ where
     T::Err: std::fmt::Display,
 {
     Ok(positive(name)?.unwrap_or(default))
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn sources(directory: &Path, files: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if path.is_dir() {
+                if !matches!(
+                    name.as_str(),
+                    "tests" | "examples" | "target" | "node_modules"
+                ) {
+                    sources(&path, files);
+                }
+            } else if name.ends_with(".rs") && !name.ends_with("tests.rs") && name != "build.rs" {
+                files.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn every_name_in_the_source_is_listed() {
+        let mut files = Vec::new();
+        for name in [
+            "cellar",
+            "cellar-ltx",
+            "cellar-container",
+            "cellar-egress",
+            "cellar-guest",
+            "cellar-javascript",
+            "cellar-python",
+        ] {
+            // A published package has no sibling crates.
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(name);
+            if root.is_dir() {
+                sources(&root, &mut files);
+            }
+        }
+        let mut missing = std::collections::BTreeSet::new();
+        for path in files {
+            let text = std::fs::read_to_string(&path).unwrap();
+            missing.extend(
+                text.split('"')
+                    .filter(|name| name.starts_with("CELLAR_") && !name.ends_with('_'))
+                    .filter(|name| {
+                        name.bytes().all(|byte| {
+                            byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_'
+                        })
+                    })
+                    .filter(|name| !is_read(name))
+                    .map(str::to_owned),
+            );
+        }
+        assert!(missing.is_empty(), "add to the lists: {missing:?}");
+    }
+
+    #[test]
+    fn a_misspelled_name_is_not_read() {
+        assert!(is_read("CELLAR_MAX_RSS_MB") && is_read("CELLAR_BUCKET"));
+        // Built from parts, so the source scan above does not take them as names.
+        assert!(!is_read(concat!("CELLAR_", "MAX_RSS")));
+        assert!(!is_read(concat!("CELLAR_", "BUKET")));
+    }
 }

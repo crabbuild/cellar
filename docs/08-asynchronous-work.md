@@ -47,15 +47,18 @@ it in the same cell:
 
 ```rust
 storage.transaction_sync(|tx| {
+    let job = tx.get_json("job")?.and_then(|v| v.as_u64()).unwrap_or(0);
+    tx.put_json("job", &serde_json::json!(job + 1))?;
     tx.put_json("status", &serde_json::json!("pending"))?;
     tx.set_alarm(support::now_ms() + 500)
 })?;
 
 // Later, in the same cell's `invoke`:
-Invocation::Alarm { scheduled_ms } => {
+Invocation::Alarm { .. } => {
     storage.transaction_sync(|tx| {
-        if tx.get_json("last")?.and_then(|v| v.as_i64()) != Some(scheduled_ms) {
-            tx.put_json("last", &serde_json::json!(scheduled_ms))?;
+        let job = tx.get_json("job")?.unwrap_or_default();
+        if tx.get_json("done")?.as_ref() != Some(&job) {
+            tx.put_json("done", &job)?;
             tx.put_json("status", &serde_json::json!("fired"))?;
         }
         Ok(())
@@ -70,7 +73,7 @@ Invocation::Alarm { scheduled_ms } => {
 | Time | Never before the deadline. Later when the owner is busy or recovering. |
 | Settlement | `Ok` consumes the alarm. An alarm that the handler sets or deletes takes priority. |
 | Retry | An error or a panic retries with [backoff](../crates/cellar-logic/alarm.rs). After six failed retries the alarm is deleted, so keep the job itself in cell state. |
-| After a crash | The alarm fires again with the same `scheduled_ms`. A retry after a failure carries a new value, so key on your own job ID if the handler can fail after it commits. |
+| After a crash | The alarm fires again with the same `scheduled_ms`. A retry after a failure carries a new value, so key the effect on your own job ID, as above. |
 | Several deadlines | A new alarm replaces the pending one. Store every deadline and arm the earliest. |
 
 ## Cron schedules

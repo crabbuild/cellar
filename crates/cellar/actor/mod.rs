@@ -1346,9 +1346,10 @@ pub struct AppHandle {
     /// Whether forwarded scheme and host headers can set `request.url`.
     /// The default is false because a direct client controls both headers.
     pub trust_forwarded_headers: bool,
-    /// The maximum body size for public Worker ingress and direct Durable
-    /// Object ingress. The same value must govern both entry points because a
-    /// caller can choose either route for an ordinary Durable Object.
+    /// Whether the public reply of a failed handler holds its error text.
+    pub expose_errors: bool,
+    /// The maximum body size for public Worker ingress. The signed internal
+    /// routes have the smaller limit of the peer protocol.
     pub max_request_body_bytes: usize,
     /// The complete retry budget for a contradicted remote ownership
     /// generation. This is the same operation deadline that bounds the

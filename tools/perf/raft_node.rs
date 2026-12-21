@@ -242,10 +242,9 @@ async fn main() -> Result<()> {
         (1..=2).contains(&archive_batch_groups),
         "invalid archive batch size"
     );
+    // Applied to the log's retention below, which is what bounds this debt.
     let archive_max_unarchived_mib: u64 = std::env::var("RAFT_ARCHIVE_MAX_UNARCHIVED_MIB")
-        .unwrap_or_else(|_| {
-            (RaftArchiveOptions::default().max_unarchived_bytes / (1024 * 1024)).to_string()
-        })
+        .unwrap_or_else(|_| "256".into())
         .parse()?;
     ensure!(
         (1..=16_384).contains(&archive_max_unarchived_mib),
@@ -470,7 +469,6 @@ async fn main() -> Result<()> {
     host.archive.max_producers = archive_producers;
     host.archive.max_blocking_jobs = archive_blocking_jobs;
     host.archive.max_batch_groups = archive_batch_groups;
-    host.archive.max_unarchived_bytes = archive_max_unarchived_bytes;
     host.node_profile = Some(RaftNodeProfile {
         pool: "static-perf".into(),
         region: "local".into(),

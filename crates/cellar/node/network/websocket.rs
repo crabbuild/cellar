@@ -316,7 +316,8 @@ pub(super) async fn reply_without_upgrade(
 ///
 /// Dropping a Worker socket or a tunnel claim releases it, and a local cell
 /// socket needs the explicit close. workerd's 500 has an empty body; cellar
-/// names the `TypeError` in the body, as it does for any other Worker failure.
+/// names the `TypeError` in the body, because the text is fixed and tells the
+/// developer what to change.
 pub(super) async fn refuse_websocket_without_upgrade(
     app: &AppHandle,
     websocket: HttpResponseWebSocket,
@@ -1344,6 +1345,7 @@ where
     };
     let runtime = app.runtime.as_ref().expect("WebSocket runtime checked");
     let body_started = Instant::now();
+    let path = request.uri().path().to_owned();
     let (url, method, body, headers) = match request_payload(
         request,
         app.trust_forwarded_headers,
@@ -1375,10 +1377,7 @@ where
                     status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
                 },
             );
-            return response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Worker failed: {error:#}"),
-            );
+            return super::handler_failure(&app, &path, &error);
         }
     };
     let worker_dispatch_us = worker_started.elapsed().as_micros() as u64;

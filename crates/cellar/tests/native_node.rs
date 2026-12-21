@@ -25,6 +25,8 @@ mod node_filesystem_fairness;
 mod node_filesystem_faults;
 #[path = "support/node_http.rs"]
 mod node_http;
+#[path = "support/node_ingress.rs"]
+mod node_ingress;
 #[path = "support/node_preserve.rs"]
 mod node_preserve;
 #[path = "support/node_retirement.rs"]
@@ -2563,17 +2565,25 @@ async fn management_crons_report_pending_until_embedded_host_adopts() -> Result<
     initial.primary.crons = manifest.crons;
     let mut node = Node::start(config, services, initial, applications("cron", None)?).await?;
     ready(&node).await?;
-    let anonymous = reqwest::Client::new()
-        .post(format!(
-            "http://{}/do/.cron:embedded-node",
-            node.info().internal_address
-        ))
-        .json(&json!({"op":"history","query":{}}))
+    let direct = "/do/.cron:embedded-node";
+    let query = serde_json::to_vec(&json!({"op":"history","query":{}}))?;
+    let request = || {
+        reqwest::Client::new()
+            .post(format!("http://{}{direct}", node.info().internal_address))
+            .body(query.clone())
+    };
+    let anonymous = request().send().await?;
+    ensure!(
+        anonymous.status() == reqwest::StatusCode::UNAUTHORIZED,
+        "anonymous cron inspection was not refused"
+    );
+    let signed = PeerAuth::new([11; 32], "diagnostics")?
+        .sign(request(), "POST", direct, &query, &node.info().node)?
         .send()
         .await?;
     ensure!(
-        anonymous.status() == reqwest::StatusCode::FORBIDDEN,
-        "anonymous cron inspection was not refused"
+        signed.status() == reqwest::StatusCode::FORBIDDEN,
+        "the direct cell route served a runtime class"
     );
     let client = FleetClient::new(bucket.clone(), false);
     let saved = management

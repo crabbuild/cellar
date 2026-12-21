@@ -35,8 +35,6 @@ them:
 | Route | What it allows |
 | --- | --- |
 | `GET /state` | Read cell names, load and ownership |
-| `/do/<scope>` | Call any of your cells directly, past your handler and its authorization |
-| `/cell/<scope>`, `/evict/<scope>` | Start a cell, or remove it from memory |
 | `POST /reload`, `POST /rebalance/pause` | Change which deployment runs, or stop balancing |
 | `POST /shutdown` | Stop the node |
 
@@ -44,10 +42,12 @@ them:
   your firewall.
 - Never route the port through a public load balancer or an application proxy.
 - Cellar refuses a public IP address in `--advertise` unless you add
-  `--unsafe-public-advertise`. It does not resolve DNS names, so check where a name points.
+  `--unsafe-public-advertise`. It only warns when a name resolves to a public address, so
+  check where a name points from each peer.
 
-The remaining routes carry cell data, commits and management calls between nodes. Each
-request is signed with a key that the fleet shares:
+The remaining routes carry cell data, commits and management calls between nodes.
+Operator calls such as `/do/<scope>` and `/evict/<scope>` use them too. Each request is
+signed with a key that the fleet shares:
 
 | Property | Behavior |
 | --- | --- |
@@ -156,8 +156,9 @@ those files out of Git.
 - **Outbound requests:** Cellar does not filter destinations. Check URLs that come from
   users against an allowlist, and block internal addresses in your network. Only a worker
   that you load can be cut off, with [`Outbound::Deny`](../examples/facets/README.md#adapt-it).
-- **Error replies:** an error that your root handler returns reaches the client as the
-  text of a 500 reply, with all its causes. Catch it, log it, and answer in your own words.
+- **Error replies:** an error that your root handler returns becomes a 500 reply that says
+  only `Worker failed`, and the node logs it. `--expose-errors` adds the error text and
+  its causes, so use it only in development.
 - **Logs and traces:** they can contain cell names and URLs. Restrict who reads them.
 
 ## Give people narrow access

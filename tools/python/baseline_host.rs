@@ -155,6 +155,8 @@ pub(super) async fn drive(
         arguments.directory.join("disk"),
     );
     config.maintenance.rebalance = false;
+    // The body limit case checks the refusal's text.
+    config.expose_errors = true;
     config.runtime.handler_budget = Duration::from_secs(5);
     #[cfg(feature = "embed")]
     if arguments.mode == "python-defaults" {

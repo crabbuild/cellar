@@ -444,8 +444,17 @@ impl Event {
     }
 }
 
+/// What the exporter task receives, in order. Events stay unboxed, as they were
+/// before flushes shared the channel: a box would cost each span an allocation.
+#[allow(clippy::large_enum_variant)]
+enum Message {
+    Event(Event),
+    /// Ship everything before this message, then answer.
+    Flush(tokio::sync::oneshot::Sender<()>),
+}
+
 struct Telemetry {
-    tx: tokio::sync::mpsc::Sender<Event>,
+    tx: tokio::sync::mpsc::Sender<Message>,
     dropped: AtomicU64,
     sampler: Sampler,
     parent_based: bool,
@@ -611,8 +620,26 @@ fn send(event: Event) {
     let Some(telemetry) = TELEMETRY.get() else {
         return;
     };
-    if telemetry.tx.try_send(event).is_err() {
+    if telemetry.tx.try_send(Message::Event(event)).is_err() {
         telemetry.dropped.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Ship everything recorded so far. The host calls this when it stops serving,
+/// so the final batch leaves with it. A sink that does not answer within `limit`
+/// loses that batch and cannot hold the process.
+pub(crate) async fn flush(limit: Duration) {
+    let Some(telemetry) = TELEMETRY.get() else {
+        return;
+    };
+    let (done, shipped) = tokio::sync::oneshot::channel();
+    let request = async {
+        if telemetry.tx.send(Message::Flush(done)).await.is_ok() {
+            let _ = shipped.await;
+        }
+    };
+    if tokio::time::timeout(limit, request).await.is_err() {
+        tracing::warn!("the telemetry sink did not answer; the last batch is lost");
     }
 }
 
@@ -909,7 +936,7 @@ fn flatten<T>(joined: Result<anyhow::Result<T>, tokio::task::JoinError>) -> anyh
 /// interval with traffic. Encode on the blocking pool; PUT as ordinary
 /// async I/O.
 async fn pump(
-    mut rx: tokio::sync::mpsc::Receiver<Event>,
+    mut rx: tokio::sync::mpsc::Receiver<Message>,
     sink: SinkRuntime,
     node: String,
     region: String,
@@ -921,9 +948,14 @@ async fn pump(
     loop {
         let deadline = tokio::time::Instant::now() + flush;
         let mut bytes = 0usize;
+        let mut flushed = None;
         loop {
             match tokio::time::timeout_at(deadline, rx.recv()).await {
-                Ok(Some(event)) => {
+                Ok(Some(Message::Flush(done))) => {
+                    flushed = Some(done);
+                    break;
+                }
+                Ok(Some(Message::Event(event))) => {
                     bytes += event.approx_bytes();
                     batch.push(event);
                     // Firehose semantics: the size trigger cuts a batch
@@ -937,6 +969,9 @@ async fn pump(
             }
         }
         if batch.is_empty() {
+            if let Some(done) = flushed {
+                let _ = done.send(());
+            }
             continue;
         }
         let mut spans = Vec::new();
@@ -956,6 +991,9 @@ async fn pump(
         );
         if dropped > 0 {
             tracing::warn!(dropped, "telemetry shed");
+        }
+        if let Some(done) = flushed {
+            let _ = done.send(());
         }
     }
 }
@@ -1263,4 +1301,56 @@ pub fn encode_logs(logs: &[Log], node: &str, region: &str) -> anyhow::Result<Vec
 
     group.close()?;
     Ok(writer.into_inner()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_flush_ships_the_open_batch_before_its_interval_ends() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (seen, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let collector = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+            seen.send(uri.path().to_owned()).unwrap();
+            async {}
+        });
+        tokio::spawn(async move { axum::serve(listener, collector).await.unwrap() });
+        let sink = SinkRuntime::Otlp {
+            client: reqwest::Client::new(),
+            traces_url: format!("http://{address}/v1/traces"),
+            logs_url: format!("http://{address}/v1/logs"),
+            headers: Vec::new(),
+        };
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let text = String::from;
+        let hour = Duration::from_secs(3_600);
+        tokio::spawn(pump(
+            rx,
+            sink,
+            text("node"),
+            text("region"),
+            text("service"),
+            hour,
+            usize::MAX,
+        ));
+        let ids = TraceIds {
+            trace_id: [1; 16],
+            span_id: [2; 8],
+        };
+        let span = Event::Span(Span::new(ids, "request", KIND_SERVER));
+        assert!(tx.send(Message::Event(span)).await.is_ok());
+        // The second flush finds an empty batch, and still answers.
+        for _ in 0..2 {
+            let (done, shipped) = tokio::sync::oneshot::channel();
+            assert!(tx.send(Message::Flush(done)).await.is_ok());
+            tokio::time::timeout(Duration::from_secs(10), shipped)
+                .await
+                .expect("the exporter answers")
+                .expect("the exporter is alive");
+        }
+        assert_eq!(requests.try_recv().unwrap(), "/v1/traces");
+        assert!(requests.try_recv().is_err());
+    }
 }
