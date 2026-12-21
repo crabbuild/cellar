@@ -6,14 +6,14 @@ Values, codecs and web primitives that Cellar's runtime and language adapters sh
 structured values, RPC envelopes, hashing, compression, streams, URLs and forms.
 
 They work on plain Rust values, without a node, a cell or a JavaScript engine.
-Applications reach them through [`cellar::sdk`](https://github.com/crabbuild/cellar/blob/v0.2.4/crates/cellar/README.md).
+Applications reach them through [`cellar::sdk`](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar/README.md).
 
-![Caller-owned Rust values pass through native primitives to owned results; the host separately supplies runtime authority.](https://raw.githubusercontent.com/crabbuild/cellar/v0.2.4/docs/diagrams/native-primitives.svg)
+![Caller-owned Rust values pass through native primitives to owned results; the host separately supplies runtime authority.](https://raw.githubusercontent.com/crabbuild/cellar/v0.3.0/docs/diagrams/native-primitives.svg)
 
 ## Use a primitive
 
 Compress and hash a text in chunks, then read it back. From
-[examples/primitives.rs](https://github.com/crabbuild/cellar/blob/v0.2.4/crates/cellar-native/examples/primitives.rs):
+[examples/primitives.rs](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-native/examples/primitives.rs):
 
 ```rust
 let mut compressor = CompressionStream::new("gzip", false).unwrap();
@@ -39,13 +39,13 @@ bucket and no running application.
 
 | Module | Provides |
 | --- | --- |
-| [`cell_id`](https://github.com/crabbuild/cellar/blob/v0.2.4/crates/cellar-native/cell_id.rs) | Cell IDs, derived from a namespace and a name |
-| [`clone`](https://github.com/crabbuild/cellar/blob/v0.2.4/crates/cellar-native/clone/mod.rs) | Structured values: graphs, cycles, typed buffers and dates |
-| [`rpc`](https://github.com/crabbuild/cellar/blob/v0.2.4/crates/cellar-native/rpc.rs) | The envelope that carries a result or a remote error |
-| [`json`](https://github.com/crabbuild/cellar/blob/v0.2.4/crates/cellar-native/json.rs), [`sql`](https://github.com/crabbuild/cellar/blob/v0.2.4/crates/cellar-native/sql/mod.rs) | Conversion to JSON and to SQL parameters |
-| [`streams`](https://github.com/crabbuild/cellar/blob/v0.2.4/crates/cellar-native/streams.rs), [`web`](https://github.com/crabbuild/cellar/blob/v0.2.4/crates/cellar-native/web/mod.rs) | Byte streams, URLs, headers, forms, abort signals and events |
-| [`encoding`](https://github.com/crabbuild/cellar/blob/v0.2.4/crates/cellar-native/encoding.rs), [`compression`](https://github.com/crabbuild/cellar/blob/v0.2.4/crates/cellar-native/compression.rs), [`crypto`](https://github.com/crabbuild/cellar/blob/v0.2.4/crates/cellar-native/crypto.rs) | Text encodings, compression, hashes, keys and signatures |
-| [`call_order`](https://github.com/crabbuild/cellar/blob/v0.2.4/crates/cellar-native/call_order.rs), [`event_context`](https://github.com/crabbuild/cellar/blob/v0.2.4/crates/cellar-native/event_context.rs) | The order of calls, and the state of one event |
+| [`cell_id`](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-native/cell_id.rs) | Cell IDs, derived from a namespace and a name |
+| [`clone`](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-native/clone/mod.rs) | Structured values: graphs, cycles, typed buffers and dates |
+| [`rpc`](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-native/rpc.rs) | The envelope that carries a result or a remote error |
+| [`json`](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-native/json.rs), [`sql`](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-native/sql/mod.rs) | Conversion to JSON and to SQL parameters |
+| [`streams`](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-native/streams.rs), [`web`](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-native/web/mod.rs) | Byte streams, URLs, headers, forms, abort signals and events |
+| [`encoding`](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-native/encoding.rs), [`compression`](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-native/compression.rs), [`crypto`](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-native/crypto.rs) | Text encodings, compression, hashes, keys and signatures |
+| [`call_order`](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-native/call_order.rs), [`event_context`](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-native/event_context.rs) | The order of calls, and the state of one event |
 
 ## What belongs here
 
@@ -77,9 +77,9 @@ python3 tools/check_native_dependencies.py
 ```
 
 A change to an encoding, an identity or an error envelope also needs the
-[SDK integration tests](https://github.com/crabbuild/cellar/blob/v0.2.4/docs/19-testing-qualification.md), because the Python and
+[SDK integration tests](https://github.com/crabbuild/cellar/blob/v0.3.0/docs/19-testing-qualification.md), because the Python and
 JavaScript adapters read the same bytes.
 
-[Routing and RPC](https://github.com/crabbuild/cellar/blob/v0.2.4/docs/07-routing-rpc.md) and
-[integrations](https://github.com/crabbuild/cellar/blob/v0.2.4/docs/09-integrations.md) show these values from the application's
+[Routing and RPC](https://github.com/crabbuild/cellar/blob/v0.3.0/docs/07-routing-rpc.md) and
+[integrations](https://github.com/crabbuild/cellar/blob/v0.3.0/docs/09-integrations.md) show these values from the application's
 side.
