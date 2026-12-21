@@ -1,6 +1,6 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Real CAS/readback under two distinct lease-renewal response losses.
+//! Node authority during cold startup and delayed lease renewal.
 use super::*;
 use anyhow::Result;
 use futures_util::stream::BoxStream;
@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 struct RenewalDelay {
     store: Arc<dyn ObjectStore>,
     key: String,
+    delay_initial: bool,
     armed: AtomicBool,
     maximum_expiry: Arc<AtomicU64>,
     attempts: AtomicUsize,
@@ -51,6 +52,13 @@ impl ObjectStore for RenewalDelay {
                     .and_then(|value| value["expires_ms"].as_u64())
             })
             .flatten();
+        if self.delay_initial
+            && expiry.is_some()
+            && self.maximum_expiry.load(Ordering::Acquire) == 0
+        {
+            // Let an eager first maintenance tick race the initial lease CAS.
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
         let attempt = expiry
             .filter(|expiry| {
                 self.armed.load(Ordering::Acquire)
@@ -153,14 +161,11 @@ impl ObjectStore for RenewalDelay {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_late_committed_renewal_keeps_time_for_actual_readback() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let core = Executor::new("lease-readback-budget")?;
-    let mut bucket = Bucket::open_dev(&directory.path().join("fleet.sqlite"))?;
+fn delay_lease(bucket: &mut Bucket, name: &str, delay_initial: bool) -> Arc<RenewalDelay> {
     let fault = Arc::new(RenewalDelay {
         store: bucket.cas_store.clone(),
-        key: format!("{}nodes/lease-budget.json", bucket.prefix),
+        key: format!("{}nodes/{name}.json", bucket.prefix),
+        delay_initial,
         armed: AtomicBool::new(false),
         maximum_expiry: Arc::new(AtomicU64::new(0)),
         attempts: AtomicUsize::new(0),
@@ -170,6 +175,60 @@ async fn a_late_committed_renewal_keeps_time_for_actual_readback() -> Result<()>
     });
     bucket.store = fault.clone();
     bucket.cas_store = fault.clone();
+    fault
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_fleet_sample_includes_the_cold_start_lease() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let core = Executor::new("cold-fleet")?;
+    let mut bucket = Bucket::open_dev(&directory.path().join("fleet.sqlite"))?;
+    let fault = delay_lease(&mut bucket, "cold", true);
+    let (mut config, services) = inputs(
+        "cold",
+        &directory.path().join("node"),
+        &core,
+        Some(bucket.clone()),
+        0,
+    )
+    .await?;
+    config.maintenance.fleet_sample_period = Duration::from_secs(5);
+    config.actor.lease_ttl_ms = 5_000;
+    config.startup.recovery_retry_backoff = Duration::from_secs(5);
+    let node = Node::start(config, services, graph(), applications("cold", None)?).await?;
+    let owner = cellar::ownership_store::BucketOwnership::new(
+        bucket.clone(),
+        bucket,
+        "observer".into(),
+        String::new(),
+    );
+    // Finish before a second tick. Reading the published sample must not
+    // perform a refresh on behalf of the node under test.
+    let observer = ExecutionDomain::new(tokio::runtime::Handle::current());
+    let first = observer
+        .run(tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some((_, peers)) = owner.published_capacity_sample().await? {
+                    return Ok::<_, anyhow::Error>(peers);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }))
+        .await;
+    observer.shutdown().await;
+    stopped(node).await?;
+    ensure!(fault.maximum_expiry.load(Ordering::Acquire) > 0);
+    let peers = first?.context("first fleet sample did not publish")??;
+    ensure!(peers.len() == 1 && peers[0].node == "cold");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_committed_renewal_keeps_time_for_actual_readback() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let core = Executor::new("lease-readback-budget")?;
+    let mut bucket = Bucket::open_dev(&directory.path().join("fleet.sqlite"))?;
+    let fault = delay_lease(&mut bucket, "lease-budget", false);
     let (mut config, mut services) = inputs(
         "lease-budget",
         &directory.path().join("node"),
