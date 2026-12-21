@@ -613,14 +613,18 @@ fn exercise_placement(placement: Placement) -> Result<()> {
                 loop {
                     let (now, peers) = observer
                         .run(async {
-                            // A joining runner can advertise slots before the shared
-                            // sample used for placement even includes its identity.
-                            // The other scenarios leave refreshes to the tested nodes.
-                            let peers = if replace {
-                                ownership.read_shared_capacity_peers(SAMPLE_MS).await?.1
-                            } else {
-                                ownership.read_capacity_peers().await?
-                            };
+                            let mut peers = ownership.read_capacity_peers().await?;
+                            if separate_ingress {
+                                // The live lease can show zero slots while placement
+                                // still sees the rejected start sample. Observe both
+                                // without racing the tested nodes for refresh.
+                                let published = ownership.published_capacity_sample().await?;
+                                peers.retain(|peer| {
+                                    published
+                                        .as_ref()
+                                        .is_some_and(|(_, view)| view.contains(peer))
+                                });
+                            }
                             Ok::<_, anyhow::Error>((cellar::ownership_store::now_ms(), peers))
                         })
                         .await??;

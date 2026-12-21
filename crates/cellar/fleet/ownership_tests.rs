@@ -241,6 +241,46 @@ fn ready_sample(started_ms: u64) -> anyhow::Result<Vec<u8>> {
 }
 
 #[tokio::test]
+async fn observing_capacity_never_claims_a_refresh_or_scans_leases() -> anyhow::Result<()> {
+    with_owner(|store, bucket, owner| async move {
+        store.refuse_listing.store(true, Ordering::SeqCst);
+        assert!(owner.published_capacity_sample().await?.is_none());
+        assert_eq!(store.take_requests(), (1, 0));
+
+        let at = now_ms() - 20_000;
+        let sample = CapacitySample {
+            started_ms: at,
+            leases: vec![serde_json::value::to_raw_value(&capacity_lease(
+                NODE,
+                at + 15_000,
+            )?)?],
+        };
+        for wire in [
+            CapacitySampleWire::Ready(sample.clone()),
+            CapacitySampleWire::Refreshing {
+                expires_ms: now_ms() + 5_000,
+                previous: Some(sample),
+            },
+        ] {
+            bucket
+                .put(CAPACITY_SAMPLE_KEY, serde_json::to_vec(&wire)?)
+                .await?;
+            store.take_requests();
+            let (observed, peers) = owner.published_capacity_sample().await?.unwrap();
+            assert_eq!(
+                (observed, peers.len(), peers[0].node.as_str()),
+                (at, 1, NODE)
+            );
+            assert_eq!(store.take_requests(), (1, 0));
+        }
+        bucket.put(CAPACITY_SAMPLE_KEY, b"invalid".to_vec()).await?;
+        assert!(owner.published_capacity_sample().await.is_err());
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn split_placement_uses_only_the_live_peer_lease_when_publication_is_late(
 ) -> anyhow::Result<()> {
     with_owner(|store, bucket, owner| async move {
