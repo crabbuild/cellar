@@ -95,7 +95,8 @@ impl Cell for Parent {
                             "SANDBOXES",
                             json!({"options":{"env":[["HELLO","world"]]}}),
                         )
-                        .await?;
+                        .await
+                        .context("start sandbox")?;
                     catalog
                         .execute_child(
                             &context,
@@ -103,7 +104,8 @@ impl Cell for Parent {
                             "container.file.write",
                             json!({"path":"/tmp/fleet-proof.bin","data":payload(index),"mode":384}),
                         )
-                        .await?;
+                        .await
+                        .context("write sandbox proof")?;
                     serde_json::to_value(child)?
                 }
                 "read" => {
@@ -266,9 +268,13 @@ async fn campaign(
     }
     .await;
     if let Err(error) = setup {
+        let creates = peer.state.creates.load(Ordering::SeqCst);
         let _ = stop(original).await;
         peer.stop().await?;
-        return Err(error);
+        return Err(error.context(format!(
+            "fleet setup completed {} allocations after {creates} provider creates",
+            allocations.len()
+        )));
     }
     let failure = Instant::now();
     peer.state.unavailable.store(true, Ordering::SeqCst);

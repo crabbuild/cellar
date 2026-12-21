@@ -467,15 +467,44 @@ fn uncertain_create_is_not_replayed_and_parent_cleanup_survives_restart() -> Res
 
 #[test]
 fn named_children_spill_to_a_peer_with_container_capacity_and_cleanup_when_full() -> Result<()> {
-    exercise_placement(false)
+    exercise_placement(Placement::Spill)
 }
 
 #[test]
 fn engine_less_ingress_waits_for_a_fenced_runner_before_cleanup() -> Result<()> {
-    exercise_placement(true)
+    exercise_placement(Placement::Restart)
 }
 
-fn exercise_placement(separate_ingress: bool) -> Result<()> {
+#[test]
+fn engine_less_ingress_retires_fenced_children_on_a_different_runner() -> Result<()> {
+    exercise_placement(Placement::Replace)
+}
+
+async fn wait_for_execution(client: &reqwest::Client, address: &str, name: &str) -> Result<()> {
+    let route = format!("{name}/observe/managed");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let status = request(client, address, &route).await?;
+            if status["state"] == "terminated" {
+                ensure!(status["exit_code"] == 7 && status["position"] == 1);
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?
+}
+
+enum Placement {
+    Spill,
+    Restart,
+    Replace,
+}
+
+fn exercise_placement(placement: Placement) -> Result<()> {
+    const SAMPLE_MS: u64 = 50;
+    let replace = matches!(placement, Placement::Replace);
+    let separate_ingress = !matches!(placement, Placement::Spill);
     let core = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -490,7 +519,11 @@ fn exercise_placement(separate_ingress: bool) -> Result<()> {
         let left_peer = peer::Peer::start().await?;
         let right_peer = peer::Peer::start().await?;
         let app = Arc::new(App {
-            executor: Arc::new(ChildExecutor::new(Arc::new(Native), "c".repeat(64))?),
+            executor: Arc::new(if replace {
+                ChildExecutor::native_with_executions("d".repeat(64))?
+            } else {
+                ChildExecutor::new(Arc::new(Native), "c".repeat(64))?
+            }),
             factories: Arc::new(AtomicUsize::new(0)),
         });
         let start = async |name: &str, engine: &peer::Peer, bucket: &cellar::bucket::Bucket| {
@@ -515,7 +548,7 @@ fn exercise_placement(separate_ingress: bool) -> Result<()> {
                     config.actor.lease_ttl_ms = 5000;
                     config.startup.recovery_retry_backoff = Duration::from_secs(5);
                     config.actor.core.operation_deadline_ms = Some(15_000);
-                    config.maintenance.fleet_sample_period = Duration::from_millis(50);
+                    config.maintenance.fleet_sample_period = Duration::from_millis(SAMPLE_MS);
                     config.maintenance.wake_period = Duration::from_millis(100);
                     config.startup.bootstrap_timeout = Duration::from_secs(20);
                     services.core_executor = core.handle().clone();
@@ -578,11 +611,16 @@ fn exercise_placement(separate_ingress: bool) -> Result<()> {
         let wait_slots = async |available: u64| -> Result<()> {
             tokio::time::timeout(Duration::from_secs(15), async {
                 loop {
-                    // Observe the leases directly. A shared sample read can claim
-                    // the refresh and contend with the very placement under test.
                     let (now, peers) = observer
                         .run(async {
-                            let peers = ownership.read_capacity_peers().await?;
+                            // A joining runner can advertise slots before the shared
+                            // sample used for placement even includes its identity.
+                            // The other scenarios leave refreshes to the tested nodes.
+                            let peers = if replace {
+                                ownership.read_shared_capacity_peers(SAMPLE_MS).await?.1
+                            } else {
+                                ownership.read_capacity_peers().await?
+                            };
                             Ok::<_, anyhow::Error>((cellar::ownership_store::now_ms(), peers))
                         })
                         .await??;
@@ -610,7 +648,18 @@ fn exercise_placement(separate_ingress: bool) -> Result<()> {
         };
         let result = async {
             wait_slots(if separate_ingress { 2 } else { 1 }).await?;
-            ensure!(request(&client, address, "start").await? == true);
+            let managed =
+                async |path: &str| request(&client, address, &format!("{path}/managed")).await;
+            let open = async |route: &str| -> Result<()> {
+                if replace {
+                    managed("build/open").await?;
+                    managed("preview/open").await?;
+                } else {
+                    ensure!(request(&client, address, route).await? == true);
+                }
+                Ok(())
+            };
+            open("start").await?;
             // This fleet flushes immediately without compaction. A fresh
             // child publishes its creation intent and then its ready result.
             let allocations = request(&client, address, "allocations").await?;
@@ -639,7 +688,7 @@ fn exercise_placement(separate_ingress: bool) -> Result<()> {
             };
             let expected = if separate_ingress { (0, 2) } else { (1, 1) };
             ensure!(creates() == expected, "unexpected native placement");
-            ensure!(request(&client, address, "duplicate").await? == true);
+            open("duplicate").await?;
             ensure!(request(&client, address, "capacity").await? == true);
             ensure!(request(&client, address, "unauthorized").await? == true);
             if separate_ingress {
@@ -651,6 +700,24 @@ fn exercise_placement(separate_ingress: bool) -> Result<()> {
                 ensure!(observed["state"] == "unstarted");
                 ensure!(observed["provider"]["state"] == "stopped");
                 ensure!(creates() == expected);
+                // Keep the Engine stream open across the storage partition.
+                // Dropping the sender also releases the fixture on failure.
+                let (gate, waiting) = tokio::sync::watch::channel(false);
+                let submit = "preview/submit";
+                let running = if replace {
+                    *right_peer.engine.exec_gate.lock().unwrap() = Some(waiting);
+                    let status = managed(submit).await?;
+                    ensure!(status["state"] == "running" && !status["target"].is_null());
+                    let execs = right_peer.engine.execs.lock().unwrap();
+                    ensure!(
+                        execs.len() == 1
+                            && execs.values().all(|ended| !ended.load(Ordering::SeqCst)),
+                        "expected one live exec before partition"
+                    );
+                    Some(status["target"].clone())
+                } else {
+                    None
+                };
                 let (runner, _) = nodes.pop().unwrap();
                 fault.isolate();
                 let fenced = tokio::time::timeout(
@@ -666,8 +733,8 @@ fn exercise_placement(separate_ingress: bool) -> Result<()> {
                     }
                 ));
                 ensure!(fault.is_isolated() && fault.refused() > 0);
-                // An API-only survivor cannot prove retirement. Keep the
-                // original identity until the same Engine can reconcile it.
+                // An API-only survivor cannot prove retirement. It must
+                // retain the original identity until an eligible peer joins.
                 ensure!(request(&client, address, "delete-unproven").await? == true);
                 let allocations = request(&client, address, "allocations").await?;
                 let build = allocations
@@ -682,7 +749,52 @@ fn exercise_placement(separate_ingress: bool) -> Result<()> {
                     owner??.is_some_and(|record| record.node.as_deref() == Some("runner")),
                     "the controller claimed the child without an Engine"
                 );
-                nodes.push(start("runner", &right_peer, &bucket).await?);
+                if let Some(original) = running {
+                    // A new Engine cannot prove the old workload stopped.
+                    // Observe the fenced host directly before allowing takeover.
+                    ensure!(
+                        right_peer.engine.containers.lock().unwrap().is_empty(),
+                        "fenced runner retained a container"
+                    );
+                    gate.send_replace(true);
+                    right_peer.engine.join_processes().await?;
+                    nodes.push(start("replacement", &left_peer, &bucket).await?);
+                    wait_slots(2).await?;
+                    // Losing the local output spool makes the outcome unknown.
+                    // Even the original submit must only return the saved target.
+                    for route in ["preview/observe", submit] {
+                        let status = managed(route).await?;
+                        ensure!(
+                            status["state"] == "unknown"
+                                && status["target"] == original
+                                && status["exit_code"].is_null(),
+                            "lost execution was replaced or reported a result"
+                        );
+                    }
+                    let preview = children
+                        .iter()
+                        .find(|child| child["name"] == "preview")
+                        .unwrap();
+                    let scope = preview["execution_scope"].as_str().unwrap();
+                    let owner = observer.run(ownership.read_owner(scope)).await??;
+                    ensure!(
+                        owner.is_some_and(|record| record.node.as_deref() == Some("replacement")),
+                        "the new runner did not recover the original preview"
+                    );
+                    ensure!(right_peer.engine.execs.lock().unwrap().len() == 1);
+                    ensure!(
+                        left_peer.engine.execs.lock().unwrap().is_empty(),
+                        "the replacement runner replayed a command"
+                    );
+                    ensure!(creates() == expected, "recovery replayed a create");
+                    // The third child never reached an Engine. Only that
+                    // proven refusal can now use the replacement capacity.
+                    managed("third/open").await?;
+                    managed("third/submit").await?;
+                    wait_for_execution(&client, address, "third").await?;
+                } else {
+                    nodes.push(start("runner", &right_peer, &bucket).await?);
+                }
             }
             request(&client, address, "retire").await?;
             tokio::time::timeout(Duration::from_secs(45), async {
@@ -695,7 +807,14 @@ fn exercise_placement(separate_ingress: bool) -> Result<()> {
                 Ok::<_, anyhow::Error>(())
             })
             .await??;
-            ensure!(creates() == expected, "recovery replayed a create");
+            if replace {
+                ensure!(
+                    creates() == (1, 2) && left_peer.engine.execs.lock().unwrap().len() == 1,
+                    "expected exactly one fresh sandbox and command after replacement"
+                );
+            } else {
+                ensure!(creates() == expected, "recovery replayed a create");
+            }
             ensure!(left_peer.engine.containers.lock().unwrap().is_empty());
             ensure!(right_peer.engine.containers.lock().unwrap().is_empty());
             let children = request(&client, address, "allocations").await?;
@@ -982,17 +1101,7 @@ async fn managed_child_keeps_one_process_across_calls_and_never_replays_after_lo
                     .any(|(_, path, _)| path.ends_with("/kill?signal=9")));
                 gate.send_replace(true);
                 for name in ["run", "lost"] {
-                    tokio::time::timeout(Duration::from_secs(5), async {
-                        loop {
-                            let status = call(&format!("{name}/observe")).await?;
-                            if status["state"] == "terminated" {
-                                ensure!(status["exit_code"] == 7 && status["position"] == 1);
-                                break Ok::<_, anyhow::Error>(());
-                            }
-                            tokio::time::sleep(Duration::from_millis(20)).await;
-                        }
-                    })
-                    .await??;
+                    wait_for_execution(&client, &address, name).await?;
                 }
             } else {
                 let completed = call("run/submit").await?;
