@@ -47,12 +47,25 @@ fn retained(
     Ok(())
 }
 
-pub(crate) async fn archived_groups_reclaim_independently(
+struct Archived {
+    fixture: RuntimeCluster,
+    primary: GroupRoute,
+    archives: Vec<(CellGroupArchiveRegistration, Arc<archive_store::Store>)>,
+    controllers: Vec<CellGroupController>,
+}
+
+/// Lead and archive three groups on the first node. `shared` is one checkpoint
+/// pool for that node's transport and archive jobs, as a real host has.
+async fn archived_groups(
     rooted: bool,
     store: Arc<dyn ObjectStore>,
-) -> Result<()> {
+    shared: Option<CellGroupCheckpointPool>,
+) -> Result<Archived> {
     let (mut fixture, primary) = Box::pin(setup_store(rooted, store.clone())).await?;
-    let (base, remote) = registration(&fixture, &primary, rooted).await?;
+    let (mut base, remote) = registration(&fixture, &primary, rooted).await?;
+    if let Some(pool) = &shared {
+        base.checkpoints = pool.clone();
+    }
     let mut archives = vec![(base.clone(), remote)];
     for number in [31, 41] {
         let (directory, birth) = fixture
@@ -78,10 +91,11 @@ pub(crate) async fn archived_groups_reclaim_independently(
         archives.push((config, remote));
     }
     fixture.connect_tcp().await?;
-    for transport in &fixture.transports {
-        transport.enable_group_checkpoints(CellGroupCheckpointPool::new(
-            checkpoint_fixture::limits(),
-        )?)?;
+    for (node, transport) in fixture.transports.iter().enumerate() {
+        transport.enable_group_checkpoints(match &shared {
+            Some(pool) if node == 0 => pool.clone(),
+            _ => CellGroupCheckpointPool::new(checkpoint_fixture::limits())?,
+        })?;
     }
     let controllers = controller::start_with_limits(
         &mut fixture,
@@ -105,6 +119,111 @@ pub(crate) async fn archived_groups_reclaim_independently(
         }
         owner.archive(config.clone())?.response().await?;
     }
+    Ok(Archived {
+        fixture,
+        primary,
+        archives,
+        controllers,
+    })
+}
+
+async fn add_to_each(
+    fixture: &RuntimeCluster,
+    archives: &[(CellGroupArchiveRegistration, Arc<archive_store::Store>)],
+    rooted: bool,
+    ordinal: &mut u8,
+) -> Result<Vec<LogIndex>> {
+    *ordinal += 1;
+    let mut cuts = Vec::new();
+    for (config, _) in archives {
+        cuts.push(add(fixture, config.birth.route(), rooted, *ordinal).await?);
+    }
+    Ok(cuts)
+}
+
+/// Groups that keep writing are always ahead of their archives. Each reclaims
+/// its log only through a checkpoint that it kept while other groups held the
+/// archive lane, so all of them must fit beside that work.
+pub(crate) async fn busy_groups_reclaim_from_a_shared_pool(rooted: bool) -> Result<()> {
+    let groups = 3;
+    let limits = CellGroupCheckpointLimits {
+        max_sources: 1,
+        max_retained_bytes: 0,
+        ..checkpoint_fixture::limits()
+    }
+    .fit_waiting_cuts(groups)?;
+    // The second slot lets a local checkpoint run beside the archive job. It
+    // adds no bytes, so a kept checkpoint may charge only what it still needs.
+    let pool = CellGroupCheckpointPool::new(CellGroupCheckpointLimits {
+        max_sources: 2,
+        ..limits
+    })?;
+    let store = Arc::new(object_store::memory::InMemory::new());
+    let Archived {
+        fixture,
+        archives,
+        controllers,
+        ..
+    } = Box::pin(archived_groups(rooted, store, Some(pool))).await?;
+    assert_eq!(archives.len(), groups);
+    let owner = &controllers[0];
+    let engine = &fixture.cluster.voters[0].log;
+    let count = |name: &str| {
+        let snapshot = engine.performance_snapshot();
+        let counter = snapshot.counters.iter().find(|c| c.name == name);
+        counter.map(|c| c.value).context("checkpoint counter")
+    };
+    let held_before = count("checkpoint_cuts_held")?;
+
+    let mut ordinal = 0;
+    let mut latest = add_to_each(&fixture, &archives, rooted, &mut ordinal).await?;
+    for (index, (config, remote)) in archives.iter().enumerate() {
+        let group = config.birth.route().history;
+        // Finish this group's earlier jobs, so the next one enters the gate.
+        published(owner, group, latest[index]).await?;
+        let gate = remote.hold_publication_after(latest[index].get());
+        let cut = add_to_each(&fixture, &archives, rooted, &mut ordinal).await?[index];
+        tokio::time::timeout(Duration::from_secs(10), gate.entered.notified())
+            .await
+            .with_context(|| format!("archive publication for {group:?}"))?;
+        // The job keeps its verified copy charged until its publication ends.
+        for _ in 0..2 {
+            latest = add_to_each(&fixture, &archives, rooted, &mut ordinal).await?;
+        }
+        let log = engine.cell_group(&group)?;
+        assert!(log.first_index()? <= cut.get());
+        gate.release.notify_one();
+        // Stay ahead of the archive, within the limit on cells in a group.
+        for _ in 0..12 {
+            if log.first_index()? > cut.get() {
+                break;
+            }
+            latest = add_to_each(&fixture, &archives, rooted, &mut ordinal).await?;
+        }
+        reclaimed(&fixture, owner, group, cut).await?;
+    }
+    assert!(count("checkpoint_cuts_held")? - held_before >= groups as u64);
+    assert_eq!(count("checkpoint_cuts_refused_bytes")?, 0);
+    assert_eq!(count("checkpoint_cuts_evicted")?, 0);
+    for controller in controllers {
+        assert_eq!(controller.usage().quarantined_groups, 0);
+        controller.close().await?;
+    }
+    fixture.close().await
+}
+
+pub(crate) async fn archived_groups_reclaim_independently(
+    rooted: bool,
+    store: Arc<dyn ObjectStore>,
+) -> Result<()> {
+    let Archived {
+        fixture,
+        primary,
+        archives,
+        controllers,
+    } = Box::pin(archived_groups(rooted, store, None)).await?;
+    let owner = &controllers[0];
+    let tails = archives[0].0.tails.clone();
 
     let held = archives[0].1.hold_publication();
     archives[0]
@@ -198,7 +317,7 @@ pub(crate) async fn archived_groups_reclaim_independently(
         assert_eq!(controller.usage().quarantined_groups, 0);
         controller.close().await?;
     }
-    assert_eq!(base.tails.usage().operations, 0);
+    assert_eq!(tails.usage().operations, 0);
 
     let mut selected = BTreeMap::new();
     let mut restored_images = 0;
@@ -286,7 +405,7 @@ pub(crate) async fn archived_groups_reclaim_independently(
     drop(selected);
     assert_eq!(restored_images, 14);
     fixture.close().await?;
-    assert_eq!(base.tails.usage().operations, 0);
+    assert_eq!(tails.usage().operations, 0);
     eprintln!(
         "ARCHIVE_FAIRNESS_EVIDENCE {}",
         serde_json::json!({

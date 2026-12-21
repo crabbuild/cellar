@@ -6,6 +6,7 @@ use super::reuse::{Admission, Eligibility};
 use super::*;
 use crate::raft::cell_groups::archive::CellGroupArchiveAllocationPlan;
 use crate::raft::cell_groups::archive::ObjectReuse;
+use crate::raft::performance::Operation;
 use journal::{Journal, Pending, Record};
 
 #[derive(Clone)]
@@ -396,13 +397,19 @@ pub(super) async fn drive(
     // copies that this node's earlier verification of the group read. A drive
     // that may prove a waiting S3 output reads every object from the store.
     let objects = (!demand.outputs).then_some(&context.objects);
-    registration
-        .directory
-        .require_current_group_birth(&registration.birth)
-        .await
-        .map_err(CellGroupArchiveBindingError::from)?;
-    let mut record = load(context, execution).await?;
-    let mut retirement = retire(context, execution, &mut record).await?;
+    let performance = runtime.log().performance();
+    let (mut record, mut retirement) = performance
+        .measure(Operation::ArchiveJobPredecessor, async {
+            registration
+                .directory
+                .require_current_group_birth(&registration.birth)
+                .await
+                .map_err(CellGroupArchiveBindingError::from)?;
+            let mut record = load(context, execution).await?;
+            let retirement = retire(context, execution, &mut record).await?;
+            Ok::<_, Error>((record, retirement))
+        })
+        .await?;
     tracing::debug!(target: "cellar::raft::group_archive", ?node, ?group, stage = "predecessor-checked");
     let allocation_ready = retirement != Retirement::Retained;
     if let Some(head) = record.head.as_ref().filter(|head| {
@@ -604,17 +611,21 @@ pub(super) async fn drive(
         store(context, execution, &record).await?;
     }
     if let Pending::Acquire(intent) = record.pending.clone() {
-        return acquire(
-            context,
-            registration,
-            execution,
-            &mut record,
-            &intent,
-            objects,
-            Eligibility::existing(admitted_through),
-        )
-        .await
-        .map(Outcome::Verified);
+        return performance
+            .measure(
+                Operation::ArchiveJobAdopt,
+                acquire(
+                    context,
+                    registration,
+                    execution,
+                    &mut record,
+                    &intent,
+                    objects,
+                    Eligibility::existing(admitted_through),
+                ),
+            )
+            .await
+            .map(Outcome::Verified);
     }
     // One fresh slot per fair turn; further contention keeps its exact intent
     // and returns to the ordinary retry cadence instead of spinning.
@@ -644,17 +655,21 @@ pub(super) async fn drive(
                 // this exact allocation; the superseded slot stays consumed.
                 store(context, execution, &record).await?;
                 if let Pending::Acquire(intent) = record.pending.clone() {
-                    return acquire(
-                        context,
-                        registration,
-                        execution,
-                        &mut record,
-                        &intent,
-                        objects,
-                        Eligibility::existing(admitted_through),
-                    )
-                    .await
-                    .map(Outcome::Verified);
+                    return performance
+                        .measure(
+                            Operation::ArchiveJobAdopt,
+                            acquire(
+                                context,
+                                registration,
+                                execution,
+                                &mut record,
+                                &intent,
+                                objects,
+                                Eligibility::existing(admitted_through),
+                            ),
+                        )
+                        .await
+                        .map(Outcome::Verified);
                 }
                 renewed = true;
                 continue;
@@ -671,22 +686,27 @@ pub(super) async fn drive(
     let Pending::Upload(ticket) = record.pending else {
         return Err(Error::Invalid("archive upload stage"));
     };
-    let upload = context
-        .registry
-        .open_upload(
-            execution,
-            &registration.owners,
-            &ticket,
-            &registration.tails,
-        )
+    let (upload, source) = performance
+        .measure(Operation::ArchiveJobCapture, async {
+            let upload = context
+                .registry
+                .open_upload(
+                    execution,
+                    &registration.owners,
+                    &ticket,
+                    &registration.tails,
+                )
+                .await?;
+            let source = runtime
+                .capture_checkpoint(
+                    registration.birth.route().history,
+                    &registration.checkpoints,
+                )
+                .await
+                .map_err(CellGroupArchiveError::from)?;
+            Ok::<_, Error>((upload, source))
+        })
         .await?;
-    let source = runtime
-        .capture_checkpoint(
-            registration.birth.route().history,
-            &registration.checkpoints,
-        )
-        .await
-        .map_err(CellGroupArchiveError::from)?;
     tracing::debug!(target: "cellar::raft::group_archive", ?node, ?group, stage = "captured",
         index = source.marker().position().index.get());
     // Foreground cuts may extend the exact journal-owned checkpoint too.
@@ -695,36 +715,48 @@ pub(super) async fn drive(
     let previous = record.head.as_ref().filter(|head| {
         !demand.outputs || head.marker().position().index != source.marker().position().index
     });
-    let uploaded = upload
-        .upload_next_cut(
-            execution,
-            &registration.tails,
-            previous,
-            source,
-            demand.outputs,
+    let uploaded = performance
+        .measure(
+            Operation::ArchiveJobUpload,
+            upload.upload_next_cut(
+                execution,
+                &registration.tails,
+                previous,
+                source,
+                demand.outputs,
+            ),
         )
         .await?;
     tracing::debug!(target: "cellar::raft::group_archive", ?node, ?group, stage = "uploaded");
     // A new cut is selected only after its publisher read every object, so a
     // damaged dependency still stops publication and the coverage can prove
     // outputs admitted while it publishes. Only adoption reuses copies.
-    let publication = upload
-        .prepare_publication(
-            execution,
-            &registration.tails,
-            &uploaded,
-            receiver(registration)?,
-        )
-        .await?
-        .retain_joined_replay()?;
+    let publication = performance
+        .measure(Operation::ArchiveJobVerify, async {
+            upload
+                .prepare_publication(
+                    execution,
+                    &registration.tails,
+                    &uploaded,
+                    receiver(registration)?,
+                )
+                .await?
+                .retain_joined_replay()
+                .map_err(Error::from)
+        })
+        .await?;
     tracing::debug!(target: "cellar::raft::group_archive", ?node, ?group, stage = "verified");
     record.pending = Pending::Publish {
         ticket,
         intent: publication.intent().clone(),
     };
-    store(context, execution, &record).await?;
-    tracing::debug!(target: "cellar::raft::group_archive", ?node, ?group, stage = "publication-intent-stored");
-    let coverage = publication.commit(execution).await?;
+    let coverage = performance
+        .measure(Operation::ArchiveJobPublish, async {
+            store(context, execution, &record).await?;
+            tracing::debug!(target: "cellar::raft::group_archive", ?node, ?group, stage = "publication-intent-stored");
+            Ok::<_, Error>(publication.commit(execution).await?)
+        })
+        .await?;
     tracing::debug!(target: "cellar::raft::group_archive", ?node, ?group, stage = "published");
     select(
         context,

@@ -11,6 +11,10 @@ use cellar::raft::hosting::{
     RaftExtentOptions,
 };
 
+/// One background archive job can run beside one that serves S3 requests. Each
+/// holds a checkpoint source through its object reads and writes.
+const ARCHIVE_LANES: usize = 2;
+
 /// Pin the reference workload's encoded delta ceiling before deriving any
 /// bank. A large delta must fail encoding even when its request body is tiny.
 pub fn small_delta(host: &mut RaftHostOptions) -> Result<()> {
@@ -96,13 +100,19 @@ pub fn shared(
         manifest_bytes: 64 * 1024 * 1024,
         retained_roots: 16,
         max_effect_rows: 1024,
-        checkpoints: Some(CellGroupCheckpointLimits {
-            max_sources: sources,
-            max_retained_bytes: 32 * 1024 * 1024,
-            max_cells: u32::try_from(occupancy)?,
-            max_transfer_bytes: 256 * 1024 * 1024,
-            max_chunk_bytes: 64 * 1024,
-        }),
+        // Local checkpoints need sources beside the archive jobs, and every
+        // replica keeps a cut while the archive works through the others.
+        checkpoints: Some(
+            CellGroupCheckpointLimits {
+                max_sources: ARCHIVE_LANES + sources,
+                max_retained_bytes: 32 * 1024 * 1024,
+                max_cells: u32::try_from(occupancy)?,
+                max_transfer_bytes: 256 * 1024 * 1024,
+                max_chunk_bytes: 64 * 1024,
+            }
+            .fit_waiting_cuts(capacity)
+            .context("checkpoint pool for waiting cuts")?,
+        ),
         archive: Some(CellGroupNodeArchiveOptions {
             io: CellGroupArchiveLimits {
                 background_interval_ms: 2_000,
@@ -199,6 +209,26 @@ mod tests {
         assert_eq!(limits.sql.group_bytes, original.sql.group_bytes);
         host.max_input_bytes += 1;
         assert!(small_delta(&mut host).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn every_replica_keeps_a_checkpoint_while_others_are_archived() -> Result<()> {
+        let mut host = RaftHostOptions {
+            checkpoint_entries: 256,
+            ..Default::default()
+        };
+        // Replicas per node and cells per group of both qualification targets
+        // and of the five-node EC2 density run.
+        for (replicas, occupancy) in [(50, 20), (100, 100), (41, 1_000)] {
+            host.max_groups = replicas;
+            let limits = shared(&host, replicas, occupancy)?;
+            let policy = limits.controller.checkpoints.context("policy")?;
+            let pool = limits.checkpoints.context("pool")?;
+            assert_eq!(pool.max_sources, ARCHIVE_LANES + policy.max_parallel);
+            let fitted = pool.fit_waiting_cuts(replicas)?;
+            assert_eq!(pool.max_retained_bytes, fitted.max_retained_bytes);
+        }
         Ok(())
     }
 

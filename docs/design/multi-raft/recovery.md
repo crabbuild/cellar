@@ -42,7 +42,9 @@ then the log entries after it. The archive does not vote, and it trails the vote
   fills the log, and at its limit new writes fail with `Overloaded`.
 
 Turn the archive on with `RaftCellsConfig::shared.archive`. Without one, a lost majority
-means lost data. Watch these gauges on every node:
+means lost data. Size `shared.checkpoints` for every replica on the node with
+`CellGroupCheckpointLimits::fit_waiting_cuts`. In a smaller pool, busy groups keep their
+log for longer. Watch these gauges on every node:
 
 | Metric | Act when |
 | --- | --- |

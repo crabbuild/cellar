@@ -7,6 +7,7 @@ use crate::raft::cell_groups::{
     checkpoint::Deferred, CellGroupApply, CellGroupCheckpointError, CellGroupCheckpointPool,
     PreparedLocalCellGroupCheckpoint,
 };
+use crate::raft::performance::Counter;
 use cellar_logic::cell_group::GroupHistory;
 use futures_util::{future::BoxFuture, stream::FuturesUnordered, StreamExt};
 
@@ -61,6 +62,15 @@ pub(super) enum Capture {
     Waiting(Deferred),
 }
 
+/// What the caller does with a successor offered to [`Manager::start`].
+pub(super) enum Start {
+    /// The manager owns the successor until its checkpoint finishes.
+    Checkpoint,
+    Apply,
+    /// A checkpoint is due, but its base is not durable yet.
+    ApplyUndurable,
+}
+
 type Captured = (GroupHistory, Result<Capture, CellGroupControllerError>);
 type Admitted = (GroupHistory, Result<(), CellGroupControllerError>);
 
@@ -112,6 +122,7 @@ impl Manager {
         shared: &Shared,
     ) -> Option<Box<CellGroupApply>> {
         self.waiting.insert(group, cut);
+        count(shared, Counter::CheckpointCutsHeld);
         self.remove(group, shared)
     }
 
@@ -203,15 +214,15 @@ impl Manager {
         work: &CellGroupApply,
         now: u64,
         shared: &Shared,
-    ) -> Result<bool, CellGroupControllerError> {
+    ) -> Result<Start, CellGroupControllerError> {
         let Some(config) = &shared.checkpoints else {
-            return Ok(false);
+            return Ok(Start::Apply);
         };
         let history = work.base.marker().route().history;
         if self.entries.len() >= config.policy.max_parallel
             || self.retry_at.get(&history).is_some_and(|at| *at > now)
         {
-            return Ok(false);
+            return Ok(Start::Apply);
         }
         let group = shared
             .runtime
@@ -225,7 +236,7 @@ impl Manager {
         let base = work.base.marker();
         let index = base.position().index.get();
         if index.saturating_sub(previous) < config.policy.interval_entries {
-            return Ok(false);
+            return Ok(Start::Apply);
         }
         let permitted = group
             .archive_compaction
@@ -238,7 +249,7 @@ impl Manager {
                 if let Some(marker) = pending.marker() {
                     let cut = marker.position().index.get();
                     if &marker == base {
-                        return Ok(false);
+                        return Ok(Start::Apply);
                     }
                     if cut.saturating_sub(previous) >= config.policy.interval_entries
                         && marker.is_checkpoint_prefix_of(base)
@@ -248,28 +259,33 @@ impl Manager {
                             .permits(&marker)
                             .map_err(RuntimeError::from)?
                         {
-                            return Ok(false);
+                            return Ok(Start::Apply);
                         }
                         let Some(checkpoint) = pending.resume(&config.pool) else {
-                            return Ok(false);
+                            count(shared, Counter::CheckpointResumesRefused);
+                            return Ok(Start::Apply);
                         };
+                        count(shared, Counter::CheckpointCutsResumed);
                         self.track(history, cut, work, shared);
                         self.publish(history, checkpoint, &shared.runtime)?;
-                        return Ok(true);
+                        return Ok(Start::Checkpoint);
                     }
+                } else {
+                    count(shared, Counter::CheckpointCutsEvicted);
                 }
                 self.waiting.remove(&history);
             }
             if !base.is_active() || !group.read().map_err(RuntimeError::from)?.archive_required {
-                return Ok(false);
+                return Ok(Start::Apply);
             }
         }
         // A capture compacts only a durable cut. A lazy applied base becomes
         // durable within the owner's bounded lag, so a later apply retries.
         if group.group_manifest().map_err(RuntimeError::from)?.as_ref() != Some(work.base.marker())
         {
-            return Ok(false);
+            return Ok(Start::ApplyUndurable);
         }
+        let performance = shared.runtime.log().performance();
         let pool = config.pool.clone();
         let root = work.base.clone();
         let task = shared
@@ -280,7 +296,16 @@ impl Manager {
                         .prepare_publication()
                         .map(Capture::Current)
                 } else {
-                    pool.defer(&group, &root).map(Capture::Waiting)
+                    let cut = pool.defer(&group, &root);
+                    if matches!(cut, Err(CellGroupCheckpointError::Busy)) {
+                        let limit = if pool.sources_exhausted() {
+                            Counter::CheckpointCutsRefusedSources
+                        } else {
+                            Counter::CheckpointCutsRefusedBytes
+                        };
+                        performance.increment(limit, 1);
+                    }
+                    cut.map(Capture::Waiting)
                 }
             })
             .map_err(|_| CellGroupControllerError::Closed)?;
@@ -296,7 +321,7 @@ impl Manager {
                     }),
             )
         }));
-        Ok(true)
+        Ok(Start::Checkpoint)
     }
 
     fn track(&mut self, history: GroupHistory, index: u64, work: &CellGroupApply, shared: &Shared) {
@@ -399,12 +424,14 @@ impl Manager {
     pub fn retry(
         &mut self,
         group: GroupHistory,
+        error: &CellGroupControllerError,
         now: u64,
         shared: &Shared,
     ) -> Option<Box<CellGroupApply>> {
         self.retry_at
             .insert(group, now.saturating_add(shared.limits.retry_interval_ms));
         shared.checkpoint_retries.fetch_add(1, Ordering::Relaxed);
+        count(shared, retry_cause(error));
         self.remove(group, shared)
     }
 
@@ -423,6 +450,25 @@ impl Manager {
         while self.captures.next().await.is_some() {}
         self.waiting.clear();
         self.publications.clear();
+    }
+}
+
+fn count(shared: &Shared, counter: Counter) {
+    shared.runtime.log().performance().increment(counter, 1);
+}
+
+/// Pool pressure, runtime pressure and a lost race need different remedies.
+fn retry_cause(error: &CellGroupControllerError) -> Counter {
+    match error {
+        CellGroupControllerError::Checkpoint(error)
+            if matches!(error.as_ref(), CellGroupCheckpointError::Busy) =>
+        {
+            Counter::CheckpointBusyRetries
+        }
+        CellGroupControllerError::Runtime(RuntimeError::Overloaded) => {
+            Counter::CheckpointOverloadedRetries
+        }
+        _ => Counter::CheckpointNotReadyRetries,
     }
 }
 

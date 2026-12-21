@@ -1012,20 +1012,26 @@ impl Manager {
                     // Keep the cut producer out of the enclosing controller's
                     // poll frame. It includes checkpoint decoding and several
                     // independently bounded upload and verification futures.
-                    let driven = Box::pin(job::drive(
-                        context.as_ref().expect("opened archive context"),
-                        &registration,
-                        &runtime,
-                        &execution,
-                        job::Demand {
-                            outputs: !waiters.is_empty(),
-                            required_prefix: settlement::required_prefix(&waiters),
-                            observed_head,
-                        },
-                        handoff,
-                        admitted_through,
-                    ))
-                    .await?;
+                    let driven = runtime
+                        .log()
+                        .performance()
+                        .measure(
+                            crate::raft::performance::Operation::ArchiveJob,
+                            Box::pin(job::drive(
+                                context.as_ref().expect("opened archive context"),
+                                &registration,
+                                &runtime,
+                                &execution,
+                                job::Demand {
+                                    outputs: !waiters.is_empty(),
+                                    required_prefix: settlement::required_prefix(&waiters),
+                                    observed_head,
+                                },
+                                handoff,
+                                admitted_through,
+                            )),
+                        )
+                        .await?;
                     let driven = match driven {
                         job::Outcome::Verified(driven) => driven,
                         // This advisory completion cannot settle a waiter or

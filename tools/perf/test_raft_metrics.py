@@ -7,8 +7,8 @@ import re
 import unittest
 from raft_metrics import (
     APPLY_PHASE_OPERATIONS, WORKSPACE_OPERATIONS, OBJECT_COUNTERS, PREPARATION_OPERATIONS, OBJECT_OPERATIONS, BOUNDS, CHECKPOINT_COUNTERS, CHECKPOINT_OPERATIONS, COMMAND_OPERATIONS,
-    COUNTERS, FIELDS, FIRST_GROUP_OPERATIONS, OPENING_COUNTERS, OPERATIONS, PINNED_OPERATIONS, RETAINED_COUNTERS,
-    ROOT_SETTLE_COUNTERS,
+    CAPTURED_OPERATIONS, COUNTERS, FIELDS, FIRST_GROUP_OPERATIONS, LEASE_COUNTERS, OPENING_COUNTERS, OPERATIONS,
+    PINNED_OPERATIONS, RETAINED_COUNTERS, ROOT_SETTLE_COUNTERS,
     ROOT_SETTLE_OPERATIONS, SETTLEMENT_COUNTERS,
     SETTLEMENT_OPERATIONS, delta, node_samples, periodic, phases, samples, snapshot, window_delta,
 )
@@ -288,13 +288,33 @@ class ReclamationVocabulary(unittest.TestCase):
             delta(old, observation(stamp=2))
 
     def test_quorum_roadmap_counters_require_complete_matching_windows(self):
-        prior = observation(counters=OPENING_COUNTERS)
+        prior = observation(operations=CAPTURED_OPERATIONS, counters=OPENING_COUNTERS)
         self.assertNotIn('cell_linearizable_read_lease_hits', snapshot(prior)['counters'])
         current = snapshot(observation())['counters']
         for counter in ('cell_linearizable_read_lease_hits', 'cell_linearizable_read_lease_probes',
                         'engine_group_commit_lingers', 'engine_group_commit_linger_joins',
                         'sql_query_warm_hits'):
             self.assertIn(counter, current)
+            with self.assertRaisesRegex(ValueError, 'vocabulary differs'):
+                snapshot(observation(counters=tuple(x for x in COUNTERS if x != counter)))
+        with self.assertRaisesRegex(ValueError, 'vocabulary changed'):
+            delta(prior, observation(stamp=2))
+
+    def test_log_cleanup_observations_require_complete_matching_windows(self):
+        prior = observation(operations=CAPTURED_OPERATIONS, counters=LEASE_COUNTERS)
+        self.assertNotIn('archive_job', snapshot(prior)['operations'])
+        self.assertNotIn('checkpoint_cuts_held', snapshot(prior)['counters'])
+        current = snapshot(observation())
+        for op in ('archive_job', 'archive_job_predecessor', 'archive_job_capture', 'archive_job_upload',
+                   'archive_job_verify', 'archive_job_publish', 'archive_job_adopt'):
+            self.assertIn(op, current['operations'])
+            with self.assertRaisesRegex(ValueError, 'vocabulary differs'):
+                snapshot(observation(operations=tuple(x for x in OPERATIONS if x != op)))
+        for counter in ('checkpoint_cuts_held', 'checkpoint_cuts_refused_sources', 'checkpoint_cuts_refused_bytes',
+                        'checkpoint_cuts_evicted', 'checkpoint_cuts_resumed', 'checkpoint_resumes_refused',
+                        'checkpoint_undurable_skips', 'checkpoint_busy_retries', 'checkpoint_not_ready_retries',
+                        'checkpoint_overloaded_retries'):
+            self.assertIn(counter, current['counters'])
             with self.assertRaisesRegex(ValueError, 'vocabulary differs'):
                 snapshot(observation(counters=tuple(x for x in COUNTERS if x != counter)))
         with self.assertRaisesRegex(ValueError, 'vocabulary changed'):

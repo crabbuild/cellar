@@ -213,6 +213,17 @@ pub(super) struct State<T> {
     reservation: Permit,
 }
 
+/// Worst-case charge of one receive. It is larger than any capture.
+pub(super) fn admission(limits: &CellGroupCheckpointLimits) -> Option<usize> {
+    let cells = limits.max_cells as usize;
+    super::super::ManifestPins::maximum_bytes(limits.max_cells)
+        .checked_mul(3)
+        .and_then(|n| n.checked_add(cells.checked_mul(4096)?))
+        .and_then(|n| n.checked_add(limits.maximum_extents()?.checked_mul(2048)?))
+        .and_then(|n| n.checked_add(RECEIVE_WORKSPACE))
+        .and_then(|n| n.checked_add(PAGE_BATCH_ADMISSION))
+}
+
 impl<T: Target> State<T> {
     pub(super) fn new(
         pool: &CellGroupCheckpointPool,
@@ -225,15 +236,7 @@ impl<T: Target> State<T> {
     }
 
     pub(super) fn reserve(pool: &CellGroupCheckpointPool, extra_bytes: usize) -> Result<Permit> {
-        let cells = pool.limits.max_cells as usize;
-        let extents = usize::try_from(pool.limits.max_transfer_bytes.div_ceil(EXTENT_BYTES))
-            .map_err(|_| CellGroupCheckpointError::Limit)?;
-        let bytes = super::super::ManifestPins::maximum_bytes(pool.limits.max_cells)
-            .checked_mul(3)
-            .and_then(|n| n.checked_add(cells.checked_mul(4096)?))
-            .and_then(|n| n.checked_add(extents.checked_mul(2048)?))
-            .and_then(|n| n.checked_add(RECEIVE_WORKSPACE))
-            .and_then(|n| n.checked_add(PAGE_BATCH_ADMISSION))
+        let bytes = admission(&pool.limits)
             .and_then(|n| n.checked_add(extra_bytes))
             .ok_or(CellGroupCheckpointError::Limit)?;
         pool.reserve(bytes)

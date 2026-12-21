@@ -132,9 +132,16 @@ pub(crate) enum Operation {
     SqlCapturedCleanup,
     SqlCapturedRetention,
     SqlCapturedDetached,
+    ArchiveJob,
+    ArchiveJobPredecessor,
+    ArchiveJobCapture,
+    ArchiveJobUpload,
+    ArchiveJobVerify,
+    ArchiveJobPublish,
+    ArchiveJobAdopt,
 }
 
-const OPERATIONS: [Operation; 95] = [
+const OPERATIONS: [Operation; 102] = [
     Operation::EngineQueue,
     Operation::EngineFileSync,
     Operation::EngineDirectorySync,
@@ -230,6 +237,13 @@ const OPERATIONS: [Operation; 95] = [
     Operation::SqlCapturedCleanup,
     Operation::SqlCapturedRetention,
     Operation::SqlCapturedDetached,
+    Operation::ArchiveJob,
+    Operation::ArchiveJobPredecessor,
+    Operation::ArchiveJobCapture,
+    Operation::ArchiveJobUpload,
+    Operation::ArchiveJobVerify,
+    Operation::ArchiveJobPublish,
+    Operation::ArchiveJobAdopt,
 ];
 
 impl Operation {
@@ -329,6 +343,13 @@ impl Operation {
             Self::SqlCapturedCleanup => "sql_captured_cleanup",
             Self::SqlCapturedRetention => "sql_captured_retention",
             Self::SqlCapturedDetached => "sql_captured_detached",
+            Self::ArchiveJob => "archive_job",
+            Self::ArchiveJobPredecessor => "archive_job_predecessor",
+            Self::ArchiveJobCapture => "archive_job_capture",
+            Self::ArchiveJobUpload => "archive_job_upload",
+            Self::ArchiveJobVerify => "archive_job_verify",
+            Self::ArchiveJobPublish => "archive_job_publish",
+            Self::ArchiveJobAdopt => "archive_job_adopt",
             Self::CellRootSettleAppendWait => "cell_root_settle_append_wait",
         }
     }
@@ -487,9 +508,19 @@ pub(crate) enum Counter {
     EngineGroupCommitLingers,
     EngineGroupCommitLingerJoins,
     SqlQueryWarmHits,
+    CheckpointCutsHeld,
+    CheckpointCutsRefusedSources,
+    CheckpointCutsRefusedBytes,
+    CheckpointCutsEvicted,
+    CheckpointCutsResumed,
+    CheckpointResumesRefused,
+    CheckpointUndurableSkips,
+    CheckpointBusyRetries,
+    CheckpointNotReadyRetries,
+    CheckpointOverloadedRetries,
 }
 
-const COUNTERS: [Counter; 134] = [
+const COUNTERS: [Counter; 144] = [
     Counter::EngineReadBytes,
     Counter::EngineWriteRequestedBytes,
     Counter::EngineWriteCompletedBytes,
@@ -624,6 +655,16 @@ const COUNTERS: [Counter; 134] = [
     Counter::EngineGroupCommitLingers,
     Counter::EngineGroupCommitLingerJoins,
     Counter::SqlQueryWarmHits,
+    Counter::CheckpointCutsHeld,
+    Counter::CheckpointCutsRefusedSources,
+    Counter::CheckpointCutsRefusedBytes,
+    Counter::CheckpointCutsEvicted,
+    Counter::CheckpointCutsResumed,
+    Counter::CheckpointResumesRefused,
+    Counter::CheckpointUndurableSkips,
+    Counter::CheckpointBusyRetries,
+    Counter::CheckpointNotReadyRetries,
+    Counter::CheckpointOverloadedRetries,
 ];
 
 impl Counter {
@@ -711,6 +752,16 @@ impl Counter {
             Self::EngineGroupCommitLingers => "engine_group_commit_lingers",
             Self::EngineGroupCommitLingerJoins => "engine_group_commit_linger_joins",
             Self::SqlQueryWarmHits => "sql_query_warm_hits",
+            Self::CheckpointCutsHeld => "checkpoint_cuts_held",
+            Self::CheckpointCutsRefusedSources => "checkpoint_cuts_refused_sources",
+            Self::CheckpointCutsRefusedBytes => "checkpoint_cuts_refused_bytes",
+            Self::CheckpointCutsEvicted => "checkpoint_cuts_evicted",
+            Self::CheckpointCutsResumed => "checkpoint_cuts_resumed",
+            Self::CheckpointResumesRefused => "checkpoint_resumes_refused",
+            Self::CheckpointUndurableSkips => "checkpoint_undurable_skips",
+            Self::CheckpointBusyRetries => "checkpoint_busy_retries",
+            Self::CheckpointNotReadyRetries => "checkpoint_not_ready_retries",
+            Self::CheckpointOverloadedRetries => "checkpoint_overloaded_retries",
             Self::CellReadCohortJoins => "cell_linearizable_read_cohort_joins",
             Self::CellReadCohortsStarted => "cell_linearizable_read_cohorts_started",
             Self::CellCommandDirectoryLookups => "cell_command_directory_lookups",

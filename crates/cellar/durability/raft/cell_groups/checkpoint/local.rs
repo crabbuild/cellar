@@ -98,9 +98,13 @@ pub(in crate::raft::cell_groups) struct Candidates(Arc<Mutex<Vec<Weak<Slot>>>>);
 impl Candidates {
     pub(super) fn remember(&self, mut source: CellGroupCheckpoint) -> Result<Deferred> {
         let snapshot = source.snapshot()?;
-        // Register under the same lock as the operation refund so a byte
-        // waiter woken by it can always find the newly evictable source.
+        let waiting = source.waiting_bytes();
+        // Register under the same lock as both refunds so a byte waiter
+        // woken by them can always find the newly evictable source.
         let mut slots = self.0.lock().map_err(|_| CellGroupCheckpointError::Busy)?;
+        // The capture workspace is finished. Holding it while the archive lags
+        // would fill the pool with a few dozen cuts, however small the groups.
+        source._reservation.shrink_to(waiting);
         source._reservation.retain_in_place();
         let slot = Arc::new(Mutex::new(Some(Arc::new(Inner { source, snapshot }))));
         slots.retain(|s| s.strong_count() != 0);
@@ -108,19 +112,56 @@ impl Candidates {
         Ok(Deferred(slot))
     }
 
+    /// Evict the newest cuts until `bytes` fit. Evict none when the operation
+    /// would be refused anyway, because it lacks a slot or waits for active
+    /// work: every group that lost its cut would start over for nothing.
     pub(in crate::raft::cell_groups) fn make_room(&self, budget: &Budget, bytes: usize) {
-        let Some(available) = budget.capacity().0.checked_sub(bytes) else {
+        let (max_bytes, max_items) = budget.capacity();
+        let Some(available) = max_bytes.checked_sub(bytes) else {
             return;
         };
-        while budget.usage().0 > available {
-            let Some(weak) = self.0.lock().ok().and_then(|mut slots| slots.pop()) else {
-                break;
+        let mut evicted = Vec::new();
+        {
+            let Ok(mut slots) = self.0.lock() else {
+                return;
             };
-            if let Some(slot) = weak.upgrade() {
-                // Release potentially large image trees outside both locks.
-                let evicted = slot.lock().ok().and_then(|mut value| value.take());
-                drop(evicted);
+            let (used, items) = budget.usage();
+            let mut excess = used.saturating_sub(available);
+            if excess == 0 || items >= max_items {
+                return;
+            }
+            let mut newest = Vec::new();
+            for (position, slot) in slots.iter().enumerate().rev() {
+                let Some(slot) = slot.upgrade() else {
+                    continue;
+                };
+                // A resumed cut keeps its bytes until its publication ends.
+                let refund = slot.lock().ok().and_then(|cut| {
+                    cut.as_ref()
+                        .filter(|inner| Arc::strong_count(inner) == 1)
+                        .map(|inner| inner.source._reservation.bytes())
+                });
+                if let Some(refund) = refund {
+                    newest.push((position, slot));
+                    excess = excess.saturating_sub(refund);
+                }
+                if excess == 0 {
+                    break;
+                }
+            }
+            if excess != 0 {
+                return;
+            }
+            for (position, slot) in newest {
+                slots.remove(position);
+                evicted.push(slot.lock().ok().and_then(|mut cut| cut.take()));
             }
         }
+        // Release potentially large image trees outside both locks.
+        drop(evicted);
     }
 }
+
+#[cfg(test)]
+#[path = "local_tests.rs"]
+mod tests;
