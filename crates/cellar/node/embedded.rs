@@ -1263,14 +1263,6 @@ async fn prepare(
         let _ = actor_exit_tx.send(result);
     })
     .detach();
-    start_maintenance(
-        app.clone(),
-        ownership.clone(),
-        runtime.replication(),
-        &node,
-        &config.maintenance,
-        config.actor.core.max_activations as u64,
-    )?;
     let authority_deadline = tokio::time::Instant::now()
         .checked_add(config.startup.authority_timeout)
         .context("authority timeout exceeds host clock")?;
@@ -1281,6 +1273,17 @@ async fn prepare(
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    // The first maintenance tick claims the shared fleet sample immediately.
+    // Wait for our lease so an empty cold scan cannot strand the whole fleet
+    // behind a refresh claim for three sample intervals.
+    start_maintenance(
+        app.clone(),
+        ownership.clone(),
+        runtime.replication(),
+        &node,
+        &config.maintenance,
+        config.actor.core.max_activations as u64,
+    )?;
     if let Some(ownership) = &ownership {
         super::wake_discovery::start(
             &app,
