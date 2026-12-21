@@ -1,7 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 use super::*;
-use crate::runtime::sandbox_execution::Record;
+use crate::runtime::sandbox_execution::{Phase, Record};
 
 const SCHEMA: event_schema::Schema = event_schema::Schema {
     marker: "__sys_sandbox_child_schema",
@@ -89,7 +89,6 @@ pub(super) fn save_in(
             prior.identity == record.identity && prior.container_spec == record.container_spec,
             "sandbox child identity changed"
         );
-        use crate::runtime::sandbox_execution::Phase;
         let allowed = prior.phase == record.phase
             || matches!(
                 (prior.phase, record.phase),
@@ -105,6 +104,17 @@ pub(super) fn save_in(
         anyhow::ensure!(
             allowed,
             "sandbox child transition cannot reopen or bypass creation intent"
+        );
+    } else {
+        // A first write may bind an observation, a creation intent or a
+        // pre-start tombstone. Provider results require an existing intent.
+        anyhow::ensure!(
+            record.command.is_none()
+                && matches!(
+                    record.phase,
+                    Phase::Unstarted | Phase::Starting | Phase::Deleted
+                ),
+            "sandbox child has no prior creation intent"
         );
     }
     SCHEMA.open(connection)?;

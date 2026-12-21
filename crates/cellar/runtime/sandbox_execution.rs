@@ -332,9 +332,10 @@ async fn run(context: &Context, authority: Authority, input: Value) -> Result<Va
         identity: authority.identity,
         phase: Phase::Unstarted,
     });
-    // Attach before any provider I/O. A delete arriving first installs a durable
-    // tombstone, so a delayed start can never resurrect that execution identity.
-    if attach {
+    // The first start binds the full identity with Starting before provider
+    // entry. A destroy arriving first binds it with the Deleted tombstone.
+    // Neither needs a separate Unstarted checkpoint under the lifecycle lock.
+    if attach && !matches!(authority.action, Action::Start | Action::Destroy) {
         save(context, &record).await?;
     }
     if context.worker_config.source_recovery
