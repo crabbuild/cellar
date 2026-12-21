@@ -536,6 +536,8 @@ def main():
         parser.error("Python fleet limits require max-requests <= 2048 and max-resident <= 4096")
     harness = Harness(args)
     image = json.loads(command("docker", "image", "inspect", args.image))[0]
+    if not json.loads(command("docker", "image", "inspect", args.rustfs_image, check=False) or "[]"):
+        command("docker", "pull", args.rustfs_image)
     metadata = {
         "started_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "revision": command("git", "rev-parse", "HEAD"), "dirty": bool(command("git", "status", "--porcelain")),

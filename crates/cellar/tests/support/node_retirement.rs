@@ -320,7 +320,7 @@ async fn erasure_case(fail_publication: bool) -> Result<()> {
             });
             let core = Executor::new("erasure-admission-core")?;
             let signals = Arc::new(ErasureSignals::default());
-            let (config, services) = inputs(
+            let (mut config, services) = inputs(
                 "erasure-owner",
                 &directory.path().join("owner"),
                 &core,
@@ -328,6 +328,8 @@ async fn erasure_case(fail_publication: bool) -> Result<()> {
                 0,
             )
             .await?;
+            // The reply's text tells a local refusal from a remote one.
+            config.expose_errors = true;
             let node =
                 Node::start(config, services, graph(), erasing_app(signals.clone())?).await?;
             let client = client()?;
@@ -447,7 +449,7 @@ async fn erasure_case(fail_publication: bool) -> Result<()> {
             // Preserve leaves the old owner lease in shared storage. Let this
             // fixture's 1 s authority expire before a differently named owner.
             tokio::time::sleep(Duration::from_millis(1_100)).await;
-            let (config, services) = inputs(
+            let (mut config, services) = inputs(
                 "erasure-replacement",
                 &directory.path().join("replacement"),
                 &core,
@@ -455,6 +457,7 @@ async fn erasure_case(fail_publication: bool) -> Result<()> {
                 0,
             )
             .await?;
+            config.expose_errors = true;
             let node =
                 Node::start(config, services, graph(), erasing_app(signals.clone())?).await?;
             let restarted = async {

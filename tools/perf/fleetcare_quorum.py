@@ -162,7 +162,7 @@ class Quorum(Lab):
                 time.sleep(1)
 
     def provision(self, state):
-        print("Provisioning the fleet, its eight namespaces and three voters", flush=True)
+        print("Provisioning the fleet, its namespaces and three voters", flush=True)
         env = self.env_file("provision", self.application_env(state, {"FLEETCARE_RAFT": "/config/voter-1.json"}))
         output = self.docker("run", "--rm", "--network", NETWORK, "--env-file", env, *self.config_mount(),
                              "--cpus", "1", "--memory", "1g", "--entrypoint", "fleetcare-raft", self.image, "provision")

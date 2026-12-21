@@ -29,7 +29,8 @@ pub(super) fn print_help() -> anyhow::Result<()> {
            --advertise HOST:PORT                   Address reachable by peers\n\
            --data-dir PATH                         Persistent absolute node directory\n\
            --control-plane                         Use enrolled fleet configuration\n\
-           --trust-forwarded-headers               Trust proxy scheme/host headers\n\n\
+           --trust-forwarded-headers               Trust proxy scheme/host headers\n\
+           --expose-errors                         Send handler error text to clients\n\n\
          Embedded graphs serve the code and configuration compiled into this\n\
          application. Fleet graphs watch the deployment pointer and accept only\n\
          registered script versions. Use the application's Rust delivery workflow\n\

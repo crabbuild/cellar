@@ -19,8 +19,8 @@
 //!
 //! The route is authenticated. A SQL database holds application data and
 //! answers arbitrary SQL, and its scope is an HMAC over the database identity
-//! rather than a secret, so the unauthenticated `/do/` route
-//! refuses a SQL scope and sends the caller here.
+//! rather than a secret. The signed `/do/` route for ordinary cells refuses a
+//! SQL scope and sends the caller here, where each statement is bounded.
 
 use std::path::PathBuf;
 
@@ -265,7 +265,15 @@ impl Reachable {
         &self,
         declaration: &crate::deploy::SqlDeclaration,
     ) -> anyhow::Result<Vec<Migration>> {
-        let on_disk = read_migrations(&declaration.migrations_dir)?;
+        let directory = declaration.migrations_dir.as_deref().ok_or_else(|| {
+            anyhow!(
+                "this project.json declares several SQL databases and cannot say which \
+                 migrations belong to {:?}; declare them in a wrangler.jsonc with a \
+                 `migrations_dir` for each, and pass that file",
+                declaration.database_name
+            )
+        })?;
+        let on_disk = read_migrations(directory)?;
         let history = self
             .call(serde_json::json!({"migrations": {"table": declaration.migrations_table}}))
             .await?;
@@ -543,10 +551,11 @@ USAGE:
   cellar sql migrations apply DATABASE [PROJECT] --bucket NAME
   cellar sql migrations list  DATABASE [PROJECT] --bucket NAME
 
-DATABASE is a `database_name` the project declares in `sql_databases`. PROJECT
-is the directory holding wrangler.jsonc, and defaults to the working directory.
-The `database_id` is the stable database identity when the declaration has one.
-Otherwise, cellar uses the `database_name` as the identity.
+DATABASE is the `database_id` of an SQL binding in a native project.json, or a
+`database_name` that `sql_databases` declares in a wrangler.jsonc. PROJECT is
+that file or its directory, and defaults to the working directory. Wrangler's
+file wins in a directory that holds both. Its `database_id` is the stable
+database identity; without one, cellar uses the `database_name`.
 
 cellar sql signs each request with the peer secret in the configured bucket.
 Use --entrance NODE=HOST:PORT for managed Raft nodes without Fleet node leases;
@@ -556,7 +565,8 @@ Timeouts and unknown mutation outcomes are never retried automatically.
 
 Migration files are `NNNN_description.sql` in `migrations/`. The `sql`
 extension is ASCII case-insensitive. cellar applies the files in the order of
-their numeric prefixes as wrangler applies them. `migrations_dir` on the
+their numeric prefixes as wrangler applies them. A project.json can hold the
+migrations of one database. In a wrangler.jsonc, `migrations_dir` on the
 sql_databases entry moves the directory, and `migrations_table` renames the
 bookkeeping table. cellar records applied migrations in that table
 (`__sys_sql_migrations` by default). Custom names must start with

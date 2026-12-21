@@ -753,6 +753,8 @@ async fn start_configured_node(
     );
     config.shutdown = shutdown;
     config.cell_limits = cell_limits;
+    // The admission cases tell one refusal from another by the reply's text.
+    config.expose_errors = true;
     let peer_http = reqwest::Client::builder().no_proxy().build()?;
     let peer_auth = Arc::new(PeerAuth::new([11; 32], label)?);
     let services = NodeServices {

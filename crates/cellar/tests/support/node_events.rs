@@ -2022,13 +2022,17 @@ async fn removed_source_class_recovers_delivery_and_control_without_application_
         state["result"]["observation"]["blocked_lanes"]
             == before["result"]["observation"]["blocked_lanes"]
     );
-    let denied = client
-        .get(format!(
-            "http://{}/do/{scope}",
-            node.info().internal_address
-        ))
-        .send()
-        .await?;
+    let direct = |scope: &str| -> Result<reqwest::RequestBuilder> {
+        let path = format!("/do/{scope}");
+        PeerAuth::new([11; 32], "diagnostics")?.sign(
+            client.get(format!("http://{}{path}", node.info().internal_address)),
+            "GET",
+            &path,
+            &[],
+            &node.info().node,
+        )
+    };
+    let denied = direct(&scope)?.send().await?;
     ensure!(
         !denied.status().is_success()
             && denied
@@ -2037,15 +2041,9 @@ async fn removed_source_class_recovers_delivery_and_control_without_application_
                 .contains("source application class is not deployed"),
         "recovery executor served business code"
     );
-    let fresh = client
-        .get(format!(
-            "http://{}/do/Account:never-created",
-            node.info().internal_address
-        ))
-        .send()
-        .await?;
+    let fresh = direct("Account:never-created")?.send().await?;
     ensure!(
-        !fresh.status().is_success(),
+        !fresh.status().is_success() && fresh.status() != 401,
         "unknown fresh class was admitted as a source"
     );
     ensure!(call(&client, &node, reqwest::Method::POST, "/restore-publish").await? == "active");

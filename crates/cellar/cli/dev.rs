@@ -817,6 +817,11 @@ pub(crate) async fn start_program(
             .env("CELLAR_NATIVE_DEV", "1")
             .env("CELLAR_NATIVE_FLEET", "1");
     }
+    // A developer reads the failure in the browser. Set the variable to 0 to
+    // see what a client of a deployed node gets.
+    if std::env::var_os("CELLAR_EXPOSE_ERRORS").is_none() {
+        command.env("CELLAR_EXPOSE_ERRORS", "1");
+    }
     command
         .args([
             "--no-control-plane",

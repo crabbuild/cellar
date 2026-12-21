@@ -3018,6 +3018,7 @@ where
         }
     }
 
+    let path = request.uri().path().to_owned();
     let (url, method, body, headers) = match ingress_payload(
         request,
         app.trust_forwarded_headers,
@@ -3052,12 +3053,22 @@ where
                 format!("Worker refused: {refused}"),
             ),
             // A build failure is a fault, not saturation.
-            Some(crate::pool::AdmitError::Build(_)) | None => response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Worker failed: {error:#}"),
-            ),
+            Some(crate::pool::AdmitError::Build(_)) | None => handler_failure(&app, &path, &error),
         },
     }
+}
+
+/// Answers a public request whose handler failed. The error chain can name SQL,
+/// paths and other cells, so it goes to the node's log. A client sees it only
+/// if the operator exposes errors, as `cellar dev` does.
+fn handler_failure(app: &AppHandle, path: &str, error: &anyhow::Error) -> HttpReply {
+    tracing::error!(path, error = %format_args!("{error:#}"), "request handler failed");
+    let body = if app.expose_errors {
+        format!("Worker failed: {error:#}")
+    } else {
+        "Worker failed".to_string()
+    };
+    response(StatusCode::INTERNAL_SERVER_ERROR, body)
 }
 
 async fn dispatch_asset_call(app: AppHandle, call: AssetCallReq) {
@@ -3522,6 +3533,51 @@ where
     Ok(result)
 }
 
+/// Collects a bounded operator request and checks its fleet signature. The
+/// upload spends the same budget as the operation that follows it, so a peer
+/// that never finishes its body releases the collector.
+async fn signed_request(
+    app: &AppHandle,
+    request: Request<Incoming>,
+    label: &str,
+    deadline: u64,
+) -> Result<(hyper::http::request::Parts, Bytes), Box<HttpReply>> {
+    let (parts, body) = request.into_parts();
+    let body = match crate::asyncrt::timeout_at(
+        deadline,
+        collect_limited_body(body, MAX_PEER_PROTOCOL_BODY_BYTES),
+    )
+    .await
+    {
+        Ok(Ok(body)) => body,
+        Ok(Err(error)) => return Err(Box::new(peer_response(body_read_error(label, error)))),
+        Err(_) => {
+            let mut reply = rpc_deadline::response();
+            // The unread request cannot be reused as another HTTP/1
+            // message, and the sender's pending stream must be dropped.
+            reply.headers_mut().insert(
+                hyper::header::CONNECTION,
+                hyper::header::HeaderValue::from_static("close"),
+            );
+            return Err(Box::new(reply));
+        }
+    };
+    let path_and_query = parts
+        .uri
+        .path_and_query()
+        .map_or_else(|| parts.uri.path(), |value| value.as_str());
+    app.peer_auth
+        .verify(
+            &parts.method,
+            path_and_query,
+            &parts.headers,
+            &body,
+            app.peer_auth.source(),
+        )
+        .map_err(|error| Box::new(peer_response(response(error.status(), error.message()))))?;
+    Ok((parts, body))
+}
+
 async fn handle_internal(
     request: Request<Incoming>,
     app: AppHandle,
@@ -3595,10 +3651,9 @@ async fn handle_internal(
             }
         }
         // The operator CLIs' way in (`cellar sql`, queues, workflows): the same
-        // forwarding dispatch `/do/` uses, with the fleet authentication
-        // `/do/` does not have. A runtime class holds application data and
-        // answers an operator protocol — arbitrary SQL for SQL — so it must
-        // not be reachable from an unauthenticated route; `/do/` refuses a
+        // signed forwarding dispatch that `/do/` uses. A runtime class holds
+        // application data and answers an operator protocol — arbitrary SQL for
+        // SQL — so this route parses and bounds each call; `/do/` refuses a
         // reserved scope below and sends the caller here.
         //
         // It is one route rather than one per class on purpose. SQL's design
@@ -3653,51 +3708,18 @@ async fn handle_internal(
                     "{\"error\":\"only a runtime class is served on /runtime/; use /do/ for a Durable Object\"}",
                 )));
             }
-            let operator_query = request.uri().query().map(str::to_owned);
-            let method = request.method().clone();
-            let path_and_query = request
-                .uri()
-                .path_and_query()
-                .map_or_else(|| request.uri().path().to_string(), ToString::to_string);
-            let request_headers = request.headers().clone();
-            // Upload consumes the same budget as primitive admission and
-            // execution. A peer that never finishes its body must release the
-            // collector without reaching authentication or a primitive adapter.
-            let body = match crate::asyncrt::timeout_at(
-                deadline,
-                collect_limited_body(request.into_body(), MAX_PEER_PROTOCOL_BODY_BYTES),
-            )
-            .await
+            let (parts, body) = match signed_request(&app, request, "operator cell", deadline).await
             {
-                Ok(Ok(body)) => body,
-                Ok(Err(error)) => {
-                    return Ok(peer_response(body_read_error("operator cell", error)))
-                }
-                Err(_) => {
-                    let mut reply = rpc_deadline::response();
-                    // The unread request cannot be reused as another HTTP/1
-                    // message, and the sender's pending stream must be dropped.
-                    reply.headers_mut().insert(
-                        hyper::header::CONNECTION,
-                        hyper::header::HeaderValue::from_static("close"),
-                    );
-                    return Ok(reply);
-                }
+                Ok(signed) => signed,
+                Err(refused) => return Ok(*refused),
             };
-            if let Err(error) = app.peer_auth.verify(
-                &method,
-                &path_and_query,
-                &request_headers,
-                &body,
-                app.peer_auth.source(),
-            ) {
-                return Ok(peer_response(response(error.status(), error.message())));
-            }
+            let operator_query = parts.uri.query();
+            let method = parts.method.clone();
             let mut name = None;
             let mut cron_history = false;
-            for (key, value) in url::form_urlencoded::parse(
-                operator_query.as_deref().unwrap_or_default().as_bytes(),
-            ) {
+            for (key, value) in
+                url::form_urlencoded::parse(operator_query.unwrap_or_default().as_bytes())
+            {
                 if key == "inspection"
                     && value == "cron_history_v1"
                     && !cron_history
@@ -3809,6 +3831,13 @@ async fn handle_internal(
             .await
         }
         _ if do_scope.is_some() && app.runtime.is_some() => {
+            // A direct call skips the application's root handler and whatever it
+            // authorizes there, so only a holder of the fleet key can make one.
+            let deadline = crate::asyncrt::mono_ms().saturating_add(app.operation_deadline_ms);
+            let (parts, body) = match signed_request(&app, request, "direct cell", deadline).await {
+                Ok(signed) => signed,
+                Err(refused) => return Ok(*refused),
+            };
             let runtime = app.runtime.as_ref().expect("checked runtime");
             let scope = do_scope.expect("checked prefix");
             let cell = match runtime.cell_scope(scope) {
@@ -3817,11 +3846,10 @@ async fn handle_internal(
                     return Ok(response(StatusCode::BAD_REQUEST, format!("{error:#}")));
                 }
             };
-            // This route has no authentication, so it must reach no reserved
-            // class at all. A reserved cell's whole fetch surface is an
-            // operator protocol — arbitrary SQL for SQL, create/terminate/
-            // events for a workflow — and its scope is an HMAC over names that
-            // sit in the project's config rather than a secret.
+            // This route reaches no reserved class at all. A reserved cell's
+            // whole fetch surface is an operator protocol — arbitrary SQL for
+            // SQL, create/terminate/events for a workflow — which `/runtime/`
+            // parses and bounds.
             //
             // One question, not one per class. Two hand-written refusals stood
             // here before, and a third reserved class would have needed a third
@@ -3838,20 +3866,32 @@ async fn handle_internal(
                     ),
                 ));
             }
-            let (url, method, body, headers) = match ingress_payload(
-                request,
-                app.trust_forwarded_headers,
-                app.max_request_body_bytes,
+            let headers = parts
+                .headers
+                .iter()
+                .filter(|(name, _)| !crate::peer_auth::is_signature_header(name.as_str()))
+                .filter_map(|(name, value)| {
+                    let value = value.to_str().ok()?;
+                    Some((name.to_string(), value.to_string()))
+                })
+                .collect();
+            dispatch_cell_fetch(
+                &app,
+                cell,
+                None,
+                request_url(&parts, app.trust_forwarded_headers),
+                parts.method.to_string(),
+                crate::engine_api::RequestBody::Bytes(body),
+                headers,
             )
             .await
-            {
-                Ok(payload) => payload,
-                Err(response) => return Ok(*response),
-            };
-            dispatch_cell_fetch(&app, cell, None, url, method, body, headers).await
         }
         _ if cell_scope.is_some() => {
             let cell = cell_scope.expect("checked prefix");
+            let deadline = crate::asyncrt::mono_ms().saturating_add(app.operation_deadline_ms);
+            if let Err(refused) = signed_request(&app, request, "cell activation", deadline).await {
+                return Ok(*refused);
+            }
             if !cellar_logic::cell::valid_cell_scope(cell) {
                 malformed_scope()
             } else {
@@ -3892,6 +3932,10 @@ async fn handle_internal(
         }
         _ if evict_scope.is_some() => {
             let cell = evict_scope.expect("checked prefix");
+            let deadline = crate::asyncrt::mono_ms().saturating_add(app.operation_deadline_ms);
+            if let Err(refused) = signed_request(&app, request, "cell eviction", deadline).await {
+                return Ok(*refused);
+            }
             if !cellar_logic::cell::valid_cell_scope(cell) {
                 malformed_scope()
             } else {
@@ -4175,7 +4219,7 @@ async fn recover_with_follower_listener(
 }
 #[path = "../cli/daemon.rs"]
 mod cli;
-use cli::{action_from_process, print_help, Action};
+use cli::{action_from_process, Action};
 
 #[cfg(all(test, cellar_internal_tests))]
 fn shutdown_accept_failure_test_action() -> Action {
@@ -4193,6 +4237,7 @@ fn shutdown_accept_failure_test_action() -> Action {
         advertise: None,
         unsafe_public_advertise: false,
         trust_forwarded_headers: false,
+        expose_errors: false,
         dev_store: None,
         data_dir: None,
     })
@@ -4250,6 +4295,8 @@ const DEFAULT_REBALANCE_BATCH_CELLS: usize = 32;
 /// remote restore, but must not grow with the lifetime population of a node.
 /// The walk is O(cached cells), so keep it off the hot maintenance cadence.
 const LOCAL_CACHE_PRUNE_PERIOD: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long a stopped host waits for its telemetry sink to take the last batch.
+const FINAL_TELEMETRY_FLUSH: std::time::Duration = std::time::Duration::from_secs(2);
 
 type HostStop = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 
@@ -4376,6 +4423,15 @@ async fn async_main(
         .with_ansi(log_is_terminal)
         .with_env_filter(log_filter)
         .init();
+    if matches!(&action, Action::Run(_)) {
+        let names = crate::env_vars::unread();
+        if !names.is_empty() {
+            tracing::warn!(
+                names = names.join(", "),
+                "this host does not read these settings; check their spelling, unless your application reads them"
+            );
+        }
+    }
     // After the subscriber, because this reports whether the allocator agreed
     // to return freed pages on a timer. A node without that thread holds
     // retention until a thread allocates again, so the operator has to be
@@ -4406,11 +4462,7 @@ async fn async_main(
             return crate::control_plane::handle_disconnect_command(arguments).await
         }
         Action::Help => {
-            if backend.is_native() {
-                native::print_help()?;
-            } else {
-                print_help()?;
-            }
+            native::print_help()?;
             return Ok(());
         }
         Action::Version => {
@@ -5207,6 +5259,7 @@ async fn async_main(
         public_in_flight: Arc::new(AtomicUsize::new(0)),
         drain_pins,
         trust_forwarded_headers: settings.trust_forwarded_headers,
+        expose_errors: settings.expose_errors,
         max_outbound_websockets: crate::env_vars::positive_or(
             "CELLAR_MAX_OUTBOUND_WEBSOCKETS",
             DEFAULT_MAX_OUTBOUND_WEBSOCKETS,
@@ -5825,6 +5878,9 @@ async fn async_main(
         },
     )
     .await;
+    // Requests have stopped. Ship the last telemetry batch before the process
+    // domain closes, because the bucket sink's client runs on it.
+    crate::telemetry::flush(FINAL_TELEMETRY_FLUSH).await;
     #[cfg(not(cellar_internal_tests))]
     let outcome = {
         crate::asyncrt::shutdown_process_domain().await;

@@ -152,6 +152,8 @@ pub async fn prepare_named(
         path.to_path_buf(),
     );
     config.maintenance.rebalance = false;
+    // The deadline cases check the text that the adapter lets out of a guest.
+    config.expose_errors = true;
     config.runtime.handler_budget = Duration::from_millis(250);
     let executor = tokio::runtime::Handle::current();
     let peer_http = reqwest::Client::new();

@@ -18,11 +18,8 @@ Both ends of each connection run in this process, so `curl` is all you need.
 
 ## Run it
 
-The host requires the address of a WebSocket server, even for the local routes below:
-
 ```sh
-CELLAR_WEBSOCKET_PEER=ws://127.0.0.1:9876 \
-  cargo run --locked -p cellar-main --bin cellar -- \
+cargo run --locked -p cellar-main --bin cellar -- \
   dev examples/native-websocket/project.json --no-watch
 ```
 
@@ -71,5 +68,5 @@ while let SocketEvent::Text(text) = socket.next(&context).await? {
 - `accept_websocket` works once for each response. To forward a connection to the client
   instead, return the response unchanged.
 - `/echo`, `/decline` and `/cells/<name>/connect` open connections to
-  `CELLAR_WEBSOCKET_PEER`. Point it at another server before you call them, because this host
-  would dial itself.
+  `CELLAR_WEBSOCKET_PEER`. Set it to the `ws://` or `wss://` origin of another server when
+  you start the host.

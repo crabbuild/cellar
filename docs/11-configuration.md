@@ -29,9 +29,10 @@ its defaults read no variables, bind no ports and install no logging or TLS prov
 | A variable is unset | Uses the default |
 | A value is malformed or out of range | Refuses to start, and names the variable |
 | A variable was removed from Cellar | Refuses to start, and names the replacement |
-| A variable name is misspelled | Starts, and reports nothing |
+| A `CELLAR_` variable is not one that Cellar reads | Starts, and logs a warning that names it |
 
-- **Check the spelling of each name**, because a typo silently selects the default.
+- **Read the warning at startup.** A misspelled name selects the default. The warning
+  also lists names that only your application reads.
 - Switches accept `0` or `1`, and nothing else.
 - Restart the node to change a setting.
 
@@ -149,6 +150,7 @@ embedded node takes listeners that you already bound.
 | `--advertise HOST:PORT` | `CELLAR_ADVERTISE` | The internal address that other nodes use. Required when `--internal-listen` is a wildcard, such as `0.0.0.0` |
 | `--trust-forwarded-headers` | `CELLAR_TRUST_FORWARDED_HEADERS` | Accept `X-Forwarded-Host` and `X-Forwarded-Proto` from your proxy |
 | `--unsafe-public-advertise` | `CELLAR_UNSAFE_PUBLIC_ADVERTISE` | Allow a public IP address in `--advertise` |
+| `--expose-errors` | `CELLAR_EXPOSE_ERRORS` | Put a failed handler's error text in its 500 reply. `cellar dev` sets it |
 | `--control-plane`, `--no-control-plane` | `CELLAR_CLOUD` | Take the fleet configuration from an enrolled control plane |
 | | `CELLAR_NODE` | The stable name of this node |
 

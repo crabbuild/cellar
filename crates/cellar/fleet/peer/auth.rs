@@ -33,6 +33,7 @@ const REPLAY_RETENTION_MS: u64 = CLOCK_WINDOW_MS * 2;
 const _: () = assert!(REPLAY_RETENTION_MS >= CLOCK_WINDOW_MS);
 const MAX_REPLAY_ENTRIES: usize = 1_000_000;
 
+const HEADER_PREFIX: &str = "x-cells-peer-";
 const HEADER_SOURCE: &str = "x-cells-peer-source";
 const HEADER_TARGET: &str = "x-cells-peer-target";
 const HEADER_TIMESTAMP: &str = "x-cells-peer-timestamp";
@@ -382,6 +383,12 @@ pub fn validate_response(headers: &axum::http::HeaderMap) -> anyhow::Result<()> 
         )),
         None => Err(anyhow!("peer response has no protocol version")),
     }
+}
+
+/// Whether a header belongs to the fleet signature. It is for the node that
+/// verifies it, so it never reaches application code.
+pub(crate) fn is_signature_header(name: &str) -> bool {
+    name.starts_with(HEADER_PREFIX)
 }
 
 fn header<'a>(headers: &'a axum::http::HeaderMap, name: &str) -> Option<&'a str> {

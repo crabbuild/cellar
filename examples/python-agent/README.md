@@ -168,4 +168,4 @@ CELLAR_PYTHON_AGENT_PACKAGE="$PY_ROOT/agent-v1" cargo test --locked -p cellar-py
 | Tools that change the cell | The `tools` phase in `DurableAgent.alarm` | Commit the effect, its receipt and the next alarm together |
 | Email, payments and other services | A phase of your own | Save the intent first, then send a stable idempotency key that the service accepts |
 | Access | The module's `fetch` | The example checks nobody. Verify the caller, and put the tenant in the agent name. |
-| Supervision | The module's `/health` route | [Echo the instance header](../../tools/python/README.md#process-supervision), and pass the variable on in `main.rs` |
+| Supervision | The module's `/health` route | Keep the [instance header](../../tools/python/README.md#process-supervision), or `cellar supervise` restarts a healthy host |

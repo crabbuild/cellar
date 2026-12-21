@@ -171,13 +171,11 @@ pub fn reserved_class_of(scope: &str) -> Option<&str> {
 
 /// Whether a cell scope names any runtime-supplied class.
 ///
-/// This is what the unauthenticated `/do/` route refuses, and it is deliberately
-/// one question rather than one question per class. `/do/` used to ask
-/// one predicate per class, so every reserved class added a
-/// third, a fourth, and a place to forget one — and a forgotten refusal is not
-/// a missing feature, it is an unauthenticated route onto a cell whose whole
-/// surface is an operator protocol. Adding a class to `RESERVED_CLASSES` now
-/// closes that door with no new code.
+/// This is what the `/do/` route for ordinary cells refuses, and it is
+/// deliberately one question rather than one question per class. One predicate
+/// per class would add a place to forget one, and a forgotten refusal opens an
+/// unbounded route onto a cell whose whole surface is an operator protocol.
+/// Adding a class to `RESERVED_CLASSES` closes that door with no new code.
 pub fn is_reserved_scope(scope: &str) -> bool {
     reserved_class_of(scope).is_some()
 }
@@ -1196,8 +1194,9 @@ pub struct SqlDeclaration {
     pub database_identity: String,
     /// Wrangler scopes `migrations_dir` to the binding, so this is per
     /// database and never shared. A single shared directory would apply one
-    /// database's migrations to another.
-    pub migrations_dir: PathBuf,
+    /// database's migrations to another. `None` if the project file cannot say
+    /// which directory belongs to this database.
+    pub migrations_dir: Option<PathBuf>,
     /// Protected bookkeeping table, defaulting to `__sys_sql_migrations`.
     /// Custom ledgers must start with `__sys_sql_migrations_`.
     pub migrations_table: String,
@@ -1207,7 +1206,14 @@ pub struct SqlDeclaration {
 /// but it does not bundle: `cellar sql` acts on a database that is already
 /// deployed, and a project that fails to build must still be migratable.
 pub fn read_sql_project(given: Option<PathBuf>) -> anyhow::Result<SqlProject> {
-    let path = resolve_config(given)?;
+    let native = given
+        .as_deref()
+        .unwrap_or(Path::new("."))
+        .join("project.json");
+    let path = match resolve_config(given) {
+        Err(_) if native.is_file() => native,
+        path => path?,
+    };
     let root = path.parent().unwrap_or(Path::new(".")).to_path_buf();
     let source =
         std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
@@ -1216,6 +1222,9 @@ pub fn read_sql_project(given: Option<PathBuf>) -> anyhow::Result<SqlProject> {
     let object = config
         .as_object()
         .ok_or_else(|| anyhow!("{} is not a JSON object", path.display()))?;
+    if object.contains_key("primary") {
+        return Ok(native_sql_project(&root, object));
+    }
     object
         .get("name")
         .and_then(Value::as_str)
@@ -1258,7 +1267,7 @@ pub fn read_sql_project(given: Option<PathBuf>) -> anyhow::Result<SqlProject> {
             databases.push(SqlDeclaration {
                 database_name: name.to_string(),
                 database_identity,
-                migrations_dir,
+                migrations_dir: Some(migrations_dir),
                 migrations_table,
             });
         }
@@ -1300,6 +1309,35 @@ pub fn read_sql_project(given: Option<PathBuf>) -> anyhow::Result<SqlProject> {
         unique.push(declaration);
     }
     Ok(SqlProject { databases: unique })
+}
+
+/// The SQL bindings of a native `project.json`. A binding names only its
+/// `database_id`, so that is also the name an operator types. The format has
+/// no `migrations_dir`: `migrations/` belongs to the project's one database,
+/// and to none of them if there are several.
+fn native_sql_project(root: &Path, project: &serde_json::Map<String, Value>) -> SqlProject {
+    let cohosted = project.get("cohosted").and_then(Value::as_array);
+    let identities: std::collections::BTreeSet<_> = project
+        .get("primary")
+        .into_iter()
+        .chain(cohosted.into_iter().flatten())
+        .filter_map(|application| application.get("bindings")?.as_array())
+        .flatten()
+        .filter(|binding| binding.get("type").and_then(Value::as_str) == Some("sql"))
+        .filter_map(|binding| binding.get("database_id")?.as_str())
+        .collect();
+    let migrations_dir = (identities.len() == 1).then(|| root.join("migrations"));
+    SqlProject {
+        databases: identities
+            .into_iter()
+            .map(|identity| SqlDeclaration {
+                database_name: identity.to_owned(),
+                database_identity: identity.to_owned(),
+                migrations_dir: migrations_dir.clone(),
+                migrations_table: cellar_native::sql::MIGRATIONS_TABLE.to_string(),
+            })
+            .collect(),
+    }
 }
 
 /// A path may name the config itself or the directory holding it; with no
@@ -3116,4 +3154,48 @@ fn strip_jsonc(source: &str) -> String {
 #[cfg(all(test, cellar_internal_tests))]
 mod deploy_contract {
     include!(env!("CELLAR_INTERNAL_DEPLOY_TESTS"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sql_commands_read_the_databases_of_a_native_project() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let project = root.join("project.json");
+        let sql = |id: &str| json!({"type": "sql", "name": "DB", "database_id": id});
+        let read = |given: &Path, value: Value| {
+            std::fs::write(&project, value.to_string()).unwrap();
+            read_sql_project(Some(given.to_path_buf()))
+                .unwrap()
+                .databases
+        };
+
+        // The directory and the file both find it.
+        let one = json!({"primary": {"bindings": [sql("orders"), {"type": "kv", "id": "cache"}]}});
+        for given in [root, project.as_path()] {
+            let databases = read(given, one.clone());
+            assert_eq!(databases.len(), 1);
+            assert_eq!(databases[0].database_name, "orders");
+            assert_eq!(databases[0].database_identity, "orders");
+            assert_eq!(databases[0].migrations_dir, Some(root.join("migrations")));
+        }
+
+        // One directory cannot hold the migrations of two databases.
+        let two = json!({
+            "primary": {"bindings": [sql("orders")]},
+            "cohosted": [{"bindings": [sql("billing"), sql("orders")]}],
+        });
+        let databases = read(root, two);
+        let names: Vec<_> = databases
+            .iter()
+            .map(|database| &database.database_name)
+            .collect();
+        assert_eq!(names, ["billing", "orders"]);
+        assert!(databases
+            .iter()
+            .all(|database| database.migrations_dir.is_none()));
+    }
 }

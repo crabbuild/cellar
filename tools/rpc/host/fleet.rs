@@ -78,6 +78,8 @@ pub async fn start_configured(
         actor,
         path.to_path_buf(),
     );
+    // The proofs recognize a retryable RPC failure by the text of its reply.
+    config.expose_errors = true;
     config.runtime.handler_budget = Duration::from_secs(15);
     config.startup.bootstrap_timeout = Duration::from_secs(20);
     config.startup.recovery_attempt_timeout = Duration::from_secs(4);

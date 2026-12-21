@@ -56,9 +56,9 @@ Each event expects one kind of output. Any other output is an error:
 | `Queue`: a batch of messages | Root handler | The result of `queue::dispatch` |
 | `Scheduled`: a cron expression matched | Root handler | `Output::Done` |
 
-> An `Err` from the root handler becomes a 500 reply with the error text in its body.
-> Return your own response for errors that a client may see, and keep secrets out of
-> error messages.
+> An `Err` from the root handler becomes a 500 reply that says `Worker failed`, and the
+> node logs the error. Under `cellar dev` or `--expose-errors`, the reply also carries the
+> error text. Return your own response for errors that a client should understand.
 
 ## Keep state correct while calls overlap
 

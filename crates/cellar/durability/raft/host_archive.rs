@@ -2,8 +2,8 @@
 
 use super::archive::ArchiveLimits;
 
-/// Node-owned archive I/O and new-command retention admission. S3 success still
-/// requires its exact verified recovery proof.
+/// Node-owned archive I/O. S3 success still requires its exact verified recovery
+/// proof. The log's retention limits bound how much waits for the archive.
 #[derive(Clone, Copy, Debug)]
 pub struct RaftArchiveOptions {
     pub limits: ArchiveLimits,
@@ -24,13 +24,6 @@ pub struct RaftArchiveOptions {
     /// on this node (1..=4). Foreground recovery and command executors retain
     /// their separate admission. Object-store network windows are unchanged.
     pub max_blocking_jobs: usize,
-    /// New callbacks reserve their maximum image/envelope size, reduced to the
-    /// verified physical size after preparation. Temporary reservation pressure
-    /// waits within request admission bounds; retained log/image backlog that
-    /// cannot fit a new reservation refuses fresh callbacks (not receipt lookup).
-    pub max_unarchived_bytes: u64,
-    /// Data-bearing entries; protocol-only entries also consume the byte cap.
-    pub max_unarchived_entries: usize,
 }
 
 impl Default for RaftArchiveOptions {
@@ -42,8 +35,6 @@ impl Default for RaftArchiveOptions {
             publication_stale_ms: 5000,
             max_producers: 2,
             max_blocking_jobs: 1,
-            max_unarchived_bytes: 256 * 1024 * 1024,
-            max_unarchived_entries: 4096,
         }
     }
 }
@@ -62,10 +53,8 @@ impl RaftArchiveOptions {
         anyhow::ensure!(
             (1..=super::archive::bundle::MAX_GROUPS).contains(&self.max_batch_groups)
                 && (1..=60_000).contains(&self.retry_ms)
-                && (100..=60_000).contains(&self.publication_stale_ms)
-                && (4096..=256 * 1024 * 1024 * 1024).contains(&self.max_unarchived_bytes)
-                && (1..=65_536).contains(&self.max_unarchived_entries),
-            "invalid archive admission limits"
+                && (100..=60_000).contains(&self.publication_stale_ms),
+            "invalid archive batch or timing limits"
         );
         Ok(())
     }

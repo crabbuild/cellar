@@ -24,6 +24,8 @@ pub(crate) struct Settings {
     /// Whether forwarded scheme and host headers can set `request.url`.
     /// This option is off unless a trusted proxy replaces both headers.
     pub(crate) trust_forwarded_headers: bool,
+    /// Whether a client sees the error text of a failed handler.
+    pub(crate) expose_errors: bool,
     /// Set only by the `cellar dev` supervisor for its child node. No fleet
     /// flag or public environment variable selects the local backend.
     pub(crate) dev_store: Option<std::path::PathBuf>,
@@ -171,6 +173,7 @@ pub(crate) fn action_from_process_with_application(
         advertise: configured_advertise,
         unsafe_public_advertise: crate::env_vars::flag("CELLAR_UNSAFE_PUBLIC_ADVERTISE", false)?,
         trust_forwarded_headers: crate::env_vars::flag("CELLAR_TRUST_FORWARDED_HEADERS", false)?,
+        expose_errors: crate::env_vars::flag("CELLAR_EXPOSE_ERRORS", false)?,
         dev_store: if diagnose {
             None
         } else {
@@ -233,6 +236,7 @@ pub(crate) fn action_from_process_with_application(
             }
             "--unsafe-public-advertise" => settings.unsafe_public_advertise = true,
             "--trust-forwarded-headers" => settings.trust_forwarded_headers = true,
+            "--expose-errors" => settings.expose_errors = true,
             "--peer" if diagnose => {
                 let peer = args
                     .next()
@@ -292,143 +296,4 @@ pub(crate) fn action_from_process_with_application(
     } else {
         Action::Run(settings)
     })
-}
-
-pub(crate) fn print_help() -> anyhow::Result<()> {
-    let help = format!(
-        r#"cellar — self-hosted, distributed Durable Objects
-
-USAGE:
-  cellar --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
-  cellar deploy [PROJECT] --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
-  cellar dev [PROJECT] [--host IP] [--port PORT] [--logs]
-  cellar cell list [CLASS] --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
-  cellar cell gc --dry-run [CLASS] --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
-  cellar sql migrations apply DATABASE [PROJECT] --bucket [s3://|gs://|az://]NAME[/PREFIX]
-  cellar sql execute DATABASE --command SQL [PROJECT] --bucket [s3://|gs://|az://]NAME[/PREFIX]
-  cellar kv get|put|delete|list|info NAMESPACE --bucket [s3://|gs://|az://]NAME[/PREFIX]
-  cellar queue info|peek|purge|pause|resume|redrive QUEUE --bucket [s3://|gs://|az://]NAME[/PREFIX]
-  cellar event inventory [SCOPE] --limit N [FLEET OPTIONS]
-  cellar event metrics --max-roots N [FLEET OPTIONS]
-  cellar outbox census [CLASS] --limit N [FLEET OPTIONS]
-  cellar stream describe|read|status|audit --binding BINDING.json [FLEET OPTIONS]
-  cellar subscription describe|pause|resume|reset|delete NAME --binding BINDING.json [FLEET OPTIONS]
-  cellar blob get|head|put|delete|list BUCKET [KEY] --bucket [s3://|gs://|az://]NAME[/PREFIX]
-  cellar diagnose --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS] [--peer NODE_ID]...
-
-Production install: cellar --bucket s3://NAME [OPTIONS]
-                    cellar --bucket gs://NAME [OPTIONS]
-
-OPTIONS:
-  --bucket [s3://|gs://|az://]NAME[/PREFIX]
-                         Fleet bucket; s3:// (or no scheme) uses the standard
-                         AWS credential chain, gs:// selects Google Cloud
-                         Storage via Application Default Credentials, az://
-                         names an Azure Blob Storage container and takes its
-                         account from AZURE_STORAGE_ACCOUNT_NAME (cellar
-                         rejects --endpoint and ignores --region for both). A
-                         PREFIX puts every object under it, so several fleets
-                         can share one bucket
-  --data-dir PATH        Absolute persistent node working directory
-  --endpoint URL         Optional S3-compatible endpoint
-  --region REGION        Storage region (default: AWS_REGION or us-east-1)
-  --listen IP:PORT       Public Worker listener (default: 127.0.0.1:8080;
-                         a non-loopback address requires --internal-listen)
-  --internal-listen IP:PORT
-                         Peer and unauthenticated operator listener
-                         (default: 127.0.0.1:0)
-  --advertise ADDR:PORT  Address peers can reach: IP:PORT or HOST:PORT
-                         (requires --internal-listen or CELLAR_INTERNAL_ADDR)
-  --peer NODE_ID         Diagnose one node with a signed direct probe; repeatable
-  --json                 Print one JSON object per diagnostic check
-  --read-only            Skip the bucket write probe. cellar diagnose otherwise
-                         tests the conditional write, which writes and deletes a
-                         small object under the probe/ prefix
-  --unsafe-public-advertise
-                         Permit a literal public IP in --advertise. The flag does
-                         not resolve hostnames or restrict --internal-listen.
-                         Peer traffic has no built-in TLS, and operator routes
-                         permit unauthenticated work, eviction, state inspection,
-                         and shutdown
-  --trust-forwarded-headers
-                         Let X-Forwarded-Host and X-Forwarded-Proto set the
-                         scheme and host in request.url. Set this option only
-                         when a trusted proxy replaces both headers
-  -h, --help             Show this help
-  -V, --version          Show the cellar version
-
-ENVIRONMENT:
-  Boolean variables accept only `0` or `1`; invalid values stop startup.
-  CELLAR_BUCKET                    Fleet bucket and prefix; same as --bucket
-  S3_ENDPOINT                     S3-compatible endpoint; same as --endpoint
-  AWS_REGION, AWS_DEFAULT_REGION  Storage region (default: us-east-1)
-  AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN
-                                  Explicit credentials in the standard AWS chain
-  CELLAR_ADDR                      Public Worker listener; same as --listen
-  CELLAR_INTERNAL_ADDR             Peer and operator listener; same as --internal-listen
-  CELLAR_ADVERTISE                 Peer-reachable address; same as --advertise
-  CELLAR_UNSAFE_PUBLIC_ADVERTISE   `1` permits a literal public IP in
-                                  CELLAR_ADVERTISE; it does not resolve hostnames
-                                  or restrict CELLAR_INTERNAL_ADDR
-  CELLAR_TRUST_FORWARDED_HEADERS   `1` trusts X-Forwarded-Host and
-                                  X-Forwarded-Proto
-  CELLAR_NODE                      Node-session ID (default: generated)
-  CELLAR_WATCH                     Local SQLite/replication working directory
-  CELLAR_ESBUILD                   Override esbuild executable path
-  CELLAR_ACTIVATIONS               Concurrent cold activations
-  CELLAR_ASSET_CACHE_DIR           Downloaded static-asset cache directory
-  CELLAR_ASSET_CACHE_BYTES         Asset cache limit
-
-TUNING:
-  CELLAR_TTL_MS                    Node lease lifetime (default: 10000)
-  CELLAR_OPERATION_DEADLINE_MS     Non-restore operation deadline (default: 15000)
-  CELLAR_SHUTDOWN_TOTAL_MS         Complete process stop bound (default: {shutdown_total_ms})
-                                  Internal shutdown waits scale with this bound
-  CELLAR_READY_FLEET_GATE_MS       First-readiness wait for fleet capacity
-                                  (default: 120000; 0 disables)
-  CELLAR_REBALANCE_INTERVAL_MS     Ownership balancing sample interval
-                                  (default: 5000; 0 disables)
-  CELLAR_PLACEMENT_WEIGHT          Relative ownership share (default: the
-                                  CPU count)
-  CELLAR_IDLE_EVICT_S              Idle-cell eviction age (disabled unless set)
-  CELLAR_RECOVERY_RETRY_MS         Dead-owner recovery retry backoff (default: 1000)
-  CELLAR_RECOVERY_RETRIES          Recovery retries before a request fails (default: 240)
-  CELLAR_LOCAL_CACHE_MAX_BYTES     Hibernated SQLite cache limit (default: 2 GiB; 0 disables)
-  CELLAR_MAX_RESIDENT_CELLS        Resident-cell hard cap, enforced at admission
-  CELLAR_MAX_CELL_REQUESTS         Concurrent fetches per cell (default: 64)
-  CELLAR_MAX_REQUEST_BODY_BYTES    Ingress request body limit (default: 1 GiB)
-  CELLAR_MAX_ASSET_FILE_BYTES      Per-file asset limit (default: 25 MiB)
-  CELLAR_LOADER_MAX_WORKERS        Compiled loader workers per host (default: 256)
-  CELLAR_LOADER_MAX_WORKERS_PER_PRINCIPAL  Workers per script and generation
-                                  (default: host limit minus one, minimum 1)
-  CELLAR_LOADER_MAX_ENV_BYTES      Copied environment and routes (default: 1 MiB)
-  CELLAR_LOADER_MAX_PROPS_BYTES    Entrypoint and cell class props (default: 1 MiB)
-  CELLAR_PRESSURE_OWNERSHIP        release to rebalance, sticky to cache locally
-  CELLAR_MAX_RSS_MB                Active-memory shed threshold (default: 80%; 0 disables)
-  CELLAR_ALARM_RESIDENT_MS         Near-alarm residency window
-  CELLAR_WAKER_TICK_MS             Orphan-alarm scan interval
-  CELLAR_FETCH_TIMEOUT_S           Outbound fetch timeout
-  CELLAR_HANDLER_BUDGET_S          Handler response budget
-  CELLAR_TOKIO_THREADS             Tokio runtime worker threads
-  CELLAR_FLEET_RECOVERY_ONLY       1 serves signed seal and tail on a frozen disk
-                                  with inbound reservations. Never takes a lease.
-  CELLAR_FLEET_POLICY              Immutable protected Fleet policy JSON. Requires
-                                  provisioned fleet-disk on every node.
-  CELLAR_DURABILITY                `fleet` acks when every follower holds the
-                                  write on disk, or when the bucket upload
-                                  wins, and uploads behind either way; needs
-                                  2+ nodes, else every ack waits for the
-                                  bucket and writes are much slower
-                                  (default: `fleet`; `bucket` always waits)
-  CELLAR_LOG_PIPELINE              Fleet log rounds in flight (default: 4)
-  CELLAR_LOG_HEDGE_MS              Duplicate a slow log append (default: adaptive; 0 disables)
-  CELLAR_LTX_COVERAGE_CACHE_ENTRIES  Historical coverage cache entries (default: 4096; 0 disables; maximum: 1048576)
-  CELLAR_LTX_TRUNCATE_PAGES        WAL pages before a truncate checkpoint (default: 128; Queues never truncate; 0 disables)
-  CELLAR_LTX_RETENTION_SECS        Grace in seconds before an owner deletes superseded epochs (default: unset, no deletion)
-  RUST_LOG                        Runtime log filter (default: info)
-
-Repository: https://github.com/crabbuild/cellar"#,
-        shutdown_total_ms = crate::env_vars::DEFAULT_SHUTDOWN_TOTAL_MS,
-    );
-    crate::cli_output::Output::new(crate::cli_output::Format::Text).help(&help)
 }

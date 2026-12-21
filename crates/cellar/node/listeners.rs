@@ -28,6 +28,9 @@ const AUTO_LISTEN_END: u16 = 8099;
 /// configured ceiling.
 const LISTEN_BACKLOG: u32 = 4_096;
 
+/// How long a start can wait for DNS to check the advertised name.
+const ADVERTISE_LOOKUP: std::time::Duration = std::time::Duration::from_secs(2);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Listen {
     AutoLoopback,
@@ -45,8 +48,9 @@ pub struct InternalListenerSettings {
 /// How peers should reach this node.
 ///
 /// A hostname is allowed because container and PaaS environments often hand
-/// out a stable name and an unstable or ambiguous IP. The name is deliberately
-/// not resolved here: reachability is defined from each peer's network.
+/// out a stable name and an unstable or ambiguous IP. The name stays a name:
+/// reachability is defined from each peer's network. This host resolves it only
+/// to warn about a public address.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Advertise {
     Addr(SocketAddr),
@@ -250,11 +254,33 @@ pub async fn bind_internal_listener(
         ));
     }
 
+    if let Advertise::Name { host, port } = &advertise {
+        if !settings.unsafe_public_advertise && resolves_publicly(host, *port).await {
+            warn!(
+                %advertise,
+                "the advertised name resolves to a public address from this host; the internal \
+                 listener has an unauthenticated operator API and no built-in TLS. Use a private \
+                 name, or pass --unsafe-public-advertise to accept this exposure"
+            );
+        }
+    }
+
     Ok(BoundInternalListener {
         listener: bound.listener,
         listen,
         advertise,
     })
+}
+
+/// Whether this host resolves the advertised name to a public address. Only a
+/// peer can tell what the name means on its network, so the answer is worth a
+/// warning and never refuses the start.
+async fn resolves_publicly(host: &str, port: u16) -> bool {
+    let lookup = tokio::net::lookup_host((host, port));
+    match crate::asyncrt::timeout(ADVERTISE_LOOKUP, lookup).await {
+        Ok(Ok(mut addresses)) => addresses.any(|address| Advertise::Addr(address).is_public_ip()),
+        Ok(Err(_)) | Err(_) => false,
+    }
 }
 
 fn parse_socket_address(value: &str, option: &str) -> anyhow::Result<SocketAddr> {
@@ -319,4 +345,25 @@ pub fn validate_peer_id(value: &str) -> anyhow::Result<()> {
     crate::machine::validate_node_name(value).map_err(|_| {
         anyhow!("--peer must be one safe node-session ID without a path or whitespace")
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_name_counts_as_public_only_if_it_resolves_to_a_public_address() {
+        let domain = crate::asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+        domain
+            .run(async {
+                // The resolver answers addresses and `localhost` without a network.
+                assert!(resolves_publicly("203.0.113.7", 9999).await);
+                assert!(resolves_publicly("2001:db8::7", 9999).await);
+                assert!(!resolves_publicly("10.0.0.7", 9999).await);
+                assert!(!resolves_publicly("100.64.0.7", 9999).await);
+                assert!(!resolves_publicly("localhost", 9999).await);
+            })
+            .await
+            .unwrap();
+    }
 }
