@@ -352,6 +352,22 @@ async fn wait_for_seed_debt(host: &RaftCells, pending: bool) -> Result<()> {
     Ok(())
 }
 
+/// Either outcome ends the attempt: a replica without a quorum may fail it.
+async fn wait_for_archive_attempt(host: &RaftCells, history: GroupHistory) -> Result<()> {
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let status = RaftCellsOperator::new(host)
+                .group(history)?
+                .archive_status()?;
+            if status.is_some_and(|status| status.published.is_some() || status.error.is_some()) {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?
+}
+
 fn seed_journals(node: &Node) -> Result<Vec<std::path::PathBuf>> {
     let root = node.info().data_dir.join("raft/cell-group-seed-archives");
     let journals = std::fs::read_dir(root)?
@@ -422,6 +438,15 @@ pub async fn restart_seed_cleanup(cluster: &ManagedCluster, debt: SeedDebt) -> R
             .config(&node, LogOpenMode::Resume, 94 + debt.source as u8)
             .await?;
         archives::configure(&mut config);
+        // The group's own archive job opens the same registry as the cleanup.
+        // Allow it one attempt, so it cannot read again while the gate is armed.
+        config
+            .shared
+            .archive
+            .as_mut()
+            .context("managed archive options")?
+            .io
+            .background_interval_ms = 60_000;
         config.groups.push(RaftGroupAssignment {
             history: cluster.history,
             placement: RaftGroupPlacement::Replica,
@@ -457,6 +482,9 @@ pub async fn restart_seed_cleanup(cluster: &ManagedCluster, debt: SeedDebt) -> R
             ensure!(&std::fs::read(journal.with_file_name("identity"))? == identity);
         }
         let cut = f.catalog.read(TIMEOUT).await?;
+        wait_for_archive_attempt(&host, cluster.history)
+            .await
+            .context("restarted archive job did not finish its attempt")?;
         let gate = &f.store.group_archive_read;
         gate.armed.store(true, Ordering::Release);
         let release = ResumeSeedRead(gate);

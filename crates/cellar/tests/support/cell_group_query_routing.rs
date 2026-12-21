@@ -1,7 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! Controller-owned attempts keep one invocation while expired physical SQL joins.
-use super::remote_queries::{dispatcher, gateways, keys, wait_for};
+use super::remote_queries::{dispatcher, gateways, invocation, keys, wait_for};
 use super::*;
 use cellar::application::consensus::VersionError;
 use cellar::raft::verification::cell_groups::{dispatch_fault, CellQueryRouting, DispatchFault};
@@ -135,6 +135,83 @@ pub(crate) async fn automatic_queries_keep_first_progress(rooted: bool) -> Resul
     }
     fixture.close().await?;
     result
+}
+
+/// A replica holds the same deadline as its caller. The remaining time travels in
+/// whole milliseconds, so a request sent just before one turns can expire on its
+/// replica first, which closes the stream without a reply. The caller must still
+/// report its own deadline: `Unavailable` would claim a refusal nobody sent.
+pub(crate) async fn expired_replica_queries_report_their_deadline() -> Result<()> {
+    const ATTEMPT: Duration = Duration::from_millis(20);
+    const HELD: &[u8] = b"held";
+    let class =
+        Arc::new(
+            RaftClass::new("Counter", 1, [81; 32])?.query("Get", [82; 32], |_, input| {
+                if input == HELD {
+                    // Outlast the attempt, so that every held query expires.
+                    std::thread::sleep(ATTEMPT + Duration::from_millis(10));
+                }
+                Ok(input.to_vec())
+            })?,
+        );
+    let (mut fixture, route, cell, _) = Box::pin(registered::setup(false, &class)).await?;
+    let controllers = controller::start_with_limits(&mut fixture, controller::limits()).await?;
+    let owners = gateways(&fixture, &controllers, class.clone()).await?;
+    let dispatch = dispatcher(&fixture, class.clone(), keys(190)?)?;
+    let replica = fixture.appliers[&(0, route.history)].0.clone();
+    let query = async |timeout, input| {
+        invocation(
+            &dispatch,
+            &class,
+            &cell,
+            CellQueryConsistency::Stale,
+            timeout,
+            input,
+        )
+        .await
+    };
+    // Deadlines count whole milliseconds from the domain's own start.
+    let (elapsed, sampled) = fixture
+        .cluster
+        .domain
+        .run(async { (cellar::asyncrt::mono_us(), std::time::Instant::now()) })
+        .await?;
+    let origin = sampled - Duration::from_micros(elapsed);
+    for round in 0..64 {
+        // A pooled connection keeps the exchange short enough for the request
+        // to arrive early in the next millisecond.
+        query(Duration::from_secs(5), b"")
+            .await?
+            .execute_remote(&fixture.transports[1], MemberId::new(1)?)
+            .await?;
+        let mut held = query(ATTEMPT, HELD).await?;
+        while origin.elapsed().as_micros() % 1000 < 800 {
+            std::hint::spin_loop();
+        }
+        let error = held
+            .execute_remote(&fixture.transports[1], MemberId::new(1)?)
+            .await
+            .err()
+            .context("a held replica query must expire")?;
+        anyhow::ensure!(
+            error.is_deadline_exceeded(),
+            "expired query {round} reported {:?}",
+            dispatch_fault(&error)
+        );
+        drop(held);
+        wait_for(async || {
+            Ok(replica.usage()?.retained_operations == 0
+                && dispatch.usage() == (0, 0)
+                && fixture.transports[1].usage().query_items == 0)
+        })
+        .await?;
+    }
+    drop(owners);
+    for controller in controllers {
+        controller.close().await?;
+    }
+    fixture.close().await?;
+    Ok(())
 }
 
 async fn routed_queries(rooted: bool, modes: std::ops::Range<usize>) -> Result<()> {

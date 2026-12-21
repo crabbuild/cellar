@@ -24,6 +24,8 @@ pub mod rustfs;
 #[path = "support/cell_group_transition_selection.rs"]
 mod selection;
 
+#[path = "support/cell_group_transition_late_voter.rs"]
+mod late_voter;
 #[path = "support/cell_group_transition_reclamation.rs"]
 mod reclamation;
 #[path = "support/cell_group_transition_settlement.rs"]
@@ -175,6 +177,7 @@ async fn consented_split_settles_source_capacity() -> Result<()> {
                 automatic: false,
                 reclaim: false,
                 settle: true,
+                turn: TIMEOUT,
             },
         ))
         .await?;
@@ -199,11 +202,31 @@ async fn rustfs_consented_split_settles_source_capacity() -> Result<()> {
                 automatic: false,
                 reclaim: false,
                 settle: true,
+                turn: TIMEOUT,
             },
         ))
         .await?;
     }
     Ok(())
+}
+
+/// Physical work starts over when its turn expires. A configured turn too short
+/// for any of it must still let the split finish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn consented_split_outlasts_its_configured_turn() -> Result<()> {
+    Box::pin(qualify_scenario(
+        true,
+        Arc::new(catalog_fault::Store::default()),
+        Scenario {
+            live_retirement: false,
+            colocated: false,
+            automatic: false,
+            reclaim: false,
+            settle: false,
+            turn: Duration::from_millis(10),
+        },
+    ))
+    .await
 }
 
 fn options(
@@ -295,6 +318,7 @@ async fn qualify_with_reclamation(
             automatic,
             reclaim,
             settle: false,
+            turn: TIMEOUT,
         },
     ))
     .await
@@ -428,6 +452,7 @@ struct Scenario {
     automatic: bool,
     reclaim: bool,
     settle: bool,
+    turn: Duration,
 }
 
 async fn exercise(
@@ -443,7 +468,12 @@ async fn exercise(
         automatic,
         reclaim,
         settle,
+        turn,
     } = scenario;
+    let options = |coordinate, settle| RaftFleetTransitionServiceOptions {
+        turn_timeout: turn,
+        ..options(coordinate, live_retirement, settle)
+    };
     // Retained source storage stays charged. Place only one child beside its
     // parent so each node stays within the unchanged two-history bound.
     let destinations = if colocated { [0, 3] } else { [3, 3] };
@@ -468,11 +498,7 @@ async fn exercise(
         let endpoint = Box::pin(control(cluster, rooted, roots)).await?;
         workers[i] = Some(
             endpoint
-                .start_transition_service(
-                    host,
-                    options(i == 3, live_retirement, settle && i != 2),
-                    TIMEOUT,
-                )
+                .start_transition_service(host, options(i == 3, settle && i != 2), TIMEOUT)
                 .await
                 .with_context(|| format!("start transition worker {i}"))?,
         );
@@ -480,11 +506,7 @@ async fn exercise(
     }
     // A duplicate service cannot create another worker or private admission bank.
     let duplicate = controls[3]
-        .start_transition_service(
-            &cluster.hosts[3],
-            options(true, live_retirement, settle),
-            TIMEOUT,
-        )
+        .start_transition_service(&cluster.hosts[3], options(true, settle), TIMEOUT)
         .await;
     ensure!(matches!(duplicate, Err(error) if error.code == RaftFleetFailureCode::Busy));
     tokio::time::timeout(TIMEOUT, async {
@@ -670,11 +692,7 @@ async fn exercise(
     let endpoint = Box::pin(control(cluster, rooted, roots)).await?;
     workers[3] = Some(
         endpoint
-            .start_transition_service(
-                &cluster.hosts[3],
-                options(true, live_retirement, settle),
-                TIMEOUT,
-            )
+            .start_transition_service(&cluster.hosts[3], options(true, settle), TIMEOUT)
             .await?,
     );
     controls[3] = endpoint;

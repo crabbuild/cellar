@@ -105,10 +105,6 @@ pub(super) async fn progress(store: Arc<object_store::memory::InMemory>, stop: b
     let initial = runtime
         .reconciliation_authority(route.history, source.clone())
         .await?;
-    let CellImagePin::Extents(image) = initial.image() else {
-        anyhow::bail!("initial extent image")
-    };
-    let extent = image.manifest().extent(0).context("first extent")?;
     let selected = reads::selected(&mut fixture, 0, &other, CellReadConsistency::Stale).await?;
     let (archive, _) = archive_controller::registration(&fixture, &route, true).await?;
     let controllers = controller::start_with_limits(&mut fixture, controller::limits()).await?;
@@ -225,17 +221,23 @@ pub(super) async fn progress(store: Arc<object_store::memory::InMemory>, stop: b
             Ok(Ok(()))
         );
         let charged = inventory.usage()?;
-        let release = gate.arm(files::HOLD_EXTENT_READ);
-        let checking = inventory.clone();
+        // Retiring a preview waits only while the inventory reconciles or stages
+        // the same root. Hold a receiver that stages the checkpoint's root again.
+        let CellImagePin::Extents(image) = checkpoint.image() else {
+            anyhow::bail!("checkpoint extent image")
+        };
+        let manifest = image.manifest().clone();
+        let release = gate.arm(files::HOLD_ROOT_READ);
+        let staging = inventory.clone();
         physical = Some(
             fixture
                 .cluster
                 .domain
-                .blocking(move || checking.verify_extent(extent))?,
+                .blocking(move || files::held_root_read(|| staging.stage_transient_root(manifest).map(drop)))?,
         );
         tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
             .await
-            .context("physical reader did not enter")?;
+            .context("physical staging did not enter")?;
         drop(release_sql);
         let read = holding.await?;
         drop(read);
@@ -269,7 +271,7 @@ pub(super) async fn progress(store: Arc<object_store::memory::InMemory>, stop: b
                 "SQL shutdown refunded command admission before retirement joined");
         }
         drop(release);
-        physical.take().context("physical inventory reader")?.await??;
+        physical.take().context("physical inventory staging")?.await??;
         if let Some(closing) = closing {
             stopping.context("SQL-owner shutdown")?.await?;
             closing.await?;

@@ -34,6 +34,22 @@ pub const HOLD_FAIL_PRIVATE_CLEANUP: u8 = 17;
 pub const HOLD_SELECTED_DIRECTORY_SYNC: u8 = 18;
 pub const FAIL_DIRECTORY_SYNC_AFTER_DELETE: u8 = 19;
 pub const HOLD_IMAGE_SYNC: u8 = 20;
+/// Holds the next image root read made inside [`held_root_read`].
+pub const HOLD_ROOT_READ: u8 = 21;
+
+thread_local! {
+    static HELD_ROOT_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `work` on this thread as the only reader that `HOLD_ROOT_READ` can hold.
+/// Every voter shares the gate, so another root read could consume it first.
+#[allow(dead_code)]
+pub fn held_root_read<T>(work: impl FnOnce() -> T) -> T {
+    HELD_ROOT_READ.set(true);
+    let result = work();
+    HELD_ROOT_READ.set(false);
+    result
+}
 
 pub struct Gate {
     pub mode: AtomicU8,
@@ -220,11 +236,14 @@ impl HostFileIo for FaultFile {
             paths.is_empty() || self.image && paths.contains(&self.path)
         };
         let mode = self.gate.mode.load(Ordering::Acquire);
-        let extent = mode == HOLD_EXTENT_READ
-            && self
-                .path
+        // Extent inventories name objects `e-` and image roots `r-`.
+        let named = |prefix: &str| {
+            self.path
                 .file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with("e-"));
+                .is_some_and(|name| name.to_string_lossy().starts_with(prefix))
+        };
+        let extent = mode == HOLD_EXTENT_READ && named("e-")
+            || mode == HOLD_ROOT_READ && HELD_ROOT_READ.get() && named("r-");
         if !self.log
             && (mode == HOLD_IMAGE_READ && selected || extent)
             && self

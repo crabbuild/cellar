@@ -834,15 +834,20 @@ async fn verify_managed_publication(
     ensure!(domain.run(directory.observe()).await??.revision() == before.revision());
 
     closure::before_publication(cluster, fleet, directory, transition, archives).await?;
-    fixture
-        .store
-        .fail_head_confirmation
+    // The operator server makes this CAS in its own task, beyond a scoped fault.
+    let store = &fixture.store;
+    let lost = store.lost_directory_confirmations.load(Ordering::Acquire);
+    store
+        .fail_directory_confirmation
         .store(true, Ordering::Release);
     let published = crate::managed_fixture::operator::publish_transition(
         fixture, directory, principal, &publish,
     )
     .await?;
-    ensure!(!fixture.store.fail_head_confirmation.load(Ordering::Acquire));
+    ensure!(
+        store.lost_directory_confirmations.load(Ordering::Acquire) == lost + 1,
+        "publication did not lose its directory CAS confirmation"
+    );
     let publication = domain
         .run(directory.publication(&transition.plan))
         .await??
@@ -1002,15 +1007,16 @@ async fn verify_managed_publication(
     let voter_control = control
         .clone()
         .with_node_observer(voters[second_leader].clone());
-    fixture
-        .store
-        .fail_head_confirmation
-        .store(true, Ordering::Release);
-    let lost = voter_control
-        .activate_transition_child(principal, &namespace, &operation, &second, TIMEOUT)
-        .await;
-    ensure!(matches!(lost, Err(failure) if failure.code == RaftFleetFailureCode::Unavailable));
-    ensure!(!fixture.store.fail_head_confirmation.load(Ordering::Acquire));
+    // A background read can take a store-wide lost read. Only the confirmation
+    // read after this activation's directory CAS proves its lost reply.
+    let work = voter_control
+        .activate_transition_child(principal, &namespace, &operation, &second, TIMEOUT);
+    let (lost, delivered) = Box::pin(fault::lose_directory_confirmation(work)).await;
+    ensure!(
+        delivered
+            && matches!(&lost, Err(failure) if failure.code == RaftFleetFailureCode::Unavailable),
+        "child activation CAS confirmation lost={delivered}, result={lost:?}"
+    );
     let confirmed = control
         .activate_transition_child(principal, &namespace, &operation, &second, TIMEOUT)
         .await?;

@@ -333,6 +333,8 @@ impl Worker {
                 .map_err(|_| CellGroupControllerError::Closed)?;
             Box::pin(self.retire_removed(now)).await?;
             self.launch(now)?;
+            self.late_archives
+                .scan(self.roster.keys(), &self.archives, &self.shared, now)?;
             self.late_archives.launch(&self.archives, &self.shared)?;
             self.archives.launch(&self.runtime, &self.shared, now);
             self.shared.archive_seeds.maintain(&self.shared, now);

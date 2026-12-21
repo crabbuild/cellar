@@ -123,6 +123,11 @@ impl Cell for Dependent {
                     options.durability = Durability::S3;
                 }
                 let target_durability = options.durability;
+                if kind == "fence" {
+                    // Lost leadership must end this child, not its own default
+                    // five-second deadline.
+                    options.timeout = Duration::from_secs(20);
+                }
                 let gate = match kind {
                     "drop" => 2,
                     "fence" => 4,
@@ -445,6 +450,9 @@ async fn run_with_store(
     let mut fixture = Fixture::with_application(rooted, "Counter", application, store).await?;
     fixture.configuration = Some(declared);
     fixture.sql_workers = 1;
+    // The parent and its child occupy two request slots. The fencing stage
+    // admits a competing source writer as a third, within the same byte bank.
+    fixture.ordinary_admission = Some((3, 64 * 1024));
     let mut cluster = Box::pin(ManagedCluster::start_with_applications(
         fixture,
         &[],
@@ -500,8 +508,8 @@ async fn run_with_store(
             // command/query/receipt/enrollment forwarding through the canonical path.
             *target.lock().unwrap() =
                 Some(cluster.hosts[(leader + 1) % 3].cell(cells[1].history().clone())?);
-            // The parent and forwarded child retain both leader controller slots.
-            // Observe on the unused voter without increasing that admission bound;
+            // The parent and forwarded child retain leader controller slots.
+            // Observe on the unused voter, so reads never depend on a spare one;
             // default linearizable reads still require a fresh quorum barrier.
             let observer = &cluster.hosts[(leader + 2) % 3];
             let observed_cells = [
@@ -688,6 +696,15 @@ async fn run_with_store(
                         value(&observed_cells[0], 197).await? == 14
                             && value(&observed_cells[1], 198).await? == 9
                     );
+                    // A source keeps its writer across owned I/O until another
+                    // writer waits. Its open read cursor must not stop that
+                    // writer from committing while the child is held.
+                    let competing = cellar::asyncrt::timeout(TIMEOUT, cells[0].command(
+                        &cells[0].contract("Run")?,
+                        br#"{"target":true,"hold":false}"#.to_vec(),
+                        command(234, durability)?,
+                    )).await.context("read cursor kept a competing writer out")??;
+                    ensure!(competing.result == b"16");
                     cellar::asyncrt::timeout(TIMEOUT, async {
                         loop {
                             let usage = RaftCellsOperator::new(&cluster.hosts[leader]).resource_usage();
@@ -701,6 +718,10 @@ async fn run_with_store(
                             cellar::asyncrt::sleep(Duration::from_millis(10)).await;
                         }
                     }).await.context("read cursor did not release writer admission before fencing")??;
+                    ensure!(
+                        gates[4].dropped.notified().now_or_never().is_none(),
+                        "child ended before its source was fenced"
+                    );
                     let next = (leader + 1) % 3;
                     let handle = RaftCellsOperator::new(&cluster.hosts[leader]).group(group)?;
                     let deadline = cellar::asyncrt::mono_ms() + u64::try_from(TIMEOUT.as_millis())?;
@@ -741,6 +762,7 @@ async fn run_with_store(
                     })
                     .await??;
                     cellar::asyncrt::timeout(TIMEOUT, gates[5].dropped.notified()).await.context("SDK gate 5 dropped")?;
+                    cellar::asyncrt::timeout(TIMEOUT, gates[4].dropped.notified()).await.context("SDK gate 4 dropped")?;
                     Ok::<_, anyhow::Error>(next)
                 }
             );
@@ -761,13 +783,13 @@ async fn run_with_store(
             );
             let source = cluster.hosts[next].cell(cells[0].history().clone())?;
             let target = cluster.hosts[next].cell(cells[1].history().clone())?;
-            ensure!(value(&source, 199).await? == 14 && value(&target, 200).await? == 9);
+            ensure!(value(&source, 199).await? == 16 && value(&target, 200).await? == 9);
             let fenced_replay = source
                 .command(&source.contract("Run")?, held, fencing)
                 .await;
             retain_response("fenced-source-replay", &fenced_replay);
             ensure!(fenced_replay.is_err());
-            ensure!(calls.load(Ordering::Acquire) == 4);
+            ensure!(calls.load(Ordering::Acquire) == 5);
             ensure!(
                 target
                     .command(
@@ -788,8 +810,8 @@ async fn run_with_store(
                 .expect_err("admitted callback Busy");
             retain_failure("admitted-busy", &error);
             ensure!(matches!(dispatch_fault(error.cause.as_ref()), Some(DispatchFault::Execution(ExecutionError::Busy))));
-            ensure!(calls.load(Ordering::Acquire) == 6);
-            ensure!(value(&source, 233).await? == 14);
+            ensure!(calls.load(Ordering::Acquire) == 7);
+            ensure!(value(&source, 233).await? == 16);
             if rooted {
                 cursor_images_released(&cluster.hosts).await?;
             }

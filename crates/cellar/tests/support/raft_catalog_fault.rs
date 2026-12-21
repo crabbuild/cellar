@@ -368,6 +368,11 @@ pub struct Store {
     pub fail_fleet_read: AtomicBool,
     // Background trust refresh must not steal the mutator's confirmation loss.
     fleet_confirmation_task: std::sync::Mutex<Option<tokio::task::Id>>,
+    /// Lose the read that confirms the next directory CAS, in the task that made
+    /// it. Use this where a request crosses tasks, such as an operator server.
+    pub fail_directory_confirmation: AtomicBool,
+    directory_confirmation_task: std::sync::Mutex<Option<tokio::task::Id>>,
+    pub lost_directory_confirmations: AtomicUsize,
     pub hold_next_fleet_cas: AtomicBool,
     pub fleet_cas_hang: AtomicBool,
     pub fleet_cas_waiting: AtomicBool,
@@ -836,6 +841,12 @@ impl ObjectStore for Store {
                     state.set(DirectoryConfirmation::WaitingForRead);
                 }
             });
+            if self
+                .fail_directory_confirmation
+                .swap(false, Ordering::AcqRel)
+            {
+                *self.directory_confirmation_task.lock().unwrap() = tokio::task::try_id();
+            }
         }
         if group_birth {
             self.first_group_birth_after.pause().await;
@@ -1099,6 +1110,15 @@ impl ObjectStore for Store {
                 .unwrap_or(false)
         {
             return Err(failure());
+        }
+        if path.as_ref().ends_with("/cell-groups/head") {
+            let mut task = self.directory_confirmation_task.lock().unwrap();
+            if task.is_some() && *task == tokio::task::try_id() {
+                *task = None;
+                self.lost_directory_confirmations
+                    .fetch_add(1, Ordering::AcqRel);
+                return Err(failure());
+            }
         }
         if is_managed_recovery_record(path)
             && self.fail_recovery_record_read.swap(false, Ordering::AcqRel)

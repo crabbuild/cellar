@@ -909,7 +909,7 @@ mod query_routing;
 pub(crate) use query_refresh::automatic_queries_finish_catalog_refresh;
 pub(crate) use query_routing::{
     automatic_queries_keep_first_progress, automatic_queries_leave_blocked_local,
-    controller_routed_queries,
+    controller_routed_queries, expired_replica_queries_report_their_deadline,
 };
 
 pub(crate) use submission::{prepared_prefetch, PrefetchCheck};

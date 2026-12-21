@@ -170,3 +170,26 @@ fn public_predicates_classify_each_internal_fault() {
         assert_eq!(read(&error), expected, "{name}");
     }
 }
+
+#[test]
+fn an_expired_remote_read_reports_its_deadline() {
+    let lost = || TransportError::Io("stream closed".into());
+    for error in [lost(), TransportError::Timeout] {
+        let error = CellDispatchError::remote_read(error, true);
+        assert!(error.is_deadline_exceeded());
+        assert_eq!(error.refusal(), None);
+    }
+    // Before the deadline a lost stream is an unavailable replica.
+    assert_eq!(
+        read(&CellDispatchError::remote_read(lost(), false)),
+        refused(CommandFailure::Unavailable)
+    );
+    // An authenticated refusal keeps its meaning, however late it arrives.
+    assert_eq!(
+        read(&CellDispatchError::remote_read(
+            TransportError::Query(CommandFailure::VersionUnavailable),
+            true,
+        )),
+        refused(CommandFailure::VersionUnavailable)
+    );
+}
