@@ -366,10 +366,17 @@ pub async fn execute(
             Ok(Value::Null)
         }
         "storage.sql" => {
-            let params: Vec<Value> = serde_json::from_value(value["params"].clone())?;
-            let (columns, rows, written) =
-                context.storage()?.sql(field(&value, "sql")?, &params)?;
-            Ok(json!({"columns":columns,"rows":rows,"written":written}))
+            let params = value["params"]
+                .as_array()
+                .context(crate::failure::Validation)?;
+            let (columns, rows, written) = context.storage()?.sql(field(&value, "sql")?, params)?;
+            // Move the owned SQLite cells into the reply. Serializing through
+            // json! would visit and copy every value a second time.
+            Ok(Value::Object(serde_json::Map::from_iter([
+                ("columns".into(), Value::from(columns)),
+                ("rows".into(), Value::from(rows)),
+                ("written".into(), Value::from(written)),
+            ])))
         }
         "alarm.get" => Ok(json!(context.storage()?.get_alarm()?)),
         "var" => Ok(json!(context.var(field(&value, "name")?))),

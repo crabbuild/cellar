@@ -643,6 +643,34 @@ fn interleaved_awaits_keep_scope_and_reject_saved_context() {
 }
 
 #[test]
+fn workers_only_query_background_jobs_after_dispatch_settles() -> Result<()> {
+    JavaScriptRuntime::run(
+        Options::default(),
+        source("await ctx.variable('key'); return null;").workers_lifetimes(),
+        |app| {
+            let runtime = &app.runtime;
+            let queries = &runtime.signals.as_ref().unwrap().background_queries;
+            let invocation = runtime.id()?;
+            let mut receive = start(runtime, invocation, Arc::new(AtomicBool::new(true)));
+            for expected in ["var", "workers.lifetime.response"] {
+                let Event::Operation { id, name, .. } = checked_event(&mut receive)? else {
+                    anyhow::bail!("expected {expected}")
+                };
+                assert_eq!(name, expected);
+                assert_eq!(queries.load(Ordering::Relaxed), 0);
+                runtime.reply(invocation, id, json!({"ok":true,"value":null}).to_string())?;
+            }
+            ensure!(matches!(
+                checked_event(&mut receive)?,
+                Event::Complete { failed: false, .. }
+            ));
+            assert_eq!(queries.load(Ordering::Relaxed), 1);
+            Ok(())
+        },
+    )
+}
+
+#[test]
 fn idle_engine_parks_until_admission_reply_or_revocation() -> Result<()> {
     JavaScriptRuntime::run(
         Options::default(),
@@ -661,6 +689,12 @@ fn idle_engine_parks_until_admission_reply_or_revocation() -> Result<()> {
                 assert_eq!(turns.load(Ordering::Relaxed), before);
             };
             assert_parked();
+            // A late notification for work drained on the preceding pass
+            // must not re-enter V8 or consume the next real admission.
+            let before = turns.load(Ordering::Relaxed);
+            runtime.signals.as_ref().unwrap().schedule();
+            assert_parked();
+            assert_eq!(turns.load(Ordering::Relaxed), before);
             for cancel in [false, true] {
                 let active = Arc::new(AtomicBool::new(true));
                 let invocation = runtime.id()?;
@@ -733,6 +767,8 @@ fn partial_write_batch_wakes_without_another_host_message() -> Result<()> {
         };
         let (id, operation, mut first) = launch()?;
         let (_, _, mut stalled) = launch()?;
+        let turns = &runtime.signals.as_ref().unwrap().turns;
+        let before = turns.load(Ordering::Relaxed);
         let reply = json!({"ok":true,"value":{"written":1,"columns":[],"rows":[]}});
         runtime.respond_parts(id, operation, (reply.to_string(), None), None, true)?;
         // Keep the other native request outstanding. No new start, reply or
@@ -744,6 +780,9 @@ fn partial_write_batch_wakes_without_another_host_message() -> Result<()> {
             anyhow::bail!("unexpected second operation")
         };
         ensure!(!failed && payload == "42");
+        // Processing the SQL reply needs one JS turn. Publishing the
+        // completed write on its timer must not enter the isolate again.
+        assert_eq!(turns.load(Ordering::Relaxed), before + 1);
         ensure!(matches!(
             stalled.try_recv(),
             Err(channel::error::TryRecvError::Empty)

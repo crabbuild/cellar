@@ -854,15 +854,36 @@ pub(super) fn run(
     let background = v8::Global::new(scope, function(scope, runner, "background")?);
     watch.lock().unwrap().clear();
     // Run an initial checkpoint for jobs queued during application startup.
-    signals.schedule();
+    let mut checkpoint = true;
     let _ = ready.send(Ok(()));
     let mut writes = writes::Writes::default();
     let mut flush_at = None;
     let mut finished = Vec::new();
     loop {
-        signals.turn.wait(flush_at);
+        if !checkpoint {
+            signals.turn.wait(flush_at);
+        }
         if runtime.closed.load(Ordering::Acquire) {
             break;
+        }
+        // A producer can notify while the previous pass is already draining
+        // its queue. Only enter V8 for real work. Claim revocation *before*
+        // scanning invocations so a concurrent revoke still gets another pass.
+        let revoked = signals.take_revocation();
+        // Don't cache an empty reply iterator across the admission probe.
+        // A sibling's SQL reply can arrive while setting up this turn.
+        let first_reply = replies.try_recv().ok();
+        let mut ready_starts = starts.try_iter().peekable();
+        if !checkpoint && !revoked && first_reply.is_none() && ready_starts.peek().is_none() {
+            // A write timer only publishes completed native events. It needs
+            // neither an isolate checkpoint nor a fresh JS execution budget.
+            if let Some(deadline) = flush_at {
+                let now = Instant::now();
+                if now >= deadline {
+                    flush_at = writes.flush(&state.borrow().invocations, now);
+                }
+            }
+            continue;
         }
         #[cfg(test)]
         signals.turns.fetch_add(1, Ordering::Relaxed);
@@ -876,8 +897,9 @@ pub(super) fn run(
             .unwrap()
             .arm(runtime.options.turn_timeout, Phase::Replies, signals);
         // Service replies before admission. Never wait for one invocation to finish.
-        for reply in replies
-            .try_iter()
+        for reply in first_reply
+            .into_iter()
+            .chain(replies.try_iter())
             .take(runtime.options.max_invocations * runtime.options.max_pending_operations)
         {
             let operation = state.borrow_mut().operations.remove(&reply.id);
@@ -910,9 +932,15 @@ pub(super) fn run(
                     let resolver = v8::Local::new(turn, &operation.resolver);
                     let payload = v8::String::new(turn, &reply.payload)
                         .context("JavaScript reply allocation failed")?;
-                    let body = super::binary::value(turn, reply.body)?;
-                    let result = v8::Array::new_with_elements(turn, &[payload.into(), body]);
-                    resolver.resolve(turn, result.into());
+                    // Only binary replies need a second slot. Resolve ordinary
+                    // SDK operations directly with their JSON string.
+                    if let Some(body) = reply.body {
+                        let body = super::binary::value(turn, Some(body))?;
+                        let result = v8::Array::new_with_elements(turn, &[payload.into(), body]);
+                        resolver.resolve(turn, result.into());
+                    } else {
+                        resolver.resolve(turn, payload.into());
+                    }
                 } else {
                     expire(turn, operation)?;
                 }
@@ -920,7 +948,7 @@ pub(super) fn run(
         }
 
         watch.lock().unwrap().phase(Phase::Admission);
-        for mut start in starts.try_iter().take(runtime.options.max_invocations) {
+        for mut start in ready_starts.take(runtime.options.max_invocations) {
             if !start.active.load(Ordering::Acquire) || !start.owner.load(Ordering::Acquire) {
                 continue;
             }
@@ -991,11 +1019,25 @@ pub(super) fn run(
         if source.workers_lifetimes {
             // Drop the RefCell borrow before calling JS, including its private
             // query: user-modified builtins must never reenter borrowed state.
-            let ids: Vec<_> = state.borrow().invocations.keys().copied().collect();
+            // Only a settled dispatcher without outstanding operations can
+            // finish on this pass. Pending jobs are queried again after their
+            // next checkpoint, including jobs registered by derived promises.
+            let ids: Vec<_> = state
+                .borrow()
+                .invocations
+                .iter()
+                .filter(|(_, inv)| inv.retained && inv.pending == 0)
+                .filter_map(|(&id, inv)| {
+                    let promise = v8::Local::new(turn, inv.promise.as_ref()?);
+                    (promise.state() != v8::PromiseState::Pending).then_some(id)
+                })
+                .collect();
             turn.set_continuation_preserved_embedder_data(undefined.into());
             for id in ids {
                 let background = v8::Local::new(turn, &background);
                 let token = v8::Number::new(turn, id as f64);
+                #[cfg(test)]
+                signals.background_queries.fetch_add(1, Ordering::Relaxed);
                 let result = background
                     .call(turn, undefined.into(), &[token.into()])
                     .ok_or_else(|| {
@@ -1062,7 +1104,7 @@ pub(super) fn run(
         watch.lock().unwrap().phase(Phase::Cancellation);
         // Only Workers dispatch installs a JS lifetime. Native revocation
         // and abandoned operation cleanup still run for every invocation.
-        if source.workers_lifetimes {
+        if source.workers_lifetimes && !finished.is_empty() {
             let cancel = v8::Local::new(turn, &cancel);
             for id in &finished {
                 let id = v8::Number::new(turn, *id as f64);
@@ -1103,9 +1145,7 @@ pub(super) fn run(
         // native authority first, then settle every abandoned operation. Its
         // continuations run at the next bounded microtask checkpoint, including
         // cleanup that awaits a separate application promise before resuming.
-        if !abandoned.is_empty() || (source.workers_lifetimes && !finished.is_empty()) {
-            signals.schedule();
-        }
+        checkpoint = !abandoned.is_empty() || (source.workers_lifetimes && !finished.is_empty());
         for operation in abandoned {
             expire(turn, operation)?;
         }
@@ -1113,7 +1153,7 @@ pub(super) fn run(
         watch.lock().unwrap().phase(Phase::Retirement);
         // Activation owners are invalidated through Runtime::revoke.
         // Ordinary turns need not walk every resident object.
-        if signals.take_revocation() {
+        if revoked {
             let retired: Vec<_> = state
                 .borrow()
                 .objects

@@ -62,6 +62,8 @@ pub(crate) struct Signals {
     pub(super) watchdog: Signal,
     #[cfg(test)]
     pub(crate) turns: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    pub(crate) background_queries: std::sync::atomic::AtomicU64,
 }
 
 impl Signals {

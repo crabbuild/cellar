@@ -147,6 +147,26 @@ fn a_full_group_releases_early_and_the_next_solo_write_does_not_wait() {
 }
 
 #[test]
+fn waiting_fetch_parent_does_not_delay_a_single_nested_write_after_a_burst() {
+    let owner = Arc::new(AtomicBool::new(true));
+    let (mut parent, _rx) = invocation(2, &owner);
+    parent.activation = None;
+    parent.pending = 1;
+    parent.mutation = true;
+    parent.wrote = false;
+    let live = HashMap::from([(2, parent)]);
+    let mut writes = Writes::default();
+    let now = Instant::now();
+    writes.last_group.insert(1, Burst::observed(now, TARGET));
+    let bytes = Arc::new(Semaphore::new(1));
+    let (solo, mut receive) = invocation(1, &owner);
+    writes.complete(&solo, completion(&bytes, false));
+    assert_eq!(writes.flush(&live, now), None);
+    assert!(receive.try_recv().is_ok());
+    assert_eq!(bytes.available_permits(), 1);
+}
+
+#[test]
 fn only_real_groups_enable_a_brief_activation_local_hint() {
     let mut writes = Writes::default();
     let owner = Arc::new(AtomicBool::new(true));
