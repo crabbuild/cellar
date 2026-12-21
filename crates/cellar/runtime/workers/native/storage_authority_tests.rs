@@ -139,3 +139,57 @@ async fn closing_domain_before_commit_rolls_back_business_and_outbox_together() 
     domain.shutdown().await;
     result?
 }
+
+#[tokio::test]
+async fn named_dispatch_preserves_identity_and_the_pre_handler_position() -> Result<()> {
+    let domain = asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let result = domain
+        .run(async {
+            let directory = tempfile::tempdir()?;
+            let mut worker = NativeWorker::new(configuration())?;
+            own(&mut worker, &directory.path().join("cell.sqlite"))?;
+            {
+                let _installed = worker.cells.install();
+                storage::set_actor_name(SCOPE, "alice")?;
+                for name in [Some("alice".to_owned()), None] {
+                    let (context, before) =
+                        worker.start_context(Some(SCOPE), name, None, None, false)?;
+                    assert_eq!(context.identity().unwrap().name.as_deref(), Some("alice"));
+                    let position = before.expect("resident cell");
+                    assert_eq!(context.io.egress.lock().unwrap()[0].before, position);
+                    storage::sql_exec(SCOPE, "CREATE TABLE IF NOT EXISTS orders(n)", &[])
+                        .map_err(anyhow::Error::msg)?;
+                    storage::sql_exec(SCOPE, "INSERT INTO orders VALUES (1)", &[])
+                        .map_err(anyhow::Error::msg)?;
+                    assert!(storage::write_position(SCOPE)?.unwrap() > position);
+                }
+            }
+            let (reply, mut receive) = oneshot::channel();
+            let (entry, ops) = worker.begin_cell(
+                CellJob::Fetch {
+                    scope: SCOPE.into(),
+                    name: Some("mallory".into()),
+                    request_id: None,
+                    url: "http://test/".into(),
+                    method: "GET".into(),
+                    body: Vec::new().into(),
+                    headers: vec![],
+                    reply,
+                    order: None,
+                },
+                None,
+            );
+            assert!(entry.is_none() && ops.is_empty());
+            assert!(receive
+                .try_recv()?
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("actor name conflicts"));
+            worker.own_cell(SCOPE, None)?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await;
+    domain.shutdown().await;
+    result?
+}
