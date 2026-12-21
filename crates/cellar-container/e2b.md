@@ -82,9 +82,9 @@ A write is not atomic. It can change the file's bytes and then fail to set its m
 
 | You see | Do this |
 | --- | --- |
-| A lost `start` reply | Call `reconcile`. It searches for the reserved request ID and never creates a sandbox. |
+| A lost `start` reply | Call `reconcile`. It inspects the recorded sandbox ID or searches for the reserved request ID. It never creates a sandbox. |
 | No match for a pending create | Retry `reconcile` later. Cellar keeps the reservation, because an empty listing does not prove that the create failed. |
-| More than one match, or foreign metadata | Investigate in E2B. Cellar refuses to choose. |
+| Multiple matches, an inspection ID that differs from the listing, or foreign metadata | Investigate in E2B. Cellar refuses to choose. |
 | A confirmed sandbox that is gone | Call `start` to create the next generation. |
 
 - Cellar checks ownership around each request, but it cannot revoke a request that E2B

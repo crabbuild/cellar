@@ -132,6 +132,11 @@ parameters fails until then.
 
 ## When a call fails
 
+For a named child on a direct cloud provider, Cellar can check once for a lost
+create reply. The binding must have been empty before this start. Only the same
+pending request and generation, confirmed running within retention, can become
+ready. If the check fails, the reservation stays unresolved.
+
 | `SandboxFailureKind` | Guest code sees | Meaning |
 | --- | --- | --- |
 | `Capacity` | `ResourceExhausted` | No node had room. Nothing started, so you can try again later. |
