@@ -260,11 +260,11 @@ impl Worker {
                 self.pending.push_back(job);
                 continue;
             }
-            let checkpoint_started = match &job.work {
+            let start = match &job.work {
                 Work::Prepare(work) => self.checkpoints.start(work, now, &self.shared)?,
-                Work::Publish(_) => false,
+                Work::Publish(_) => checkpoints::Start::Apply,
             };
-            if checkpoint_started {
+            if matches!(start, checkpoints::Start::Checkpoint) {
                 continue;
             }
             // Capture/publication has its own bounded capacity and requires
@@ -273,6 +273,13 @@ impl Worker {
             if self.jobs.len() == self.limits.max_parallel_apply {
                 self.pending.push_back(job);
                 continue;
+            }
+            // Count an apply, not each scan that finds every slot occupied.
+            if matches!(start, checkpoints::Start::ApplyUndurable) {
+                self.runtime.log().performance().increment(
+                    crate::raft::performance::Counter::CheckpointUndurableSkips,
+                    1,
+                );
             }
             self.active.insert(job.group);
             let sql = self.sql.clone();
@@ -641,13 +648,13 @@ impl Worker {
                     CellGroupControllerError::Runtime(RuntimeError::NotReady)
                 )
             {
-                self.checkpoints.retry(group, now, &self.shared);
+                self.checkpoints.retry(group, &error, now, &self.shared);
                 self.checkpoints.covered(group, index);
                 return Ok(());
             }
         }
         if checkpoints::retryable(&error) {
-            if let Some(work) = self.checkpoints.retry(group, now, &self.shared) {
+            if let Some(work) = self.checkpoints.retry(group, &error, now, &self.shared) {
                 self.resume_apply(group, work, now);
             }
         } else {

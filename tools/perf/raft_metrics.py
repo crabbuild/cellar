@@ -220,7 +220,16 @@ PHYSICAL_CLEANUP_OPERATIONS = CLEANUP_OPERATIONS + ('sql_cleanup_preview_retire'
 ROOT_SYNC_OPERATIONS = PHYSICAL_CLEANUP_OPERATIONS + ('cell_root_image_sync', 'cell_root_page_sync')
 BARRIER_OPERATIONS = ROOT_SYNC_OPERATIONS + ('cell_root_image_file_sync', 'cell_root_image_directory_sync')
 PINNED_OPERATIONS = BARRIER_OPERATIONS + ('cell_read_authority', 'sql_query_open', 'sql_captured_cleanup')
-OPERATIONS = PINNED_OPERATIONS + ('sql_captured_retention', 'sql_captured_detached')
+CAPTURED_OPERATIONS = PINNED_OPERATIONS + ('sql_captured_retention', 'sql_captured_detached')
+OPERATIONS = CAPTURED_OPERATIONS + (
+    'archive_job',
+    'archive_job_predecessor',
+    'archive_job_capture',
+    'archive_job_upload',
+    'archive_job_verify',
+    'archive_job_publish',
+    'archive_job_adopt',
+)
 REQUEST_COUNTERS = ROOT_SETTLE_COUNTERS + (
     'object_head_requests', 'object_not_found', 'object_precondition_failures', 'object_list_entries',
 )
@@ -231,9 +240,21 @@ OBJECT_COUNTERS = REQUEST_COUNTERS + tuple(
     f'object_{family}_{verb}' for family in OBJECT_FAMILIES for verb in ('reads', 'writes')
 ) + OBJECT_SUBSETS
 OPENING_COUNTERS = OBJECT_COUNTERS + ('sql_opening_full', 'sql_opening_expired')
-COUNTERS = OPENING_COUNTERS + ('cell_linearizable_read_lease_hits', 'cell_linearizable_read_lease_probes',
-                               'engine_group_commit_lingers', 'engine_group_commit_linger_joins',
-                               'sql_query_warm_hits')
+LEASE_COUNTERS = OPENING_COUNTERS + ('cell_linearizable_read_lease_hits', 'cell_linearizable_read_lease_probes',
+                                     'engine_group_commit_lingers', 'engine_group_commit_linger_joins',
+                                     'sql_query_warm_hits')
+COUNTERS = LEASE_COUNTERS + (
+    'checkpoint_cuts_held',
+    'checkpoint_cuts_refused_sources',
+    'checkpoint_cuts_refused_bytes',
+    'checkpoint_cuts_evicted',
+    'checkpoint_cuts_resumed',
+    'checkpoint_resumes_refused',
+    'checkpoint_undurable_skips',
+    'checkpoint_busy_retries',
+    'checkpoint_not_ready_retries',
+    'checkpoint_overloaded_retries',
+)
 RECOVERY_COUNTERS = COUNTERS[:COUNTERS.index('cell_command_rpc_attempts')]
 # The main-line archive used these routing counters before the recovery block.
 MAIN_ROUTING_COUNTERS = (
@@ -308,7 +329,8 @@ SCHEMAS = ((LEGACY_OPERATIONS, LEGACY_COUNTERS, LEGACY_BOUNDS),
            (ROOT_SYNC_OPERATIONS, OPENING_COUNTERS, BOUNDS),
            (BARRIER_OPERATIONS, OPENING_COUNTERS, BOUNDS),
            (PINNED_OPERATIONS, OPENING_COUNTERS, BOUNDS),
-           (OPERATIONS, OPENING_COUNTERS, BOUNDS),
+           (CAPTURED_OPERATIONS, OPENING_COUNTERS, BOUNDS),
+           (CAPTURED_OPERATIONS, LEASE_COUNTERS, BOUNDS),
            (OPERATIONS, COUNTERS, BOUNDS))
 FIELDS = ('started', 'succeeded', 'failed', 'abandoned', 'timing_unavailable', 'count', 'sum_us')
 

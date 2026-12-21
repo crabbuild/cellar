@@ -177,6 +177,17 @@ async fn short_archived_groups_checkpoint_and_recover_independently() -> Result<
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn busy_groups_keep_checkpoints_until_their_archive_turn() -> Result<()> {
+    for rooted in [false, true] {
+        Box::pin(runtime_fixture::busy_groups_reclaim_from_a_shared_pool(
+            rooted,
+        ))
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated local RustFS"]
 async fn rustfs_short_archived_groups_checkpoint_and_recover_independently() -> Result<()> {
     for rooted in [false, true] {

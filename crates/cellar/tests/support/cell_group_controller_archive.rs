@@ -3,7 +3,9 @@
 //! Real three-voter controllers, conditional object-store I/O and private replay.
 #[path = "cell_group_archive_fairness.rs"]
 mod fairness;
-pub(crate) use fairness::archived_groups_reclaim_independently;
+pub(crate) use fairness::{
+    archived_groups_reclaim_independently, busy_groups_reclaim_from_a_shared_pool,
+};
 #[path = "cell_group_archive_payload_retry.rs"]
 mod claim_payload_retry;
 pub(crate) use claim_payload_retry::{payload_read_failure, PayloadFailure};

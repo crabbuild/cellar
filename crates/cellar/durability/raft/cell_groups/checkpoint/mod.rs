@@ -83,6 +83,17 @@ const HEADER_LIMIT: usize = 64 * 1024;
 // temporaries, one flat-image read, membership, traversal stack and fixed owners.
 const STREAM_WORKSPACE: usize = EXTENT_BYTES as usize + 1024 * 1024;
 
+// A waiting cut keeps its encoded header and the snapshot's copy. Publication
+// decodes that header again. The fixed part covers small decoded maps.
+const WAITING_HEADER_COPIES: usize = 4;
+const WAITING_FIXED: usize = 16 * 1024;
+
+// Waiting can only refund part of the capture workspace, never add to it.
+const _: () = assert!(
+    WAITING_FIXED + WAITING_HEADER_COPIES * HEADER_LIMIT
+        <= STREAM_WORKSPACE - EXTENT_BYTES as usize
+);
+
 #[derive(Debug)]
 pub enum CellGroupCheckpointError {
     Authority(crate::raft::completion::RuntimeError),
@@ -157,6 +168,37 @@ pub struct CellGroupCheckpointLimits {
     pub max_chunk_bytes: usize,
 }
 
+impl CellGroupCheckpointLimits {
+    /// Raise `max_retained_bytes` until each of `replicas` local groups can keep
+    /// one waiting cut beside `max_sources` concurrent captures and receives.
+    ///
+    /// Under continuous writes a replica reclaims its log only through a cut
+    /// that it kept until the archive covered it. A smaller pool refuses or
+    /// evicts those cuts, so retained log entries grow. Local checkpoints also
+    /// need a source slot, so leave one beside every concurrent archive job.
+    pub fn fit_waiting_cuts(mut self, replicas: usize) -> Result<Self> {
+        let bytes = receive::admission(&self)
+            .and_then(|n| n.checked_mul(self.max_sources))
+            .and_then(|n| n.checked_add(self.maximum_waiting()?.checked_mul(replicas)?))
+            .ok_or(CellGroupCheckpointError::Limit)?;
+        self.max_retained_bytes = self.max_retained_bytes.max(bytes);
+        Ok(self)
+    }
+
+    fn maximum_extents(&self) -> Option<usize> {
+        usize::try_from(self.max_transfer_bytes.div_ceil(EXTENT_BYTES)).ok()
+    }
+
+    /// Largest charge of one waiting cut. Every image has at least one extent.
+    fn maximum_waiting(&self) -> Option<usize> {
+        self.maximum_extents()?
+            .checked_add(self.max_cells as usize)?
+            .checked_mul(2048)?
+            .checked_add(super::ManifestPins::maximum_bytes(self.max_cells))?
+            .checked_add(WAITING_FIXED + WAITING_HEADER_COPIES * HEADER_LIMIT)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CellGroupCheckpointUsage {
     pub sources: usize,
@@ -205,6 +247,12 @@ impl CellGroupCheckpointPool {
             sources,
             retained_bytes,
         }
+    }
+
+    /// Tell which limit a refused capture met. This only labels a metric,
+    /// because another owner may have changed the pool in the meantime.
+    pub(super) fn sources_exhausted(&self) -> bool {
+        self.budget.usage().1 >= self.limits.max_sources
     }
 
     pub(in crate::raft::cell_groups) fn remember_archive_idle(
@@ -311,15 +359,13 @@ impl CellGroupCheckpointPool {
             return Err(CellGroupCheckpointError::Invalid("source root/owner"));
         }
         // A local-only candidate never builds or streams an extent chunk.
-        // Charge header, snapshot, decode scratch and metadata until eviction.
+        // Once captured, it keeps only its metadata and header charged.
         let workspace = if matches!(source, SourceRoot::Candidate) {
             STREAM_WORKSPACE - EXTENT_BYTES as usize
         } else {
             STREAM_WORKSPACE
         };
-        let mut retained = workspace
-            .checked_add(root.reserved_bytes())
-            .ok_or(CellGroupCheckpointError::Limit)?;
+        let mut metadata = root.reserved_bytes();
         let mut transfer = HEADER_LIMIT as u64;
         let mut minimum = StreamMinimum::default();
         root.images.visit(&mut |_, leaf, pin, _, _| -> Result<()> {
@@ -344,7 +390,7 @@ impl CellGroupCheckpointPool {
                 }
                 _ => 1024,
             };
-            retained = retained
+            metadata = metadata
                 .checked_add(extra)
                 .ok_or(CellGroupCheckpointError::Limit)?;
             transfer = transfer
@@ -356,6 +402,9 @@ impl CellGroupCheckpointPool {
         if transfer > self.limits.max_transfer_bytes {
             return Err(CellGroupCheckpointError::Limit);
         }
+        let retained = workspace
+            .checked_add(metadata)
+            .ok_or(CellGroupCheckpointError::Limit)?;
         let reservation = if matches!(source, SourceRoot::Candidate) {
             // Speculation must not evict another cut or retained archive proof.
             self.budget
@@ -422,6 +471,7 @@ impl CellGroupCheckpointPool {
             group: group.clone(),
             root: root.clone(),
             header: encoded,
+            metadata,
             limits: self.limits,
             started: false,
             _reservation: reservation,
@@ -484,12 +534,21 @@ pub struct CellGroupCheckpoint {
     group: GroupLog<GroupHistory>,
     root: PreparedGroupManifest,
     header: Vec<u8>,
+    /// Pinned pages, image handles and inventory identities, without workspace.
+    metadata: usize,
     limits: CellGroupCheckpointLimits,
     started: bool,
     _reservation: Permit,
 }
 
 impl CellGroupCheckpoint {
+    /// Bytes this cut still owns while it waits for archive coverage.
+    fn waiting_bytes(&self) -> usize {
+        self.metadata
+            .saturating_add(WAITING_FIXED)
+            .saturating_add(self.header.len().saturating_mul(WAITING_HEADER_COPIES))
+    }
+
     /// Only a locally captured, unstreamed source can retain committed-source
     /// authority. Received checkpoints use a different type and cannot mint it.
     pub(super) fn archive_source(
