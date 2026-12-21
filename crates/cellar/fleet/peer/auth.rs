@@ -132,7 +132,8 @@ impl PeerAuth {
 
     /// The fleet's peer authentication key for [`Self::new`], read from
     /// `bucket` or created there on first use. Concurrent creators agree on
-    /// the key whose conditional write wins.
+    /// the key whose conditional write wins. After an ambiguous create,
+    /// require one successful read of a valid stored key before startup.
     pub async fn load_or_create(bucket: &Bucket) -> anyhow::Result<[u8; 32]> {
         if let Some(key) = load(bucket).await? {
             return Ok(key);
@@ -151,6 +152,12 @@ impl PeerAuth {
             Ok(None) => load(bucket)
                 .await?
                 .context("peer authentication secret disappeared after create race"),
+            // A dropped reply can hide our own write or a competing creator.
+            // Only the stored key can establish which one won.
+            Err(error) if !crate::bucket::cas_write_did_not_commit(&error) => load(bucket)
+                .await
+                .context("confirm fleet peer authentication secret after uncertain create")?
+                .ok_or_else(|| error.context("create fleet peer authentication secret")),
             Err(error) => Err(error.context("create fleet peer authentication secret")),
         }
     }
