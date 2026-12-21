@@ -5,16 +5,16 @@
 Inspect and manage Cellar fleets through a browser console and an authenticated HTTP
 API.
 
-[Design](https://github.com/crabbuild/cellar/blob/v0.2.4/docs/design/management-console.md) · [Browser app](https://github.com/crabbuild/cellar/blob/v0.2.4/packages/console/README.md) · [Operate a fleet](https://github.com/crabbuild/cellar/blob/v0.2.4/docs/17-operations.md) · [Raft fleets](https://github.com/crabbuild/cellar/blob/v0.2.4/docs/design/multi-raft/fleet-operations.md)
+[Design](https://github.com/crabbuild/cellar/blob/v0.3.0/docs/design/management-console.md) · [Browser app](https://github.com/crabbuild/cellar/blob/v0.3.0/packages/console/README.md) · [Operate a fleet](https://github.com/crabbuild/cellar/blob/v0.3.0/docs/17-operations.md) · [Raft fleets](https://github.com/crabbuild/cellar/blob/v0.3.0/docs/design/multi-raft/fleet-operations.md)
 
-![The browser holds a token in memory and calls the console API. The API checks origin and grants, then sends a signed request to the cell owner, which reads or changes the cell's SQLite database. The API also reads fleet metadata and writes intents and receipts to its own audit database.](https://raw.githubusercontent.com/crabbuild/cellar/v0.2.4/docs/diagrams/management-requests.svg)
+![The browser holds a token in memory and calls the console API. The API checks origin and grants, then sends a signed request to the cell owner, which reads or changes the cell's SQLite database. The API also reads fleet metadata and writes intents and receipts to its own audit database.](https://raw.githubusercontent.com/crabbuild/cellar/v0.3.0/docs/diagrams/management-requests.svg)
 
 The crate ships the `cellar-dashboard` binary, and a library for hosting the same
 console in your own server.
 
 ## Run it
 
-Build the browser app, then copy [`console.example.json`](https://github.com/crabbuild/cellar/blob/v0.2.4/crates/cellar-admin/console.example.json) to a
+Build the browser app, then copy [`console.example.json`](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-admin/console.example.json) to a
 private place and set your bucket:
 
 ```sh
@@ -87,7 +87,7 @@ No permission implies another. Give each person the least that they need.
 | Application owner | The above, with `data_write` and `configure` |
 | Raft fleet operator | The above, with the `fleet_*` permissions for each step |
 
-The [permission table](https://github.com/crabbuild/cellar/blob/v0.2.4/docs/design/management-console.md#permissions) says what
+The [permission table](https://github.com/crabbuild/cellar/blob/v0.3.0/docs/design/management-console.md#permissions) says what
 each one allows. Configuration is read once, so restart the process to change a grant
 or revoke a token.
 
@@ -109,7 +109,7 @@ Every route below starts with `/api/v1/fleets/{fleet}`.
 | `GET /operations` | The latest recorded changes | `metadata_read` |
 | `/raft/...` | Raft fleet operations | `metadata_read`, or one `fleet_*` permission |
 
-[lib.rs](https://github.com/crabbuild/cellar/blob/v0.2.4/crates/cellar-admin/lib.rs) lists every route.
+[lib.rs](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-admin/lib.rs) lists every route.
 
 A change carries an `operation_id` that you choose. Stop a node, for example:
 
@@ -181,9 +181,9 @@ Raft access, so run the console inside your own Raft host:
 
 ## Retire a disk
 
-A [protected fleet](https://github.com/crabbuild/cellar/blob/v0.2.4/docs/design/fleet-durability.md#protected-profile) proves
+A [protected fleet](https://github.com/crabbuild/cellar/blob/v0.3.0/docs/design/fleet-durability.md#protected-profile) proves
 that nobody needs a disk before you erase it. Set `exclusion_directory` and grant
-`fleet_retire`, then follow [`tools/fleet_retire.py`](https://github.com/crabbuild/cellar/blob/v0.2.4/tools/fleet_retire.py). The
+`fleet_retire`, then follow [`tools/fleet_retire.py`](https://github.com/crabbuild/cellar/blob/v0.3.0/tools/fleet_retire.py). The
 console never erases a disk itself.
 
 ## Embed it

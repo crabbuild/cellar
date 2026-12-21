@@ -5,11 +5,11 @@
 Run JavaScript and TypeScript handlers in a native Cellar host, with embedded V8
 or a supervised Node.js process.
 
-[TypeScript SDK](https://github.com/crabbuild/cellar/blob/v0.2.4/packages/cellar-sdk/README.md) · [V8 example](https://github.com/crabbuild/cellar/blob/v0.2.4/examples/javascript/README.md) · [Node example](https://github.com/crabbuild/cellar/blob/v0.2.4/examples/node/README.md) · [Design](https://github.com/crabbuild/cellar/blob/v0.2.4/docs/design/language-runtimes.md)
+[TypeScript SDK](https://github.com/crabbuild/cellar/blob/v0.3.0/packages/cellar-sdk/README.md) · [V8 example](https://github.com/crabbuild/cellar/blob/v0.3.0/examples/javascript/README.md) · [Node example](https://github.com/crabbuild/cellar/blob/v0.3.0/examples/node/README.md) · [Design](https://github.com/crabbuild/cellar/blob/v0.3.0/docs/design/language-runtimes.md)
 
 This page covers the Rust side: choose a runtime, register handlers, set limits and
 deploy. To write the handlers, start with the
-[TypeScript SDK](https://github.com/crabbuild/cellar/blob/v0.2.4/packages/cellar-sdk/README.md).
+[TypeScript SDK](https://github.com/crabbuild/cellar/blob/v0.3.0/packages/cellar-sdk/README.md).
 
 ```mermaid
 flowchart LR
@@ -101,9 +101,9 @@ registered handler is missing.
 | `fetch`, `queue` or `scheduled` | `.events([EventKind::Fetch, EventKind::Queue])`. Pass all of them in one call. |
 | A cell class with `fetch` | `.cell("Counter")` |
 | A cell class with other handlers | `.cell_events("Counter", [EventKind::Fetch, EventKind::Alarm])` |
-| A generated [RPC service](https://github.com/crabbuild/cellar/blob/v0.2.4/docs/design/typed-rpc.md) | `.cell_rpc("Counter", "example.counter.v1.Counter", contract)?` |
+| A generated [RPC service](https://github.com/crabbuild/cellar/blob/v0.3.0/docs/design/typed-rpc.md) | `.cell_rpc("Counter", "example.counter.v1.Counter", contract)?` |
 | A cell class that uses `ctx.fs` | `.filesystem("Counter", Policy::default())?` |
-| Containers on another [provider](https://github.com/crabbuild/cellar/blob/v0.2.4/crates/cellar-container/README.md) | `.container_provider(provider)` |
+| Containers on another [provider](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-container/README.md) | `.container_provider(provider)` |
 | Dynamic sandboxes | `.sandbox_executor(class, executor)?` |
 
 The deployment supplies the bindings. A name such as `COUNTERS` must map to a
@@ -111,7 +111,7 @@ registered class, or the host refuses the deployment.
 
 ## Serve a class from a cell group
 
-A [Raft cell group](https://github.com/crabbuild/cellar/blob/v0.2.4/docs/design/multi-raft/primitives.md) can own a class
+A [Raft cell group](https://github.com/crabbuild/cellar/blob/v0.3.0/docs/design/multi-raft/primitives.md) can own a class
 instead of a single node. Register its events, then declare the schema:
 
 ```rust
@@ -138,8 +138,8 @@ instead of a single node. Register its events, then declare the schema:
 
 ## Set limits
 
-[`Options`](https://github.com/crabbuild/cellar/blob/v0.2.4/crates/cellar-javascript/runtime/mod.rs) applies to both runtimes, and
-[`NodeOptions`](https://github.com/crabbuild/cellar/blob/v0.2.4/crates/cellar-javascript/runtime/node/mod.rs) adds the Node process settings. Both files
+[`Options`](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-javascript/runtime/mod.rs) applies to both runtimes, and
+[`NodeOptions`](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-javascript/runtime/node/mod.rs) adds the Node process settings. Both files
 list the defaults.
 
 | Option | It limits | Past the limit |
@@ -157,7 +157,7 @@ Startup fails when `max_bridge_bytes` cannot hold one value of `max_value_bytes`
 and its copies.
 
 An idle V8 engine sleeps until an event wakes it, and waiting uses no budget.
-When writes to one cell overlap, V8 [groups successful replies](https://github.com/crabbuild/cellar/blob/v0.2.4/crates/cellar-javascript/runtime/engine/writes.rs)
+When writes to one cell overlap, V8 [groups successful replies](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-javascript/runtime/engine/writes.rs)
 for up to two milliseconds. Smaller recent groups shorten that window. Reads
 and failed writes bypass grouping. Each successful write still waits for durability.
 
@@ -166,15 +166,15 @@ and failed writes bypass grouping. Each successful write still waits for durabil
 | Step | Embedded V8 | Node.js |
 | --- | --- | --- |
 | Project file | `"features": ["embed"]` and `"javascript": true` | `"features": ["node"]` and a `node_environment` |
-| Before `cellar build` | Build the bundle | Create the runtime directory with [`node-package.mjs --runtime`](https://github.com/crabbuild/cellar/blob/v0.2.4/tools/javascript/README.md) |
+| Before `cellar build` | Build the bundle | Create the runtime directory with [`node-package.mjs --runtime`](https://github.com/crabbuild/cellar/blob/v0.3.0/tools/javascript/README.md) |
 | In the host | `Host::fleet()` | `NodeOptions::packaged()`, then `Host::fleet().runtime_inventory(..)` |
 | On each node | Install the executable | Install the executable, and the runtime files with `--node-root` |
 
 `NodeOptions::packaged` checks every runtime file against the build before Node
 starts, and the host refuses a deployment that names a different runtime. Build Node
 packages on the operating system and CPU that will run them. The
-[Node example](https://github.com/crabbuild/cellar/blob/v0.2.4/examples/node/README.md) has the full commands, and
-[packaging](https://github.com/crabbuild/cellar/blob/v0.2.4/docs/12-packaging-deployment.md) covers deployment in general.
+[Node example](https://github.com/crabbuild/cellar/blob/v0.3.0/examples/node/README.md) has the full commands, and
+[packaging](https://github.com/crabbuild/cellar/blob/v0.3.0/docs/12-packaging-deployment.md) covers deployment in general.
 
 Run the host under a process supervisor, with an operating system memory limit. A
 blocked handler, a Node crash or an exhausted V8 heap stops the application, and
@@ -196,7 +196,7 @@ invocations and bytes in flight for your metrics.
 | `Node event loop or initialization timed out` | Move blocking work to a worker thread, or raise `heartbeat_timeout`. |
 | `Node entry must be an absolute path` | Resolve the path before you build `NodeOptions`. |
 
-The [SDK page](https://github.com/crabbuild/cellar/blob/v0.2.4/packages/cellar-sdk/README.md) explains the errors that your
+The [SDK page](https://github.com/crabbuild/cellar/blob/v0.3.0/packages/cellar-sdk/README.md) explains the errors that your
 handlers receive.
 
 ## Run the tests
@@ -214,18 +214,18 @@ cargo test --locked -p cellar-javascript --features embed,node \
 ```
 
 Other test files need container engines or the Cloudflare packages. The
-[JavaScript workflow](https://github.com/crabbuild/cellar/blob/v0.2.4/.github/workflows/javascript-sdk.yml) shows their setup.
+[JavaScript workflow](https://github.com/crabbuild/cellar/blob/v0.3.0/.github/workflows/javascript-sdk.yml) shows their setup.
 
 ## Find the code
 
 | Concern | Source |
 | --- | --- |
-| Registrations, native proxies and SDK execution | [application.rs](https://github.com/crabbuild/cellar/blob/v0.2.4/crates/cellar-javascript/application.rs) |
-| Options, admission and byte budgets | [runtime/mod.rs](https://github.com/crabbuild/cellar/blob/v0.2.4/crates/cellar-javascript/runtime/mod.rs) |
-| SDK facade shared by both runtimes | [runtime/runner.js](https://github.com/crabbuild/cellar/blob/v0.2.4/crates/cellar-javascript/runtime/runner.js) |
-| V8 isolate, promises and watchdog | [runtime/engine/mod.rs](https://github.com/crabbuild/cellar/blob/v0.2.4/crates/cellar-javascript/runtime/engine/mod.rs) |
-| Node process, authentication and heartbeat | [runtime/node/mod.rs](https://github.com/crabbuild/cellar/blob/v0.2.4/crates/cellar-javascript/runtime/node/mod.rs) |
-| Packaged runtime verification | [runtime/node/package.rs](https://github.com/crabbuild/cellar/blob/v0.2.4/crates/cellar-javascript/runtime/node/package.rs) |
-| Operations shared with Python | [cellar-guest](https://github.com/crabbuild/cellar/blob/v0.2.4/crates/cellar-guest/README.md) |
-| Cloudflare Workers compatibility | [cellar-cloudflare](https://github.com/crabbuild/cellar/blob/v0.2.4/packages/cellar-cloudflare/README.md) |
-| Bridge benchmark | [tools/perf/javascript](https://github.com/crabbuild/cellar/blob/v0.2.4/tools/perf/javascript/README.md) |
+| Registrations, native proxies and SDK execution | [application.rs](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-javascript/application.rs) |
+| Options, admission and byte budgets | [runtime/mod.rs](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-javascript/runtime/mod.rs) |
+| SDK facade shared by both runtimes | [runtime/runner.js](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-javascript/runtime/runner.js) |
+| V8 isolate, promises and watchdog | [runtime/engine/mod.rs](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-javascript/runtime/engine/mod.rs) |
+| Node process, authentication and heartbeat | [runtime/node/mod.rs](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-javascript/runtime/node/mod.rs) |
+| Packaged runtime verification | [runtime/node/package.rs](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-javascript/runtime/node/package.rs) |
+| Operations shared with Python | [cellar-guest](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-guest/README.md) |
+| Cloudflare Workers compatibility | [cellar-cloudflare](https://github.com/crabbuild/cellar/blob/v0.3.0/packages/cellar-cloudflare/README.md) |
+| Bridge benchmark | [tools/perf/javascript](https://github.com/crabbuild/cellar/blob/v0.3.0/tools/perf/javascript/README.md) |
