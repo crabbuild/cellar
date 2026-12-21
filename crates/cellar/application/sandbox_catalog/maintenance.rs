@@ -31,6 +31,13 @@ pub(crate) fn recover(context: &Context) -> Result<()> {
         return crate::storage::sandbox_shared::refresh(&history);
     }
     if let Some(identity) = context.identity().filter(|_| context.facet().is_none()) {
+        // Ordinary native cells need no sandbox recovery savepoint. Still
+        // publish the committed deadline for alarms and other internal work.
+        if !context.worker_config.source_recovery
+            && !sandbox_work::recovery_needed(&identity.scope)?
+        {
+            return publish(context);
+        }
         if crate::storage::sandbox_erasure::load(&identity.scope)?.is_some() {
             if crate::storage::work::installation(&identity.scope, Reason::SandboxCleanup)?
                 .is_none()

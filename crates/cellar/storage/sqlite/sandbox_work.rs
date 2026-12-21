@@ -310,6 +310,26 @@ pub(crate) fn claim(scope: &str, now: i64) -> Result<Option<SandboxAllocation>> 
     })
 }
 
+// Most cells have never hosted a sandbox. Reuse the statement, not its
+// result: another turn can install the first managed child or erasure intent.
+// Any sandbox object, including a lone marker or an unmarked table, must go
+// through the full recovery checks.
+fn has_sandbox_schema(connection: &Connection) -> Result<bool> {
+    Ok(connection
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name GLOB '__sys_sandbox_*')",
+        )?
+        .query_row([], |row| row.get(0))?)
+}
+
+pub(crate) fn recovery_needed(scope: &str) -> Result<bool> {
+    require_sql_healthy(scope).map_err(anyhow::Error::msg)?;
+    with(scope, |connection| {
+        as_framework_sql(|| has_sandbox_schema(connection))
+    })
+    .ok_or_else(|| anyhow::anyhow!("sandbox parent storage is not local"))?
+}
+
 pub(crate) fn refresh(scope: &str) -> Result<()> {
     with_application_storage_write(scope, |connection| {
         super::sandbox_catalog::transaction(connection, |connection| rearm(connection, scope))
@@ -318,4 +338,29 @@ pub(crate) fn refresh(scope: &str) -> Result<()> {
 
 pub(crate) fn publish(scope: &str) -> Option<i64> {
     super::publish_alarm(scope)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_probe_observes_ddl_and_never_hides_partial_schemas() -> Result<()> {
+        let connection = Connection::open_in_memory()?;
+        connection.execute_batch(super::super::work::SCHEMA)?;
+        assert!(!has_sandbox_schema(&connection)?);
+        for table in [
+            "__sys_sandbox_managed",
+            "__sys_sandbox_managed_schema",
+            "__sys_sandbox_erasure",
+            "__sys_sandbox_erasure_schema",
+        ] {
+            connection.execute_batch(&format!("BEGIN; CREATE TABLE {table}(x);"))?;
+            assert!(has_sandbox_schema(&connection)?);
+            assert!(rearm(&connection, "Business:alice").is_err());
+            connection.execute_batch("ROLLBACK")?;
+            assert!(!has_sandbox_schema(&connection)?);
+        }
+        Ok(())
+    }
 }
