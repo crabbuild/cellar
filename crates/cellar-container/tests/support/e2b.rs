@@ -69,6 +69,7 @@ pub struct State {
     pub delete_release: Notify,
     pub defer_delete: AtomicBool,
     pub hide_list: AtomicBool,
+    pub mismatched_id: AtomicBool,
     pub mismatched_metadata: AtomicBool,
     pub redirect: AtomicBool,
     redirect_target: String,
@@ -354,6 +355,9 @@ impl State {
                 };
                 if self.mismatched_metadata.load(Ordering::SeqCst) {
                     value["metadata"]["cellar.request"] = json!("foreign");
+                }
+                if self.mismatched_id.load(Ordering::SeqCst) {
+                    value["sandboxID"] = json!("different-box");
                 }
                 return Ok(json_reply(&value));
             }

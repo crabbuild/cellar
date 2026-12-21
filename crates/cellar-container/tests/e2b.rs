@@ -390,6 +390,12 @@ fn e2b_protocol_reconciles_lost_creates_and_preserves_files_across_native_recove
                     ensure!(peer.state.creates.load(Ordering::SeqCst)==1);
                 } else if round == 1 {
                     peer.state.hide_list.store(false,Ordering::SeqCst);
+                    // The inspection must identify the unique listing match,
+                    // even if the response repeats every reserved metadata tag.
+                    peer.state.mismatched_id.store(true, Ordering::SeqCst);
+                    ensure!(call(&client,&address,"unknown-reconcile").await?==true);
+                    ensure!(call(&client,&address,"unknown-start").await?==true);
+                    peer.state.mismatched_id.store(false, Ordering::SeqCst);
                     ensure!(call(&client,&address,"reconcile").await?==json!({"state":"running","generation":"1"}));
                     ensure!(peer.state.creates.load(Ordering::SeqCst)==1,"lost create was replayed");
                     ensure!(call(&client,&address,"running").await?==true);

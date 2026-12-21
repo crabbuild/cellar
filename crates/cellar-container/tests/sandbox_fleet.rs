@@ -536,6 +536,63 @@ fn sandbox_fleet_reconnects_and_erases_every_child_after_owner_loss() -> Result<
     exercise(24, 5)
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn named_child_confirms_a_lost_create_once_before_writing() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let peer = peer::Peer::start().await?;
+    let app = Arc::new(App(Arc::new(ChildExecutor::new(
+        peer.provider()?,
+        "c".repeat(64),
+    )?)));
+    let (node, address) = native::start_with_configuration(
+        directory.path(),
+        app,
+        vec!["Parent".into(), "Sandbox".into()],
+        vec![
+            ("PARENTS".into(), "Parent".into()),
+            ("SANDBOXES".into(), "Sandbox".into()),
+        ],
+        |config, _, _| config.runtime.handler_budget = Duration::from_secs(10),
+    )
+    .await?;
+    let result = async {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .build()?;
+        peer.state.lost_create.store(true, Ordering::SeqCst);
+        let allocation = call(&client, &address, "0/start/0").await?;
+        ensure!(call(&client, &address, "0/read/0").await? == allocation);
+        ensure!(peer.state.creates.load(Ordering::SeqCst) == 1);
+        let lookups = || {
+            peer.state
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(method, path)| method == "GET" && path.starts_with("/v2/sandboxes?"))
+                .count()
+        };
+        ensure!(lookups() == 1);
+
+        for (index, fault) in [(1, &peer.state.hide_list), (2, &peer.state.mismatched_id)] {
+            peer.state.lost_create.store(true, Ordering::SeqCst);
+            fault.store(true, Ordering::SeqCst);
+            let route = format!("0/start/{index}");
+            ensure!(call(&client, &address, &route).await.is_err());
+            fault.store(false, Ordering::SeqCst);
+            ensure!(call(&client, &address, &route).await.is_err());
+            ensure!(peer.state.creates.load(Ordering::SeqCst) == index + 1);
+            ensure!(lookups() == index + 1);
+        }
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    let stopped = stop(node).await;
+    peer.stop().await?;
+    stopped?;
+    result
+}
+
 #[test]
 #[ignore = "fleet-scale qualification: run explicitly and retain the per-sandbox report"]
 fn sandbox_fleet_scale_qualification() -> Result<()> {

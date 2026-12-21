@@ -74,7 +74,12 @@ impl Config {
         .await
     }
 
-    fn verify(&self, context: &Context, record: &BindingRecord, info: &Value) -> Result<()> {
+    fn verify<'a>(
+        &self,
+        context: &Context,
+        record: &BindingRecord,
+        info: &'a Value,
+    ) -> Result<&'a str> {
         let id = info["sandboxID"]
             .as_str()
             .context("E2B sandbox identity missing")?;
@@ -101,7 +106,7 @@ impl Config {
                 "E2B sandbox domain differs from the host-selected domain"
             );
         }
-        Ok(())
+        Ok(id)
     }
 
     async fn info(&self, context: &Context, record: &BindingRecord) -> Result<Option<Value>> {
@@ -127,7 +132,12 @@ impl Config {
         Ok(Some(info))
     }
 
-    async fn reconcile(&self, context: &Context, record: &BindingRecord) -> Result<Value> {
+    // Bind the unique listing match before inspection. A response with the
+    // same metadata but a different ID must never confirm this generation.
+    async fn resolve_id(&self, context: &Context, record: &mut BindingRecord) -> Result<()> {
+        if record.resource_id.is_some() {
+            return Ok(());
+        }
         self.check_record(record)?;
         let tags = self.tags(context, record)?;
         let metadata = url::form_urlencoded::Serializer::new(String::new())
@@ -155,12 +165,12 @@ impl Config {
             );
             let entries: Vec<Value> = serde_json::from_slice(&reply.body)?;
             for info in entries {
-                self.verify(context, record, &info)?;
+                let id = self.verify(context, record, &info)?;
                 ensure!(
                     found.is_none(),
                     "multiple E2B resources match one creation; refusing ambiguous ownership"
                 );
-                found = Some(info);
+                found = Some(id.to_owned());
             }
             let token = reply
                 .headers
@@ -169,7 +179,8 @@ impl Config {
                 .map(|(_, v)| v.clone())
                 .filter(|v| !v.is_empty());
             if token.is_none() {
-                return found.context("E2B creation remains unresolved; an empty listing does not authorize another create");
+                record.resource_id = Some(found.context("E2B creation remains unresolved; an empty listing does not authorize another create")?);
+                return Ok(());
             }
             ensure!(token != next, "E2B pagination cursor did not advance");
             next = token;
@@ -204,7 +215,6 @@ impl Config {
             "E2B resource was not running at acknowledgement"
         );
         let mut record = checkpoint.record;
-        record.resource_id = Some(info["sandboxID"].as_str().unwrap().into());
         record.observation = Observation::Confirmed;
         journal
             .compare_exchange(context, Some(checkpoint.revision), record)
@@ -256,33 +266,15 @@ impl Config {
     pub(super) async fn reconcile_binding(&self, context: &Context) -> Result<Value> {
         use crate::{Reconciliation, ReconciliationState as State};
         let journal = self.journal(context)?;
-        let Some(checkpoint) = journal.load(context)? else {
+        let Some(mut checkpoint) = journal.load(context)? else {
             return Ok(Reconciliation::value(State::Unbound, None));
         };
         let generation = Some(checkpoint.record.generation);
         if checkpoint.record.is_retired() {
             return Ok(Reconciliation::value(State::Deleted, generation));
         }
-        self.check_record(&checkpoint.record)?;
-        let info = if checkpoint.record.resource_id.is_none() {
-            let found = self.reconcile(context, &checkpoint.record).await?;
-            let reply = self
-                .control(
-                    context,
-                    "GET",
-                    &format!("sandboxes/{}", found["sandboxID"].as_str().unwrap()),
-                    None,
-                    None,
-                )
-                .await?;
-            ensure!(
-                reply.status == 200,
-                "E2B reconciled resource could not be inspected"
-            );
-            Some(serde_json::from_slice::<Value>(&reply.body)?)
-        } else {
-            self.info(context, &checkpoint.record).await?
-        };
+        self.resolve_id(context, &mut checkpoint.record).await?;
+        let info = self.info(context, &checkpoint.record).await?;
         let Some(info) = info else {
             // An absent observation cannot resolve an unacknowledged create.
             ensure!(
@@ -298,7 +290,6 @@ impl Config {
                 .await?;
             return Ok(Reconciliation::value(State::Deleted, generation));
         };
-        self.verify(context, &checkpoint.record, &info)?;
         if checkpoint.record.intent == Intent::Deleted {
             return Ok(Reconciliation::value(State::Deleting, generation));
         }
@@ -374,24 +365,13 @@ impl Config {
                     checkpoint.record.parameters_digest == parameters,
                     "pending E2B create has different parameters"
                 );
-                let info = self.reconcile(context, &checkpoint.record).await?;
+                let mut checkpoint = checkpoint.clone();
+                self.resolve_id(context, &mut checkpoint.record).await?;
                 let full = self
-                    .control(
-                        context,
-                        "GET",
-                        &format!("sandboxes/{}", info["sandboxID"].as_str().unwrap()),
-                        None,
-                        None,
-                    )
-                    .await?;
-                ensure!(
-                    full.status == 200,
-                    "E2B reconciled resource could not be inspected"
-                );
-                let full: Value = serde_json::from_slice(&full.body)?;
-                let checkpoint = self
-                    .confirm(context, &journal, checkpoint.clone(), &full)
-                    .await?;
+                    .info(context, &checkpoint.record)
+                    .await?
+                    .context("E2B reconciled resource could not be inspected")?;
+                let checkpoint = self.confirm(context, &journal, checkpoint, &full).await?;
                 return Ok(json!(checkpoint.record.generation.to_string()));
             }
             if checkpoint.record.intent == Intent::Running {
@@ -484,11 +464,9 @@ impl Config {
         if checkpoint.record.observation == Observation::Pending
             && checkpoint.record.resource_id.is_none()
         {
-            let info = self.reconcile(context, &checkpoint.record).await?;
-            let mut known = checkpoint.record;
-            known.resource_id = Some(info["sandboxID"].as_str().unwrap().into());
+            self.resolve_id(context, &mut checkpoint.record).await?;
             checkpoint = journal
-                .compare_exchange(context, Some(checkpoint.revision), known)
+                .compare_exchange(context, Some(checkpoint.revision), checkpoint.record)
                 .await?;
         }
         let info = self.info(context, &checkpoint.record).await?;
