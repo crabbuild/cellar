@@ -287,6 +287,11 @@ pub struct CapturedLtx {
     pub bytes: Box<[u8]>,
 }
 
+struct InlineCut {
+    max_bytes: usize,
+    cut: Option<CapturedLtx>,
+}
+
 struct CaptureOutput {
     max_files: usize,
     remaining_bytes: usize,
@@ -1187,7 +1192,24 @@ impl Db {
     /// Hosts using this entry point must separately schedule
     /// [`Self::checkpoint_if_due`] under the same exclusive database ownership.
     pub fn capture(&mut self) -> Result<()> {
-        self.sync_capture(None, false)
+        self.sync_capture(None, false, None).map(|_| ())
+    }
+
+    /// Capture as usual and optionally return the encoder bytes for a single
+    /// new L0 file. The byte limit bounds the returned data only. On an empty
+    /// capture, a larger cut or a checkpoint that advances the tip, the caller
+    /// uses the staged files through the returned position instead. A returned
+    /// cut never proves coverage of any earlier unpublished files.
+    pub fn capture_with_inline_cut(
+        &mut self,
+        max_bytes: usize,
+    ) -> Result<(Pos, Option<CapturedLtx>)> {
+        let mut inline = InlineCut {
+            max_bytes,
+            cut: None,
+        };
+        let position = self.sync_capture(None, false, Some(&mut inline))?;
+        Ok((position, inline.cut.filter(|cut| cut.txid == position.txid)))
     }
 
     /// Capture and return the newly encoded cuts without reopening their files.
@@ -1252,14 +1274,15 @@ impl Db {
     /// Test-only through `internal::sync_with_verify_hook`; production
     /// passes `None`.
     fn sync_with_verify_hook(&mut self, hook: Option<Box<dyn FnOnce()>>) -> Result<()> {
-        self.sync_capture(hook, true)
+        self.sync_capture(hook, true, None).map(|_| ())
     }
 
     fn sync_capture(
         &mut self,
         hook: Option<Box<dyn FnOnce()>>,
         time_checkpoint: bool,
-    ) -> Result<()> {
+        inline: Option<&mut InlineCut>,
+    ) -> Result<Pos> {
         self.last_sync_timing = SyncTiming::default();
         let phase = crate::host::telemetry_us();
         // Self-heal: recreate the control tables if something swept them out
@@ -1276,7 +1299,7 @@ impl Db {
             crate::host::telemetry_us().saturating_sub(schema_done);
         self.last_sync_timing.prepare_us = crate::host::telemetry_us().saturating_sub(phase);
 
-        let (orig_wal_size, new_wal_size, synced) = self.verify_and_sync(hook)?;
+        let (orig_wal_size, new_wal_size, synced) = self.verify_and_sync(hook, inline)?;
 
         // Track that data was synced for time-based checkpoint decisions.
         if synced {
@@ -1288,9 +1311,7 @@ impl Db {
         self.last_sync_timing.checkpoint_us = crate::host::telemetry_us().saturating_sub(phase);
 
         // Recompute the cached position (kept for parity with db.go:1037-1041).
-        let _ = self.pos()?;
-
-        Ok(())
+        self.pos()
     }
 
     /// Verifies the last sync against the current WAL, then syncs.
@@ -1298,7 +1319,11 @@ impl Db {
     /// Ported from `DB.verifyAndSync` (db.go:1058-1090). Returns
     /// `(orig_wal_size, new_wal_size, synced)` where the sizes are the **logical**
     /// WAL offset (`WALOffset+WALSize` of the last LTX), not file size (#997).
-    fn verify_and_sync(&mut self, between: Option<Box<dyn FnOnce()>>) -> Result<(i64, i64, bool)> {
+    fn verify_and_sync(
+        &mut self,
+        between: Option<Box<dyn FnOnce()>>,
+        inline: Option<&mut InlineCut>,
+    ) -> Result<(i64, i64, bool)> {
         // Use the last synced WAL offset as the logical size for checkpoint
         // decisions; on the first sync fall back to file size (db.go:1062-1069).
         let mut orig_wal_size = self.last_synced_wal_offset;
@@ -1313,7 +1338,7 @@ impl Db {
             between();
         }
         let phase = crate::host::telemetry_us();
-        let synced = self.sync_inner(info)?;
+        let synced = self.sync_inner(info, inline)?;
         self.last_sync_timing.encode_write_us = crate::host::telemetry_us()
             .saturating_sub(phase)
             .saturating_sub(self.last_sync_timing.fsync_us);
@@ -1692,7 +1717,7 @@ impl Db {
     /// Ported from `DB.sync` (db.go:1517-1723). Returns `true` if an LTX file was
     /// written (there were new pages or we were snapshotting). Atomic
     /// tmp→fsync→rename with the pos cache + anti-feedback flags updated after.
-    fn sync_inner(&mut self, mut info: SyncInfo) -> Result<bool> {
+    fn sync_inner(&mut self, mut info: SyncInfo, inline: Option<&mut InlineCut>) -> Result<bool> {
         let phase = crate::host::telemetry_us();
         // A capture that starts at the WAL header reads a logical WAL with no
         // backfilled prefix: the first sync, a restart, or a boundary image.
@@ -1932,6 +1957,11 @@ impl Db {
                 txid: tx_id,
                 bytes: encoded.into_boxed_slice(),
             });
+        } else if let Some(inline) = inline.filter(|slot| encoded.len() <= slot.max_bytes) {
+            inline.cut = Some(CapturedLtx {
+                txid: tx_id,
+                bytes: encoded.into_boxed_slice(),
+            });
         }
         Ok(true)
     }
@@ -2163,7 +2193,7 @@ impl Db {
 
         // Copy the end of the WAL before the checkpoint to capture as much as
         // possible (db.go:1823-1826).
-        self.verify_and_sync(None)?;
+        self.verify_and_sync(None, None)?;
 
         let frame_size = self.page_size as i64 + WAL_FRAME_HEADER_SIZE as i64;
         let pre_checkpoint_frame_n = if self.last_synced_wal_offset > WAL_HEADER_SIZE as i64 {
@@ -2210,7 +2240,7 @@ impl Db {
         // new work and re-arms age maintenance on an idle database.
         let other = self.wal_header_bytes()?;
         if hdr == other {
-            self.verify_and_sync(None)?;
+            self.verify_and_sync(None, None)?;
             self.synced_since_checkpoint = false;
             return Ok(());
         }
@@ -2241,9 +2271,9 @@ impl Db {
                     reason: "checkpoint boundary snapshot".to_string(),
                     ..Default::default()
                 };
-                self.sync_inner(info)?;
+                self.sync_inner(info, None)?;
             } else {
-                self.verify_and_sync(None)?;
+                self.verify_and_sync(None, None)?;
             }
             Ok(())
         })();
@@ -2303,12 +2333,12 @@ impl Db {
                     reason: "WAL restarted before passive checkpoint barrier".to_string(),
                     ..Default::default()
                 };
-                self.sync_inner(info)?;
+                self.sync_inner(info, None)?;
             } else {
                 // Commits can land between the earlier sync and acquisition of
                 // the barrier. This second sync seals them before the
                 // checkpoint.
-                self.verify_and_sync(None)?;
+                self.verify_and_sync(None, None)?;
             }
             if let Some(hook) = hook {
                 hook();
@@ -2836,7 +2866,7 @@ pub mod internal {
     }
 
     pub fn sync_inner(db: &mut Db, info: VerifyInfo) -> Result<bool> {
-        db.sync_inner(info.inner)
+        db.sync_inner(info.inner, None)
     }
 
     pub fn read_wal_header(db: &Db) -> Result<[u8; WAL_HEADER_SIZE]> {

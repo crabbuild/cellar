@@ -452,7 +452,10 @@ def reply_delivery(mode):
             else:
                 assert json.loads(body) == {'value': '42'}
             state['completed'] += 1
-            inbox.stop()
+            if mode == 'quiet':
+                asyncio.get_running_loop().call_later(.02, inbox.stop)
+            else:
+                inbox.stop()
 
         def expire(self, finished=False):
             if not self.closed:
@@ -465,6 +468,7 @@ def reply_delivery(mode):
             self.reader.setblocking(False)
             self.writer.setblocking(False)
             self.queue = []
+            self.admission_scans = 0
             self.stopped = self.issued = False
 
         def wakeup_fd(self):
@@ -478,6 +482,7 @@ def reply_delivery(mode):
                     return
 
         def take(self):
+            self.admission_scans += 1
             if self.issued or self.stopped:
                 return None
             self.issued = True
@@ -507,7 +512,9 @@ def reply_delivery(mode):
     inbox = Inbox()
     try:
         report = runner.run(SimpleNamespace(fetch=fetch), inbox, 30, .2, 10, 16, 30)
-        expected = int(mode in ('normal', 'duplicate'))
+        expected = int(mode in ('normal', 'duplicate', 'quiet'))
+        if mode == 'quiet':
+            assert inbox.admission_scans == 2, "completed SDK reply ran an idle admission pass"
         assert state == dict(submitted=1, resumed=expected, completed=expected, cleaned=1, expired=1), state
         assert report['runtime_failed'] == (mode == 'malformed'), report
         assert report['pending_tasks'] == report['pending_objects'] == report['pending_threads'] == 0, report
@@ -929,6 +936,9 @@ class RunnerScheduling(unittest.TestCase):
 
     def test_reply_after_expiration_does_not_resume_handler(self):
         self.run_case("reply-expired")
+
+    def test_successful_reply_releases_task_without_idle_admission(self):
+        self.run_case("reply-quiet")
 
     def test_reply_after_stop_does_not_resume_handler(self):
         self.run_case("reply-stopped")

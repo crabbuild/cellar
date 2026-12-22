@@ -8,6 +8,11 @@
 pub use crate::ltx_repl::CompactionConfig;
 use std::time::Duration;
 
+// Sparse WAL reads skip stale frames after a restart. Amortize boundary
+// snapshots over about 2 MiB at 4 KiB per page, below the default passive
+// checkpoint threshold. Large databases still have the database-size floor.
+pub(crate) const DEFAULT_TRUNCATE_PAGES: u32 = 512;
+
 /// Settings captured before any replication task starts. Durations are rounded
 /// up to milliseconds, matching the engine's monotonic durability deadlines.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,7 +59,7 @@ impl Default for ReplicationOptions {
             hydrate_bytes_per_second: 16 << 20,
             paged_restore: true,
             paged_min_bytes: 256 << 20,
-            truncate_pages: 128,
+            truncate_pages: DEFAULT_TRUNCATE_PAGES,
         }
     }
 }
