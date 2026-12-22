@@ -3,7 +3,8 @@
 //! A deadline-predicted refusal is definite only once its exact, untouched
 //! preparation is sealed, locally or at a forwarded write's destination, and
 //! no root checkpoint of the same cell RPC committed before it. A write that
-//! may have been submitted stays unknown.
+//! may have been submitted stays unknown. In a group without a leader the
+//! refusal names that cause, so its caller looks for one instead of giving up.
 use super::*;
 use cellar::application::{
     Application, Cell, Context as CellContext, HandlerFuture, Invocation, Output, Registry, Storage,
@@ -606,6 +607,57 @@ async fn run_mode(rooted: bool) -> Result<()> {
     .await?;
     anyhow::ensure!(sequence(&a).await? == 3);
     anyhow::ensure!(refusals()? == refused_before + 4);
+
+    // Lose the leader while one write still settles. The held write above took
+    // several preparation budgets, so the estimate now exceeds any `TIMEOUT`.
+    let (stranded_holding, stranded_release) = hold_next_apply(&faults);
+    let stranded = controllers[0].dispatch_command(
+        &dispatcher,
+        b.clone(),
+        request(190, 3, b"stranded")?,
+        limits(Duration::from_secs(30)),
+        options_b.clone(),
+    )?;
+    tokio::time::timeout(Duration::from_secs(5), stranded_holding)
+        .await
+        .context("stranded write reached physical apply")??;
+    for controller in &controllers[1..] {
+        controller.close().await?;
+    }
+    wait_for(async || {
+        // This fixture has no automatic clock.
+        fixture.runtimes[0].tick().await?;
+        let status = fixture.runtimes[0].status(route.history).await?;
+        Ok(status.leader.is_none())
+    })
+    .await?;
+    let leaderless = request(192, 2, b"leaderless")?;
+    let mut sender = dispatcher
+        .command(c.clone(), leaderless.clone(), limits(TIMEOUT), None)
+        .await?;
+    sender.begin().await?;
+    let refused = sender
+        .execute_remote(&router.transport, MemberId::new(1)?)
+        .await
+        .err()
+        .context("a group without a leader must refuse a write")?;
+    anyhow::ensure!(
+        refused.command == leaderless.id && !refused.ambiguous,
+        "nothing was prepared, so the refusal must be definite: {refused:?}"
+    );
+    anyhow::ensure!(
+        matches!(
+            dispatch_fault(refused.cause.as_ref()),
+            Some(DispatchFault::Execution(ExecutionError::Refused(
+                CommandFailure::NotLeader { leader: None }
+            )))
+        ),
+        "the refusal must name the missing leader: {refused:?}"
+    );
+    anyhow::ensure!(refusals()? == refused_before + 4);
+    drop(sender);
+    drop(stranded_release);
+    drop(stranded);
     drop(gateway);
     router.close().await?;
     for controller in &controllers {

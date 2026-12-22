@@ -25,6 +25,23 @@ impl Drop for MetadataPause {
     }
 }
 
+/// Hold every directory read of one node, so a reply that needs one cannot come.
+struct DirectoryPause(Arc<fault::Store>);
+
+impl DirectoryPause {
+    fn new(store: Arc<fault::Store>) -> Self {
+        assert!(!store.hold_group_head_reads.swap(true, Ordering::AcqRel));
+        Self(store)
+    }
+}
+
+impl Drop for DirectoryPause {
+    fn drop(&mut self) {
+        self.0.hold_group_head_reads.store(false, Ordering::Release);
+        self.0.group_head_reads_resume.notify_waiters();
+    }
+}
+
 impl Drill<'_> {
     pub(super) async fn foreign_minimum(
         &self,
@@ -146,11 +163,11 @@ impl Drill<'_> {
             "origin metadata fault must refuse a real catalog read"
         );
         ensure!(store.denied_routing_metadata_reads.load(Ordering::Acquire) > denied);
-        // The receiver still checks the current directory for every RPC. Only
-        // the origin's access to the shared catalog is interrupted here.
+        // The receiver's applied manifest supplies and fences the route, so a
+        // forwarded read must not wait for the shared directory there either.
         let receiver = &self.cluster.managed.fixtures[1];
         let receiver_catalog_revision = receiver.catalog.read(TIMEOUT).await?.revision();
-        let receiver_reads = receiver.store.range_head_reads.load(Ordering::Acquire);
+        let receiver_directory = DirectoryPause::new(receiver.store.clone());
         let before_callbacks = self.callbacks.queries.load(Ordering::Acquire);
         let before_barriers = self.barriers()?;
         let reply = self.query(ingress, Mode::AtLeast, &written).await?;
@@ -167,8 +184,7 @@ impl Drill<'_> {
             .observe(TIMEOUT)
             .await?;
         ensure!(lagged_at_reply.status.applied.index < written.witness.position.index);
-        let receiver_reads_at_reply = receiver.store.range_head_reads.load(Ordering::Acquire);
-        ensure!(receiver_reads_at_reply > receiver_reads);
+        drop(receiver_directory);
         emit(
             &self.run_id(),
             serde_json::json!({"event": "lagged_minimum_selected", "ingress": format!("{ingress:?}"),
@@ -179,8 +195,7 @@ impl Drill<'_> {
             "denied_before": denied,
             "denied_after": store.denied_routing_metadata_reads.load(Ordering::Acquire),
             "receiver_catalog_revision": receiver_catalog_revision,
-            "receiver_reads_before": receiver_reads,
-            "receiver_reads_after": receiver_reads_at_reply}),
+            "receiver_directory_held": true}),
         );
         drop(metadata);
         drop(sync);

@@ -450,6 +450,9 @@ async fn run_with_store(
     let mut fixture = Fixture::with_application(rooted, "Counter", application, store).await?;
     fixture.configuration = Some(declared);
     fixture.sql_workers = 1;
+    // A parked writer keeps its image. Without one, every workspace that is left
+    // belongs to a cursor.
+    fixture.warm_writers = Some(0);
     // The parent and its child occupy two request slots. The fencing stage
     // admits a competing source writer as a third, within the same byte bank.
     fixture.ordinary_admission = Some((3, 64 * 1024));

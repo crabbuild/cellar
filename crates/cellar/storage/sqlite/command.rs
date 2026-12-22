@@ -1184,11 +1184,24 @@ impl CommandDatabase {
     /// including a snapshot retained by an unfinished read cursor. The caller
     /// separately binds its captured bytes to fresh consensus authority.
     pub(crate) fn quiescent(&self) -> Option<&Connection> {
+        self.settled(ffi::SQLITE_TXN_NONE)
+    }
+
+    /// Read exactly what this image's only writer committed last. A handler may
+    /// keep a read cursor open across a checkpoint: its snapshot moves with
+    /// each commit of its own connection, so it already includes the last one.
+    pub(crate) fn committed(&self) -> Option<&Connection> {
+        self.settled(ffi::SQLITE_TXN_READ)
+    }
+
+    /// The connection, if main's transaction is at most `state`.
+    fn settled(&self, state: std::ffi::c_int) -> Option<&Connection> {
         let connection = self.connection.as_ref()?;
         // SAFETY: this live connection stays on its exclusive SQL owner. SQLite
         // only inspects main's transaction state; no statement steps here.
-        let state = unsafe { ffi::sqlite3_txn_state(connection.handle(), c"main".as_ptr()) };
-        (connection.is_autocommit() && state == ffi::SQLITE_TXN_NONE).then_some(connection)
+        let current = unsafe { ffi::sqlite3_txn_state(connection.handle(), c"main".as_ptr()) };
+        let known = (ffi::SQLITE_TXN_NONE..=state).contains(&current);
+        (connection.is_autocommit() && known).then_some(connection)
     }
 
     /// Lend this quiescent connection to one read-only query. The database has

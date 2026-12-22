@@ -54,6 +54,60 @@ fn a_lent_connection_only_reads_and_returns_under_the_command_policy() -> Result
 }
 
 #[test]
+fn an_open_read_cursor_still_shows_the_last_commit() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("cursor.sqlite");
+    let mut database = CommandDatabase::open(&path, None, 16 << 20)?;
+    let inputs = CommandInputs {
+        now_unix_millis: 1000,
+        random: [1; 32],
+    };
+    database.transaction(inputs, |tx| {
+        tx.execute_batch("CREATE TABLE items(value INTEGER); INSERT INTO items VALUES(1),(2)")
+    })?;
+
+    // Leave a statement on its first row, as a suspended handler's cursor does.
+    let mut cursor = std::ptr::null_mut();
+    // SAFETY: the connection outlives this statement, which is finalized below.
+    let stepped = unsafe {
+        let sql = c"SELECT value FROM items ORDER BY rowid";
+        let handle = database.framework().handle();
+        ffi::sqlite3_prepare_v2(handle, sql.as_ptr(), -1, &mut cursor, std::ptr::null_mut());
+        ffi::sqlite3_step(cursor)
+    };
+    assert_eq!(stepped, ffi::SQLITE_ROW);
+
+    let total = |connection: &rusqlite::Connection| {
+        connection.query_row("SELECT sum(value) FROM items", [], |row| {
+            row.get::<_, i64>(0)
+        })
+    };
+    for (added, expected) in [(4, 7), (8, 15)] {
+        database.transaction(inputs, |tx| {
+            tx.execute("INSERT INTO items VALUES(?1)", [added])
+        })?;
+        // A lent query needs its own snapshots, so the open cursor refuses it.
+        assert!(database.quiescent().is_none() && database.lend_query().is_none());
+        let committed = database.committed().context("last commit")?;
+        assert_eq!(total(committed)?, expected);
+        // Any other connection sees the same commit.
+        assert_eq!(total(&rusqlite::Connection::open(&path)?)?, expected);
+    }
+
+    // An open write transaction has changes that no capture holds.
+    let control =
+        |sql| super::super::as_storage_transaction(|| database.framework().execute_batch(sql));
+    control("BEGIN IMMEDIATE")?;
+    assert!(database.committed().is_none());
+    control("ROLLBACK")?;
+
+    // SAFETY: the statement came from this connection and is used no further.
+    unsafe { ffi::sqlite3_finalize(cursor) };
+    assert!(database.quiescent().is_some());
+    Ok(())
+}
+
+#[test]
 fn binding_completion_preserves_only_an_already_clean_read_watermark() -> Result<()> {
     let root = tempfile::tempdir()?;
     let mut database = super::super::CommandDatabase::open(

@@ -192,9 +192,11 @@ impl CellPrivateExecutor {
             return Err(ExecutionError::Invalid("captured cell base"));
         }
         // Replicas adopt this summary without opening the image. Read it from
-        // the exact captured cut, after its nested databases verify.
+        // the exact captured cut, after its nested databases verify. A suspended
+        // handler may still hold a read cursor here.
         let captured = working
-            .captured_connection(update.result.into())
+            .database()
+            .committed()
             .ok_or(ExecutionError::RebuildRequired)?;
         crate::storage::raft_facets::verify(captured).map_err(private_failure)?;
         let effects = crate::raft::cell_groups::effect_summary(

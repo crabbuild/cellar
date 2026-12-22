@@ -245,7 +245,10 @@ pub(crate) async fn remote_queries() -> Result<()> {
                 Ok(context.identity().cell.as_str().as_bytes().to_vec())
             },
         )?);
-        let (mut fixture, route, a, b) = Box::pin(registered::setup(rooted, &class))
+        // The reads of `a` and `b` below run at once on reused connections.
+        let operations = 2;
+        let setup = registered::setup_with_sql_operations(rooted, &class, operations);
+        let (mut fixture, route, a, b) = Box::pin(setup)
             .await
             .with_context(|| format!("remote query at line {} (extents={rooted})", line!()))?;
         let controllers = controller::start_with_limits(&mut fixture, controller::limits())

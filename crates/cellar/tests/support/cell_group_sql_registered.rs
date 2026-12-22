@@ -356,9 +356,44 @@ pub(super) async fn setup_with_warm_readers(
     class: &RaftClass,
     warm_readers: usize,
 ) -> Result<(RuntimeCluster, GroupRoute, CellHistory, CellHistory)> {
+    setup_with_pools(true, class, |fixture, node| {
+        Ok(CellGroupSqlPool::start_with_warm_readers(
+            &fixture.cluster.voters[node].log,
+            apply::limits(),
+            warm_readers,
+        )?)
+    })
+    .await
+}
+
+/// A fixture whose nodes each admit `operations` SQL operations at once.
+pub(super) async fn setup_with_sql_operations(
+    rooted: bool,
+    class: &RaftClass,
+    operations: usize,
+) -> Result<(RuntimeCluster, GroupRoute, CellHistory, CellHistory)> {
+    setup_with_pools(rooted, class, |fixture, node| {
+        Ok(CellGroupSqlPool::start(
+            &fixture.cluster.voters[node].log,
+            CellSqlLimits {
+                queue_per_worker: operations,
+                max_pending_cells: operations,
+                group_pending_cells: operations,
+                ..apply::limits()
+            },
+        )?)
+    })
+    .await
+}
+
+async fn setup_with_pools(
+    rooted: bool,
+    class: &RaftClass,
+    start_pool: impl Fn(&RuntimeCluster, usize) -> Result<CellGroupSqlPool>,
+) -> Result<(RuntimeCluster, GroupRoute, CellHistory, CellHistory)> {
     let filesystem: Arc<dyn cellar_ltx::FileSystem> = Arc::new(DirectFileSystem);
     let cluster = birth(
-        true,
+        rooted,
         class,
         tempfile::tempdir()?,
         filesystem.clone(),
@@ -366,17 +401,11 @@ pub(super) async fn setup_with_warm_readers(
     )
     .await?;
     setup_cluster_with_pools(
-        true,
+        rooted,
         cluster,
         filesystem,
         ["registered-a", "registered-b"],
-        |fixture, node| {
-            Ok(CellGroupSqlPool::start_with_warm_readers(
-                &fixture.cluster.voters[node].log,
-                apply::limits(),
-                warm_readers,
-            )?)
-        },
+        start_pool,
     )
     .await
 }

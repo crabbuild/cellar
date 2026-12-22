@@ -154,14 +154,13 @@ impl State {
             if *stop.borrow() || *peer_stop.borrow() {
                 return Err(TransportError::Closed);
             }
-            if pending
-                .front()
-                .is_some_and(|p| p.written && p.outcome.is_some() && !self.current(&p.request))
-            {
-                return Err(TransportError::StalePeer);
-            }
-            if let Some(mut completed) = pending.pop_front_if(|p| p.written && p.outcome.is_some())
-            {
+            // Several answers can arrive before their frames' shared write ends.
+            // Release them all then: no later event would wake this loop.
+            while let Some(front) = pending.front().filter(|p| p.written && p.outcome.is_some()) {
+                if !self.current(&front.request) {
+                    return Err(TransportError::StalePeer);
+                }
+                let mut completed = pending.pop_front().expect("completed control frame");
                 let result = completed.outcome.take().expect("observed reply");
                 if result.is_ok() {
                     // Base reuse on the admitted frame's original I/O bound,
@@ -205,7 +204,10 @@ impl State {
                     frames,
                 )));
             }
-            if reading.is_none() && pending.front().is_some_and(|p| p.outcome.is_none()) {
+            // A peer may stop reading until it has room to answer. Take each
+            // answer as it comes, even while its frame's shared write goes on.
+            let unanswered = pending.iter().find(|p| p.outcome.is_none());
+            if reading.is_none() && unanswered.is_some_and(|p| p.tag.is_some()) {
                 reading = Some(Box::pin(read_control(
                     reader.take().expect("one control reader"),
                     &self.options,
@@ -240,7 +242,10 @@ impl State {
                     let (next_reader, response) = result;
                     reading = None;
                     reader = Some(next_reader);
-                    let next = pending.front_mut().expect("reply owner");
+                    let next = pending
+                        .iter_mut()
+                        .find(|p| p.outcome.is_none())
+                        .expect("reply owner");
                     let result = match response?.response(
                         &self.auth, exporter, &next.tag.expect("sent frame tag"),
                     )? {

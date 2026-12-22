@@ -700,21 +700,21 @@ async fn frames_that_arrive_together_keep_their_answers() -> anyhow::Result<()> 
                     .get_ref()
                     .1
                     .export_keying_material([0; 32], frame::EXPORT_LABEL, None)?;
-            // Neither group runs here, and nobody announced the last process.
+            // Neither group runs here, and nobody announced the last schema.
             let expected = [
-                (scopes[0], 4, Disposition::UnknownGroup),
-                (scopes[1], 4, Disposition::UnknownGroup),
-                (scopes[0], 5, Disposition::StalePeer),
+                (scopes[0], 9, Disposition::UnknownGroup),
+                (scopes[1], 9, Disposition::UnknownGroup),
+                (scopes[0], 8, Disposition::StalePeer),
             ];
             let mut frames = Vec::new();
             let mut tags = Vec::new();
-            for (sequence, (scope, process, _)) in (1..).zip(expected) {
+            for (sequence, (scope, schema, _)) in (1..).zip(expected) {
                 let source = ReplicaIdentity {
                     scope,
                     member: MemberId::new(2)?,
                     node: NodeId::new([2; 16])?,
                     disk: DiskLineage::new([3; 16])?,
-                    process: ProcessGeneration::new([process; 16])?,
+                    process: ProcessGeneration::new([4; 16])?,
                 };
                 let group = fixture.log.cell_group(&scope)?;
                 let route = frame::Route::new_group(
@@ -722,7 +722,7 @@ async fn frames_that_arrive_together_keep_their_answers() -> anyhow::Result<()> 
                     "node-2",
                     group.identity(),
                     "node-1",
-                    [9; 32],
+                    [schema; 32],
                 )?;
                 let mut message = Message {
                     from: 2,
