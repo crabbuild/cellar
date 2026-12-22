@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 mod command;
+mod eager_sql;
 pub(crate) use command::bind_storage as bind_raft_command_storage;
 pub(crate) use command::binding_ordinal as next_raft_binding_ordinal;
 pub(crate) use command::capture_dispatch as capture_raft_dispatch;
@@ -1681,6 +1682,9 @@ pub fn sql_exec(scope: &str, query: &str, binds: &[serde_json::Value]) -> Result
     require_sql_healthy(scope)?;
     let run = with(scope, |c| {
         as_user_sql(|| {
+            if eager_sql::eligible(scope, query) {
+                return eager_sql::execute(scope, c, query, binds);
+            }
             let changes_before = total_changes(c);
             if binds.is_empty() && query.contains(';') && sql_exec_batch(scope, c, query)? {
                 c.execute_batch(query).map_err(|e| e.to_string())?;
@@ -1906,6 +1910,14 @@ unsafe fn sql_cursor_columns(statement: *mut rusqlite::ffi::sqlite3_stmt) -> Vec
 pub use cellar_native::sql::Value as SqlValue;
 
 unsafe fn sql_cursor_row(statement: *mut rusqlite::ffi::sqlite3_stmt) -> Vec<SqlValue> {
+    // SAFETY: the caller holds the statement at SQLITE_ROW while values are copied.
+    unsafe { map_sql_row(statement, std::convert::identity) }
+}
+
+unsafe fn map_sql_row<T>(
+    statement: *mut rusqlite::ffi::sqlite3_stmt,
+    convert: impl FnMut(SqlValue) -> T,
+) -> Vec<T> {
     let count = rusqlite::ffi::sqlite3_column_count(statement);
     (0..count)
         .map(
@@ -1940,6 +1952,7 @@ unsafe fn sql_cursor_row(statement: *mut rusqlite::ffi::sqlite3_stmt) -> Vec<Sql
                 _ => SqlValue::Null,
             },
         )
+        .map(convert)
         .collect()
 }
 

@@ -358,3 +358,87 @@ fn batch_unwinding_rolls_back_without_leaking_authority() -> anyhow::Result<()> 
     close(scope);
     Ok(())
 }
+
+#[test]
+fn eager_sql_reuses_user_statements_and_refreshes_columns() -> anyhow::Result<()> {
+    let cells = Cells::default();
+    let _installed = cells.install();
+    let directory = tempfile::tempdir()?;
+    let scope = "Counter:eager";
+    let path = directory.path().join("cell.sqlite");
+    open(scope, path.to_str().unwrap())?;
+    let exec = |sql: &str, binds: &[serde_json::Value]| {
+        sql_exec(scope, sql, binds).map_err(anyhow::Error::msg)
+    };
+    exec(
+        "CREATE TABLE t(n INTEGER UNIQUE); INSERT INTO t VALUES(0)",
+        &[],
+    )?;
+    let prepares = Arc::new(AtomicU64::new(0));
+    let observed = prepares.clone();
+    with(scope, |c| {
+        c.authorizer(Some(move |context: rusqlite::hooks::AuthContext<'_>| {
+            observed.fetch_add(1, Ordering::Relaxed);
+            authorize_sql(context)
+        }))
+    })
+    .unwrap()?;
+    let update = "UPDATE t SET n=n+? RETURNING n";
+    assert_eq!(exec(update, &[1.into()])?.2, 1);
+    let before = prepares.load(Ordering::Relaxed);
+    assert!(before > 0);
+    assert_eq!(
+        exec(update, &[2.into()])?,
+        (vec!["n".into()], vec![vec![serde_json::json!(3)]], 1)
+    );
+    assert_eq!(prepares.load(Ordering::Relaxed), before);
+    assert!(as_read_only_sql(|| exec(update, &[1.into()])).is_err());
+    assert!(exec(update, &[]).is_err());
+    let query = "SELECT * FROM t";
+    assert_eq!(exec(query, &[])?.0, ["n"]);
+    exec("ALTER TABLE t ADD COLUMN x BLOB", &[])?;
+    let blob = serde_json::json!({"__cellar_bytes":[0,255]});
+    exec("UPDATE t SET x=?", std::slice::from_ref(&blob))?;
+    let (names, rows, _) = exec(query, &[])?;
+    assert_eq!(names, ["n", "x"]);
+    assert_eq!(rows, vec![vec![serde_json::json!(3), blob]]);
+    assert!(exec("INSERT INTO t VALUES(?,NULL)", &[3.into()]).is_err());
+    assert_eq!(exec("INSERT INTO t VALUES(?,NULL)", &[4.into()])?.2, 1);
+    close(scope);
+    open(scope, path.to_str().unwrap())?;
+    assert_eq!(exec(query, &[])?.1.len(), 2);
+    close(scope);
+    Ok(())
+}
+
+#[test]
+fn eager_sql_isolated_from_framework_and_busy_cursor() -> anyhow::Result<()> {
+    let cells = Cells::default();
+    let _installed = cells.install();
+    let directory = tempfile::tempdir()?;
+    let scope = "Counter:eager-cursor";
+    open(
+        scope,
+        directory.path().join("cell.sqlite").to_str().unwrap(),
+    )?;
+    set_actor_name(scope, "alice")?;
+    let privileged = "SELECT actor_name FROM __sys_cell_metadata WHERE scope=?1";
+    assert!(sql_exec(scope, privileged, &[scope.into()]).is_err());
+    let query = "SELECT ? AS n UNION ALL SELECT 42";
+    let (id, _, _, _, _) =
+        sql_cursor_start(scope, query, &[1.into()]).map_err(anyhow::Error::msg)?;
+    let (_, rows, _) = sql_exec(scope, query, &[2.into()]).map_err(anyhow::Error::msg)?;
+    assert_eq!(rows[0][0], 2);
+    assert_eq!(
+        sql_cursor_next(id).map_err(anyhow::Error::msg)?.0,
+        Some(vec![SqlValue::Integer(42)])
+    );
+    sql_cursor_close(id);
+    let (id, _, _, _, reused) =
+        sql_cursor_start(scope, query, &[3.into()]).map_err(anyhow::Error::msg)?;
+    assert!(reused);
+    sql_cursor_close(id);
+    assert!(sql_exec(scope, "SELECT 1; SELECT * FROM __sys_cell_metadata", &[]).is_err());
+    close(scope);
+    Ok(())
+}

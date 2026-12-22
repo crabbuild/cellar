@@ -312,6 +312,13 @@ async def _serve(module, inbox, interval, shutdown, stats, maximum, telemetry, s
             raise
 
     def completed(invocation, task):
+        # A successful handler has already expired its bridge. Release it
+        # here without waking admission just to scan two empty queues. The
+        # descriptor owns new starts, invalidation and shutdown. Keep failed
+        # cleanup registered so the supervisor can close it and report it.
+        if not task.cancelled() and task.exception() is None:
+            invocations.pop(invocation, None)
+            return
         completed_invocations.append(invocation)
         ready.set()
 

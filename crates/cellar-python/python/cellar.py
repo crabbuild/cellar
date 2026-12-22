@@ -49,6 +49,19 @@ def _check_value(item, depth=0):
     kind = type(item)
     if kind is str or kind is bool or item is None or kind is float:
         return
+    # The SDK's own envelopes contain ordinary dicts and arrays. Avoid a
+    # generator and a second traversal for each level of nested HTTP metadata.
+    # Keep the generic checks below for subclasses and integer-like objects.
+    if kind is dict:
+        for key, child in item.items():
+            if not isinstance(key, str):
+                raise TypeError("Cellar object keys must be strings")
+            _check_value(child, depth + 1)
+        return
+    if kind is list or kind is tuple:
+        for child in item:
+            _check_value(child, depth + 1)
+        return
     if isinstance(item, int) and not -(2**63) <= item < 2**64:
         raise ValueError("Cellar integers must fit signed or unsigned 64 bits")
     # A container can advertise an integer __class__. Only exact scalars may
@@ -1434,7 +1447,7 @@ class Context:
         self._check()
         self._sequence += 1
         sequence = self._sequence
-        future = asyncio.get_running_loop().create_future()
+        future = self._loop.create_future()
         self._pending[sequence] = future
         try:
             encoded = _encode_rpc_control(payload) if operation == "cell.call" else _encode(payload)

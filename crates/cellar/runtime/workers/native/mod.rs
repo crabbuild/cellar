@@ -44,7 +44,17 @@ fn primitive_wall_ms() -> f64 {
     crate::asyncrt::wall_ms() as f64
 }
 
+// Compiled registrations are fixed for the lifetime of this worker. Every
+// event still gets fresh state and performs its own admission checks.
+struct RaftBindings {
+    sql: bool,
+    queue: bool,
+    kv: bool,
+    event: bool,
+}
+
 pub(crate) struct NativeWorker {
+    raft_bindings: RaftBindings,
     pub(crate) cells: storage::Cells,
     config: Arc<WorkerConfig>,
     application: Arc<dyn Application>,
@@ -79,6 +89,7 @@ pub(crate) struct NativeFlight {
 }
 
 struct Start {
+    verified_name: Option<String>,
     rpc_cancellation: Option<Arc<crate::runtime::InvocationCancellation>>,
     rpc_deadline_ms: Option<u64>,
     authority: Option<crate::runtime::RpcAuthority>,
@@ -324,6 +335,18 @@ impl NativeWorker {
         );
         Ok(Self {
             cells: storage::Cells::default(),
+            raft_bindings: RaftBindings {
+                sql: application
+                    .resolve_raft_class(crate::deploy::SQL_CLASS)
+                    .is_ok(),
+                queue: application
+                    .resolve_raft_class(crate::deploy::QUEUE_CLASS)
+                    .is_ok(),
+                kv: application
+                    .resolve_raft_class(crate::deploy::KV_CLASS)
+                    .is_ok(),
+                event: application.uses_raft_primitives(),
+            },
             application,
             rpc_catalog,
             raft_cell_classes,
@@ -419,6 +442,7 @@ impl NativeWorker {
         Ok(observe_alarm(scope, storage::get_alarm(scope)))
     }
 
+    #[cfg(test)]
     fn context(
         &self,
         scope: Option<&str>,
@@ -426,6 +450,18 @@ impl NativeWorker {
         limits: Option<ResourceLimits>,
         tails: bool,
     ) -> Result<Context> {
+        self.start_context(scope, None, trace, limits, tails)
+            .map(|(context, _)| context)
+    }
+
+    fn start_context(
+        &self,
+        scope: Option<&str>,
+        verified_name: Option<String>,
+        trace: Option<crate::telemetry::TraceContext>,
+        limits: Option<ResourceLimits>,
+        tails: bool,
+    ) -> Result<(Context, Option<u64>)> {
         let identity = scope
             .map(|scope| -> Result<CellIdentity> {
                 let (class, _) = scope
@@ -439,7 +475,12 @@ impl NativeWorker {
                     epoch,
                     name: match self.facets.get(scope) {
                         Some(facet) => facets::identity_name(&facet.id)?,
-                        None => storage::get_actor_name(scope)?,
+                        // Named fetch and RPC already compared this exact name
+                        // to durable metadata under the same isolate lock.
+                        None => match verified_name {
+                            Some(name) => Some(name),
+                            None => storage::get_actor_name(scope)?,
+                        },
                     },
                 })
             })
@@ -462,60 +503,56 @@ impl NativeWorker {
         }
         self.registry.register(&mut io);
         io.begin_event();
+        // Egress and response gating start at the same pre-handler position.
+        let before = scope.and_then(storage::event_start_position);
         if let Some(identity) = &identity {
             io.egress.lock().unwrap().push(EgressFrame {
                 storage: identity.scope.clone(),
-                before: storage::event_start_position(&identity.scope).unwrap_or(0),
+                before: before.unwrap_or(0),
                 root: storage::embedded_root_gate(&identity.scope),
             });
         }
         let state = Arc::new(EventState {
             raft_cell_classes: (!self.raft_cell_classes.is_empty())
                 .then(|| self.raft_cell_classes.clone()),
-            raft_sql: self
-                .application
-                .resolve_raft_class(crate::deploy::SQL_CLASS)
-                .is_ok(),
-            raft_queue: self
-                .application
-                .resolve_raft_class(crate::deploy::QUEUE_CLASS)
-                .is_ok(),
-            raft_kv: self
-                .application
-                .resolve_raft_class(crate::deploy::KV_CLASS)
-                .is_ok(),
-            raft_event: self.application.uses_raft_primitives(),
+            raft_sql: self.raft_bindings.sql,
+            raft_queue: self.raft_bindings.queue,
+            raft_kv: self.raft_bindings.kv,
+            raft_event: self.raft_bindings.event,
             ..Default::default()
         });
         io.native_event
             .set(Arc::downgrade(&state))
             .map_err(|_| anyhow!("native invocation already owns an event state"))?;
-        Ok(Context {
-            raft_storage: None,
-            container_supervision: self.application.container_supervision(),
-            rpc_catalog: self.rpc_catalog.clone(),
-            event_authority: None,
-            catalog_authority: None,
-            sandbox_authority: None,
-            name_authority: None,
-            io,
-            state,
-            identity,
-            facet: scope.and_then(|scope| self.facets.get(scope).cloned()),
-            trace,
-            vars: self.vars.clone(),
-            sql_bindings: self.sql_bindings.clone(),
-            kv_bindings: self.kv_bindings.clone(),
-            queue_bindings: self.queue_bindings.clone(),
-            workflow_bindings: self.workflow_bindings.clone(),
-            blob_bindings: self.blob_bindings.clone(),
-            asset_binding: self.asset_binding.clone(),
-            queue_config: Some(self.queue_config.clone()),
-            generation: self.config.generation,
-            worker_config: self.config.clone(),
-            loader_owner: Some(self.loader_owner.clone()),
-            loaded_environment: self.loaded_environment.clone(),
-        })
+        Ok((
+            Context {
+                raft_storage: None,
+                container_supervision: self.application.container_supervision(),
+                rpc_catalog: self.rpc_catalog.clone(),
+                event_authority: None,
+                catalog_authority: None,
+                sandbox_authority: None,
+                name_authority: None,
+                io,
+                state,
+                identity,
+                facet: scope.and_then(|scope| self.facets.get(scope).cloned()),
+                trace,
+                vars: self.vars.clone(),
+                sql_bindings: self.sql_bindings.clone(),
+                kv_bindings: self.kv_bindings.clone(),
+                queue_bindings: self.queue_bindings.clone(),
+                workflow_bindings: self.workflow_bindings.clone(),
+                blob_bindings: self.blob_bindings.clone(),
+                asset_binding: self.asset_binding.clone(),
+                queue_config: Some(self.queue_config.clone()),
+                generation: self.config.generation,
+                worker_config: self.config.clone(),
+                loader_owner: Some(self.loader_owner.clone()),
+                loaded_environment: self.loaded_environment.clone(),
+            },
+            before,
+        ))
     }
 
     // A response deadline measures host elapsed time across turns and awaits.
@@ -636,6 +673,7 @@ impl NativeWorker {
             ),
         };
         self.start(Start {
+            verified_name: None,
             rpc_cancellation: None,
             rpc_deadline_ms: None,
             authority: None,
@@ -654,6 +692,7 @@ impl NativeWorker {
     fn start(&mut self, start: Start) -> (Option<InFlight>, Vec<Op>) {
         let _clock = cellar_native::web::WallClockGuard::enter(primitive_wall_ms);
         let Start {
+            mut verified_name,
             rpc_cancellation,
             rpc_deadline_ms,
             authority,
@@ -693,6 +732,8 @@ impl NativeWorker {
                 .get(scope)
                 .is_some_and(|activation| activation.resources.failure.lock().unwrap().is_some())
             {
+                // An activation reset can invalidate the prior turn's view.
+                verified_name = None;
                 self.retire_facet_descendants(scope);
                 let old = self.activations.remove(scope).expect("reset activation");
                 retire_activation(&old);
@@ -742,7 +783,13 @@ impl NativeWorker {
         if let Some(activation) = scope.as_ref().and_then(|scope| self.activations.get(scope)) {
             activation.drain_resources();
         }
-        let mut context = match self.context(scope.as_deref(), trace, limits, tail.is_some()) {
+        let (mut context, mut writes_before) = match self.start_context(
+            scope.as_deref(),
+            verified_name,
+            trace,
+            limits,
+            tail.is_some(),
+        ) {
             Ok(context) => context,
             Err(error) => {
                 if let (Some(scope), Some(claim)) = (&scope, &alarm) {
@@ -839,9 +886,9 @@ impl NativeWorker {
             if let Some(scope) = &scope {
                 self.retire_facet_descendants(scope);
                 self.instances.remove(scope);
+                writes_before = storage::event_start_position(scope);
             }
         }
-        let writes_before = scope.as_deref().and_then(storage::event_start_position);
         if matches!(&invocation, Invocation::WebSocketMessage { .. }) {
             *context.state.websocket_capture.lock().unwrap() = Some(Default::default());
         }
@@ -1097,6 +1144,7 @@ impl NativeWorker {
         let mut rpc_deadline_ms = None;
         let mut rpc_cancellation = None;
         let mut work = None;
+        let mut verified_name = None;
         let (invocation, answer) = match job {
             CellJob::Fetch {
                 url,
@@ -1112,6 +1160,7 @@ impl NativeWorker {
                         let _ = reply.send(Err(error));
                         return (None, Vec::new());
                     }
+                    verified_name = Some(name);
                 }
                 (
                     Invocation::Fetch(Request {
@@ -1142,6 +1191,7 @@ impl NativeWorker {
                         let _ = reply.send(Err(error));
                         return (None, Vec::new());
                     }
+                    verified_name = Some(name);
                 }
                 (Invocation::CellRpc { method, args }, Answer::CellRpc(reply))
             }
@@ -1265,6 +1315,7 @@ impl NativeWorker {
             }
         };
         self.start(Start {
+            verified_name,
             rpc_cancellation,
             rpc_deadline_ms,
             authority,

@@ -704,7 +704,7 @@ impl LtxConfig {
                 })
                 .ok()
                 .flatten()
-                .unwrap_or(DEFAULT_TRUNCATE_PAGES),
+                .unwrap_or(crate::replication_options::DEFAULT_TRUNCATE_PAGES),
         }
     }
 }
@@ -1124,19 +1124,6 @@ const SNAPSHOT_BYTES_PER_MS: u64 = 8 * 1024;
 #[cfg(cellar_internal_tests)]
 const DEFAULT_DURABILITY_TIMEOUT_SECS: u64 = 10;
 
-/// The TRUNCATE checkpoint threshold, in pages. Chosen from a measured
-/// threshold curve (2026-08-26): the read per sync is flat from 64 to 128
-/// pages (~68 KB against ~2.4 MB untruncated) and 128 pays half the
-/// boundary snapshots of 64, while 256 and above let the stale-tail reads
-/// back in. A 512 KB WAL cap keeps every capture's read small for the price
-/// of one boundary snapshot of the database per checkpoint cycle — which is
-/// only a small-cell price: the Db also requires the WAL to outgrow the
-/// database before it truncates, so a whale pays that image once per
-/// database's worth of writes, not once per 512 KB (its chain grew as the
-/// square of its size on the 2026-09-02 fleet before that bound).
-#[cfg(cellar_internal_tests)]
-const DEFAULT_TRUNCATE_PAGES: u32 = 128;
-
 /// The chain size from which a restore pages, in MiB. A clone of this much
 /// takes a few seconds at fleet bandwidth and fits a node's memory with
 /// room to spare; the 5 GB whale's clone did not (OOM at 7.75 GB RSS on an
@@ -1433,14 +1420,8 @@ pub struct LtxRepl {
     /// turning it on is the operator's decision, not a side effect of an
     /// upgrade.
     epoch_gc_grace_ms: Option<u64>,
-    /// The cell's TRUNCATE checkpoint threshold. Passive checkpoints never
-    /// shrink the WAL FILE, so after every periodic restart the capture's
-    /// tail read spans the stale high-water region — ~350 KB per sync on
-    /// the fleet ledger at the upstream threshold. `DEFAULT_TRUNCATE_PAGES`
-    /// unless `CELLAR_LTX_TRUNCATE_PAGES` overrides it; 0 disables
-    /// truncation (the upstream behavior). Queue cells always disable it
-    /// because each truncate boundary emits a full image of their unbounded
-    /// backlog.
+    /// Non-Queue WAL threshold in pages. Zero disables truncation and
+    /// None leaves the underlying database settings untouched.
     truncate_pages: Option<u32>,
 }
 
@@ -4714,14 +4695,15 @@ async fn sync_prefix(handle: &CellHandle, permit: DirectPermit) -> Option<bool> 
         let replica = replica.as_mut()?;
         let previous = replica.pos().txid.0;
         let db = replica.db_mut()?;
-        Some(
-            db.capture()
-                .and_then(|_| db.pos())
-                .map(|pos| (captured, previous, pos.txid.0)),
-        )
+        Some(db.capture_with_inline_cut(DIRECT_WINDOW).map(|(pos, cut)| {
+            // The encoder can only replace a read for the entire missing
+            // prefix. A retry or a checkpoint can leave older L0s to upload.
+            let inline = cut.filter(|cut| previous.checked_add(1) == Some(cut.txid.0));
+            (captured, previous, pos.txid.0, inline)
+        }))
     })
     .await;
-    let (captured, mut previous, end) = match start {
+    let (captured, mut previous, end, mut inline) = match start {
         Ok(Some(Ok(cut))) => cut,
         Ok(None) => return None,
         Ok(Some(Err(error))) => {
@@ -4732,21 +4714,25 @@ async fn sync_prefix(handle: &CellHandle, permit: DirectPermit) -> Option<bool> 
     };
     while previous < end {
         let from = previous + 1;
-        let staged = handle.clone();
-        let entered = permit.clone();
-        let batch = match asyncrt::blocking(move || {
-            let _entered = entered;
-            direct_batch(&staged, from, end)
-        })
-        .await
-        {
-            Ok(Ok(Some(batch))) => batch,
-            Ok(Ok(None)) => return None,
-            Ok(Err(error)) => {
-                warn!(%error, from, "direct staging failed");
-                return Some(false);
+        let batch = if let Some(cut) = inline.take() {
+            DirectBatch::Rows(vec![(cut.txid.0, cut.bytes.into_vec())])
+        } else {
+            let staged = handle.clone();
+            let entered = permit.clone();
+            match asyncrt::blocking(move || {
+                let _entered = entered;
+                direct_batch(&staged, from, end)
+            })
+            .await
+            {
+                Ok(Ok(Some(batch))) => batch,
+                Ok(Ok(None)) => return None,
+                Ok(Err(error)) => {
+                    warn!(%error, from, "direct staging failed");
+                    return Some(false);
+                }
+                Err(_) => return Some(false),
             }
-            Err(_) => return Some(false),
         };
         let mut extensions = object_store::Extensions::default();
         let mut stream = None;
@@ -5194,7 +5180,10 @@ pub(crate) fn compaction_config_from_env() -> anyhow::Result<Option<CompactionCo
     }))
 }
 
-const DIRECT_GROUP: u64 = 8;
+// Leave room for a burst of replies to submit their next write before
+// paying for another direct upload. This is an early wake threshold, not
+// a limit on how much of the committed prefix the capture may cover.
+const DIRECT_GROUP: u64 = 12;
 
 // A direct upload that finished with more tickets already waiting is
 // competing with the incoming writes. Give that cell one bounded chance

@@ -566,3 +566,37 @@ fn invalid_commit_frame_excludes_the_whole_pending_transaction_until_retry() {
         db.close().unwrap();
     }
 }
+
+#[test]
+fn inline_capture_matches_staging_and_falls_back_for_large_or_multiple_cuts() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("inline.sqlite");
+    let mut db = Db::open_replicated_with_host(&path, LtxHost::default(), None).unwrap();
+    let writer = rusqlite::Connection::open(&path).unwrap();
+    writer
+        .execute_batch("CREATE TABLE t(n); INSERT INTO t VALUES(1)")
+        .unwrap();
+    let (first, cut) = db.capture_with_inline_cut(512 << 10).unwrap();
+    let cut = cut.unwrap();
+    assert_eq!(first.txid, cut.txid);
+    assert_eq!(
+        cut.bytes.as_ref(),
+        db.read_ltx_file(0, first.txid, first.txid).unwrap()
+    );
+    let (same, empty) = db.capture_with_inline_cut(512 << 10).unwrap();
+    assert_eq!(same.txid, first.txid);
+    assert!(empty.is_none());
+
+    writer.execute("UPDATE t SET n=2", []).unwrap();
+    let (large, skipped) = db.capture_with_inline_cut(1).unwrap();
+    assert_eq!(large.txid.0, first.txid.0 + 1);
+    assert!(skipped.is_none());
+    db.min_checkpoint_page_n = 1;
+    writer.execute("UPDATE t SET n=3", []).unwrap();
+    let (end, checkpoint) = db.capture_with_inline_cut(512 << 10).unwrap();
+    assert!(end.txid.0 > large.txid.0 + 1);
+    assert!(checkpoint.is_none());
+    for id in large.txid.0..=end.txid.0 {
+        assert!(!db.read_ltx_file(0, TXID(id), TXID(id)).unwrap().is_empty());
+    }
+}
