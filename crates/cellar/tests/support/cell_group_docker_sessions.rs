@@ -9,7 +9,7 @@
 //! `cell_group_docker_ports.rs`.
 use super::{catalog_fault, configuration, docker_execution, managed_fixture};
 use anyhow::{ensure, Context as _, Result};
-use cellar::raft::hosting::{LeadershipTransfer, RaftCellsOperator, RuntimeError};
+use cellar::raft::hosting::{LeadershipTransfer, RaftCellsOperator};
 use cellar::{
     engine_api::RpcData,
     sdk::{consensus::*, containers::*, *},
@@ -528,18 +528,17 @@ pub(super) async fn transfer_leadership(cluster: &ManagedCluster) -> Result<()> 
     let group = RaftCellsOperator::new(&cluster.hosts[leader]).group(cluster.history)?;
     let status = group.replication_status(TIMEOUT).await?;
     let next = (leader + 1) % cluster.hosts.len();
-    let transfer = LeadershipTransfer {
-        target: MemberId::new(next as u64 + 1)?,
-        expected_term: status.term,
-        expected_revision: status.membership_revision,
-    };
+    group
+        .transfer_leadership(
+            LeadershipTransfer {
+                target: MemberId::new(next as u64 + 1)?,
+                expected_term: status.term,
+                expected_revision: status.membership_revision,
+            },
+            TIMEOUT,
+        )
+        .await?;
     cellar::asyncrt::timeout(TIMEOUT, async {
-        // The leader refuses before it hands over while the target still lacks
-        // the last entry, which the other two voters can commit without it.
-        while let Err(error) = group.transfer_leadership(transfer, TIMEOUT).await {
-            ensure!(error == RuntimeError::NotReady, error);
-            cellar::asyncrt::sleep(std::time::Duration::from_millis(10)).await;
-        }
         while managed_fixture::leader(&cluster.hosts, cluster.history).await? != next {
             cellar::asyncrt::sleep(std::time::Duration::from_millis(10)).await;
         }

@@ -933,6 +933,50 @@ async fn check_leadership_transfer(fixture: &Fixture) -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn native_leadership_transfer_waits_for_its_target() -> Result<()> {
+    let fixture = Fixture::start(Arc::new(get)).await?;
+    let result = async {
+        let primary = fixture.cluster.leader(None).await?;
+        let target = (primary + 1) % fixture.handles.len();
+        let leader = fixture.group(primary)?;
+        // The other two voters acknowledge a write that the target lacks.
+        fixture.cluster.isolate_consensus(target).await?;
+        let newer = fixture.write(primary, 2, 5).await?;
+        let progress = leader.replication_status(TIMEOUT).await?;
+        let handoff = tokio::spawn(leader.transfer_leadership(
+            LeadershipTransfer {
+                target: MemberId::new(target as u64 + 1)?,
+                expected_term: progress.term,
+                expected_revision: progress.membership_revision,
+            },
+            TIMEOUT,
+        ));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!handoff.is_finished(), "the handoff gave up on its target");
+        assert!(leader.status().await?.ready);
+        fixture.cluster.heal();
+        handoff.await??;
+        assert_eq!(fixture.cluster.leader(Some(primary)).await?, target);
+        let read = fixture.handles[target]
+            .query(
+                query_id(),
+                &fixture.definition.get,
+                vec![],
+                at_least(&newer),
+            )
+            .await?;
+        assert_eq!(read.result, 6_i64.to_be_bytes());
+        assert_eq!(read.witness, newer.witness);
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    fixture.cluster.heal();
+    let joined = fixture.close().await;
+    result?;
+    joined
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn native_readiness_survives_protocol_only_leadership_transfer() -> Result<()> {
     use cellar::raft::hosting::RaftReplicaRole;
 

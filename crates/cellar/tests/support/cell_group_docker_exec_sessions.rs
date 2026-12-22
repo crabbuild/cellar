@@ -9,7 +9,7 @@
 use super::{catalog_fault, configuration, docker_execution, managed_fixture, rustfs};
 use anyhow::{ensure, Context as _, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use cellar::raft::hosting::{LeadershipTransfer, RaftCellsOperator, RuntimeError};
+use cellar::raft::hosting::{LeadershipTransfer, RaftCellsOperator};
 use cellar::{
     engine_api::RpcData,
     sdk::{consensus::*, containers::*, *},
@@ -797,17 +797,17 @@ impl Calls {
         let group = RaftCellsOperator::new(&cluster.hosts[leader]).group(cluster.history)?;
         let status = group.replication_status(TIMEOUT).await?;
         let next = (leader + 1) % cluster.hosts.len();
-        let transfer = LeadershipTransfer {
-            target: MemberId::new(self.members[next])?,
-            expected_term: status.term,
-            expected_revision: status.membership_revision,
-        };
+        group
+            .transfer_leadership(
+                LeadershipTransfer {
+                    target: MemberId::new(self.members[next])?,
+                    expected_term: status.term,
+                    expected_revision: status.membership_revision,
+                },
+                TIMEOUT,
+            )
+            .await?;
         cellar::asyncrt::timeout(TIMEOUT, async {
-            // Refused before the handover while the target lacks the last entry.
-            while let Err(error) = group.transfer_leadership(transfer, TIMEOUT).await {
-                ensure!(error == RuntimeError::NotReady, error);
-                cellar::asyncrt::sleep(Duration::from_millis(10)).await;
-            }
             while self.leader(cluster).await? != next {
                 cellar::asyncrt::sleep(Duration::from_millis(10)).await;
             }

@@ -170,6 +170,10 @@ async fn run_mode(
     let observed = conflict_only.then(|| Arc::new(conflicts::Files::new(rooted)));
     let mut fixture = Fixture::with_application(rooted, "Counter", application, store).await?;
     fixture.configuration = Some(deployment_options);
+    if conflict_only {
+        // A parked writer inspects the older receipt without opening another.
+        fixture.warm_writers = Some(0);
+    }
     ensure!(fixture.sql_workers == 2);
     let mut cluster = match &observed {
         Some(observed) => {

@@ -301,10 +301,19 @@ impl Drill<'_> {
             .await
             .context("public cohort find current leader")?;
         if old != target {
-            RaftCellsOperator::new(&self.cluster.managed.hosts[old])
+            let group = RaftCellsOperator::new(&self.cluster.managed.hosts[old])
                 .group(self.cluster.managed.history)
-                .with_context(|| format!("public cohort source group {old}"))?
-                .transfer_leader(MemberId::new(target as u64 + 1)?)
+                .with_context(|| format!("public cohort source group {old}"))?;
+            let progress = group.replication_status(TIMEOUT).await?;
+            group
+                .transfer_leadership(
+                    LeadershipTransfer {
+                        target: MemberId::new(target as u64 + 1)?,
+                        expected_term: progress.term,
+                        expected_revision: progress.membership_revision,
+                    },
+                    TIMEOUT,
+                )
                 .await
                 .with_context(|| format!("public cohort handoff {old} -> {target}"))?;
         }

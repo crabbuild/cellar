@@ -164,16 +164,7 @@ async fn run(rooted: bool, durability: Durability, store: Arc<catalog_fault::Sto
     *control.prefix.lock().unwrap() = Some(cluster.nodes[0].info().data_dir.clone());
     let work = cluster.fixtures[0].domain.run(async {
         let group = cluster.history;
-        let leader = managed_fixture::leader(&cluster.hosts, group).await?;
-        if leader != 0 {
-            RaftCellsOperator::new(&cluster.hosts[leader]).group(group)?.transfer_leader(MemberId::new(1)?).await?;
-        }
-        cellar::asyncrt::timeout(TIMEOUT, async {
-            while managed_fixture::leader(&cluster.hosts, group).await? != 0 {
-                cellar::asyncrt::sleep(Duration::from_millis(10)).await;
-            }
-            Ok::<_, anyhow::Error>(())
-        }).await??;
+        managed_fixture::move_leader(&cluster.hosts, group, 0).await?;
         let source = cluster.hosts[0].cell(CellHistory {
             cluster: group.cluster, namespace: group.namespace,
             cell: CellId::new("Counter:private-workspace-source")?, incarnation: IncarnationId::new([228; 16])?,
