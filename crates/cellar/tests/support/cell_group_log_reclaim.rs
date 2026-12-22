@@ -43,6 +43,7 @@ fn attempt(sequence: u64, cell: usize, input: &[u8]) -> Result<CommandAttempt> {
 fn read_image(pin: &CellImagePin) -> Result<Vec<u8>> {
     Ok(match pin {
         CellImagePin::Empty => Vec::new(),
+        CellImagePin::Pending(_) => anyhow::bail!("image is not written yet"),
         CellImagePin::Materialized(pin) => {
             let mut reader = pin.open_reader()?;
             let mut bytes = Vec::new();

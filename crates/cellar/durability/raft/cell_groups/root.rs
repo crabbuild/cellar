@@ -180,6 +180,48 @@ impl GroupManifest {
         self.root
     }
 
+    fn check_next(&self, position: LogPosition) -> Result<(), ManifestError> {
+        if self.position.index.get().checked_add(1) != Some(position.index.get())
+            || position.term < self.position.term
+        {
+            return Err(ManifestError::Invalid("noncontiguous no-op"));
+        }
+        Ok(())
+    }
+
+    fn check_mutation(&self, leaf: &CellManifestLeaf) -> Result<(), ManifestError> {
+        if !self.is_active() {
+            return Err(ManifestError::Invalid("group is not active"));
+        }
+        if self.position.index.get().checked_add(1) != Some(leaf.last_mutation.index.get())
+            || leaf.last_mutation.term < self.position.term
+            || leaf.witness.group != self.route.history
+            || leaf.witness.position != leaf.last_mutation
+        {
+            return Err(ManifestError::Invalid("noncontiguous mutation"));
+        }
+        Ok(())
+    }
+
+    fn after_mutation(
+        &self,
+        position: LogPosition,
+        root: ManifestRoot,
+    ) -> Result<Self, ManifestError> {
+        let marker = Self {
+            route: self.route.clone(),
+            position,
+            membership_revision: self.membership_revision,
+            root,
+            recovery: self.recovery.clone(),
+            seal: None,
+            transfer: self.transfer.clone(),
+            park: self.park.clone(),
+        };
+        marker.check()?;
+        Ok(marker)
+    }
+
     /// Data imported into a fresh history remains unavailable to application
     /// reads/writes until its replicated activation decision is selected.
     pub fn is_active(&self) -> bool {
@@ -622,6 +664,9 @@ impl GroupManifest {
 pub(crate) struct RootBarriers {
     pages: Option<super::page_store::PageBarrier>,
     images: Option<cellar_ltx::internal::ExtentBarrier>,
+    /// The root exists only in memory. No sync can settle it: its pages and
+    /// images must first be written, which returns the barriers they owe.
+    unwritten: bool,
 }
 
 impl RootBarriers {
@@ -632,13 +677,28 @@ impl RootBarriers {
         Self {
             pages: Some(pages),
             images,
+            unwritten: false,
         }
     }
 
+    fn unwritten() -> Self {
+        Self {
+            unwritten: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether the root's pages and images exist as files, synced or not.
+    pub(crate) fn written(&self) -> bool {
+        !self.unwritten
+    }
+
     pub(crate) fn settled(&self) -> bool {
-        self.pages
-            .as_ref()
-            .is_none_or(super::page_store::PageBarrier::settled)
+        !self.unwritten
+            && self
+                .pages
+                .as_ref()
+                .is_none_or(super::page_store::PageBarrier::settled)
             && self
                 .images
                 .as_ref()
@@ -662,7 +722,7 @@ impl RootBarriers {
         if self.images.as_ref().is_some_and(|b| !b.settled()) && self.pages_pending() {
             Some(Self {
                 pages: self.pages.take(),
-                images: None,
+                ..Self::default()
             })
         } else {
             None
@@ -680,6 +740,9 @@ impl RootBarriers {
         performance: Option<&std::sync::Arc<crate::raft::performance::Registry>>,
     ) -> Result<(), ManifestError> {
         use crate::raft::performance::Operation;
+        if self.unwritten {
+            return Err(ManifestError::Invalid("unwritten root sync"));
+        }
         let settle_pages = || -> Result<(), ManifestError> {
             if let Some(pages) = self.pages.as_ref().filter(|b| !b.settled()) {
                 pages.settle()?;
@@ -800,6 +863,49 @@ impl PreparedGroupManifest {
         self.images.next_due(now_unix_millis, after.as_ref())
     }
 
+    /// Advance one committed no-op or election entry in memory. As for a stored
+    /// successor, the owner supplies the actual next committed position.
+    pub(super) fn succeed_unchanged(&self, position: LogPosition) -> Result<Self, ManifestError> {
+        self.marker.check_next(position)?;
+        let mut marker = self.marker.clone();
+        marker.position = position;
+        marker.check()?;
+        Ok(self.successor(marker, self.images.clone()))
+    }
+
+    /// Advance one committed mutation in memory, selecting its image before it
+    /// is written. This is the same root that `ManifestTree::prepare_update`
+    /// stores; only its pages and new images wait for `CellGroupApplier::write`.
+    pub(super) fn succeed(
+        &self,
+        leaf: CellManifestLeaf,
+        image: CellImagePin,
+    ) -> Result<Self, ManifestError> {
+        let route = &self.marker.route;
+        self.marker.check_mutation(&leaf)?;
+        image.check(&leaf, route.schema_digest)?;
+        let key = leaf.validate(route)?;
+        let (old, _) = self.images.get(&key).ok_or(ManifestError::Conflict)?;
+        old.check_successor(&leaf)?;
+        let position = leaf.last_mutation;
+        let images = self.images.replaced(route, &key, leaf, image)?;
+        let marker = self.marker.after_mutation(position, images.root())?;
+        Ok(self.successor(marker, images))
+    }
+
+    fn successor(&self, marker: GroupManifest, images: ManifestPins) -> Self {
+        Self {
+            marker,
+            images,
+            base: Some(self.marker.clone()),
+            engine_owner: self.engine_owner.clone(),
+            recovery_admission: self.recovery_admission.clone(),
+            page_owner: self.page_owner.clone(),
+            retention: self.retention.clone(),
+            barriers: RootBarriers::unwritten(),
+        }
+    }
+
     pub(super) fn require_selected<S>(
         &self,
         group: &crate::raft::cache::GroupLog<S>,
@@ -906,11 +1012,7 @@ impl ManifestTree {
         if previous.marker.route != self.route || !Arc::ptr_eq(&previous.page_owner, &store.owner) {
             return Err(ManifestError::Invalid("root/page owner"));
         }
-        if previous.marker.position.index.get().checked_add(1) != Some(position.index.get())
-            || position.term < previous.marker.position.term
-        {
-            return Err(ManifestError::Invalid("noncontiguous no-op"));
-        }
+        previous.marker.check_next(position)?;
         let mut prepared = previous.clone();
         prepared.base = Some(previous.marker.clone());
         prepared.marker.position = position;
@@ -1129,17 +1231,7 @@ impl ManifestTree {
         if previous.marker.route != self.route || !Arc::ptr_eq(&previous.page_owner, &store.owner) {
             return Err(ManifestError::Invalid("root/page owner"));
         }
-        if !previous.marker.is_active() {
-            return Err(ManifestError::Invalid("group is not active"));
-        }
-        if previous.marker.position.index.get().checked_add(1)
-            != Some(leaf.last_mutation.index.get())
-            || leaf.last_mutation.term < previous.marker.position.term
-            || leaf.witness.group != self.route.history
-            || leaf.witness.position != leaf.last_mutation
-        {
-            return Err(ManifestError::Invalid("noncontiguous mutation"));
-        }
+        previous.marker.check_mutation(leaf)?;
         image.check(leaf, self.route.schema_digest)?;
         Ok(())
     }
@@ -1153,17 +1245,7 @@ impl ManifestTree {
         root: ManifestRoot,
     ) -> Result<PreparedGroupManifest, ManifestError> {
         let pins = previous.images.updated(self, store, root, &leaf, &image)?;
-        let marker = GroupManifest {
-            route: self.route.clone(),
-            position: leaf.last_mutation,
-            membership_revision: previous.marker.membership_revision,
-            root,
-            recovery: previous.marker.recovery.clone(),
-            seal: None,
-            transfer: previous.marker.transfer.clone(),
-            park: previous.marker.park.clone(),
-        };
-        marker.check()?;
+        let marker = previous.marker.after_mutation(leaf.last_mutation, root)?;
         Ok(PreparedGroupManifest {
             marker,
             images: pins,

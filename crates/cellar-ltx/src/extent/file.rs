@@ -3,7 +3,7 @@
 //! Private extent receive ownership. An extent proves bytes, never a published
 //! generation or permission to serve a cell. Callers run I/O on their own domain.
 
-use super::tree::ExtentId;
+use super::tree::{ExtentHasher, ExtentId};
 use crate::host::{FileSystem, HostFile};
 use crate::stream_snapshot::{Error, ScratchPool, ScratchReservation, BUFFER_BYTES};
 use sha2::{Digest, Sha256};
@@ -19,7 +19,7 @@ pub struct ExtentDownload {
     reservation: ScratchReservation,
     id: ExtentId,
     received: u64,
-    hash: Sha256,
+    hash: ExtentHasher,
     failed: bool,
 }
 
@@ -40,7 +40,7 @@ impl ExtentDownload {
             reservation,
             id,
             received: 0,
-            hash: id.stream_hasher(),
+            hash: ExtentHasher::new(),
             failed: false,
         })
     }
@@ -73,7 +73,7 @@ impl ExtentDownload {
         if self.failed || self.received != u64::from(self.id.length()) {
             return Err(Error::Invalid("incomplete or poisoned extent"));
         }
-        if <[u8; 32]>::from(self.hash.finalize()) != self.id.bytes() {
+        if !self.hash.matches(self.id) {
             return Err(Error::Integrity);
         }
         self.file.sync_all()?;
@@ -270,7 +270,7 @@ pub(crate) fn verify_file(file: &mut HostFile, id: ExtentId) -> Result<Arc<Verif
     if file.file_len()? != u64::from(id.length()) {
         return Err(Error::Integrity);
     }
-    let mut hash = id.stream_hasher();
+    let mut hash = ExtentHasher::new();
     let mut blocks = Vec::with_capacity((id.length() as usize).div_ceil(VerifiedBlocks::width(id)));
     let mut scratch = [0u8; BUFFER_BYTES];
     let mut offset = 0;
@@ -282,7 +282,7 @@ pub(crate) fn verify_file(file: &mut HostFile, id: ExtentId) -> Result<Arc<Verif
         VerifiedBlocks::record(id, &mut blocks, bytes);
         offset += length as u64;
     }
-    if <[u8; 32]>::from(hash.finalize()) != id.bytes() {
+    if !hash.matches(id) {
         return Err(Error::Integrity);
     }
     VerifiedBlocks::from_verified(id, blocks)

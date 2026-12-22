@@ -184,8 +184,15 @@ pub(crate) async fn owned_commands(phase: u8, mode: u8) -> Result<()> {
                 Ok(b"owned-result".to_vec())
             },
         )?);
-        let (mut fixture, route, a, b) =
-            Box::pin(registered::setup_in(rooted, &class, root, filesystem)).await?;
+        let options = if phase == 1 {
+            registered::written_applies()
+        } else {
+            RaftRuntimeOptions::default()
+        };
+        let (mut fixture, route, a, b) = Box::pin(registered::setup_in_with_options(
+            rooted, &class, root, filesystem, false, options,
+        ))
+        .await?;
         let bounds = CellGroupControllerLimits {
             max_commands: 1,
             ..controller::limits()

@@ -4,18 +4,26 @@
 //! a root is constant-time; changing a cell copies only its path and rotations.
 
 use super::{
-    page_wire::PageRef, CellImagePin, CellManifestLeaf, ManifestError, ManifestPageStore,
-    ManifestRoot, ManifestTree,
+    page_store::{ManifestPagePin, MAX_BATCH_PAGES},
+    page_wire::{self, Page, PageRef},
+    pending::PendingImage,
+    CellImagePin, CellManifestLeaf, ManifestError, ManifestLimits, ManifestPageStore, ManifestRoot,
+    ManifestTree,
 };
 use crate::application::consensus::cell_routing_key;
-use cellar_logic::cell_group::{CellKey, MAX_CELL_ID_BYTES};
-use std::{cmp::Ordering, sync::Arc};
+use cellar_logic::cell_group::{CellKey, GroupRoute, MAX_CELL_ID_BYTES};
+use std::{
+    cmp::Ordering,
+    sync::{Arc, OnceLock},
+};
 
 #[derive(Clone, Default)]
 pub(crate) struct ManifestPins(Option<Arc<PinnedPage>>);
 
 struct PinnedPage {
-    _page: super::page_store::ManifestPagePin,
+    /// Unset while this page exists only in memory. A page is stored after its
+    /// children and with its image sealed, so a stored page needs no descent.
+    stored: OnceLock<ManifestPagePin>,
     reference: PageRef,
     key: CellKey,
     leaf: CellManifestLeaf,
@@ -45,7 +53,7 @@ impl ManifestPins {
             visitor(
                 page.reference,
                 &page.leaf,
-                &page.image,
+                &page.image.settled(),
                 page.left.root().0,
                 page.right.root().0,
             )?;
@@ -140,7 +148,7 @@ impl ManifestPins {
     }
 
     pub(super) fn get(&self, key: &CellKey) -> Option<(&CellManifestLeaf, CellImagePin)> {
-        self.find(key).map(|p| (&p.leaf, p.image.clone()))
+        self.find(key).map(|p| (&p.leaf, p.image.settled()))
     }
 
     /// The complete verified mirror already owns every referenced page/image.
@@ -153,7 +161,7 @@ impl ManifestPins {
         let page = self
             .find_due(now, after)
             .or_else(|| after.and_then(|_| self.find_due(now, None)))?;
-        Some((&page.leaf, page.image.clone()))
+        Some((&page.leaf, page.image.settled()))
     }
 
     fn find_due(&self, now: u64, after: Option<&CellKey>) -> Option<&PinnedPage> {
@@ -200,7 +208,7 @@ impl ManifestPins {
         image: CellImagePin,
         left: Self,
         right: Self,
-        page: super::page_store::ManifestPagePin,
+        stored: OnceLock<ManifestPagePin>,
     ) -> Self {
         let bytes = std::mem::size_of::<PinnedPage>()
             + 2 * std::mem::size_of::<usize>()
@@ -218,7 +226,7 @@ impl ManifestPins {
             .max(left.largest_image())
             .max(right.largest_image());
         Self(Some(Arc::new(PinnedPage {
-            _page: page,
+            stored,
             reference,
             key,
             leaf,
@@ -260,8 +268,119 @@ impl ManifestPins {
             pin,
             left,
             right,
-            store.pin(reference.digest)?,
+            store.pin(reference.digest)?.into(),
         ))
+    }
+
+    /// Replace one cell's leaf in memory, copying only its path. A mutation
+    /// never changes which cells exist, so this is the exact root that the
+    /// tree's own compare-and-replace would store. The caller has checked the
+    /// new leaf against the one it replaces.
+    pub(super) fn replaced(
+        &self,
+        route: &GroupRoute,
+        key: &CellKey,
+        leaf: CellManifestLeaf,
+        image: CellImagePin,
+    ) -> Result<Self, ManifestError> {
+        let page = self.0.as_deref().ok_or(ManifestError::Conflict)?;
+        let (leaf, image, left, right) = match key.cmp(&page.key) {
+            Ordering::Less => (
+                page.leaf.clone(),
+                page.image.settled(),
+                page.left.replaced(route, key, leaf, image)?,
+                page.right.clone(),
+            ),
+            Ordering::Greater => (
+                page.leaf.clone(),
+                page.image.settled(),
+                page.left.clone(),
+                page.right.replaced(route, key, leaf, image)?,
+            ),
+            Ordering::Equal => (leaf, image, page.left.clone(), page.right.clone()),
+        };
+        // The store decodes with the limits its tree was opened with. These
+        // only bound the shape, which a replacement does not change.
+        let limits = ManifestLimits::default();
+        let wire = Page {
+            leaf,
+            left: left.root().0,
+            right: right.root().0,
+        };
+        let reference = wire.reference(&page_wire::encode(&wire, route, limits)?, limits)?;
+        Ok(Self::node(
+            reference,
+            page.key.clone(),
+            wire.leaf,
+            image,
+            left,
+            right,
+            OnceLock::new(),
+        ))
+    }
+
+    /// Whether every page of this root is in its page store, with every image
+    /// it selects sealed.
+    pub(super) fn is_stored(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_none_or(|page| page.stored.get().is_some())
+    }
+
+    /// The images that `store` still needs sealed, one for each changed cell.
+    pub(super) fn unsealed(&self, images: &mut Vec<Arc<PendingImage>>) {
+        let Some(page) = self.0.as_deref().filter(|p| p.stored.get().is_none()) else {
+            return;
+        };
+        page.left.unsealed(images);
+        if let CellImagePin::Pending(image) = page.image.settled() {
+            images.push(image);
+        }
+        page.right.unsealed(images);
+    }
+
+    /// Write every page that exists only in memory, children first. Later roots
+    /// share these pages and find them stored. Follow the store's barrier rules
+    /// exactly as for a tree update before selecting this root.
+    pub(super) fn store(
+        &self,
+        route: &GroupRoute,
+        store: &mut ManifestPageStore,
+    ) -> Result<(), ManifestError> {
+        let mut pages = Vec::new();
+        self.unstored(&mut pages)?;
+        for batch in pages.chunks(MAX_BATCH_PAGES) {
+            store.with_directory_batch(|store| {
+                for page in batch {
+                    let wire = Page {
+                        leaf: page.leaf.clone(),
+                        left: page.left.root().0,
+                        right: page.right.root().0,
+                    };
+                    let bytes = page_wire::encode(&wire, route, ManifestLimits::default())?;
+                    store.put(page.reference.digest, &bytes)?;
+                }
+                Ok(())
+            })?;
+            for page in batch {
+                // A concurrent clone may have stored the same content already.
+                let _ = page.stored.set(store.pin(page.reference.digest)?);
+            }
+        }
+        Ok(())
+    }
+
+    fn unstored<'a>(&'a self, pages: &mut Vec<&'a PinnedPage>) -> Result<(), ManifestError> {
+        let Some(page) = self.0.as_deref().filter(|p| p.stored.get().is_none()) else {
+            return Ok(());
+        };
+        page.left.unstored(pages)?;
+        page.right.unstored(pages)?;
+        if matches!(page.image.settled(), CellImagePin::Pending(_)) {
+            return Err(ManifestError::Invalid("unsealed image in a stored root"));
+        }
+        pages.push(page);
+        Ok(())
     }
 
     /// Only accepts the root produced by the tree's compare-and-replace method.
@@ -296,7 +415,7 @@ impl ManifestPins {
             let old = previous
                 .filter(|old| old.leaf == page.leaf)
                 .ok_or(ManifestError::Invalid("unexpected changed leaf"))?;
-            old.image.clone()
+            old.image.settled()
         };
         let left = self.updated(tree, store, ManifestRoot(page.left), changed, image)?;
         let right = self.updated(tree, store, ManifestRoot(page.right), changed, image)?;
@@ -307,7 +426,7 @@ impl ManifestPins {
             pin,
             left,
             right,
-            store.pin(reference.digest)?,
+            store.pin(reference.digest)?.into(),
         ))
     }
 }

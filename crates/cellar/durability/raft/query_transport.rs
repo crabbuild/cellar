@@ -9,6 +9,9 @@ use crate::raft::query_wire as wire;
 use cellar_logic::consensus::NodeIdentity;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 
+/// The most unused sockets one peer keeps, however few peers there are.
+const MAX_IDLE_SOCKETS: usize = 32;
+
 pub(super) enum SendQuery {
     Shared(Box<super::cell_queries::SendCellQuery>),
     Write(Box<super::cell_commands::SendCellWrite>),
@@ -16,7 +19,7 @@ pub(super) enum SendQuery {
 
 enum QueryEvent {
     Stop,
-    IdleClosed,
+    IdleClosed(usize),
     Request(SendQuery),
     Finished(Option<QueryConnection>),
     Socket(tokio::sync::OwnedSemaphorePermit),
@@ -515,7 +518,9 @@ impl State {
     ) {
         let mut stop = self.stop.subscribe();
         let mut peer_stop = pool.stop.subscribe();
-        let mut connection: Option<QueryConnection> = None;
+        // The last socket used is the next one assigned, so the rest go unused
+        // and expire when fewer requests run at once.
+        let mut idle: Vec<QueryConnection> = Vec::new();
         let mut active = FuturesUnordered::new();
         let mut pending = std::collections::VecDeque::new();
         loop {
@@ -526,7 +531,9 @@ impl State {
             // new socket must be able to reuse an exchange that just finished,
             // even when the physical socket ceiling is already full.
             while let Some(request) = pending.pop_front() {
-                let assigned = match connection.take() {
+                let now = self.domain.mono_ms().unwrap_or(u64::MAX);
+                let reused = std::iter::from_fn(|| idle.pop()).find(|c| c.reusable(now));
+                let assigned = match reused {
                     Some(connection) => connection,
                     None => match self.outgoing_query_slots.clone().try_acquire_owned() {
                         Ok(slot) => QueryConnection::reserved(slot),
@@ -564,16 +571,14 @@ impl State {
                 });
             }
             // The server bounds its idle header read. Observe peer closure
-            // while the lane is idle so the next request can connect afresh.
+            // while a socket is idle so the next request can connect afresh.
             // No response bytes are valid before the next request is sent.
-            let idle_read = async {
-                if let Some(socket) = connection.as_mut().and_then(|c| c.socket.as_mut()) {
-                    let mut unexpected = [0];
-                    let _ = socket.stream.read(&mut unexpected).await;
-                } else {
-                    std::future::pending::<()>().await;
+            let idle_read = std::future::poll_fn(|context| {
+                match idle.iter_mut().position(|c| c.poll_ended(context)) {
+                    Some(ended) => Poll::Ready(ended),
+                    None => Poll::Pending,
                 }
-            };
+            });
             let work = async {
                 crate::asyncrt::select! {
                     finished = active.next(), if !active.is_empty() => {
@@ -593,23 +598,43 @@ impl State {
                 "retire a closed idle connection before sending a queued request";
                 _ = stop.changed() => QueryEvent::Stop,
                 _ = peer_stop.changed() => QueryEvent::Stop,
-                _ = idle_read => QueryEvent::IdleClosed,
+                ended = idle_read => QueryEvent::IdleClosed(ended),
                 event = work => event,
             };
             match next {
                 QueryEvent::Stop => return,
-                QueryEvent::IdleClosed => connection = None,
+                QueryEvent::IdleClosed(ended) => drop(idle.remove(ended)),
                 QueryEvent::Finished(completed) => {
-                    // Retain the existing one idle socket per peer. Additional
-                    // completed sockets close before refunding physical slots.
-                    if connection.is_none() {
-                        connection = completed;
+                    // Sockets beyond this peer's share close before their
+                    // physical slots return to the other peers.
+                    if let Some(mut completed) = completed {
+                        if idle.len() < self.idle_query_sockets() {
+                            completed.reuse_until = self.domain.mono_ms().map_or(0, |now| {
+                                now.saturating_add(self.options.io_timeout_ms / 2)
+                            });
+                            idle.push(completed);
+                        }
                     }
                 }
                 QueryEvent::Request(request) => pending.push_back(request),
-                QueryEvent::Socket(slot) => connection = Some(QueryConnection::reserved(slot)),
+                QueryEvent::Socket(slot) => idle.push(QueryConnection::reserved(slot)),
             }
         }
+    }
+
+    /// How many unused sockets to keep per peer. A new socket costs a full TLS
+    /// handshake, more than most requests. All peers together leave half of
+    /// both nodes' ceilings to sockets in use, and each peer may keep one.
+    fn idle_query_sockets(&self) -> usize {
+        let peers = self
+            .registry
+            .lock()
+            .map_or(usize::MAX, |registry| registry.pools.len().max(1));
+        let sockets = self
+            .options
+            .max_peers
+            .min(self.options.max_connections_per_lane);
+        (sockets / 2 / peers).clamp(1, MAX_IDLE_SOCKETS)
     }
 
     pub(super) async fn exchange_query(
@@ -700,6 +725,8 @@ impl State {
 pub(super) struct QueryConnection {
     // Drop the physical socket and its observer before refunding its slot.
     socket: Option<Box<QuerySocket>>,
+    /// Ahead of the peer's own idle bound, so no request meets its close.
+    reuse_until: u64,
     _slot: tokio::sync::OwnedSemaphorePermit,
 }
 
@@ -713,8 +740,24 @@ impl QueryConnection {
     fn reserved(slot: tokio::sync::OwnedSemaphorePermit) -> Self {
         Self {
             socket: None,
+            reuse_until: u64::MAX,
             _slot: slot,
         }
+    }
+
+    fn reusable(&self, now: u64) -> bool {
+        now < self.reuse_until
+    }
+
+    /// Any input or end of input while idle retires the socket.
+    fn poll_ended(&mut self, context: &mut Context<'_>) -> bool {
+        self.socket.as_mut().is_some_and(|socket| {
+            let mut unexpected = [0];
+            let mut buffer = tokio::io::ReadBuf::new(&mut unexpected);
+            Pin::new(&mut socket.stream)
+                .poll_read(context, &mut buffer)
+                .is_ready()
+        })
     }
 }
 

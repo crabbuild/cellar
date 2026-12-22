@@ -145,7 +145,6 @@ mod segment_reclamation;
 mod services;
 mod sql_ingress;
 pub(crate) use sql_ingress::retry_command;
-mod sql_ingress_hints;
 mod sql_ingress_lanes;
 mod startup;
 mod stop;
@@ -288,8 +287,11 @@ impl RaftCells {
             resources,
             close_limits: options.close_report,
             services: services::Services::new(
-                options.max_control_bytes,
-                options.max_control_requests,
+                crate::raft::budget::Budget::new(
+                    options.max_control_bytes,
+                    options.max_control_requests,
+                ),
+                crate::raft::budget::Budget::new(options.max_pending_bytes, options.max_requests),
             ),
             managed: options
                 .managed
@@ -459,6 +461,12 @@ impl RaftCellsOperator<'_> {
     #[doc(hidden)]
     pub fn hold_control_metadata(&self, bytes: usize) -> Option<impl Send + Sync + 'static> {
         self.cells.control_budget().acquire(bytes)
+    }
+
+    /// Verification only: hold application ingress credit the same way.
+    #[doc(hidden)]
+    pub fn hold_ingress(&self, bytes: usize) -> Option<impl Send + Sync + 'static> {
+        self.cells.ingress_budget().acquire(bytes)
     }
 
     pub fn performance(&self) -> super::performance::RaftPerformanceSnapshot {

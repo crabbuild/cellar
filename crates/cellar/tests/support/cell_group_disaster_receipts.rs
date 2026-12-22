@@ -464,6 +464,7 @@ async fn pin_bytes(cluster: &Cluster, pin: CellImagePin) -> Result<Vec<u8>> {
         .blocking(move || -> Result<_> {
             Ok(match pin {
                 CellImagePin::Empty => vec![],
+                CellImagePin::Pending(_) => anyhow::bail!("image is not written yet"),
                 CellImagePin::Materialized(pin) => images::read(&pin)?,
                 CellImagePin::Extents(pin) => {
                     let mut bytes = Vec::new();

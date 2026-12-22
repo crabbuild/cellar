@@ -38,50 +38,90 @@ fn response_requires_channel_request_and_route() {
     let exporter = [7; 32];
     let (request, body) = request();
     let head = request_head(&auth, &exporter, &request, body.len(), &options).unwrap();
-    let response = response_head(
-        &auth,
-        &exporter,
-        &request,
-        &head.tag,
-        Disposition::Accepted,
-        &options,
-    )
-    .unwrap();
+    let response =
+        response_head(&auth, &exporter, &head.tag, Disposition::Accepted, &options).unwrap();
     assert_eq!(
-        response
-            .response(&auth, &exporter, &request, &head.tag)
-            .unwrap(),
+        response.response(&auth, &exporter, &head.tag).unwrap(),
         Disposition::Accepted
     );
     assert_eq!(
-        response.response(&auth, &[6; 32], &request, &head.tag),
+        response.response(&auth, &[6; 32], &head.tag),
         Err(TransportError::Authentication)
     );
     assert_eq!(
-        response.response(&auth, &exporter, &request, &[0; 32]),
+        response.response(&auth, &exporter, &[0; 32]),
         Err(TransportError::Authentication)
     );
     assert_eq!(
         response.response(
             &PeerAuth::new([9; 32], "node-1").unwrap(),
             &exporter,
-            &request,
             &head.tag
         ),
         Err(TransportError::Authentication)
     );
-    let mut wrong = request.clone();
-    wrong.route.target.process = [33; 16];
-    assert_eq!(
-        response.response(&auth, &exporter, &wrong, &head.tag),
-        Err(TransportError::Authentication)
-    );
+    // The request's tag stands for its route, lane, sequence and body.
+    let mut other_target = request.clone();
+    other_target.route.target.process = [33; 16];
+    let mut other_sequence = request.clone();
+    other_sequence.set_sequence(2);
+    let other_body = RequestHeader::new(request.route.clone(), 1, Lane::Control, b"other");
+    for other in [other_target, other_sequence, other_body] {
+        let other = request_head(&auth, &exporter, &other, body.len(), &options).unwrap();
+        assert_eq!(
+            response.response(&auth, &exporter, &other.tag),
+            Err(TransportError::Authentication)
+        );
+    }
     let mut tampered = response;
     tampered.header[0] ^= 1;
     assert_eq!(
-        tampered.response(&auth, &exporter, &request, &head.tag),
+        tampered.response(&auth, &exporter, &head.tag),
         Err(TransportError::Authentication)
     );
+}
+
+#[test]
+fn every_disposition_survives_its_response() {
+    let auth = PeerAuth::new([8; 32], "node-1").unwrap();
+    let options = TransportOptions::default();
+    for disposition in [
+        Disposition::Accepted,
+        Disposition::UnknownGroup,
+        Disposition::StalePeer,
+        Disposition::Overloaded,
+        Disposition::Refused,
+    ] {
+        let response = response_head(&auth, &[7; 32], &[1; 32], disposition, &options).unwrap();
+        assert_eq!(
+            response.response(&auth, &[7; 32], &[1; 32]),
+            Ok(disposition)
+        );
+    }
+    for unknown in [&[][..], &[5], &[0, 0]] {
+        assert_eq!(
+            Disposition::from_header(unknown),
+            Err(TransportError::Protocol)
+        );
+    }
+}
+
+#[test]
+fn only_a_whole_frame_can_be_read_without_waiting() {
+    let auth = PeerAuth::new([8; 32], "node-1").unwrap();
+    let options = TransportOptions::default();
+    let (request, body) = request();
+    let head = request_head(&auth, &[7; 32], &request, body.len(), &options).unwrap();
+    let mut bytes = [&head.prefix[..], &head.header, &head.tag, &body].concat();
+    for end in 0..bytes.len() {
+        assert!(!is_whole(&bytes[..end], &options, Lane::Control));
+    }
+    assert!(is_whole(&bytes, &options, Lane::Control));
+    bytes.push(0);
+    assert!(is_whole(&bytes, &options, Lane::Control));
+    // A prefix the reader refuses is never worth waiting for.
+    bytes[0] ^= 1;
+    assert!(!is_whole(&bytes, &options, Lane::Control));
 }
 
 #[test]
@@ -187,11 +227,9 @@ fn lane_is_derived_from_actual_message() {
 fn strict_header_identity_sequence_and_protocol() {
     let (mut header, _) = request();
     assert!(header.validate().is_ok());
-    header.sequence = "01".into();
-    assert_eq!(header.validate(), Err(TransportError::Protocol));
-    header.sequence = "0".into();
+    header.sequence = 0;
     assert_eq!(header.validate(), Err(TransportError::Replay));
-    header.sequence = u64::MAX.to_string();
+    header.sequence = u64::MAX;
     assert!(header.validate().is_ok());
     header.route.target.process = [0; 16];
     assert_eq!(header.validate(), Err(TransportError::Identity));
@@ -199,9 +237,27 @@ fn strict_header_identity_sequence_and_protocol() {
     header.protocol[0] ^= 1;
     assert_eq!(header.validate(), Err(TransportError::Protocol));
     let (header, _) = request();
-    let mut bytes = serde_json::to_string(&header).unwrap();
-    bytes.insert_str(1, "\"sequence\":\"2\",");
-    assert!(serde_json::from_str::<RequestHeader>(&bytes).is_err());
+    let bytes = header.encode().unwrap();
+    assert_eq!(RequestHeader::decode(&bytes), Ok(header));
+    for end in 0..bytes.len() {
+        assert_eq!(
+            RequestHeader::decode(&bytes[..end]),
+            Err(TransportError::Protocol)
+        );
+    }
+    let mut longer = bytes.clone();
+    longer.push(0);
+    assert_eq!(
+        RequestHeader::decode(&longer),
+        Err(TransportError::Protocol)
+    );
+    // Protocol digest and sequence precede the lane; the target label is last.
+    let mut lane = bytes.clone();
+    lane[40] = 2;
+    assert_eq!(RequestHeader::decode(&lane), Err(TransportError::Protocol));
+    let mut label = bytes;
+    *label.last_mut().unwrap() = 0xff;
+    assert_eq!(RequestHeader::decode(&label), Err(TransportError::Protocol));
 }
 
 #[test]
@@ -216,23 +272,17 @@ fn physical_history_is_typed_authenticated_and_refuses_old_wire() {
     let head = request_head(&auth, &exporter, &request, body.len(), &options).unwrap();
     let decoded = head.request(&auth, &exporter).unwrap();
     assert!(decoded.verify_body(&body, &options).is_ok());
-    let response = response_head(
-        &auth,
-        &exporter,
-        &request,
-        &head.tag,
-        Disposition::Accepted,
-        &options,
-    )
-    .unwrap();
+    let response =
+        response_head(&auth, &exporter, &head.tag, Disposition::Accepted, &options).unwrap();
     let mut changed = request.clone();
     let mut target = replica(2);
     target.scope.incarnation = IncarnationId::new([77; 16]).unwrap();
     let mut source = replica(1);
     source.scope = target.scope;
     changed.route = Route::new_group(&source, "node-1", &target, "node-2", [5; 32]).unwrap();
+    let changed = request_head(&auth, &exporter, &changed, body.len(), &options).unwrap();
     assert_eq!(
-        response.response(&auth, &exporter, &changed, &head.tag),
+        response.response(&auth, &exporter, &changed.tag),
         Err(TransportError::Authentication)
     );
     let mut invalid = route.clone();

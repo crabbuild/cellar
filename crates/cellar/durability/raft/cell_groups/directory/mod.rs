@@ -69,6 +69,7 @@ pub use transition_retirement::{CellGroupSourceRetirementAck, CellGroupSourceRet
 mod tree;
 mod wire;
 
+pub(crate) use birth::CheckedBirth;
 pub use birth::{CellGroupBirth, CellGroupBirthRequest, CellGroupBirthSpec};
 pub use bootstrap::CellGroupBootstrapPermit;
 pub use routing::{

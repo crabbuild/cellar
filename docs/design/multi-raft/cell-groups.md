@@ -51,8 +51,9 @@ once and replicates the database that it creates.
 - **The pages, the result and the receipt are one log entry.** They commit together.
 - **Cells do not wait for each other's code.** Each cell has one write in progress, and
   the group's writes share disk syncs.
-- **The leader can reply before it syncs the root in step 7.** A majority already holds
-  the entry, and a restarted node replays it.
+- **The leader can reply before the new root in step 7 is on its disk.** A majority
+  already holds the entry. A node stores the files of many writes at once, and after a
+  restart it replays the entries behind them.
 
 ## Read
 

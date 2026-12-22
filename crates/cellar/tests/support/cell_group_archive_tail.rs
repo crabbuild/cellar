@@ -80,6 +80,7 @@ pub(super) async fn check_images(
             .blocking(move || -> Result<Vec<u8>> {
                 Ok(match pin {
                     CellImagePin::Empty => Vec::new(),
+                    CellImagePin::Pending(_) => anyhow::bail!("image is not written yet"),
                     CellImagePin::Materialized(pin) => images::read(&pin)?,
                     CellImagePin::Extents(pin) => {
                         let mut bytes = Vec::new();
@@ -528,6 +529,7 @@ pub(super) async fn warm_replay(rooted: bool) -> Result<()> {
                 .join(format!("e-{:08x}-{}", id.length(), hex::encode(id.bytes())))
         }
         CellImagePin::Empty => anyhow::bail!("expected populated result"),
+        CellImagePin::Pending(_) => anyhow::bail!("image is not written yet"),
     };
     let bytes = std::fs::read(&physical)?;
     let mut corrupt = bytes.clone();

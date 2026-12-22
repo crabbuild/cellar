@@ -31,18 +31,31 @@ fn identical_business_requests_have_distinct_conflict_fingerprints() -> Result<(
 
 #[test]
 fn absence_and_matching_receipts_never_authorize_new_mutations() -> Result<()> {
-    let mut bytes = 8u64.to_be_bytes().to_vec();
-    bytes.push(0);
-    let missing = Observation::decode(&bytes)?;
-    assert!(!missing.consumed_other(7, [1; 32]));
-    bytes[8] = 1;
+    let missing = Observation::decode(&[0])?;
+    assert!(!missing.consumed_other([1; 32]));
+    let mut bytes = vec![1];
     bytes.extend([1; 32]);
     let present = Observation::decode(&bytes)?;
-    assert!(!present.consumed_other(7, [1; 32]));
-    assert!(present.consumed_other(7, [2; 32]));
-    assert!(!present.consumed_other(8, [2; 32]));
+    assert!(!present.consumed_other([1; 32]));
+    assert!(present.consumed_other([2; 32]));
     bytes.push(0);
-    assert!(Observation::decode(&bytes).is_err());
+    for invalid in [&bytes[..], &bytes[..32], &[0, 0], &[2], &[]] {
+        assert!(Observation::decode(invalid).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn minted_sequences_follow_the_clock_and_stay_in_signed_range() -> Result<()> {
+    const NOW: u64 = 1_800_000_000_000;
+    let tie = (1 << TIE_BITS) - 1;
+    assert!(sequence(NOW, tie)? < sequence(NOW + 1, 0)?);
+    assert_ne!(sequence(NOW, 0)?, sequence(NOW, 1)?);
+    let last_clock = (1 << (63 - TIE_BITS)) - 1;
+    assert_eq!(sequence(last_clock, tie)?, i64::MAX as u64);
+    for (clock, tie) in [(0, 1), (last_clock + 1, 0), (NOW, tie + 1)] {
+        assert!(sequence(clock, tie).is_err());
+    }
     Ok(())
 }
 

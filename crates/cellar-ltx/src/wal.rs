@@ -514,6 +514,16 @@ impl<'a> WalReader<'a> {
         self.consume_frame(hdr, page, verify_checksum)
     }
 
+    /// The running checksum through the last consumed frame.
+    pub(crate) fn checksum(&self) -> (u32, u32) {
+        (self.chksum1, self.chksum2)
+    }
+
+    /// Continue behind frames that an earlier reader of this header verified.
+    pub(crate) fn resume(&mut self, checksum: (u32, u32)) {
+        (self.chksum1, self.chksum2) = checksum;
+    }
+
     /// Consume one externally buffered frame using this reader's cumulative
     /// header/checksum state. The database image inspector uses bounded file
     /// reads without constructing a whole WAL byte buffer.

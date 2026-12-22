@@ -385,7 +385,7 @@ impl CellEnrollmentInvocation {
         tracing::trace!(target: "cellar::raft::enrollment_timing", phase = "controller_entry",
             creation = ?self.creation, at_ms = self.dispatcher.domain.mono_ms().ok(),
             deadline_ms = self.session.deadline_ms());
-        let mut attempt = self.begin_owned().await.map_err(|e| self.error(e))?;
+        let mut attempt = self.begin_owned(runtime).await.map_err(|e| self.error(e))?;
         tracing::trace!(target: "cellar::raft::enrollment_timing", phase = "route_observed",
             creation = ?self.creation, group = ?attempt.route().history,
             at_ms = self.dispatcher.domain.mono_ms().ok());
@@ -455,22 +455,18 @@ impl CellEnrollmentInvocation {
             .map_err(|e| self.error(e))
     }
 
-    async fn begin_owned(&mut self) -> Result<CellRouteAttempt, CellDispatchError> {
-        let attempt = if self.remote_route.is_some() {
-            self.session.begin_current().await
-        } else {
-            self.session.begin().await
-        }
-        .map_err(CellDispatchError::routing)?;
-        if self
-            .remote_route
-            .as_ref()
-            .is_some_and(|expected| !expected.matches(attempt.route()))
-        {
-            return Err(CellDispatchError::Invalid(
-                "remote enrollment destination route",
-            ));
-        }
+    async fn begin_owned(
+        &mut self,
+        runtime: &CellGroupRuntime,
+    ) -> Result<CellRouteAttempt, CellDispatchError> {
+        let attempt = match &self.remote_route {
+            Some(expected) => expected.begin(runtime, &mut self.session)?,
+            None => self
+                .session
+                .begin()
+                .await
+                .map_err(CellDispatchError::routing)?,
+        };
         self.session
             .validate_attempt(&attempt)
             .map_err(CellDispatchError::routing)?;

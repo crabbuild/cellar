@@ -15,6 +15,11 @@ use std::sync::{
 // Includes the cached entry's fixed metadata and an outstanding lease/map node.
 const ENTRY_OVERHEAD: usize = 512;
 
+/// What a command reserves before it runs. Its largest legal entry would take a
+/// quarter of a default group bank, so a few commands at once, or a partly full
+/// log, would refuse writes that fit. Capture settles the exact size.
+const EXECUTION_BYTES: usize = 128 * 1024;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CellGroupLogCapacity {
     pub bytes: usize,
@@ -51,6 +56,17 @@ impl CellGroupLogCapacity {
     fn fits(self, limit: Self) -> bool {
         self.bytes <= limit.bytes && self.entries <= limit.entries
     }
+
+    fn reaches(self, mark: Self) -> bool {
+        self.bytes >= mark.bytes || self.entries >= mark.entries
+    }
+
+    fn divided(self, parts: usize) -> Self {
+        Self {
+            bytes: self.bytes.div_ceil(parts),
+            entries: self.entries.div_ceil(parts),
+        }
+    }
 }
 
 /// Hard node/group entry admission, including separately reserved capacity for
@@ -69,11 +85,11 @@ impl Default for CellGroupLogRetentionLimits {
         Self {
             node: CellGroupLogCapacity {
                 bytes: 192 * 1024 * 1024,
-                entries: 32_768,
+                entries: 131_072,
             },
             group: CellGroupLogCapacity {
                 bytes: 64 * 1024 * 1024,
-                entries: 8192,
+                entries: 32_768,
             },
             progress_node: CellGroupLogCapacity {
                 bytes: 2 * 1024 * 1024,
@@ -120,14 +136,14 @@ pub struct CellGroupLogRetentionUsage {
     pub reserved_entries: usize,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-struct Charge {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Charge {
     data: CellGroupLogCapacity,
     progress: CellGroupLogCapacity,
 }
 
 impl Charge {
-    fn entry(entry: &Entry) -> Result<Self, LogError> {
+    pub(crate) fn entry(entry: &Entry) -> Result<Self, LogError> {
         let capacity = CellGroupLogCapacity {
             bytes: (entry.compute_size() as usize)
                 .checked_add(ENTRY_OVERHEAD)
@@ -151,14 +167,14 @@ impl Charge {
         }
     }
 
-    fn add(self, other: Self) -> Result<Self, LogError> {
+    pub(crate) fn add(self, other: Self) -> Result<Self, LogError> {
         Ok(Self {
             data: self.data.add(other.data)?,
             progress: self.progress.add(other.progress)?,
         })
     }
 
-    fn sub(self, other: Self) -> Result<Self, LogError> {
+    pub(crate) fn sub(self, other: Self) -> Result<Self, LogError> {
         Ok(Self {
             data: self.data.sub(other.data)?,
             progress: self.progress.sub(other.progress)?,
@@ -200,12 +216,6 @@ fn binding(entry: &Entry) -> Result<[u8; 32], LogError> {
             .map_err(|e| LogError::Invalid(e.to_string()))?,
     )
     .into())
-}
-
-fn retained<'a>(mut entries: impl Iterator<Item = &'a Entry>) -> Result<Charge, LogError> {
-    entries.try_fold(Charge::default(), |sum, entry| {
-        sum.add(Charge::entry(entry)?)
-    })
 }
 
 #[derive(Default)]
@@ -269,12 +279,11 @@ impl NodeLogRetention {
 
     /// Reconstruct debt from actual selected entries, including when reopening
     /// under a smaller ceiling. New reservations refuse until the debt fits.
-    pub(crate) fn register<'a>(
+    pub(crate) fn register(
         self: &Arc<Self>,
         key: u64,
-        entries: impl Iterator<Item = &'a Entry>,
+        durable: Charge,
     ) -> Result<Arc<GroupLogRetention>, LogError> {
-        let durable = retained(entries)?;
         let mut state = self.lock()?;
         if state.groups.contains_key(&key) {
             return Err(LogError::WrongIdentity);
@@ -412,7 +421,28 @@ impl GroupLogRetention {
             .checked_add(envelope.max_payload_bytes)
             .and_then(|n| n.checked_add(1024))
             .ok_or(LogError::Overloaded)?;
-        self.reserve(bytes, false)
+        self.reserve(bytes.min(EXECUTION_BYTES), false)
+    }
+
+    /// Whether this group should release log early: it retains one of `parts`
+    /// equal parts of its own bank, or the node's bank is that full and this
+    /// group holds at least an average share. Some group always holds that.
+    pub(crate) fn filled(&self, parts: usize) -> Result<bool, LogError> {
+        let parts = parts.max(1);
+        let state = self.node.lock()?;
+        let group = state
+            .groups
+            .get(&self.key)
+            .ok_or(LogError::WrongIdentity)?
+            .durable
+            .total()?;
+        let node = state.durable.total()?;
+        let limits = self.node.limits;
+        let pressed = limits.node.divided(parts);
+        let share = node.divided(state.groups.len());
+        Ok(group.reaches(limits.group.divided(parts))
+            || (node.bytes >= pressed.bytes && group.bytes >= share.bytes)
+            || (node.entries >= pressed.entries && group.entries >= share.entries))
     }
 
     pub(crate) fn reserve_entry(
@@ -424,14 +454,14 @@ impl GroupLogRetention {
         Ok(lease)
     }
 
-    /// Call only after the exact cache/root state is durably selected. Every new
-    /// entry must have an entered lease; accounting can only stay equal or fall.
-    pub(crate) fn publish<'a>(
+    /// Call only after the exact cache/root state is durably selected, with the
+    /// charge of all its entries. Every new entry must have an entered lease;
+    /// accounting can only stay equal or fall.
+    pub(crate) fn publish(
         self: &Arc<Self>,
-        entries: impl Iterator<Item = &'a Entry>,
+        next: Charge,
         leases: &[Arc<LogReservation>],
     ) -> Result<(), LogError> {
-        let next = retained(entries)?;
         let mut state = self.node.lock()?;
         let old = state
             .groups
@@ -481,8 +511,10 @@ impl GroupLogRetention {
 }
 
 impl LogReservation {
-    /// Shrink the pre-callback envelope to the actual encoded proposal, retaining
+    /// Settle the pre-callback reservation on the actual encoded proposal, with
     /// enough space for its later Raft term/index and fixed entry bookkeeping.
+    /// A larger proposal takes the rest from the same banks, or is refused
+    /// before anything is proposed.
     pub(crate) fn encoded(&self, bytes: usize) -> Result<(), LogError> {
         let charge = Charge::new(
             CellGroupLogCapacity {
@@ -495,25 +527,31 @@ impl LogReservation {
         );
         let mut state = self.group.node.lock()?;
         let hold = state.holds.get(&self.id).ok_or(LogError::WrongIdentity)?;
-        if hold.binding.is_some()
-            || !charge.data.fits(hold.charge.data)
-            || !charge.progress.fits(hold.charge.progress)
-        {
+        if hold.binding.is_some() || hold.charge.progress != Default::default() {
             return Err(LogError::WrongIdentity);
         }
-        let released = hold.charge.sub(charge)?;
-        let next_group = state
+        let reserved = hold.charge;
+        let group = state
             .groups
             .get(&self.group.key)
-            .ok_or(LogError::WrongIdentity)?
-            .usage
-            .sub(released)?;
+            .ok_or(LogError::WrongIdentity)?;
+        let next_group = group.usage.sub(reserved)?.add(charge)?;
+        let next_node = state.usage.sub(reserved)?.add(charge)?;
+        let limits = self.group.node.limits;
+        if !charge.data.fits(reserved.data)
+            && (!next_group.fits(limits.group, limits.progress_group)?
+                || !next_node.fits(limits.node, limits.progress_node)?)
+        {
+            drop(state);
+            tracing::debug!(target: "cellar::raft::admission", bytes, ?next_group, ?next_node, ?limits, "retained log growth refused");
+            return Err(LogError::Overloaded);
+        }
         state
             .groups
             .get_mut(&self.group.key)
             .ok_or(LogError::WrongIdentity)?
             .usage = next_group;
-        state.usage = state.usage.sub(released)?;
+        state.usage = next_node;
         state
             .holds
             .get_mut(&self.id)
@@ -605,3 +643,7 @@ impl Drop for LogReservation {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "log_retention_tests.rs"]
+mod tests;

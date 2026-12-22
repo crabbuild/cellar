@@ -106,7 +106,7 @@ pub(super) async fn execute(
         transport,
         shared,
     };
-    invocation.begin().await?;
+    invocation.begin_at(runtime).await?;
     invocation.validate_minimum().await?;
     let (members, attempt_timeout, leader_fallback) = match invocation.routing() {
         CellQueryRouting::Local => return destination.local(invocation, options, permit).await,

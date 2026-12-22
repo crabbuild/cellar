@@ -10,6 +10,9 @@ pub(crate) struct CellPrivatePreparation {
     options: Options,
     base: crate::raft::cell_groups::CellImagePin,
     update: crate::raft::working::CapturedUpdate,
+    /// Capture already proved these files, and every replica of this group
+    /// writes the image from the committed entry when a stored root needs it.
+    settled: bool,
     preview_id: ImageId,
     history: [u8; 32],
     attempt: CommandAttempt,
@@ -81,15 +84,27 @@ impl CellPrivatePreparation {
         self
     }
 
+    /// Whether preparation needs no image, and so performs no I/O.
+    pub(crate) fn is_settled(&self) -> bool {
+        self.settled
+    }
+
     /// No SQLite connection, mutable transaction or reusable Raft authority
     /// crosses this boundary. The SQL owner retains the cell lease and captured bytes.
     pub(crate) fn prepare(self: Arc<Self>) -> Result<CellPrivatePrepared, ExecutionError> {
+        if self.settled {
+            return Ok(CellPrivatePrepared {
+                input: Some(self),
+                preview: None,
+            });
+        }
+        let base = self.base.sealed()?;
         let preview = self
             .options
             .images
             .preview_cell(
                 &self.options,
-                &self.base,
+                &base,
                 self.preview_id,
                 &self.update,
                 self.history,
@@ -176,6 +191,16 @@ impl CellPrivateExecutor {
         {
             return Err(ExecutionError::Invalid("captured cell base"));
         }
+        // Replicas adopt this summary without opening the image. Read it from
+        // the exact captured cut, after its nested databases verify.
+        let captured = working
+            .captured_connection(update.result.into())
+            .ok_or(ExecutionError::RebuildRequired)?;
+        crate::storage::raft_facets::verify(captured).map_err(private_failure)?;
+        let effects = crate::raft::cell_groups::effect_summary(
+            captured,
+            self.options.limits.max_effect_rows,
+        )?;
         let route = self.authority.route();
         let bytes = CellGroupEntry {
             binding: GroupEntryBinding {
@@ -190,6 +215,7 @@ impl CellPrivateExecutor {
                 sequence,
                 base: update.base,
                 result: update.result,
+                effects,
                 files: update
                     .files
                     .iter()
@@ -231,6 +257,9 @@ impl CellPrivateExecutor {
                 sequence,
                 image: update.result.into(),
             },
+            settled: update.proven
+                && self.authority.defers_images()
+                && self.options.images.admits(&self.options, &update),
             update,
             preview_id,
             attempt,
@@ -367,16 +396,18 @@ impl CellPrivatePrepared {
         authority.check().map_err(authority_failure)?;
         let input = Arc::try_unwrap(self.input.take().expect("owned private preparation"))
             .unwrap_or_else(|_| unreachable!("joined private preparation"));
-        let preview = self.preview.take().expect("owned private preview");
-        let image = super::super::CellPreparedImage::new(
-            input.engine.clone(),
-            input.group,
-            input.term,
-            &input.bytes,
-            &preview,
-            limits,
-        );
-        let command = CellPreparedCommand::new(
+        let preview = self.preview.take();
+        let image = preview.as_ref().map(|preview| {
+            super::super::CellPreparedImage::new(
+                input.engine.clone(),
+                input.group,
+                input.term,
+                &input.bytes,
+                preview,
+                limits,
+            )
+        });
+        let mut command = CellPreparedCommand::new(
             input.bytes,
             input.attempt.proposal,
             input.term,
@@ -384,8 +415,10 @@ impl CellPrivatePrepared {
             input.engine,
         )
         .with_log_reservation(input.log_reservation)
-        .with_prepared_image(&image)
         .after_checkpoints(input.rpc_prior_steps);
+        if let Some(image) = &image {
+            command = command.with_prepared_image(image);
+        }
         Ok(PendingCell {
             prepared: command,
             request: input.attempt.request,

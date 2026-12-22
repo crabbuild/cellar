@@ -345,7 +345,13 @@ pub(super) async fn incremental(rooted: bool) -> Result<()> {
                 order[0] = 1.into();
                 order[1] = 0.into();
             }
-            _ => *order.last_mut().unwrap() = (chunks.len() + 1).into(),
+            _ => {
+                let fragments = chunks
+                    .iter()
+                    .map(|chunk| chunk["parts"].as_array().map_or(0, Vec::len))
+                    .sum::<usize>();
+                *order.last_mut().unwrap() = (fragments + 1).into()
+            }
         }
         let bad = forged_index(store.as_ref(), &path, &forged).await?;
         assert!(matches!(

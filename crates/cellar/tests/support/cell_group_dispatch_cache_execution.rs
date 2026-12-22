@@ -3,7 +3,6 @@
 //! Known local execution still needs real quorum; hints cannot authorize RPC.
 use super::remote_queries::{dispatcher, gateways, invocation, keys};
 use super::*;
-use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use object_store::{path::Path, ObjectStore};
 
 pub(crate) async fn cached_dispatch_execution() -> Result<()> {
@@ -149,8 +148,9 @@ pub(crate) async fn cached_dispatch_execution() -> Result<()> {
                 &expected.to_le_bytes()
             );
         }
-        // The RPC destination deliberately keeps fresh catalog admission until
-        // transfer-seal authority is integrated. Sender hints cannot bypass it.
+        // A forwarded read names one destination, whose applied manifest admits
+        // it. Seals and activations reach that manifest through the group's own
+        // log, so an outage hides nothing the destination has to decide.
         let mut remote = invocation(
             &dispatch,
             &class,
@@ -160,17 +160,13 @@ pub(crate) async fn cached_dispatch_execution() -> Result<()> {
             b"",
         )
         .await?;
-        assert!(matches!(
+        assert_eq!(
             remote
                 .execute_remote(&fixture.transports[1], MemberId::new(1)?)
-                .await
-                .as_ref()
-                .err()
-                .and_then(dispatch_fault),
-            Some(DispatchFault::Transport(TransportError::Query(
-                CommandFailure::Unavailable
-            )))
-        ));
+                .await?
+                .result(),
+            &1_i64.to_le_bytes()
+        );
         drop(remote);
         assert_eq!(dispatch.route_cache_usage()?.entries, 1);
         assert_eq!(dispatch.usage(), (0, 0));

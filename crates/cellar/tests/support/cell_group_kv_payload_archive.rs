@@ -94,6 +94,7 @@ fn read_reference(
             services,
         )?,
         CellImagePin::Empty => anyhow::bail!("archived KV image is empty"),
+        CellImagePin::Pending(_) => anyhow::bail!("image is not written yet"),
     };
     let encoded: String = db.connection().query_row(
         "SELECT blob_id FROM __sys_kv WHERE name='large'",

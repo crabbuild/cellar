@@ -417,6 +417,7 @@ async fn audit_coverage(
             .blocking(move || -> Result<Vec<u8>> {
                 Ok(match pin {
                     CellImagePin::Empty => Vec::new(),
+                    CellImagePin::Pending(_) => anyhow::bail!("image is not written yet"),
                     CellImagePin::Materialized(pin) => pin
                         .open_reader()?
                         .read_exact_at(0, pin.state().length as usize)?,
@@ -932,20 +933,21 @@ pub(crate) async fn archive_checkpoint_frontier(
     assert_eq!(prefix.position().index, cut);
     let suffix = add(&fixture, &route, rooted, 5).await?;
     assert_eq!(group.first_index()?, last.get() + 1);
-    assert_eq!(pools[0].usage().sources, 0);
+    controller::wait_for(async || Ok(pools[0].usage().sources == 0)).await?;
+    // Coverage alone admits the prefix. Reserving the only active source first
+    // must prevent that without blocking subsequent application progress.
+    let occupied = fixture.runtimes[0]
+        .capture_checkpoint(route.history, &pools[0])
+        .await?;
     let next = remote.hold_publication_after(cut.get());
     gate.release.notify_one();
     published(&controllers[0], route.history, cut).await?;
     tokio::time::timeout(Duration::from_secs(10), next.entered.notified()).await?;
-    // Reserving the only active source must prevent admission of the
-    // covered prefix without blocking subsequent application progress.
-    let occupied = fixture.runtimes[0]
-        .capture_checkpoint(route.history, &pools[0])
-        .await?;
     add(&fixture, &route, rooted, 6).await?;
     assert_eq!(group.first_index()?, last.get() + 1);
     drop(occupied);
     let newest = add(&fixture, &route, rooted, 7).await?;
+    controller::wait_for(async || Ok(group.first_index()? == suffix.get())).await?;
     assert_eq!(group.checkpoint_manifest()?.as_ref(), Some(&prefix));
     assert_eq!(group.first_index()?, suffix.get());
     assert_eq!(group.last_index()?, newest.get());

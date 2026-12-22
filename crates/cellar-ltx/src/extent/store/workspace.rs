@@ -9,6 +9,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const WAL_STEP: u64 = 1024 * 1024;
 
 const HOUSEKEEPING_BYTES: u64 = 16 * 1024 * 1024;
+/// What an idle workspace keeps beside its owner's count: shared memory for a
+/// recycled WAL, the lock file and directory entries.
+const IDLE_BYTES: u64 = 1024 * 1024;
 const CLEANUP_BATCHES: usize = 32;
 
 enum CreationDurability {
@@ -118,6 +121,9 @@ struct Directory {
     path: PathBuf,
     bounds: WorkspaceBounds,
     charge: AtomicU64,
+    /// The charge to restore before an idle workspace's files may grow, or zero
+    /// while it is active. Changes only under the store's state lock.
+    resumes: AtomicU64,
     separate: bool,
     observe: Option<Box<dyn FnMut(WorkspaceCleanup) + Send + Sync>>,
 }
@@ -223,23 +229,66 @@ impl NodeWorkspace {
         if state.quarantined {
             return Err(StoreError::Quarantined);
         }
-        let current = self.0.charge.load(Ordering::Relaxed);
-        if required <= current {
+        if required <= self.0.charge.load(Ordering::Relaxed) {
             return Ok(());
         }
+        if self.0.resumes.load(Ordering::Relaxed) != 0 {
+            return Err(StoreError::Busy);
+        }
+        self.recharge(&mut state, required)
+    }
+
+    fn recharge(&self, state: &mut State, charge: u64) -> Result<(), StoreError> {
+        let current = self.0.charge.load(Ordering::Relaxed);
         let bytes = state
             .bytes
-            .checked_add(required - current)
-            .filter(|bytes| *bytes <= self.0.inner.limits.max_bytes)
+            .checked_sub(current)
+            .and_then(|bytes| bytes.checked_add(charge))
+            .filter(|bytes| charge <= current || *bytes <= self.0.inner.limits.max_bytes)
             .ok_or(StoreError::Limit)?;
         let entry = state
             .workspaces
             .get_mut(&self.0.id)
-            .filter(|charge| **charge == current)
+            .filter(|entry| **entry == current)
             .ok_or(StoreError::Integrity)?;
-        *entry = required;
+        *entry = charge;
         state.bytes = bytes;
-        self.0.charge.store(required, Ordering::Release);
+        self.0.charge.store(charge, Ordering::Release);
+        Ok(())
+    }
+
+    /// Refund the reservation that a quiescent owner's files do not use. `used`
+    /// counts the bytes of its main, WAL and capture files. No file may grow
+    /// until `resume` succeeds; the VFS refuses WAL growth before then.
+    pub fn idle(&self, used: u64) -> Result<(), StoreError> {
+        let mut state = self.0.inner.state()?;
+        let current = self.0.charge.load(Ordering::Relaxed);
+        if self.0.resumes.load(Ordering::Relaxed) != 0 {
+            return Err(StoreError::Busy);
+        }
+        let charge = used
+            .checked_add(IDLE_BYTES)
+            .ok_or(StoreError::Limit)?
+            .min(current);
+        self.recharge(&mut state, charge)?;
+        self.0.resumes.store(current, Ordering::Relaxed);
+        drop(state);
+        self.0.inner.workspace_released.send_replace(());
+        Ok(())
+    }
+
+    /// Reserve an idle workspace's whole charge again before its owner writes.
+    /// A refusal leaves it idle and refunds nothing.
+    pub fn resume(&self) -> Result<(), StoreError> {
+        let mut state = self.0.inner.state()?;
+        if state.quarantined {
+            return Err(StoreError::Quarantined);
+        }
+        let charge = self.0.resumes.load(Ordering::Relaxed);
+        if charge != 0 {
+            self.recharge(&mut state, charge)?;
+            self.0.resumes.store(0, Ordering::Relaxed);
+        }
         Ok(())
     }
 
@@ -419,6 +468,7 @@ impl NodeExtentStore {
                 path: path.clone(),
                 bounds,
                 charge: AtomicU64::new(charge),
+                resumes: AtomicU64::new(0),
                 separate: scratch.is_some(),
                 observe: None,
             }));

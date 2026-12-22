@@ -28,17 +28,31 @@ struct WirePeer {
     node: [u8; 16],
     disk: [u8; 16],
     process: [u8; 16],
-    member: String,
+    #[serde(with = "decimal_text")]
+    member: u64,
     label: String,
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// JSON headers of other protocols spell a member as canonical decimal text.
+mod decimal_text {
+    use serde::{de::Error as _, Deserialize as _, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(value: &u64, out: S) -> Result<S::Ok, S::Error> {
+        out.collect_str(value)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(input: D) -> Result<u64, D::Error> {
+        super::decimal(&String::deserialize(input)?).map_err(D::Error::custom)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "identity", deny_unknown_fields)]
 enum History {
     Group([[u8; 16]; 4]),
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Route {
     scope: History,
@@ -123,6 +137,29 @@ impl Route {
             target: self.source.clone(),
         }
     }
+
+    fn encode(&self, out: &mut Vec<u8>) -> Result<(), TransportError> {
+        let History::Group(ids) = &self.scope;
+        for id in ids {
+            out.extend_from_slice(id);
+        }
+        out.extend_from_slice(&self.schema);
+        self.source.encode(out)?;
+        self.target.encode(out)
+    }
+
+    fn read(bytes: &mut &[u8]) -> Result<Self, TransportError> {
+        let mut ids = [[0; 16]; 4];
+        for id in &mut ids {
+            *id = field(bytes)?;
+        }
+        Ok(Self {
+            scope: History::Group(ids),
+            schema: field(bytes)?,
+            source: WirePeer::read(bytes)?,
+            target: WirePeer::read(bytes)?,
+        })
+    }
 }
 
 impl WirePeer {
@@ -131,9 +168,38 @@ impl WirePeer {
             node: replica.node.bytes(),
             disk: replica.disk.bytes(),
             process: replica.process.bytes(),
-            member: replica.member.get().to_string(),
+            member: replica.member.get(),
             label: label.into(),
         }
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) -> Result<(), TransportError> {
+        out.extend_from_slice(&self.node);
+        out.extend_from_slice(&self.disk);
+        out.extend_from_slice(&self.process);
+        out.extend_from_slice(&self.member.to_be_bytes());
+        out.push(u8::try_from(self.label.len()).map_err(|_| TransportError::Identity)?);
+        out.extend_from_slice(self.label.as_bytes());
+        Ok(())
+    }
+
+    fn read(bytes: &mut &[u8]) -> Result<Self, TransportError> {
+        let (node, disk, process) = (field(bytes)?, field(bytes)?, field(bytes)?);
+        let member = u64::from_be_bytes(field(bytes)?);
+        let [length] = field(bytes)?;
+        let (label, rest) = bytes
+            .split_at_checked(length.into())
+            .ok_or(TransportError::Protocol)?;
+        *bytes = rest;
+        Ok(Self {
+            node,
+            disk,
+            process,
+            member,
+            label: std::str::from_utf8(label)
+                .map_err(|_| TransportError::Protocol)?
+                .into(),
+        })
     }
 
     fn decode<S>(&self, scope: S) -> Result<ReplicaIdentity<S>, TransportError> {
@@ -143,17 +209,17 @@ impl WirePeer {
             node: NodeId::new(self.node).map_err(|_| TransportError::Identity)?,
             disk: DiskLineage::new(self.disk).map_err(|_| TransportError::Identity)?,
             process: ProcessGeneration::new(self.process).map_err(|_| TransportError::Identity)?,
-            member: MemberId::new(decimal(&self.member)?).map_err(|_| TransportError::Identity)?,
+            member: MemberId::new(self.member).map_err(|_| TransportError::Identity)?,
         })
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Fixed-width fields around two short labels, because every message has one.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RequestHeader {
     protocol: [u8; 32],
     pub route: Route,
-    sequence: String,
+    sequence: u64,
     pub lane: Lane,
     body_digest: [u8; 32],
 }
@@ -163,22 +229,54 @@ impl RequestHeader {
         Self {
             protocol: protocol_digest(),
             route,
-            sequence: sequence.to_string(),
+            sequence,
             lane,
             body_digest: Sha256::digest(body).into(),
         }
     }
 
+    fn encode(&self) -> Result<Vec<u8>, TransportError> {
+        let mut out = Vec::with_capacity(384);
+        out.extend_from_slice(&self.protocol);
+        out.extend_from_slice(&self.sequence.to_be_bytes());
+        out.push(match self.lane {
+            Lane::Control => 0,
+            Lane::Data => 1,
+        });
+        out.extend_from_slice(&self.body_digest);
+        self.route.encode(&mut out)?;
+        Ok(out)
+    }
+
+    /// Every byte belongs to one field, so a header has a single encoding.
+    fn decode(mut bytes: &[u8]) -> Result<Self, TransportError> {
+        let bytes = &mut bytes;
+        let header = Self {
+            protocol: field(bytes)?,
+            sequence: u64::from_be_bytes(field(bytes)?),
+            lane: match field(bytes)? {
+                [0] => Lane::Control,
+                [1] => Lane::Data,
+                _ => return Err(TransportError::Protocol),
+            },
+            body_digest: field(bytes)?,
+            route: Route::read(bytes)?,
+        };
+        if !bytes.is_empty() {
+            return Err(TransportError::Protocol);
+        }
+        Ok(header)
+    }
+
     pub fn sequence(&self) -> Result<u64, TransportError> {
-        let value = decimal(&self.sequence)?;
-        if value == 0 {
+        if self.sequence == 0 {
             return Err(TransportError::Replay);
         }
-        Ok(value)
+        Ok(self.sequence)
     }
 
     pub fn set_sequence(&mut self, sequence: u64) {
-        self.sequence = sequence.to_string();
+        self.sequence = sequence;
     }
 
     pub fn validate(&self) -> Result<(), TransportError> {
@@ -219,7 +317,7 @@ impl RequestHeader {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Disposition {
     Accepted,
     UnknownGroup,
@@ -228,14 +326,27 @@ pub enum Disposition {
     Refused,
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ResponseHeader {
-    protocol: [u8; 32],
-    route: Route,
-    sequence: String,
-    request: [u8; 32],
-    disposition: Disposition,
+impl Disposition {
+    fn code(self) -> u8 {
+        match self {
+            Self::Accepted => 0,
+            Self::UnknownGroup => 1,
+            Self::StalePeer => 2,
+            Self::Overloaded => 3,
+            Self::Refused => 4,
+        }
+    }
+
+    fn from_header(bytes: &[u8]) -> Result<Self, TransportError> {
+        Ok(match bytes {
+            [0] => Self::Accepted,
+            [1] => Self::UnknownGroup,
+            [2] => Self::StalePeer,
+            [3] => Self::Overloaded,
+            [4] => Self::Refused,
+            _ => return Err(TransportError::Protocol),
+        })
+    }
 }
 
 pub(crate) struct FrameHead {
@@ -256,17 +367,17 @@ impl FrameHead {
         {
             return Err(TransportError::Authentication);
         }
-        let header: RequestHeader =
-            serde_json::from_slice(&self.header).map_err(|_| TransportError::Protocol)?;
+        let header = RequestHeader::decode(&self.header)?;
         header.validate()?;
         Ok(header)
     }
 
+    /// The answer to the request with this tag. That tag already binds the
+    /// request's protocol, channel, route, sequence and body.
     pub fn response(
         &self,
         auth: &PeerAuth,
         exporter: &[u8; 32],
-        request: &RequestHeader,
         request_tag: &[u8; 32],
     ) -> Result<Disposition, TransportError> {
         if &self.prefix[..4] != b"CLRA"
@@ -279,16 +390,7 @@ impl FrameHead {
         {
             return Err(TransportError::Authentication);
         }
-        let header: ResponseHeader =
-            serde_json::from_slice(&self.header).map_err(|_| TransportError::Protocol)?;
-        if header.protocol != protocol_digest()
-            || header.request != *request_tag
-            || header.sequence != request.sequence
-            || header.route != request.route.reversed()
-        {
-            return Err(TransportError::Authentication);
-        }
-        Ok(header.disposition)
+        Disposition::from_header(&self.header)
     }
 }
 
@@ -300,7 +402,7 @@ pub(crate) fn request_head(
     options: &TransportOptions,
 ) -> Result<FrameHead, TransportError> {
     request.validate()?;
-    let header = serde_json::to_vec(request).map_err(|_| TransportError::Protocol)?;
+    let header = request.encode()?;
     if payload_len > payload_limit(request.lane, options) {
         return Err(TransportError::Limit);
     }
@@ -317,19 +419,11 @@ pub(crate) fn request_head(
 pub(crate) fn response_head(
     auth: &PeerAuth,
     exporter: &[u8; 32],
-    request: &RequestHeader,
     request_tag: &[u8; 32],
     disposition: Disposition,
     options: &TransportOptions,
 ) -> Result<FrameHead, TransportError> {
-    let header = ResponseHeader {
-        protocol: protocol_digest(),
-        route: request.route.reversed(),
-        sequence: request.sequence.clone(),
-        request: *request_tag,
-        disposition,
-    };
-    let header = serde_json::to_vec(&header).map_err(|_| TransportError::Protocol)?;
+    let header = vec![disposition.code()];
     let prefix = prefix(b"CLRA", header.len(), 0, options)?;
     let tag = auth.raft_tag(RESPONSE, &[exporter, request_tag, &prefix, &header]);
     Ok(FrameHead {
@@ -422,11 +516,29 @@ pub(crate) fn classify(message: &Message) -> Result<Lane, TransportError> {
     }
 }
 
+/// Whether these bytes start with a whole request, so reading it cannot wait.
+pub(crate) fn is_whole(bytes: &[u8], options: &TransportOptions, lane: Lane) -> bool {
+    bytes.split_first_chunk().is_some_and(|(prefix, rest)| {
+        parse_prefix(prefix, options, lane, false)
+            .is_ok_and(|(header, payload)| rest.len() >= header + TAG + payload)
+    })
+}
+
 fn protocol_digest() -> [u8; 32] {
-    Sha256::digest(
-        b"cellar-raft-peer-1:typed-history:tls13-exporter:hmac-sha256:protobuf2:bounded-strict:extent-stream",
-    )
-    .into()
+    static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    *DIGEST.get_or_init(|| {
+        Sha256::digest(
+            b"cellar-raft-peer-1:typed-history:tls13-exporter:hmac-sha256:fixed-header:protobuf2:bounded-strict:extent-stream",
+        )
+        .into()
+    })
+}
+
+/// Take the next `N` header bytes.
+fn field<const N: usize>(bytes: &mut &[u8]) -> Result<[u8; N], TransportError> {
+    let (field, rest) = bytes.split_first_chunk().ok_or(TransportError::Protocol)?;
+    *bytes = rest;
+    Ok(*field)
 }
 
 pub(super) fn decimal(value: &str) -> Result<u64, TransportError> {

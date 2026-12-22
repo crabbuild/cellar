@@ -68,6 +68,9 @@ pub struct Fixture {
     pub sql_workers: usize,
     pub warm_writers: Option<usize>,
     pub ordinary_admission: Option<(usize, usize)>,
+    /// Write every entry's files before it serves, so a held file write leaves
+    /// that entry committed but unapplied in both image modes.
+    pub written_applies: bool,
     pub max_dispatch_invocations: Option<usize>,
     pub max_pending_transactions: usize,
     pub max_client_identities: usize,
@@ -288,6 +291,7 @@ impl Fixture {
             sql_workers: 2,
             warm_writers: None,
             ordinary_admission: None,
+            written_applies: false,
             max_dispatch_invocations: None,
             max_pending_transactions: 32,
             max_client_identities: 1024,
@@ -537,6 +541,7 @@ impl Fixture {
                     log,
                     consensus: RaftRuntimeOptions {
                         max_groups: groups,
+                        root_seal_interval_ms: self.written_applies.then_some(0),
                         ..Default::default()
                     },
                     transport: TransportOptions::default(),

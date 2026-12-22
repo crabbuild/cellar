@@ -69,12 +69,58 @@ pub struct GroupLtx<'a> {
     pub bytes: &'a [u8],
 }
 
+/// Authenticated scheduling hints. Callbacks and delivery identity still come
+/// from the selected cell image; a summary grants no execution authority.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EffectSummary {
+    pub next_alarm_unix_millis: Option<u64>,
+    pub next_outbox_unix_millis: Option<u64>,
+    pub next_call_unix_millis: Option<u64>,
+    pub pending_outbox: u64,
+    pub pending_inbox: u64,
+    /// Unresolved ordinary calls pin their exact child history and prevent park.
+    pub pending_calls: u64,
+}
+
+impl EffectSummary {
+    /// Earliest durable work hint. It grants no callback or delivery authority.
+    pub fn next_due_unix_millis(self) -> Option<u64> {
+        [
+            self.next_alarm_unix_millis,
+            self.next_outbox_unix_millis,
+            self.next_call_unix_millis,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    /// Whether the counts and due times can describe one committed image.
+    pub(crate) fn is_canonical(self) -> bool {
+        [
+            self.next_alarm_unix_millis,
+            self.next_outbox_unix_millis,
+            self.next_call_unix_millis,
+        ]
+        .into_iter()
+        .flatten()
+        .all(|due| due <= i64::MAX as u64)
+            && (self.pending_outbox == 0) == self.next_outbox_unix_millis.is_none()
+            && (self.pending_calls == 0 || self.next_call_unix_millis.is_some())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GroupMutation<'a> {
     pub cell: CellHistory,
     pub sequence: MutationSequence,
     pub base: LtxImage,
     pub result: LtxImage,
+    /// The result image's pending work, read by its leader. A replica selects
+    /// the result from its log before it writes the image, and must find these
+    /// exact values when it seals and reads the image itself.
+    pub effects: EffectSummary,
     pub files: Vec<GroupLtx<'a>>,
 }
 
@@ -104,6 +150,9 @@ impl GroupMutation<'_> {
             )
         {
             return Err(ProtocolError::Chain);
+        }
+        if !self.effects.is_canonical() {
+            return Err(ProtocolError::Protocol);
         }
         validate_files(&self.files, limits, self.base.txid, self.result.txid)
     }

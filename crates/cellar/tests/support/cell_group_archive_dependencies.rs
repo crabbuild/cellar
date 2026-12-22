@@ -15,6 +15,7 @@ struct Base {
 pub(super) fn image_value(pin: CellImagePin, expected: u64) -> Result<()> {
     let bytes = match pin {
         CellImagePin::Empty => anyhow::bail!("expected a physical SQLite image"),
+        CellImagePin::Pending(_) => anyhow::bail!("image is not written yet"),
         CellImagePin::Materialized(pin) => {
             let mut reader = pin.open_reader()?;
             let mut bytes = Vec::new();

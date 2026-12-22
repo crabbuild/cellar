@@ -38,7 +38,7 @@ not verify the pages inside the LTX files.
 
 | Tag | Command | The log carries it to |
 | --- | --- | --- |
-| 1 | `Mutation` | Move one cell from its exact base image to the next sequence |
+| 1 | `Mutation` | Move one cell from its exact base image to the next sequence, and say which alarms and events it now has waiting |
 | 2 | `Enroll` | Create a cell at sequence 1, with its complete initial LTX chain |
 | 5 | `Seal` | Stop a parent group before a split or merge |
 | 7 | `Activate` | Let a published child, or a recovered group, serve |

@@ -8,7 +8,6 @@ use super::{
         LocalParkChange, LocalParkRecord, ParkAcknowledgement, ParkPreparation, ParkPrepareRequest,
         MAX_PARK_NEGOTIATION_MS,
     },
-    root::RootBarriers,
     CellGroupBootstrapPermit, GroupManifest, GroupParkCut, ParkCertificate,
     PreparedCellGroupCheckpoint, PreparedGroupManifest, PreparedLocalCellGroupCheckpoint,
 };
@@ -45,11 +44,40 @@ impl Drop for Lease {
     }
 }
 
+/// One applied root on its way to the engine. Entries applied meanwhile extend
+/// the serving root only; they never change what this one selects.
+struct RootSettlement {
+    root: PreparedGroupManifest,
+    stage: SettlementStage,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum RootSettlement {
+enum SettlementStage {
+    /// The runtime writes and syncs the root's files.
     Running,
+    /// One pending Ready may carry the root's engine write.
     Ready,
     Standalone,
+}
+
+/// The root a new settlement must write and sync, off the owner's turn.
+pub(super) struct RootWork {
+    pub(super) root: PreparedGroupManifest,
+    /// Present when the root exists only in memory so far.
+    pub(super) applier: Option<super::CellGroupApplier>,
+}
+
+/// Entries applied only in memory since the last root left for the engine.
+#[derive(Clone, Copy, Default)]
+struct Unwritten {
+    entries: u64,
+    bytes: usize,
+}
+
+impl Unwritten {
+    fn full(self) -> bool {
+        self.entries >= MAX_UNWRITTEN_ENTRIES || self.bytes >= MAX_UNWRITTEN_BYTES
+    }
 }
 
 #[derive(Clone)]
@@ -329,8 +357,8 @@ enum Phase {
         bool,
         Arc<super::archive_compaction::ArchiveCompactionAdmission>,
     ),
-    /// Persist the applied root, then continue with the held phase, if any.
-    Root(bool, Option<Box<Phase>>),
+    /// Persist this applied root, then continue with the held phase, if any.
+    Root(Box<PreparedGroupManifest>, bool, Option<Box<Phase>>),
 }
 
 /// Applied roots that may lead the durable root. This bounds replay after a
@@ -343,6 +371,20 @@ enum Phase {
 /// page quota holds fewer unsealed roots flushes earlier: each one keeps its
 /// manifest pages from collection, and exhausting the quota fails the group.
 const MAX_LAZY_ENTRIES: u64 = 256;
+
+/// How long an in-memory root may wait for its write unless the runtime sets
+/// its own seal interval. One write covers every commit in between, and a
+/// crashed replica replays at most about this much of its synced log.
+const UNWRITTEN_ROOT_MS: u64 = 5000;
+
+/// Entries and change bytes that start a root's write sooner. While that write
+/// runs, as much again may apply before the group waits for it.
+const MAX_UNWRITTEN_ENTRIES: u64 = 8192;
+const MAX_UNWRITTEN_BYTES: usize = 32 * 1024 * 1024;
+
+/// Entries applied in one owner turn, so other groups on this runtime wait
+/// at most a few milliseconds.
+const MAX_IN_MEMORY_RUN: usize = 64;
 
 /// Ticks for which a refused durable-root consumer keeps every root durable.
 const DURABLE_WANTED_TICKS: u8 = 4;
@@ -392,6 +434,10 @@ pub struct CellGroupOwner {
     group: GroupLog<GroupHistory>,
     node: RawNode<ConsensusStorage>,
     current: PreparedGroupManifest,
+    /// The root the engine selects. Only this owner writes the group's root, so
+    /// checkpoints and archive can take this cut while `current` leads it.
+    durable: PreparedGroupManifest,
+    deferred_apply: Option<super::DeferredApply>,
     checkpoint: Option<PreparedCellGroupCheckpoint>,
     options: RaftRuntimeOptions,
     phase: Option<Phase>,
@@ -431,20 +477,19 @@ pub struct CellGroupOwner {
     // applied root led. Apply persists every root meanwhile, so a retry cannot
     // starve behind later lazy entries.
     durable_wanted: AtomicU8,
-    // An idle tick found the applied root leading, or a durable-root
-    // consumer requested its flush.
-    flush_due: bool,
-    // Mono time when the oldest currently unsealed applied entry was applied
-    // (the applied root first led the durable root). `None` while both roots
-    // agree or before the first lazy apply. Only the optional
-    // root_seal_interval_ms trigger reads it; every other flush ignores it.
+    // Applied index an idle tick or a durable-root consumer wants persisted.
+    flush_through: u64,
+    unwritten: Unwritten,
+    // Mono time when the oldest applied entry not yet covered by a settling
+    // or durable root was applied. `None` while there is none or its age is
+    // unknown. Only the seal interval reads it; every other flush ignores it.
     root_unsealed_since_ms: Option<u64>,
-    // Runtime-only barrier work. While it runs the exact applied root stays
-    // pinned and apply stays paused, but Raft Ready processing can continue.
+    // Runtime-only file work. While it runs the exact root stays pinned. Raft
+    // Ready processing continues, and so does in-memory apply.
     root_settlement: Option<RootSettlement>,
     // A Ready write carrying the applied root, and a persisted root not yet
     // reported to the controller.
-    folded_root: Option<GroupManifest>,
+    folded_root: Option<Box<PreparedGroupManifest>>,
     persisted_root: Option<Box<GroupManifest>>,
     // Optional time-bounded leader lease for linearizable cell reads.
     read_lease: super::read_lease::ReadLease,
@@ -523,24 +568,11 @@ impl CellGroupOwner {
         current
             .require_checkpoint(&group)
             .map_err(|e| RuntimeError::Invalid(e.to_string()))?;
-        let config = Config {
-            id: group.identity().member.get(),
-            applied: current.marker().position().index.get(),
-            election_tick: super::read_lease::ELECTION_TICKS as usize,
-            heartbeat_tick: 2,
-            check_quorum: true,
-            pre_vote: true,
-            read_only_option: ::raft::ReadOnlyOption::Safe,
-            max_size_per_msg: options.max_message_bytes as u64,
-            max_inflight_msgs: 8,
-            max_uncommitted_size: options.max_group_apply_bytes as u64,
-            // A valid entry has at least four encoded bytes (term/index). Its
-            // retained accounting adds 128 bytes. Budget for those small
-            // entries as well as payloads; raft-rs may still return one entry
-            // larger than this soft byte cap to guarantee progress.
-            max_committed_size_per_ready: (options.max_message_bytes / 66).max(1) as u64,
-            ..Default::default()
-        };
+        let config = raft_config(
+            &options,
+            group.identity().member,
+            current.marker().position().index.get(),
+        );
         let logger = slog::Logger::root(slog::Discard, slog::o!());
         let node = RawNode::new_with_election_seed(
             &config,
@@ -571,7 +603,9 @@ impl CellGroupOwner {
             log: permit.log().clone(),
             group,
             node,
+            durable: current.clone(),
             current,
+            deferred_apply: None,
             checkpoint: None,
             proposal_budget: crate::raft::budget::Budget::new(
                 options.max_request_bytes,
@@ -606,13 +640,32 @@ impl CellGroupOwner {
             waking_after,
             startup_candidate,
             durable_wanted: AtomicU8::new(0),
-            flush_due: false,
+            flush_through: 0,
+            unwritten: Unwritten::default(),
             root_unsealed_since_ms: None,
             root_settlement: None,
             folded_root: None,
             persisted_root: None,
             read_lease,
         })
+    }
+
+    /// Apply ordinary committed entries in memory and leave their files to one
+    /// later write through `applier`, which owns this group's stores. A zero
+    /// seal interval keeps writing them before each root serves.
+    pub(super) fn defer_apply(
+        &mut self,
+        applier: &super::CellGroupApplier,
+    ) -> Result<(), RuntimeError> {
+        if self.options.root_seal_interval_ms == Some(0) {
+            return Ok(());
+        }
+        self.deferred_apply = super::DeferredApply::new(applier)
+            .map_err(|error| RuntimeError::Invalid(error.to_string()))?;
+        self.group
+            .defers_images
+            .store(self.deferred_apply.is_some(), Ordering::Release);
+        Ok(())
     }
 
     fn finish_log_admission(
@@ -819,11 +872,15 @@ impl CellGroupOwner {
     ) -> Result<super::CellGroupCheckpoint, super::CellGroupCheckpointError> {
         self.live()
             .map_err(super::CellGroupCheckpointError::Authority)?;
-        self.require_durable().map_err(|error| match error {
-            RuntimeError::NotReady => super::CellGroupCheckpointError::NotReady,
-            error => super::CellGroupCheckpointError::Authority(error),
-        })?;
-        pool.capture_owner(&self.group, &self.current)
+        // An in-memory root leads for long stretches. Its durable predecessor
+        // stays a complete cut; the caller asks for a newer one if it needs it.
+        if self.deferred_apply.is_none() {
+            self.require_durable().map_err(|error| match error {
+                RuntimeError::NotReady => super::CellGroupCheckpointError::NotReady,
+                error => super::CellGroupCheckpointError::Authority(error),
+            })?;
+        }
+        pool.capture_owner(&self.group, &self.durable)
     }
 
     /// Advisory readiness only. The subsequent read still needs fresh quorum.
@@ -1878,28 +1935,73 @@ impl CellGroupOwner {
     /// Returns the applied index the flush must reach, if the root leads.
     pub fn persist_root(&mut self) -> Result<Option<u64>, RuntimeError> {
         self.live()?;
-        if self.durable_lag()? == 0 {
+        if self.durable_lag() == 0 {
             return Ok(None);
         }
-        self.flush_due = true;
-        Ok(Some(self.current.marker().position().index.get()))
+        Ok(Some(self.request_flush()))
+    }
+
+    fn request_flush(&mut self) -> u64 {
+        let index = self.current.marker().position().index.get();
+        self.flush_through = self.flush_through.max(index);
+        index
     }
 
     /// The root write a graceful close issues while an idle owner's applied
-    /// root leads, so a clean restart has nothing to replay.
-    pub(super) fn closing_root(&mut self) -> Result<Option<Box<CellGroupPersist>>, RuntimeError> {
-        if self.failed.is_some()
-            || self.phase.is_some()
-            || self.applying.is_some()
-            || self.waiting.is_some()
-            || self.durable_lag()? == 0
-        {
+    /// root leads, so a clean restart has nothing to replay. `written` is this
+    /// root once `closing_work` completed; without it, the entries replay.
+    pub(super) fn closing_root(
+        &mut self,
+        written: Option<PreparedGroupManifest>,
+    ) -> Result<Option<Box<CellGroupPersist>>, RuntimeError> {
+        if !self.closing_root_due() {
             return Ok(None);
         }
+        let root = match written {
+            Some(root) if root.marker() == self.current.marker() => root,
+            None if self.current.barriers.written() => self.current.clone(),
+            _ => return Ok(None),
+        };
         let mut write = GroupWrite::new(&self.group);
-        write.group_manifest = Some(self.current.clone());
-        self.phase = Some(Phase::Root(true, None));
+        write.group_manifest = Some(root.clone());
+        self.root_settlement = None;
+        self.phase = Some(Phase::Root(Box::new(root), true, None));
         self.prepare_persistence(write).map(Some)
+    }
+
+    fn closing_root_due(&self) -> bool {
+        self.failed.is_none()
+            && self.phase.is_none()
+            && self.applying.is_none()
+            && self.waiting.is_none()
+            && self.durable_lag() != 0
+    }
+
+    /// The files a closing root still needs before `closing_root` selects it.
+    pub(super) fn closing_work(&self) -> Option<RootWork> {
+        (self.closing_root_due() && !self.current.barriers.written())
+            .then(|| self.root_work(&self.current))
+    }
+
+    fn root_work(&self, root: &PreparedGroupManifest) -> RootWork {
+        RootWork {
+            root: root.clone(),
+            applier: self
+                .deferred_apply
+                .as_ref()
+                .filter(|_| !root.barriers.written())
+                .map(|deferred| deferred.applier().clone()),
+        }
+    }
+
+    /// The applied root this owner last saw the engine select.
+    pub(super) fn durable_manifest(&self) -> &PreparedGroupManifest {
+        &self.durable
+    }
+
+    /// Whether the controller holds an apply ticket that has not completed.
+    pub(super) fn apply_outstanding(&self) -> bool {
+        self.applying.is_some()
     }
 
     pub(super) fn durable_index(&self) -> Result<u64, RuntimeError> {
@@ -2032,7 +2134,7 @@ impl CellGroupOwner {
             return Err(RuntimeError::NotReady);
         }
         self.expire_park_preparation()?;
-        if self.durable_lag()? == 0 {
+        if self.durable_lag() == 0 {
             self.root_unsealed_since_ms = None;
             let _ =
                 self.durable_wanted
@@ -2040,7 +2142,7 @@ impl CellGroupOwner {
                         ticks.checked_sub(1)
                     });
         } else if self.apply.is_empty() && self.applying.is_none() && self.idle_root_flush_due()? {
-            self.flush_due = true;
+            self.request_flush();
         }
         let incoming = self.incoming_voter();
         let protocol_leader = self.node.raft.state == StateRole::Leader;
@@ -2192,7 +2294,8 @@ impl CellGroupOwner {
         let valid_cut = if checkpoint.is_prefix() {
             root.marker().is_checkpoint_prefix_of(self.current.marker())
         } else {
-            root.marker() == self.current.marker()
+            root.marker() == self.durable.marker()
+                || root.marker() == self.current.marker() && self.current.barriers.written()
         };
         if !valid_cut
             || !Arc::ptr_eq(&root.engine_owner, &self.group.owner)
@@ -3374,12 +3477,15 @@ impl CellGroupOwner {
         &mut self,
         collect: bool,
         emit: bool,
-    ) -> Result<(Option<CellGroupEffect>, Option<RootBarriers>), RuntimeError> {
+    ) -> Result<(Option<CellGroupEffect>, Option<RootWork>), RuntimeError> {
         let was_settling = self.settling_root();
         let effect = self.poll_effect(collect, emit, true)?;
-        let barriers =
-            (!was_settling && self.settling_root()).then(|| self.current.barriers.clone());
-        Ok((effect, barriers))
+        let work = self
+            .root_settlement
+            .as_ref()
+            .filter(|settlement| !was_settling && settlement.stage == SettlementStage::Running)
+            .map(|settlement| self.root_work(&settlement.root));
+        Ok((effect, work))
     }
 
     fn poll_effect(
@@ -3405,49 +3511,71 @@ impl CellGroupOwner {
             && !self.node.has_ready()
     }
 
+    fn settlement_stage(&self) -> Option<SettlementStage> {
+        self.root_settlement
+            .as_ref()
+            .map(|settlement| settlement.stage)
+    }
+
     pub(super) fn settling_root(&self) -> bool {
-        self.root_settlement == Some(RootSettlement::Running)
+        self.settlement_stage() == Some(SettlementStage::Running)
     }
 
     pub(super) fn has_root_settlement(&self) -> bool {
         self.root_settlement.is_some()
     }
 
-    pub(super) fn complete_root_settlement(&mut self) -> Result<(), RuntimeError> {
-        if !self.settling_root() || !self.current.barriers.settled() {
+    /// Whether requests that need the applied root to stand still must wait. An
+    /// in-memory root keeps advancing beside its predecessor's settlement.
+    pub(super) fn settlement_blocks_requests(&self) -> bool {
+        self.has_root_settlement() && self.deferred_apply.is_none()
+    }
+
+    /// Accept the settled files of the exact root this owner handed out.
+    pub(super) fn complete_root_settlement(
+        &mut self,
+        root: PreparedGroupManifest,
+    ) -> Result<(), RuntimeError> {
+        let settlement = self
+            .root_settlement
+            .as_mut()
+            .filter(|settlement| settlement.stage == SettlementStage::Running)
+            .ok_or(RuntimeError::StaleCompletion)?;
+        if settlement.root.marker() != root.marker() || !root.barriers.settled() {
             return Err(RuntimeError::StaleCompletion);
         }
-        self.root_settlement = Some(RootSettlement::Ready);
+        settlement.root = root;
+        settlement.stage = SettlementStage::Ready;
         Ok(())
     }
 
     pub(super) fn retirement_idle(&self) -> bool {
-        self.idle()
-            && self.apply.is_empty()
-            && self.applying.is_none()
-            && self.durable_lag().is_ok_and(|lag| lag == 0)
+        self.idle() && self.apply.is_empty() && self.applying.is_none() && self.durable_lag() == 0
     }
 
     /// Applied entries whose roots the engine does not yet persist.
-    fn durable_lag(&self) -> Result<u64, RuntimeError> {
-        let durable = self.group.group_manifest()?.ok_or(RuntimeError::NotReady)?;
-        if &durable == self.current.marker() {
-            return Ok(0);
+    fn durable_lag(&self) -> u64 {
+        let index = |root: &PreparedGroupManifest| root.marker().position().index.get();
+        index(&self.current).saturating_sub(index(&self.durable))
+    }
+
+    /// Adopt the root of a completed engine write.
+    fn persisted(&mut self, root: PreparedGroupManifest) -> Result<(), RuntimeError> {
+        if self.group.group_manifest()?.as_ref() != Some(root.marker()) {
+            return Err(RuntimeError::StaleCompletion);
         }
-        Ok(self
-            .current
-            .marker()
-            .position()
-            .index
-            .get()
-            .saturating_sub(durable.position().index.get())
-            .max(1))
+        if self.current.marker() == root.marker() {
+            // Its pages and images are written now, whoever wrote them.
+            self.current = root.clone();
+        }
+        self.durable = root;
+        Ok(())
     }
 
     /// Refuse a durable-root consumer while the applied root leads. Apply then
     /// persists every root for a few ticks, so a retry finds both roots equal.
     fn require_durable(&self) -> Result<(), RuntimeError> {
-        if self.durable_lag()? == 0 {
+        if self.durable_lag() == 0 {
             return Ok(());
         }
         self.durable_wanted
@@ -3455,13 +3583,20 @@ impl CellGroupOwner {
         Err(RuntimeError::NotReady)
     }
 
-    /// Whether an idle tick may arm the applied root's flush. Without a
-    /// configured interval it always may, preserving the original immediate
-    /// seal. With one, the tick waits until the oldest unsealed applied entry
-    /// is that old; an unknown age flushes instead of deferring unknown debt.
-    /// Every other flush trigger bypasses this check.
+    /// How long the oldest unsealed applied entry may wait for its root.
+    fn seal_interval(&self) -> Option<u64> {
+        self.options
+            .root_seal_interval_ms
+            .or_else(|| self.deferred_apply.as_ref().map(|_| UNWRITTEN_ROOT_MS))
+    }
+
+    /// Whether an idle tick may arm the applied root's flush. Without an
+    /// interval it always may, preserving the original immediate seal. With
+    /// one, the tick waits until the oldest unsealed applied entry is that
+    /// old; an unknown age flushes instead of deferring unknown debt. Every
+    /// other flush trigger bypasses this check.
     fn idle_root_flush_due(&self) -> Result<bool, RuntimeError> {
-        let Some(interval) = self.options.root_seal_interval_ms else {
+        let Some(interval) = self.seal_interval() else {
             return Ok(true);
         };
         let Some(since) = self.root_unsealed_since_ms else {
@@ -3471,25 +3606,143 @@ impl CellGroupOwner {
     }
 
     fn root_flush_due(&self, lag: u64) -> bool {
-        self.flush_due
+        self.flush_through > self.durable.marker().position().index.get()
             || self.durable_wanted.load(Ordering::Acquire) != 0
+            || self.unwritten.full()
             || self.apply.front().is_some_and(|pending| {
                 lag >= MAX_LAZY_ENTRIES
+                    // Complete apply reads its base's pages and images back.
+                    || !self.current.barriers.written()
                     || self.current.barriers.crowded()
                     || !self.lazy_entry(&pending.entry)
             })
     }
 
-    /// An ordinary cell mutation whose root may serve before its engine write.
-    /// Configuration, control, enrollment and topology entries keep their
-    /// synchronous root, as do entries applied under a pending protocol fence.
-    fn lazy_entry(&self, entry: &Entry) -> bool {
+    /// Whether a root may serve before its engine write. No durable-root
+    /// consumer waits, and no protocol fence needs the exact applied cut.
+    fn lazy_roots(&self) -> bool {
         self.durable_wanted.load(Ordering::Acquire) == 0
             && self.pending_park.is_none()
             && self.pending_seal.is_none()
             && self.waking_after.is_none()
             && self.configuration_fence.is_none()
             && self.checkpoint.is_none()
+    }
+
+    /// Apply a bounded run of ordinary committed entries without I/O, and
+    /// report its last position. The synced log keeps every one of them until
+    /// a written root covers it, so a crash replays them to the same root.
+    fn apply_in_memory(&mut self) -> Result<Option<CellGroupEffect>, RuntimeError> {
+        if self.apply.is_empty() || self.applying.is_some() || !self.lazy_roots() {
+            return Ok(None);
+        }
+        let Some(deferred) = &self.deferred_apply else {
+            return Ok(None);
+        };
+        let mut unwritten = self.unwritten;
+        let mut next: Option<PreparedGroupManifest> = None;
+        let mut entries = 0;
+        let mut writes = 0;
+        for PendingApply { entry, .. } in self.apply.iter().take(MAX_IN_MEMORY_RUN) {
+            // A running settlement is the only way to make more room.
+            if unwritten.full() {
+                break;
+            }
+            let base = next.as_ref().unwrap_or(&self.current);
+            let Some(root) = deferred.advance(base, entry) else {
+                break;
+            };
+            unwritten.entries += 1;
+            unwritten.bytes = unwritten.bytes.saturating_add(entry.data.len());
+            entries += 1;
+            writes += u64::from(!entry.data.is_empty());
+            next = Some(root);
+        }
+        let Some(next) = next else {
+            return Ok(None);
+        };
+        let digest = entry_digest(&self.apply[entries - 1].entry)?;
+        self.group.publish_applied(
+            self.current.marker(),
+            &next,
+            self.node.raft.raft_log.committed,
+        )?;
+        self.log.performance().increment(
+            crate::raft::performance::Counter::CellMemoryApplies,
+            entries as u64,
+        );
+        let now = self.mono_now()?;
+        let since = *self.root_unsealed_since_ms.get_or_insert(now);
+        self.unwritten = unwritten;
+        let position = next.marker().position();
+        self.finish_apply(next, writes)?;
+        if self
+            .seal_interval()
+            .is_some_and(|interval| now.saturating_sub(since) >= interval)
+        {
+            self.request_flush();
+        }
+        Ok(Some(CellGroupEffect::Applied {
+            ticket: self.ticket(position, digest)?,
+            manifest: Box::new(self.current.marker().clone()),
+            durable: false,
+        }))
+    }
+
+    /// Advance Raft and this owner through `next`, whose entries are applied
+    /// and served. Nothing here proves that the engine persists it.
+    fn finish_apply(
+        &mut self,
+        next: PreparedGroupManifest,
+        writes: u64,
+    ) -> Result<(), RuntimeError> {
+        let index = next.marker().position().index.get();
+        let last = self.node.raft.raft_log.last_index();
+        let automatic = self.node.raft.state == StateRole::Leader
+            && *self.node.raft.prs().conf().auto_leave()
+            && self.node.raft.raft_log.applied <= self.node.raft.pending_conf_index
+            && index >= self.node.raft.pending_conf_index;
+        let admission = self.log_admission.applying(automatic)?;
+        self.node.advance_apply_to(index);
+        self.finish_log_admission(admission)?;
+        if self.node.raft.raft_log.last_index() > last {
+            // Raft appended an automatic joint-leave entry. Drive replication
+            // without waiting for a later write/tick; Ready still fences
+            // messages behind its log sync.
+            self.node.raft.bcast_append();
+        }
+        let first = self.current.marker().position().index.get() + 1;
+        self.applied_writes = self.applied_writes.saturating_add(writes);
+        self.current = next;
+        for expected in first..=index {
+            let PendingApply { entry, .. } = self
+                .apply
+                .pop_front()
+                .filter(|pending| pending.entry.index == expected)
+                .ok_or(RuntimeError::StaleCompletion)?;
+            self.apply_bytes -= entry.compute_size() as usize + 128;
+            let position = entry_position(&entry);
+            if self
+                .pending_park
+                .as_ref()
+                .is_some_and(|pending| pending.abort == Some(position))
+            {
+                self.pending_park = None;
+                self.refresh_execution_fence();
+            }
+            self.proposals.applied(position);
+        }
+        if self.waking_after.is_some() {
+            self.refresh_execution_fence();
+        }
+        Ok(())
+    }
+
+    /// An ordinary cell mutation whose root may serve before its engine write.
+    /// Configuration, control, enrollment and topology entries keep their
+    /// synchronous root, as do entries applied under a pending protocol fence.
+    fn lazy_entry(&self, entry: &Entry) -> bool {
+        self.lazy_roots()
             && entry.get_entry_type() == EntryType::EntryNormal
             && !entry.data.is_empty()
             && matches!(
@@ -3562,7 +3815,7 @@ impl CellGroupOwner {
                 entries(light.committed_entries()) + messages(light.messages())
             }
             Some(Phase::Apply(_, next, _)) => next.reserved_bytes() + 4096,
-            Some(Phase::Root(..)) => self.current.reserved_bytes() + 4096,
+            Some(Phase::Root(root, ..)) => root.reserved_bytes() + 4096,
             Some(Phase::Checkpoint(checkpoint, _, _)) => {
                 checkpoint.root().reserved_bytes()
                     + checkpoint.snapshot().compute_size() as usize
@@ -3757,6 +4010,21 @@ impl CellGroupOwner {
         let first = cache.hard_state.commit + 1;
         let entries = cache.entries.clone();
         drop(cache);
+        if self.deferred_apply.is_some() {
+            // In-memory apply takes ordinary entries from the volatile commit,
+            // and the root write that later covers them carries it. Only the
+            // entry kind matters here: apply verifies the entry itself.
+            let ordinary = (first..=hard.commit).all(|index| {
+                entries.get(&index).is_some_and(|entry| {
+                    entry.get_entry_type() == EntryType::EntryNormal
+                        && (entry.data.is_empty() || CellGroupEntry::is_mutation(&entry.data))
+                })
+            });
+            if ordinary {
+                self.deferred_commit = Some(hard);
+            }
+            return Ok(ordinary);
+        }
         let mut bytes = 0usize;
         for index in first..=hard.commit {
             let Some(entry) = entries.get(&index) else {
@@ -3923,11 +4191,9 @@ impl CellGroupOwner {
             }
             match self.phase.take() {
                 Some(Phase::Ready(mut ready, term)) => {
-                    if let Some(marker) = self.folded_root.take() {
-                        if self.group.group_manifest()?.as_ref() != Some(&marker) {
-                            return Err(RuntimeError::StaleCompletion);
-                        }
-                        self.persisted_root = Some(Box::new(marker));
+                    if let Some(root) = self.folded_root.take() {
+                        self.persisted_root = Some(Box::new(root.marker().clone()));
+                        self.persisted(*root)?;
                     }
                     let installed = if !ready.snapshot().is_empty() {
                         let checkpoint = self
@@ -3946,6 +4212,9 @@ impl CellGroupOwner {
                             .require_checkpoint(&self.group)
                             .map_err(|e| RuntimeError::Invalid(e.to_string()))?;
                         self.current = checkpoint.manifest().clone();
+                        self.durable = self.current.clone();
+                        self.unwritten = Unwritten::default();
+                        self.root_unsealed_since_ms = None;
                         if self.waking_after.is_some() {
                             self.refresh_execution_fence();
                         }
@@ -4026,27 +4295,29 @@ impl CellGroupOwner {
                     self.messages(light.take_messages())?;
                     self.enqueue(light.take_committed_entries())?;
                 }
-                Some(Phase::Root(submitted, then)) => {
+                Some(Phase::Root(root, submitted, then)) => {
                     if !submitted {
-                        if self.durable_lag()? == 0 {
+                        if root.marker().position().index <= self.durable.marker().position().index
+                        {
                             self.phase = then.map(|phase| *phase);
                             continue;
                         }
                         let mut write = GroupWrite::new(&self.group);
-                        write.group_manifest = Some(self.current.clone());
-                        self.phase = Some(Phase::Root(true, then));
+                        write.group_manifest = Some((*root).clone());
+                        self.phase = Some(Phase::Root(root, true, then));
                         return self.persistence(write).map(Some);
                     }
-                    if self.group.group_manifest()?.as_ref() != Some(self.current.marker()) {
-                        return Err(RuntimeError::StaleCompletion);
-                    }
-                    self.persisted_root = Some(Box::new(self.current.marker().clone()));
+                    self.persisted_root = Some(Box::new(root.marker().clone()));
+                    self.persisted(*root)?;
                     self.phase = then.map(|phase| *phase);
                 }
                 Some(Phase::Checkpoint(checkpoint, false, admission))
-                    if self.durable_lag()? != 0 =>
+                    if checkpoint.marker().position().index
+                        > self.durable.marker().position().index =>
                 {
+                    // Admission took this cut from a written applied root.
                     self.phase = Some(Phase::Root(
+                        Box::new(self.current.clone()),
                         false,
                         Some(Box::new(Phase::Checkpoint(checkpoint, false, admission))),
                     ));
@@ -4063,12 +4334,12 @@ impl CellGroupOwner {
                     let cache = self.group.read()?;
                     if cache.snapshot != *checkpoint.snapshot()
                         || cache.checkpoint_manifest.as_ref() != Some(checkpoint.marker())
-                        || cache.group_manifest.as_ref() != Some(self.current.marker())
+                        || cache.group_manifest.as_ref() != Some(self.durable.marker())
                     {
                         return Err(RuntimeError::StaleCompletion);
                     }
                     drop(cache);
-                    self.current
+                    self.durable
                         .require_checkpoint(&self.group)
                         .map_err(|e| RuntimeError::Invalid(e.to_string()))?;
                     return Ok(Some(CellGroupEffect::CheckpointPublished {
@@ -4076,7 +4347,7 @@ impl CellGroupOwner {
                     }));
                 }
                 Some(Phase::Apply(mut ticket, next, submitted)) => {
-                    let lag = if submitted { 0 } else { self.durable_lag()? };
+                    let lag = if submitted { 0 } else { self.durable_lag() };
                     let lazy = !submitted && lag < MAX_LAZY_ENTRIES && {
                         let entry = &self
                             .apply
@@ -4088,21 +4359,25 @@ impl CellGroupOwner {
                     if !submitted && !lazy && lag != 0 {
                         // A synchronous root needs the durable root as its base.
                         self.phase = Some(Phase::Root(
+                            Box::new(self.current.clone()),
                             false,
                             Some(Box::new(Phase::Apply(ticket, next, false))),
                         ));
                         continue;
                     }
                     if lazy {
-                        if self.options.root_seal_interval_ms.is_some()
+                        if self.seal_interval().is_some()
                             && (lag == 0 || self.root_unsealed_since_ms.is_none())
                         {
                             // The oldest entry of this unsealed run sets the
                             // optional interval deadline.
                             self.root_unsealed_since_ms = Some(self.mono_now()?);
                         }
-                        self.group
-                            .publish_applied(&next, self.node.raft.raft_log.committed)?;
+                        self.group.publish_applied(
+                            self.current.marker(),
+                            &next,
+                            self.node.raft.raft_log.committed,
+                        )?;
                     } else if !submitted {
                         let mut write = GroupWrite::new(&self.group);
                         write.group_manifest = Some((*next).clone());
@@ -4152,43 +4427,15 @@ impl CellGroupOwner {
                         self.refresh_execution_fence();
                         self.configuration_fence = None;
                     }
-                    let last = self.node.raft.raft_log.last_index();
-                    let automatic = self.node.raft.state == StateRole::Leader
-                        && *self.node.raft.prs().conf().auto_leave()
-                        && self.node.raft.raft_log.applied <= self.node.raft.pending_conf_index
-                        && ticket.position.index.get() >= self.node.raft.pending_conf_index;
-                    let admission = self.log_admission.applying(automatic)?;
-                    self.node.advance_apply_to(ticket.position.index.get());
-                    self.finish_log_admission(admission)?;
-                    if self.node.raft.raft_log.last_index() > last {
-                        // Raft appended an automatic joint-leave entry. Drive
-                        // replication without waiting for a later write/tick;
-                        // Ready still fences messages behind its log sync.
-                        self.node.raft.bcast_append();
-                    }
-                    let entry = self
-                        .apply
-                        .pop_front()
-                        .ok_or(RuntimeError::StaleCompletion)?;
-                    self.apply_bytes -= entry.entry.compute_size() as usize + 128;
-                    self.applying = None;
                     // A fresh installed leaf has this exact local Raft
                     // position. Metadata entries and snapshots do not.
-                    if next.marker().root().last_mutation() == Some(ticket.position) {
-                        self.applied_writes = self.applied_writes.saturating_add(1);
+                    let write = next.marker().root().last_mutation() == Some(ticket.position);
+                    self.applying = None;
+                    self.finish_apply((*next).clone(), u64::from(write))?;
+                    if submitted {
+                        self.persisted(*next)?;
+                        self.unwritten = Unwritten::default();
                     }
-                    self.current = *next;
-                    if self
-                        .pending_park
-                        .as_ref()
-                        .is_some_and(|pending| pending.abort == Some(ticket.position))
-                    {
-                        self.pending_park = None;
-                        self.refresh_execution_fence();
-                    } else if self.waking_after.is_some() {
-                        self.refresh_execution_fence();
-                    }
-                    self.proposals.applied(ticket.position);
                     // Physical preparation and publication have settled. Its
                     // reservation must not deadlock admission of Applied.
                     ticket.admission = None;
@@ -4213,30 +4460,45 @@ impl CellGroupOwner {
                     } else {
                         return Ok(None);
                     }
-                    if self.root_settlement == Some(RootSettlement::Standalone) {
-                        self.root_settlement = None;
-                        self.flush_due = false;
-                        self.phase = Some(Phase::Root(false, None));
+                    // Commit first, whatever Ready work follows: this needs no
+                    // I/O, and callers wait for exactly this.
+                    if settle_in_background {
+                        if let Some(applied) = self.apply_in_memory()? {
+                            return Ok(Some(applied));
+                        }
+                    }
+                    if let Some(settlement) = self
+                        .root_settlement
+                        .take_if(|settlement| settlement.stage == SettlementStage::Standalone)
+                    {
+                        self.phase = Some(Phase::Root(Box::new(settlement.root), false, None));
                         continue;
                     }
                     if settle_in_background
                         && self.root_settlement.is_none()
                         && self.applying.is_none()
                         && self.checkpoint.is_none()
-                        && (self.flush_due
-                            || self.durable_wanted.load(Ordering::Acquire) != 0
-                            || !self.apply.is_empty())
                     {
-                        let lag = self.durable_lag()?;
+                        let lag = self.durable_lag();
                         if lag != 0 && self.root_flush_due(lag) {
                             // Begin even when RawNode already has more work.
                             // A sustained append stream must not delay release
                             // of the retained log or a durable-root waiter.
-                            if !self.current.barriers.settled() {
-                                self.root_settlement = Some(RootSettlement::Running);
+                            let settled = self.current.barriers.settled();
+                            self.group.settle_applied(self.current.marker())?;
+                            self.root_settlement = Some(RootSettlement {
+                                root: self.current.clone(),
+                                stage: if settled {
+                                    SettlementStage::Ready
+                                } else {
+                                    SettlementStage::Running
+                                },
+                            });
+                            self.unwritten = Unwritten::default();
+                            self.root_unsealed_since_ms = None;
+                            if !settled {
                                 return Ok(None);
                             }
-                            self.root_settlement = Some(RootSettlement::Ready);
                         }
                     }
                     // Include one already-pending Ready, then freeze the finite
@@ -4264,10 +4526,14 @@ impl CellGroupOwner {
                                 announced: false,
                             });
                         }
-                        if self.root_settlement == Some(RootSettlement::Ready) {
+                        if let Some(settlement) = self
+                            .root_settlement
+                            .as_mut()
+                            .filter(|settlement| settlement.stage == SettlementStage::Ready)
+                        {
                             // Offer the settled root to one pending Ready. Even
                             // continuous ineligible Ready work cannot defer it.
-                            self.root_settlement = Some(RootSettlement::Standalone);
+                            settlement.stage = SettlementStage::Standalone;
                         }
                         let ready = self.node.ready();
                         if !ready.snapshot().is_empty()
@@ -4344,15 +4610,19 @@ impl CellGroupOwner {
                                 && write.hard_state.as_ref().is_none_or(|hard| {
                                     hard.term == durable.term && hard.vote == durable.vote
                                 })
-                                && self.durable_lag()? != 0
                                 // Settling deferred syncs would delay this Ready's log sync.
                                 && !self.settling_root()
-                                && self.current.barriers.settled()
                             {
-                                write.group_manifest = Some(self.current.clone());
-                                self.folded_root = Some(self.current.marker().clone());
-                                self.root_settlement = None;
-                                self.flush_due = false;
+                                let root = match self.root_settlement.take() {
+                                    Some(settlement) => Some(settlement.root),
+                                    None => (self.durable_lag() != 0
+                                        && self.current.barriers.settled())
+                                    .then(|| self.current.clone()),
+                                };
+                                if let Some(root) = root {
+                                    write.group_manifest = Some(root.clone());
+                                    self.folded_root = Some(Box::new(root));
+                                }
                             }
                             return self.persistence(write).map(Some);
                         }
@@ -4364,14 +4634,20 @@ impl CellGroupOwner {
                     if self.settling_root() {
                         return Ok(None);
                     }
-                    let lag = self.durable_lag()?;
-                    let due = lag != 0
-                        && (self.root_flush_due(lag)
-                            || self.root_settlement == Some(RootSettlement::Ready));
-                    self.flush_due = false;
-                    if due {
-                        self.root_settlement = None;
-                        self.phase = Some(Phase::Root(false, None));
+                    let lag = self.durable_lag();
+                    let root = match self.root_settlement.take() {
+                        Some(settlement) => Some(settlement.root),
+                        None => {
+                            (lag != 0 && self.root_flush_due(lag)).then(|| self.current.clone())
+                        }
+                    };
+                    if let Some(root) = root {
+                        if !root.barriers.written() {
+                            // Only a settlement writes an in-memory root, and
+                            // the runtime is the only caller that runs one.
+                            return Err(RuntimeError::Protocol("unwritten root flush".into()));
+                        }
+                        self.phase = Some(Phase::Root(Box::new(root), false, None));
                         continue;
                     }
                     if let Some(index) = configuration_index {
@@ -4425,7 +4701,9 @@ impl CellGroupOwner {
         &self,
         entry: &Entry,
     ) -> Option<Arc<std::sync::OnceLock<CellGroupApplyPrefetch>>> {
-        if self.options.max_events < 2
+        // In-memory apply takes an ordinary successor without any files.
+        if self.deferred_apply.is_some()
+            || self.options.max_events < 2
             || self.current.marker().root().depth() > 14
             || entry.get_entry_type() != EntryType::EntryNormal
             || entry.data.is_empty()
@@ -4820,6 +5098,37 @@ impl Drop for CellGroupOwner {
     }
 }
 
+/// Protocol settings of one group replica. Members check what they accept from
+/// each other, so the size limits have to suit a peer with the same options.
+fn raft_config(options: &RaftRuntimeOptions, member: MemberId, applied: u64) -> Config {
+    Config {
+        id: member.get(),
+        applied,
+        election_tick: super::read_lease::ELECTION_TICKS as usize,
+        heartbeat_tick: 2,
+        check_quorum: true,
+        pre_vote: true,
+        read_only_option: ::raft::ReadOnlyOption::Safe,
+        // This counts entries alone, while a peer bounds the encoded message.
+        // Framing adds at most half to the smallest entry.
+        max_size_per_msg: (options.max_message_bytes / 2) as u64,
+        max_inflight_msgs: 8,
+        max_uncommitted_size: options.max_group_apply_bytes as u64,
+        // A valid entry has at least four encoded bytes (term/index). Its
+        // retained accounting adds 128 bytes. Budget for those small
+        // entries as well as payloads; raft-rs may still return one entry
+        // larger than this soft byte cap to guarantee progress.
+        max_committed_size_per_ready: (options.max_message_bytes / 66).max(1) as u64,
+        // Proposals collected for one Ready travel as one append.
+        batch_append: true,
+        // Under load the next append carries a commit to the followers. The
+        // last commit in flight is still announced: followers serve reads too,
+        // and those wait for it. Fixtures with manual ticks count messages.
+        skip_bcast_commit: options.tick_interval_ms.is_some(),
+        ..Default::default()
+    }
+}
+
 /// Only an existing voter that remains a voter can lead across both cuts.
 /// In particular a caught-up learner is still ineligible before promotion.
 fn retained_handoff_target(
@@ -4856,3 +5165,7 @@ fn retained_handoff_requires_a_caught_up_voter_on_both_sides() {
     );
     assert_eq!(retained_handoff_target(2, &[2], &[2], |_| true), None);
 }
+
+#[cfg(test)]
+#[path = "owner_tests.rs"]
+mod tests;

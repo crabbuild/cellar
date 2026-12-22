@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 const TAIL_DOMAIN: &str = "cellar-cell-group-archive-tail-1";
 const TAIL_READ_WINDOW: usize = 2;
+/// Entries of one cut share objects up to this size; a larger one is alone.
+const SEGMENT_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -122,7 +124,79 @@ pub(super) struct Tail {
 pub(super) struct EntryObject {
     index: u64,
     term: u64,
+    /// The encoded length. Consecutive entries that name one object follow
+    /// each other in it, and together they are all of it.
+    bytes: u64,
     pub object: Object,
+}
+
+/// Consecutive entries with their encodings joined into one object body.
+struct Segment {
+    entries: Vec<(u64, u64, u64)>,
+    bytes: Vec<u8>,
+}
+
+impl Segment {
+    fn pack(entries: Vec<(u64, u64, Vec<u8>)>) -> Vec<Self> {
+        let mut segments: Vec<Self> = Vec::new();
+        for (index, term, bytes) in entries {
+            let descriptor = (index, term, bytes.len() as u64);
+            match segments
+                .last_mut()
+                .filter(|segment| segment.bytes.len() + bytes.len() <= SEGMENT_BYTES)
+            {
+                Some(segment) => {
+                    segment.entries.push(descriptor);
+                    segment.bytes.extend_from_slice(&bytes);
+                }
+                None => segments.push(Self {
+                    entries: vec![descriptor],
+                    bytes,
+                }),
+            }
+        }
+        segments
+    }
+
+    fn describe(
+        entries: Vec<(u64, u64, u64)>,
+        object: &Object,
+    ) -> impl Iterator<Item = EntryObject> + '_ {
+        entries.into_iter().map(|(index, term, bytes)| EntryObject {
+            index,
+            term,
+            bytes,
+            object: object.clone(),
+        })
+    }
+
+    /// The runs of entries that share one object, in log order.
+    fn runs(entries: &[EntryObject]) -> impl Iterator<Item = &[EntryObject]> {
+        entries.chunk_by(|a, b| a.object == b.object)
+    }
+
+    /// Split the verified body of each run at its entry lengths.
+    fn split(
+        entries: &[EntryObject],
+        bodies: Vec<bytes::Bytes>,
+        limit: usize,
+    ) -> Result<Vec<raft::prelude::Entry>> {
+        let mut decoded = Vec::with_capacity(entries.len());
+        for (mut body, run) in bodies.into_iter().zip(Self::runs(entries)) {
+            for expected in run {
+                let length = usize::try_from(expected.bytes)
+                    .ok()
+                    .filter(|length| *length <= body.len())
+                    .ok_or(CellGroupArchiveError::Invalid("tail segment length"))?;
+                let entry = tail_codec::decode(&body.split_to(length), limit)?;
+                if entry.index != expected.index || entry.term != expected.term {
+                    return Err(CellGroupArchiveError::Invalid("tail entry descriptor"));
+                }
+                decoded.push(entry);
+            }
+        }
+        Ok(decoded)
+    }
 }
 
 impl Tail {
@@ -153,19 +227,22 @@ impl Tail {
         let mut index = self.base.position().index.get();
         let mut term = self.base.position().term.get();
         let mut bytes = 0u64;
-        for entry in &self.entries {
-            index = index.checked_add(1).ok_or(CellGroupArchiveError::Limit)?;
-            if entry.index != index
-                || entry.term < term
-                || entry.object.length == 0
-                || entry.object.length > limits.max_tail_bytes as u64
-            {
-                return Err(CellGroupArchiveError::Invalid("tail continuity"));
+        for segment in Segment::runs(&self.entries) {
+            let start = bytes;
+            for entry in segment {
+                index = index.checked_add(1).ok_or(CellGroupArchiveError::Limit)?;
+                if entry.index != index || entry.term < term || entry.bytes == 0 {
+                    return Err(CellGroupArchiveError::Invalid("tail continuity"));
+                }
+                term = entry.term;
+                bytes = bytes
+                    .checked_add(entry.bytes)
+                    .ok_or(CellGroupArchiveError::Limit)?;
             }
-            term = entry.term;
-            bytes = bytes
-                .checked_add(entry.object.length)
-                .ok_or(CellGroupArchiveError::Limit)?;
+            let object = &segment[0].object;
+            if object.length != bytes - start || object.length > limits.max_tail_bytes as u64 {
+                return Err(CellGroupArchiveError::Invalid("tail segment length"));
+            }
         }
         if bytes != self.bytes || term != self.cut.marker.position().term.get() {
             return Err(CellGroupArchiveError::Invalid("tail total/final term"));
@@ -682,34 +759,33 @@ impl CellGroupArchiveUpload {
         // tail workspace. Upload pairs under that admission. Join both PUTs
         // and their confirmations even on failure, then append in log order.
         // A failed pair must not start another pair or publish a partial index.
-        let upload = async |(index, term, entry)| {
-            let object = self.put("entries", entry, limits.max_tail_bytes).await?;
-            Ok::<_, CellGroupArchiveError>(EntryObject {
-                index,
-                term,
-                object,
-            })
+        let upload = async |segment: Segment| {
+            let object = self
+                .put("entries", segment.bytes, limits.max_tail_bytes)
+                .await?;
+            Ok::<_, CellGroupArchiveError>((segment.entries, object))
         };
-        let mut entries = captured.entries.into_iter();
+        let mut segments = Segment::pack(captured.entries).into_iter();
         let mut pending = None;
-        while let Some(first) = entries.next() {
-            let Some(second) = entries.next() else {
-                // The final unpaired entry (usually the only change) can
+        while let Some(first) = segments.next() {
+            let Some(second) = segments.next() else {
+                // The final unpaired segment (usually the only one) can
                 // share the two-write window with its immutable tail index.
-                // Bind the exact generation before encoding the descriptor.
-                let (index, term, bytes) = first;
-                let plan =
-                    self.plan_put(super::graph::Kind::Entries, bytes, limits.max_tail_bytes)?;
-                tail.entries.push(EntryObject {
-                    index,
-                    term,
-                    object: plan.object().clone(),
-                });
+                // Bind the exact generation before encoding the descriptors.
+                let plan = self.plan_put(
+                    super::graph::Kind::Entries,
+                    first.bytes,
+                    limits.max_tail_bytes,
+                )?;
+                tail.entries
+                    .extend(Segment::describe(first.entries, plan.object()));
                 pending = Some(plan);
                 break;
             };
             let (a, b) = futures_util::future::join(upload(first), upload(second)).await;
-            tail.entries.extend([a?, b?]);
+            for (entries, object) in [a?, b?] {
+                tail.entries.extend(Segment::describe(entries, &object));
+            }
         }
         tail.bytes = total_bytes;
         tail.validate(self, limits)?;
@@ -732,11 +808,11 @@ impl CellGroupArchiveUpload {
             .await
             .map_err(CellGroupArchiveError::Worker)??;
         let index = self.put("tails", encoded, self.limits.max_index_bytes);
-        let object = if let Some(entry) = pending {
+        let object = if let Some(segment) = pending {
             // Neither object selects a head. Join both confirmations on every
             // outcome before returning a witness or releasing the admission.
-            let (entry, index) = futures_util::future::join(entry.confirm(), index).await;
-            entry?;
+            let (segment, index) = futures_util::future::join(segment.confirm(), index).await;
+            segment?;
             index?
         } else {
             index.await?
@@ -849,32 +925,32 @@ impl CellGroupArchive {
                         reference.object(),
                         reference.generation(),
                     )?;
-                    for entry in &tail.entries {
+                    for segment in Segment::runs(&tail.entries) {
                         graph.insert(
                             super::graph::Kind::Entries,
-                            entry.object.clone(),
+                            segment[0].object.clone(),
                             reference.generation(),
                         )?;
                     }
                 }
-                let mut encoded = Vec::with_capacity(tail.entries.len());
+                let mut encoded = Vec::new();
                 // The validated sum of all encoded entries is charged to the
                 // tail pool's existing four-copy workspace. Overlap two body
                 // downloads without tasks, retaining descriptor order for the
                 // independent decode/replay below. On error, stop extending
                 // the window and join its remaining reads before releasing I/O
                 // or replay admission, including their owned response buffers.
-                let mut remaining = tail.entries.iter();
+                let mut remaining = Segment::runs(&tail.entries);
                 let mut reads = FuturesOrdered::new();
                 let mut failure = None;
                 loop {
                     while failure.is_none() && reads.len() < TAIL_READ_WINDOW {
-                        let Some(entry) = remaining.next() else {
+                        let Some(segment) = remaining.next() else {
                             break;
                         };
                         reads.push_back(self.read_verified(
                             super::graph::Kind::Entries,
-                            &entry.object,
+                            &segment[0].object,
                             limits.max_tail_bytes,
                             reuse,
                         ));
@@ -888,29 +964,18 @@ impl CellGroupArchive {
                         _ => (),
                     }
                 }
-                drop(reads);
+                drop((reads, remaining));
                 if let Some(error) = failure {
                     return Err(error);
                 }
                 let retained = retention.clone();
                 let retained_io = io.clone();
-                let descriptors = tail.entries;
-                let entries = self
+                let (tail, entries) = self
                     .physical(domain, move || {
                         let (_retained, _io) = (retained, retained_io);
-                        encoded
-                            .into_iter()
-                            .zip(descriptors)
-                            .map(|(bytes, expected)| {
-                                let entry = tail_codec::decode(&bytes, limits.max_tail_bytes)?;
-                                if entry.index != expected.index || entry.term != expected.term {
-                                    return Err(CellGroupArchiveError::Invalid(
-                                        "tail entry descriptor",
-                                    ));
-                                }
-                                Ok(entry)
-                            })
-                            .collect::<Result<Vec<_>>>()
+                        let entries =
+                            Segment::split(&tail.entries, encoded, limits.max_tail_bytes)?;
+                        Ok::<_, CellGroupArchiveError>((tail, entries))
                     })
                     .await
                     .map_err(|_| CellGroupArchiveError::Stopped)?
@@ -950,5 +1015,74 @@ impl CellGroupArchive {
             }))
             .await
             .map_err(|_| CellGroupArchiveError::Stopped)?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use raft::prelude::Entry;
+
+    const LIMIT: usize = 4 * SEGMENT_BYTES;
+
+    /// Entries 5 to 11, with data of these sizes.
+    fn log() -> Vec<Entry> {
+        let half = SEGMENT_BYTES / 2;
+        (5..)
+            .zip([10, 20, SEGMENT_BYTES, 30, half, half, 40])
+            .map(|(index, size)| Entry {
+                index,
+                term: 3,
+                data: vec![index as u8; size].into(),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    fn uploaded() -> (Vec<EntryObject>, Vec<bytes::Bytes>) {
+        let encoded = log()
+            .iter()
+            .map(|entry| {
+                let bytes = tail_codec::encode(entry, LIMIT).unwrap();
+                (entry.index, entry.term, bytes)
+            })
+            .collect();
+        let mut entries = Vec::new();
+        let mut bodies = Vec::new();
+        for segment in Segment::pack(encoded) {
+            let object = Object::of([1; 32], 1, &segment.bytes);
+            entries.extend(Segment::describe(segment.entries, &object));
+            bodies.push(segment.bytes.into());
+        }
+        (entries, bodies)
+    }
+
+    #[test]
+    fn entries_share_objects_and_split_back_into_themselves() {
+        let (entries, bodies) = uploaded();
+        // A large entry is alone, and no other object exceeds the size limit.
+        let runs: Vec<_> = Segment::runs(&entries).map(<[_]>::len).collect();
+        assert_eq!(runs, [2, 1, 2, 2]);
+        for (run, body) in runs.iter().zip(&bodies) {
+            assert!(*run == 1 || body.len() <= SEGMENT_BYTES);
+        }
+        assert_eq!(Segment::split(&entries, bodies, LIMIT).unwrap(), log());
+    }
+
+    #[test]
+    fn a_descriptor_must_match_the_entry_it_names() {
+        let changes: [fn(&mut EntryObject); 4] = [
+            |entry| entry.index += 1,
+            |entry| entry.term += 1,
+            |entry| entry.bytes += 1,
+            |entry| entry.bytes -= 1,
+        ];
+        for change in changes {
+            for position in 0..log().len() {
+                let (mut entries, bodies) = uploaded();
+                change(&mut entries[position]);
+                assert!(Segment::split(&entries, bodies, LIMIT).is_err());
+            }
+        }
     }
 }

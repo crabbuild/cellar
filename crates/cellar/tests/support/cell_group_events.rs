@@ -544,7 +544,9 @@ async fn qualify_host(
                 cluster.hosts.truncate(1);
                 for operation in ["events", "emit"] {
                     let (status, body) = public_request(&cluster, 0, operation).await?;
-                    ensure!(status == 503 && ["DeadlineExceeded", "Unavailable", "NotReady", "Timeout"].iter().any(|code| body.contains(code)),
+                    // A stateless command reads nothing first, so its own
+                    // refusal says that the last replica cannot lead.
+                    ensure!(status == 503 && ["DeadlineExceeded", "Unavailable", "NotReady", "NotLeader", "Timeout"].iter().any(|code| body.contains(code)),
                         "quorum EventStream refusal {operation}: {status} {body}");
                 }
                 Ok::<_, anyhow::Error>(())

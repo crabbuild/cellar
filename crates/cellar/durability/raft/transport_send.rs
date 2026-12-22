@@ -163,27 +163,38 @@ impl State {
         // reading replies can deadlock when either socket/TLS buffer fills.
         let (mut reader, mut writer) = tokio::io::split(stream);
         let write = async {
+            let mut shared = Vec::new();
             for (request, head) in requests.iter().zip(&heads) {
+                if !shared.is_empty() && shared.len() + request.body.len() > SHARED_WRITE_BYTES {
+                    write_shared(&mut writer, &mut shared).await?;
+                }
+                // Checked after any wait, so no frame leaves for an old route.
                 if !self.current(request) {
                     return Err(TransportError::StalePeer);
                 }
-                write_frame(&mut writer, head, &request.body).await?;
+                if request.body.len() > SHARED_WRITE_BYTES {
+                    write_frame(&mut writer, head, &request.body).await?;
+                } else {
+                    push_frame(&mut shared, head, &request.body);
+                }
+            }
+            if !shared.is_empty() {
+                write_shared(&mut writer, &mut shared).await?;
             }
             Ok(())
         };
         let read = async {
             for ((request, head), outcome) in requests.iter().zip(&heads).zip(outcomes) {
                 let response = read_head(&mut reader, &self.options, lane, true).await?;
-                let result =
-                    match response.response(&self.auth, exporter, &request.header, &head.tag)? {
-                        Disposition::Accepted if self.current(request) => Ok(()),
-                        Disposition::Accepted | Disposition::StalePeer => {
-                            Err(TransportError::StalePeer)
-                        }
-                        Disposition::UnknownGroup => Err(TransportError::UnknownGroup),
-                        Disposition::Overloaded => Err(TransportError::Overloaded),
-                        Disposition::Refused => Err(TransportError::Refused),
-                    };
+                let result = match response.response(&self.auth, exporter, &head.tag)? {
+                    Disposition::Accepted if self.current(request) => Ok(()),
+                    Disposition::Accepted | Disposition::StalePeer => {
+                        Err(TransportError::StalePeer)
+                    }
+                    Disposition::UnknownGroup => Err(TransportError::UnknownGroup),
+                    Disposition::Overloaded => Err(TransportError::Overloaded),
+                    Disposition::Refused => Err(TransportError::Refused),
+                };
                 *outcome = Some(result.clone());
                 result?;
             }

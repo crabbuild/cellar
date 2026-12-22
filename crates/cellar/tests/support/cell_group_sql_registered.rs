@@ -311,7 +311,35 @@ pub(super) async fn setup_in_with_callback_blocker(
     filesystem: Arc<dyn cellar_ltx::FileSystem>,
     callback_blocker: bool,
 ) -> Result<(RuntimeCluster, GroupRoute, CellHistory, CellHistory)> {
-    let cluster = birth(rooted, class, root, filesystem.clone()).await?;
+    setup_in_with_options(
+        rooted,
+        class,
+        root,
+        filesystem,
+        callback_blocker,
+        RaftRuntimeOptions::default(),
+    )
+    .await
+}
+
+/// Every entry's files are written before it serves, so a held file write
+/// leaves that entry committed but unapplied in both image modes.
+pub(super) fn written_applies() -> RaftRuntimeOptions {
+    RaftRuntimeOptions {
+        root_seal_interval_ms: Some(0),
+        ..Default::default()
+    }
+}
+
+pub(super) async fn setup_in_with_options(
+    rooted: bool,
+    class: &RaftClass,
+    root: tempfile::TempDir,
+    filesystem: Arc<dyn cellar_ltx::FileSystem>,
+    callback_blocker: bool,
+    options: RaftRuntimeOptions,
+) -> Result<(RuntimeCluster, GroupRoute, CellHistory, CellHistory)> {
+    let cluster = birth(rooted, class, root, filesystem.clone(), options).await?;
     setup_cluster_named_with_callback_blocker(
         rooted,
         cluster,
@@ -329,7 +357,14 @@ pub(super) async fn setup_with_warm_readers(
     warm_readers: usize,
 ) -> Result<(RuntimeCluster, GroupRoute, CellHistory, CellHistory)> {
     let filesystem: Arc<dyn cellar_ltx::FileSystem> = Arc::new(DirectFileSystem);
-    let cluster = birth(true, class, tempfile::tempdir()?, filesystem.clone()).await?;
+    let cluster = birth(
+        true,
+        class,
+        tempfile::tempdir()?,
+        filesystem.clone(),
+        RaftRuntimeOptions::default(),
+    )
+    .await?;
     setup_cluster_with_pools(
         true,
         cluster,
@@ -351,9 +386,10 @@ async fn birth(
     class: &RaftClass,
     root: tempfile::TempDir,
     filesystem: Arc<dyn cellar_ltx::FileSystem>,
+    options: RaftRuntimeOptions,
 ) -> Result<Cluster> {
     Cluster::with_store_birth(
-        RaftRuntimeOptions::default(),
+        options,
         root,
         filesystem,
         class.schema_digest(),

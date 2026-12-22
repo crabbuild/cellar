@@ -102,6 +102,7 @@ pub(crate) enum Operation {
     CellCheckpointHandoff,
     CellCheckpointProof,
     CellRootSettle,
+    CellRootWrite,
     CellRootSettleAppendWait,
     ObjectList,
     ObjectDelete,
@@ -141,7 +142,7 @@ pub(crate) enum Operation {
     ArchiveJobAdopt,
 }
 
-const OPERATIONS: [Operation; 102] = [
+const OPERATIONS: [Operation; 103] = [
     Operation::EngineQueue,
     Operation::EngineFileSync,
     Operation::EngineDirectorySync,
@@ -207,6 +208,7 @@ const OPERATIONS: [Operation; 102] = [
     Operation::CellCheckpointHandoff,
     Operation::CellCheckpointProof,
     Operation::CellRootSettle,
+    Operation::CellRootWrite,
     Operation::CellRootSettleAppendWait,
     Operation::ObjectList,
     Operation::ObjectDelete,
@@ -314,6 +316,7 @@ impl Operation {
             Self::CellCheckpointHandoff => "cell_checkpoint_handoff",
             Self::CellCheckpointProof => "cell_checkpoint_proof",
             Self::CellRootSettle => "cell_root_settle",
+            Self::CellRootWrite => "cell_root_write",
             Self::ObjectList => "object_list",
             Self::ObjectDelete => "object_delete",
             Self::SqlCreditWait => "sql_credit_wait",
@@ -444,7 +447,7 @@ pub(crate) enum Counter {
     CellReadCohortRefusals,
     /// Cell reads that waited for a node read pin or runtime request slot.
     CellReadCapacityWaits,
-    /// Public stateless ingress calls that waited for control metadata credit.
+    /// Application calls that waited for ingress credit before routing.
     CellIngressAdmissionWaits,
     /// Immutable reads refused by the node or group SQL byte/item bank. The
     /// node and group counters also count these, beside staging refusals.
@@ -469,7 +472,6 @@ pub(crate) enum Counter {
     CellNameSelections,
     CellBindingRecoveryClaims,
     CellBindingRecoverySettlements,
-    CellIngressSequenceHints,
     CellApplyPreparedPairs,
     CellApplyPrefetchHits,
     CellApplyPrefetchEvictions,
@@ -508,6 +510,10 @@ pub(crate) enum Counter {
     EngineGroupCommitLingers,
     EngineGroupCommitLingerJoins,
     SqlQueryWarmHits,
+    SqlQueryWriterHits,
+    CellUpdateProofs,
+    CellUpdatePreviews,
+    CellMemoryApplies,
     CheckpointCutsHeld,
     CheckpointCutsRefusedSources,
     CheckpointCutsRefusedBytes,
@@ -520,7 +526,7 @@ pub(crate) enum Counter {
     CheckpointOverloadedRetries,
 }
 
-const COUNTERS: [Counter; 144] = [
+const COUNTERS: [Counter; 147] = [
     Counter::EngineReadBytes,
     Counter::EngineWriteRequestedBytes,
     Counter::EngineWriteCompletedBytes,
@@ -604,7 +610,6 @@ const COUNTERS: [Counter; 144] = [
     Counter::CellNameSelections,
     Counter::CellBindingRecoveryClaims,
     Counter::CellBindingRecoverySettlements,
-    Counter::CellIngressSequenceHints,
     Counter::CellApplyPreparedPairs,
     Counter::CellApplyPrefetchHits,
     Counter::CellApplyPrefetchEvictions,
@@ -655,6 +660,10 @@ const COUNTERS: [Counter; 144] = [
     Counter::EngineGroupCommitLingers,
     Counter::EngineGroupCommitLingerJoins,
     Counter::SqlQueryWarmHits,
+    Counter::SqlQueryWriterHits,
+    Counter::CellUpdateProofs,
+    Counter::CellUpdatePreviews,
+    Counter::CellMemoryApplies,
     Counter::CheckpointCutsHeld,
     Counter::CheckpointCutsRefusedSources,
     Counter::CheckpointCutsRefusedBytes,
@@ -719,7 +728,6 @@ impl Counter {
             Self::CellCommandSubmissionRejections => "cell_command_submission_rejections",
             Self::CellCommandSettlementOverloads => "cell_command_settlement_overloads",
             Self::CellCommandDeadlineRefusals => "cell_command_deadline_refusals",
-            Self::CellIngressSequenceHints => "cell_ingress_sequence_hints",
             Self::CellApplyPreparedPairs => "cell_apply_prepared_pairs",
             Self::CellApplyPrefetchHits => "cell_apply_prefetch_hits",
             Self::CellApplyPrefetchEvictions => "cell_apply_prefetch_evictions",
@@ -752,6 +760,10 @@ impl Counter {
             Self::EngineGroupCommitLingers => "engine_group_commit_lingers",
             Self::EngineGroupCommitLingerJoins => "engine_group_commit_linger_joins",
             Self::SqlQueryWarmHits => "sql_query_warm_hits",
+            Self::SqlQueryWriterHits => "sql_query_writer_hits",
+            Self::CellUpdateProofs => "cell_update_proofs",
+            Self::CellUpdatePreviews => "cell_update_previews",
+            Self::CellMemoryApplies => "cell_memory_applies",
             Self::CheckpointCutsHeld => "checkpoint_cuts_held",
             Self::CheckpointCutsRefusedSources => "checkpoint_cuts_refused_sources",
             Self::CheckpointCutsRefusedBytes => "checkpoint_cuts_refused_bytes",

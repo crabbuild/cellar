@@ -353,6 +353,9 @@ impl NodeExtentStore {
                 (current.binding().checksum != 0).then_some(current.binding().checksum);
             let mut actual_pages = 0usize;
             let mut actual_decoded = 0u64;
+            // Consecutive deltas without page checksums promise only their last
+            // image. Write that one instead of every extent once per file.
+            let mut deltas = Vec::new();
             for segment in &update.segments {
                 let mut decode = limits.decode;
                 decode.max_pages = decode
@@ -388,6 +391,19 @@ impl NodeExtentStore {
                 actual_decoded = actual_decoded
                     .checked_add(file.decoded_bytes())
                     .ok_or(ApplyError::Limit)?;
+                if file.header().no_checksum() && !file.header().is_snapshot() {
+                    deltas.push(file);
+                    continue;
+                }
+                current = self.apply_image_deltas(
+                    current,
+                    std::mem::take(&mut deltas),
+                    buffer,
+                    &mut rolling,
+                    &mut work,
+                    &mut deferred,
+                    write_sync,
+                )?;
                 current = self.apply_image_file(
                     &current,
                     &file,
@@ -398,6 +414,15 @@ impl NodeExtentStore {
                     write_sync,
                 )?;
             }
+            current = self.apply_image_deltas(
+                current,
+                deltas,
+                buffer,
+                &mut rolling,
+                &mut work,
+                &mut deferred,
+                write_sync,
+            )?;
             // Preflight requires a nonempty chain. Every apply_image_file,
             // including the final cut, has independently checked its physical
             // SQLite geometry before returning this exact manifest.
@@ -435,6 +460,31 @@ impl NodeExtentStore {
         };
         let geometry_only = manifest.with_updates(binding, manifest.geometry(), &[])?;
         self.check_image(&geometry_only, buffer, work, sync)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_image_deltas(
+        &self,
+        before: ExtentManifest,
+        mut files: Vec<ltx::BoundedLtx>,
+        buffer: &mut [u8],
+        rolling: &mut Option<u64>,
+        work: &mut RootApplyWork,
+        deferred: &mut DeferredSyncs,
+        sync: DirectorySync,
+    ) -> Result<ExtentManifest, StoreError> {
+        let file = match files.len() {
+            0 => return Ok(before),
+            1 => files.remove(0),
+            _ => {
+                // No page checksum describes the images skipped here. A later
+                // checksummed file recomputes its own from the complete image.
+                *rolling = None;
+                ltx::BoundedLtx::merge(files, page_count(before.geometry()))
+                    .ok_or(ApplyError::MissingPage)?
+            }
+        };
+        self.apply_image_file(&before, &file, buffer, rolling, work, deferred, sync)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -485,20 +535,7 @@ impl NodeExtentStore {
         {
             return Err(ApplyError::Checksum.into());
         }
-        let mut next = old_count + 1;
-        for (page, _) in file.pages().iter().filter(|(page, _)| *page > old_count) {
-            if next == lock {
-                next += 1;
-            }
-            if *page != next {
-                return Err(ApplyError::MissingPage.into());
-            }
-            next += 1;
-        }
-        if next == lock {
-            next += 1;
-        }
-        if next <= header.commit {
+        if !file.covers_growth(old_count) {
             return Err(ApplyError::MissingPage.into());
         }
         let mut touched: BTreeSet<_> = file

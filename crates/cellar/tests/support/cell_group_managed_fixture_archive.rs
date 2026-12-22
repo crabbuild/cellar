@@ -22,7 +22,10 @@ use rand::RngCore as _;
 pub fn configure(config: &mut RaftCellsConfig) {
     config.shared.checkpoints = Some(checkpoint_limits());
     config.shared.archive = Some(CellGroupNodeArchiveOptions {
-        io: Default::default(),
+        io: CellGroupArchiveLimits {
+            background_interval_ms: 100,
+            ..Default::default()
+        },
         uploads: Default::default(),
         tails: Default::default(),
     });

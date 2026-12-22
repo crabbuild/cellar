@@ -149,7 +149,7 @@ fn binding() -> ImageBinding {
 }
 
 #[test]
-fn extent_inspection_amortizes_wal_reads_without_skipping_prefix_validation() {
+fn extent_inspection_reads_each_committed_frame_once_until_the_log_doubles() {
     for page_size in [512, 4096, 65536] {
         let root = tempfile::tempdir().unwrap();
         let reads = Arc::new(Mutex::new(Reads::default()));
@@ -194,16 +194,56 @@ fn extent_inspection_amortizes_wal_reads_without_skipping_prefix_validation() {
         assert_eq!(same.work().image_bytes_read, 0);
         {
             let cost = reads.lock().unwrap();
-            assert!(
-                cost.calls > 0,
-                "unchanged cuts still reverify actual WAL bytes"
-            );
-            assert!(cost.max_length <= WINDOW);
-            assert!(cost.calls <= wal_length.div_ceil(WINDOW as u64) + 8);
+            assert!(cost.calls > 0, "an unchanged cut still checks its header");
+            assert!(cost.calls <= 4, "an unchanged cut reread verified frames");
         }
+        writer
+            .execute_batch("CREATE TABLE extra(value BLOB); INSERT INTO extra VALUES(1);")
+            .unwrap();
+        *reads.lock().unwrap() = Reads::default();
+        let length = writer.serialize(MAIN_DB).unwrap().len() as u64;
+        let mut previous = observe_extents(&db, Some(&same), binding(), length, 64 << 20).unwrap();
+        assert!(
+            reads.lock().unwrap().calls <= 16,
+            "only new frames are read"
+        );
+        // A verified frame damaged later is refused before the log has doubled
+        // twice, whatever valid frames SQLite appends behind it.
+        let mut wal = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(db.wal_path())
+            .unwrap();
+        flip(&mut wal, 32 + 24 + 100);
+        let mut refused = false;
+        while !refused && std::fs::metadata(db.wal_path()).unwrap().len() < 4 * wal_length {
+            writer
+                .execute("UPDATE extra SET value=randomblob(65536)", [])
+                .unwrap();
+            let length = writer
+                .query_row("PRAGMA page_count", [], |row| row.get::<_, u64>(0))
+                .unwrap()
+                * u64::from(page_size);
+            match observe_extents(&db, Some(&previous), binding(), length, 64 << 20) {
+                Ok(observed) => previous = observed,
+                Err(_) => refused = true,
+            }
+        }
+        assert!(refused, "a damaged prefix outlived the log's growth");
+        flip(&mut wal, 32 + 24 + 100);
         drop(writer);
         db.close().unwrap();
     }
+}
+
+fn flip(file: &mut std::fs::File, offset: u64) {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let mut byte = [0];
+    file.seek(SeekFrom::Start(offset)).unwrap();
+    file.read_exact(&mut byte).unwrap();
+    byte[0] ^= 1;
+    file.seek(SeekFrom::Start(offset)).unwrap();
+    file.write_all(&byte).unwrap();
 }
 
 #[test]

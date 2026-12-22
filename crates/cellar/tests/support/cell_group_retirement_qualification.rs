@@ -309,6 +309,7 @@ fn check_image(
             options,
         )?,
         CellImagePin::Empty => anyhow::bail!("retained business cell is empty"),
+        CellImagePin::Pending(_) => anyhow::bail!("image is not written yet"),
     };
     let value: i64 = db.query_row("SELECT value FROM counter", [], |row| row.get(0))?;
     ensure!(value == expected);

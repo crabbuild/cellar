@@ -248,6 +248,9 @@ impl Storage {
                     verify_existing,
                     prepared_image,
                 )?;
+                if prepared.effects != mutation.effects {
+                    return Err(ExecutionError::Invalid("mutation effect summary"));
+                }
                 let leaf = CellManifestLeaf {
                     enrollment: old.enrollment.clone(),
                     version: cellar_logic::cell_group::CellVersion {

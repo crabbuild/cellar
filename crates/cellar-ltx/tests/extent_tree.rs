@@ -29,12 +29,20 @@ fn canonical_vector_matches_independent_length_prefixed_sha256_encoder() -> Resu
     let extent = ExtentId::of(&bytes)?;
     assert_eq!(
         hex(extent.bytes()),
-        "e1f9ae3922d967b0429939ca63cb53b5f385393f5b3d2119758bcfa2b1ae7b69"
+        "79ef52d4750581da35ae5474b1e25c520d8fd230c61960de02bc5079d95945b3"
+    );
+    // Two whole chunks and a short one, in order.
+    let chunked: Vec<u8> = (0..2 * 4096 + 512)
+        .map(|i| (i * 31 + i / 4096) as u8)
+        .collect();
+    assert_eq!(
+        hex(ExtentId::of(&chunked)?.bytes()),
+        "6abe47da42d84706d7ca79e307f4a53acf9ae886615b0b9184119920eab2576e"
     );
     let manifest = ExtentManifest::new(binding(), Geometry::new(4096, 4096)?, &[extent])?;
     assert_eq!(
         hex(manifest.root().bytes()),
-        "49829ecb25a273042c7177e262b69238ee2ca64e3dafb02db017e7bfc6733320"
+        "8d5fa86373ec9f08d4a1e2e888135c612a6ff429b8cfd08fda748234eb59e286"
     );
     assert_ne!(
         manifest.root().bytes(),

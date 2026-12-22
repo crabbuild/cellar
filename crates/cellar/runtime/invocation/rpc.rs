@@ -15,8 +15,6 @@ pub(crate) struct CallScope {
     pub deadline_ms: Option<u64>,
     pub parent_cancellation: Option<std::sync::Arc<crate::runtime::InvocationCancellation>>,
     pub signal: Option<cellar_native::web::AbortSignal>,
-    pub(crate) ingress_cursor:
-        Option<std::sync::Arc<crate::application::consensus::ingress_cursor::Cursor>>,
     pub(crate) kv_put_identity: Option<crate::application::kv::PutIdentity>,
     /// A shared-group binding child refused by its source node's full ordinary
     /// lane returns that known refusal instead of retrying within its deadline.
@@ -58,7 +56,6 @@ impl CallScope {
             deadline_ms,
             parent_cancellation: context.io.rpc_cancellation.get().cloned(),
             signal,
-            ingress_cursor: None,
             kv_put_identity: None,
             refuse_unadmitted: false,
             charged: false,

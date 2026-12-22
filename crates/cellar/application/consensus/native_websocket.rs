@@ -10,7 +10,6 @@ use crate::engine_api::RpcData;
 use crate::ws_registry::WsIn;
 use anyhow::{ensure, Context as _, Result};
 use sha2::{Digest as _, Sha256};
-use std::sync::Arc;
 
 pub(crate) const OPERATION: &str = "__cellar_websocket";
 const EVENT: &[u8] = b"CWSE\x01\x02";
@@ -74,14 +73,8 @@ impl Request {
 }
 
 /// Submit one event to the cell that `route` addresses, as one framework
-/// command under the original operation deadline. A session's events share
-/// its ingress cursor, so consecutive frames reuse the previous receipt's
-/// sequence hint.
-pub(crate) async fn submit(
-    route: &crate::ws_shared::Route,
-    cursor: Option<Arc<super::ingress_cursor::Cursor>>,
-    request: Request,
-) -> Result<u8> {
+/// command under the original operation deadline.
+pub(crate) async fn submit(route: &crate::ws_shared::Route, request: Request) -> Result<u8> {
     let services = crate::asyncrt::services();
     let deadline = crate::asyncrt::mono_ms()
         .checked_add(services.operation_deadline_ms()?)
@@ -110,12 +103,10 @@ pub(crate) async fn submit(
                 CommandFailure::Unavailable
             }
         })?;
-    let mut call_scope = crate::host_rpc::CallScope::default();
-    call_scope.ingress_cursor = cursor;
     owner
         .websocket_event(
             admitted,
-            call_scope.with_deadline(deadline),
+            crate::host_rpc::CallScope::default().with_deadline(deadline),
             deadline,
             route.configuration,
             request,

@@ -1,21 +1,24 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Checkpoint the preceding applied cut or an idle, archive-covered root.
-//! One bounded slot spans capture, reserved admission and durable publication.
+//! Checkpoint the cut before a held apply, or a root that this replica wrote.
+//! A cut the archive has not reached waits for it, because newer roots are only
+//! further away. One bounded slot spans capture, admission and publication.
 use super::*;
+use crate::raft::cache::GroupLog;
 use crate::raft::cell_groups::{
     checkpoint::Deferred, CellGroupApply, CellGroupCheckpointError, CellGroupCheckpointPool,
-    PreparedLocalCellGroupCheckpoint,
+    GroupManifest, PreparedGroupManifest, PreparedLocalCellGroupCheckpoint,
 };
-use crate::raft::performance::Counter;
+use crate::raft::performance::{Counter, Registry};
 use cellar_logic::cell_group::GroupHistory;
 use futures_util::{future::BoxFuture, stream::FuturesUnordered, StreamExt};
 
 #[derive(Clone, Copy, Debug)]
 pub struct CellGroupCheckpointPolicy {
     /// Entries since the persisted checkpoint (birth index before the first).
-    /// Select before a successor apply or when archive verification catches up.
-    /// A final suffix shorter than this interval is retained.
+    /// Select before a successor apply, after a root write or when archive
+    /// verification catches up. A final suffix shorter than this interval is
+    /// retained, unless the log fills half of its retention bank first.
     pub interval_entries: u64,
     /// Node-wide captures, admissions and pending syncs combined.
     pub max_parallel: usize,
@@ -49,9 +52,12 @@ impl Config {
     }
 }
 
+/// Part of a log bank that makes a checkpoint due before its interval.
+const LOG_SHARE: usize = 2;
+
 struct Entry {
     index: u64,
-    // An archive wake owns no successor. Never invent an apply ticket.
+    // A written root owns no successor. Never invent an apply ticket.
     work: Option<Box<CellGroupApply>>,
     admitted: bool,
     published: bool,
@@ -71,6 +77,23 @@ pub(super) enum Start {
     ApplyUndurable,
 }
 
+/// Whether a cut at `index` is worth a checkpoint. An interval longer than the
+/// retained log may grow would otherwise never come due: admission refuses the
+/// very entries that should reach it.
+fn due(
+    group: &GroupLog<GroupHistory>,
+    policy: CellGroupCheckpointPolicy,
+    index: u64,
+    previous: u64,
+) -> Result<bool, RuntimeError> {
+    let released = index.saturating_sub(previous);
+    Ok(released >= policy.interval_entries
+        || (released != 0
+            && group
+                .log_retention()
+                .map_or(Ok(false), |retention| retention.filled(LOG_SHARE))?))
+}
+
 type Captured = (GroupHistory, Result<Capture, CellGroupControllerError>);
 type Admitted = (GroupHistory, Result<(), CellGroupControllerError>);
 
@@ -82,8 +105,10 @@ pub(super) enum Completed {
 #[derive(Default)]
 pub(super) struct Manager {
     entries: BTreeMap<GroupHistory, Entry>,
+    /// Cuts that the archive has not reached, at most one per group.
     waiting: BTreeMap<GroupHistory, Deferred>,
-    covered: std::collections::VecDeque<(GroupHistory, u64)>,
+    /// Groups whose written root or archive coverage moved, once each.
+    moved: std::collections::VecDeque<GroupHistory>,
     retry_at: BTreeMap<GroupHistory, u64>,
     captures: FuturesUnordered<BoxFuture<'static, Captured>>,
     publications: FuturesUnordered<BoxFuture<'static, Admitted>>,
@@ -105,13 +130,11 @@ impl Manager {
         }
     }
 
-    /// Coalesce to one numeric hint per registered history. Never pin an
-    /// archive proof, manifest or checkpoint source while waiting for a slot.
-    pub fn covered(&mut self, group: GroupHistory, index: u64) {
-        if let Some((_, cut)) = self.covered.iter_mut().find(|(g, _)| g == &group) {
-            *cut = (*cut).max(index);
-        } else {
-            self.covered.push_back((group, index));
+    /// Look at this group's written root and archive coverage again. A hint
+    /// never pins an archive proof, a root or a checkpoint source.
+    pub fn observe(&mut self, group: GroupHistory) {
+        if !self.moved.contains(&group) {
+            self.moved.push_back(group);
         }
     }
 
@@ -128,23 +151,27 @@ impl Manager {
 
     pub fn forget(&mut self, group: GroupHistory) {
         self.waiting.remove(&group);
-        self.covered.retain(|(g, _)| g != &group);
+        self.moved.retain(|moved| moved != &group);
         self.retry_at.remove(&group);
     }
 
-    pub fn launch_covered(
+    /// Publish, hold or skip one cut for every group that moved. Ordinary
+    /// entries apply in memory and hand no successor to [`Manager::start`], so
+    /// a busy group releases its log only here.
+    pub fn launch_moved(
         &mut self,
         now: u64,
         shared: &Shared,
     ) -> Result<(), CellGroupControllerError> {
         let Some(config) = &shared.checkpoints else {
+            self.moved.clear();
             return Ok(());
         };
-        for _ in 0..self.covered.len() {
+        for _ in 0..self.moved.len() {
             if self.entries.len() >= config.policy.max_parallel {
                 break;
             }
-            let Some((history, index)) = self.covered.pop_front() else {
+            let Some(history) = self.moved.pop_front() else {
                 break;
             };
             match shared.groups.contains(&history) {
@@ -153,59 +180,127 @@ impl Manager {
                 Err(error) => return Err(error.into()),
             }
             if self.contains(&history) || self.retry_at.get(&history).is_some_and(|at| *at > now) {
-                self.covered.push_back((history, index));
+                self.moved.push_back(history);
                 continue;
             }
-            let group = shared
-                .runtime
-                .log()
-                .cell_group(&history)
-                .map_err(RuntimeError::from)?;
-            let previous = group
-                .checkpoint_manifest()
-                .map_err(RuntimeError::from)?
-                .map_or(1, |root| root.position().index.get());
-            if index.saturating_sub(previous) < config.policy.interval_entries {
-                continue;
-            }
-            let Some(marker) = group.group_manifest().map_err(RuntimeError::from)? else {
-                continue;
-            };
-            if marker.position().index.get() != index
-                || !group
-                    .archive_compaction
-                    .permits(&marker)
-                    .map_err(RuntimeError::from)?
-            {
-                continue;
-            }
-            let runtime = shared.runtime.clone();
-            let pool = config.pool.clone();
-            self.entries.insert(
-                history,
-                Entry {
-                    index,
-                    work: None,
-                    admitted: false,
-                    published: false,
-                },
-            );
-            self.publications.push(Box::pin(async move {
-                let result = runtime
-                    .checkpoint_covered(history, index, pool)
-                    .await
-                    .map_err(|error| match error {
-                        CellGroupCheckpointError::Authority(error) => {
-                            CellGroupControllerError::Runtime(error)
-                        }
-                        error => CellGroupControllerError::Checkpoint(Arc::new(error)),
-                    });
-                (history, result)
-            }));
-            shared
-                .active_checkpoints
-                .store(self.entries.len(), Ordering::Release);
+            self.launch_written(history, now, config, shared)?;
         }
+        Ok(())
+    }
+
+    /// Choose the newest cut of `history` that the archive permits to compact:
+    /// its written root, else the cut that waits. Without either, hold the
+    /// written root, because the archive can only reach a cut that stands still.
+    fn launch_written(
+        &mut self,
+        history: GroupHistory,
+        now: u64,
+        config: &Config,
+        shared: &Shared,
+    ) -> Result<(), CellGroupControllerError> {
+        let group = shared
+            .runtime
+            .log()
+            .cell_group(&history)
+            .map_err(RuntimeError::from)?;
+        let previous = group
+            .checkpoint_manifest()
+            .map_err(RuntimeError::from)?
+            .map_or(1, |root| root.position().index.get());
+        let Some(root) = group.group_manifest().map_err(RuntimeError::from)? else {
+            return Ok(());
+        };
+        let index = root.position().index.get();
+        let permits = |cut: &GroupManifest| {
+            group
+                .archive_compaction
+                .permits(cut)
+                .map_err(RuntimeError::from)
+        };
+        if index <= previous || permits(&root)? {
+            self.waiting.remove(&history);
+            if index > previous && due(&group, config.policy, index, previous)? {
+                let runtime = shared.runtime.clone();
+                let pool = config.pool.clone();
+                self.track(history, index, None, shared);
+                self.publications.push(Box::pin(async move {
+                    let result = runtime
+                        .checkpoint_covered(history, index, pool)
+                        .await
+                        .map_err(|error| match error {
+                            CellGroupCheckpointError::Authority(error) => {
+                                CellGroupControllerError::Runtime(error)
+                            }
+                            error => CellGroupControllerError::Checkpoint(Arc::new(error)),
+                        });
+                    (history, result)
+                }));
+            }
+            return Ok(());
+        }
+        if let Some(held) = self.waiting.get(&history) {
+            let keep = match held.marker() {
+                None => {
+                    count(shared, Counter::CheckpointCutsEvicted);
+                    false
+                }
+                Some(cut) if cut == root => true,
+                Some(cut) => {
+                    let index = cut.position().index.get();
+                    if index <= previous || !cut.is_checkpoint_prefix_of(&root) {
+                        false
+                    } else if !permits(&cut)? {
+                        true
+                    } else if due(&group, config.policy, index, previous)? {
+                        let Some(checkpoint) = held.resume(&config.pool) else {
+                            count(shared, Counter::CheckpointResumesRefused);
+                            self.retry_at.insert(
+                                history,
+                                now.saturating_add(shared.limits.retry_interval_ms),
+                            );
+                            self.moved.push_back(history);
+                            return Ok(());
+                        };
+                        count(shared, Counter::CheckpointCutsResumed);
+                        let runtime = shared.runtime.clone();
+                        self.track(history, index, None, shared);
+                        self.publications.push(Box::pin(async move {
+                            let result = runtime.publish_covered(history, checkpoint).await;
+                            (history, result.map_err(Into::into))
+                        }));
+                        return Ok(());
+                    } else {
+                        // Too short to be worth a write. Hold a newer one.
+                        false
+                    }
+                }
+            };
+            if keep {
+                return Ok(());
+            }
+            self.waiting.remove(&history);
+        }
+        if !root.is_active() || !group.read().map_err(RuntimeError::from)?.archive_required {
+            return Ok(());
+        }
+        let performance = shared.runtime.log().performance();
+        let runtime = shared.runtime.clone();
+        let domain = shared.domain.clone();
+        let pool = config.pool.clone();
+        self.track(history, index, None, shared);
+        self.captures.push(Box::pin(async move {
+            let result = async {
+                let root = runtime.written_root(history).await?;
+                domain
+                    .blocking(move || hold(&pool, &group, &root, &performance))
+                    .map_err(|_| CellGroupControllerError::Closed)?
+                    .await
+                    .map_err(|_| CellGroupControllerError::Closed)?
+                    .map_err(|error| CellGroupControllerError::Checkpoint(Arc::new(error)))
+            }
+            .await;
+            (history, result)
+        }));
         Ok(())
     }
 
@@ -235,7 +330,7 @@ impl Manager {
             .map_or(1, |root| root.position().index.get());
         let base = work.base.marker();
         let index = base.position().index.get();
-        if index.saturating_sub(previous) < config.policy.interval_entries {
+        if !due(&group, config.policy, index, previous)? {
             return Ok(Start::Apply);
         }
         let permitted = group
@@ -251,7 +346,7 @@ impl Manager {
                     if &marker == base {
                         return Ok(Start::Apply);
                     }
-                    if cut.saturating_sub(previous) >= config.policy.interval_entries
+                    if due(&group, config.policy, cut, previous)?
                         && marker.is_checkpoint_prefix_of(base)
                     {
                         if !group
@@ -266,7 +361,7 @@ impl Manager {
                             return Ok(Start::Apply);
                         };
                         count(shared, Counter::CheckpointCutsResumed);
-                        self.track(history, cut, work, shared);
+                        self.track(history, cut, Some(work), shared);
                         self.publish(history, checkpoint, &shared.runtime)?;
                         return Ok(Start::Checkpoint);
                     }
@@ -296,20 +391,11 @@ impl Manager {
                         .prepare_publication()
                         .map(Capture::Current)
                 } else {
-                    let cut = pool.defer(&group, &root);
-                    if matches!(cut, Err(CellGroupCheckpointError::Busy)) {
-                        let limit = if pool.sources_exhausted() {
-                            Counter::CheckpointCutsRefusedSources
-                        } else {
-                            Counter::CheckpointCutsRefusedBytes
-                        };
-                        performance.increment(limit, 1);
-                    }
-                    cut.map(Capture::Waiting)
+                    hold(&pool, &group, &root, &performance)
                 }
             })
             .map_err(|_| CellGroupControllerError::Closed)?;
-        self.track(history, index, work, shared);
+        self.track(history, index, Some(work), shared);
         self.captures.push(Box::pin(async move {
             (
                 history,
@@ -324,12 +410,18 @@ impl Manager {
         Ok(Start::Checkpoint)
     }
 
-    fn track(&mut self, history: GroupHistory, index: u64, work: &CellGroupApply, shared: &Shared) {
+    fn track(
+        &mut self,
+        history: GroupHistory,
+        index: u64,
+        work: Option<&CellGroupApply>,
+        shared: &Shared,
+    ) {
         self.entries.insert(
             history,
             Entry {
                 index,
-                work: Some(Box::new(work.clone())),
+                work: work.map(|work| Box::new(work.clone())),
                 admitted: false,
                 published: false,
             },
@@ -414,11 +506,11 @@ impl Manager {
         })
     }
 
-    pub fn idle_cut(&self, group: &GroupHistory) -> Option<u64> {
+    /// Whether this group's slot holds a cut without a held successor.
+    pub fn without_successor(&self, group: &GroupHistory) -> bool {
         self.entries
             .get(group)
-            .filter(|entry| entry.work.is_none())
-            .map(|entry| entry.index)
+            .is_some_and(|entry| entry.work.is_none())
     }
 
     pub fn retry(
@@ -451,6 +543,25 @@ impl Manager {
         self.waiting.clear();
         self.publications.clear();
     }
+}
+
+/// Keep `root` until the archive reaches it, and tell which limit refused it.
+fn hold(
+    pool: &CellGroupCheckpointPool,
+    group: &GroupLog<GroupHistory>,
+    root: &PreparedGroupManifest,
+    performance: &Registry,
+) -> Result<Capture, CellGroupCheckpointError> {
+    let cut = pool.defer(group, root);
+    if matches!(cut, Err(CellGroupCheckpointError::Busy)) {
+        let limit = if pool.sources_exhausted() {
+            Counter::CheckpointCutsRefusedSources
+        } else {
+            Counter::CheckpointCutsRefusedBytes
+        };
+        performance.increment(limit, 1);
+    }
+    cut.map(Capture::Waiting)
 }
 
 fn count(shared: &Shared, counter: Counter) {

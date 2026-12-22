@@ -221,7 +221,7 @@ ROOT_SYNC_OPERATIONS = PHYSICAL_CLEANUP_OPERATIONS + ('cell_root_image_sync', 'c
 BARRIER_OPERATIONS = ROOT_SYNC_OPERATIONS + ('cell_root_image_file_sync', 'cell_root_image_directory_sync')
 PINNED_OPERATIONS = BARRIER_OPERATIONS + ('cell_read_authority', 'sql_query_open', 'sql_captured_cleanup')
 CAPTURED_OPERATIONS = PINNED_OPERATIONS + ('sql_captured_retention', 'sql_captured_detached')
-OPERATIONS = CAPTURED_OPERATIONS + (
+ARCHIVE_JOB_OPERATIONS = CAPTURED_OPERATIONS + (
     'archive_job',
     'archive_job_predecessor',
     'archive_job_capture',
@@ -230,6 +230,10 @@ OPERATIONS = CAPTURED_OPERATIONS + (
     'archive_job_publish',
     'archive_job_adopt',
 )
+ROOT_WRITE_OFFSET = ARCHIVE_JOB_OPERATIONS.index('cell_root_settle_append_wait')
+OPERATIONS = ARCHIVE_JOB_OPERATIONS[:ROOT_WRITE_OFFSET] + (
+    'cell_root_write',
+) + ARCHIVE_JOB_OPERATIONS[ROOT_WRITE_OFFSET:]
 REQUEST_COUNTERS = ROOT_SETTLE_COUNTERS + (
     'object_head_requests', 'object_not_found', 'object_precondition_failures', 'object_list_entries',
 )
@@ -243,7 +247,7 @@ OPENING_COUNTERS = OBJECT_COUNTERS + ('sql_opening_full', 'sql_opening_expired')
 LEASE_COUNTERS = OPENING_COUNTERS + ('cell_linearizable_read_lease_hits', 'cell_linearizable_read_lease_probes',
                                      'engine_group_commit_lingers', 'engine_group_commit_linger_joins',
                                      'sql_query_warm_hits')
-COUNTERS = LEASE_COUNTERS + (
+HELD_CUT_COUNTERS = LEASE_COUNTERS + (
     'checkpoint_cuts_held',
     'checkpoint_cuts_refused_sources',
     'checkpoint_cuts_refused_bytes',
@@ -255,6 +259,15 @@ COUNTERS = LEASE_COUNTERS + (
     'checkpoint_not_ready_retries',
     'checkpoint_overloaded_retries',
 )
+MEMORY_APPLY_OFFSET = HELD_CUT_COUNTERS.index('checkpoint_cuts_held')
+# Stateless ingress identities replaced the per-cell sequence hints.
+COUNTERS = tuple(name for name in HELD_CUT_COUNTERS[:MEMORY_APPLY_OFFSET]
+                 if name != 'cell_ingress_sequence_hints') + (
+    'sql_query_writer_hits',
+    'cell_update_proofs',
+    'cell_update_previews',
+    'cell_memory_applies',
+) + HELD_CUT_COUNTERS[MEMORY_APPLY_OFFSET:]
 RECOVERY_COUNTERS = COUNTERS[:COUNTERS.index('cell_command_rpc_attempts')]
 # The main-line archive used these routing counters before the recovery block.
 MAIN_ROUTING_COUNTERS = (
@@ -331,6 +344,7 @@ SCHEMAS = ((LEGACY_OPERATIONS, LEGACY_COUNTERS, LEGACY_BOUNDS),
            (PINNED_OPERATIONS, OPENING_COUNTERS, BOUNDS),
            (CAPTURED_OPERATIONS, OPENING_COUNTERS, BOUNDS),
            (CAPTURED_OPERATIONS, LEASE_COUNTERS, BOUNDS),
+           (ARCHIVE_JOB_OPERATIONS, HELD_CUT_COUNTERS, BOUNDS),
            (OPERATIONS, COUNTERS, BOUNDS))
 FIELDS = ('started', 'succeeded', 'failed', 'abandoned', 'timing_unavailable', 'count', 'sum_us')
 

@@ -24,14 +24,14 @@ fn image_fixture() -> (crate::raft::cache::CachedGroup, ImageView) {
 }
 
 fn apply_protocol(cache: &mut crate::raft::cache::CachedGroup, index: u64, term: u64) {
-    Arc::make_mut(&mut cache.entries).insert(
-        index,
-        ::raft::prelude::Entry {
+    cache
+        .entries
+        .append(&[::raft::prelude::Entry {
             index,
             term,
             ..Default::default()
-        },
-    );
+        }])
+        .unwrap();
     cache.applied.position = LogPosition {
         index: LogIndex::new(index),
         term: Term::new(term),

@@ -535,14 +535,16 @@ impl RangeDirectory {
         Ok((request, reservation.recovery))
     }
 
-    async fn selected_birth_route(&self, route: &GroupRoute) -> Result<(), CatalogError> {
+    /// The digest of the directory head that selects `route`.
+    async fn selected_birth_route(&self, route: &GroupRoute) -> Result<[u8; 32], CatalogError> {
         let (view, _) = self.current().await?;
         if let Some(lock) = &view.head.recovery {
             if lock.blocks_startup(self, route)? {
                 return Err(CatalogError::Fenced);
             }
         }
-        self.selected_route_in(&view, route).await
+        self.selected_route_in(&view, route).await?;
+        Ok(view.digest)
     }
 
     pub(crate) async fn require_unmanaged_selected_route(
@@ -552,7 +554,7 @@ impl RangeDirectory {
         self.unmanaged_birth()?;
         self.bounded(async {
             self.namespace.require_cell_group_unmanaged().await?;
-            self.selected_birth_route(route).await
+            self.selected_birth_route(route).await.map(|_| ())
         })
         .await
     }
@@ -678,6 +680,37 @@ impl RangeDirectory {
         &self,
         birth: &CellGroupBirth,
     ) -> Result<(), CatalogError> {
+        self.current_group_birth(birth).await.map(|_| ())
+    }
+
+    /// The same check for one owner that repeats it. The head is the only
+    /// mutable record involved: every other one is immutable or named by its
+    /// digest. While the head is byte for byte the one under which `checked`
+    /// verified them all, reading it again is the complete check.
+    pub(crate) async fn recheck_current_group_birth(
+        &self,
+        birth: &CellGroupBirth,
+        checked: &CheckedBirth,
+    ) -> Result<(), CatalogError> {
+        let previous = checked.0.lock().map_or(None, |head| *head);
+        if let Some(previous) = previous {
+            if !Arc::ptr_eq(&birth.owner, &self.namespace.inner.owner) {
+                return Err(CatalogError::Conflict("foreign group birth observation"));
+            }
+            let current = self.bounded(self.head()).await?;
+            if current.is_some_and(|(view, _)| view.digest == previous) {
+                return Ok(());
+            }
+        }
+        let head = self.current_group_birth(birth).await?;
+        if let Ok(mut checked) = checked.0.lock() {
+            *checked = Some(head);
+        }
+        Ok(())
+    }
+
+    /// The digest of the head that selects this exact, reread birth.
+    async fn current_group_birth(&self, birth: &CellGroupBirth) -> Result<[u8; 32], CatalogError> {
         if !Arc::ptr_eq(&birth.owner, &self.namespace.inner.owner) {
             return Err(CatalogError::Conflict("foreign group birth observation"));
         }
@@ -703,9 +736,15 @@ impl RangeDirectory {
             };
             let (selected, records) =
                 futures_util::join!(self.selected_birth_route(birth.route()), records);
-            selected?;
-            records
+            let head = selected?;
+            records?;
+            Ok(head)
         })
         .await
     }
 }
+
+/// The directory head under which one owner last verified one birth. Use a
+/// fresh value for each birth. It grants nothing by itself.
+#[derive(Default)]
+pub(crate) struct CheckedBirth(std::sync::Mutex<Option<[u8; 32]>>);

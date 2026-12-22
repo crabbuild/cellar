@@ -610,6 +610,7 @@ pub(super) async fn corruption() -> Result<()> {
                 ))
             }
             CellImagePin::Empty => unreachable!(),
+            CellImagePin::Pending(_) => anyhow::bail!("image is not written yet"),
         };
         let mut bytes = std::fs::read(&path)?;
         bytes[100] ^= 0x80;

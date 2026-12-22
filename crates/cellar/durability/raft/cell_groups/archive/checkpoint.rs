@@ -45,7 +45,7 @@ pub(super) struct Index {
     bytes: u64,
     pub chunks: Vec<Chunk>,
     // Nonempty: the final object holds these metadata fragments. Each
-    // position is the number of preceding data objects in wire order.
+    // position is the number of preceding data fragments in wire order.
     metadata_before: Vec<usize>,
 }
 
@@ -56,15 +56,9 @@ pub(super) struct Chunk {
     pub object: Object,
 }
 
-enum Read {
-    Data(Chunk),
-    Metadata(packing::Fragments),
-}
-
 struct ReadPlan {
     data: Vec<Chunk>,
-    metadata: Option<packing::Fragments>,
-    before: Vec<usize>,
+    metadata: packing::Merge,
 }
 
 impl Index {
@@ -92,8 +86,7 @@ impl Index {
         };
         Ok(ReadPlan {
             data: self.chunks,
-            metadata: pages,
-            before: self.metadata_before,
+            metadata: packing::Merge::new(self.metadata_before, pages),
         })
     }
 
@@ -150,7 +143,8 @@ impl Index {
                 .ok_or(CellGroupArchiveError::Limit)?;
         }
         let metadata = self.metadata();
-        let payload_count = self.chunks.len() - usize::from(metadata.is_some());
+        let data = &self.chunks[..self.chunks.len() - usize::from(metadata.is_some())];
+        let payload_count = data.iter().map(|chunk| chunk.parts.len()).sum();
         let pages = metadata.map_or(&[][..], |chunk| chunk.parts.as_slice());
         if pages.len() != self.metadata_before.len()
             || self
@@ -168,14 +162,12 @@ impl Index {
             ));
         }
         let ordered = packing::ordered(
-            self.chunks[..payload_count]
-                .iter()
-                .map(|chunk| chunk.parts.as_slice()),
-            pages.iter().map(std::slice::from_ref),
+            data.iter().flat_map(|chunk| &chunk.parts),
+            pages.iter(),
             self.metadata_before.iter().copied(),
         );
         let mut previous: Option<&packing::Fragment> = None;
-        for part in ordered.flatten() {
+        for part in ordered {
             if let Some(before) = previous {
                 let before_end = before.offset + before.bytes;
                 if before_end < before.length {
@@ -253,27 +245,24 @@ impl CellGroupArchiveUpload {
                 } else {
                     None
                 };
-                let plan = index.reads(metadata)?;
-                for read in packing::ordered(
-                    plan.data.into_iter().map(Read::Data),
-                    plan.metadata
-                        .into_iter()
-                        .flat_map(packing::Fragments::sections)
-                        .map(Read::Metadata),
-                    plan.before.into_iter(),
-                ) {
-                    let parts = match read {
-                        Read::Metadata(parts) => parts,
-                        Read::Data(chunk) => {
-                            let bytes = self.seed_container(&chunk).await?;
-                            packing::unpack(chunk.parts, bytes)?
+                let ReadPlan { data, mut metadata } = index.reads(metadata)?;
+                // A packed object never substitutes for the live upload hold.
+                // Preserve the original per-fragment fence.
+                let mut deliver = async |part| {
+                    self.registry().pending(&self.ticket()).await?;
+                    sink(part).await
+                };
+                while let Some(page) = metadata.due() {
+                    deliver(page).await?;
+                }
+                for chunk in data {
+                    let bytes = self.seed_container(&chunk).await?;
+                    for part in packing::unpack(chunk.parts, bytes)? {
+                        deliver(part).await?;
+                        metadata.delivered();
+                        while let Some(page) = metadata.due() {
+                            deliver(page).await?;
                         }
-                    };
-                    for part in parts {
-                        // A packed object never substitutes for the live upload
-                        // hold. Preserve the original per-fragment fence.
-                        self.registry().pending(&self.ticket()).await?;
-                        sink(part).await?;
                     }
                 }
                 self.registry().pending(&self.ticket()).await?;
@@ -590,11 +579,7 @@ impl CellGroupArchive {
         } else {
             None
         };
-        let ReadPlan {
-            data,
-            metadata,
-            before,
-        } = index.reads(metadata)?;
+        let ReadPlan { data, mut metadata } = index.reads(metadata)?;
         let mut remaining = data.into_iter();
         let (sender, mut incoming) = tokio::sync::mpsc::channel::<packing::Fragments>(1);
         let retained = permit.clone();
@@ -602,15 +587,18 @@ impl CellGroupArchive {
             .physical(domain, move || {
                 let _retained = retained;
                 // Only remote payloads cross the channel. Merge the authenticated
-                // metadata here, so local sections consume neither download
+                // metadata here, so local pages consume neither download
                 // slots nor async-to-blocking handoffs.
-                for chunks in packing::ordered(
-                    std::iter::from_fn(|| incoming.blocking_recv()),
-                    metadata.into_iter().flat_map(packing::Fragments::sections),
-                    before.into_iter(),
-                ) {
+                while let Some(page) = metadata.due() {
+                    page.append(&mut receiver)?;
+                }
+                while let Some(chunks) = incoming.blocking_recv() {
                     for chunk in chunks {
                         chunk.append(&mut receiver)?;
+                        metadata.delivered();
+                        while let Some(page) = metadata.due() {
+                            page.append(&mut receiver)?;
+                        }
                     }
                 }
                 receiver.finish()

@@ -574,17 +574,6 @@ impl RaftCells {
                     1,
                 );
             }
-            let bytes = route
-                .max_input_bytes
-                .checked_mul(2)
-                .and_then(|n| {
-                    route
-                        .max_result_bytes
-                        .checked_mul(4)
-                        .and_then(|m| n.checked_add(m))
-                })
-                .and_then(|n| n.checked_add(8192))
-                .ok_or(super::super::CommandFailure::Overloaded)?;
             let now = self.handle.domain.mono_ms()?;
             let timeout = Duration::from_millis(
                 deadline
@@ -592,18 +581,6 @@ impl RaftCells {
                     .filter(|n| *n != 0)
                     .ok_or(RuntimeError::DeadlineExceeded)?,
             );
-            // Admit at once when control metadata credit is free. A transiently
-            // full bank defers to a wait inside the future, bounded by this
-            // call's deadline; nothing is routed or submitted before admission.
-            let memory = match self.metadata_admission(timeout, bytes) {
-                Ok((_, memory)) => Some(memory),
-                Err(super::super::CommandFailure::Overloaded)
-                    if bytes <= self.control_budget().capacity().0 =>
-                {
-                    None
-                }
-                Err(error) => return Err(error.into()),
-            };
             let mut rng = crate::asyncrt::rng("stateless-sql-command");
             let mut nonce = [0; 16];
             let mut creation = [0; 16];
@@ -672,6 +649,19 @@ impl RaftCells {
                     route.max_input_bytes,
                 )?,
             };
+            let bytes = super::node::call_credit(input.len(), route.max_result_bytes)?;
+            // Admit at once when ingress credit is free. A transiently full
+            // bank defers to a wait inside the future, bounded by this call's
+            // deadline; nothing is routed or submitted before admission.
+            let memory = match self.ingress_admission(timeout, bytes) {
+                Ok(memory) => Some(memory),
+                Err(super::super::CommandFailure::Overloaded)
+                    if bytes <= self.ingress_budget().capacity().0 =>
+                {
+                    None
+                }
+                Err(error) => return Err(error.into()),
+            };
             let creation = ProposalId::new(creation)?;
             let candidate = CellHistory {
                 cluster: route.cluster,
@@ -688,7 +678,6 @@ impl RaftCells {
             };
             Ok((
                 route.admission,
-                route.schema,
                 route.contract,
                 route.durability,
                 route.history_hint,
@@ -708,7 +697,6 @@ impl RaftCells {
             let identified = call_scope.kv_put_identity.as_ref();
             let (
                 admission,
-                schema,
                 contract,
                 durability,
                 history_hint,
@@ -730,7 +718,7 @@ impl RaftCells {
                 Some(memory) => memory,
                 None => {
                     owner
-                        .metadata_admission_waiting(deadline, admission_bytes)
+                        .ingress_admission_waiting(deadline, admission_bytes)
                         .await?
                 }
             };
@@ -738,10 +726,9 @@ impl RaftCells {
                 tracing::trace!(target: "cellar::raft::enrollment_timing", phase = "metadata_admitted",
                     %method, ?creation, at_ms = owner.handle.domain.mono_ms().ok(), deadline_ms = deadline);
             }
-            // Local contenders must not repeatedly overtake a caller after
-            // consuming its observed sequence. The retained metadata admission
-            // bounds this waiter; the original deadline includes its FIFO wait.
-            // Other nodes still require the exact consumed-other proof below.
+            // Local callers of one cell take turns, so each reaches the leader's
+            // single writer in order. The retained ingress admission bounds this
+            // waiter; the original deadline includes its FIFO wait.
             let lane = owner
                 .handle
                 .core
@@ -792,13 +779,13 @@ impl RaftCells {
                             );
                         }
                         remaining()?;
-                        return Ok((Reply::Rpc(response), None, None));
+                        return Ok((Reply::Rpc(response), None));
                     }
                     // The callback returned its fallback sentinel; enter the
                     // serialized mutation path without repeating the inline read.
                     inline_read = None;
                 }
-                let mut turn = lane.lock().await;
+                let turn = lane.lock().await;
                 owner.check_open()?;
                 remaining()?;
                 if tracing_enrollment {
@@ -806,8 +793,8 @@ impl RaftCells {
                         %method, ?creation, at_ms = owner.handle.domain.mono_ms().ok(), deadline_ms = deadline);
                 }
                 tracing::debug!(target: "cellar::raft::sql_ingress", %method, phase = "lane_entered");
-                // A local applied history is only a locator. Neither it nor a
-                // handed-off sequence grants execution or durability authority.
+                // A local applied history is only a locator. It grants neither
+                // execution nor durability authority.
                 let (history, enrollment) = if let Some(identity) = identified {
                     let history = ready_name(&owner, &candidate, deadline)
                         .await?
@@ -898,7 +885,7 @@ impl RaftCells {
                             );
                         }
                         remaining()?;
-                        return Ok((Reply::Rpc(response), None, Some(turn)));
+                        return Ok((Reply::Rpc(response), Some(turn)));
                     }
                     // Only the private callback's eligibility sentinel may
                     // enter the original command. Errors retain their cause;
@@ -952,7 +939,7 @@ impl RaftCells {
                             );
                         }
                         remaining()?;
-                        return Ok((Reply::Rpc(response), None, Some(turn)));
+                        return Ok((Reply::Rpc(response), Some(turn)));
                     }
                 }
                 // Updates and other primitives need the same bounded SQL/image
@@ -980,40 +967,14 @@ impl RaftCells {
                         crate::raft::performance::Counter::CellKvResolvedPayloadPreparations,
                         1,
                     );
-                    return Ok((Reply::Rpc(response), None, Some(turn)));
+                    return Ok((Reply::Rpc(response), Some(turn)));
                 }
                 let cell = owner.cell(history.clone())?;
-                // The runtime-owned initializer creates an empty stream. This
-                // is a hint at the enrollment cut, never an exclusive sequence
-                // reservation: another caller can still consume it first.
-                let id = if let Some(identity) = identified {
-                    identity.command
-                } else {
-                    let now = owner.handle.domain.mono_ms()?;
-                    let inherited = turn.take_successor(&history, schema, now);
-                    let node_hint = turn.take_node_successor(&history, schema, now);
-                    // Consume every candidate even if a higher-priority hint wins.
-                    // An unknown command cannot leave an older invocation hint behind.
-                    let invocation_hint = call_scope.ingress_cursor.as_ref().and_then(|cursor| {
-                        cursor.take(
-                            super::super::ingress_cursor::Key::new(&history, schema),
-                            now,
-                        )
-                    });
-                    let next = if newly_enrolled {
-                        1
-                    } else if let Some(next) = inherited.or(invocation_hint).or(node_hint) {
-                        owner.handle.core.log.performance().increment(
-                            crate::raft::performance::Counter::CellIngressSequenceHints,
-                            1,
-                        );
-                        next
-                    } else {
-                        observe(&cell, 0, remaining()?).await?.next
-                    };
-                    tracing::debug!(target: "cellar::raft::sql_ingress", %method,
-                        phase="sequence", next, inherited=inherited.is_some(), elapsed_ms=owner.handle.domain.mono_ms()?.saturating_sub(started));
-                    CommandId::new(sql_ingress_identity::client(), next)?
+                // The call names itself. Every retry below keeps this identity
+                // and input until a receipt or another owner of it is proven.
+                let id = match identified {
+                    Some(identity) => identity.command,
+                    None => sql_ingress_identity::mint()?,
                 };
                 *command.lock().unwrap() = Some(id);
                 let fingerprint = super::super::command_request_digest(&input);
@@ -1064,17 +1025,14 @@ impl RaftCells {
                                     )))
                                 }
                             };
-                            if !observed.consumed_other(id.sequence(), fingerprint) {
+                            if !observed.consumed_other(fingerprint) {
                                 return Err(dispatch_failure(error, attempt, dispatch_budget_ms));
                             }
                             // Another command holds this sequence, so no
                             // earlier attempt of this identity can commit.
                             submitted.store(false, Ordering::Release);
                             uncertain.store(false, Ordering::Release);
-                            *command.lock().unwrap() = Some(CommandId::new(
-                                sql_ingress_identity::client(),
-                                observed.next,
-                            )?);
+                            *command.lock().unwrap() = Some(sql_ingress_identity::mint()?);
                         }
                         Err(error)
                             if identified.is_some()
@@ -1162,7 +1120,7 @@ impl RaftCells {
                         _ => anyhow::bail!(super::super::CommandFailure::CorruptState),
                     };
                     remaining()?;
-                    return Ok((Reply::WebSocket(outcome), Some((history, id)), Some(turn)));
+                    return Ok((Reply::WebSocket(outcome), Some(turn)));
                 }
                 if fetch {
                     let mut response =
@@ -1214,7 +1172,7 @@ impl RaftCells {
                         }
                     }
                     remaining()?;
-                    return Ok((Reply::Fetch(response), Some((history, id)), Some(turn)));
+                    return Ok((Reply::Fetch(response), Some(turn)));
                 }
                 let response = native_rpc::decode_response(&receipt.result)?;
                 if let Some(limit) = reservation.reply_limit() {
@@ -1226,7 +1184,7 @@ impl RaftCells {
                     );
                 }
                 remaining()?;
-                Ok((Reply::Rpc(response), Some((history, id)), Some(turn)))
+                Ok((Reply::Rpc(response), Some(turn)))
             };
             let timed = async {
                 let timer = owner.handle.domain.sleep_until(deadline)?;
@@ -1241,26 +1199,10 @@ impl RaftCells {
                 timed,
             )
             .await
-            .and_then(|(reply, completed, turn)| {
+            .and_then(|(reply, turn)| {
                 // Preserve FIFO ownership through the original success selection.
-                // Cancellation, deadline or an undelivered receipt replenishes
-                // neither the live lane, invocation cursor nor node advice.
-                if let (Some((history, id)), Some(mut turn)) = (completed, turn) {
-                    let now = owner.handle.domain.mono_ms()?;
-                    anyhow::ensure!(now < deadline, RuntimeError::DeadlineExceeded);
-                    if identified.is_some() {
-                        return Ok(reply);
-                    }
-                    turn.acknowledged(&history, id, schema, deadline, now);
-                    if let Some(cursor) = call_scope.ingress_cursor.as_ref() {
-                        cursor.remember(
-                            super::super::ingress_cursor::Key::new(&history, schema),
-                            id.sequence(),
-                            deadline,
-                            now,
-                        );
-                    }
-                }
+                drop(turn);
+                remaining()?;
                 Ok(reply)
             })
             .map_err(|cause| {

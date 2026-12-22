@@ -134,6 +134,7 @@ pub struct Store {
     held: Mutex<Option<(Path, usize, Arc<Gate>)>>,
     object_reads: Mutex<Option<Arc<ObjectIoGate>>>,
     chunk_creates: Mutex<Option<Arc<ObjectIoGate>>>,
+    chunk_create_responses: Mutex<Option<Arc<ObjectIoGate>>>,
     pub deny_chunk_creates: AtomicBool,
     pub denied_chunk_creates: AtomicUsize,
     held_put: Mutex<Option<(Path, Arc<Gate>)>>,
@@ -177,6 +178,7 @@ impl Store {
             held: Mutex::new(None),
             object_reads: Mutex::new(None),
             chunk_creates: Mutex::new(None),
+            chunk_create_responses: Mutex::new(None),
             deny_chunk_creates: AtomicBool::new(false),
             denied_chunk_creates: AtomicUsize::new(0),
             held_put: Mutex::new(None),
@@ -238,6 +240,13 @@ impl Store {
     pub fn hold_chunk_creates(&self, paths: Vec<Path>) -> ObjectIoHold {
         let hold = ObjectIoGate::hold(paths);
         *self.chunk_creates.lock().unwrap() = Some(hold.0.clone());
+        hold
+    }
+
+    /// Hold each create after the store accepted it, before its response.
+    pub fn hold_chunk_create_responses(&self, paths: Vec<Path>) -> ObjectIoHold {
+        let hold = ObjectIoGate::hold(paths);
+        *self.chunk_create_responses.lock().unwrap() = Some(hold.0.clone());
         hold
     }
 
@@ -390,6 +399,10 @@ impl ObjectStore for Store {
         let result = result?;
         if immutable {
             self.immutable_creates.fetch_add(1, Ordering::AcqRel);
+            let gate = self.chunk_create_responses.lock().unwrap().clone();
+            if let Some(gate) = gate {
+                gate.wait(path).await;
+            }
         }
         if immutable
             && self

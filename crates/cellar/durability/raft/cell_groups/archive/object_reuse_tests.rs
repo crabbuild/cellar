@@ -433,10 +433,10 @@ async fn only_completed_verifications_under_a_held_anchor_stand_in_for_downloads
     let (chunk, entry) = (&published.objects[0], &published.objects[1]);
     let hold = published.hold;
     let reuse = f.registry.object_reuse();
-    // Upload confirmation read each object once. Nothing was retained by it.
+    // Creating an object reads nothing back, so there is nothing to retain.
     assert_eq!(
         (f.gets(Kind::Chunks, chunk), f.gets(Kind::Entries, entry)),
-        (1, 1)
+        (0, 0)
     );
     assert_eq!(reuse.retained_objects(), 0);
 
@@ -449,7 +449,7 @@ async fn only_completed_verifications_under_a_held_anchor_stand_in_for_downloads
     assert_eq!(f.pool.reused_bytes(), 0);
     assert_eq!(
         (f.gets(Kind::Chunks, chunk), f.gets(Kind::Entries, entry)),
-        (2, 2)
+        (1, 1)
     );
 
     // A completed one is retained under the coverage's hold.
@@ -462,7 +462,7 @@ async fn only_completed_verifications_under_a_held_anchor_stand_in_for_downloads
     .await?;
     assert_eq!(
         (f.gets(Kind::Chunks, chunk), f.gets(Kind::Entries, entry)),
-        (3, 3)
+        (2, 2)
     );
     assert_eq!(reuse.anchor().as_ref(), Some(&hold));
     assert_eq!(reuse.retained_objects(), 2);
@@ -491,9 +491,9 @@ async fn only_completed_verifications_under_a_held_anchor_stand_in_for_downloads
     attempt.commit(&successor.hold);
     assert_eq!(
         (f.gets(Kind::Chunks, chunk), f.gets(Kind::Entries, entry)),
-        (3, 3)
+        (2, 2)
     );
-    assert_eq!(f.gets(Kind::Entries, next), 2);
+    assert_eq!(f.gets(Kind::Entries, next), 1);
     assert_eq!(reuse.anchor().as_ref(), Some(&successor.hold));
     assert_eq!(reuse.retained_objects(), 3);
 
@@ -502,7 +502,7 @@ async fn only_completed_verifications_under_a_held_anchor_stand_in_for_downloads
     let attempt = f.open(&reuse, &successor.hold).await;
     f.read(Kind::Chunks, chunk, Some(&attempt)).await?;
     f.close(&attempt, &successor.hold).await?;
-    assert_eq!(f.gets(Kind::Chunks, chunk), 3);
+    assert_eq!(f.gets(Kind::Chunks, chunk), 2);
     drop(attempt);
     drop(reuse);
     assert_eq!(f.pool.reused_bytes(), 0);
@@ -776,7 +776,7 @@ async fn disabled_reuse_downloads_every_object() -> anyhow::Result<()> {
         let chunk = &published.objects[0];
         let reuse = f.registry.object_reuse();
         assert!(reuse.attempt().is_none());
-        for expected in 2..4 {
+        for expected in 1..3 {
             f.read(Kind::Chunks, chunk, None).await?;
             assert_eq!(f.gets(Kind::Chunks, chunk), expected);
         }
@@ -800,9 +800,11 @@ async fn parentless_upload_observes_its_pending_ticket_once() -> anyhow::Result<
         .registry
         .open_upload(&f.domain, &owners, &ticket, &tails)
         .await?;
+    // The registry's identity never changes and was checked when it was opened.
+    let [identity, registry] = before;
     assert_eq!(
         paths.each_ref().map(|path| f.store.gets(path)),
-        before.map(|count| count + 1)
+        [identity, registry + 1]
     );
     assert_eq!(upload.ticket(), ticket);
     drop(upload);

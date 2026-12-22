@@ -45,6 +45,7 @@ pub(super) async fn reuse(rooted: bool) -> Result<()> {
                     ))
                 }
                 CellImagePin::Empty => anyhow::bail!("enrolled cell has no physical base"),
+                CellImagePin::Pending(_) => anyhow::bail!("image is not written yet"),
             };
             anyhow::ensure!(path.is_file(), "selected base file must exist");
             paths.push(path);

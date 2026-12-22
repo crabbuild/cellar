@@ -250,8 +250,13 @@ async fn run_mode(rooted: bool) -> Result<()> {
     )?;
     let class = application.resolve_raft_class("Counter")?;
     // Node 0 admits two pending cells: the held write and the refused one.
-    let (mut fixture, route, a, b) = Box::pin(registered::setup_in_with_callback_blocker(
-        rooted, &class, root, filesystem, true,
+    let (mut fixture, route, a, b) = Box::pin(registered::setup_in_with_options(
+        rooted,
+        &class,
+        root,
+        filesystem,
+        true,
+        registered::written_applies(),
     ))
     .await?;
     // Forwarded writes use the destination's namespace storage, whose private

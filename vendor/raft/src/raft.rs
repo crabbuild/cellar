@@ -762,10 +762,24 @@ impl<T: Storage> RaftCore<T> {
         // if MsgAppend for the receiver already exists, try_batching
         // will append the entries to the existing MsgAppend
         let mut is_batched = false;
-        for msg in msgs {
+        // The newest one is the only one that new entries can follow.
+        for msg in msgs.iter_mut().rev() {
             if msg.get_msg_type() == MessageType::MsgAppend && msg.to == to {
+                // A rejection moves the peer's progress back while this message
+                // still waits. Comparing entries cannot tell when it has none.
+                if msg.index + msg.entries.len() as u64 + 1 != pr.next_idx {
+                    return is_batched;
+                }
                 if !ents.is_empty() {
-                    if !util::is_continuous_ents(msg, ents) {
+                    // Receivers bound a whole message, so a merged one keeps
+                    // to the size limit of a single read of the log.
+                    let size: u64 = msg
+                        .entries
+                        .iter()
+                        .chain(ents.iter())
+                        .map(|entry| u64::from(entry.compute_size()))
+                        .sum();
+                    if size > self.max_msg_size {
                         return is_batched;
                     }
                     let mut batched_entries: Vec<_> = msg.take_entries().into();
@@ -2765,7 +2779,10 @@ impl<T: Storage> Raft<T> {
 
     /// Specifies if the commit should be broadcast.
     pub fn should_bcast_commit(&self) -> bool {
-        !self.skip_bcast_commit || self.has_pending_conf()
+        !self.skip_bcast_commit
+            || self.has_pending_conf()
+            // No later entry is in flight whose commit would bring this news.
+            || self.raft_log.committed == self.raft_log.last_index()
     }
 
     /// Indicates whether state machine can be promoted to leader,

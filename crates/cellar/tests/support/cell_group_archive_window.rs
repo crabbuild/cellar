@@ -50,9 +50,10 @@ pub(super) async fn qualify(rooted: bool, uploading: bool) -> Result<()> {
         let release = Release(remote.clone(), gate.clone());
         let receivers = CellGroupCheckpointPool::new(checkpoint_fixture::limits())?;
         let destination = destination(&cluster).await?;
+        let reopened = reopen_upload(&cluster, &archive).await?;
         let mut pending = Box::pin(async {
             if uploading {
-                let repeated = archive
+                let repeated = reopened
                     .upload_checkpoint(&cluster.domain, source(&sources, &cluster)?)
                     .await?;
                 assert_eq!(repeated, original);

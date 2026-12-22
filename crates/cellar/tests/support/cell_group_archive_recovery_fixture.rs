@@ -209,6 +209,20 @@ pub(super) async fn start_upload(
         .await?)
 }
 
+/// Another owner of the same pending upload, as after a restart. It knows none
+/// of the objects that the first one created, so it confirms each by reading.
+pub(super) async fn reopen_upload(
+    cluster: &Cluster,
+    upload: &CellGroupArchiveUpload,
+) -> Result<CellGroupArchiveUpload> {
+    let owners = CellGroupArchiveUploadPool::new(Default::default())?;
+    let tails = CellGroupArchiveTailPool::new(Default::default())?;
+    Ok(upload
+        .registry()
+        .open_upload(&cluster.domain, &owners, &upload.ticket(), &tails)
+        .await?)
+}
+
 pub(crate) fn registry_id(path: &Path) -> Result<[u8; 32]> {
     let relative = path
         .as_ref()

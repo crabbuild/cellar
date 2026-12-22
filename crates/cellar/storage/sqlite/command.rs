@@ -1191,6 +1191,33 @@ impl CommandDatabase {
         (connection.is_autocommit() && state == ffi::SQLITE_TXN_NONE).then_some(connection)
     }
 
+    /// Lend this quiescent connection to one read-only query. The database has
+    /// none until [`Self::restore_query`] returns it, so no command can start
+    /// on a writer whose query is running or did not give it back.
+    pub(crate) fn lend_query(&mut self) -> Option<super::ImmutableQuery> {
+        self.quiescent()?;
+        match super::ImmutableQuery::lent(self.connection.take()?) {
+            Ok(query) => Some(query),
+            Err(connection) => {
+                self.connection = Some(*connection);
+                None
+            }
+        }
+    }
+
+    pub(crate) fn restore_query(&mut self, query: super::ImmutableQuery) -> Result<()> {
+        ensure!(
+            self.connection.is_none(),
+            "private SQLite was not lent to a query"
+        );
+        self.connection = query.into_writer()?;
+        ensure!(
+            self.quiescent().is_some(),
+            "query left its private SQLite in use"
+        );
+        Ok(())
+    }
+
     pub(crate) fn transaction<T>(
         &mut self,
         inputs: CommandInputs,

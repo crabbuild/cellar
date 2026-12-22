@@ -87,6 +87,7 @@ pub(crate) async fn verified_preparation_handoff(
                 ))
             }
             CellImagePin::Empty => anyhow::bail!("nonempty base required"),
+            CellImagePin::Pending(_) => anyhow::bail!("image is not written yet"),
         };
         drop(authority);
         let before = images(&directory, rooted)?;

@@ -36,6 +36,9 @@ pub struct ReplicaLogOptions {
     pub max_entries_per_group: usize,
     pub cell_group_retention: super::cell_groups::CellGroupLogRetentionLimits,
     pub target_file_bytes: u64,
+    /// Physical log size at which purging starts. Keep it above the retained
+    /// entries of `cell_group_retention`: over it, the engine rewrites live
+    /// entries of groups that did not release theirs, which only adds I/O.
     pub purge_threshold_bytes: u64,
     /// Minimum interval between dirty-engine purge passes on the storage worker.
     /// `None` leaves physical file reclamation to explicit `ReplicaLog::purge`.
@@ -76,10 +79,10 @@ impl ReplicaLogOptions {
             max_pending_bytes: 64 * 1024 * 1024,
             max_batch_bytes: 32 * 1024 * 1024,
             max_cache_bytes: 256 * 1024 * 1024,
-            max_entries_per_group: 16_384,
+            max_entries_per_group: 65_536,
             cell_group_retention: Default::default(),
             target_file_bytes: 16 * 1024 * 1024,
-            purge_threshold_bytes: 64 * 1024 * 1024,
+            purge_threshold_bytes: 256 * 1024 * 1024,
             purge_interval_ms: Some(1000),
             snapshot_scratch: Default::default(),
             group_commit_linger_us: 0,
@@ -169,9 +172,11 @@ pub struct RaftRuntimeOptions {
     /// explicit campaigns for one election timeout. Manual ticks are refused.
     pub lease_reads: bool,
     /// Maximum age, in milliseconds, of the oldest applied entry whose root is
-    /// not yet durable before an idle tick seals that root. `None` keeps the
-    /// original behavior: an idle tick flushes a leading applied root at once.
-    /// `Some` never delays a flush that the 256-entry lag bound, a crowded
+    /// not yet durable before an idle tick seals that root. `None` waits five
+    /// seconds in a hosted group with extent images, whose ordinary entries
+    /// apply in memory, and seals at the next idle tick in any other group.
+    /// Zero turns apply in memory off: each entry's files are written before it
+    /// serves. No interval delays a flush that the lag bound, a crowded
     /// manifest page store, a non-lazy entry or a durable-root consumer
     /// requests; an unknown age is never deferred. The deadline is evaluated
     /// on ticks, so the effective delay is tick-granular.
@@ -242,9 +247,7 @@ impl RaftRuntimeOptions {
             || self.max_cells_per_group == 0
             || self.max_cells_per_group > 1_000_000
             || self.lease_reads && self.tick_interval_ms.is_none()
-            || self
-                .root_seal_interval_ms
-                .is_some_and(|ms| !(1..=60_000).contains(&ms))
+            || self.root_seal_interval_ms.is_some_and(|ms| ms > 60_000)
         {
             return Err(super::completion::RuntimeError::Invalid(
                 "invalid runtime bounds".into(),
@@ -290,7 +293,7 @@ mod tests {
     }
 
     #[test]
-    fn root_seal_interval_defaults_to_the_original_idle_tick() {
+    fn root_seal_interval_is_optional_and_bounded() {
         let log = ReplicaLogOptions::new(
             PathBuf::from("root-seal-bounds"),
             NodeId::new([1; 16]).unwrap(),
@@ -307,8 +310,9 @@ mod tests {
         assert!(options.validate(&log).is_ok());
         options.root_seal_interval_ms = Some(60_000);
         assert!(options.validate(&log).is_ok());
+        // Zero writes every root's files before it serves.
         options.root_seal_interval_ms = Some(0);
-        assert!(options.validate(&log).is_err());
+        assert!(options.validate(&log).is_ok());
         options.root_seal_interval_ms = Some(60_001);
         assert!(options.validate(&log).is_err());
     }

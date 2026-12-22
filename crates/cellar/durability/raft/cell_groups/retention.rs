@@ -219,6 +219,10 @@ impl RootRetentions {
         if closed.load(Ordering::Acquire) {
             return Err(ManifestError::Quarantined);
         }
+        if !prepared.images.is_stored() {
+            // Recovery reads the selected root's pages and images back.
+            return Err(ManifestError::Invalid("unstored root selection"));
+        }
         let mut state = self.state()?;
         let key = key(prepared.marker());
         self.admit_group(&state, key)?;

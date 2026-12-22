@@ -124,17 +124,20 @@ pub(crate) async fn source_seal_blocks_delayed_work() -> Result<()> {
         anyhow::ensure!(marker.root().cells() == 1 && !marker.is_active());
         let restored: GroupManifest = serde_json::from_slice(&serde_json::to_vec(&marker)?)?;
         anyhow::ensure!(restored == marker);
-        anyhow::ensure!(matches!(
-            runtime
-                .read_authority(
-                    scope,
-                    cell.clone(),
-                    CellReadConsistency::Linearizable,
-                    deadline
-                )
-                .await,
-            Err(RuntimeError::NotReady)
-        ));
+        // The applied seal alone retires this destination, even for a reader
+        // that accepts older images: no forwarded read consults the catalog.
+        for consistency in [
+            CellReadConsistency::Stale,
+            CellReadConsistency::RecentSource { max_age_ms: 5_000 },
+            CellReadConsistency::Linearizable,
+        ] {
+            anyhow::ensure!(matches!(
+                runtime
+                    .read_authority(scope, cell.clone(), consistency, deadline)
+                    .await,
+                Err(RuntimeError::NotReady)
+            ));
+        }
         anyhow::ensure!(matches!(
             runtime.read_index(scope, b"sealed-read".to_vec()).await,
             Err(RuntimeError::NotReady)

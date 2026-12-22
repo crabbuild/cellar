@@ -13,9 +13,9 @@ mod drain;
 mod operator_read;
 pub use operator_read::qualify as qualify_operator_read_boundaries;
 
-#[path = "cell_group_queue_idle_hint.rs"]
-mod idle_hint;
-pub use idle_hint::qualify as qualify_idle_successor;
+#[path = "cell_group_queue_stateless_sequence.rs"]
+mod stateless_sequence;
+pub use stateless_sequence::qualify as qualify_stateless_sequence;
 
 #[path = "cell_group_queue_paused_purge.rs"]
 mod paused_purge;

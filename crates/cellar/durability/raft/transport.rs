@@ -40,9 +40,17 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch, Notify, Semaphore};
+
+/// Bytes one incoming connection may read past the frame it is serving.
+const READ_AHEAD: usize = 16 * 1024;
+
+/// Smaller frames share a write; a larger one is sent from its own buffer.
+const SHARED_WRITE_BYTES: usize = 64 * 1024;
+
+type IncomingStream = BufReader<tokio_rustls::server::TlsStream<metrics::Socket<TcpStream>>>;
 
 #[path = "command_cell_transport.rs"]
 mod cell_commands;
@@ -1011,6 +1019,11 @@ impl State {
             return Err(TransportError::Closed);
         }
         let now = self.domain.mono_ms().map_err(|_| TransportError::Closed)?;
+        tokio::pin!(future);
+        // Work that does not have to wait needs neither a timer nor wakers.
+        if let Poll::Ready(result) = futures_util::poll!(future.as_mut()) {
+            return result;
+        }
         let mut deadline = self
             .domain
             .sleep_until(now.saturating_add(self.options.io_timeout_ms))
@@ -1064,7 +1077,7 @@ impl State {
         stream.set_nodelay(true)?;
         let stream = self.observed_socket(stream, lane.into());
         let acceptor = tokio_rustls::TlsAcceptor::from(self.tls.server.clone());
-        let mut stream = self
+        let stream = self
             .bounded(None, async {
                 acceptor
                     .accept(stream)
@@ -1072,14 +1085,37 @@ impl State {
                     .map_err(|e| TransportError::Tls(e.to_string()))
             })
             .await?;
+        let mut stream = BufReader::with_capacity(READ_AHEAD, stream);
+        let mut replies = Vec::new();
+        let result = self.receive_frames(&mut stream, lane, &mut replies).await;
+        if result.is_err() && !replies.is_empty() {
+            // Frames admitted before the one that ended the stream keep their
+            // answers; the sender would otherwise report them as undelivered.
+            let _ = self
+                .bounded(None, write_shared(&mut stream, &mut replies))
+                .await;
+        }
+        result
+    }
+
+    async fn receive_frames(
+        self: &Arc<Self>,
+        stream: &mut IncomingStream,
+        lane: Lane,
+        replies: &mut Vec<u8>,
+    ) -> Result<(), TransportError> {
         // Mutation budgets include a delayed first prefix and header. Capture
         // this once per connection, without adding a clock read per Raft frame.
         let connected_at = self.domain.mono_ms().map_err(|_| TransportError::Closed)?;
-        let exporter = stream
-            .get_ref()
-            .1
-            .export_keying_material([0; 32], frame::EXPORT_LABEL, None)
-            .map_err(|e| TransportError::Tls(e.to_string()))?;
+        let keys = |stream: &IncomingStream, label: &'static [u8]| {
+            stream
+                .get_ref()
+                .get_ref()
+                .1
+                .export_keying_material([0; 32], label, None)
+                .map_err(|error| TransportError::Tls(error.to_string()))
+        };
+        let exporter = keys(stream, frame::EXPORT_LABEL)?;
         let mut sequence = 0;
         let mut source_host = None;
         let mut control_slot = None;
@@ -1097,13 +1133,9 @@ impl State {
                 {
                     return Err(TransportError::Protocol);
                 }
-                let exporter = stream
-                    .get_ref()
-                    .1
-                    .export_keying_material([0; 32], node_inspections::EXPORT_LABEL, None)
-                    .map_err(|error| TransportError::Tls(error.to_string()))?;
+                let exporter = keys(stream, node_inspections::EXPORT_LABEL)?;
                 return self
-                    .receive_node_inspection(&mut stream, &exporter, prefix)
+                    .receive_node_inspection(stream, &exporter, prefix)
                     .await;
             }
             if &prefix[..4] == fleet_actions::REQUEST_MAGIC {
@@ -1113,39 +1145,27 @@ impl State {
                 {
                     return Err(TransportError::Protocol);
                 }
-                let exporter = stream
-                    .get_ref()
-                    .1
-                    .export_keying_material([0; 32], fleet_actions::EXPORT_LABEL, None)
-                    .map_err(|error| TransportError::Tls(error.to_string()))?;
+                let exporter = keys(stream, fleet_actions::EXPORT_LABEL)?;
                 return self
-                    .receive_fleet_action(&mut stream, &exporter, prefix, connected_at)
+                    .receive_fleet_action(stream, &exporter, prefix, connected_at)
                     .await;
             }
             if &prefix[..4] == sessions::REQUEST_MAGIC {
                 if lane != Lane::Control || sequence != 0 {
                     return Err(TransportError::Protocol);
                 }
-                let exporter = stream
-                    .get_ref()
-                    .1
-                    .export_keying_material([0; 32], sessions::EXPORT_LABEL, None)
-                    .map_err(|error| TransportError::Tls(error.to_string()))?;
+                let exporter = keys(stream, sessions::EXPORT_LABEL)?;
                 return self
-                    .receive_session(&mut stream, &exporter, prefix, connected_at)
+                    .receive_session(stream, &exporter, prefix, connected_at)
                     .await;
             }
             if &prefix[..4] == parks::REQUEST_MAGIC {
                 if lane != Lane::Control || sequence != 0 {
                     return Err(TransportError::Protocol);
                 }
-                let exporter = stream
-                    .get_ref()
-                    .1
-                    .export_keying_material([0; 32], parks::EXPORT_LABEL, None)
-                    .map_err(|error| TransportError::Tls(error.to_string()))?;
+                let exporter = keys(stream, parks::EXPORT_LABEL)?;
                 return self
-                    .receive_park(&mut stream, &exporter, prefix, connected_at)
+                    .receive_park(stream, &exporter, prefix, connected_at)
                     .await;
             }
             if &prefix[..4] == fleet_stops::REQUEST_MAGIC {
@@ -1155,13 +1175,9 @@ impl State {
                 {
                     return Err(TransportError::Protocol);
                 }
-                let exporter = stream
-                    .get_ref()
-                    .1
-                    .export_keying_material([0; 32], fleet_stops::EXPORT_LABEL, None)
-                    .map_err(|error| TransportError::Tls(error.to_string()))?;
+                let exporter = keys(stream, fleet_stops::EXPORT_LABEL)?;
                 return self
-                    .receive_fleet_stop(&mut stream, &exporter, prefix, connected_at)
+                    .receive_fleet_stop(stream, &exporter, prefix, connected_at)
                     .await;
             }
             if &prefix[..4] == fleet_inspections::REQUEST_MAGIC {
@@ -1171,34 +1187,24 @@ impl State {
                 {
                     return Err(TransportError::Protocol);
                 }
-                let exporter = stream
-                    .get_ref()
-                    .1
-                    .export_keying_material([0; 32], fleet_inspections::EXPORT_LABEL, None)
-                    .map_err(|error| TransportError::Tls(error.to_string()))?;
+                let exporter = keys(stream, fleet_inspections::EXPORT_LABEL)?;
                 return self
-                    .receive_fleet_inspection(&mut stream, &exporter, prefix)
+                    .receive_fleet_inspection(stream, &exporter, prefix)
                     .await;
             }
             if &prefix[..4] == group_snapshots::seed::REQUEST_MAGIC {
                 if lane != Lane::Data || sequence != 0 {
                     return Err(TransportError::Protocol);
                 }
-                let exporter = stream
-                    .get_ref()
-                    .1
-                    .export_keying_material([0; 32], group_snapshots::seed::EXPORT_LABEL, None)
-                    .map_err(|error| TransportError::Tls(error.to_string()))?;
-                return self
-                    .receive_group_seed(&mut stream, &exporter, prefix)
-                    .await;
+                let exporter = keys(stream, group_snapshots::seed::EXPORT_LABEL)?;
+                return self.receive_group_seed(stream, &exporter, prefix).await;
             }
             if &prefix[..4] == group_snapshots::START_MAGIC {
                 if lane != Lane::Data || sequence != 0 {
                     return Err(TransportError::Protocol);
                 }
                 return self
-                    .receive_group_checkpoint(&mut stream, &exporter, prefix)
+                    .receive_group_checkpoint(stream, &exporter, prefix)
                     .await;
             }
             if lane == Lane::Control && control_slot.is_none() {
@@ -1212,7 +1218,7 @@ impl State {
             let head = self
                 .bounded(
                     None,
-                    read_head_after_prefix(&mut stream, &self.options, lane, false, prefix),
+                    read_head_after_prefix(stream, &self.options, lane, false, prefix),
                 )
                 .await?;
             let header = head.request(&self.auth, &exporter)?;
@@ -1232,12 +1238,11 @@ impl State {
                     let reply = frame::response_head(
                         &self.auth,
                         &exporter,
-                        &header,
                         &head.tag,
                         disposition(&error),
                         &self.options,
                     )?;
-                    let _ = self.bounded(None, write_head(&mut stream, &reply)).await;
+                    push_frame(replies, &reply, &[]);
                     // The body remains unread. Close rather than resynchronizing
                     // on attacker-chosen bytes or creating an unknown group.
                     return Err(error);
@@ -1286,16 +1291,15 @@ impl State {
                 .as_ref()
                 .err()
                 .map_or(Disposition::Accepted, disposition);
-            let reply = frame::response_head(
-                &self.auth,
-                &exporter,
-                &header,
-                &head.tag,
-                status,
-                &self.options,
-            )?;
-            self.bounded(Some(&pool), write_head(&mut stream, &reply))
-                .await?;
+            let reply =
+                frame::response_head(&self.auth, &exporter, &head.tag, status, &self.options)?;
+            push_frame(replies, &reply, &[]);
+            // The next frame may already be here whole. Its answer follows
+            // without waiting for the network, so both can share one write.
+            if !frame::is_whole(stream.buffer(), &self.options, lane) {
+                self.bounded(Some(&pool), write_shared(stream, replies))
+                    .await?;
+            }
             if accepted {
                 self.accepted.fetch_add(1, Ordering::Relaxed);
             } else {
@@ -1318,8 +1322,9 @@ fn disposition(error: &TransportError) -> Disposition {
     }
 }
 
-// Header memory is bounded by the independently limited connection slots. Body
-// memory is acquired separately only after header authentication/authorization.
+// Header and read-ahead memory is bounded by the independently limited connection
+// slots. Body memory is acquired separately only after header
+// authentication/authorization.
 async fn read_head<S: AsyncRead + Unpin>(
     stream: &mut S,
     options: &TransportOptions,
@@ -1381,6 +1386,25 @@ async fn write_frame<S: AsyncWrite + Unpin>(
         IoSlice::advance_slices(&mut remaining, written);
     }
     stream.flush().await?;
+    Ok(())
+}
+
+fn push_frame(out: &mut Vec<u8>, head: &FrameHead, body: &[u8]) {
+    out.reserve(frame::PREFIX + head.header.len() + frame::TAG + body.len());
+    out.extend_from_slice(&head.prefix);
+    out.extend_from_slice(&head.header);
+    out.extend_from_slice(&head.tag);
+    out.extend_from_slice(body);
+}
+
+/// Send frames that wait together as one write, and so in shared TLS records.
+async fn write_shared<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    frames: &mut Vec<u8>,
+) -> Result<(), TransportError> {
+    stream.write_all(frames).await?;
+    stream.flush().await?;
+    frames.clear();
     Ok(())
 }
 

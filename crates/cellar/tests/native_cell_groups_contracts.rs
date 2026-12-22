@@ -401,6 +401,10 @@ fn mutation_entry(cut: &image_fixture::Cut) -> CellGroupEntry<'_> {
             sequence: MutationSequence::new(2).unwrap(),
             base: image_value(cut.base),
             result: image_value(cut.result),
+            effects: EffectSummary {
+                next_alarm_unix_millis: Some(7),
+                ..Default::default()
+            },
             files: vec![GroupLtx {
                 min_txid: cut.base.txid.0 + 1,
                 max_txid: cut.result.txid.0,
@@ -552,7 +556,8 @@ fn codec_limits_before_allocation() {
             Err(ProtocolError::Limit)
         );
     }
-    let file_count = 24 + 185 + 16 + 2 + "alpha".len() + 8 + 2 * 61;
+    let effects = 3 * 9 + 3 * 8;
+    let file_count = 24 + 185 + 16 + 2 + "alpha".len() + 8 + 2 * 61 + effects;
     let malformed_fields = [
         (12, u32::MAX.to_be_bytes().to_vec()),
         (16, u64::MAX.to_be_bytes().to_vec()),

@@ -126,6 +126,33 @@ impl Budget {
         })
     }
 
+    /// Admit at once like [`Self::acquire`], but never ahead of a request that
+    /// already waits in [`Self::acquire_fifo`].
+    pub fn acquire_in_turn(self: &Arc<Self>, bytes: usize) -> Option<Permit> {
+        self.admit_in_turn(&mut self.lock(), bytes)
+    }
+
+    fn admit_in_turn(self: &Arc<Self>, usage: &mut Usage, bytes: usize) -> Option<Permit> {
+        if !usage.waiters.is_empty() {
+            return None;
+        }
+        let next_bytes = usage
+            .bytes
+            .checked_add(bytes)
+            .filter(|n| *n <= self.max_bytes)?;
+        let next_items = usage
+            .items
+            .checked_add(1)
+            .filter(|n| *n <= self.max_items)?;
+        usage.bytes = next_bytes;
+        usage.items = next_items;
+        Some(Permit {
+            owner: self.clone(),
+            bytes,
+            item: true,
+        })
+    }
+
     /// Wait in strict FIFO order for capacity in this bank. Returns `None` if
     /// the request can never fit within the bank's configured bounds.
     /// Dropping the returned future removes the waiter without leaking credit.
@@ -135,23 +162,8 @@ impl Budget {
         }
         let (id, rx) = {
             let mut usage = self.lock();
-            if usage.waiters.is_empty() {
-                if let (Some(next_bytes), Some(next_items)) = (
-                    usage
-                        .bytes
-                        .checked_add(bytes)
-                        .filter(|n| *n <= self.max_bytes),
-                    usage.items.checked_add(1).filter(|n| *n <= self.max_items),
-                ) {
-                    usage.bytes = next_bytes;
-                    usage.items = next_items;
-                    drop(usage);
-                    return Some(Permit {
-                        owner: self.clone(),
-                        bytes,
-                        item: true,
-                    });
-                }
+            if let Some(permit) = self.admit_in_turn(&mut usage, bytes) {
+                return Some(permit);
             }
             let id = usage.next_waiter;
             usage.next_waiter = usage.next_waiter.wrapping_add(1);
@@ -517,6 +529,25 @@ mod tests {
         assert_eq!(budget.usage(), (80, 1));
         drop(next);
         assert_eq!(budget.usage(), (0, 0));
+    }
+
+    #[test]
+    fn an_immediate_request_never_overtakes_a_waiter() {
+        let budget = Budget::new(100, 8);
+        let held = budget.acquire_in_turn(60).unwrap();
+        let mut large = Box::pin(budget.acquire_fifo(80));
+        assert!(large.as_mut().now_or_never().is_none());
+        // This fits beside the held bytes, but would starve the larger waiter.
+        assert!(budget.acquire_in_turn(20).is_none());
+        assert_eq!(budget.usage(), (60, 1));
+        drop(held);
+        let large = large.as_mut().now_or_never().flatten().unwrap();
+        assert_eq!(budget.usage(), (80, 1));
+        let small = budget.acquire_in_turn(20).unwrap();
+        assert!(budget.acquire_in_turn(1).is_none());
+        drop((large, small));
+        assert_eq!(budget.usage(), (0, 0));
+        assert!(budget.acquire_in_turn(101).is_none());
     }
 
     #[test]

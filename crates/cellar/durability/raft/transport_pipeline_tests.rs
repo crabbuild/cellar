@@ -146,7 +146,6 @@ async fn acknowledge<S: AsyncWrite + Unpin>(
     let response = frame::response_head(
         &state.auth,
         exporter,
-        &request.0,
         &request.1.tag,
         Disposition::Accepted,
         &state.options,
@@ -681,4 +680,88 @@ async fn control_window_drives_both_directions_with_one_byte_buffers() -> anyhow
     fixture.close().await?;
     result???;
     Ok(())
+}
+
+/// A peer sends its next frames before the first one is answered. Each keeps
+/// its own answer, even when a later one ends the connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frames_that_arrive_together_keep_their_answers() -> anyhow::Result<()> {
+    let (fixture, _listener, scopes) = setup().await?;
+    let result = fixture
+        .domain
+        .run(async {
+            let state = &fixture.transport.handle.0;
+            let tcp = TcpStream::connect(fixture.transport.control_address()).await?;
+            let mut stream = tokio_rustls::TlsConnector::from(state.tls.client.clone())
+                .connect("localhost".try_into()?, tcp)
+                .await?;
+            let exporter =
+                stream
+                    .get_ref()
+                    .1
+                    .export_keying_material([0; 32], frame::EXPORT_LABEL, None)?;
+            // Neither group runs here, and nobody announced the last process.
+            let expected = [
+                (scopes[0], 4, Disposition::UnknownGroup),
+                (scopes[1], 4, Disposition::UnknownGroup),
+                (scopes[0], 5, Disposition::StalePeer),
+            ];
+            let mut frames = Vec::new();
+            let mut tags = Vec::new();
+            for (sequence, (scope, process, _)) in (1..).zip(expected) {
+                let source = ReplicaIdentity {
+                    scope,
+                    member: MemberId::new(2)?,
+                    node: NodeId::new([2; 16])?,
+                    disk: DiskLineage::new([3; 16])?,
+                    process: ProcessGeneration::new([process; 16])?,
+                };
+                let group = fixture.log.cell_group(&scope)?;
+                let route = frame::Route::new_group(
+                    &source,
+                    "node-2",
+                    group.identity(),
+                    "node-1",
+                    [9; 32],
+                )?;
+                let mut message = Message {
+                    from: 2,
+                    to: 1,
+                    term: 1,
+                    ..Default::default()
+                };
+                message.set_msg_type(MessageType::MsgHeartbeat);
+                let body = message.write_to_bytes()?;
+                let header = RequestHeader::new(route, sequence, Lane::Control, &body);
+                let head = frame::request_head(
+                    &state.auth,
+                    &exporter,
+                    &header,
+                    body.len(),
+                    &state.options,
+                )?;
+                push_frame(&mut frames, &head, &body);
+                tags.push(head.tag);
+            }
+            stream.write_all(&frames).await?;
+            stream.flush().await?;
+            crate::asyncrt::timeout(Duration::from_secs(5), async {
+                for (tag, (.., expected)) in tags.iter().zip(expected) {
+                    let reply = read_head(&mut stream, &state.options, Lane::Control, true).await?;
+                    assert_eq!(reply.response(&state.auth, &exporter, tag)?, expected);
+                }
+                // A refused route leaves its body unread, so nothing follows.
+                let mut byte = [0];
+                match stream.read(&mut byte).await {
+                    Ok(0) => (),
+                    Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => (),
+                    value => anyhow::bail!("the connection continued: {value:?}"),
+                }
+                Ok(())
+            })
+            .await?
+        })
+        .await;
+    fixture.close().await?;
+    result?
 }

@@ -16,8 +16,20 @@ fn request(sequence: u64, retry_until_ms: u64) -> CommandRequest {
     }
 }
 
+fn stateless(sequence: u64, retry_until_ms: u64) -> CommandRequest {
+    CommandRequest {
+        id: CommandId::new(
+            crate::application::consensus::sql_ingress_identity::client(),
+            sequence,
+        )
+        .unwrap(),
+        request_digest: [sequence as u8; 32],
+        ..request(1, retry_until_ms)
+    }
+}
+
 #[test]
-fn sql_ingress_reuses_one_floor_and_proves_only_other_consumed_requests() -> anyhow::Result<()> {
+fn stateless_sequences_need_no_order_and_share_one_client() -> anyhow::Result<()> {
     use crate::application::consensus::sql_ingress_identity::{self as ingress, Observation};
     let connection = Connection::open_in_memory()?;
     install(&connection)?;
@@ -25,60 +37,88 @@ fn sql_ingress_reuses_one_floor_and_proves_only_other_consumed_requests() -> any
         max_client_identities: 1,
         ..Default::default()
     };
-    for sequence in 1..=32 {
-        let next = Observation::decode(&ingress::observe(
-            &connection,
-            sequence,
-            &0u64.to_be_bytes(),
-        )?)?;
-        assert_eq!(next.next, sequence);
-        let mut command = request(sequence, 1000);
-        command.id = CommandId::new(ingress::client(), sequence)?;
-        let wire = crate::application::consensus::native_rpc::encode_ingress_request(
-            Some("db"),
-            &crate::engine_api::RpcData::Json("[\"INSERT INTO data VALUES(1)\"]".into()),
-            [sequence as u8; 16],
-            1024,
-        )?;
-        command.request_digest = crate::application::consensus::command_request_digest(&wire);
+    for sequence in [900, 7, 70_000, 901] {
+        let command = stateless(sequence, 1000);
         assert!(preflight(&connection, &command, &limits)?.is_none());
         record(&connection, &command, vec![7])?;
-        let witness = Observation::decode(&ingress::observe(
-            &connection,
-            sequence + 1,
-            &sequence.to_be_bytes(),
-        )?)?;
-        assert!(witness.consumed_other(sequence, [99; 32]));
-        assert!(!witness.consumed_other(sequence, command.request_digest));
+        assert_eq!(
+            preflight(&connection, &command, &limits)?.unwrap().result(),
+            &[7],
+            "an exact retry finds its own receipt"
+        );
+        let other = CommandRequest {
+            request_digest: [99; 32],
+            ..command.clone()
+        };
+        assert!(matches!(
+            preflight(&connection, &other, &limits),
+            Err(ExecutionError::Refused(CommandFailure::CommandConflict))
+        ));
+        let witness =
+            Observation::decode(&ingress::observe(&connection, 2, &sequence.to_be_bytes())?)?;
+        assert!(witness.consumed_other([99; 32]));
+        assert!(!witness.consumed_other(command.request_digest));
     }
-    assert_eq!(
-        connection.query_row("SELECT count(*) FROM __sys_raft_clients", [], |r| r
-            .get::<_, u64>(0))?,
-        1
-    );
-    prune(&connection, ingress::client(), 31, 1001)?;
-    let pruned = Observation::decode(&ingress::observe(&connection, 33, &1u64.to_be_bytes())?)?;
-    assert!(!pruned.consumed_other(1, [99; 32]));
+    // A gap between retained receipts is an ordinary unused sequence.
+    assert!(preflight(&connection, &stateless(500, 1000), &limits)?.is_none());
+    assert_eq!(client_count(&connection)?, 1);
+
+    // The floor refuses a late duplicate of a pruned call, and only that.
+    prune(&connection, ingress::client(), 900, 1001)?;
+    assert_eq!(client(&connection, ingress::client())?, Some((900, 900)));
+    for sequence in [7, 500, 900] {
+        assert!(matches!(
+            preflight(&connection, &stateless(sequence, 1000), &limits),
+            Err(ExecutionError::Refused(CommandFailure::CommandExpired))
+        ));
+        let pruned =
+            Observation::decode(&ingress::observe(&connection, 2, &sequence.to_be_bytes())?)?;
+        assert!(!pruned.consumed_other([99; 32]));
+    }
+    assert!(preflight(&connection, &stateless(901, 1000), &limits)?.is_some());
+    assert!(preflight(&connection, &stateless(902, 1000), &limits)?.is_none());
+
     // A partial committed receipt still fixes its immutable request identity.
-    let mut parked = request(33, 1000);
-    parked.id = CommandId::new(ingress::client(), 33)?;
+    let parked = stateless(950, 1000);
     record_rpc_step(&connection, &parked, &limits, 1, 900)?;
-    let parked = Observation::decode(&ingress::observe(&connection, 34, &33u64.to_be_bytes())?)?;
-    assert!(parked.consumed_other(33, [99; 32]));
+    let witness = Observation::decode(&ingress::observe(&connection, 2, &950u64.to_be_bytes())?)?;
+    assert!(witness.consumed_other([99; 32]));
+    let settlement = InvocationSettlement {
+        client: ingress::client().bytes(),
+        sequence: 950,
+        step: 1,
+        due: 900,
+    };
+    assert!(stage_invocation_expiry(&connection, settlement, Durability::Quorum, 901)?.is_some());
+    let unknown = InvocationSettlement {
+        sequence: 951,
+        ..settlement
+    };
+    assert!(stage_invocation_expiry(&connection, unknown, Durability::Quorum, 901)?.is_none());
     Ok(())
 }
 
 #[test]
-fn sql_ingress_missing_schema_is_only_valid_before_the_first_mutation() -> anyhow::Result<()> {
+fn stateless_missing_schema_is_only_valid_before_the_first_mutation() -> anyhow::Result<()> {
     use crate::application::consensus::sql_ingress_identity::{self as ingress, Observation};
     let connection = Connection::open_in_memory()?;
-    assert_eq!(
-        Observation::decode(&ingress::observe(&connection, 1, &0u64.to_be_bytes())?)?.next,
-        1
+    let limits = ExecutionLimits::default();
+    let sequence = 900u64.to_be_bytes();
+    assert!(
+        !Observation::decode(&ingress::observe(&connection, 1, &sequence)?)?
+            .consumed_other([99; 32])
     );
-    assert!(ingress::observe(&connection, 2, &0u64.to_be_bytes()).is_err());
+    assert!(lookup_cell_identity(&connection, &stateless(900, 1000), &limits, 1)?.is_none());
+    assert!(matches!(
+        lookup_cell_identity(&connection, &request(2, 1000), &limits, 1),
+        Err(ExecutionError::Refused(CommandFailure::SequenceGap {
+            next: 1
+        }))
+    ));
+    assert!(ingress::observe(&connection, 2, &sequence).is_err());
+    assert!(lookup_cell_identity(&connection, &stateless(900, 1000), &limits, 2).is_err());
     connection.execute_batch("CREATE TABLE __sys_raft_clients(client_id BLOB)")?;
-    assert!(ingress::observe(&connection, 1, &0u64.to_be_bytes()).is_err());
+    assert!(ingress::observe(&connection, 1, &sequence).is_err());
     Ok(())
 }
 

@@ -15,7 +15,7 @@ pub(super) async fn execute(
     transport: Option<&RaftTransport>,
 ) -> Result<CellReceiptResponse, CellDispatchError> {
     let routed = !invocation.is_remote_destination() && transport.is_some();
-    invocation.begin().await?;
+    invocation.begin_at(&shared.runtime).await?;
     loop {
         let attempt = invocation
             .attempt()

@@ -9,7 +9,24 @@ use cellar::raft::hosting::{
 };
 use cellar::raft::verification::RootPrivateOptions;
 
+/// Workspaces for commands in flight, beside those of parked writers.
 const WRITER_WORKSPACES: usize = 8;
+
+/// A bounded setting that matched experiments may vary on one executable.
+fn setting(name: &str, range: std::ops::RangeInclusive<u64>, default: u64) -> Result<u64> {
+    let value = match std::env::var(name) {
+        Ok(value) => value.parse().with_context(|| name.to_owned())?,
+        Err(std::env::VarError::NotPresent) => return Ok(default),
+        Err(error) => return Err(error).with_context(|| name.to_owned()),
+    };
+    ensure!(
+        range.contains(&value),
+        "{name} must be {}-{}",
+        range.start(),
+        range.end()
+    );
+    Ok(value)
+}
 
 fn extents(host: &RaftHostOptions) -> Result<RaftExtentOptions> {
     let mut options = raft_limits::extents(host)?;
@@ -25,7 +42,7 @@ fn extents(host: &RaftHostOptions) -> Result<RaftExtentOptions> {
         .max_bytes
         .checked_add(additional)
         .context("primitive extent disk bank")?;
-    options.inventory.max_workspaces = WRITER_WORKSPACES;
+    options.inventory.max_workspaces = WRITER_WORKSPACES + host.warm_writers;
     Ok(options)
 }
 
@@ -185,7 +202,20 @@ pub async fn run() -> Result<()> {
         max_groups: groups,
         blocking_workers: sql_workers()?,
         worker_queue: 32,
-        max_requests: 128,
+        // As many open cells as the Fleet comparison keeps resident.
+        warm_writers: setting("CELLAR_PERF_WARM_WRITERS", 0..=1000, 256)? as usize,
+        warm_readers: setting("CELLAR_PERF_WARM_READERS", 0..=1024, 0)? as usize,
+        checkpoint_entries: setting(
+            "CELLAR_PERF_CHECKPOINT_ENTRIES",
+            1..=65_536,
+            RaftHostOptions::default().checkpoint_entries,
+        )?,
+        archive_checkpoint_ms: setting(
+            "CELLAR_PERF_ARCHIVE_CHECKPOINT_MS",
+            0..=60_000,
+            RaftHostOptions::default().archive_checkpoint_ms,
+        )?,
+        max_requests: setting("CELLAR_PERF_MAX_REQUESTS", 1..=4096, 128)? as usize,
         max_input_bytes: 16 * 1024,
         effects: Some(RaftEffectOptions {
             callback_timeout_ms: 5_000,
@@ -314,6 +344,9 @@ pub async fn run() -> Result<()> {
         "privateWorkspaceBytes":RootPrivateOptions::workspace_bounds(host.execution)?.reservation()?,
         "extentInventoryBytes":inventory.max_bytes,"extentInventoryRoots":inventory.max_roots,
         "extentWriterWorkspaces":inventory.max_workspaces,
+        "warmWriters":host.warm_writers,"warmReaders":host.warm_readers,
+        "checkpointEntries":host.checkpoint_entries,"archiveCheckpointMs":host.archive_checkpoint_ms,
+        "maxRequests":host.max_requests,
         "maxCallbacks":shared.controller.max_callbacks,
         "maxParallelApply":shared.controller.max_parallel_apply,
         "archiveReuseBytes":reuse_bytes,"archiveObjectReuses":object_reuses,
@@ -335,7 +368,7 @@ pub async fn run() -> Result<()> {
             .line(format_args!("{profile}"));
     }
     let core = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
+        .worker_threads(setting("CELLAR_PERF_THREADS", 1..=16, 1)? as usize)
         .thread_name("primitive-core")
         .enable_all()
         .build()?;
@@ -508,9 +541,23 @@ async fn serve(
         let command_origins = peers.iter().filter(|origin| origin.node != peer.node)
             .map(|origin| NamespaceCommandOrigin { cluster, namespace: namespace_id,
                 revision: 1, peer: origin.clone() }).collect();
+        let log = ReplicaLogOptions {
+            group_commit_linger_us: setting("CELLAR_PERF_GROUP_COMMIT_LINGER_US", 0..=100_000, 0)?,
+            group_commit_min_writers: setting("CELLAR_PERF_GROUP_COMMIT_MIN_WRITERS", 2..=32_768, 3)? as usize,
+            ..ReplicaLogOptions::new(node.info().data_dir.join("raft"), peer.node, peer.disk, peer.process, LogOpenMode::Create)
+        };
+        let consensus = RaftRuntimeOptions {
+            tick_interval_ms: Some(100),
+            // Fleet serves its reads from a node lease of the same trust.
+            lease_reads: setting("CELLAR_PERF_LEASE_READS", 0..=1, 1)? == 1,
+            root_seal_interval_ms: match setting("CELLAR_PERF_ROOT_SEAL_INTERVAL_MS", 0..=60_000, 0)? {
+                0 => None,
+                interval => Some(interval),
+            },
+            ..Default::default()
+        };
         let mut raft = RaftCellsConfig { query_origins, command_origins, shared,
-            infrastructure:NodeRaftConfig { log:ReplicaLogOptions::new(node.info().data_dir.join("raft"),peer.node,peer.disk,peer.process,LogOpenMode::Create),
-                consensus:RaftRuntimeOptions { tick_interval_ms:Some(100),..Default::default() },transport:TransportOptions::default() },
+            infrastructure:NodeRaftConfig { log, consensus, transport:TransportOptions::default() },
             catalog:raft_setup::catalog_options(),namespaces:vec![namespace(&layout,schema)?],
             groups:layout.groups.iter().map(|group|RaftGroupAssignment{history:group.history,placement:RaftGroupPlacement::Replica}).collect(), peers,host };
         raft.infrastructure.log.max_groups=layout.groups.len();raft.infrastructure.consensus.max_groups=layout.groups.len();

@@ -163,6 +163,9 @@ impl CellGroupArchive {
         Ok(bytes)
     }
 
+    /// Create one dependency of a cut that is not selected yet. A successful
+    /// conditional create stored these exact bytes, and the verification that
+    /// precedes every selection reads each object of the closure back.
     pub(super) async fn put_generation(
         &self,
         registry: [u8; 32],
@@ -171,9 +174,14 @@ impl CellGroupArchive {
         bytes: Vec<u8>,
         limit: usize,
     ) -> Result<Object> {
-        self.put_generation_readback(registry, generation, kind, bytes, limit)
-            .await
-            .map(|confirmed| confirmed.object)
+        let (object, created) = self
+            .create_generation(registry, generation, kind, bytes, limit)
+            .await?;
+        if created.is_err() {
+            self.confirm_generation(kind, &object, limit, created)
+                .await?;
+        }
+        Ok(object)
     }
 
     pub(super) async fn put_generation_readback(
@@ -184,6 +192,23 @@ impl CellGroupArchive {
         bytes: Vec<u8>,
         limit: usize,
     ) -> Result<ConfirmedObject> {
+        let (object, created) = self
+            .create_generation(registry, generation, kind, bytes, limit)
+            .await?;
+        let bytes = self
+            .confirm_generation(kind, &object, limit, created)
+            .await?;
+        Ok(ConfirmedObject { object, bytes })
+    }
+
+    async fn create_generation(
+        &self,
+        registry: [u8; 32],
+        generation: u64,
+        kind: &str,
+        bytes: Vec<u8>,
+        limit: usize,
+    ) -> Result<(Object, Result<()>)> {
         if bytes.is_empty() || bytes.len() > limit {
             return Err(CellGroupArchiveError::Limit);
         }
@@ -191,8 +216,7 @@ impl CellGroupArchive {
         object.validate(limit)?;
         // The persisted owner reserves a never-reused generation. Create
         // conditionally first instead of probing each new content address.
-        // A retry cannot overwrite existing bytes; the exact GET below still
-        // verifies success, collisions and ambiguous PUT responses alike.
+        // A retry cannot overwrite existing bytes.
         let path = self.object_path(kind, &object);
         let span = tracing::trace_span!(
             target: "cellar::raft::archive_store", "immutable_create",
@@ -201,26 +225,36 @@ impl CellGroupArchive {
             generation,
             bytes = object.length,
         );
-        let put = self
+        let created = self
             .io(async {
                 self.store
                     .put_opts(&path, bytes.into(), PutOptions::from(PutMode::Create))
                     .await
+                    .map(|_| ())
                     .map_err(CellGroupArchiveError::Storage)
             })
             .instrument(span)
             .await;
-        // Lost/failed PUT responses are ambiguous. Only an exact GET confirms
-        // publication, including a concurrent conditional-create winner.
+        Ok((object, created))
+    }
+
+    // Lost/failed PUT responses are ambiguous. Only an exact GET confirms
+    // publication, including a concurrent conditional-create winner.
+    async fn confirm_generation(
+        &self,
+        kind: &str,
+        object: &Object,
+        limit: usize,
+        created: Result<()>,
+    ) -> Result<Vec<u8>> {
         match crate::raft::object_attribution::ReadPurpose::Confirmation
-            .during(self.read(kind, &object, limit))
+            .during(self.read(kind, object, limit))
             .await?
         {
-            Some(bytes) => Ok(ConfirmedObject { object, bytes }),
-            None => match put {
-                Err(error) => Err(error),
-                Ok(_) => Err(CellGroupArchiveError::Invalid("unconfirmed archive object")),
-            },
+            Some(bytes) => Ok(bytes),
+            None => Err(created
+                .err()
+                .unwrap_or(CellGroupArchiveError::Invalid("unconfirmed archive object"))),
         }
     }
 

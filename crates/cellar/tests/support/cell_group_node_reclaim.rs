@@ -142,6 +142,7 @@ fn read(pin: &CellImagePin) -> Result<[u8; 32]> {
             }
         }
         CellImagePin::Empty => (),
+        CellImagePin::Pending(_) => anyhow::bail!("image is not written yet"),
     }
     Ok(hash.finalize().into())
 }

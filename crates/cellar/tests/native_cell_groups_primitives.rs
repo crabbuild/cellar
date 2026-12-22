@@ -4401,13 +4401,13 @@ async fn queue_operator_reads_do_not_append_mutations() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn completed_queue_requests_reuse_a_verified_successor() -> Result<()> {
-    Box::pin(queues::qualify_idle_successor(false)).await
+async fn queue_mutations_commit_without_reading_their_command_stream() -> Result<()> {
+    Box::pin(queues::qualify_stateless_sequence(false)).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn rooted_completed_queue_requests_reuse_a_verified_successor() -> Result<()> {
-    Box::pin(queues::qualify_idle_successor(true)).await
+async fn rooted_queue_mutations_commit_without_reading_their_command_stream() -> Result<()> {
+    Box::pin(queues::qualify_stateless_sequence(true)).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -164,24 +164,22 @@ async fn tls_pipeline(invalid_ack: bool, lane: Lane, payload_bytes: usize) -> an
                         let reply = frame::response_head(
                             &state.auth,
                             &exporter,
-                            &header,
                             &head.tag,
                             Disposition::Accepted,
                             &state.options,
                         )?;
                         write_head(&mut stream, &reply).await?;
                     } else {
-                        frames.push((head, header));
+                        frames.push(head);
                     }
                 }
-                for (index, (mut head, header)) in frames.into_iter().enumerate() {
+                for (index, mut head) in frames.into_iter().enumerate() {
                     if invalid_ack && index == 1 {
                         head.tag[0] ^= 1;
                     }
                     let reply = frame::response_head(
                         &state.auth,
                         &exporter,
-                        &header,
                         &head.tag,
                         Disposition::Accepted,
                         &state.options,

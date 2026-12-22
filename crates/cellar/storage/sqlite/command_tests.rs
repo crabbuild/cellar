@@ -3,6 +3,57 @@
 use super::*;
 
 #[test]
+fn a_lent_connection_only_reads_and_returns_under_the_command_policy() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut database = CommandDatabase::open(&root.path().join("lent.sqlite"), None, 16 << 20)?;
+    let inputs = CommandInputs {
+        now_unix_millis: 1000,
+        random: [1; 32],
+    };
+
+    const CLOCK: &str = "SELECT unixepoch('now')";
+
+    let value = |row: &rusqlite::Row<'_>| row.get::<_, i64>(0);
+    database.transaction(inputs, |tx| {
+        tx.execute_batch("CREATE TABLE items(value INTEGER); INSERT INTO items VALUES(7)")
+    })?;
+
+    let query = database.lend_query().context("quiescent writer")?;
+    // No command or second query can start until this one returns it.
+    assert!(database.lend_query().is_none());
+    assert!(database.begin(inputs, 0).is_err());
+    assert_eq!(query.query_row("SELECT value FROM items", [], value)?, 7);
+    // A query may read the clock. A command must take time from its inputs.
+    query.query_row(CLOCK, [], value)?;
+    for write in [
+        "INSERT INTO items VALUES(8)",
+        "CREATE TEMP TABLE scratch(value)",
+        "PRAGMA user_version=3",
+        "BEGIN IMMEDIATE",
+    ] {
+        let refused = super::super::as_user_sql(|| query.connection().execute_batch(write));
+        assert!(refused.is_err(), "{write}");
+    }
+    database.restore_query(query)?;
+
+    database.transaction(inputs, |tx| {
+        assert!(tx.query_row(CLOCK, [], value).is_err());
+        assert_eq!(tx.execute("INSERT INTO items VALUES(?1)", [8])?, 1);
+        Ok(())
+    })?;
+    let query = database.lend_query().context("returned writer")?;
+    assert_eq!(
+        query.query_row("SELECT sum(value) FROM items", [], value)?,
+        15
+    );
+    // A query that keeps the connection leaves a database no command can use.
+    drop(query);
+    assert!(database.quiescent().is_none());
+    assert!(database.begin(inputs, 0).is_err());
+    Ok(())
+}
+
+#[test]
 fn binding_completion_preserves_only_an_already_clean_read_watermark() -> Result<()> {
     let root = tempfile::tempdir()?;
     let mut database = super::super::CommandDatabase::open(

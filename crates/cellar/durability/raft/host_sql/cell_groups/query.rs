@@ -85,6 +85,17 @@ pub(super) struct Query {
     bytes: Arc<Bytes>,
 }
 
+impl Query {
+    /// The group and image that fresh authority selected for this query.
+    pub(super) fn group(&self) -> GroupHistory {
+        self.authority.route().history
+    }
+
+    pub(super) fn image(&self) -> cellar_logic::cell_group::CellImage {
+        self.authority.cell().version.image
+    }
+}
+
 /// Opaque committed effect observation, charged to the node scheduler until
 /// the complete claim/delivery/settlement turn releases it.
 pub struct CellSqlEffectScan {
@@ -734,8 +745,12 @@ impl QueryClock {
     }
 }
 
+/// Run one query. `writer` lends the connection of a writer whose captured
+/// image is the selected one; it is still there afterwards unless the callback
+/// unwound or kept a reference to it.
 pub(super) fn run(
     mut query: Query,
+    writer: &mut Option<crate::storage::ImmutableQuery>,
     domain: &crate::asyncrt::DomainToken,
     binding_ready: bool,
     writer_idle: bool,
@@ -768,11 +783,20 @@ pub(super) fn run(
             *admission,
         )?;
     }
+    let lent = writer.is_some();
+    // An image that so far exists only in the log is written once, by its
+    // first reader without a writer or by the next stored root.
+    let selected = if lent {
+        performance.increment(crate::raft::performance::Counter::SqlQueryWriterHits, 1);
+        query.authority.image().clone()
+    } else {
+        query.authority.image().sealed()?
+    };
     // Only application queries over an extent root use parked readers. Other
     // callbacks read framework state through their own fresh connection.
-    let reuse = match (&query.options, query.authority.image(), &query.callback) {
+    let reuse = match (&query.options, &selected, &query.callback) {
         (CellSqlOptions::Extents(_), CellImagePin::Extents(pin), Callback::Registered { .. })
-            if readers.enabled() =>
+            if readers.enabled() && !lent =>
         {
             Some(ReaderKey {
                 cell: query.authority.cell().version.history.clone(),
@@ -788,17 +812,21 @@ pub(super) fn run(
             .filter(|parked| parked.source.serves(options)),
         _ => None,
     };
-    let (database, image) = if let Some(parked) = parked {
+    let mut opened = None;
+    let image = if lent {
+        None
+    } else if let Some(parked) = parked {
         performance.increment(crate::raft::performance::Counter::SqlQueryWarmHits, 1);
         // The authority pins the same root for this query.
         let ParkedReader {
             database, image, ..
         } = parked;
-        (database, Some(image))
+        opened = Some(database);
+        Some(image)
     } else {
         let opening = performance.timer(crate::raft::performance::Operation::SqlQueryOpen);
         let mut retained = None;
-        let database = match (&query.options, query.authority.image()) {
+        let database = match (&query.options, &selected) {
             (CellSqlOptions::Materialized(options), CellImagePin::Materialized(pin)) => {
                 crate::storage::open_immutable_generation(
                     pin.clone(),
@@ -832,8 +860,13 @@ pub(super) fn run(
         }
         .map_err(crate::raft::execution::storage);
         opening.finish(database.is_ok());
-        (database?, retained)
+        opened = Some(database?);
+        retained
     };
+    let owned = if lent { writer } else { &mut opened };
+    let database = owned
+        .as_ref()
+        .ok_or(ExecutionError::Invalid("cell query connection"))?;
     let clock = QueryClock(AssertUnwindSafe(domain.clone()));
     let deadline = query.authority.deadline();
     let cancelled = query.cancelled.clone();
@@ -851,165 +884,32 @@ pub(super) fn run(
         .map_err(crate::raft::execution::storage)?;
     check(&query)?;
     let observation = query.authority.cell().observation();
-    // Set only when an application callback returned normally and its frame
-    // released the connection. A panic or an early return closes it.
-    let mut returned = None;
-    let result = std::panic::catch_unwind(AssertUnwindSafe(|| match query.callback {
-        Callback::Effects {
-            class,
-            now,
-            recovery_preference,
-            reservation,
-        } => crate::raft::effects::scan::scan_connection_fair(
-            database.connection(),
-            &observation.version.history,
-            &class,
-            now,
+    // Until the callback returns normally and its frame has released the
+    // connection, only this turn owns it. A panic closes it.
+    let database = owned
+        .take()
+        .ok_or(ExecutionError::Invalid("cell query connection"))?;
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let mut database = Some(database);
+        let result = answer(
+            query.callback,
+            &mut database,
+            &query.authority,
+            &query.options,
+            &observation,
             binding_ready,
-            recovery_preference,
-            reservation,
-        )
-        .map(Box::new)
-        .map(Output::Effects)
-        .map_err(crate::raft::execution::storage),
-        Callback::Verification(callback) => callback(&database, &observation.version)
-            .map(Output::Query)
-            .map_err(crate::raft::execution::storage),
-        Callback::BindingTarget {
-            request,
-            source_claim,
-            kind,
-        } => match kind {
-            binding_seal::TargetRead::Retirement => {
-                let state = crate::raft::receipts::observe_binding_retirement(
-                    database.connection(),
-                    &request,
-                    source_claim,
-                    &query.options.limits(),
-                    observation.version.sequence.get(),
-                    writer_idle && query.authority.is_local_leader_read(),
-                )?;
-                Ok(Output::Query(
-                    state.map_or_else(Vec::new, |state| vec![state as u8]),
-                ))
-            }
-            binding_seal::TargetRead::Reservation => {
-                let reserved = crate::raft::receipts::observe_binding_reservation(
-                    database.connection(),
-                    &request,
-                    source_claim,
-                    &query.options.limits(),
-                    observation.version.sequence.get(),
-                )?;
-                Ok(Output::Query(if reserved { vec![1] } else { Vec::new() }))
-            }
-            binding_seal::TargetRead::Abort | binding_seal::TargetRead::RetireReservation => {
-                if !writer_idle || !query.authority.is_local_leader_read() {
-                    return Err(ExecutionError::Busy);
-                }
-                let outcome = crate::raft::receipts::observe_binding_settlement(
-                    database.connection(),
-                    &request,
-                    source_claim,
-                    if kind == binding_seal::TargetRead::Abort {
-                        crate::raft::receipts::BindingReservationDecision::AbortedBeforeArm
-                    } else {
-                        crate::raft::receipts::BindingReservationDecision::Armed
-                    },
-                    &query.options.limits(),
-                    observation.version.sequence.get(),
-                )?;
-                Ok(Output::Query(
-                    outcome.map_or_else(Vec::new, |outcome| vec![outcome as u8]),
-                ))
-            }
-        },
-        Callback::InvocationExpiry(staged) => {
-            staged.observe(database.connection()).map(|outcome| {
-                Output::Query(outcome.map_or_else(Vec::new, |outcome| vec![outcome as u8]))
-            })
-        }
-        Callback::BindingSource {
-            request,
-            expected,
-            minimum,
-        } => {
-            let state = binding::observe_source_decision(
-                database.connection(),
-                &observation.version.history,
-                binding_source_origin(&query.authority)?,
-                crate::asyncrt::wall_ms().max(0) as u64,
-                minimum,
-                &request,
-            )
-            .map_err(binding_source_error)?;
-            Ok(Output::Query(if state == Some(expected) {
-                vec![1]
-            } else {
-                Vec::new()
-            }))
-        }
-        Callback::BindingPrepare {
-            request, minimum, ..
-        } => binding::observe_target_source(
-            database.connection(),
-            &observation.version.history,
-            binding_source_origin(&query.authority)?,
-            crate::asyncrt::wall_ms().max(0) as u64,
-            minimum,
-            &request,
-        )
-        .map(|matched| Output::Query(vec![u8::from(matched)]))
-        .map_err(binding_source_error),
-        Callback::Registered {
-            class,
-            contract,
-            input,
-            admission,
-        } => {
-            let (result, database) = class.invoke_cell_query_returning(
-                &contract,
-                &observation,
-                database.with_result_limit(query.options.limits().max_result_bytes),
-                &input,
-                admission,
-            );
-            returned = database;
-            result
-                .map(Output::Query)
-                .map_err(crate::raft::execution::storage)
-        }
-        Callback::Receipt {
-            class,
-            request,
-            input,
-            system,
-        } => {
-            crate::raft::execution::validate_registered_command(
-                query.options.limits(),
-                query.authority.route().schema_digest,
-                &observation.version.history,
-                &request,
-                &class,
-                &input,
-                system,
-            )?;
-            let receipt = crate::raft::receipts::lookup_cell_identity(
-                database.connection(),
-                &request,
-                &query.options.limits(),
-                observation.version.sequence.get(),
-            )?;
-            Ok(Output::Receipt(receipt))
-        }
+            writer_idle,
+        );
+        *owned = database;
+        result
     }))
     .unwrap_or_else(|panic| {
         Err(crate::raft::execution::storage(
             crate::native_worker::panic_error(panic),
         ))
     })?;
-    // The callback and database have been consumed. The authority still pins
-    // the observed image while we validate the result against the same grant.
+    // The callback has been consumed. The authority still pins the observed
+    // image while we validate the result against the same grant.
     if query.cancelled.load(Ordering::Acquire) || query.closing.load(Ordering::Acquire) {
         return Err(unavailable());
     }
@@ -1020,20 +920,10 @@ pub(super) fn run(
     if result.retained_bytes() > query.options.limits().max_result_bytes {
         return Err(overloaded());
     }
-    if let (
-        Some(key),
-        Some(database),
-        Some(image),
-        CellSqlOptions::Extents(options),
-        CellImagePin::Extents(root),
-    ) = (
-        reuse,
-        returned,
-        image,
-        &query.options,
-        query.authority.image(),
-    ) {
-        if let Ok(now) = domain.mono_ms() {
+    if let (Some(key), Some(image), CellSqlOptions::Extents(options), CellImagePin::Extents(root)) =
+        (reuse, image, &query.options, &selected)
+    {
+        if let (Some(database), Ok(now)) = (opened.take(), domain.mono_ms()) {
             park_reader(readers, key, database, image, options, root.clone(), now);
         }
     }
@@ -1062,6 +952,173 @@ pub(super) fn run(
             },
         }),
     })
+}
+
+/// Run one callback on `connection`. An application callback takes it into its
+/// own frame, and it stays there if a reference to that frame outlives it.
+fn answer(
+    callback: Callback,
+    connection: &mut Option<crate::storage::ImmutableQuery>,
+    authority: &CellReadAuthority,
+    options: &CellSqlOptions,
+    observation: &crate::raft::version::CellVersionObservation,
+    binding_ready: bool,
+    writer_idle: bool,
+) -> Result<Output, ExecutionError> {
+    let missing = || ExecutionError::Invalid("cell query connection");
+    let database = connection.as_ref().ok_or_else(missing)?;
+    match callback {
+        Callback::Effects {
+            class,
+            now,
+            recovery_preference,
+            reservation,
+        } => crate::raft::effects::scan::scan_connection_fair(
+            database.connection(),
+            &observation.version.history,
+            &class,
+            now,
+            binding_ready,
+            recovery_preference,
+            reservation,
+        )
+        .map(Box::new)
+        .map(Output::Effects)
+        .map_err(crate::raft::execution::storage),
+        Callback::Verification(callback) => callback(database, &observation.version)
+            .map(Output::Query)
+            .map_err(crate::raft::execution::storage),
+        Callback::BindingTarget {
+            request,
+            source_claim,
+            kind,
+        } => match kind {
+            binding_seal::TargetRead::Retirement => {
+                let state = crate::raft::receipts::observe_binding_retirement(
+                    database.connection(),
+                    &request,
+                    source_claim,
+                    &options.limits(),
+                    observation.version.sequence.get(),
+                    writer_idle && authority.is_local_leader_read(),
+                )?;
+                Ok(Output::Query(
+                    state.map_or_else(Vec::new, |state| vec![state as u8]),
+                ))
+            }
+            binding_seal::TargetRead::Reservation => {
+                let reserved = crate::raft::receipts::observe_binding_reservation(
+                    database.connection(),
+                    &request,
+                    source_claim,
+                    &options.limits(),
+                    observation.version.sequence.get(),
+                )?;
+                Ok(Output::Query(if reserved { vec![1] } else { Vec::new() }))
+            }
+            binding_seal::TargetRead::Abort | binding_seal::TargetRead::RetireReservation => {
+                if !writer_idle || !authority.is_local_leader_read() {
+                    return Err(ExecutionError::Busy);
+                }
+                let outcome = crate::raft::receipts::observe_binding_settlement(
+                    database.connection(),
+                    &request,
+                    source_claim,
+                    if kind == binding_seal::TargetRead::Abort {
+                        crate::raft::receipts::BindingReservationDecision::AbortedBeforeArm
+                    } else {
+                        crate::raft::receipts::BindingReservationDecision::Armed
+                    },
+                    &options.limits(),
+                    observation.version.sequence.get(),
+                )?;
+                Ok(Output::Query(
+                    outcome.map_or_else(Vec::new, |outcome| vec![outcome as u8]),
+                ))
+            }
+        },
+        Callback::InvocationExpiry(staged) => {
+            staged.observe(database.connection()).map(|outcome| {
+                Output::Query(outcome.map_or_else(Vec::new, |outcome| vec![outcome as u8]))
+            })
+        }
+        Callback::BindingSource {
+            request,
+            expected,
+            minimum,
+        } => {
+            let state = binding::observe_source_decision(
+                database.connection(),
+                &observation.version.history,
+                binding_source_origin(authority)?,
+                crate::asyncrt::wall_ms().max(0) as u64,
+                minimum,
+                &request,
+            )
+            .map_err(binding_source_error)?;
+            Ok(Output::Query(if state == Some(expected) {
+                vec![1]
+            } else {
+                Vec::new()
+            }))
+        }
+        Callback::BindingPrepare {
+            request, minimum, ..
+        } => binding::observe_target_source(
+            database.connection(),
+            &observation.version.history,
+            binding_source_origin(authority)?,
+            crate::asyncrt::wall_ms().max(0) as u64,
+            minimum,
+            &request,
+        )
+        .map(|matched| Output::Query(vec![u8::from(matched)]))
+        .map_err(binding_source_error),
+        Callback::Registered {
+            class,
+            contract,
+            input,
+            admission,
+        } => {
+            let (result, returned) = class.invoke_cell_query_returning(
+                &contract,
+                observation,
+                connection
+                    .take()
+                    .ok_or_else(missing)?
+                    .with_result_limit(options.limits().max_result_bytes),
+                &input,
+                admission,
+            );
+            *connection = returned;
+            result
+                .map(Output::Query)
+                .map_err(crate::raft::execution::storage)
+        }
+        Callback::Receipt {
+            class,
+            request,
+            input,
+            system,
+        } => {
+            crate::raft::execution::validate_registered_command(
+                options.limits(),
+                authority.route().schema_digest,
+                &observation.version.history,
+                &request,
+                &class,
+                &input,
+                system,
+            )?;
+            let receipt = crate::raft::receipts::lookup_cell_identity(
+                database.connection(),
+                &request,
+                &options.limits(),
+                observation.version.sequence.get(),
+            )?;
+            Ok(Output::Receipt(receipt))
+        }
+    }
 }
 
 fn binding_source_origin(authority: &CellReadAuthority) -> Result<binding::Origin, ExecutionError> {

@@ -150,6 +150,11 @@ impl Preparation {
                 }
                 self.retry = None;
             }
+            if self.input.as_ref().is_some_and(|input| input.is_settled()) {
+                // Nothing to write: the SQL owner continues without a worker.
+                let input = self.input.take().ok_or_else(unavailable)?;
+                return Poll::Ready(input.prepare());
+            }
             let input = self.input.as_ref().ok_or_else(unavailable)?.clone();
             self.task = Some(
                 self.domain

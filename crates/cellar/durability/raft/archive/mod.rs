@@ -259,17 +259,16 @@ impl MaterializedCut {
         if bytes > limits.max_capture_bytes {
             return Err(ArchiveError::Limit);
         }
-        for (_, entry) in
-            cache
-                .entries
-                .range(..=position.index.get())
-                .rev()
-                .take(if image.is_some() {
-                    limits.max_entries
-                } else {
-                    0
-                })
-        {
+        let limit = if image.is_some() {
+            limits.max_entries
+        } else {
+            0
+        };
+        // Newest first, so a full budget keeps the longest suffix of the cut.
+        let retained = (0..=position.index.get())
+            .rev()
+            .map_while(|index| cache.entries.get(&index));
+        for entry in retained.take(limit) {
             let next = bytes
                 .checked_add(entry.compute_size() as usize + 128)
                 .ok_or(ArchiveError::Limit)?;

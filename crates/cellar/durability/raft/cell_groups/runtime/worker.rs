@@ -3,7 +3,10 @@
 //! Fair group turns, node-wide persistence batches and joined shutdown.
 
 use super::{park_deadlines::ParkDeadlines, *};
-use crate::raft::cell_groups::root::RootBarriers;
+use crate::raft::cell_groups::{
+    owner::RootWork,
+    root::{PreparedGroupManifest, RootBarriers},
+};
 use crate::raft::execution::{CellPreparedCommand, CellSubmissionOutcome};
 use crate::raft::performance::{Operation, Timer};
 use crate::raft::storage::{LogError, SyncReceipt};
@@ -130,6 +133,8 @@ struct Group {
     // Later arrivals cannot extend this prefix.
     read_collection_remaining: usize,
     completion: Option<Request>,
+    // One covered checkpoint that waits for this owner's turn to settle.
+    covered: Option<Request>,
     park_write: Option<Request>,
     // Root persistence requests and the applied index each must see durable.
     root_waiters: Vec<(u64, Request)>,
@@ -160,7 +165,8 @@ impl Group {
 
     fn can_admit_front(&self) -> bool {
         self.deferred.front().is_some_and(|request| {
-            !self.owner.has_root_settlement() || admits_during_root_settlement(&request.command)
+            !self.owner.settlement_blocks_requests()
+                || admits_during_root_settlement(&request.command)
         })
     }
 
@@ -293,9 +299,40 @@ impl Group {
         for (_, request) in self.root_waiters.drain(..) {
             reply(request, Err(error.clone()));
         }
-        if let Some(request) = self.completion.take() {
-            reply(request, Err(error));
+        for request in [self.completion.take(), self.covered.take()]
+            .into_iter()
+            .flatten()
+        {
+            reply(request, Err(error.clone()));
         }
+    }
+
+    /// Publish a waiting covered cut between two owner turns. The controller
+    /// holds a successor apply back while it owns the cut, so an outstanding
+    /// ticket refuses instead of waiting.
+    fn publish_covered(&mut self) -> bool {
+        let Some(request) = self.covered.take() else {
+            return false;
+        };
+        let Command::PublishCoveredCheckpoint(checkpoint) = &request.command else {
+            unreachable!("only covered checkpoints wait here");
+        };
+        let result = if self.owner.park_fenced()
+            || self.park_write.is_some()
+            || !checkpoint.is_prefix()
+                && self.owner.durable_manifest().marker() != checkpoint.marker()
+        {
+            Err(RuntimeError::StaleCompletion)
+        } else if self.owner.apply_outstanding() || self.owner.settlement_blocks_requests() {
+            Err(RuntimeError::NotReady)
+        } else if self.owner.idle() && self.pending.is_none() && self.write.is_none() {
+            self.owner.publish_checkpoint(checkpoint.clone())
+        } else {
+            self.covered = Some(request);
+            return false;
+        };
+        reply(request, result.map(|()| Response::Unit));
+        true
     }
 
     fn answer_root_waiters(&mut self) -> Result<(), RuntimeError> {
@@ -346,7 +383,109 @@ enum SettleKind {
     AppliedRoot,
 }
 
-type SettlementOutcome = (GroupHistory, SettleKind, Result<(), RuntimeError>);
+/// An applied root returns with its files written and synced.
+type SettlementOutcome = (
+    GroupHistory,
+    SettleKind,
+    Result<Option<Box<PreparedGroupManifest>>, RuntimeError>,
+);
+
+/// Write an in-memory root's files on the domain's blocking owner. The result
+/// still owes their syncs.
+async fn write_root(
+    domain: crate::asyncrt::DomainToken,
+    performance: Arc<crate::raft::performance::Registry>,
+    lane: Arc<tokio::sync::Semaphore>,
+    work: RootWork,
+) -> Result<PreparedGroupManifest, RuntimeError> {
+    let RootWork {
+        root,
+        applier: Some(applier),
+    } = work
+    else {
+        return Ok(work.root);
+    };
+    let timer = performance.timer(Operation::CellRootWrite);
+    let slot = lane
+        .acquire_owned()
+        .await
+        .map_err(|_| RuntimeError::Closed)?;
+    let task = domain
+        .blocking(move || {
+            let _slot = slot;
+            applier.write(root)
+        })
+        .map_err(|_| RuntimeError::Closed)?;
+    let result = task
+        .await
+        .map_err(|error| RuntimeError::Invalid(format!("applied root write: {error:?}")))?
+        .map_err(|error| RuntimeError::Invalid(format!("applied root write: {error}")));
+    timer.finish(result.is_ok());
+    result
+}
+
+/// Runs the syncs that a root's deferred files still owe.
+struct Settler {
+    performance: Arc<crate::raft::performance::Registry>,
+    domain: crate::asyncrt::DomainToken,
+    images: Arc<tokio::sync::Semaphore>,
+    pages: Arc<tokio::sync::Semaphore>,
+}
+
+impl Settler {
+    async fn settle(&self, mut barriers: RootBarriers) -> Result<(), RuntimeError> {
+        // Split before admission. A slow image turn must not reserve a
+        // page lane or prevent a log-only group from driving its Ready.
+        match barriers.split_pending_pages() {
+            // Join both owners on every outcome, including shutdown.
+            Some(pages) => {
+                let (image, page) =
+                    futures_util::future::join(self.run(barriers), self.run(pages)).await;
+                image.and(page)
+            }
+            None => self.run(barriers).await,
+        }
+    }
+
+    async fn run(&self, part: RootBarriers) -> Result<(), RuntimeError> {
+        if part.settled() {
+            return Ok(());
+        }
+        let (lane, operation) = if part.pages_pending() {
+            (&self.pages, Operation::CellRootPageSync)
+        } else {
+            (&self.images, Operation::CellRootImageSync)
+        };
+        // Measure from admission through joined completion. A generation
+        // covered while queued still paid the wait.
+        let timer = self.performance.timer(operation);
+        let slot = lane
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| RuntimeError::Closed)?;
+        // Another owner may have covered our generation while we waited. Only
+        // the published frontier can discharge the debt.
+        if part.settled() {
+            timer.finish(true);
+            return Ok(());
+        }
+        let performance = self.performance.clone();
+        let task = self
+            .domain
+            .blocking(move || {
+                let _slot = slot;
+                part.settle_observed(Some(&performance))
+            })
+            .map_err(|_| RuntimeError::Closed)?;
+        let result = task
+            .await
+            .map_err(|error| RuntimeError::Invalid(format!("deferred apply sync: {error:?}")))?
+            .map_err(|error| RuntimeError::Invalid(format!("deferred apply sync: {error}")));
+        timer.finish(result.is_ok());
+        result
+    }
+}
 
 pub(super) struct Worker {
     log: ReplicaLog,
@@ -375,6 +514,9 @@ pub(super) struct Worker {
     // serializes its generations. Excess work waits off the blocking pool.
     image_helpers: Arc<tokio::sync::Semaphore>,
     page_helpers: Arc<tokio::sync::Semaphore>,
+    // Writing an in-memory root is CPU and disk work that no caller waits
+    // for. One group at a time leaves the cores to commits.
+    root_writer: Arc<tokio::sync::Semaphore>,
     replication_admissions: Vec<GroupHistory>,
     sequence: u64,
     retry_at: u64,
@@ -413,6 +555,7 @@ impl Worker {
             settling: BTreeSet::new(),
             image_helpers: Arc::new(tokio::sync::Semaphore::new(4)),
             page_helpers: Arc::new(tokio::sync::Semaphore::new(16)),
+            root_writer: Arc::new(tokio::sync::Semaphore::new(1)),
             replication_admissions: Vec::new(),
             sequence: 0,
             retry_at: 0,
@@ -518,6 +661,7 @@ impl Worker {
                 deferred: VecDeque::new(),
                 read_collection_remaining: 0,
                 completion: None,
+                covered: None,
                 park_write: None,
                 root_waiters: Vec::new(),
                 apply_progress: None,
@@ -636,6 +780,7 @@ impl Worker {
             if group.tick
                 || !group.deferred.is_empty()
                 || group.completion.is_some()
+                || group.covered.is_some()
                 || !group.snapshot_hints.is_empty()
                 || group.pending.is_some()
                 || group.settled.is_some()
@@ -795,26 +940,21 @@ impl Worker {
             reply(request, Ok(Response::CheckpointSource(Box::new(source))));
             return;
         }
-        if let Command::PublishCoveredCheckpoint(checkpoint) = &request.command {
+        if matches!(request.command, Command::WrittenRoot) {
+            let root = group.owner.durable_manifest().clone();
+            reply(request, Ok(Response::WrittenRoot(Box::new(root))));
+            return;
+        }
+        if matches!(request.command, Command::PublishCoveredCheckpoint(_)) {
             // Do not enter the ordinary deferred queue and wake a parked
             // replica or wait behind an apply whose ticket is at the controller.
-            let result = if group.owner.park_fenced()
-                || group.park_write.is_some()
-                || group.owner.manifest().marker() != checkpoint.marker()
-            {
-                Err(RuntimeError::StaleCompletion)
-            } else if group.pending.is_some()
-                || group.write.is_some()
-                || group.owner.has_root_settlement()
-            {
-                Err(RuntimeError::NotReady)
-            } else {
-                group.owner.publish_checkpoint(checkpoint.clone())
-            };
-            if result.is_ok() {
-                group.wake(history, &mut self.order);
+            if group.covered.is_some() {
+                reply(request, Err(RuntimeError::Overloaded));
+                return;
             }
-            reply(request, result.map(|()| Response::Unit));
+            group.covered = Some(request);
+            group.publish_covered();
+            group.wake(history, &mut self.order);
             return;
         }
         if let Some(term) = group.owner.parked_term() {
@@ -959,6 +1099,9 @@ impl Worker {
         group.snapshot_hints.clear();
         self.ticking.remove(&history);
         self.park_deadlines.remove(&history);
+        if let Some(request) = group.covered.take() {
+            reply(request, Err(RuntimeError::NotReady));
+        }
         while let Some(request) = group.pop_deferred() {
             reply(request, Err(RuntimeError::NotReady));
         }
@@ -1124,6 +1267,7 @@ impl Worker {
                         made = true;
                     }
                 }
+                made |= group.publish_covered();
                 // Hints never wait behind ordinary admission or consume an
                 // apply-completion slot. Their protocol mutation still waits
                 // until the exact in-flight Ready/persistence phase has settled.
@@ -1358,12 +1502,12 @@ impl Worker {
                     let emit = group.pending.is_none() && group.settled.is_none();
                     let control = group.owner.control_pending();
                     match group.owner.poll_budget(collect && emit, emit) {
-                        Ok((None, Some(barriers))) => {
+                        Ok((None, Some(work))) => {
                             group.root_settlement = Some(RootSettlement {
                                 settle: self.log.performance().timer(Operation::CellRootSettle),
                                 append_wait: None,
                             });
-                            settle_root = Some(barriers);
+                            settle_root = Some(work);
                             made = true;
                         }
                         Ok((_, Some(_))) => {
@@ -1447,13 +1591,14 @@ impl Worker {
                         || !group.snapshot_hints.is_empty()
                         || !group.deferred.is_empty()
                         || group.completion.is_some()
+                        || group.covered.is_some()
                         || group.owner.has_work()))
             {
                 group.wake(history, &mut self.order);
             }
             group.observe_settlement_wait(&self.log);
-            if let Some(barriers) = settle_root {
-                self.start_settle(history, SettleKind::AppliedRoot, barriers)?;
+            if let Some(work) = settle_root {
+                self.settle_root(history, work)?;
             }
             self.refresh(history);
         }
@@ -1488,80 +1633,53 @@ impl Worker {
             };
             self.writes.remove(index);
             made = true;
-            self.start_settle(history, SettleKind::QueuedWrite, barriers)?;
+            self.admit_settle(history)?;
+            let settler = self.settler();
+            self.settles.push(Box::pin(async move {
+                let result = settler.settle(barriers).await.map(|()| None);
+                (history, SettleKind::QueuedWrite, result)
+            }));
         }
         Ok(made)
     }
 
-    fn start_settle(
-        &mut self,
-        history: GroupHistory,
-        kind: SettleKind,
-        mut barriers: RootBarriers,
-    ) -> Result<(), RuntimeError> {
+    fn admit_settle(&mut self, history: GroupHistory) -> Result<(), RuntimeError> {
         if !self.settling.insert(history) {
             return Err(RuntimeError::Protocol("duplicate root settlement".into()));
         }
-        // Split before admission. A slow image turn must not reserve a
-        // page lane or prevent a log-only group from driving its Ready.
-        let pages = barriers.split_pending_pages();
-        let launch = |part: RootBarriers| {
-            let (lane, operation) = if part.pages_pending() {
-                (self.page_helpers.clone(), Operation::CellRootPageSync)
-            } else {
-                (self.image_helpers.clone(), Operation::CellRootImageSync)
-            };
-            let performance = self.log.performance();
-            let domain = self.domain.clone();
-            async move {
-                if part.settled() {
-                    return Ok(());
-                }
-                // Measure from admission through joined completion. A
-                // generation covered while queued still paid the wait.
-                let timer = performance.timer(operation);
-                let slot = lane
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| RuntimeError::Closed)?;
-                // Another owner may have covered our generation while we
-                // waited. Only the published frontier can discharge the debt.
-                if part.settled() {
-                    timer.finish(true);
-                    return Ok(());
-                }
-                let task = domain
-                    .blocking(move || {
-                        let _slot = slot;
-                        part.settle_observed(Some(&performance))
-                    })
-                    .map_err(|_| RuntimeError::Closed)?;
-                let result = task
-                    .await
-                    .map_err(|error| {
-                        RuntimeError::Invalid(format!("deferred apply sync: {error:?}"))
-                    })?
-                    .map_err(|error| {
-                        RuntimeError::Invalid(format!("deferred apply sync: {error}"))
-                    });
-                timer.finish(result.is_ok());
-                result
-            }
-        };
-        let primary = launch(barriers);
-        let secondary = pages.map(launch);
+        Ok(())
+    }
+
+    /// Make one applied root ready for its engine write, away from the owner's
+    /// turn: write what exists only in memory, then sync all it references.
+    fn settle_root(&mut self, history: GroupHistory, work: RootWork) -> Result<(), RuntimeError> {
+        self.admit_settle(history)?;
+        let write = write_root(
+            self.domain.clone(),
+            self.log.performance(),
+            self.root_writer.clone(),
+            work,
+        );
+        let settler = self.settler();
         self.settles.push(Box::pin(async move {
-            let result = match secondary {
-                // Join both owners on every outcome, including shutdown.
-                Some(pages) => {
-                    let (image, page) = futures_util::future::join(primary, pages).await;
-                    image.and(page)
-                }
-                None => primary.await,
-            };
-            (history, kind, result)
+            let result = async {
+                let root = write.await?;
+                settler.settle(root.barriers.clone()).await?;
+                Ok(Some(Box::new(root)))
+            }
+            .await;
+            (history, SettleKind::AppliedRoot, result)
         }));
         Ok(())
+    }
+
+    fn settler(&self) -> Settler {
+        Settler {
+            performance: self.log.performance(),
+            domain: self.domain.clone(),
+            images: self.image_helpers.clone(),
+            pages: self.page_helpers.clone(),
+        }
     }
 
     fn finish_settle(&mut self, (history, kind, result): SettlementOutcome) {
@@ -1578,14 +1696,15 @@ impl Worker {
         if group.failed.is_some() {
             return;
         }
-        let result = result.and_then(|()| match kind {
-            SettleKind::QueuedWrite => {
+        let result = result.and_then(|root| match (kind, root) {
+            (SettleKind::QueuedWrite, _) => {
                 if group.write.is_some() {
                     self.writes.push_back(history);
                 }
                 Ok(())
             }
-            SettleKind::AppliedRoot => group.owner.complete_root_settlement(),
+            (SettleKind::AppliedRoot, Some(root)) => group.owner.complete_root_settlement(*root),
+            (SettleKind::AppliedRoot, None) => Err(RuntimeError::StaleCompletion),
         });
         if let Err(error) = result {
             group.fail(error);
@@ -2055,7 +2174,16 @@ impl Worker {
             if group.write.is_some() || group.failed.is_some() {
                 continue;
             }
-            let Ok(Some(work)) = group.owner.closing_root() else {
+            let written = match group.owner.closing_work() {
+                Some(work) => {
+                    let lane = self.root_writer.clone();
+                    write_root(self.domain.clone(), self.log.performance(), lane, work)
+                        .await
+                        .ok()
+                }
+                None => None,
+            };
+            let Ok(Some(work)) = group.owner.closing_root(written) else {
                 continue;
             };
             if let Ok(done) = work.run().await {

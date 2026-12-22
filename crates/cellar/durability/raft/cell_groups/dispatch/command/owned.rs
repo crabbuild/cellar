@@ -139,23 +139,8 @@ impl CellCommandInvocation {
     ) -> Result<CellCommandResponse, CellCommandError> {
         self.session.track_command(runtime.log().performance());
         if let Some(expected) = &self.remote_route {
-            // The sender selected one exact local destination. Replicated
-            // seal/activation/recovery state fences it, independently of hint
-            // freshness. SQL still requires the actual leader's cell authority.
-            let selected = runtime
-                .log()
-                .cell_group(&expected.group)
-                .and_then(|group| group.group_manifest())
-                .map_err(|error| self.error(CellDispatchError::runtime(error.into())))?
-                .ok_or_else(|| self.error(CellDispatchError::runtime(RuntimeError::NotFound)))?;
-            if !selected.is_active() || !expected.matches(selected.route()) {
-                return Err(self.error(CellDispatchError::runtime(RuntimeError::NotReady)));
-            }
-            let attempt = self
-                .session
-                .begin_destination(selected.route().clone())
-                .map_err(|error| self.error(CellDispatchError::routing(error)))?;
-            self.attempt = Some(attempt);
+            let begun = expected.begin(runtime, &mut self.session);
+            self.attempt = Some(begun.map_err(|error| self.error(error))?);
             self.dispatched = false;
         } else {
             self.begin().await?;

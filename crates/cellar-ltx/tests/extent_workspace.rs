@@ -10,6 +10,7 @@ use cellar_ltx::{
         CacheLimits, ExtentId, ExtentManifest, ExtentWorkspace, Geometry, ImageBinding,
         NodeExtentStore, SealedImageRoot, StoreError, WorkspaceOptions, EXTENT_BYTES,
     },
+    ltx,
     stream_snapshot::{ScratchLimits, ScratchPool, MAX_IMAGE_BYTES},
     CheckpointMode, Db, DirectFileSystem, FileSystem, TXID,
 };
@@ -52,6 +53,15 @@ struct Fixture {
 
 impl Fixture {
     fn new(page_size: u32, rows: u8) -> Self {
+        Self::with_journal(page_size, rows, "DELETE")
+    }
+
+    /// Published images carry a WAL header, so opening one changes nothing.
+    fn published(page_size: u32, rows: u8) -> Self {
+        Self::with_journal(page_size, rows, "WAL")
+    }
+
+    fn with_journal(page_size: u32, rows: u8, journal: &str) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("source.sqlite");
         let connection = Connection::open(&source).unwrap();
@@ -68,6 +78,9 @@ impl Fixture {
                 .unwrap();
         }
         connection.execute_batch("COMMIT").unwrap();
+        connection
+            .pragma_update(None, "journal_mode", journal)
+            .unwrap();
         drop(connection);
         let bytes = std::fs::read(source).unwrap();
         let manifest = manifest(&bytes, page_size, 1);
@@ -305,7 +318,11 @@ fn opening_small_commits_and_checkpoint_resets_reuse_the_verified_main_baseline(
                 3 + 2 * index as u64,
                 page_size,
             );
-            assert_eq!(changed.work().image_bytes_read, EXTENT_BYTES);
+            // One page changed, and digests cover at least 4 KiB.
+            assert_eq!(
+                changed.work().image_bytes_read,
+                u64::from(page_size.max(4096))
+            );
             db.checkpoint(mode).unwrap();
             writer
                 .execute_batch("UPDATE counter SET value=value+1")
@@ -353,6 +370,163 @@ fn opening_small_commits_and_checkpoint_resets_reuse_the_verified_main_baseline(
             std::fs::read(fixture.directory.path().join("source.sqlite")).unwrap(),
             fixture.bytes
         );
+        drop(writer);
+        db.close().unwrap();
+    }
+}
+
+fn decode_limits() -> ltx::DecodeLimits {
+    ltx::DecodeLimits {
+        max_encoded_bytes: 64 * 1024 * 1024,
+        ..Default::default()
+    }
+}
+
+/// Every change file since the last capture, in order.
+fn captured(db: &mut Db) -> Vec<Vec<u8>> {
+    db.capture_with_limits(64, decode_limits())
+        .unwrap()
+        .into_iter()
+        .map(|file| file.bytes.into_vec())
+        .collect()
+}
+
+fn decoded(files: &[Vec<u8>]) -> Vec<ltx::BoundedLtx> {
+    files
+        .iter()
+        .map(|file| ltx::decode_file_bounded(file, decode_limits()).unwrap())
+        .collect()
+}
+
+/// The same change file with different pages.
+fn rewritten(file: &[u8], edit: impl FnOnce(&mut Vec<(u32, Vec<u8>)>)) -> Vec<u8> {
+    let file = ltx::decode_file_bounded(file, decode_limits()).unwrap();
+    let mut pages = file.pages().to_vec();
+    edit(&mut pages);
+    ltx::encode_file_v0_5_2(&file.header(), &pages, 0).unwrap()
+}
+
+/// Apply change files the plain way, one page at a time.
+fn replayed(base: &[u8], files: &[Vec<u8>], page_size: u32) -> Vec<u8> {
+    let mut image = base.to_vec();
+    for file in decoded(files) {
+        image.resize(file.header().commit as usize * page_size as usize, 0);
+        for (page, bytes) in file.pages() {
+            let start = (*page as usize - 1) * page_size as usize;
+            image[start..start + bytes.len()].copy_from_slice(bytes);
+        }
+    }
+    image
+}
+
+#[test]
+fn a_change_beside_the_log_is_never_proven() {
+    // Enabling WAL rewrites the header page in the main file itself.
+    let fixture = Fixture::new(4096, 1);
+    let (workspace, path) = fixture.workspace("writer");
+    let mut db =
+        Db::open_disposable_with_host(&path, Default::default(), Some(workspace.vfs_name()))
+            .unwrap();
+    db.seed_continuation(TXID(1), (fixture.bytes.len() / 4096) as u32)
+        .unwrap();
+    let writer = connection(&workspace, &path);
+    let mut previous: Option<ExtentObservation> = None;
+    let mut root = fixture.base.manifest().root();
+    for proven in [false, true] {
+        writer
+            .execute_batch("UPDATE counter SET value=value+1")
+            .unwrap();
+        let files = captured(&mut db);
+        let txid = db.pos().unwrap().txid.0;
+        let observed = observe(&db, &writer, previous.as_ref(), txid, 4096);
+        assert_eq!(observed.proves(root, decoded(&files)), proven);
+        root = observed.manifest().root();
+        previous = Some(observed);
+    }
+    drop(previous);
+    drop(writer);
+    db.close().unwrap();
+}
+
+#[test]
+fn change_files_are_proven_only_when_they_reproduce_the_committed_image() {
+    for page_size in [512, 4096, 16384, 65536] {
+        let fixture = Fixture::published(page_size, 5);
+        let (workspace, path) = fixture.workspace("writer");
+        let mut db =
+            Db::open_disposable_with_host(&path, Default::default(), Some(workspace.vfs_name()))
+                .unwrap();
+        db.min_checkpoint_page_n = u32::MAX;
+        db.truncate_page_n = 0;
+        db.checkpoint_interval = Duration::ZERO;
+        db.seed_continuation(TXID(1), (fixture.bytes.len() / page_size as usize) as u32)
+            .unwrap();
+        let writer = connection(&workspace, &path);
+        writer
+            .execute_batch("PRAGMA synchronous=OFF; PRAGMA wal_autocheckpoint=0;")
+            .unwrap();
+        let mut previous: Option<ExtentObservation> = None;
+        let mut before = fixture.bytes.clone();
+        let mut root = fixture.base.manifest().root();
+        for sql in [
+            "UPDATE counter SET value=value+1",
+            "UPDATE counter SET value=value+1",
+            "CREATE TABLE more(value); INSERT INTO more VALUES(randomblob(9000))",
+            "UPDATE payload SET value=randomblob(1048576) WHERE id=5",
+            // Several commits in one capture, cutting pages off and back on.
+            "DELETE FROM payload WHERE id>3; INSERT INTO payload VALUES(20,randomblob(7340032))",
+            "DELETE FROM payload WHERE id=20",
+            "INSERT INTO more SELECT randomblob(5000) FROM payload",
+            "DROP TABLE more",
+            "UPDATE counter SET value=value+1",
+        ] {
+            writer.execute_batch(sql).unwrap();
+            let files = captured(&mut db);
+            assert!(!files.is_empty());
+            let txid = db.pos().unwrap().txid.0;
+            let after = writer.serialize(MAIN_DB).unwrap().to_vec();
+            let observed = observe(&db, &writer, previous.as_ref(), txid, page_size);
+            assert!(replayed(&before, &files, page_size) == after);
+            // Digests cover 4 KiB, so smaller pages are always replayed.
+            assert_eq!(
+                observed.proves(root, decoded(&files)),
+                page_size >= 4096,
+                "page_size={page_size} sql={sql}"
+            );
+            assert!(!observed.proves(observed.manifest().root(), decoded(&files)));
+            assert!(!observed.proves(root, Vec::new()));
+            assert!(!observed.proves(root, decoded(&files[..files.len() - 1])));
+            for index in 0..files.len() {
+                let last = index + 1 == files.len();
+                let pages = decoded(&files[index..=index])[0].pages().len();
+                let mut sample = vec![0, pages / 2, pages - 1];
+                sample.dedup();
+                for page in sample {
+                    let mut changed = files.clone();
+                    changed[index] = rewritten(&files[index], |pages| {
+                        let middle = pages[page].1.len() / 2;
+                        pages[page].1[middle] ^= 1;
+                    });
+                    // A later file may replace the changed page again.
+                    let same = replayed(&before, &changed, page_size) == after;
+                    assert!(!last || !same);
+                    if !same {
+                        assert!(!observed.proves(root, decoded(&changed)));
+                    }
+                    let mut missing = files.clone();
+                    missing[index] = rewritten(&files[index], |pages| {
+                        pages.remove(page);
+                    });
+                    if replayed(&before, &missing, page_size) != after {
+                        assert!(!observed.proves(root, decoded(&missing)));
+                    }
+                }
+            }
+            root = observed.manifest().root();
+            before = after;
+            previous = Some(observed);
+        }
+        drop(previous);
         drop(writer);
         db.close().unwrap();
     }

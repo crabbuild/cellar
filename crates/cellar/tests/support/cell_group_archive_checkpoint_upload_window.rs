@@ -175,17 +175,17 @@ pub(super) async fn qualify(rooted: bool, backend: Arc<dyn ObjectStore>) -> Resu
         .abort(&cluster.domain, &upload.ticket())
         .await?;
 
-    // Cancel after two creates were accepted, but before either GET can
-    // confirm them. Join the physical producer and retry the same protected
+    // Cancel after two creates were accepted, but before either response
+    // arrives. Join the physical producer and retry the same protected
     // generation; conditional-create conflicts must reconcile exact bytes.
     let upload = start_upload(&cluster, &upload, "checkpoint-create-window").await?;
     let objects = paths(prefix, &encoded, upload.ticket().generation())?;
-    let hold = store.hold_object_reads(objects.clone());
+    let hold = store.hold_chunk_create_responses(objects.clone());
     let mut pending =
         Box::pin(upload.upload_checkpoint(&cluster.domain, source(&sources, &cluster)?));
     cellar::asyncrt::select! {
         result = &mut pending => {
-            anyhow::bail!("checkpoint upload ended before confirmation gates: {}", result.is_ok());
+            anyhow::bail!("checkpoint upload ended before both responses: {}", result.is_ok());
         }
         result = tokio::time::timeout(Duration::from_secs(5), hold.0.until_started(3)) => result?,
     }

@@ -7,8 +7,9 @@ use super::receipts;
 use cellar_logic::consensus::ClientId;
 use rusqlite::{params, Connection};
 
-/// Work bounds for opportunistic receipt maintenance near the receipt ceiling.
-/// Every client's latest receipt remains protected. No client floor is removed.
+/// Work bounds for opportunistic receipt maintenance near the receipt ceiling
+/// and for expired stateless calls. Every contiguous client's latest receipt
+/// remains protected. No client floor is removed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReceiptMaintenanceLimits {
     pub max_clients_per_command: usize,
@@ -71,7 +72,7 @@ impl Plan {
             ));
         }
         for prefix in &self.prefixes {
-            if prefix.through >= prefix.last
+            if (prefix.through >= prefix.last && !receipts::stateless(prefix.client))
                 || receipts::client(connection, prefix.client)? != Some((prefix.last, prefix.floor))
             {
                 return Err(corrupt());
@@ -154,21 +155,24 @@ fn read_clients(
     Ok(())
 }
 
-/// A hold blocks every prefix that reaches it. Find the last prefix before
-/// the hold within the already scanned records, with bounded extra probes.
-fn prunable_through(
+/// A hold blocks every prefix that reaches it. Find the longest free prefix of
+/// the already scanned expired records, with bounded extra probes.
+fn prunable_prefix(
     connection: &Connection,
-    client: &Client,
-    through: u64,
-) -> Result<u64, ExecutionError> {
-    if through == client.floor || receipts::dependents_prunable(connection, client.id, through)? {
-        return Ok(through);
+    client: ClientId,
+    expired: &[u64],
+) -> Result<usize, ExecutionError> {
+    let Some(last) = expired.last() else {
+        return Ok(0);
+    };
+    if receipts::dependents_prunable(connection, client, *last)? {
+        return Ok(expired.len());
     }
-    let mut free = client.floor;
-    let mut blocked = through;
+    let mut free = 0;
+    let mut blocked = expired.len();
     while blocked - free > 1 {
         let candidate = free + (blocked - free) / 2;
-        if receipts::dependents_prunable(connection, client.id, candidate)? {
+        if receipts::dependents_prunable(connection, client, expired[candidate - 1])? {
             free = candidate;
         } else {
             blocked = candidate;
@@ -184,32 +188,80 @@ pub(super) fn plan(
     cursor: Option<ClientId>,
 ) -> Result<Plan, ExecutionError> {
     limits.validate()?;
-    let mut plan = Plan {
-        now,
-        prefixes: Vec::new(),
-        next_cursor: cursor,
-        rows_removed: 0,
-        reservations_removed: 0,
-        clients_scanned: 0,
-        rows_scanned: 0,
-    };
+    let mut plan = Plan::new(now, cursor);
     for client in clients(connection, cursor, limits.max_clients_per_command)? {
         if plan.rows_scanned == limits.max_rows_per_command {
             break;
         }
-        plan.clients_scanned += 1;
         plan.next_cursor = Some(client.id);
-        let older = client.last.saturating_sub(client.floor).saturating_sub(1);
-        if older == 0 {
-            continue;
+        plan.scan(connection, limits, &client, false)?;
+    }
+    Ok(plan)
+}
+
+/// Stateless callers never return after their retry deadline, yet a busy cell
+/// adds one receipt per call. Drop expired rows in batches long before the
+/// ceiling, so the image and every scan of the table stay at the retry window's
+/// size. The wait lets one command's batch cover many calls' pages. An open
+/// invocation keeps its row, and every later one, for the pressure plan above.
+const STATELESS_BATCH_MS: u64 = 15_000;
+
+pub(super) fn plan_stateless(
+    connection: &Connection,
+    now: u64,
+    limits: ReceiptMaintenanceLimits,
+    cursor: Option<ClientId>,
+) -> Result<Option<Plan>, ExecutionError> {
+    if !receipts::stateless_expired(connection, now.saturating_sub(STATELESS_BATCH_MS))? {
+        return Ok(None);
+    }
+    limits.validate()?;
+    let id = crate::application::consensus::sql_ingress_identity::client();
+    let (last, floor) = receipts::client(connection, id)?.ok_or_else(corrupt)?;
+    let mut plan = Plan::new(now, cursor);
+    plan.scan(connection, limits, &Client { id, last, floor }, true)?;
+    Ok(Some(plan))
+}
+
+impl Plan {
+    fn new(now: u64, cursor: Option<ClientId>) -> Self {
+        Self {
+            now,
+            prefixes: Vec::new(),
+            next_cursor: cursor,
+            rows_removed: 0,
+            reservations_removed: 0,
+            clients_scanned: 0,
+            rows_scanned: 0,
         }
-        let maximum = older.min((limits.max_rows_per_command - plan.rows_scanned) as u64) as usize;
+    }
+
+    fn scan(
+        &mut self,
+        connection: &Connection,
+        limits: ReceiptMaintenanceLimits,
+        client: &Client,
+        settled: bool,
+    ) -> Result<(), ExecutionError> {
+        self.clients_scanned += 1;
+        let stateless = receipts::stateless(client.id);
+        let budget = limits.max_rows_per_command - self.rows_scanned;
+        // A contiguous stream says how many rows precede its protected last one.
+        let (end, maximum) = if stateless {
+            (u64::MAX, budget)
+        } else {
+            let older = client.last.saturating_sub(client.floor).saturating_sub(1);
+            (client.last, older.min(budget as u64) as usize)
+        };
+        if maximum == 0 {
+            return Ok(());
+        }
         let mut statement = connection
             .prepare(
-                "SELECT sequence,retry_until,binding_recovery_pin FROM __sys_raft_receipts
+                "SELECT sequence,retry_until,binding_recovery_pin,rpc_owner!=0 FROM __sys_raft_receipts
                WHERE client_id=?1 AND sequence>?2 AND sequence<?3
              UNION ALL
-             SELECT sequence,substr(body,65,8),substr(body,73,1)>=X'80'
+             SELECT sequence,substr(body,65,8),substr(body,73,1)>=X'80',0
                FROM __sys_raft_recovery_receipts
                WHERE client_id=?1 AND sequence>?2 AND sequence<?3 AND body!=zeroblob(73)
              ORDER BY sequence LIMIT ?4",
@@ -219,35 +271,35 @@ pub(super) fn plan(
             .query(params![
                 client.id.bytes().as_slice(),
                 client.floor.to_be_bytes().as_slice(),
-                client.last.to_be_bytes().as_slice(),
+                end.to_be_bytes().as_slice(),
                 maximum as i64
             ])
             .map_err(storage)?;
-        let mut through = client.floor;
-        let mut visited = 0;
+        let mut expired = Vec::new();
         let mut retained = false;
         while let Some(row) = rows.next().map_err(storage)? {
             let sequence = number(row.get(0).map_err(storage)?)?;
             let deadline = number(row.get(1).map_err(storage)?)?;
             let pinned: bool = row.get(2).map_err(storage)?;
-            if through.checked_add(1) != Some(sequence) {
+            let open: bool = row.get(3).map_err(storage)?;
+            let previous = expired.last().copied().unwrap_or(client.floor);
+            if !stateless && previous.checked_add(1) != Some(sequence) {
                 return Err(corrupt());
             }
-            plan.rows_scanned += 1;
-            visited += 1;
-            if deadline >= now || pinned {
+            self.rows_scanned += 1;
+            if deadline >= self.now || pinned || (settled && open) {
                 retained = true;
                 break;
             }
-            through = sequence;
+            expired.push(sequence);
         }
-        if !retained && visited != maximum {
+        if !retained && !stateless && expired.len() != maximum {
             return Err(corrupt());
         }
-        let through = prunable_through(connection, &client, through)?;
-        if through > client.floor {
-            plan.rows_removed += usize::try_from(through - client.floor).map_err(|_| corrupt())?;
-            plan.reservations_removed += connection
+        expired.truncate(prunable_prefix(connection, client.id, &expired)?);
+        if let Some(through) = expired.last().copied() {
+            self.rows_removed += expired.len();
+            self.reservations_removed += connection
                 .query_row(
                     "SELECT count(*) FROM __sys_raft_receipts
                      WHERE client_id=?1 AND sequence>?2 AND sequence<=?3 AND rpc_owner=1",
@@ -259,15 +311,15 @@ pub(super) fn plan(
                     |row| row.get::<_, usize>(0),
                 )
                 .map_err(storage)?;
-            plan.prefixes.push(Prefix {
+            self.prefixes.push(Prefix {
                 client: client.id,
                 last: client.last,
                 floor: client.floor,
                 through,
             });
         }
+        Ok(())
     }
-    Ok(plan)
 }
 
 #[cfg(test)]

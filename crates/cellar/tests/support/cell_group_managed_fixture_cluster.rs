@@ -80,6 +80,7 @@ pub async fn peer_fixture(f: &Fixture, id: u8) -> Result<Fixture> {
         cell_limits: f.cell_limits,
         sql_workers: f.sql_workers,
         warm_writers: f.warm_writers,
+        written_applies: f.written_applies,
         ordinary_admission: f.ordinary_admission,
         max_dispatch_invocations: f.max_dispatch_invocations,
         max_pending_transactions: f.max_pending_transactions,

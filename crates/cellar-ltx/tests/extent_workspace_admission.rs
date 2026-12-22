@@ -196,6 +196,56 @@ fn disposable_mount_is_exclusive_charged_and_distinct_from_durable_storage() {
     assert_eq!(reopened.usage().unwrap().workspace_bytes, 0);
 }
 
+#[test]
+fn an_idle_workspace_charges_its_files_and_reserves_its_bounds_before_resuming() {
+    const MIB: u64 = 1024 * 1024;
+    let directory = retained_directory();
+    let full = bounds().reservation().unwrap();
+    let store = NodeExtentStore::open(
+        directory.path().join("store"),
+        Arc::new(DirectFileSystem),
+        NodeExtentLimits {
+            max_bytes: full + 2 * MIB,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let charged = || store.usage().unwrap().workspace_bytes;
+    let parked = store.create_growing_workspace([1; 32], bounds()).unwrap();
+    assert_eq!(charged(), full);
+    assert!(matches!(
+        store.create_growing_workspace([2; 32], bounds()),
+        Err(StoreError::Limit)
+    ));
+    let mut released = store.workspace_releases();
+    released.mark_unchanged();
+    parked.idle(MIB / 2).unwrap();
+    assert!(released.has_changed().unwrap());
+    let idle = charged();
+    assert!((MIB / 2..=2 * MIB).contains(&idle));
+    assert!(matches!(parked.idle(0), Err(StoreError::Busy)));
+
+    // Another writer may use the refund. The parked one then stays idle.
+    let active = store.create_growing_workspace([2; 32], bounds()).unwrap();
+    assert_eq!(charged(), full + idle);
+    assert!(matches!(parked.resume(), Err(StoreError::Limit)));
+    assert_eq!(charged(), full + idle);
+    drop(active);
+    parked.resume().unwrap();
+    parked.resume().unwrap();
+    assert_eq!(charged(), full);
+
+    // Files never charge more while idle than while active.
+    parked.idle(u64::MAX / 2).unwrap();
+    assert_eq!(charged(), full);
+    parked.resume().unwrap();
+    parked.idle(0).unwrap();
+    drop(parked);
+    let usage = store.usage().unwrap();
+    assert_eq!((usage.workspaces, usage.workspace_bytes), (0, 0));
+    assert!(!usage.quarantined);
+}
+
 #[cfg(unix)]
 #[test]
 fn disposable_mount_rejects_symlinks_before_cleanup() {

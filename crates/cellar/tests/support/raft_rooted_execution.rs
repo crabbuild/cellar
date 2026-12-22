@@ -158,10 +158,9 @@ async fn shared_executor_preserves_registered_commands_receipts_and_restart_on_e
     let input = 1_i64.to_be_bytes();
     let second =
         staged(executor.stage_registered(registered_attempt(2, 2, &input)?, &class, &input)?)?;
-    assert_eq!(
-        executor.extent_observation_work().unwrap().image_bytes_read,
-        EXTENT_BYTES
-    );
+    // A small command rereads the pages it changed, not the 4 MiB around them.
+    let read = executor.extent_observation_work().unwrap().image_bytes_read;
+    assert!((1..=EXTENT_BYTES / 32).contains(&read));
     let committed = host.commit_executor(&mut executor, second).await?;
     assert_eq!(committed.receipt().result(), 8_i64.to_be_bytes());
     let StageOutcome::Duplicate(duplicate) =
@@ -210,10 +209,8 @@ async fn shared_executor_preserves_registered_commands_receipts_and_restart_on_e
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     let third =
         staged(executor.stage_registered(registered_attempt(3, 5, &input)?, &class, &input)?)?;
-    assert_eq!(
-        executor.extent_observation_work().unwrap().image_bytes_read,
-        EXTENT_BYTES
-    );
+    let read = executor.extent_observation_work().unwrap().image_bytes_read;
+    assert!((1..=EXTENT_BYTES / 32).contains(&read));
     assert_eq!(
         resumed
             .commit_executor(&mut executor, third)

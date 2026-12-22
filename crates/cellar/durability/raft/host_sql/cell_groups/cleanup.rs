@@ -438,9 +438,12 @@ impl Cells {
                 // and physical reservation travel to the blocking task.
                 let cleanup = match producer {
                     Producer::Command(executor) => {
-                        if let Some(group) = park_group.filter(|_| {
-                            self.warm_writers.enabled() && submitted && activation.is_none()
-                        }) {
+                        // A native invocation returned its connection with
+                        // no open statement or transaction. Its instance is
+                        // cached separately under its own image fence.
+                        if let Some(group) =
+                            park_group.filter(|_| self.warm_writers.enabled() && submitted)
+                        {
                             match (*executor).try_park_warm(retirement) {
                                 Ok(crate::raft::execution::WarmPark::Parked(
                                     warm,

@@ -640,11 +640,15 @@ pub(super) async fn attach(
         .map_err(CellGroupControllerError::Transport)?;
     guard.checkpoint = Some(
         transport
-            .register_group_checkpoint(registration.applier)
+            .register_group_checkpoint(registration.applier.clone())
             .map_err(CellGroupControllerError::Transport)?,
     );
     runtime
-        .attach(registration.permit, registration.current)
+        .attach_deferred(
+            registration.permit,
+            registration.current,
+            &registration.applier,
+        )
         .await?;
     Ok(guard)
 }

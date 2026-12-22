@@ -48,9 +48,9 @@ impl Retained {
                 usage.bytes = image.length;
             }
         }
-        for (_, entry) in cache
+        for entry in cache
             .entries
-            .range(archived.get().max(1).saturating_add(1)..)
+            .range(archived.get().max(1).saturating_add(1), u64::MAX)
         {
             usage.bytes = usage
                 .bytes

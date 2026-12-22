@@ -122,6 +122,7 @@ fn check_image(
             options,
         )?,
         CellImagePin::Empty => anyhow::bail!("archived effect cell is empty"),
+        CellImagePin::Pending(_) => anyhow::bail!("image is not written yet"),
     };
     if index == 0 {
         let pending: i64 =

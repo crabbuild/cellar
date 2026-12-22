@@ -118,6 +118,7 @@ pub(crate) async fn archive_controller_payload_outage(
                 .blocking(move || -> Result<()> {
                     let actual = match image {
                         CellImagePin::Empty => Vec::new(),
+                        CellImagePin::Pending(_) => anyhow::bail!("image is not written yet"),
                         CellImagePin::Materialized(pin) => pin
                             .open_reader()?
                             .read_exact_at(0, pin.state().length as usize)?,

@@ -6,20 +6,42 @@
 use super::wal_index::WalIndexCut;
 use super::*;
 use crate::HostFile;
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+
+/// The committed frames of one WAL generation, as this owner last read them.
+/// Frames only append until the header's salts change, and each frame's
+/// checksum covers every frame before it.
+#[derive(Clone)]
+pub(super) struct CommittedWal {
+    header: Vec<u8>,
+    checksum: (u32, u32),
+    /// Where each page's newest committed bytes start.
+    pages: BTreeMap<u32, u64>,
+    end: u64,
+    /// `end` when the whole prefix was last read from the file.
+    reread: u64,
+}
+
+impl CommittedWal {
+    /// Pages whose newest committed bytes start at or after `since`.
+    pub fn pages(&self, since: u64) -> impl Iterator<Item = u32> + '_ {
+        self.pages
+            .iter()
+            .filter_map(move |(page, offset)| (*offset >= since).then_some(*page))
+    }
+}
 
 pub(super) struct CommittedOverlay {
     wal: HostFile,
     cut: WalIndexCut,
-    pub header: Vec<u8>,
     wal_length: u64,
-    pages: BTreeMap<u32, u64>,
-    pub page_size: u32,
-    pub length: u64,
-    pub commit_end: u64,
-    pub prefix: [u8; 32],
-    pub previous_prefix: Option<[u8; 32]>,
+    committed: CommittedWal,
+    /// End of the frames an earlier observation had already read.
+    since: Option<u64>,
+    /// Fewest pages any commit after those frames left in the database.
+    floor: u32,
+    page_size: u32,
+    length: u64,
 }
 
 fn exact(file: &mut HostFile, offset: u64, length: usize) -> Result<Vec<u8>> {
@@ -32,8 +54,7 @@ fn exact(file: &mut HostFile, offset: u64, length: usize) -> Result<Vec<u8>> {
 
 const WAL_READ_WINDOW: usize = 65536;
 
-/// Stream the exact committed prefix. This is local to one observation: no
-/// previously verified WAL bytes or frame checks survive into a later cut.
+/// Stream exact committed frames through one bounded buffer.
 struct WalWindow<'a> {
     file: &'a mut HostFile,
     next: u64,
@@ -68,13 +89,17 @@ impl WalWindow<'_> {
 }
 
 impl CommittedOverlay {
+    /// Verify every committed frame that `previous` had not read. Its earlier
+    /// frames need no second read to be used again: the checksum chain ends at
+    /// SQLite's own committed frame, and callers keep what they derived from
+    /// the verified bytes. They are still reread each time the log has doubled,
+    /// a constant factor over its life, so a damaged prefix is noticed.
     pub fn open(
         db: &Db,
         length: u64,
         page_size: u32,
         max_wal_bytes: u64,
-        previous_end: Option<u64>,
-        track_prefix: bool,
+        previous: Option<&CommittedWal>,
     ) -> Result<Self> {
         if page_size != db.page_size
             || length == 0
@@ -105,17 +130,32 @@ impl CommittedOverlay {
                 "committed WAL boundary differs from physical bytes".into(),
             ));
         }
+        let previous = previous.filter(|previous| previous.header == header);
+        if previous.is_some_and(|previous| previous.end > committed_end) {
+            return Err(Error::Other("committed WAL lost frames".into()));
+        }
+        let resumed = previous.filter(|previous| committed_end / 2 < previous.reread);
         let mut offset = WAL_HEADER_SIZE as u64;
         let mut pages = BTreeMap::new();
-        let mut pending = BTreeMap::new();
-        let mut commit = 0;
-        let mut commit_end = 0;
-        let mut hash = track_prefix.then(Sha256::new);
-        if let Some(hash) = &mut hash {
-            hash.update(&header);
+        let mut reread = committed_end;
+        if let Some(resumed) = resumed {
+            reader.resume(resumed.checksum);
+            offset = resumed.end;
+            pages.clone_from(&resumed.pages);
+            reread = resumed.reread;
         }
-        let mut prefix = [0; 32];
-        let mut previous_prefix = None;
+        let since = previous.map(|previous| previous.end);
+        let mut pending = BTreeMap::new();
+        let mut commit = cut.pages();
+        let mut commit_end = offset;
+        let mut floor = u32::MAX;
+        if resumed.is_some_and(|resumed| resumed.end == committed_end)
+            && !cut.matches_checksum(reader.checksum())
+        {
+            return Err(Error::Other(
+                "committed WAL frame differs from SQLite's index".into(),
+            ));
+        }
         {
             let mut input = WalWindow {
                 file: &mut wal,
@@ -129,7 +169,7 @@ impl CommittedOverlay {
             while offset < committed_end {
                 // Header and page can cross read-window boundaries, including
                 // SQLite's 64-KiB pages. Every frame still reaches the ordinary
-                // checksum/salt verifier and optional full-prefix SHA-256.
+                // checksum/salt verifier.
                 input.read_into(&mut frame)?;
                 input.read_into(&mut data)?;
                 let (pgno, size) = reader
@@ -137,10 +177,6 @@ impl CommittedOverlay {
                     .map_err(Error::from)?;
                 if pgno == 0 || pgno == lock_pgno(page_size) {
                     return Err(Error::Other("invalid image inspection WAL page".into()));
-                }
-                if let Some(hash) = &mut hash {
-                    hash.update(frame);
-                    hash.update(&data);
                 }
                 pending.insert(pgno, offset + WAL_FRAME_HEADER_SIZE as u64);
                 offset += frame_length;
@@ -160,39 +196,57 @@ impl CommittedOverlay {
                     }
                     commit = size;
                     commit_end = offset;
-                    if let Some(hash) = &hash {
-                        prefix = hash.clone().finalize().into();
-                        if previous_end == Some(offset) {
-                            previous_prefix = Some(prefix);
-                        }
+                    if since.is_none_or(|since| offset > since) {
+                        floor = floor.min(size);
                     }
+                }
+                if previous.is_some_and(|previous| {
+                    previous.end == offset && previous.checksum != reader.checksum()
+                }) {
+                    return Err(Error::Other("committed WAL prefix changed".into()));
                 }
             }
         }
         if u64::from(commit) * u64::from(page_size) != length || commit_end != committed_end {
             return Err(Error::Other("SQL/WAL image geometry differs".into()));
         }
+        let checksum = reader.checksum();
         Ok(Self {
             wal,
             cut,
-            header,
             wal_length,
-            pages,
+            committed: CommittedWal {
+                header,
+                checksum,
+                pages,
+                end: committed_end,
+                reread,
+            },
+            since,
+            floor,
             page_size,
             length,
-            commit_end,
-            prefix,
-            previous_prefix,
         })
     }
 
-    pub fn changed_extents(&self, since: u64) -> impl Iterator<Item = u32> + '_ {
-        self.pages.iter().filter_map(move |(page, offset)| {
-            (*offset >= since).then_some(
-                ((u64::from(*page) - 1) * u64::from(self.page_size)
-                    / crate::extent::tree::EXTENT_BYTES) as u32,
-            )
-        })
+    pub fn committed(&self) -> &CommittedWal {
+        &self.committed
+    }
+
+    pub fn into_committed(self) -> CommittedWal {
+        self.committed
+    }
+
+    /// Where this overlay continues the frames of an earlier observation. The
+    /// log was reset since, or never observed, when there is none.
+    pub fn since(&self) -> Option<u64> {
+        self.since
+    }
+
+    /// Database bytes that no commit after `since` has cut off. A page beyond
+    /// them may return without its own frame when the database grows again.
+    pub fn floor(&self) -> u64 {
+        u64::from(self.floor) * u64::from(self.page_size)
     }
 
     /// At most one 64 KiB output and one 64 KiB source buffer; no image buffer.
@@ -216,11 +270,12 @@ impl CommittedOverlay {
             if page == lock {
                 output.resize(output.len() + self.page_size as usize, 0);
                 page += 1;
-            } else if let Some(offset) = self.pages.get(&page) {
+            } else if let Some(offset) = self.committed.pages.get(&page) {
                 output.extend_from_slice(&exact(&mut self.wal, *offset, self.page_size as usize)?);
                 page += 1;
             } else {
                 let next = self
+                    .committed
                     .pages
                     .range(page..)
                     .next()
@@ -242,7 +297,7 @@ impl CommittedOverlay {
 
     pub fn unchanged(&mut self, db: &Db) -> Result<()> {
         if self.wal.file_len()? != self.wal_length
-            || exact(&mut self.wal, 0, WAL_HEADER_SIZE)? != self.header
+            || exact(&mut self.wal, 0, WAL_HEADER_SIZE)? != self.committed.header
             || WalIndexCut::capture(db)? != self.cut
         {
             return Err(Error::Other("WAL changed during image inspection".into()));

@@ -212,7 +212,64 @@ impl RaftCells {
             .ok_or(CommandFailure::Unavailable)
     }
 
-    /// Public ingress waits for released control metadata credit until its own
+    /// Admit one application call for its whole lifetime, unless others
+    /// already wait for their turn. See [`call_credit`] for its size.
+    pub(super) fn ingress_admission(
+        &self,
+        timeout: Duration,
+        bytes: usize,
+    ) -> Result<crate::raft::budget::Permit, CommandFailure> {
+        if crate::application::consensus::class::callback_active() {
+            return Err(CommandFailure::UnsupportedCapability);
+        }
+        self.admitted_metadata_deadline(timeout)?;
+        self.ingress_budget()
+            .acquire_in_turn(bytes)
+            .ok_or(CommandFailure::Overloaded)
+    }
+
+    /// Public ingress waits its turn for a transiently full bank until its own
+    /// deadline instead of refusing. Waiting holds no credit. A request that can
+    /// never fit, closure and other refusals stay immediate, and expiry is still
+    /// a definite `Overloaded` before submission.
+    pub(super) async fn ingress_admission_waiting(
+        &self,
+        deadline: u64,
+        bytes: usize,
+    ) -> Result<crate::raft::budget::Permit, CommandFailure> {
+        let budget = self.ingress_budget().clone();
+        if bytes > budget.capacity().0 {
+            return Err(CommandFailure::Overloaded);
+        }
+        let mut timer = std::pin::pin!(self
+            .handle
+            .domain
+            .sleep_until(deadline)
+            .map_err(|_| CommandFailure::Unavailable)?);
+        self.handle.core.log.performance().increment(
+            crate::raft::performance::Counter::CellIngressAdmissionWaits,
+            1,
+        );
+        let mut turn = std::pin::pin!(budget.acquire_fifo(bytes));
+        let permit = crate::asyncrt::select! {
+            permit = turn.as_mut() => permit.ok_or(CommandFailure::Overloaded)?,
+            _ = timer.as_mut() => return Err(CommandFailure::Overloaded),
+        };
+        // This service may have closed, or the deadline passed, while waiting.
+        let now = self
+            .handle
+            .domain
+            .mono_ms()
+            .map_err(|_| CommandFailure::Unavailable)?;
+        let remaining = deadline.saturating_sub(now);
+        if remaining == 0 {
+            return Err(CommandFailure::Overloaded);
+        }
+        self.admitted_metadata_deadline(Duration::from_millis(remaining))?;
+        Ok(permit)
+    }
+
+    /// Wait for released control metadata credit until the caller's own
     /// deadline instead of refusing a transiently full bank. Waiting holds no
     /// credit. A request that can never fit, closure and other refusals stay
     /// immediate, and expiry is still a definite `Overloaded` before submission.
@@ -247,10 +304,6 @@ impl RaftCells {
                 Err(CommandFailure::Overloaded) => (),
                 result => return result.map(|(_, permit)| permit),
             }
-            self.handle.core.log.performance().increment(
-                crate::raft::performance::Counter::CellIngressAdmissionWaits,
-                1,
-            );
             crate::asyncrt::select! {
                 _ = wake => (),
                 _ = timer.as_mut() => return Err(CommandFailure::Overloaded),
@@ -444,6 +497,16 @@ impl RaftCellsOperator<'_> {
         self.cells
             .inspect_peer_node_mode(node, minimum_revision, timeout, true)
     }
+}
+
+/// Memory one application call holds until its reply: its encoded request, the
+/// copy its dispatcher retries, and every form its largest reply passes through.
+pub(super) fn call_credit(input: usize, max_result: usize) -> Result<usize, CommandFailure> {
+    input
+        .checked_mul(2)
+        .and_then(|input| max_result.checked_mul(4)?.checked_add(input))
+        .and_then(|bytes| bytes.checked_add(8192))
+        .ok_or(CommandFailure::Overloaded)
 }
 
 pub(super) fn startup_bounds(

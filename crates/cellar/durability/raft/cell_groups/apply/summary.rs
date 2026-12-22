@@ -2,7 +2,9 @@
 
 use super::*;
 
-pub(super) fn read(
+/// Read by the proposer from its captured cut, and again wherever a replica
+/// materializes the exact image that the entry committed.
+pub(crate) fn read(
     connection: &rusqlite::Connection,
     max: u32,
 ) -> Result<EffectSummary, ExecutionError> {
@@ -10,7 +12,9 @@ pub(super) fn read(
     let mut existing = std::collections::BTreeSet::<String>::new();
     {
         let mut statement = connection
-            .prepare("SELECT name, type FROM sqlite_schema WHERE name IN (?1, ?2, ?3, ?4, ?5)")
+            .prepare_cached(
+                "SELECT name, type FROM sqlite_schema WHERE name IN (?1, ?2, ?3, ?4, ?5)",
+            )
             .map_err(storage)?;
         let mut rows = statement
             .query([
@@ -38,8 +42,11 @@ pub(super) fn read(
         // before aggregation; corrupt/unbounded effect state cannot monopolize a worker.
         let sql = format!("SELECT COUNT(*), MIN(value), COALESCE(SUM(invalid),0) FROM (SELECT {column} AS value, CASE WHEN typeof({column})='integer' AND {column}>=0 THEN 0 ELSE 1 END AS invalid FROM {table} LIMIT ?1)");
         let (count, earliest, invalid): (u64, Option<u64>, u64) = connection
-            .query_row(&sql, [u64::from(max) + 1], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            .prepare_cached(&sql)
+            .and_then(|mut statement| {
+                statement.query_row([u64::from(max) + 1], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
             })
             .map_err(storage)?;
         if count > u64::from(max) || invalid != 0 {

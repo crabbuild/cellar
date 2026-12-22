@@ -81,9 +81,9 @@ pub struct Config {
     /// Setting this to `LeaseBased` requires `check_quorum = true`.
     pub read_only_option: ReadOnlyOption,
 
-    /// Don't broadcast an empty raft entry to notify follower to commit an entry.
-    /// This may make follower wait a longer time to apply an entry. This configuration
-    /// May affect proposal forwarding and follower read.
+    /// Don't broadcast an empty raft entry to notify follower to commit an entry
+    /// while later entries are in flight. A follower then learns of the commit
+    /// from the next append, or from the broadcast of the last commit in flight.
     pub skip_bcast_commit: bool,
 
     /// Batches every append msg if any append msg already exists

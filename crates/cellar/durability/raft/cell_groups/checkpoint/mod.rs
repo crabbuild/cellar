@@ -442,10 +442,10 @@ impl CellGroupCheckpointPool {
                         .as_ref()
                         .is_some_and(|pins| pins.root() != marker.root())
                 {
-                    // Only the owner's sealed prior applied root may race a
-                    // newer engine publication. Public callers supplying stale
-                    // or prospective preparations retain strict refusal.
-                    if matches!(source, SourceRoot::OwnerCurrent)
+                    // Only a root that this replica wrote may race a newer
+                    // engine publication. Public callers supplying stale or
+                    // prospective preparations retain strict refusal.
+                    if matches!(source, SourceRoot::OwnerCurrent | SourceRoot::Candidate)
                         && cache.applied.position.index > marker.position().index
                         && cache.applied.image.is_none()
                         && cache.hard_state.commit >= marker.position().index.get()
@@ -637,6 +637,12 @@ impl CellGroupCheckpoint {
                 let cell = &leaf.version.history.cell;
                 match pin {
                     CellImagePin::Empty => {}
+                    // A cut selects a stored root, which names written images.
+                    CellImagePin::Pending(_) => {
+                        return Err(CellGroupCheckpointError::Invalid(
+                            "unwritten captured image",
+                        ))
+                    }
                     CellImagePin::Materialized(pin) => {
                         let mut reader = pin.open_reader()?;
                         let mut offset = 0;

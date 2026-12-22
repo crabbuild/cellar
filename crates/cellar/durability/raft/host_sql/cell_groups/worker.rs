@@ -527,14 +527,28 @@ impl Cells {
                                 .any(|preparation| preparation.cell == cell)
                             && !self.retiring.iter().any(|frame| frame.cell == cell);
                         let writer_idle = binding_ready && !self.pending.contains_key(&cell);
-                        super::query::run(
+                        // A writer parked at exactly the selected image answers
+                        // without opening an image, or writing one that so far
+                        // exists only in the log.
+                        let mut writer =
+                            self.warm_writers.lend(&cell, query.group(), query.image());
+                        let lent = writer.is_some();
+                        let result = super::query::run(
                             *query,
+                            &mut writer,
                             domain,
                             binding_ready,
                             writer_idle,
                             performance,
                             &mut self.warm_readers,
-                        )
+                        );
+                        if lent {
+                            if let Some(parked) = self.warm_writers.restore(&cell, writer, now) {
+                                let (writer, pin) = parked.into_parts();
+                                self.evict_warm_writer(writer, pin, domain);
+                            }
+                        }
+                        result
                     }
                     action => self.run(cell, action),
                 }
@@ -651,6 +665,17 @@ impl Cells {
                 Err(ExecutionError::Invalid("settlement worker dispatch"))
             }
         }
+    }
+
+    fn count_update(&self, input: &crate::raft::execution::CellPrivatePreparation) {
+        self.performance.increment(
+            if input.is_settled() {
+                crate::raft::performance::Counter::CellUpdateProofs
+            } else {
+                crate::raft::performance::Counter::CellUpdatePreviews
+            },
+            1,
+        );
     }
 
     fn check_capacity(&self, cell: &CellHistory, max: usize) -> Result<(), ExecutionError> {

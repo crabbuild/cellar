@@ -328,6 +328,16 @@ fn wal_growth_precedes_writes_and_truncates_and_refunds_only_after_close(
     assert_eq!(store.usage()?.workspace_bytes, 2 * initial + MIB);
     assert_eq!(main.truncate_wal(0, &mut file), Ok(()));
     assert_eq!(store.usage()?.workspace_bytes, 2 * initial + MIB);
+    // An idle workspace admits no growth until its bounds are reserved again.
+    let admission = main.admission.clone().expect("admitted workspace");
+    admission.idle(0)?;
+    assert_eq!(
+        main.write_wal(MIB - 1, &[1, 2], &mut file),
+        Err(ffi::SQLITE_IOERR)
+    );
+    admission.resume()?;
+    drop(admission);
+    assert_eq!(store.usage()?.workspace_bytes, 2 * initial + MIB);
     assert_eq!(
         main.write_wal(2 * MIB, &[3], &mut file),
         Err(ffi::SQLITE_FULL)

@@ -651,8 +651,11 @@ async fn checkpoint_roundtrip_and_reuse(real_rustfs: bool) -> Result<()> {
             assert_eq!(objects, cell_objects(&after_path, &after_index, cell));
         }
         assert_ne!(original, latest);
-        // Cached confirmation is only permission to GET. Missing/corrupt
-        // objects must refuse without recreating or overwriting the evidence.
+        // The owner that created these objects neither reads nor replaces them
+        // when it uploads the cut again. Verification reads each one, so a
+        // missing or corrupt object refuses there and the evidence stays.
+        let applier = destination(&cluster).await?;
+        let receive_pool = CellGroupCheckpointPool::new(checkpoint_fixture::limits())?;
         let selected = &cell_objects(&after_path, &after_index, "beta")[0];
         let bytes = store.inner.get(selected).await?.bytes().await?;
         for missing in [true, false] {
@@ -664,10 +667,32 @@ async fn checkpoint_roundtrip_and_reuse(real_rustfs: bool) -> Result<()> {
                 store.inner.put(selected, damaged.clone().into()).await?;
             }
             let count = store.puts.load(Ordering::Acquire);
-            assert!(archive
-                .upload_checkpoint(&cluster.domain, source(&sources, &cluster)?)
+            assert_eq!(
+                archive
+                    .upload_checkpoint(&cluster.domain, source(&sources, &cluster)?)
+                    .await?,
+                latest
+            );
+            let refused = archive
+                .verify_checkpoint(
+                    &cluster.domain,
+                    &latest,
+                    receiver(&receive_pool, &applier, &cluster)?,
+                )
                 .await
-                .is_err());
+                .err()
+                .context("a damaged dependency was verified")?;
+            assert!(
+                matches!(
+                    refused,
+                    CellGroupArchiveError::Invalid(reason) if reason == if missing {
+                        "missing archive object"
+                    } else {
+                        "object digest/length"
+                    }
+                ),
+                "{refused:?}"
+            );
             assert_eq!(store.puts.load(Ordering::Acquire), count);
             if missing {
                 assert!(matches!(
@@ -681,13 +706,6 @@ async fn checkpoint_roundtrip_and_reuse(real_rustfs: bool) -> Result<()> {
                 );
             }
             store.inner.put(selected, bytes.clone().into()).await?;
-            assert_eq!(
-                archive
-                    .upload_checkpoint(&cluster.domain, source(&sources, &cluster)?)
-                    .await?,
-                latest
-            );
-            assert_eq!(store.puts.load(Ordering::Acquire), count);
         }
         let marker = cluster.voters[0]
             .owner
@@ -696,8 +714,6 @@ async fn checkpoint_roundtrip_and_reuse(real_rustfs: bool) -> Result<()> {
             .manifest()
             .marker()
             .clone();
-        let applier = destination(&cluster).await?;
-        let receive_pool = CellGroupCheckpointPool::new(checkpoint_fixture::limits())?;
         // Prove the independent receiver uses remote data after its source engine
         // has closed; no borrowed source pin can satisfy this recovery.
         drop(cluster.voters[0].owner.take());
@@ -742,6 +758,7 @@ async fn checkpoint_roundtrip_and_reuse(real_rustfs: bool) -> Result<()> {
                 .blocking(move || -> Result<Vec<u8>> {
                     Ok(match pin {
                         CellImagePin::Empty => Vec::new(),
+                        CellImagePin::Pending(_) => anyhow::bail!("image is not written yet"),
                         CellImagePin::Materialized(pin) => pin
                             .open_reader()?
                             .read_exact_at(0, pin.state().length as usize)?,
@@ -1037,7 +1054,7 @@ async fn checkpoint_archive_missing_or_corrupt_cell_refuses() -> Result<()> {
         assert_eq!(pool.usage().sources, 0);
         let mut corrupt = bytes.to_vec();
         corrupt[0] ^= 0x80;
-        store.inner.put(&dependency, corrupt.into()).await?;
+        store.inner.put(&dependency, corrupt.clone().into()).await?;
         assert!(matches!(
             archive
                 .verify_checkpoint(
@@ -1050,10 +1067,17 @@ async fn checkpoint_archive_missing_or_corrupt_cell_refuses() -> Result<()> {
         ));
         assert_eq!(pool.usage().sources, 0);
         // Existing corrupt immutable payloads cannot be silently overwritten.
-        assert!(archive
-            .upload_checkpoint(&cluster.domain, source(&sources, &cluster)?)
-            .await
-            .is_err());
+        assert!(matches!(
+            reopen_upload(&cluster, &archive)
+                .await?
+                .upload_checkpoint(&cluster.domain, source(&sources, &cluster)?)
+                .await,
+            Err(CellGroupArchiveError::Invalid("object digest/length"))
+        ));
+        assert_eq!(
+            store.inner.get(&dependency).await?.bytes().await?.as_ref(),
+            corrupt
+        );
         store.inner.put(&dependency, bytes.into()).await?;
         let verified = archive
             .verify_checkpoint(

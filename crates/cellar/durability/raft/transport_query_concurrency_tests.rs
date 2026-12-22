@@ -33,8 +33,16 @@ enum Case {
     UnclaimedPhysical,
 }
 
-async fn bounded_queries(case: Case) -> anyhow::Result<()> {
-    let cancel_first = case == Case::Cancel;
+/// An ingress node with two remote replicas, whose listeners the test serves.
+struct Ingress {
+    fixture: super::super::shared_fixture::Fixture,
+    route: cellar_logic::cell_group::GroupRoute,
+    view: GroupRoute,
+    /// Control, data and query listeners of member 2, then those of member 3.
+    listeners: Vec<TcpListener>,
+}
+
+async fn ingress(max_peers: usize) -> anyhow::Result<Ingress> {
     let history = GroupHistory {
         cluster: ClusterId::new([1; 16])?,
         namespace: NamespaceId::new([2; 16])?,
@@ -48,9 +56,9 @@ async fn bounded_queries(case: Case) -> anyhow::Result<()> {
         birth_digest: [10; 32],
         schema_digest: [9; 32],
     };
-    let mut fixture = super::super::shared_fixture::Fixture::start(
+    let fixture = super::super::shared_fixture::Fixture::start(
         TransportOptions {
-            max_peers: 2,
+            max_peers,
             ..Default::default()
         },
         vec![CellGroupBootstrap {
@@ -61,54 +69,176 @@ async fn bounded_queries(case: Case) -> anyhow::Result<()> {
         }],
     )
     .await?;
-    // Failed and successful fixtures remain available for forensic comparison.
-    fixture.preserve();
-    let result = fixture.domain.run(async {
-        let mut listeners = Vec::new();
-        for _ in 0..6 {
-            listeners.push(TcpListener::bind("127.0.0.1:0").await?);
-        }
-        let mut peers = Vec::new();
-        for member in 1..=3 {
-            let addresses = if member == 1 {
-                [fixture.transport.control_address(), fixture.transport.data_address(), fixture.transport.query_address()]
-            } else {
-                let offset = usize::try_from(member - 2)? * 3;
-                [listeners[offset].local_addr()?, listeners[offset + 1].local_addr()?, listeners[offset + 2].local_addr()?]
-            };
-            peers.push(RaftPeer {
-                replica: ReplicaIdentity {
-                    scope: history,
-                    node: NodeId::new([u8::try_from(member)?; 16])?,
-                    member: MemberId::new(member)?,
-                    disk: DiskLineage::new([u8::try_from(member)? + 1; 16])?,
-                    process: ProcessGeneration::new([u8::try_from(member)? + 2; 16])?,
-                },
-                label: format!("node-{member}"),
-                server_name: "localhost".into(),
-                control_address: addresses[0],
-                data_address: addresses[1],
-                query_address: addresses[2],
-            });
-        }
-        let view = GroupRoute { scope: history, schema_digest: route.schema_digest, revision: 1, peers };
-        if case == Case::UnclaimedPhysical {
-            fixture.transport.install_physical_group(view)?;
+    let mut listeners = Vec::new();
+    for _ in 0..6 {
+        listeners.push(TcpListener::bind("127.0.0.1:0").await?);
+    }
+    let mut peers = Vec::new();
+    for member in 1..=3 {
+        let addresses = if member == 1 {
+            [
+                fixture.transport.control_address(),
+                fixture.transport.data_address(),
+                fixture.transport.query_address(),
+            ]
         } else {
-            // The retained local disk has no attached consensus owner. It is
-            // an ingress caller, rather than an active physical replica.
-            fixture.transport.install_cell_query_group(GroupRoute {
-                peers: view.peers.into_iter().filter(|peer| peer.replica.node != fixture.log.limits().node).collect(),
-                ..view
-            })?;
+            let offset = usize::try_from(member - 2)? * 3;
+            [
+                listeners[offset].local_addr()?,
+                listeners[offset + 1].local_addr()?,
+                listeners[offset + 2].local_addr()?,
+            ]
+        };
+        peers.push(RaftPeer {
+            replica: ReplicaIdentity {
+                scope: history,
+                node: NodeId::new([u8::try_from(member)?; 16])?,
+                member: MemberId::new(member)?,
+                disk: DiskLineage::new([u8::try_from(member)? + 1; 16])?,
+                process: ProcessGeneration::new([u8::try_from(member)? + 2; 16])?,
+            },
+            label: format!("node-{member}"),
+            server_name: "localhost".into(),
+            control_address: addresses[0],
+            data_address: addresses[1],
+            query_address: addresses[2],
+        });
+    }
+    let view = GroupRoute {
+        scope: history,
+        schema_digest: route.schema_digest,
+        revision: 1,
+        peers,
+    };
+    Ok(Ingress {
+        fixture,
+        route,
+        view,
+        listeners,
+    })
+}
+
+impl Ingress {
+    /// The retained local disk has no attached consensus owner. It is an
+    /// ingress caller, rather than an active physical replica.
+    fn install_remote_replicas(&self) -> anyhow::Result<()> {
+        let mut view = self.view.clone();
+        view.peers
+            .retain(|peer| peer.replica.node != self.fixture.log.limits().node);
+        self.fixture.transport.install_cell_query_group(view)?;
+        Ok(())
+    }
+
+    /// The next query socket of member 2.
+    async fn accept(&self) -> anyhow::Result<(Socket, [u8; 32])> {
+        let (tcp, _) = self.listeners[2].accept().await?;
+        let tls = self.fixture.transport.handle.0.tls.server.clone();
+        let stream = tokio_rustls::TlsAcceptor::from(tls).accept(tcp).await?;
+        let exporter =
+            stream
+                .get_ref()
+                .1
+                .export_keying_material([0; 32], wire::EXPORT_LABEL, None)?;
+        Ok((stream, exporter))
+    }
+
+    fn cell(&self) -> anyhow::Result<CellHistory> {
+        Ok(CellHistory {
+            cluster: self.route.history.cluster,
+            namespace: self.route.history.namespace,
+            cell: CellId::new("Counter:probe")?,
+            incarnation: IncarnationId::new([20; 16])?,
+        })
+    }
+}
+
+type Socket = tokio_rustls::server::TlsStream<TcpStream>;
+
+fn keys() -> anyhow::Result<VersionKeys> {
+    Ok(VersionKeys::new(
+        VersionSigningKey::new([13; 32], 10_000)?,
+        vec![],
+        std::time::Duration::from_millis(1000),
+    )?)
+}
+
+/// Requests that ran at once leave their sockets to the next ones, because a
+/// new socket costs a TLS handshake.
+#[tokio::test]
+async fn finished_queries_leave_their_sockets_to_the_next_ones() -> anyhow::Result<()> {
+    let ingress = ingress(8).await?;
+    let result = ingress
+        .fixture
+        .domain
+        .run(async {
+            ingress.install_remote_replicas()?;
+            let state = &ingress.fixture.transport.handle.0;
+            let (keys, cell) = (keys()?, ingress.cell()?);
+            let deadline = state.domain.mono_ms()?.saturating_add(5_000);
+            let probe = || {
+                state.probe_cell_command_leader(
+                    &ingress.route,
+                    &cell,
+                    MemberId::new(2).expect("nonzero"),
+                    keys.clone(),
+                    deadline,
+                )
+            };
+            let server = async {
+                let mut sockets = [ingress.accept().await?, ingress.accept().await?];
+                for _ in 0..3 {
+                    // Holding both requests keeps either socket from serving two.
+                    let mut held = Vec::new();
+                    for (stream, exporter) in &mut sockets {
+                        held.push(request(stream, state, exporter).await?);
+                    }
+                    for ((stream, exporter), request) in sockets.iter_mut().zip(&held) {
+                        reply(stream, state, exporter, request).await?;
+                    }
+                }
+                // Keep both open until the client has counted them.
+                Ok::<_, anyhow::Error>(sockets)
+            };
+            let client = async {
+                for _ in 0..3 {
+                    let (first, second) = futures_util::future::join(probe(), probe()).await;
+                    assert!(!first? && !second?);
+                }
+                Ok(())
+            };
+            let (_sockets, ()) =
+                crate::asyncrt::timeout(std::time::Duration::from_secs(5), async {
+                    tokio::try_join!(server, client)
+                })
+                .await??;
+            let observer = ingress.fixture.transport.resource_observer();
+            let resources = observer.capture().expect("live observer");
+            assert_eq!(resources.outgoing_connections.query, 2);
+            Ok(())
+        })
+        .await;
+    ingress.fixture.close().await?;
+    result?
+}
+
+async fn bounded_queries(case: Case) -> anyhow::Result<()> {
+    let cancel_first = case == Case::Cancel;
+    let mut ingress = ingress(2).await?;
+    // Failed and successful fixtures remain available for forensic comparison.
+    ingress.fixture.preserve();
+    let (fixture, route, listeners) = (&ingress.fixture, &ingress.route, &ingress.listeners);
+    let result = fixture.domain.run(async {
+        if case == Case::UnclaimedPhysical {
+            fixture.transport.install_physical_group(ingress.view.clone())?;
+        } else {
+            ingress.install_remote_replicas()?;
         }
         let state = &fixture.transport.handle.0;
         let observer = fixture.transport.resource_observer();
         let original_tasks = observer.capture().expect("live observer").tasks;
-        let keys = VersionKeys::new(VersionSigningKey::new([13; 32], 10_000)?, vec![], std::time::Duration::from_millis(1000))?;
-        let cell = CellHistory { cluster: history.cluster, namespace: history.namespace, cell: CellId::new("Counter:probe")?, incarnation: IncarnationId::new([20; 16])? };
+        let (keys, cell) = (keys()?, ingress.cell()?);
         let deadline = state.domain.mono_ms()?.saturating_add(5_000);
-        let probe = || state.probe_cell_command_leader(&route, &cell, MemberId::new(2).expect("nonzero"), keys.clone(), deadline);
+        let probe = || state.probe_cell_command_leader(route, &cell, MemberId::new(2).expect("nonzero"), keys.clone(), deadline);
         if case == Case::UnclaimedPhysical {
             assert!(matches!(probe().await, Err(TransportError::StalePeer)));
             let resources = observer.capture().expect("live observer");
@@ -125,20 +255,14 @@ async fn bounded_queries(case: Case) -> anyhow::Result<()> {
         let client_phase = AtomicUsize::new(0);
         let joined = AtomicBool::new(false);
         let server = async {
-            let accept = || async {
-                let (tcp, _) = listeners[2].accept().await?;
-                let stream = tokio_rustls::TlsAcceptor::from(state.tls.server.clone()).accept(tcp).await?;
-                let exporter = stream.get_ref().1.export_keying_material([0; 32], wire::EXPORT_LABEL, None)?;
-                Ok::<_, anyhow::Error>((stream, exporter))
-            };
-            let (mut first, first_exporter) = accept().await?;
+            let (mut first, first_exporter) = ingress.accept().await?;
             server_phase.store(1, Ordering::Release);
             let first_request = request(&mut first, state, &first_exporter).await?;
             server_phase.store(2, Ordering::Release);
             first_seen.send(()).map_err(|_| anyhow::anyhow!("first waiter ended"))?;
             // The old serial sender cannot reach this second handshake while
             // the first application's response remains deliberately withheld.
-            let (mut second, second_exporter) = accept().await?;
+            let (mut second, second_exporter) = ingress.accept().await?;
             server_phase.store(3, Ordering::Release);
             let second_request = request(&mut second, state, &second_exporter).await?;
             server_phase.store(4, Ordering::Release);
@@ -221,7 +345,7 @@ async fn bounded_queries(case: Case) -> anyhow::Result<()> {
         ))??;
         Ok::<_, anyhow::Error>(())
     }).await;
-    fixture.close().await?;
+    ingress.fixture.close().await?;
     result??;
     Ok(())
 }

@@ -7,7 +7,8 @@ import re
 import unittest
 from raft_metrics import (
     APPLY_PHASE_OPERATIONS, WORKSPACE_OPERATIONS, OBJECT_COUNTERS, PREPARATION_OPERATIONS, OBJECT_OPERATIONS, BOUNDS, CHECKPOINT_COUNTERS, CHECKPOINT_OPERATIONS, COMMAND_OPERATIONS,
-    CAPTURED_OPERATIONS, COUNTERS, FIELDS, FIRST_GROUP_OPERATIONS, LEASE_COUNTERS, OPENING_COUNTERS, OPERATIONS,
+    ARCHIVE_JOB_OPERATIONS, CAPTURED_OPERATIONS, COUNTERS, FIELDS, FIRST_GROUP_OPERATIONS, HELD_CUT_COUNTERS,
+    LEASE_COUNTERS, OPENING_COUNTERS, OPERATIONS,
     PINNED_OPERATIONS, RETAINED_COUNTERS, ROOT_SETTLE_COUNTERS,
     ROOT_SETTLE_OPERATIONS, SETTLEMENT_COUNTERS,
     SETTLEMENT_OPERATIONS, delta, node_samples, periodic, phases, samples, snapshot, window_delta,
@@ -314,6 +315,22 @@ class ReclamationVocabulary(unittest.TestCase):
                         'checkpoint_cuts_evicted', 'checkpoint_cuts_resumed', 'checkpoint_resumes_refused',
                         'checkpoint_undurable_skips', 'checkpoint_busy_retries', 'checkpoint_not_ready_retries',
                         'checkpoint_overloaded_retries'):
+            self.assertIn(counter, current['counters'])
+            with self.assertRaisesRegex(ValueError, 'vocabulary differs'):
+                snapshot(observation(counters=tuple(x for x in COUNTERS if x != counter)))
+        with self.assertRaisesRegex(ValueError, 'vocabulary changed'):
+            delta(prior, observation(stamp=2))
+
+    def test_memory_apply_observations_require_complete_matching_windows(self):
+        prior = observation(operations=ARCHIVE_JOB_OPERATIONS, counters=HELD_CUT_COUNTERS)
+        self.assertNotIn('cell_root_write', snapshot(prior)['operations'])
+        self.assertIn('cell_ingress_sequence_hints', snapshot(prior)['counters'])
+        current = snapshot(observation())
+        self.assertNotIn('cell_ingress_sequence_hints', current['counters'])
+        self.assertIn('cell_root_write', current['operations'])
+        with self.assertRaisesRegex(ValueError, 'vocabulary differs'):
+            snapshot(observation(operations=tuple(x for x in OPERATIONS if x != 'cell_root_write')))
+        for counter in ('sql_query_writer_hits', 'cell_update_proofs', 'cell_update_previews', 'cell_memory_applies'):
             self.assertIn(counter, current['counters'])
             with self.assertRaisesRegex(ValueError, 'vocabulary differs'):
                 snapshot(observation(counters=tuple(x for x in COUNTERS if x != counter)))

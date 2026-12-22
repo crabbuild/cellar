@@ -15,6 +15,12 @@ pub(super) trait CleanupWork: Sized + Send + 'static {
 
     fn finish(self) -> Result<Self::Output, ExecutionError>;
 
+    /// Whether finishing touches no file. The SQL owner then finishes in place,
+    /// which costs less than handing the work to a blocking task and back.
+    fn is_light(&self) -> bool {
+        false
+    }
+
     fn finish_observed(
         self,
         _performance: Option<&std::sync::Arc<crate::raft::performance::Registry>>,
@@ -28,6 +34,10 @@ impl CleanupWork for CellPrivateCleanup {
 
     fn finish(self) -> Result<Self::Output, ExecutionError> {
         self.finish()
+    }
+
+    fn is_light(&self) -> bool {
+        self.is_light()
     }
 
     fn finish_observed(
@@ -86,9 +96,7 @@ impl<T: CleanupWork> CleanupTask<T> {
         performance: Option<Arc<crate::raft::performance::Registry>>,
     ) -> Self {
         use crate::raft::performance::Operation;
-        let queue = performance
-            .as_ref()
-            .map(|p| p.timer(Operation::SqlCleanupQueue));
+        let light = input.is_light();
         // The owner exists before spawning. A rejected/unentered closure owns
         // only a clone of this slot, never its last physical workspace pin.
         let mut owner = Self {
@@ -96,6 +104,13 @@ impl<T: CleanupWork> CleanupTask<T> {
             input: Arc::new(Mutex::new(Some(input))),
             done: false,
         };
+        if light {
+            // Unentered work finishes on the owner's next poll or join.
+            return owner;
+        }
+        let queue = performance
+            .as_ref()
+            .map(|p| p.timer(Operation::SqlCleanupQueue));
         let input = owner.input.clone();
         owner.task = domain
             .blocking(move || {

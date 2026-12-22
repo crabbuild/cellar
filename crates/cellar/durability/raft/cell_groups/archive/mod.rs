@@ -129,8 +129,11 @@ pub struct CellGroupArchiveLimits {
     pub max_checkpoint_bytes: u64,
     /// Deadline for a complete individual PUT or GET, including its body stream.
     pub io_timeout_ms: u64,
-    /// Minimum shared-timer interval between quiet background archive turns.
-    /// Foreground S3 waiters still wake immediately.
+    /// Minimum interval between two background archive turns of one group. It
+    /// bounds how far the archive trails acknowledged Quorum writes, and sets
+    /// how many object-store requests a busy group costs. The first change
+    /// after a quiet interval and writes that wait for S3 start at once, and a
+    /// filling log brings the next turn forward.
     pub background_interval_ms: u64,
     /// Node-wide bytes of immutable archive objects that the node controller's
     /// completed verifications may retain, so that a later verification of the
@@ -152,7 +155,7 @@ impl Default for CellGroupArchiveLimits {
             max_chunks: 4096,
             max_checkpoint_bytes: 256 * 1024 * 1024,
             io_timeout_ms: 10_000,
-            background_interval_ms: 100,
+            background_interval_ms: 10_000,
             max_reused_bytes: 128 * 1024 * 1024,
             max_object_reuses: 16,
         }
