@@ -51,6 +51,16 @@ impl CellHost {
         }
     }
 
+    /// Refuse to claim a permanently retired cell, or one whose retirement
+    /// record is unreadable.
+    pub(crate) async fn admit_claim(&self, cell: &str) -> anyhow::Result<()> {
+        match self {
+            Self::Engine(runtime) => runtime.retirements.admit(cell).await,
+            #[cfg(all(test, cellar_internal_tests))]
+            Self::Scripted(_) => Ok(()),
+        }
+    }
+
     pub(crate) async fn restore_cell(
         &self,
         cell: &str,

@@ -1428,21 +1428,20 @@ impl AppHandle {
         resident_work: Option<ResidentWork>,
         native_container: Option<NativePlacement>,
     ) -> Result<Routed, RequestError> {
-        if resident_work.is_none() {
-            if let Some(runtime) = &self.runtime {
-                // Publication follows a fresh retirement check and restored
-                // SQLite admission state. Erasure closes that activation's
-                // business gate irreversibly before proving its intent and
-                // publishing the external marker. Reuse only live residency;
-                // a stop/swap/takeover must cross activation checks again.
-                // Routing, epoch and output authority checks still run below.
-                if runtime.published_epoch(&cell).is_none() {
-                    match runtime.retirements.get(&cell).await {
-                        Ok(None) => {}
-                        _ => return Err(RequestError::RuntimeFailed),
-                    }
-                }
-            }
+        // A call is no reason to read the retirement record: a live owner read
+        // it when it activated the cell, and `Effect::CasOwner` reads it before
+        // this node claims one. Erasure closes the activation's business gate
+        // before it publishes the record, so the owner refuses in between.
+        //
+        // Once this node has seen the record, refuse here. A call that reaches
+        // the core is demand, and holds off the eviction that erasure awaits.
+        if resident_work.is_none()
+            && self
+                .runtime
+                .as_ref()
+                .is_some_and(|runtime| runtime.retirements.seen(&cell))
+        {
+            return Err(RequestError::RuntimeFailed);
         }
         match self
             .request_path(cell, capacity_handoff, resident_work, native_container)
@@ -3749,6 +3748,7 @@ impl Actor {
                 guard,
                 epoch,
                 takeover,
+                dormant,
             } => {
                 self.route_effect_started(&cell);
                 if let Some(timing) = self.route_timings.get_mut(&cell) {
@@ -3757,10 +3757,27 @@ impl Actor {
                         .get_or_insert(!takeover && matches!(guard, CasGuard::Absent));
                 }
                 let ownership = self.ownership.clone();
+                // Claiming a cell to run it is what a retirement record
+                // forbids. Read it before the owner record changes, so a call
+                // cannot move a retired cell. A handover runs nothing, and
+                // refusing one would leave the donor offering it until its
+                // shutdown deadline. The restore reads the record again, which
+                // also covers demand that joins a handover before it lands.
+                let host = self.host.clone().filter(|_| !dormant);
                 let timing_cell = cell.clone();
                 out.spawn_scoped(async move {
                     let started = crate::asyncrt::mono_ms();
-                    let result = ownership.cas_owner(&cell, guard, epoch).await;
+                    let admitted = match &host {
+                        Some(host) => host.admit_claim(&cell).await,
+                        None => Ok(()),
+                    };
+                    let result = match admitted {
+                        Ok(()) => ownership.cas_owner(&cell, guard, epoch).await,
+                        Err(error) => {
+                            eprintln!("cellar ownership claim refused for {cell}: {error:#}");
+                            Err(Failure::Definite)
+                        }
+                    };
                     CompletedEffect::timed(
                         Event::OwnerCasCompleted { op, result },
                         timing_cell,

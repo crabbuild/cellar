@@ -1470,6 +1470,60 @@ fn native_cleanup_handoff_rechecks_engine_even_when_a_start_is_waiting() {
     }
 }
 
+/// The executor refuses to claim a permanently retired cell, except to accept
+/// a handover, because that claim runs nothing here.
+#[test]
+fn only_a_handover_without_live_demand_claims_a_cell_to_leave_it_dormant() {
+    let cell = "Account:released";
+    let handover = Event::HandoffRequestAt {
+        request: 1,
+        cell: cell.into(),
+        now_ms: 0,
+        now_mono_ms: 0,
+    };
+    let demand = Event::Request {
+        request: 2,
+        cell: cell.into(),
+    };
+    for (events, expected) in [
+        (vec![handover.clone()], true),
+        (vec![demand.clone()], false),
+        (vec![handover, demand], false),
+    ] {
+        let mut state = State::new("successor", config());
+        let effects: Vec<_> = events
+            .iter()
+            .flat_map(|event| on_event(&mut state, event.clone()))
+            .collect();
+        let op = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::ReadOwner { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("a released cell must read ownership");
+        let effects = on_event(
+            &mut state,
+            Event::OwnerRead {
+                op,
+                now_ms: 0,
+                result: Ok(Some(OwnerRecord {
+                    lineage: None,
+                    node: None,
+                    epoch: 7,
+                    etag: "released".into(),
+                })),
+            },
+        );
+        let dormant = effects.iter().find_map(|effect| match effect {
+            Effect::CasOwner { dormant, .. } => Some(*dormant),
+            _ => None,
+        });
+        assert_eq!(dormant, Some(expected), "{events:?}");
+        state.validate().unwrap();
+    }
+}
+
 #[test]
 fn native_placement_uses_class_slots_and_reserves_each_advisory_sample() {
     let mut state = capacity_fixture_slots(8, 4);

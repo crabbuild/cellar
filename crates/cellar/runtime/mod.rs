@@ -1514,10 +1514,7 @@ impl RuntimeManager {
         epoch: u64,
         fresh: bool,
     ) -> anyhow::Result<(cellar_logic::isolate::HeapId, GenerationId)> {
-        anyhow::ensure!(
-            self.retirements.get(&cell).await?.is_none(),
-            "cell has been permanently retired"
-        );
+        self.retirements.admit(&cell).await?;
         let db_path = self.db_path(&cell, epoch);
         let class = cell
             .split_once(':')

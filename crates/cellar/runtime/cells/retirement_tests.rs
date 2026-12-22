@@ -196,3 +196,67 @@ async fn empty_audits_back_off_until_a_record_exists() -> Result<()> {
     assert_eq!(store.scans[1].lock().await.resume_at_ms, now + 1 + 30_000);
     Ok(())
 }
+
+fn parent(scope: &str) -> Record {
+    Record::new(Evidence::Parent {
+        scope: scope.into(),
+        incarnation: "a".repeat(32),
+    })
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_node_remembers_only_the_retirement_records_it_has_seen() -> Result<()> {
+    let objects = Arc::new(object_store::memory::InMemory::new());
+    let node = || {
+        Store::new(
+            Some((objects.clone(), "tenant/".into())),
+            std::path::Path::new("unused"),
+        )
+    };
+    let publisher = node();
+    // An absent record admits the cell, and is asked for again next time.
+    publisher.admit("Parent:alice").await?;
+    assert!(!publisher.seen("Parent:alice"));
+    publisher.begin(&parent("Parent:alice")).await?;
+    // Facets share their root's record. A longer name is another cell.
+    assert!(publisher.seen("Parent:alice"));
+    assert!(publisher.seen("Parent:alice/facets/one"));
+    assert!(!publisher.seen("Parent:alice2"));
+
+    // Another node learns of it by refusing a claim, or by resuming the
+    // erasure. An audit reads every record, and must not fill the memory.
+    let reader = node();
+    assert!(!reader.seen("Parent:alice"));
+    assert!(reader.admit("Parent:alice/facets/one").await.is_err());
+    assert!(reader.seen("Parent:alice"));
+    for audit in [false, true] {
+        let collector = node();
+        assert!(next(&collector, audit).await?.is_some());
+        assert_eq!(collector.seen("Parent:alice"), !audit);
+    }
+
+    // An unreadable record refuses admission, but proves nothing to remember.
+    objects
+        .put(&key("tenant/", "Parent:broken"), b"invalid".to_vec().into())
+        .await?;
+    assert!(reader.admit("Parent:broken").await.is_err());
+    assert!(!reader.seen("Parent:broken"));
+    Ok(())
+}
+
+#[test]
+fn a_node_forgets_its_oldest_retirement_records_first() {
+    let store = Store::new(None, std::path::Path::new("unused"));
+    let total = SEEN_CAPACITY + 100;
+    for index in 0..total {
+        let record = parent(&format!("Parent:{index}"));
+        // Seeing a record twice must not take another slot.
+        store.remember(&record);
+        store.remember(&record);
+    }
+    assert_eq!(store.seen.lock().unwrap().len(), SEEN_CAPACITY);
+    for index in 0..total {
+        assert_eq!(store.seen(&format!("Parent:{index}")), index >= 100);
+    }
+}

@@ -161,7 +161,7 @@ impl Cell for Workspace {
                 return Ok(response(receipt));
             }
             if request.url.ends_with("/unproven") {
-                // Routing checks the durable cell-retirement record. Cut the
+                // Claiming the cell read its durable retirement record. Cut the
                 // replica connection only after that admission, while still
                 // preventing the next local commit from racing publication.
                 self.0.write_admitted.notify_one();
@@ -478,7 +478,7 @@ async fn exercise(
     config.startup.recovery_retry_backoff = Duration::from_secs(10);
     // Retirement metadata is a separate admission authority on this same
     // backend. Keep its real reads healthy so the refusal comes from replica
-    // recovery, rather than an earlier routing check or retirement scan.
+    // recovery, rather than the earlier claim check or a retirement scan.
     let recovery_store = recovery_store::RecoveryStore::new(
         bucket.store.clone(),
         unreadable.store.clone(),

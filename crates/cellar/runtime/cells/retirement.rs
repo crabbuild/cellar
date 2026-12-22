@@ -162,12 +162,19 @@ impl Scan {
     }
 }
 
+/// How many retired cells a node remembers.
+const SEEN_CAPACITY: usize = 4_096;
+
 /// Fleet barriers share the caller's replica store. Local nodes retain a
 /// separate metadata database; removing a cell never removes these records.
 pub(crate) struct Store {
     store: tokio::sync::OnceCell<Arc<dyn ObjectStore>>,
     prefix: String,
     local: PathBuf,
+    /// Retired cells that this node erased or refused, oldest first. Records
+    /// are permanent, so an entry never goes stale. Forgetting one is safe: the
+    /// next claim of that cell reads its record again.
+    seen: std::sync::Mutex<indexmap::IndexSet<String>>,
     scans: [tokio::sync::Mutex<Scan>; 2],
     /// A local request published while a scan was busy, per scan: the next
     /// discovery resets its backoff, so a racing exhaustion cannot park the
@@ -188,6 +195,7 @@ impl Store {
             store,
             prefix,
             local: data.join("cell-retirement.sqlite"),
+            seen: Default::default(),
             scans: Default::default(),
             wake: Default::default(),
         }
@@ -212,7 +220,34 @@ impl Store {
     }
 
     pub(crate) async fn get(&self, scope: &str) -> Result<Option<Record>> {
-        read(self.backend().await?.as_ref(), &self.prefix, scope).await
+        let record = read(self.backend().await?.as_ref(), &self.prefix, scope).await?;
+        if let Some(record) = &record {
+            self.remember(record);
+        }
+        Ok(record)
+    }
+
+    /// Refuse a permanently retired cell, or one whose record is unreadable.
+    pub(crate) async fn admit(&self, scope: &str) -> Result<()> {
+        ensure!(
+            self.get(scope).await?.is_none(),
+            "cell has been permanently retired"
+        );
+        Ok(())
+    }
+
+    /// Whether this node already knows that the cell is retired. `false` is not
+    /// evidence that a cell may run: only [`Self::admit`] answers that.
+    pub(crate) fn seen(&self, scope: &str) -> bool {
+        let root = scope.split('/').next().unwrap_or(scope);
+        self.seen.lock().unwrap().contains(root)
+    }
+
+    fn remember(&self, record: &Record) {
+        let mut seen = self.seen.lock().unwrap();
+        if seen.insert(record.evidence.scope().to_owned()) && seen.len() > SEEN_CAPACITY {
+            seen.shift_remove_index(0);
+        }
     }
 
     /// Release paginated provider responses after the driver has joined or
@@ -283,7 +318,9 @@ impl Store {
                 wake.store(true, std::sync::atomic::Ordering::Release);
             }
         }
-        self.immutable(&key(&self.prefix, scope), record).await
+        self.immutable(&key(&self.prefix, scope), record).await?;
+        self.remember(record);
+        Ok(())
     }
 
     /// Consume at most `limit` metadata entries, retaining the provider stream
@@ -374,6 +411,9 @@ impl Store {
         if !candidate.audit {
             self.immutable(&key(&self.prefix, record.evidence.scope()), &record)
                 .await?;
+            // An audit walks every record of the fleet. Remembering those would
+            // push out the cells that this node is erasing.
+            self.remember(&record);
         }
         Ok(Some(record))
     }

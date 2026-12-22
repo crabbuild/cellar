@@ -25,6 +25,10 @@ flowchart TD
   your code looks the same on every node.
 - **Takeover waits for recovery.** Until the old owner's writes are recovered, calls
   wait, then fail. Cellar never starts a cell from state that may be incomplete.
+- **An erased cell stays erased.** A node reads the cell's
+  [erasure record](../crates/cellar-container/allocations.md#erase-a-cells-data) before
+  it claims the cell to run it, and again before it restores it. Routing a call to a
+  live owner reads no erasure record.
 
 ## Call a cell
 
