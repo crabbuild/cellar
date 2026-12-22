@@ -1145,6 +1145,9 @@ pub enum Effect {
         guard: CasGuard,
         epoch: Epoch,
         takeover: bool,
+        /// Whether the claim only accepts a handover. The cell then lands
+        /// `Dormant` and runs nothing, unless live demand joins it first.
+        dormant: bool,
     },
     /// Bring the bucket's wake entry for this cell into line with its alarm.
     ///

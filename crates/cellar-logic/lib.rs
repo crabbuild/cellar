@@ -2637,6 +2637,7 @@ impl State {
                     guard: claim.guard,
                     epoch: claim.epoch,
                     takeover: claim.takeover,
+                    dormant,
                 });
             }
             Activation::Restore(spec) => {

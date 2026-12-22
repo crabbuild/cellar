@@ -188,6 +188,31 @@ impl ObjectStore for RetirementStore {
     }
 }
 
+/// A fleet store that counts erasure-record reads and can refuse them.
+fn watched_bucket(directory: &Path, nodes: &[&str]) -> Result<(Bucket, Arc<Reads>)> {
+    let mut bucket = durable_bucket::open(directory, nodes)?;
+    let reads = Arc::new(Reads::default());
+    bucket.store = Arc::new(RetirementStore {
+        inner: bucket.store.clone(),
+        reads: reads.clone(),
+    });
+    Ok((bucket, reads))
+}
+
+/// The store's owner record for a cell: the node, its epoch and the exact object.
+async fn owner_record(bucket: &Bucket, scope: &str) -> Result<(Option<String>, u64, String)> {
+    let (body, etag) = bucket
+        .get(&format!("cells/{scope}/own.json"))
+        .await?
+        .context("missing owner record")?;
+    let record: serde_json::Value = serde_json::from_slice(&body)?;
+    Ok((
+        record["node"].as_str().map(Into::into),
+        record["epoch"].as_u64().context("missing owner epoch")?,
+        etag,
+    ))
+}
+
 struct ReleaseMarker(Arc<Reads>);
 
 impl Drop for ReleaseMarker {
@@ -263,6 +288,26 @@ fn erasing_app(signals: Arc<ErasureSignals>) -> Result<CompiledApplications> {
             })?,
         ))
     })
+}
+
+/// Call an erased cell through `node`, and return why the call was refused.
+async fn refused(
+    client: &reqwest::Client,
+    node: &Node,
+    signals: &ErasureSignals,
+) -> Result<String> {
+    let handlers = signals.handlers.load(Ordering::SeqCst);
+    let response = client
+        .get(format!("http://{}/read", node.info().public_address))
+        .send()
+        .await?;
+    ensure!(!response.status().is_success(), "served an erased cell");
+    let body = response.text().await?;
+    ensure!(
+        signals.handlers.load(Ordering::SeqCst) == handlers,
+        "an erased cell ran application code"
+    );
+    Ok(body)
 }
 
 async fn wait_erased(node: &Node, scope: &str) -> Result<()> {
@@ -453,7 +498,7 @@ async fn erasure_case(fail_publication: bool) -> Result<()> {
                 "erasure-replacement",
                 &directory.path().join("replacement"),
                 &core,
-                Some(bucket),
+                Some(bucket.clone()),
                 0,
             )
             .await?;
@@ -463,6 +508,7 @@ async fn erasure_case(fail_publication: bool) -> Result<()> {
             let restarted = async {
                 ready(&node).await?;
                 let handlers = signals.handlers.load(Ordering::SeqCst);
+                let before = owner_record(&bucket, &scope).await?;
                 let response = client
                     .get(format!("http://{}/read", node.info().public_address))
                     .send()
@@ -479,6 +525,11 @@ async fn erasure_case(fail_publication: bool) -> Result<()> {
                     ensure!(
                         response.text().await?.contains("source business admission"),
                         "replacement did not restore closed SQLite intent"
+                    );
+                } else {
+                    ensure!(
+                        owner_record(&bucket, &scope).await? == before,
+                        "replacement claimed an erased cell"
                     );
                 }
                 drop(release);
@@ -552,7 +603,7 @@ async fn warm_retirement_admission_reuses_residency_but_restart_rechecks_storage
                 "retirement-replacement",
                 &directory.path().join("replacement"),
                 &core,
-                Some(bucket),
+                Some(bucket.clone()),
                 0,
             )
             .await?;
@@ -560,6 +611,12 @@ async fn warm_retirement_admission_reuses_residency_but_restart_rechecks_storage
                 Node::start(config, services, graph(), applications("admission", None)?).await?;
             let cold = async {
                 ready(&node).await?;
+                let id = cellar_native::cell_id::for_name(
+                    "cells:v1:13:embedded-node:Account",
+                    "same-business-id",
+                );
+                let scope = format!("Account:{}", cellar_native::cell_id::encode_hex(&id));
+                let owner = owner_record(&bucket, &scope).await?;
                 let before = reads.count.load(Ordering::SeqCst);
                 let response = client
                     .get(format!("http://{}/read", node.info().public_address))
@@ -573,6 +630,10 @@ async fn warm_retirement_admission_reuses_residency_but_restart_rechecks_storage
                     reads.count.load(Ordering::SeqCst) > before,
                     "cold request reused old residency"
                 );
+                ensure!(
+                    owner_record(&bucket, &scope).await? == owner,
+                    "cold request claimed a cell it could not admit"
+                );
                 reads.refuse.store(false, Ordering::SeqCst);
                 ensure!(
                     call(&client, &node, reqwest::Method::GET, "/read").await? == "admission:1"
@@ -584,6 +645,261 @@ async fn warm_retirement_admission_reuses_residency_but_restart_rechecks_storage
             let stop = node.shutdown(ShutdownMode::Preserve).await;
             cold?;
             stop?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await;
+    observer.shutdown().await;
+    result?
+}
+
+/// The owner checked the record when it activated the cell. Checking again on
+/// every calling node would cost each call a store round trip, and fail calls
+/// that need nothing from the store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn calls_to_a_live_owner_on_another_node_need_no_retirement_record() -> Result<()> {
+    let observer = ExecutionDomain::new(tokio::runtime::Handle::current());
+    let result = observer
+        .run(async {
+            let directory = tempfile::tempdir()?;
+            let (bucket, reads) = watched_bucket(directory.path(), &["owner", "caller"])?;
+            let cores = [
+                Executor::new("retirement-owner-core")?,
+                Executor::new("retirement-caller-core")?,
+            ];
+            let client = client()?;
+            let owner = start(
+                "owner",
+                "owner",
+                &directory.path().join("owner"),
+                &cores[0],
+                Some(bucket.clone()),
+                None,
+                0,
+            )
+            .await?;
+            ready(&owner).await?;
+            ensure!(call(&client, &owner, reqwest::Method::POST, "/write").await? == "owner:1");
+            let caller = start(
+                "caller",
+                "caller",
+                &directory.path().join("caller"),
+                &cores[1],
+                Some(bucket),
+                None,
+                0,
+            )
+            .await?;
+            let called = async {
+                ready(&caller).await?;
+                let before = reads.count.load(Ordering::SeqCst);
+                reads.refuse.store(true, Ordering::SeqCst);
+                for count in 2..10 {
+                    ensure!(
+                        call(&client, &caller, reqwest::Method::POST, "/write").await?
+                            == format!("owner:{count}"),
+                        "another node ran the owner's cell"
+                    );
+                }
+                ensure!(
+                    reads.count.load(Ordering::SeqCst) == before,
+                    "a call to a live owner read its retirement record"
+                );
+                Ok::<_, anyhow::Error>(())
+            }
+            .await;
+            reads.refuse.store(false, Ordering::SeqCst);
+            let stopped = [
+                caller.shutdown(ShutdownMode::Preserve).await,
+                owner.shutdown(ShutdownMode::Preserve).await,
+            ];
+            called?;
+            for outcome in stopped {
+                outcome?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await;
+    observer.shutdown().await;
+    result?
+}
+
+struct ErasureFleet {
+    bucket: Bucket,
+    reads: Arc<Reads>,
+    signals: Arc<ErasureSignals>,
+    client: reqwest::Client,
+    scope: String,
+    owner: Node,
+    peer: Node,
+    _cores: [Executor; 2],
+}
+
+/// Two nodes, the first of which owns one seeded cell that can be erased.
+async fn erasure_fleet(directory: &Path) -> Result<ErasureFleet> {
+    let names = ["erasure-owner", "erasure-peer"];
+    let (bucket, reads) = watched_bucket(directory, &names)?;
+    let signals = Arc::new(ErasureSignals::default());
+    let cores = [Executor::new(names[0])?, Executor::new(names[1])?];
+    let client = client()?;
+    let mut nodes = Vec::new();
+    for (name, core) in names.into_iter().zip(&cores) {
+        let (mut config, services) =
+            inputs(name, &directory.join(name), core, Some(bucket.clone()), 0).await?;
+        // A reply's text tells which check refused the call.
+        config.expose_errors = true;
+        let node = Node::start(config, services, graph(), erasing_app(signals.clone())?).await?;
+        ready(&node).await?;
+        if nodes.is_empty() {
+            ensure!(call(&client, &node, reqwest::Method::GET, "/seed").await? == "1");
+        }
+        nodes.push(node);
+    }
+    let scope = signals
+        .scope
+        .lock()
+        .unwrap()
+        .clone()
+        .context("fixture scope missing")?;
+    let peer = nodes.pop().context("missing peer node")?;
+    let owner = nodes.pop().context("missing owner node")?;
+    ensure!(call(&client, &peer, reqwest::Method::GET, "/read").await? == "1");
+    ensure!(owner_record(&bucket, &scope).await?.0.as_deref() == Some(names[0]));
+    Ok(ErasureFleet {
+        bucket,
+        reads,
+        signals,
+        client,
+        scope,
+        owner,
+        peer,
+        _cores: cores,
+    })
+}
+
+impl ErasureFleet {
+    /// Ask the owner to erase the cell, then wait for the erasure receipt. Read
+    /// it from the store: a node that is asked would remember the record.
+    async fn erase(&self) -> Result<()> {
+        // Closure can overtake this reply, so only the receipt is evidence.
+        let _ = self
+            .client
+            .get(format!("http://{}/erase", self.owner.info().public_address))
+            .send()
+            .await?;
+        let receipt = format!("cell-retirement/erased/{}.json", self.scope);
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while self.bucket.get(&receipt).await?.is_none() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?
+    }
+}
+
+/// A call that reaches the core is demand, and demand holds off the eviction
+/// that erasure waits for. The node that erases a cell must refuse its calls
+/// before that, however many arrive and whichever node they come from.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn steady_calls_from_every_node_cannot_hold_off_an_erasure() -> Result<()> {
+    let observer = ExecutionDomain::new(tokio::runtime::Handle::current());
+    let result = observer
+        .run(async {
+            let directory = tempfile::tempdir()?;
+            let fleet = erasure_fleet(directory.path()).await?;
+            let before = owner_record(&fleet.bucket, &fleet.scope).await?;
+            let mut calls = tokio::task::JoinSet::new();
+            for node in [&fleet.owner, &fleet.peer] {
+                let url = format!("http://{}/read", node.info().public_address);
+                for _ in 0..4 {
+                    let (client, url) = (fleet.client.clone(), url.clone());
+                    calls.spawn(async move {
+                        loop {
+                            let _ = client.get(&url).send().await;
+                            tokio::time::sleep(Duration::from_millis(2)).await;
+                        }
+                    });
+                }
+            }
+            let erased = async {
+                fleet.erase().await?;
+                // The owner must remember its own erasure and refuse at once,
+                // for its peer's calls as well: with the record unreadable, a
+                // call that reached the core would fail to claim instead.
+                fleet.reads.refuse.store(true, Ordering::SeqCst);
+                for node in [&fleet.owner, &fleet.peer] {
+                    let refusal = refused(&fleet.client, node, &fleet.signals).await?;
+                    ensure!(
+                        refusal.contains("RuntimeFailed"),
+                        "a call to an erased cell reached the core: {refusal}"
+                    );
+                }
+                ensure!(
+                    owner_record(&fleet.bucket, &fleet.scope).await? == before,
+                    "a refused call claimed an erased cell"
+                );
+                Ok::<_, anyhow::Error>(())
+            }
+            .await;
+            calls.shutdown().await;
+            fleet.reads.refuse.store(false, Ordering::SeqCst);
+            let stopped = [
+                fleet.peer.shutdown(ShutdownMode::Preserve).await,
+                fleet.owner.shutdown(ShutdownMode::Preserve).await,
+            ];
+            erased?;
+            for outcome in stopped {
+                outcome?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await;
+    observer.shutdown().await;
+    result?
+}
+
+/// A handover runs nothing, so a leaving node can give away an erased cell. If
+/// its successor refused, the leaving node would offer it until its deadline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leaving_node_hands_over_an_erased_cell_that_still_never_runs() -> Result<()> {
+    let observer = ExecutionDomain::new(tokio::runtime::Handle::current());
+    let result = observer
+        .run(async {
+            let directory = tempfile::tempdir()?;
+            let fleet = erasure_fleet(directory.path()).await?;
+            fleet.erase().await?;
+            let (_, epoch, _) = owner_record(&fleet.bucket, &fleet.scope).await?;
+            let ErasureFleet {
+                bucket,
+                signals,
+                client,
+                scope,
+                owner,
+                peer,
+                _cores,
+                ..
+            } = fleet;
+            let handed_over = stopped(owner)
+                .await
+                .context("drain the erased cell's owner");
+            let after = owner_record(&bucket, &scope).await?;
+            let called = async {
+                ensure!(
+                    after.0.as_deref() == Some("erasure-peer") && after.1 > epoch,
+                    "the successor did not take the erased cell: {after:?}"
+                );
+                refused(&client, &peer, &signals).await?;
+                ensure!(
+                    owner_record(&bucket, &scope).await? == after,
+                    "a refused call claimed an erased cell"
+                );
+                Ok::<_, anyhow::Error>(())
+            }
+            .await;
+            let peer_stopped = peer.shutdown(ShutdownMode::Preserve).await;
+            handed_over?;
+            called?;
+            peer_stopped?;
             Ok::<_, anyhow::Error>(())
         })
         .await;
