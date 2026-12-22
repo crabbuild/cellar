@@ -56,9 +56,14 @@ fn stateless_sequences_need_no_order_and_share_one_client() -> anyhow::Result<()
         ));
         let witness =
             Observation::decode(&ingress::observe(&connection, 2, &sequence.to_be_bytes())?)?;
-        assert!(witness.consumed_other([99; 32]));
-        assert!(!witness.consumed_other(command.request_digest));
+        assert!(witness.consumed_other(sequence, [99; 32]));
+        assert!(!witness.consumed_other(sequence, command.request_digest));
     }
+    // The next unused sequence follows the highest one, not the latest commit.
+    let next = |connection: &Connection| -> anyhow::Result<u64> {
+        Ok(Observation::decode(&ingress::observe(connection, 2, &[0; 8])?)?.next)
+    };
+    assert_eq!(next(&connection)?, 70_001);
     // A gap between retained receipts is an ordinary unused sequence.
     assert!(preflight(&connection, &stateless(500, 1000), &limits)?.is_none());
     assert_eq!(client_count(&connection)?, 1);
@@ -73,8 +78,9 @@ fn stateless_sequences_need_no_order_and_share_one_client() -> anyhow::Result<()
         ));
         let pruned =
             Observation::decode(&ingress::observe(&connection, 2, &sequence.to_be_bytes())?)?;
-        assert!(!pruned.consumed_other([99; 32]));
+        assert!(!pruned.consumed_other(sequence, [99; 32]));
     }
+    assert_eq!(next(&connection)?, 70_001);
     assert!(preflight(&connection, &stateless(901, 1000), &limits)?.is_some());
     assert!(preflight(&connection, &stateless(902, 1000), &limits)?.is_none());
 
@@ -82,7 +88,7 @@ fn stateless_sequences_need_no_order_and_share_one_client() -> anyhow::Result<()
     let parked = stateless(950, 1000);
     record_rpc_step(&connection, &parked, &limits, 1, 900)?;
     let witness = Observation::decode(&ingress::observe(&connection, 2, &950u64.to_be_bytes())?)?;
-    assert!(witness.consumed_other([99; 32]));
+    assert!(witness.consumed_other(950, [99; 32]));
     let settlement = InvocationSettlement {
         client: ingress::client().bytes(),
         sequence: 950,
@@ -104,10 +110,8 @@ fn stateless_missing_schema_is_only_valid_before_the_first_mutation() -> anyhow:
     let connection = Connection::open_in_memory()?;
     let limits = ExecutionLimits::default();
     let sequence = 900u64.to_be_bytes();
-    assert!(
-        !Observation::decode(&ingress::observe(&connection, 1, &sequence)?)?
-            .consumed_other([99; 32])
-    );
+    let unused = Observation::decode(&ingress::observe(&connection, 1, &sequence)?)?;
+    assert!(unused.next == 1 && !unused.consumed_other(900, [99; 32]));
     assert!(lookup_cell_identity(&connection, &stateless(900, 1000), &limits, 1)?.is_none());
     assert!(matches!(
         lookup_cell_identity(&connection, &request(2, 1000), &limits, 1),

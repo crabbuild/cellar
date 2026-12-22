@@ -1025,7 +1025,7 @@ impl RaftCells {
                                     )))
                                 }
                             };
-                            if !observed.consumed_other(fingerprint) {
+                            if !observed.consumed_other(id.sequence(), fingerprint) {
                                 return Err(dispatch_failure(error, attempt, dispatch_budget_ms));
                             }
                             // Another command holds this sequence, so no

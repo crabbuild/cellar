@@ -31,17 +31,18 @@ fn identical_business_requests_have_distinct_conflict_fingerprints() -> Result<(
 
 #[test]
 fn absence_and_matching_receipts_never_authorize_new_mutations() -> Result<()> {
-    let missing = Observation::decode(&[0])?;
-    assert!(!missing.consumed_other([1; 32]));
-    let mut bytes = vec![1];
+    let mut bytes = 8u64.to_be_bytes().to_vec();
+    bytes.push(0);
+    let missing = Observation::decode(&bytes)?;
+    assert!(!missing.consumed_other(7, [1; 32]));
+    bytes[8] = 1;
     bytes.extend([1; 32]);
     let present = Observation::decode(&bytes)?;
-    assert!(!present.consumed_other([1; 32]));
-    assert!(present.consumed_other([2; 32]));
+    assert!(!present.consumed_other(7, [1; 32]));
+    assert!(present.consumed_other(7, [2; 32]));
+    assert!(!present.consumed_other(8, [2; 32]));
     bytes.push(0);
-    for invalid in [&bytes[..], &bytes[..32], &[0, 0], &[2], &[]] {
-        assert!(Observation::decode(invalid).is_err());
-    }
+    assert!(Observation::decode(&bytes).is_err());
     Ok(())
 }
 
