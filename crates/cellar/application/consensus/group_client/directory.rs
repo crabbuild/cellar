@@ -2,23 +2,83 @@
 
 //! Demand-driven metadata refresh retains node budgets and original deadlines.
 use super::*;
-use crate::raft::{completion::RuntimeError, group_host::RouterRefreshRequest};
+use crate::raft::{
+    budget::{Budget, Permit},
+    completion::RuntimeError,
+    fleet_catalog::{FleetTrustReader, FleetTrustSnapshot},
+    group_host::RouterRefreshRequest,
+    inspection::InspectionError,
+};
+use cellar_logic::consensus::CommandFailure;
 use tokio::sync::mpsc;
 
-impl RaftCells {
-    /// Catch up installed inspection trust within the original request deadline.
-    /// This grants no group or application authority.
-    pub(crate) async fn refresh_inspection_trust(
-        &self,
-        previous: crate::raft::fleet_catalog::FleetTrustSnapshot,
-        minimum_revision: u64,
-        deadline: u64,
-    ) -> Result<(), cellar_logic::consensus::CommandFailure> {
-        use crate::raft::fleet_catalog::{FleetCatalogError, FleetTrustReader};
-        use cellar_logic::consensus::CommandFailure;
+/// Inspections that may use or await the demand reader. Each keeps its response
+/// reservation and, when it came from a peer, one of the node's inspection
+/// slots meanwhile. A short line leaves the other slots to fleet actions.
+const INSPECTION_LINE: usize = 4;
 
+/// The private catalog reader for inspections that this node starts or answers.
+pub(super) struct InspectionReader {
+    reader: FleetTrustReader,
+    line: Arc<Budget>,
+    turn: Arc<Budget>,
+}
+
+impl InspectionReader {
+    pub(super) fn new(reader: FleetTrustReader) -> Self {
+        Self {
+            reader,
+            line: Budget::new(INSPECTION_LINE, INSPECTION_LINE),
+            turn: Budget::new(1, 1),
+        }
+    }
+}
+
+/// The demand reader, held by one inspection until this is dropped.
+pub(super) struct InspectionTurn<'a> {
+    pub(super) reader: &'a FleetTrustReader,
+    _turn: Permit,
+    _line: Permit,
+}
+
+impl RaftCells {
+    /// Wait for the demand reader within the caller's own deadline. Routers and
+    /// operators inspect the same voter while its group changes, so overlapping
+    /// inspections take turns instead of refusing each other. The caller
+    /// reserves the read's memory once it has the turn, never while it waits. A
+    /// full line and expiry are still a definite `Overloaded` before any read.
+    pub(super) async fn inspection_turn(
+        &self,
+        deadline: u64,
+    ) -> Result<InspectionTurn<'_>, CommandFailure> {
+        let demand = self
+            .handle
+            .core
+            .fleet_inspection
+            .as_ref()
+            .ok_or(CommandFailure::UnsupportedCapability)?;
+        let line = demand.line.acquire(1).ok_or(CommandFailure::Overloaded)?;
+        let mut timer = std::pin::pin!(self
+            .handle
+            .domain
+            .sleep_until(deadline)
+            .map_err(|_| CommandFailure::Unavailable)?);
+        let mut turn = std::pin::pin!(demand.turn.acquire_fifo(1));
+        let turn = crate::asyncrt::select! {
+            turn = turn.as_mut() => turn.ok_or(CommandFailure::Overloaded)?,
+            _ = timer.as_mut() => return Err(CommandFailure::Overloaded),
+        };
+        // This service may have closed, or the deadline passed, while waiting.
         self.metadata_live(deadline)?;
-        let remaining = deadline
+        Ok(InspectionTurn {
+            reader: &demand.reader,
+            _turn: turn,
+            _line: line,
+        })
+    }
+
+    pub(super) fn inspection_remaining(&self, deadline: u64) -> Result<Duration, CommandFailure> {
+        deadline
             .checked_sub(
                 self.handle
                     .domain
@@ -27,21 +87,61 @@ impl RaftCells {
             )
             .filter(|ms| *ms > 0)
             .map(Duration::from_millis)
-            .ok_or(CommandFailure::VersionUnavailable)?;
+            .ok_or(CommandFailure::VersionUnavailable)
+    }
+
+    /// The installed trust cut, only while it is behind the requested floor.
+    pub(super) fn lagging_inspection_trust(
+        &self,
+        minimum_revision: u64,
+    ) -> Result<Option<FleetTrustSnapshot>, CommandFailure> {
+        self.handle
+            .core
+            .transport
+            .lagging_inspection_trust(minimum_revision)
+            .map_err(|error| match error {
+                InspectionError::Overloaded => CommandFailure::Overloaded,
+                _ => CommandFailure::Unavailable,
+            })
+    }
+
+    /// Catch up installed inspection trust within the original request deadline.
+    /// This grants no group or application authority.
+    pub(crate) async fn refresh_inspection_trust(
+        &self,
+        previous: FleetTrustSnapshot,
+        minimum_revision: u64,
+        deadline: u64,
+    ) -> Result<(), CommandFailure> {
+        self.metadata_live(deadline)?;
+        let turn = self.inspection_turn(deadline).await?;
+        // The inspection ahead in line may have installed the requested cut.
+        if self.lagging_inspection_trust(minimum_revision)?.is_none() {
+            return Ok(());
+        }
+        self.refresh_trust_in_turn(&turn, previous, minimum_revision, deadline)
+            .await
+    }
+
+    /// The same catch-up for an inspection that already has the reader's turn.
+    pub(super) async fn refresh_trust_in_turn(
+        &self,
+        turn: &InspectionTurn<'_>,
+        previous: FleetTrustSnapshot,
+        minimum_revision: u64,
+        deadline: u64,
+    ) -> Result<(), CommandFailure> {
+        use crate::raft::fleet_catalog::FleetCatalogError;
+
+        let remaining = self.inspection_remaining(deadline)?;
         let (_, _memory) =
             self.metadata_admission(remaining, FleetTrustReader::RESERVATION_BYTES)?;
-        let reader = self
-            .handle
-            .core
-            .fleet_inspection
-            .as_ref()
-            .ok_or(CommandFailure::UnsupportedCapability)?;
         let trust = self
             .handle
             .domain
             .run(crate::asyncrt::timeout_at(
                 deadline,
-                reader.refresh(Some(&previous), remaining),
+                turn.reader.refresh(Some(&previous), remaining),
             ))
             .await
             .map_err(|_| CommandFailure::Unavailable)?

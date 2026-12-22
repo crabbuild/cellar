@@ -174,7 +174,7 @@ struct Core {
     close_limits: crate::raft::operations::RaftCloseReportLimits,
     services: Arc<services::Services>,
     managed: Option<crate::raft::fleet_catalog::FleetHostAuthorization>,
-    fleet_inspection: Option<crate::raft::fleet_catalog::FleetTrustReader>,
+    fleet_inspection: Option<directory::InspectionReader>,
     transport: crate::raft::transport::RaftTransport,
     archive_io: Option<crate::raft::cell_groups::CellGroupArchivePool>,
     node_profile: Option<crate::raft::inspection::RaftNodeProfile>,
@@ -297,10 +297,9 @@ impl RaftCells {
                 .managed
                 .as_ref()
                 .map(|managed| managed.authorization.clone()),
-            fleet_inspection: options
-                .managed
-                .as_ref()
-                .map(|managed| managed.authorization.trust_reader()),
+            fleet_inspection: options.managed.as_ref().map(|managed| {
+                directory::InspectionReader::new(managed.authorization.trust_reader())
+            }),
             transport,
             archive_io,
             node_profile: options.node_profile.clone(),
