@@ -4,6 +4,7 @@
 //! that publication or fences its pending ticket before allocating again.
 use super::reuse::{Admission, Eligibility};
 use super::*;
+use crate::raft::catalog::CheckedBirth;
 use crate::raft::cell_groups::archive::CellGroupArchiveAllocationPlan;
 use crate::raft::cell_groups::archive::ObjectReuse;
 use crate::raft::performance::Operation;
@@ -23,12 +24,13 @@ pub(super) struct Context {
 pub(super) struct Authority {
     directory: RangeDirectory,
     birth: CellGroupBirth,
+    checked: CheckedBirth,
 }
 
 impl Authority {
     pub(super) async fn require_current(&self) -> Result<()> {
         self.directory
-            .require_current_group_birth(&self.birth)
+            .recheck_current_group_birth(&self.birth, &self.checked)
             .await
             .map_err(|error| Error::Binding(error.into()))
     }
@@ -93,6 +95,7 @@ pub(super) async fn open(
         authority: Arc::new(Authority {
             directory: registration.directory.clone(),
             birth: registration.birth.clone(),
+            checked: CheckedBirth::default(),
         }),
     })
 }
@@ -400,11 +403,7 @@ pub(super) async fn drive(
     let performance = runtime.log().performance();
     let (mut record, mut retirement) = performance
         .measure(Operation::ArchiveJobPredecessor, async {
-            registration
-                .directory
-                .require_current_group_birth(&registration.birth)
-                .await
-                .map_err(CellGroupArchiveBindingError::from)?;
+            context.authority.require_current().await?;
             let mut record = load(context, execution).await?;
             let retirement = retire(context, execution, &mut record).await?;
             Ok::<_, Error>((record, retirement))

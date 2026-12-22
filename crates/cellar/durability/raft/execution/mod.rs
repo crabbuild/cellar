@@ -76,6 +76,10 @@ pub struct ExecutionLimits {
     /// Bounded maintenance in the same replicated transaction as a new command.
     /// Latest receipts and all client sequence floors remain protected.
     pub receipt_maintenance: Option<super::receipt_maintenance::ReceiptMaintenanceLimits>,
+    /// Rows read from each scheduling table while summarizing one mutation.
+    /// Every replica copies the proposer's summary, so this never exceeds the
+    /// bound its appliers accept.
+    pub max_effect_rows: u32,
 }
 
 impl Default for ExecutionLimits {
@@ -92,6 +96,7 @@ impl Default for ExecutionLimits {
             receipt_maintenance: Some(
                 super::receipt_maintenance::ReceiptMaintenanceLimits::default(),
             ),
+            max_effect_rows: 1_000_000,
         }
     }
 }
@@ -134,6 +139,7 @@ impl ExecutionLimits {
             || !(1..=90 * 24 * 60 * 60 * 1000).contains(&self.max_retry_window_ms)
             || self.receipt_reserve_bytes > self.max_image_bytes / 4
             || !self.receipt_reserve_bytes.is_multiple_of(512)
+            || !(1..=1_000_000).contains(&self.max_effect_rows)
         {
             return Err(ExecutionError::Invalid("execution limits"));
         }

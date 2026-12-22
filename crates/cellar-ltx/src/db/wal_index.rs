@@ -125,10 +125,17 @@ impl WalIndexCut {
         header.len() == 32 && self.0[32..40] == header[16..24] && self.0[13] == header[3] & 1
     }
 
+    /// Whether the last committed frame ends with this running checksum.
+    pub fn matches_checksum(&self, checksum: (u32, u32)) -> bool {
+        checksum == (self.word(24), self.word(28))
+    }
+
     pub fn matches_last_frame(&self, header: &[u8]) -> bool {
         header.len() == 24
-            && u32::from_be_bytes([header[16], header[17], header[18], header[19]]) == self.word(24)
-            && u32::from_be_bytes([header[20], header[21], header[22], header[23]]) == self.word(28)
+            && self.matches_checksum((
+                u32::from_be_bytes([header[16], header[17], header[18], header[19]]),
+                u32::from_be_bytes([header[20], header[21], header[22], header[23]]),
+            ))
     }
 }
 

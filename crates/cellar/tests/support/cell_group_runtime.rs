@@ -1241,7 +1241,8 @@ pub(super) use sql::checkpoint_completion_pressure;
 pub(super) use sql::concurrent_checkpoints;
 pub(super) use sql::repair_budget_under_load;
 pub(super) use sql::{
-    automatic_checkpoints, checkpoint_during_apply, controller_checkpoint_shutdown,
+    automatic_checkpoints, checkpoint_during_apply, checkpoints_relieve_a_filling_log,
+    controller_checkpoint_shutdown,
 };
 
 pub(super) use sql::{

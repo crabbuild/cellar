@@ -594,7 +594,7 @@ pub(super) async fn queued_submissions(rooted: bool, read_between: bool) -> Resu
 }
 
 pub(super) async fn bounded_queued_submissions(rooted: bool) -> Result<()> {
-    submission::queued(rooted, false, 4).await
+    submission::queued(rooted, false, 3).await
 }
 
 #[path = "cell_group_sql_reads.rs"]
@@ -821,7 +821,8 @@ pub(crate) use provision::{
 #[path = "cell_group_controller_checkpoints.rs"]
 mod controller_checkpoints;
 pub(crate) use controller_checkpoints::{
-    automatic_checkpoints, checkpoint_during_apply, controller_checkpoint_shutdown,
+    automatic_checkpoints, checkpoint_during_apply, checkpoints_relieve_a_filling_log,
+    controller_checkpoint_shutdown,
 };
 
 #[path = "cell_group_completion_pressure.rs"]

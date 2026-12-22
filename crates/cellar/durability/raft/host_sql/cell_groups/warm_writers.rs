@@ -211,17 +211,56 @@ impl WarmWriterCache {
         displaced
     }
 
+    /// Lend this cell's parked connection to one read-only query of the image
+    /// it captured last. [`Self::restore`] ends the loan.
+    pub(super) fn lend(
+        &mut self,
+        cell: &CellHistory,
+        group: GroupHistory,
+        image: cellar_logic::cell_group::CellImage,
+    ) -> Option<crate::storage::ImmutableQuery> {
+        self.entries
+            .get_mut(cell)
+            .filter(|parked| parked.group == group)?
+            .writer
+            .lend_query(image)
+    }
+
+    /// End a loan and count the read as use. A writer whose query kept its
+    /// connection, or left it in use, is returned for the caller to close.
+    pub(super) fn restore(
+        &mut self,
+        cell: &CellHistory,
+        query: Option<crate::storage::ImmutableQuery>,
+        now: u64,
+    ) -> Option<ParkedWriter> {
+        let mut parked = self.take(cell)?;
+        let restored = query.is_some_and(|query| parked.writer.restore_query(query).is_ok());
+        if !restored {
+            return Some(parked);
+        }
+        self.next_seq = self.next_seq.wrapping_add(1);
+        parked.seq = self.next_seq;
+        parked.last_used_ms = now;
+        self.lru.insert((parked.seq, cell.clone()), ());
+        self.entries.insert(cell.clone(), parked);
+        None
+    }
+
     pub(super) fn drain_expired(&mut self, now: u64, idle_ttl_ms: u64) -> Vec<ParkedWriter> {
         let mut expired = Vec::new();
-        let keys: Vec<CellHistory> = self
-            .entries
-            .iter()
-            .filter(|(_, entry)| now.saturating_sub(entry.last_used_ms) >= idle_ttl_ms)
-            .map(|(cell, _)| cell.clone())
-            .collect();
-        for cell in keys {
-            if let Some(entry) = self.take(&cell) {
-                expired.push(entry);
+        // Entries are ordered by last use, so the first live one ends the scan.
+        while let Some((_, cell)) = self.lru.keys().next().cloned() {
+            let idle = self
+                .entries
+                .get(&cell)
+                .is_none_or(|entry| now.saturating_sub(entry.last_used_ms) >= idle_ttl_ms);
+            if !idle {
+                break;
+            }
+            match self.take(&cell) {
+                Some(entry) => expired.push(entry),
+                None => break,
             }
         }
         expired

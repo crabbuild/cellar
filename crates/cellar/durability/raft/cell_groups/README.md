@@ -35,9 +35,9 @@ voters mean equal data in every cell.
 
 ```mermaid
 flowchart LR
-    entry["Entry"] --> prepare["Prepare files"]
-    prepare --> publish["Publish in memory"]
-    publish --> sync["Sync files"]
+    entry["Entry"] --> publish["Publish in memory"]
+    publish --> files["Write files"]
+    files --> sync["Sync files"]
     sync --> marker["Store the root"]
     marker --> collect["Collect"]
 ```
@@ -46,9 +46,18 @@ The leader may answer once the root is published in memory, because a majority a
 holds the entry in its log. After a crash, a voter opens the last root that the log
 engine stored, and replays the entries behind it.
 
+With `Extents` images, ordinary writes are read from their log entries at first. One
+later write stores the files of every entry since the last root, after five seconds or
+sooner when much is waiting. `RaftRuntimeOptions::root_seal_interval_ms` changes the
+time, and zero turns this off.
+
+Other entries write their files before they are published: enrollments, control entries,
+a cell's first image, and every entry of a `Materialized` namespace.
+
 | Step | Code |
 | --- | --- |
-| Prepare images and pages | [apply](apply/mod.rs), [page_store](page_store/mod.rs) |
+| Publish without files | [deferred.rs](apply/deferred.rs), [pending.rs](pending.rs) |
+| Write images and pages | [apply](apply/mod.rs), [page_store](page_store/mod.rs) |
 | Build the tree | [manifest.rs](manifest.rs), [root.rs](root.rs) |
 | Order, commit and publish | [owner.rs](owner.rs), [runtime](runtime/mod.rs) |
 | Keep files that are in use | [pins.rs](pins.rs), [retention.rs](retention.rs), [reclaim.rs](reclaim.rs) |

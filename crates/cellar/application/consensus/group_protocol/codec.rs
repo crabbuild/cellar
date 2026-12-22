@@ -36,6 +36,7 @@ impl<'a> CellGroupEntry<'a> {
                 header.u64(update.sequence.get())?;
                 header.image(update.base)?;
                 header.image(update.result)?;
+                header.effects(update.effects)?;
                 header.files(&update.files)?;
             }
             GroupCommand::Enroll { cell, image, files } => {
@@ -162,6 +163,23 @@ impl<'a> CellGroupEntry<'a> {
         Ok(encoded)
     }
 
+    /// Whether an entry claims to be a cell mutation. This reads its kind only:
+    /// `decode` still has to check the frame, route and content.
+    pub(crate) fn is_mutation(bytes: &[u8]) -> bool {
+        let kind = || {
+            let mut input = Input(bytes);
+            if input.take(8)? != MAGIC || input.u32()? != MARKER {
+                return Err(ProtocolError::Protocol);
+            }
+            input.take(PREFIX - 12 + DIGEST)?;
+            input.group()?;
+            input.u64()?;
+            input.take(2 * DIGEST + 16)?;
+            input.tag()
+        };
+        matches!(kind(), Ok(1))
+    }
+
     /// No payload bytes are copied. Bounds, domain and the expected group route
     /// are checked before decoding variable-length cell/file metadata. The
     /// caller still checks the coherent cell base and all physical LTX content.
@@ -216,12 +234,14 @@ impl<'a> CellGroupEntry<'a> {
                 let sequence = input.counter(MutationSequence::new)?;
                 let base = input.image()?;
                 let result = input.image()?;
+                let effects = input.effects()?;
                 let files = input.files(&mut payload, limits.envelope)?;
                 GroupCommand::Mutation(GroupMutation {
                     cell,
                     sequence,
                     base,
                     result,
+                    effects,
                     files,
                 })
             }
@@ -403,6 +423,20 @@ impl Output {
         }
     }
 
+    fn due(&mut self, value: Option<u64>) -> Result<(), ProtocolError> {
+        self.tag(u8::from(value.is_some()))?;
+        self.u64(value.unwrap_or(0))
+    }
+
+    fn effects(&mut self, value: EffectSummary) -> Result<(), ProtocolError> {
+        self.due(value.next_alarm_unix_millis)?;
+        self.due(value.next_outbox_unix_millis)?;
+        self.due(value.next_call_unix_millis)?;
+        self.u64(value.pending_outbox)?;
+        self.u64(value.pending_inbox)?;
+        self.u64(value.pending_calls)
+    }
+
     fn files(&mut self, files: &[GroupLtx<'_>]) -> Result<(), ProtocolError> {
         self.u32(files.len() as u32)?;
         for file in files {
@@ -550,6 +584,25 @@ impl<'a> Input<'a> {
         };
         LtxImage::try_from(CellImage::from(image))?;
         Ok(image)
+    }
+
+    fn due(&mut self) -> Result<Option<u64>, ProtocolError> {
+        match (self.tag()?, self.u64()?) {
+            (0, 0) => Ok(None),
+            (1, due) => Ok(Some(due)),
+            _ => Err(ProtocolError::Protocol),
+        }
+    }
+
+    fn effects(&mut self) -> Result<EffectSummary, ProtocolError> {
+        Ok(EffectSummary {
+            next_alarm_unix_millis: self.due()?,
+            next_outbox_unix_millis: self.due()?,
+            next_call_unix_millis: self.due()?,
+            pending_outbox: self.u64()?,
+            pending_inbox: self.u64()?,
+            pending_calls: self.u64()?,
+        })
     }
 
     fn files(

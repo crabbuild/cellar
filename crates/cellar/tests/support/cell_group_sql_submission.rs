@@ -72,7 +72,7 @@ pub(super) async fn queued(rooted: bool, read_between: bool, max_events: usize) 
             history(&route, "queued-a")?,
             history(&route, "queued-b")?,
         ];
-        if max_events == 4 {
+        if max_events == 3 {
             cells.push(history(&route, "queued-c")?);
         }
         let count = cells.len();
@@ -288,14 +288,18 @@ pub(super) async fn queued(rooted: bool, read_between: bool, max_events: usize) 
         Err(panic) => std::panic::resume_unwind(panic),
     };
     closed?;
-    if !read_between && max_events != 4 {
+    if !read_between && max_events != 3 {
         assert_eq!(manifest_batches, 2,
             "three committed cells must share one two-entry manifest preparation without changing per-entry publication");
     }
     // All correctness checks and joined shutdown precede the performance oracle.
+    // Submissions of one Ready reach a peer as one append, but may each need
+    // their own. Three events leave no room for a second one per peer.
     assert_eq!(
         batches,
-        if read_between || max_events == 4 {
+        if max_events == 3 {
+            4
+        } else if read_between {
             3
         } else {
             2

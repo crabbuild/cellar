@@ -370,20 +370,31 @@ impl CellReceiptInvocation {
     }
 
     pub async fn begin(&mut self) -> Result<(), CellDispatchError> {
-        self.dispatched = true;
-        let attempt = if self.remote_route.is_some() {
-            self.session.begin_current().await
-        } else {
-            self.session.begin().await
-        }
-        .map_err(CellDispatchError::routing)?;
-        if self
-            .remote_route
-            .as_ref()
-            .is_some_and(|r| !r.matches(attempt.route()))
-        {
+        if self.remote_route.is_some() {
             return Err(CellDispatchError::Invalid("receipt destination route"));
         }
+        self.dispatched = true;
+        let attempt = self
+            .session
+            .begin()
+            .await
+            .map_err(CellDispatchError::routing)?;
+        self.attempt = Some(attempt);
+        self.dispatched = false;
+        Ok(())
+    }
+
+    /// Begin on the replica that serves this lookup. A forwarded one already
+    /// names its destination; only an originating one consults the directory.
+    pub(in crate::raft::cell_groups) async fn begin_at(
+        &mut self,
+        runtime: &CellGroupRuntime,
+    ) -> Result<(), CellDispatchError> {
+        let Some(expected) = &self.remote_route else {
+            return self.begin().await;
+        };
+        self.dispatched = true;
+        let attempt = expected.begin(runtime, &mut self.session)?;
         self.attempt = Some(attempt);
         self.dispatched = false;
         Ok(())

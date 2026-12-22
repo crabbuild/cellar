@@ -26,38 +26,28 @@ impl RaftCells {
                 &admitted.method,
                 &self.handle.core.log,
             )?;
-            let bytes = route
-                .max_input_bytes
-                .checked_mul(2)
-                .and_then(|bytes| {
-                    route
-                        .max_result_bytes
-                        .checked_mul(4)
-                        .and_then(|result| bytes.checked_add(result))
-                })
-                .and_then(|bytes| bytes.checked_add(8192))
-                .ok_or(CommandFailure::Overloaded)?;
             let timeout = Duration::from_millis(
                 deadline
                     .checked_sub(self.handle.domain.mono_ms()?)
                     .filter(|remaining| *remaining != 0)
                     .ok_or(RuntimeError::DeadlineExceeded)?,
             );
-            // Admit at once when control metadata credit is free. A transiently
-            // full bank defers to a wait inside the future, bounded by this
-            // read's original deadline; no route is queried before admission.
-            let memory = match self.metadata_admission(timeout, bytes) {
-                Ok((_, memory)) => Some(memory),
-                Err(CommandFailure::Overloaded) if bytes <= self.control_budget().capacity().0 => {
-                    None
-                }
-                Err(error) => return Err(error.into()),
-            };
             let input = native_rpc::encode_request(
                 admitted.name.as_deref(),
                 &admitted.args,
                 route.max_input_bytes,
             )?;
+            let bytes = super::node::call_credit(input.len(), route.max_result_bytes)?;
+            // Admit at once when ingress credit is free. A transiently full
+            // bank defers to a wait inside the future, bounded by this read's
+            // original deadline; no route is queried before admission.
+            let memory = match self.ingress_admission(timeout, bytes) {
+                Ok(memory) => Some(memory),
+                Err(CommandFailure::Overloaded) if bytes <= self.ingress_budget().capacity().0 => {
+                    None
+                }
+                Err(error) => return Err(error.into()),
+            };
             Ok((route, input, memory, bytes, admitted.reservation))
         })();
         let owner = self.internal_observer();
@@ -65,7 +55,7 @@ impl RaftCells {
             let (route, input, memory, bytes, reservation) = prepared?;
             let memory = match memory {
                 Some(memory) => memory,
-                None => owner.metadata_admission_waiting(deadline, bytes).await?,
+                None => owner.ingress_admission_waiting(deadline, bytes).await?,
             };
             let timeout = Duration::from_millis(
                 deadline

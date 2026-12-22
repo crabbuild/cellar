@@ -202,6 +202,7 @@ impl Harness {
             _ => None,
         };
         let journal_storage = matches!(&resources, Some(Resources::JournalStorage { .. }));
+        let held_applies = matches!(&resources, Some(Resources::Storage { .. }));
         let calls = Arc::new(AtomicUsize::new(0));
         let count = calls.clone();
         let initializations = Arc::new(AtomicUsize::new(0));
@@ -281,7 +282,11 @@ impl Harness {
                 ExecutionDomain::new(tokio::runtime::Handle::current())
             };
             let cluster = Cluster::with_store_birth_domain(
-                RaftRuntimeOptions::default(),
+                if held_applies {
+                    registered::written_applies()
+                } else {
+                    RaftRuntimeOptions::default()
+                },
                 root,
                 filesystem.clone(),
                 class.schema_digest(),

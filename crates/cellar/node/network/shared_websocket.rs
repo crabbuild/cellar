@@ -95,14 +95,12 @@ impl crate::ws_shared::Dial for PortDial {
     }
 }
 
-/// Submits a session's events with one ingress cursor, so consecutive frames
-/// reuse the previous receipt's sequence hint.
+/// Submits a session's events in order.
 struct Events {
     route: Route,
     key: SessionKey,
     token: [u8; 32],
     sessions: Arc<SharedSessions>,
-    cursor: Arc<crate::application::consensus::ingress_cursor::Cursor>,
 }
 
 impl Events {
@@ -116,14 +114,12 @@ impl Events {
             key: transport.claimed.key,
             token: transport.claimed.token,
             sessions: transport.claimed.sessions(),
-            cursor: Default::default(),
         }
     }
 
     async fn submit(&self, event: Event) -> anyhow::Result<u8> {
         submit(
             &self.route,
-            Some(self.cursor.clone()),
             Request {
                 session: self.key.id,
                 token: self.token,

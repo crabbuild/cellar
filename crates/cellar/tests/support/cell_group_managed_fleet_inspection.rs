@@ -2,7 +2,9 @@
 
 //! One original group-inspection request owns trust discovery and cancellation.
 use super::*;
-use cellar::raft::hosting::RaftCellsOperator;
+use cellar::raft::hosting::{FleetCatalog, InspectionError, RaftCellsOperator};
+use cellar::raft::verification::cell_groups::GroupHistory;
+use futures_util::{stream::FuturesUnordered, StreamExt};
 use managed_fixture::{ArchiveSetup, FirstGroupSetup, ManagedCluster};
 use std::sync::atomic::AtomicUsize;
 
@@ -10,6 +12,75 @@ use std::sync::atomic::AtomicUsize;
 async fn group_inspection_catches_up_and_cancels_owned_discovery() -> Result<()> {
     for rooted in [false, true] {
         Box::pin(qualify(rooted)).await?;
+    }
+    Ok(())
+}
+
+/// Routers and operators inspect the same voter while its group changes. They
+/// share its one catalog reader in a short line; only a full line refuses.
+async fn overlap(
+    catalog: &FleetCatalog,
+    source: &RaftCells,
+    history: GroupHistory,
+    store: &fault::Store,
+) -> Result<()> {
+    let cut = catalog.read(TIMEOUT).await?;
+    let authorization = catalog.authorize_group(&cut, &history, TIMEOUT).await?;
+    let operator = RaftCellsOperator::new(source);
+    let inspect = |timeout| {
+        tokio::spawn(operator.observe_peer_fleet_membership(
+            operator.identity().node,
+            authorization.clone(),
+            cut.revision(),
+            timeout,
+        ))
+    };
+    store.hold_next_fleet_read.store(true, Ordering::Release);
+    let reading = inspect(TIMEOUT);
+    tokio::time::timeout(TIMEOUT, async {
+        while store.active_fleet_reads.load(Ordering::Acquire) != 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .context("hold the first inspection's read")?;
+    // A wait ends at the caller's own deadline.
+    let expired = tokio::time::timeout(TIMEOUT, inspect(Duration::from_millis(100)))
+        .await
+        .context("inspection waited past its deadline")??;
+    ensure!(expired.is_err());
+    // Three fit behind the reader, so one of these four is refused at once.
+    let mut waiting: FuturesUnordered<_> = (0..4).map(|_| inspect(TIMEOUT)).collect();
+    let refused = tokio::time::timeout(TIMEOUT, waiting.next())
+        .await
+        .context("a full inspection line did not refuse")?
+        .context("overlapping inspection")??;
+    ensure!(matches!(refused, Err(InspectionError::Overloaded)));
+    // A cancelled caller leaves its place to the next one.
+    waiting.iter().next().context("waiting inspection")?.abort();
+    ensure!(waiting
+        .next()
+        .await
+        .context("cancelled inspection")?
+        .is_err_and(|error| error.is_cancelled()));
+    waiting.push(inspect(TIMEOUT));
+    ensure!(
+        store.active_fleet_reads.load(Ordering::Acquire) == 2
+            && !reading.is_finished()
+            && waiting.iter().all(|inspection| !inspection.is_finished())
+    );
+    store.fleet_read_hang.store(false, Ordering::Release);
+    store.fleet_read_resume.notify_waiters();
+    waiting.push(reading);
+    while let Some(inspection) = waiting.next().await {
+        let observed = inspection?.context("waiting inspection was refused")?;
+        ensure!(
+            observed.progress().history == history
+                && observed
+                    .node()
+                    .fleet_trust_revision
+                    .is_some_and(|revision| revision >= cut.revision())
+        );
     }
     Ok(())
 }
@@ -173,6 +244,7 @@ async fn qualify(rooted: bool) -> Result<()> {
             }
             ensure!(store.active_fleet_reads.load(Ordering::Acquire) == 1);
         }
+        overlap(&catalog, source, cluster.history, &store).await?;
         ensure!(
             calls.load(Ordering::Acquire) == 0,
             "metadata inspection entered application code"

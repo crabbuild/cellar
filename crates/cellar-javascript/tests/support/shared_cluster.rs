@@ -251,7 +251,10 @@ fn limits(groups: usize, kv: bool) -> CellGroupNodeLimits {
             max_chunk_bytes: 64 * 1024,
         }),
         archive: Some(CellGroupNodeArchiveOptions {
-            io: CellGroupArchiveLimits::default(),
+            io: CellGroupArchiveLimits {
+                background_interval_ms: 100,
+                ..Default::default()
+            },
             uploads: CellGroupArchiveUploadLimits::default(),
             tails: CellGroupArchiveTailLimits::default(),
         }),

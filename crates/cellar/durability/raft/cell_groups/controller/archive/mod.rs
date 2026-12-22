@@ -28,6 +28,7 @@ use crate::raft::cell_groups::archive::capacity::{
     Capture as CapacityCapture, Wait as CapacityWait,
 };
 use crate::raft::cell_groups::archive_compaction::ArchiveActivation;
+use crate::raft::cell_groups::log_retention::GroupLogRetention;
 use crate::raft::cell_groups::{
     archive::{ControllerExecution, CoverageIdentity},
     *,
@@ -283,6 +284,17 @@ fn coalesces_persistence(
         .is_some_and(|(seen, covered)| persisted <= seen && seen <= covered)
 }
 
+/// Part of a log bank that brings the next background publication of a leader
+/// forward. A follower releases a cut only after the leader archived a later
+/// one, so its log grows across two publications and needs room for both. It
+/// asks early for the leader's newest archive only when half of the bank is
+/// full, because most such requests would find nothing new.
+const LEADER_LOG_SHARE: usize = 4;
+const FOLLOWER_LOG_SHARE: usize = 2;
+
+/// Shortest time between two background publications of one group.
+const HURRY_MS: u64 = 1000;
+
 struct Entry {
     execution: ControllerExecution,
     registration: CellGroupArchiveRegistration,
@@ -299,6 +311,14 @@ struct Entry {
     fatal: bool,
     stopping: bool,
     retry_at: u64,
+    // This replica's retained entries, and whether they last filled enough of
+    // their bank to bring the next background publication forward.
+    log: Option<Arc<GroupLogRetention>>,
+    filling: bool,
+    // Role sampled by the last attempt. It schedules work and proves nothing.
+    leads: bool,
+    // Earliest such publication, so a log that stays full is not a busy loop.
+    hurry_at: u64,
     capacity_wait: Option<CapacityWait>,
     // Armed only by a new foreground batch, consumed by publication launch.
     // Returned proof work must not renew an immediate retry.
@@ -311,8 +331,79 @@ struct Entry {
 }
 
 impl Entry {
+    fn new(
+        registration: CellGroupArchiveRegistration,
+        activation: Arc<ArchiveActivation>,
+        reply: Option<RegistrationReply>,
+        shared: &Shared,
+    ) -> Self {
+        let group = registration.birth.route().history;
+        Self {
+            execution: ControllerExecution::new(shared.domain.clone()),
+            log: shared
+                .runtime
+                .log()
+                .cell_group(&group)
+                .ok()
+                .and_then(|group| group.log_retention().cloned()),
+            registration,
+            activation: Some(activation),
+            context: None,
+            reply,
+            queued: true,
+            latest_applied: None,
+            published_index: None,
+            maintenance_pending: false,
+            dirty: true,
+            fatal: false,
+            stopping: false,
+            retry_at: 0,
+            filling: false,
+            leads: false,
+            hurry_at: 0,
+            capacity_wait: None,
+            foreground_wake: false,
+            waiters: Vec::new(),
+            proof_queued: false,
+            proof_retry_at: 0,
+            proof_progress: None,
+        }
+    }
+
     fn needs_turn(&self) -> bool {
         self.dirty || !self.waiters.is_empty()
+    }
+
+    fn observe_log(&mut self) {
+        let share = if self.leads {
+            LEADER_LOG_SHARE
+        } else {
+            FOLLOWER_LOG_SHARE
+        };
+        self.filling = self
+            .log
+            .as_ref()
+            .is_some_and(|log| log.filled(share).unwrap_or(false));
+    }
+
+    /// Whether this entry still waits for its next attempt. The log can only
+    /// shrink after the archive covers it, so one that fills does not wait for
+    /// the whole background interval. A checkpoint may have released it since
+    /// it was last observed.
+    fn waits(&mut self, now: u64) -> bool {
+        if self.retry_at <= now {
+            return false;
+        }
+        if self.filling && self.hurry_at <= now {
+            self.observe_log();
+        }
+        !self.filling || self.hurry_at > now
+    }
+
+    /// Schedule the next attempt `delay` from now, or sooner for a full log.
+    fn delay(&mut self, now: u64, delay: u64) {
+        self.retry_at = now.saturating_add(delay);
+        self.hurry_at = now.saturating_add(delay.min(HURRY_MS));
     }
 
     // Both selectors share one queue. Prune before classifying, including
@@ -328,12 +419,18 @@ impl Entry {
     }
 }
 
+/// What a replica reports after an attempt.
+struct Observed {
+    applied: LogIndex,
+    leads: bool,
+}
+
 pub(super) struct PublicationCompleted {
     group: GroupHistory,
     context: Option<job::Context>,
     result: Result<GroupManifest>,
     maintenance_pending: bool,
-    observation: std::result::Result<LogIndex, RuntimeError>,
+    observation: std::result::Result<Observed, RuntimeError>,
     waiters: Vec<settlement::Request>,
     coverage: Option<CellGroupArchiveCoverage>,
     capacity_wait: Option<CapacityWait>,
@@ -352,14 +449,14 @@ pub(super) enum Completed {
 }
 
 impl Completed {
-    /// Only a physically verified cut can wake local compaction. An older
-    /// retained proof may differ from the advisory head of the same job.
-    pub(super) fn confirmed_cut(&self) -> Option<(GroupHistory, u64)> {
-        let Self::Publication(done) = self else {
-            return None;
-        };
-        let coverage = done.coverage.as_ref()?;
-        Some((done.group, coverage.marker().position().index.get()))
+    /// The group whose coverage this completion verified. Only a physically
+    /// verified cut can wake local compaction. An older retained proof may
+    /// differ from the advisory head of the same job.
+    pub(super) fn confirmed(&self) -> Option<GroupHistory> {
+        match self {
+            Self::Publication(done) if done.coverage.is_some() => Some(done.group),
+            _ => None,
+        }
     }
 }
 
@@ -431,27 +528,12 @@ impl Manager {
         }
         self.entries.insert(
             group,
-            Entry {
-                execution: ControllerExecution::new(shared.domain.clone()),
-                registration: request.registration,
-                activation: Some(request.activation),
-                context: None,
-                reply: Some(request.reply),
-                queued: true,
-                latest_applied: None,
-                published_index: None,
-                maintenance_pending: false,
-                dirty: true,
-                fatal: false,
-                stopping: false,
-                retry_at: 0,
-                capacity_wait: None,
-                foreground_wake: false,
-                waiters: Vec::new(),
-                proof_queued: false,
-                proof_retry_at: 0,
-                proof_progress: None,
-            },
+            Entry::new(
+                request.registration,
+                request.activation,
+                Some(request.reply),
+                shared,
+            ),
         );
         self.queue.enqueue(group);
     }
@@ -486,30 +568,8 @@ impl Manager {
         }
         // The physical group/preparation already holds bounded admission. This
         // internal handoff consumes no second ordinary command slot or waiter.
-        self.entries.insert(
-            group,
-            Entry {
-                execution: ControllerExecution::new(shared.domain.clone()),
-                registration,
-                activation: Some(activation),
-                context: None,
-                reply: None,
-                queued: true,
-                latest_applied: None,
-                published_index: None,
-                maintenance_pending: false,
-                dirty: true,
-                fatal: false,
-                stopping: false,
-                retry_at: 0,
-                capacity_wait: None,
-                foreground_wake: false,
-                waiters: Vec::new(),
-                proof_queued: false,
-                proof_retry_at: 0,
-                proof_progress: None,
-            },
-        );
+        self.entries
+            .insert(group, Entry::new(registration, activation, None, shared));
         self.queue.enqueue(group);
         Ok(())
     }
@@ -535,6 +595,7 @@ impl Manager {
             );
             if !entry.fatal {
                 entry.dirty = true;
+                entry.observe_log();
                 if !entry.queued {
                     entry.queued = true;
                     self.queue.enqueue(group);
@@ -873,7 +934,7 @@ impl Manager {
             if !entry.keep_queued(now) {
                 return Eligibility::Remove;
             }
-            if entry.retry_at > now
+            if entry.waits(now)
                 || maintenance_group == Some(group)
                 || active_group == Some(group)
                 || foreground_group == Some(group)
@@ -916,6 +977,11 @@ impl Manager {
         let mut context = entry.context.clone();
         let execution = entry.execution.clone();
         let runtime = runtime.clone();
+        let member = runtime
+            .log()
+            .cell_group(&group)
+            .ok()
+            .map(|local| local.identity().member.get());
         // Bound receipt SQL work per fair group turn, independently of the
         // node's potentially larger total command admission.
         let count = entry.waiters.len().min(32);
@@ -1064,10 +1130,10 @@ impl Manager {
             // newer apply events were already consumed before this job.
             // Observe the owner after the attempt so an idle final tail
             // cannot disappear when the dirty flag was cleared at launch.
-            let observation = runtime
-                .status(group)
-                .await
-                .map(|status| status.applied.index);
+            let observation = runtime.status(group).await.map(|status| Observed {
+                applied: status.applied.index,
+                leads: member.is_some() && status.leader == member,
+            });
             PublicationCompleted {
                 group,
                 context,
@@ -1174,10 +1240,11 @@ impl Manager {
                     // Cached output does not complete durable publication or
                     // retirement work. Keep its bounded retry cadence even
                     // when no further commands or apply events arrive.
-                    entry.retry_at = now.saturating_add(retry_interval);
+                    entry.delay(now, retry_interval);
                 }
                 match completed.observation {
-                    Ok(applied) => {
+                    Ok(Observed { applied, leads }) => {
+                        entry.leads = leads;
                         let latest = entry
                             .latest_applied
                             .map_or(applied, |seen| seen.max(applied));
@@ -1194,7 +1261,7 @@ impl Manager {
                         } else {
                             shared.limits.retry_interval_ms
                         };
-                        entry.retry_at = now.saturating_add(delay);
+                        entry.delay(now, delay);
                         status.error = Some(Arc::new(error));
                     }
                 }
@@ -1215,7 +1282,7 @@ impl Manager {
                 } else {
                     shared.limits.retry_interval_ms
                 };
-                entry.retry_at = now.saturating_add(delay);
+                entry.delay(now, delay);
                 status.error = Some(Arc::new(error));
             }
         }
@@ -1261,6 +1328,11 @@ impl Manager {
             // New foreground arrivals still clear retry_at in settle(). This
             // uses the shared timer, never a task/timer per group.
             entry.retry_at = entry.retry_at.max(now.saturating_add(retry_interval));
+            entry.hurry_at = entry
+                .hurry_at
+                .max(now.saturating_add(retry_interval.min(HURRY_MS)));
+            // Entries may be refused already, so do not wait for the next one.
+            entry.observe_log();
         }
         if entry.needs_turn() && !entry.fatal && !entry.queued {
             entry.queued = true;

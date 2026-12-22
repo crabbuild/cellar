@@ -846,20 +846,32 @@ impl CellQueryInvocation {
     }
 
     pub async fn begin(&mut self) -> Result<(), CellDispatchError> {
-        self.dispatched = true;
-        let attempt = if self.remote_route.is_some() {
-            self.session.begin_current().await
-        } else {
-            self.session.begin().await
-        }
-        .map_err(CellDispatchError::routing)?;
-        if self
-            .remote_route
-            .as_ref()
-            .is_some_and(|route| !route.matches(attempt.route()))
-        {
+        if self.remote_route.is_some() {
             return Err(CellDispatchError::Invalid("remote query destination route"));
         }
+        self.dispatched = true;
+        let attempt = self
+            .session
+            .begin()
+            .await
+            .map_err(CellDispatchError::routing)?;
+        self.attempt = Some(attempt);
+        self.dispatched = false;
+        Ok(())
+    }
+
+    /// Begin on the replica that serves this invocation. Only an originating
+    /// invocation consults the directory: a forwarded read already names one
+    /// destination, whose applied manifest supplies and fences the route.
+    pub(super) async fn begin_at(
+        &mut self,
+        runtime: &CellGroupRuntime,
+    ) -> Result<(), CellDispatchError> {
+        let Some(expected) = &self.remote_route else {
+            return self.begin().await;
+        };
+        self.dispatched = true;
+        let attempt = expected.begin(runtime, &mut self.session)?;
         self.attempt = Some(attempt);
         self.dispatched = false;
         Ok(())
@@ -1084,8 +1096,8 @@ fn catalog_failure(error: crate::raft::catalog::CatalogError) -> CellDispatchErr
     })
 }
 
-/// Receiver-side destination constraint. Commands match the actual applied local
-/// manifest before execution; enrollment/receipt paths retain catalog discovery.
+/// Receiver-side destination constraint. The sender selected this replica, so
+/// its applied manifest must still match before the operation may begin.
 pub(crate) struct RemoteMutationRoute {
     pub group: cellar_logic::cell_group::GroupHistory,
     pub schema: [u8; 32],
@@ -1094,6 +1106,34 @@ pub(crate) struct RemoteMutationRoute {
 }
 
 impl RemoteMutationRoute {
+    /// Consume the session's only local attempt from the replicated manifest.
+    /// Applied seal, activation and recovery state fences this destination
+    /// independently of any catalog hint, so an incoming operation costs no
+    /// object request. SQL still requires fresh authority from this group.
+    fn begin(
+        &self,
+        runtime: &CellGroupRuntime,
+        session: &mut CellRoutingSession,
+    ) -> Result<CellRouteAttempt, CellDispatchError> {
+        let selected = runtime
+            .log()
+            .cell_group(&self.group)
+            .and_then(|group| {
+                let cache = group.read()?;
+                Ok(cache
+                    .serving_manifest()
+                    .map(|root| (root.is_active(), root.route().clone())))
+            })
+            .map_err(|error| CellDispatchError::runtime(error.into()))?;
+        let (active, route) = selected.ok_or(CellDispatchError::runtime(RuntimeError::NotFound))?;
+        if !active || !self.matches(&route) {
+            return Err(CellDispatchError::runtime(RuntimeError::NotReady));
+        }
+        session
+            .begin_destination(route)
+            .map_err(CellDispatchError::routing)
+    }
+
     fn matches(&self, route: &GroupRoute) -> bool {
         self.group == route.history
             && self.schema == route.schema_digest

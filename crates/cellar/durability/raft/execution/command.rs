@@ -117,6 +117,14 @@ fn prepare_new(
             *cursor = plan.next_cursor;
             Some(plan)
         }
+        Some(limits) if slots != SlotUse::FundedRecovery => {
+            crate::raft::receipt_maintenance::plan_stateless(
+                connection,
+                attempt.inputs.now_unix_millis,
+                limits,
+                *cursor,
+            )?
+        }
         _ => None,
     };
     let removed = maintenance

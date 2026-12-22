@@ -88,7 +88,7 @@ fn compare(
 }
 
 #[test]
-fn small_commits_hash_changed_extents_and_preserve_parent_observations() {
+fn small_commits_read_only_changed_pages_and_preserve_parent_observations() {
     for page_size in [512, 4096, 65536] {
         let root = tempfile::tempdir().unwrap();
         let (db, writer) = fixture(&root.path().join("main.sqlite"), page_size);
@@ -106,7 +106,11 @@ fn small_commits_hash_changed_extents_and_preserve_parent_observations() {
             let current = compare(&db, &writer, Some(&previous), txid);
             assert!(current.work().reused_base);
             assert_eq!(current.work().extents_hashed, 1);
-            assert_eq!(current.work().image_bytes_read, EXTENT_BYTES);
+            // One page changed, and digests cover at least 4 KiB.
+            assert_eq!(
+                current.work().image_bytes_read,
+                u64::from(page_size.max(4096))
+            );
             if txid == 2 {
                 assert_eq!(previous.manifest().encode().unwrap(), parent);
             }

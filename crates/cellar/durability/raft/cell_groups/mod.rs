@@ -63,7 +63,7 @@ pub use disaster::CellGroupPermanentFenceAuthority;
 pub(crate) use dispatch::BindingTargetProof;
 mod host;
 pub(crate) use apply::images::image_id as materialized_image_id;
-pub(crate) use apply::{ApplyPreparation, PrefetchedApply};
+pub(crate) use apply::{effect_summary, ApplyPreparation, DeferredApply, PrefetchedApply};
 pub use apply::{CellGroupApplier, CellGroupApplyImages};
 pub use dispatch::{
     dispatch_error, dispatch_fault, CellCommandError, CellCommandInvocation,
@@ -128,6 +128,7 @@ pub(crate) use park_certificate::ParkCertificate;
 mod page_store;
 mod page_wire;
 pub(crate) mod partition;
+mod pending;
 mod pins;
 mod proposal_admission;
 pub use log_retention::{

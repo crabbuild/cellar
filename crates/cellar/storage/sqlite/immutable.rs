@@ -15,12 +15,52 @@ pub struct ImmutableQueryOptions {
     pub sqlite_vec: bool,
 }
 
+/// Where a query's bytes come from: a verified image it opened, or a quiescent
+/// writer lent to it while that writer's captured image is the selected one.
+enum Source {
+    Image(ImmutableDatabase),
+    Writer(Connection),
+}
+
+impl Source {
+    fn connection(&self) -> &Connection {
+        match self {
+            Self::Image(database) => database.connection(),
+            Self::Writer(connection) => connection,
+        }
+    }
+}
+
 pub struct ImmutableQuery {
-    database: ImmutableDatabase,
+    database: Source,
     result_limit: usize,
 }
 
 impl ImmutableQuery {
+    /// Borrow a quiescent command connection for one query. It already has this
+    /// opener's limits and defensive mode; the read-only authorizer replaces
+    /// the command's until [`Self::into_writer`]. A refusal returns it unused.
+    pub(super) fn lent(connection: Connection) -> Result<Self, Box<Connection>> {
+        if connection.authorizer(Some(authorize_query)).is_err() {
+            return Err(Box::new(connection));
+        }
+        Ok(Self {
+            database: Source::Writer(connection),
+            result_limit: usize::MAX,
+        })
+    }
+
+    /// Return a lent connection under the command policy, or nothing for a
+    /// connection that this query opened itself.
+    pub(super) fn into_writer(self) -> anyhow::Result<Option<Connection>> {
+        let Source::Writer(connection) = self.database else {
+            return Ok(None);
+        };
+        connection.progress_handler(0, None::<fn() -> bool>)?;
+        connection.authorizer(Some(super::command::authorize_command))?;
+        Ok(Some(connection))
+    }
+
     pub(crate) fn with_result_limit(mut self, bytes: usize) -> Self {
         self.result_limit = bytes;
         self
@@ -255,7 +295,7 @@ fn configure(database: ImmutableDatabase, sqlite_vec: bool) -> anyhow::Result<Im
     }
     connection.authorizer(Some(authorize_query))?;
     Ok(ImmutableQuery {
-        database,
+        database: Source::Image(database),
         result_limit: usize::MAX,
     })
 }

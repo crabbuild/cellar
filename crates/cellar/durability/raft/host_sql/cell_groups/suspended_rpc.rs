@@ -886,6 +886,7 @@ impl Cells {
                                 now,
                             )
                         } else {
+                            self.count_update(&captured);
                             self.preparing.push_back(Preparing {
                                 task: Preparation::new(captured, domain.clone(), rpc.mode),
                                 executor,

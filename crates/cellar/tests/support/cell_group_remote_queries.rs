@@ -245,7 +245,10 @@ pub(crate) async fn remote_queries() -> Result<()> {
                 Ok(context.identity().cell.as_str().as_bytes().to_vec())
             },
         )?);
-        let (mut fixture, route, a, b) = Box::pin(registered::setup(rooted, &class))
+        // The reads of `a` and `b` below run at once on reused connections.
+        let operations = 2;
+        let setup = registered::setup_with_sql_operations(rooted, &class, operations);
+        let (mut fixture, route, a, b) = Box::pin(setup)
             .await
             .with_context(|| format!("remote query at line {} (extents={rooted})", line!()))?;
         let controllers = controller::start_with_limits(&mut fixture, controller::limits())
@@ -506,18 +509,26 @@ pub(crate) async fn remote_queries() -> Result<()> {
         );
         drop(absent);
         assert_eq!(dispatch.usage(), (0, 0));
-        // Change only the catalog, not physical state: the old destination must
-        // refuse the captured route. This is not a live-movement qualification.
-        let mut stale = invocation(
-            &dispatch,
-            &class,
-            &a,
-            CellQueryConsistency::Stale,
-            Duration::from_secs(5),
-            b"",
-        )
-        .await
-        .with_context(|| format!("remote query at line {} (extents={rooted})", line!()))?;
+        // Change only the catalog, not physical state. The old destination
+        // still serves a reader that accepts older images: only a committed
+        // seal, which `source_seal_blocks_delayed_work` covers, retires it.
+        // This is not a live-movement qualification.
+        let mut captured = Vec::new();
+        for _ in 0..2 {
+            captured.push(
+                invocation(
+                    &dispatch,
+                    &class,
+                    &a,
+                    CellQueryConsistency::Stale,
+                    Duration::from_secs(5),
+                    b"",
+                )
+                .await
+                .with_context(|| format!("remote query at line {} (extents={rooted})", line!()))?,
+            );
+        }
+        let mut stale = captured.pop().context("captured route")?;
         let original_deadline = stale.attempt().context("original")?.deadline_ms();
         let directory = fixture.cluster.directory.clone();
         let next = directory.prepare_group_birth(CellGroupBirthSpec {
@@ -558,19 +569,17 @@ pub(crate) async fn remote_queries() -> Result<()> {
             .await
             .with_context(|| format!("remote query at line {} (extents={rooted})", line!()))?
             .with_context(|| format!("remote query at line {} (extents={rooted})", line!()))?;
-        let before = calls.load(Ordering::SeqCst);
-        assert!(matches!(
-            stale
+        let mut historical = captured.pop().context("captured route")?;
+        assert_eq!(
+            historical
                 .execute_remote(source, leader)
                 .await
-                .as_ref()
-                .err()
-                .and_then(dispatch_fault),
-            Some(DispatchFault::Transport(TransportError::Query(
-                CommandFailure::Unavailable
-            )))
-        ));
-        assert_eq!(calls.load(Ordering::SeqCst), before);
+                .with_context(|| format!("remote query at line {} (extents={rooted})", line!()))?
+                .result(),
+            a.cell.as_str().as_bytes()
+        );
+        drop(historical);
+        let before = calls.load(Ordering::SeqCst);
         stale
             .redirect(next.route())
             .await

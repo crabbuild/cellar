@@ -99,6 +99,7 @@ async fn exercise(
             ))
         }
         CellImagePin::Empty => anyhow::bail!("populated source image"),
+        CellImagePin::Pending(_) => anyhow::bail!("image is not written yet"),
     };
     drop(pin);
     let pages = cluster._root.path().join("node-1/pages");

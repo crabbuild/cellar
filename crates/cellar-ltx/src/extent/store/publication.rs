@@ -2,7 +2,7 @@
 
 use super::inventory::{object_name, root_name};
 use super::*;
-use sha2::Digest;
+use crate::extent::tree::ExtentHasher;
 
 pub(super) fn read_object(
     inner: &Inner,
@@ -67,7 +67,7 @@ pub(super) fn read_object_into_with_sync(
             &inner.directory.join(object_name(id)),
             u64::from(id.length()),
         )?;
-        let mut hash = id.stream_hasher();
+        let mut hash = ExtentHasher::new();
         let mut blocks =
             Vec::with_capacity((id.length() as usize).div_ceil(VerifiedBlocks::width(id)));
         let mut offset = 0;
@@ -82,9 +82,7 @@ pub(super) fn read_object_into_with_sync(
             }
             offset += count as u64;
         }
-        if <[u8; 32]>::from(hash.finalize()) != id.bytes()
-            || file.file_len()? != u64::from(id.length())
-        {
+        if !hash.matches(id) || file.file_len()? != u64::from(id.length()) {
             return Err(StoreError::Integrity);
         }
         let file_sync =
@@ -143,7 +141,7 @@ fn read_object_with_sync_locked(
             &inner.directory.join(object_name(id)),
             u64::from(id.length()),
         )?;
-        let mut hash = id.stream_hasher();
+        let mut hash = ExtentHasher::new();
         let mut blocks =
             Vec::with_capacity((id.length() as usize).div_ceil(VerifiedBlocks::width(id)));
         let mut chunk = [0u8; 65536];
@@ -159,9 +157,7 @@ fn read_object_with_sync_locked(
             consume(offset, bytes)?;
             offset += count as u64;
         }
-        if <[u8; 32]>::from(hash.finalize()) != id.bytes()
-            || file.file_len()? != u64::from(id.length())
-        {
+        if !hash.matches(id) || file.file_len()? != u64::from(id.length()) {
             return Err(StoreError::Integrity);
         }
         // An image publication reads its own Written extents without syncing
@@ -297,7 +293,7 @@ impl NodeExtentStore {
         read: &mut impl FnMut(u64, usize) -> io::Result<Vec<u8>>,
     ) -> Result<(), StoreError> {
         self.put_extent_with(id, DirectorySync::Immediate, None, |file| {
-            let mut hash = id.stream_hasher();
+            let mut hash = ExtentHasher::new();
             let mut offset = 0;
             while offset < u64::from(id.length()) {
                 let count = (u64::from(id.length()) - offset).min(65536) as usize;
@@ -309,7 +305,7 @@ impl NodeExtentStore {
                 file.write_all_at(offset, &bytes)?;
                 offset += count as u64;
             }
-            if <[u8; 32]>::from(hash.finalize()) != id.bytes() {
+            if !hash.matches(id) {
                 return Err(StoreError::Integrity);
             }
             Ok(())

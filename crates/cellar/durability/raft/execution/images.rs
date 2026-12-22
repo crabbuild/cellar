@@ -122,6 +122,7 @@ fn same_execution_limits(a: ExecutionLimits, b: ExecutionLimits) -> bool {
         && a.max_retry_window_ms == b.max_retry_window_ms
         && a.receipt_reserve_bytes == b.receipt_reserve_bytes
         && a.receipt_maintenance == b.receipt_maintenance
+        && a.max_effect_rows == b.max_effect_rows
 }
 
 fn same_apply_limits(
@@ -366,6 +367,22 @@ impl RootState {
             geometry: root.manifest().geometry(),
         }
     }
+
+    /// The exact image a cell selects, whether or not it has been written.
+    pub fn of_pin(pin: &crate::raft::cell_groups::CellImagePin) -> anyhow::Result<Self> {
+        use crate::raft::cell_groups::CellImagePin;
+        match pin {
+            CellImagePin::Extents(root) => Ok(Self::of(root)),
+            CellImagePin::Pending(image) => {
+                let geometry = image.geometry();
+                Ok(Self {
+                    image: image.image(),
+                    geometry: Geometry::new(geometry.page_size, geometry.length)?,
+                })
+            }
+            _ => anyhow::bail!("extent image required"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -466,8 +483,8 @@ impl WorkingImage {
             (Self::Materialized(working), CellImagePin::Empty) => {
                 working.capture_pin(&options.materialized()?, None)
             }
-            (Self::Rooted(working), CellImagePin::Extents(pin)) => {
-                working.capture_pin(options, Some(pin))
+            (Self::Rooted(working), CellImagePin::Extents(_) | CellImagePin::Pending(_)) => {
+                working.capture_pin(options, Some(RootState::of_pin(base)?))
             }
             _ => anyhow::bail!("cell image storage differs"),
         }
@@ -501,8 +518,8 @@ impl WorkingImage {
     }
 
     /// Read a quiescent connection at its captured main/WAL cut. The caller
-    /// must retain the independently replayed preview and check authority;
-    /// this supplies data, never proof.
+    /// must hold a proposal whose files were verified to give this image, and
+    /// check authority; this supplies data, never proof.
     pub(super) fn captured_connection(
         &self,
         image: cellar_logic::cell_group::CellImage,
@@ -515,6 +532,29 @@ impl WorkingImage {
             return None;
         }
         self.database().quiescent()
+    }
+
+    /// Lend the connection of [`Self::captured_connection`] to one read-only
+    /// query. Reading leaves the captured cut in place.
+    pub(super) fn lend_query(
+        &mut self,
+        image: cellar_logic::cell_group::CellImage,
+    ) -> Option<crate::storage::ImmutableQuery> {
+        self.captured_connection(image)?;
+        match self {
+            Self::Materialized(working) => working.database.lend_query(),
+            Self::Rooted(working) => working.database.lend_query(),
+        }
+    }
+
+    pub(super) fn restore_query(
+        &mut self,
+        query: crate::storage::ImmutableQuery,
+    ) -> anyhow::Result<()> {
+        match self {
+            Self::Materialized(working) => working.database.restore_query(query),
+            Self::Rooted(working) => working.database.restore_query(query),
+        }
     }
 
     pub fn begin_mutation(&mut self) {
@@ -559,9 +599,11 @@ impl WorkingImage {
             (Self::Materialized(working), CellImagePin::Empty) => {
                 working.trim_through(&options.materialized()?, cellar_ltx::TXID(0))
             }
-            (Self::Rooted(working), CellImagePin::Extents(pin)) => {
-                working.trim_through(options, cellar_ltx::TXID(pin.manifest().binding().txid))
-            }
+            (Self::Rooted(working), CellImagePin::Extents(_) | CellImagePin::Pending(_)) => working
+                .trim_through(
+                    options,
+                    cellar_ltx::TXID(RootState::of_pin(base)?.image.txid),
+                ),
             _ => anyhow::bail!("cell capture trim storage differs"),
         }
     }
@@ -596,8 +638,8 @@ impl WorkingImage {
             (Self::Materialized(working), CellImagePin::Materialized(pin)) => {
                 working.matches_pin(Some(pin))
             }
-            (Self::Rooted(working), CellImagePin::Extents(pin)) => {
-                working.matches_pin(options, pin)
+            (Self::Rooted(working), CellImagePin::Extents(_) | CellImagePin::Pending(_)) => {
+                RootState::of_pin(base).is_ok_and(|base| working.matches_pin(options, base))
             }
             _ => false,
         }
@@ -607,6 +649,22 @@ impl WorkingImage {
         match self {
             Self::Materialized(working) => working.is_reusable(),
             Self::Rooted(working) => working.is_reusable(options),
+        }
+    }
+
+    /// Return the reservation a parked writer does not use.
+    pub(super) fn idle(&self, options: &Options) -> anyhow::Result<()> {
+        match self {
+            Self::Materialized(_) => Ok(()),
+            Self::Rooted(working) => working.idle(options),
+        }
+    }
+
+    /// Reserve a parked writer's bounds again before it may write.
+    pub(super) fn resume(&self, options: &Options) -> anyhow::Result<()> {
+        match self {
+            Self::Materialized(_) => Ok(()),
+            Self::Rooted(working) => working.resume(options),
         }
     }
 
@@ -664,6 +722,30 @@ impl Images {
                 .map(Ok)
                 .unwrap_or_else(|| apply_limits(options.limits)),
         }
+    }
+
+    /// Whether one preparation on any replica admits these captured files.
+    pub(super) fn admits(
+        &self,
+        options: &Options,
+        update: &crate::raft::working::CapturedUpdate,
+    ) -> bool {
+        let Ok(limits) = self.preparation_limits(options) else {
+            return false;
+        };
+        let mut totals = (0usize, 0u64, 0u64);
+        update.files.len() <= limits.max_files
+            && update.files.iter().all(|file| {
+                totals.0 = totals.0.saturating_add(file.bytes.len());
+                totals.1 = totals.1.saturating_add(file.decoded_bytes);
+                totals.2 = totals.2.saturating_add(file.page_count);
+                file.bytes.len() <= limits.decode.max_encoded_bytes
+                    && file.decoded_bytes <= limits.decode.max_decoded_bytes
+                    && file.page_count <= limits.decode.max_pages as u64
+            })
+            && totals.0 <= limits.max_total_encoded_bytes
+            && totals.1 <= limits.max_total_decoded_bytes
+            && totals.2 <= limits.max_total_pages as u64
     }
 
     pub fn workspace(&self) -> Option<&NodeWorkspace> {

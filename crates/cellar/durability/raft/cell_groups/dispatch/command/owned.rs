@@ -139,23 +139,8 @@ impl CellCommandInvocation {
     ) -> Result<CellCommandResponse, CellCommandError> {
         self.session.track_command(runtime.log().performance());
         if let Some(expected) = &self.remote_route {
-            // The sender selected one exact local destination. Replicated
-            // seal/activation/recovery state fences it, independently of hint
-            // freshness. SQL still requires the actual leader's cell authority.
-            let selected = runtime
-                .log()
-                .cell_group(&expected.group)
-                .and_then(|group| group.group_manifest())
-                .map_err(|error| self.error(CellDispatchError::runtime(error.into())))?
-                .ok_or_else(|| self.error(CellDispatchError::runtime(RuntimeError::NotFound)))?;
-            if !selected.is_active() || !expected.matches(selected.route()) {
-                return Err(self.error(CellDispatchError::runtime(RuntimeError::NotReady)));
-            }
-            let attempt = self
-                .session
-                .begin_destination(selected.route().clone())
-                .map_err(|error| self.error(CellDispatchError::routing(error)))?;
-            self.attempt = Some(attempt);
+            let begun = expected.begin(runtime, &mut self.session);
+            self.attempt = Some(begun.map_err(|error| self.error(error))?);
             self.dispatched = false;
         } else {
             self.begin().await?;
@@ -321,13 +306,7 @@ impl CellCommandInvocation {
         // already predict a missed deadline. Nothing has been prepared, so the
         // refusal is definite and costs no SQL work on a forwarded retry.
         if self.settle_misses_deadline(runtime, &attempt.route().history)? {
-            runtime.log().performance().increment(
-                crate::raft::performance::Counter::CellCommandDeadlineRefusals,
-                1,
-            );
-            return Err(CellDispatchError::execution(ExecutionError::Refused(
-                CommandFailure::Overloaded,
-            )));
+            return Err(deadline_refusal(runtime, attempt.route().history).await);
         }
         self.dispatched = true;
         // Unlike the response-facing phase API, do not drop this SQL waiter at
@@ -356,13 +335,7 @@ impl CellCommandInvocation {
         if self.settle_misses_deadline(runtime, &group)?
             && self.cancel_unsubmitted(progress).await?
         {
-            performance.increment(
-                crate::raft::performance::Counter::CellCommandDeadlineRefusals,
-                1,
-            );
-            return Err(CellDispatchError::execution(ExecutionError::Refused(
-                CommandFailure::Overloaded,
-            )));
+            return Err(deadline_refusal(runtime, group).await);
         }
         let settling = runtime.start_settle(
             group,
@@ -547,13 +520,7 @@ impl CellCommandInvocation {
             // now instead of waiting into the response deadline, whose expiry
             // reports the outcome as ambiguous.
             if waited && self.settle_misses_deadline(runtime, &group)? {
-                runtime.log().performance().increment(
-                    crate::raft::performance::Counter::CellCommandDeadlineRefusals,
-                    1,
-                );
-                return Err(CellDispatchError::execution(ExecutionError::Refused(
-                    CommandFailure::Overloaded,
-                )));
+                return Err(deadline_refusal(runtime, group).await);
             }
             // Subscribe before the authority request. Apply may finish while
             // that request or its subsequent read-only status reply is in flight.
@@ -813,6 +780,27 @@ impl CellCommandInvocation {
             }
         }
     }
+}
+
+/// Refuse a write that would most likely outlive its deadline. Settle times
+/// predict nothing while its group has no leader: no replica can take the write
+/// then, whatever its deadline, so the refusal names that cause instead.
+async fn deadline_refusal(
+    runtime: &CellGroupRuntime,
+    group: cellar_logic::cell_group::GroupHistory,
+) -> CellDispatchError {
+    match runtime.status(group).await {
+        Err(error) => return CellDispatchError::runtime(error),
+        Ok(status) if status.leader.is_none() => {
+            return CellDispatchError::runtime(RuntimeError::NotLeader)
+        }
+        Ok(_) => (),
+    }
+    runtime.log().performance().increment(
+        crate::raft::performance::Counter::CellCommandDeadlineRefusals,
+        1,
+    );
+    CellDispatchError::execution(ExecutionError::Refused(CommandFailure::Overloaded))
 }
 
 fn output_retryable(error: &CellDispatchError) -> bool {

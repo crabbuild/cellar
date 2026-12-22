@@ -247,6 +247,72 @@ pub(crate) async fn automatic_checkpoints(rooted: bool, pressure: bool) -> Resul
     fixture.close().await
 }
 
+/// An interval longer than the retained log may grow must not end in a write
+/// outage. The filling log makes a checkpoint due before it refuses entries.
+pub(crate) async fn checkpoints_relieve_a_filling_log(rooted: bool) -> Result<()> {
+    const ENTRIES: usize = 16;
+    let class = RaftClass::new("Counter", 1, [81; 32])?;
+    let mut log = ClusterLogLimits::default();
+    log.retention.group.entries = ENTRIES;
+    log.retention.progress_group.entries = 4;
+    let filesystem = Arc::new(DirectFileSystem);
+    let cluster = Cluster::with_store_birth(
+        RaftRuntimeOptions::default(),
+        tempfile::tempdir()?,
+        filesystem.clone(),
+        class.schema_digest(),
+        Arc::new(object_store::memory::InMemory::new()),
+        ClusterBirthOptions {
+            group: GroupId::new([3; 16])?,
+            image_storage: if rooted {
+                RaftImageStorage::Extents
+            } else {
+                RaftImageStorage::Materialized
+            },
+            minimum: Durability::Quorum,
+            log,
+        },
+    )
+    .await?;
+    let (mut fixture, route, _, _) =
+        Box::pin(registered::setup_cluster(rooted, cluster, filesystem)).await?;
+    fixture.connect_tcp().await?;
+    for transport in &fixture.transports {
+        transport.enable_group_checkpoints(CellGroupCheckpointPool::new(
+            checkpoint_fixture::limits(),
+        )?)?;
+    }
+    let mut bounds = controller::limits();
+    bounds.checkpoints = Some(CellGroupCheckpointPolicy {
+        interval_entries: 1_000_000,
+        max_parallel: 1,
+    });
+    let controllers = controller::start_with_limits(&mut fixture, bounds).await?;
+    let bytes = images::image(None, "CREATE TABLE value(n); INSERT INTO value VALUES(23);")?;
+    for round in 0..3 * ENTRIES {
+        let cell = history(&route, &format!("filling-{round}"))?;
+        let accepted = fixture.runtimes[0]
+            .propose(
+                route.history,
+                apply::enrollment_bytes(&route, &cell, &bytes, rooted)?,
+            )
+            .await
+            .with_context(|| format!("write {round} refused by the retained log"))?;
+        controller::applied(&fixture, route.history, accepted.position.index).await?;
+    }
+    for (node, controller) in controllers.iter().enumerate() {
+        controller::wait_for(async || Ok(controller.usage().active_checkpoints == 0)).await?;
+        assert!(controller.usage().checkpoints_published >= 3);
+        let group = fixture.cluster.voters[node]
+            .log
+            .cell_group(&route.history)?;
+        assert!(group.log_retention_usage()?.retained_entries < ENTRIES);
+        controller.close().await?;
+    }
+    drop(controllers);
+    fixture.close().await
+}
+
 pub(crate) async fn controller_checkpoint_shutdown(rooted: bool) -> Result<()> {
     let class = RaftClass::new("Counter", 1, [81; 32])?;
     let (mut fixture, route, _, _) = Box::pin(registered::setup(rooted, &class)).await?;

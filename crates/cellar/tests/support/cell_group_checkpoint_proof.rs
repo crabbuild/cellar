@@ -180,6 +180,8 @@ async fn run_with_store(
     let mut fixture = Fixture::with_application(rooted, "Counter", application, store).await?;
     fixture.configuration = Some(configuration);
     fixture.sql_workers = 1;
+    // The gate holds one entry's own file writes.
+    fixture.written_applies = true;
     let log_gate = storage_fault::Gate::new(None);
     fixture.filesystem = Arc::new(storage_fault::FaultFileSystem {
         gate: log_gate.clone(),

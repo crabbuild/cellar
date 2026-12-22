@@ -92,6 +92,58 @@ impl BoundedLtx {
     pub fn decoded_bytes(&self) -> u64 {
         self.pages.len() as u64 * self.header.page_size as u64
     }
+
+    /// Whether this file supplies every page it adds to a database of
+    /// `before` pages. A missing page would otherwise read as zeroes.
+    pub(crate) fn covers_growth(&self, before: u32) -> bool {
+        let lock = lock_pgno(self.header.page_size);
+        let skip = |page: u32| if page == lock { page + 1 } else { page };
+        let mut next = skip(before + 1);
+        for (page, _) in self.pages.iter().filter(|(page, _)| *page > before) {
+            if *page != next {
+                return false;
+            }
+            next = skip(next + 1);
+        }
+        next > self.header.commit
+    }
+
+    /// Combine consecutive verified deltas into the one change they make to a
+    /// database of `before` pages. Each file must be valid on its own after its
+    /// predecessor, so merging never hides a gap that applying them would find.
+    /// Only files without page checksums can skip their intermediate images.
+    pub(crate) fn merge(files: Vec<Self>, before: u32) -> Option<Self> {
+        let first = files.first()?;
+        let min_txid = first.header.min_txid;
+        let mut previous = first.header.min_txid.0.wrapping_sub(1);
+        let mut count = before;
+        let mut last = (first.header, first.trailer);
+        let mut pages = std::collections::BTreeMap::new();
+        for file in files {
+            let header = file.header;
+            if header.is_snapshot()
+                || !header.no_checksum()
+                || header.page_size != last.0.page_size
+                || previous.checked_add(1) != Some(header.min_txid.0)
+                || !file.covers_growth(count)
+            {
+                return None;
+            }
+            if header.commit < count {
+                // Pages cut off here return only if a later file supplies them.
+                pages.split_off(&(header.commit + 1));
+            }
+            pages.extend(file.pages);
+            previous = header.max_txid.0;
+            count = header.commit;
+            last = (header, file.trailer);
+        }
+        Some(Self {
+            header: Header { min_txid, ..last.0 },
+            trailer: last.1,
+            pages: pages.into_iter().collect(),
+        })
+    }
 }
 
 /// Verify bounds before retaining pages or constructing a compressed-frame

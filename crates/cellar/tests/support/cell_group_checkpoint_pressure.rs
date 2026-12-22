@@ -8,6 +8,7 @@ fn digest(pin: &CellImagePin) -> Result<[u8; 32]> {
     let mut hash = Sha256::new();
     match pin {
         CellImagePin::Empty => {}
+        CellImagePin::Pending(_) => anyhow::bail!("image is not written yet"),
         CellImagePin::Materialized(pin) => {
             let mut reader = pin.open_reader()?;
             let mut offset = 0;
@@ -58,6 +59,7 @@ pub(crate) async fn transfer_pressure(rooted: bool) -> Result<()> {
             ))
         }
         CellImagePin::Empty => anyhow::bail!("populated reader"),
+        CellImagePin::Pending(_) => anyhow::bail!("image is not written yet"),
     };
     let page_directory = cluster._root.path().join("node-1/pages");
     let old_page = marker.root().digest().unwrap();

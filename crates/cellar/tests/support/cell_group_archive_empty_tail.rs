@@ -216,6 +216,7 @@ async fn run(
                 .join(format!("e-{:08x}-{}", id.length(), hex::encode(id.bytes())))
         }
         CellImagePin::Empty => anyhow::bail!("expected populated received image"),
+        CellImagePin::Pending(_) => anyhow::bail!("image is not written yet"),
     };
     let original = std::fs::read(&physical)?;
     let mut damaged = original.clone();

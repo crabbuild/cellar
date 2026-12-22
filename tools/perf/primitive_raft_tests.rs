@@ -9,7 +9,11 @@ use cellar_ltx::{
 
 #[test]
 fn writer_disk_bank_admits_bounded_overlap_and_releases_physical_ownership() -> Result<()> {
-    let mut host = RaftHostOptions::default();
+    // Without parked writers, only commands in flight hold workspaces.
+    let mut host = RaftHostOptions {
+        warm_writers: 0,
+        ..Default::default()
+    };
     host.images.max_bytes = 128 * 1024 * 1024;
     host.execution.max_image_bytes = host.images.max_bytes / 8;
     let bounds = RootPrivateOptions::workspace_bounds(host.execution)?;

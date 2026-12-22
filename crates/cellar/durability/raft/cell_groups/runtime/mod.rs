@@ -263,6 +263,7 @@ enum Command {
     Read(Box<reads::ReadRequest>),
     Apply(CellGroupTicket, Box<PreparedGroupManifest>),
     CaptureCheckpoint(CellGroupCheckpointPool),
+    WrittenRoot,
     Status,
     WatchApply,
     RoutingStatus {
@@ -311,6 +312,7 @@ enum Response {
     Seed(Box<CellGroupSeedAuthority>),
     Membership(Box<CellGroupQuorumMembership>),
     CheckpointSource(Box<Result<CellGroupCheckpoint, CellGroupCheckpointError>>),
+    WrittenRoot(Box<PreparedGroupManifest>),
 }
 
 struct Request {
@@ -578,10 +580,32 @@ impl CellGroupRuntime {
         }
     }
 
+    /// Attach a member whose committed entries each reach its files before
+    /// they serve. The embedding prepares every apply this runtime issues.
     pub async fn attach(
         &self,
         permit: CellGroupBootstrapPermit,
         current: PreparedGroupManifest,
+    ) -> Result<(), RuntimeError> {
+        self.attach_member(permit, current, None).await
+    }
+
+    /// Attach a member that serves ordinary committed entries from memory and
+    /// writes their files later through `applier`, the owner of its stores.
+    pub(crate) async fn attach_deferred(
+        &self,
+        permit: CellGroupBootstrapPermit,
+        current: PreparedGroupManifest,
+        applier: &super::CellGroupApplier,
+    ) -> Result<(), RuntimeError> {
+        self.attach_member(permit, current, Some(applier)).await
+    }
+
+    async fn attach_member(
+        &self,
+        permit: CellGroupBootstrapPermit,
+        current: PreparedGroupManifest,
+        applier: Option<&super::CellGroupApplier>,
     ) -> Result<(), RuntimeError> {
         self.admit()?;
         // Reserve before catalog revalidation and RawNode construction, keeping
@@ -616,7 +640,7 @@ impl CellGroupRuntime {
         seed.update(history.incarnation.bytes());
         seed.update(local.identity().member.get().to_be_bytes());
         seed.update(local.identity().node.bytes());
-        let owner = self
+        let mut owner = self
             .inner
             .domain
             // Retained attachment can revalidate through S3 on the caller's
@@ -629,6 +653,9 @@ impl CellGroupRuntime {
             )))
             .await
             .map_err(|_| RuntimeError::Closed)??;
+        if let Some(applier) = applier {
+            owner.defer_apply(applier)?;
+        }
         self.send_reserved(
             Some(history),
             Command::Attach(Box::new(owner)),
@@ -1156,7 +1183,7 @@ impl CellGroupRuntime {
         self.publish_local(history, checkpoint, false).await
     }
 
-    // An idle cut has no successor ticket. Use ordinary admission and let
+    // A covered cut has no successor ticket. Use ordinary admission and let
     // the owner reject a race with apply, parking or a snapshot installation.
     pub(super) async fn checkpoint_covered(
         &self,
@@ -1170,9 +1197,31 @@ impl CellGroupRuntime {
                 RuntimeError::StaleCompletion,
             ));
         }
-        self.publish_local(history, source.prepare_publication()?, true)
+        self.publish_covered(history, source.prepare_publication()?)
             .await
             .map_err(CellGroupCheckpointError::Authority)
+    }
+
+    /// Admit a cut that the archive covers. It waits for the owner's current
+    /// turn to settle, and refuses while an apply ticket is outstanding.
+    pub(super) async fn publish_covered(
+        &self,
+        history: GroupHistory,
+        checkpoint: PreparedLocalCellGroupCheckpoint,
+    ) -> Result<(), RuntimeError> {
+        self.publish_local(history, checkpoint, true).await
+    }
+
+    /// The newest root this replica wrote and synced. Later applied entries
+    /// may already be served from memory.
+    pub(super) async fn written_root(
+        &self,
+        history: GroupHistory,
+    ) -> Result<PreparedGroupManifest, RuntimeError> {
+        match self.call(Some(history), Command::WrittenRoot, 4096).await? {
+            Response::WrittenRoot(root) => Ok(*root),
+            _ => Err(RuntimeError::Protocol("written root reply".into())),
+        }
     }
 
     async fn publish_local(

@@ -33,7 +33,7 @@ pub enum CellGroupApplyImages {
     },
 }
 
-pub(super) struct ImageApply<'a> {
+pub(in crate::raft::cell_groups) struct ImageApply<'a> {
     pub cell: &'a CellHistory,
     pub sequence: u64,
     pub schema: [u8; 32],
@@ -173,7 +173,7 @@ impl CellGroupApplyImages {
         }
     }
 
-    pub(super) fn prepare_with_image(
+    pub(in crate::raft::cell_groups) fn prepare_with_image(
         &self,
         request: ImageApply<'_>,
         verify_existing: bool,

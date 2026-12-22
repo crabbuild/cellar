@@ -56,7 +56,7 @@ fn reference(group: &GroupLog, archived: LogIndex) -> anyhow::Result<Usage> {
     }
     for entry in cache
         .entries
-        .values()
+        .range(0, u64::MAX)
         .filter(|entry| entry.index > archived.get().max(1))
     {
         expected.bytes += u64::from(protobuf::Message::compute_size(entry)) + 128;

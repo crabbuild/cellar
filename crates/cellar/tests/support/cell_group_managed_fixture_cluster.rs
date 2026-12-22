@@ -8,8 +8,8 @@ use cellar::raft::hosting::{
     CellGroupCheckpointLimits, CellGroupControllerError, CellGroupStartupError, CellRange,
     DirectoryLimits, FleetCapacityAction, FleetCapacityAttestation, FleetCapacityRequest,
     FleetCatalog, FleetCatalogError, FleetNodeState, FleetRequestIdentity, InitialMember,
-    LogOpenMode, NodeRaft, RaftCellsOperator, RaftManagedFirstGroup, RaftManagedFirstGroupRequest,
-    RaftPeerNode, RouteEpoch, RuntimeError,
+    LeadershipTransfer, LogOpenMode, NodeRaft, RaftCellsOperator, RaftManagedFirstGroup,
+    RaftManagedFirstGroupRequest, RaftPeerNode, RouteEpoch, RuntimeError,
 };
 
 pub fn counter_class() -> Result<RaftClass> {
@@ -80,6 +80,7 @@ pub async fn peer_fixture(f: &Fixture, id: u8) -> Result<Fixture> {
         cell_limits: f.cell_limits,
         sql_workers: f.sql_workers,
         warm_writers: f.warm_writers,
+        written_applies: f.written_applies,
         ordinary_admission: f.ordinary_admission,
         max_dispatch_invocations: f.max_dispatch_invocations,
         max_pending_transactions: f.max_pending_transactions,
@@ -236,6 +237,32 @@ pub async fn leader(hosts: &[RaftCells], history: GroupHistory) -> Result<usize>
     observed.with_context(|| {
         format!("managed group leader deadline history={history:?} latest={latest:?}")
     })?
+}
+
+/// Hands the group to `node`, unless it leads already, and waits until it does.
+pub async fn move_leader(hosts: &[RaftCells], history: GroupHistory, node: usize) -> Result<()> {
+    let current = leader(hosts, history).await?;
+    if current != node {
+        let group = RaftCellsOperator::new(&hosts[current]).group(history)?;
+        let progress = group.replication_status(TIMEOUT).await?;
+        group
+            .transfer_leadership(
+                LeadershipTransfer {
+                    target: MemberId::new(node as u64 + 1)?,
+                    expected_term: progress.term,
+                    expected_revision: progress.membership_revision,
+                },
+                TIMEOUT,
+            )
+            .await?;
+    }
+    tokio::time::timeout(TIMEOUT, async {
+        while leader(hosts, history).await? != node {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        Ok(())
+    })
+    .await?
 }
 
 pub async fn close_group_nodes(nodes: Vec<Node>, hosts: &[RaftCells]) -> Result<()> {

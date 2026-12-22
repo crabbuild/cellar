@@ -596,24 +596,18 @@ impl CellCommandInvocation {
     }
 
     pub async fn begin(&mut self) -> Result<(), CellCommandError> {
-        self.dispatched = true;
-        let result = if self.remote_route.is_some() {
-            self.session.begin_current().await
-        } else {
-            self.session.begin().await
-        }
-        .map_err(CellDispatchError::routing);
-        let attempt = result.map_err(|e| self.error(e))?;
-        if self
-            .remote_route
-            .as_ref()
-            .is_some_and(|expected| !expected.matches(attempt.route()))
-        {
+        if self.remote_route.is_some() {
             return Err(self.error(CellDispatchError::Invalid(
                 "remote command destination route",
             )));
         }
-        self.attempt = Some(attempt);
+        self.dispatched = true;
+        let result = self
+            .session
+            .begin()
+            .await
+            .map_err(CellDispatchError::routing);
+        self.attempt = Some(result.map_err(|e| self.error(e))?);
         self.dispatched = false;
         Ok(())
     }

@@ -7,7 +7,7 @@ async fn close_retains_service_admission_until_the_actual_worker_exits() {
     let domain = crate::sdk::ExecutionDomain::new(tokio::runtime::Handle::current());
     domain
         .run(async {
-            let services = Services::new(128, 1);
+            let services = Services::new(Budget::new(128, 1), Budget::new(256, 2));
             let worker = services
                 .register(ControlServiceKind::Partition, 64)
                 .unwrap();
@@ -39,6 +39,7 @@ async fn close_retains_service_admission_until_the_actual_worker_exits() {
             drop(worker);
             services.close().await;
             assert_eq!(services.memory.usage(), (0, 0));
+            assert_eq!(services.ingress.usage(), (0, 0));
         })
         .await
         .unwrap();

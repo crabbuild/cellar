@@ -8,6 +8,10 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 pub const EXTENT_BYTES: u64 = 4 * 1024 * 1024;
+/// Content under one digest within an extent. An extent commits to the ordered
+/// digests of its chunks, so changing one page rehashes neither its neighbors
+/// nor the rest of the image.
+pub const CHUNK_BYTES: usize = 4096;
 const DEPTH: u8 = 12;
 const MAGIC: &[u8; 8] = b"CLEXT001";
 const HEADER_BYTES: usize = 112;
@@ -36,6 +40,73 @@ pub enum RootError {
     RootDigest,
 }
 
+/// Content digest of one chunk.
+pub(crate) type ChunkDigest = [u8; 32];
+
+fn chunk_hasher() -> Sha256 {
+    let mut hash = Sha256::new();
+    hash.update(b"cellar.extent-chunk.v1\0");
+    hash
+}
+
+pub(crate) fn chunk_digest(bytes: &[u8]) -> ChunkDigest {
+    let mut hash = chunk_hasher();
+    hash.update(bytes);
+    hash.finalize().into()
+}
+
+/// Hashes one extent's bytes in order, however they are divided.
+#[derive(Clone)]
+pub(crate) struct ExtentHasher {
+    chunks: Vec<ChunkDigest>,
+    chunk: Sha256,
+    filled: usize,
+}
+
+impl ExtentHasher {
+    pub(crate) fn new() -> Self {
+        Self {
+            chunks: Vec::new(),
+            chunk: chunk_hasher(),
+            filled: 0,
+        }
+    }
+
+    pub(crate) fn update(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            let (part, rest) = bytes.split_at(bytes.len().min(CHUNK_BYTES - self.filled));
+            self.chunk.update(part);
+            self.filled += part.len();
+            if self.filled == CHUNK_BYTES {
+                self.finish_chunk();
+            }
+            bytes = rest;
+        }
+    }
+
+    fn finish_chunk(&mut self) {
+        let chunk = std::mem::replace(&mut self.chunk, chunk_hasher());
+        self.chunks.push(chunk.finalize().into());
+        self.filled = 0;
+    }
+
+    /// Whether exactly this extent's bytes were hashed.
+    pub(crate) fn matches(self, id: ExtentId) -> bool {
+        self.finish(id.length).is_ok_and(|(actual, _)| actual == id)
+    }
+
+    pub(crate) fn finish(mut self, length: u32) -> Result<(ExtentId, Vec<ChunkDigest>), RootError> {
+        let hashed = self.chunks.len() * CHUNK_BYTES + self.filled;
+        if hashed != length as usize {
+            return Err(RootError::Geometry);
+        }
+        if self.filled != 0 {
+            self.finish_chunk();
+        }
+        Ok((ExtentId::from_chunks(length, &self.chunks)?, self.chunks))
+    }
+}
+
 /// Content identity of one nonempty extent. Its length is included in the hash.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ExtentId {
@@ -51,24 +122,16 @@ impl ExtentId {
         Ok(Self { digest, length })
     }
 
-    pub(crate) fn stream_hasher(self) -> Sha256 {
-        Self::new_hasher(self.length)
-    }
-
-    pub(crate) fn new_hasher(length: u32) -> Sha256 {
-        let mut hash = hash_prefix(b"extent");
-        hash.update(4u64.to_be_bytes());
-        hash.update(length.to_be_bytes());
-        hash.update(u64::from(length).to_be_bytes());
-        hash
-    }
-
-    pub(crate) fn from_stream(length: u32, hash: Sha256) -> Result<Self, RootError> {
-        if length == 0 || u64::from(length) > EXTENT_BYTES {
+    /// The identity of an extent whose chunks have exactly these digests.
+    pub(crate) fn from_chunks(length: u32, chunks: &[ChunkDigest]) -> Result<Self, RootError> {
+        if length == 0
+            || u64::from(length) > EXTENT_BYTES
+            || chunks.len() != (length as usize).div_ceil(CHUNK_BYTES)
+        {
             return Err(RootError::Geometry);
         }
         Ok(Self {
-            digest: hash.finalize().into(),
+            digest: hash(b"extent", &[&length.to_be_bytes(), chunks.as_flattened()]),
             length,
         })
     }
@@ -77,11 +140,11 @@ impl ExtentId {
         if bytes.is_empty() || bytes.len() as u64 > EXTENT_BYTES {
             return Err(RootError::Geometry);
         }
-        let length = bytes.len() as u32;
-        Ok(Self {
-            digest: hash(b"extent", &[&length.to_be_bytes(), bytes]),
-            length,
-        })
+        let chunks = bytes
+            .chunks(CHUNK_BYTES)
+            .map(chunk_digest)
+            .collect::<Vec<_>>();
+        Self::from_chunks(bytes.len() as u32, &chunks)
     }
 
     pub fn bytes(self) -> [u8; 32] {

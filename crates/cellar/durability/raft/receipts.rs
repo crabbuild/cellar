@@ -15,6 +15,13 @@ mod tests;
 
 pub(crate) const SETTLE_INVOCATION: &str = "__sys_raft_invocation_settle";
 
+/// Stateless calls share one client and mint their own time-ordered sequences.
+/// That stream has gaps: only a retained receipt or the expired floor settles a
+/// sequence. Every other client is one caller's contiguous stream.
+pub(super) fn stateless(client: ClientId) -> bool {
+    client == crate::application::consensus::sql_ingress_identity::client()
+}
+
 // Erase the 32-byte tentative claim on entry. In SQLite's current file format,
 // changing owner 4 to 1 also frees one packed byte, so replace both with 33
 // zero bytes. They survive running checkpoints and interruption.
@@ -69,13 +76,15 @@ fn observe_invocation(
     if id.sequence() <= floor {
         return Ok(InvocationObservation::Expired);
     }
-    if id.sequence() > last {
+    let stateless = stateless(id.client);
+    if id.sequence() > last && !stateless {
         return Ok(InvocationObservation::Absent);
     }
-    read_receipt_metadata(connection, id)?
-        .map(Box::new)
-        .map(InvocationObservation::Retained)
-        .ok_or_else(corrupt)
+    match read_receipt_metadata(connection, id)? {
+        Some(receipt) => Ok(InvocationObservation::Retained(Box::new(receipt))),
+        None if stateless => Ok(InvocationObservation::Absent),
+        None => Err(corrupt()),
+    }
 }
 
 fn read_receipt_metadata(
@@ -743,7 +752,7 @@ pub(super) fn lookup_cell_identity_admitted(
     mut reserve_result: impl FnMut(usize) -> Result<(), ExecutionError>,
 ) -> Result<Option<StoredReceipt>, ExecutionError> {
     if !has_receipt_schema(connection, cell_sequence)? {
-        return if request.id.sequence() == 1 {
+        return if request.id.sequence() == 1 || stateless(request.id.client) {
             Ok(None)
         } else {
             Err(ExecutionError::Refused(CommandFailure::SequenceGap {
@@ -804,8 +813,14 @@ fn inspect_identity_state(
     if sequence <= floor {
         return Err(ExecutionError::Refused(CommandFailure::CommandExpired));
     }
-    if sequence <= last {
-        if let Some(receipt) = source_receipt_bank::read(connection, request.id)? {
+    let stateless = stateless(request.id.client);
+    if sequence <= last || stateless {
+        let banked = if stateless {
+            None
+        } else {
+            source_receipt_bank::read(connection, request.id)?
+        };
+        if let Some(receipt) = banked {
             if receipt.operation != request.operation
                 || receipt.contract_digest != request.contract_digest
                 || receipt.request_digest != request.request_digest
@@ -840,6 +855,11 @@ fn inspect_identity_state(
             )
             .optional()
             .map_err(storage)?;
+        if length.is_none() && stateless {
+            return Ok(Identity::Vacant {
+                new_client: state.is_none(),
+            });
+        }
         if length.is_none_or(|n| n < 0 || n as u64 > limits.max_result_bytes as u64) {
             return Err(corrupt());
         }
@@ -1090,10 +1110,18 @@ fn record_row(
     let compact = source_receipt_bank::record(connection, request, &result, binding_recovery_pin)?;
     let id = request.id.client.bytes();
     let sequence = request.id.sequence().to_be_bytes();
-    connection.execute(
+    // A stateless stream has no successor to track, so its row changes only when
+    // the floor moves. Each such call then writes one page fewer.
+    let client = if stateless(request.id.client) {
+        "INSERT INTO __sys_raft_clients(client_id,last_sequence,expired_through)
+        VALUES(?1,?2,?3) ON CONFLICT(client_id) DO NOTHING"
+    } else {
         "INSERT INTO __sys_raft_clients(client_id,last_sequence,expired_through)
         VALUES(?1,?2,?3) ON CONFLICT(client_id) DO UPDATE SET
-        last_sequence=excluded.last_sequence,owner_reserved=0",
+        last_sequence=excluded.last_sequence,owner_reserved=0"
+    };
+    connection.execute(
+        client,
         params![
             id.as_slice(),
             sequence.as_slice(),
@@ -1152,7 +1180,8 @@ pub(super) fn prune(
 ) -> Result<(), ExecutionError> {
     let (last, floor) =
         client(connection, id)?.ok_or(ExecutionError::Invalid("unknown receipt client"))?;
-    if through < floor || through > last {
+    let stateless = stateless(id);
+    if through < floor || (through > last && !stateless) {
         return Err(ExecutionError::Invalid("receipt expiry floor"));
     }
     let count: u64 = connection
@@ -1173,7 +1202,8 @@ pub(super) fn prune(
             |row| row.get::<_, bool>(0),
         )
         .map_err(storage)?;
-    if count != through - floor || overlap {
+    // Gaps are ordinary in a stateless stream, so its count proves nothing.
+    if (count != through - floor && !stateless) || overlap {
         return Err(corrupt());
     }
     let retained: bool = connection
@@ -1210,11 +1240,30 @@ pub(super) fn prune(
     crate::storage::raft_bindings::prune_resolved(connection, id, through).map_err(storage)?;
     connection
         .execute(
-            "UPDATE __sys_raft_clients SET expired_through=?2 WHERE client_id=?1",
+            "UPDATE __sys_raft_clients SET expired_through=?2,last_sequence=max(last_sequence,?2)
+             WHERE client_id=?1",
             params![id.bytes().as_slice(), through.to_be_bytes().as_slice()],
         )
         .map_err(storage)?;
     Ok(())
+}
+
+/// Whether the oldest stateless receipt expired before `cut`. Sequences follow
+/// the clock, so one row at the left edge of the primary key answers this.
+pub(super) fn stateless_expired(connection: &Connection, cut: u64) -> Result<bool, ExecutionError> {
+    let client = crate::application::consensus::sql_ingress_identity::client();
+    let oldest: Option<Vec<u8>> = connection
+        .query_row(
+            "SELECT retry_until FROM __sys_raft_receipts WHERE client_id=?1 ORDER BY sequence LIMIT 1",
+            [client.bytes().as_slice()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(storage)?;
+    Ok(oldest
+        .map(number)
+        .transpose()?
+        .is_some_and(|until| until < cut))
 }
 
 /// A contiguous prefix is eligible only if its receipts no longer own live

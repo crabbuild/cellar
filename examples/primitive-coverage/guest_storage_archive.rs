@@ -467,7 +467,9 @@ fn inspect_image<T>(
                 read_services(),
             )?,
         ),
-        CellImagePin::Empty => anyhow::bail!("guest cell has no archived image"),
+        CellImagePin::Empty | CellImagePin::Pending(_) => {
+            anyhow::bail!("guest cell has no archived image")
+        }
     };
     inspect(layout, database.connection())
 }

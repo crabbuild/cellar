@@ -146,6 +146,7 @@ impl State {
         let mut writer = Some(writer);
         let mut reading = None;
         let mut writing = None;
+        let mut timer = None;
         let mut stop = self.stop.subscribe();
         let mut peer_stop = pool.stop.subscribe();
         let mut input_closed = false;
@@ -153,14 +154,13 @@ impl State {
             if *stop.borrow() || *peer_stop.borrow() {
                 return Err(TransportError::Closed);
             }
-            if pending
-                .front()
-                .is_some_and(|p| p.written && p.outcome.is_some() && !self.current(&p.request))
-            {
-                return Err(TransportError::StalePeer);
-            }
-            if let Some(mut completed) = pending.pop_front_if(|p| p.written && p.outcome.is_some())
-            {
+            // Several answers can arrive before their frames' shared write ends.
+            // Release them all then: no later event would wake this loop.
+            while let Some(front) = pending.front().filter(|p| p.written && p.outcome.is_some()) {
+                if !self.current(&front.request) {
+                    return Err(TransportError::StalePeer);
+                }
+                let mut completed = pending.pop_front().expect("completed control frame");
                 let result = completed.outcome.take().expect("observed reply");
                 if result.is_ok() {
                     // Base reuse on the admitted frame's original I/O bound,
@@ -176,56 +176,78 @@ impl State {
                     Err(_) => return Ok(()),
                 }
             }
-            if let Some(next) = pending.back_mut().filter(|p| p.tag.is_none()) {
-                if !self.current(&next.request) {
-                    return Err(TransportError::StalePeer);
+            while pending.len() < WINDOW {
+                let Ok(request) = requests.try_recv() else {
+                    break;
+                };
+                pending.push_back(Pending::new(self, request));
+            }
+            if writer.is_some() && pending.iter().any(|p| p.tag.is_none()) {
+                // Frames that wait together leave in one write.
+                let mut frames = Vec::new();
+                for next in pending.iter_mut().filter(|p| p.tag.is_none()) {
+                    if !self.current(&next.request) {
+                        return Err(TransportError::StalePeer);
+                    }
+                    let head = frame::request_head(
+                        &self.auth,
+                        exporter,
+                        &next.request.header,
+                        next.request.body.len(),
+                        &self.options,
+                    )?;
+                    next.tag = Some(head.tag);
+                    push_frame(&mut frames, &head, &std::mem::take(&mut next.request.body));
                 }
-                let head = frame::request_head(
-                    &self.auth,
-                    exporter,
-                    &next.request.header,
-                    next.request.body.len(),
-                    &self.options,
-                )?;
-                next.tag = Some(head.tag);
-                let body = std::mem::take(&mut next.request.body);
                 writing = Some(Box::pin(write_control(
                     writer.take().expect("one control writer"),
-                    head,
-                    body,
+                    frames,
                 )));
             }
-            if reading.is_none() && pending.front().is_some_and(|p| p.outcome.is_none()) {
+            // A peer may stop reading until it has room to answer. Take each
+            // answer as it comes, even while its frame's shared write goes on.
+            let unanswered = pending.iter().find(|p| p.outcome.is_none());
+            if reading.is_none() && unanswered.is_some_and(|p| p.tag.is_some()) {
                 reading = Some(Box::pin(read_control(
                     reader.take().expect("one control reader"),
                     &self.options,
                 )));
             }
             let deadline = pending.front().expect("active control frame").deadline;
-            let mut timeout = self
-                .domain
-                .sleep_until(deadline)
-                .map_err(|_| TransportError::Closed)?;
+            if timer.as_ref().is_none_or(|(at, _)| *at != deadline) {
+                let sleep = self
+                    .domain
+                    .sleep_until(deadline)
+                    .map_err(|_| TransportError::Closed)?;
+                timer = Some((deadline, sleep));
+            }
+            let (_, timeout) = timer.as_mut().expect("active control timer");
             // Keep each read/write future alive across every select iteration:
             // dropping a partially completed frame would corrupt the stream.
             crate::asyncrt::select! {
                 _ = stop.changed() => return Err(TransportError::Closed),
                 _ = peer_stop.changed() => return Err(TransportError::StalePeer),
-                _ = &mut timeout => return Err(TransportError::Timeout),
+                _ = &mut *timeout => return Err(TransportError::Timeout),
                 result = async { writing.as_mut().expect("active writer").await }, if writing.is_some() => {
                     let (next_writer, result) = result;
                     writing = None;
                     writer = Some(next_writer);
                     result?;
-                    pending.back_mut().expect("writing frame").written = true;
+                    // One write is active at a time, and it took every tagged frame.
+                    for sent in pending.iter_mut().filter(|p| p.tag.is_some()) {
+                        sent.written = true;
+                    }
                 },
                 result = async { reading.as_mut().expect("active reader").await }, if reading.is_some() => {
                     let (next_reader, response) = result;
                     reading = None;
                     reader = Some(next_reader);
-                    let next = pending.front_mut().expect("reply owner");
+                    let next = pending
+                        .iter_mut()
+                        .find(|p| p.outcome.is_none())
+                        .expect("reply owner");
                     let result = match response?.response(
-                        &self.auth, exporter, &next.request.header, &next.tag.expect("sent frame tag"),
+                        &self.auth, exporter, &next.tag.expect("sent frame tag"),
                     )? {
                         Disposition::Accepted if self.current(&next.request) => Ok(()),
                         Disposition::Accepted | Disposition::StalePeer => Err(TransportError::StalePeer),
@@ -236,7 +258,7 @@ impl State {
                     next.outcome = Some(result.clone());
                     result?;
                 },
-                request = requests.recv(), if writer.is_some() && pending.len() < WINDOW && !input_closed => {
+                request = requests.recv(), if pending.len() < WINDOW && !input_closed => {
                     match request {
                         Some(request) => pending.push_back(Pending::new(self, request)),
                         None => input_closed = true,
@@ -249,10 +271,9 @@ impl State {
 
 async fn write_control<W: AsyncWrite + Unpin>(
     mut writer: W,
-    head: FrameHead,
-    body: Vec<u8>,
+    mut frames: Vec<u8>,
 ) -> (W, Result<(), TransportError>) {
-    let result = write_frame(&mut writer, &head, &body).await;
+    let result = write_shared(&mut writer, &mut frames).await;
     (writer, result)
 }
 

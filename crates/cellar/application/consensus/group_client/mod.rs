@@ -145,7 +145,6 @@ mod segment_reclamation;
 mod services;
 mod sql_ingress;
 pub(crate) use sql_ingress::retry_command;
-mod sql_ingress_hints;
 mod sql_ingress_lanes;
 mod startup;
 mod stop;
@@ -175,7 +174,7 @@ struct Core {
     close_limits: crate::raft::operations::RaftCloseReportLimits,
     services: Arc<services::Services>,
     managed: Option<crate::raft::fleet_catalog::FleetHostAuthorization>,
-    fleet_inspection: Option<crate::raft::fleet_catalog::FleetTrustReader>,
+    fleet_inspection: Option<directory::InspectionReader>,
     transport: crate::raft::transport::RaftTransport,
     archive_io: Option<crate::raft::cell_groups::CellGroupArchivePool>,
     node_profile: Option<crate::raft::inspection::RaftNodeProfile>,
@@ -288,17 +287,19 @@ impl RaftCells {
             resources,
             close_limits: options.close_report,
             services: services::Services::new(
-                options.max_control_bytes,
-                options.max_control_requests,
+                crate::raft::budget::Budget::new(
+                    options.max_control_bytes,
+                    options.max_control_requests,
+                ),
+                crate::raft::budget::Budget::new(options.max_pending_bytes, options.max_requests),
             ),
             managed: options
                 .managed
                 .as_ref()
                 .map(|managed| managed.authorization.clone()),
-            fleet_inspection: options
-                .managed
-                .as_ref()
-                .map(|managed| managed.authorization.trust_reader()),
+            fleet_inspection: options.managed.as_ref().map(|managed| {
+                directory::InspectionReader::new(managed.authorization.trust_reader())
+            }),
             transport,
             archive_io,
             node_profile: options.node_profile.clone(),
@@ -459,6 +460,12 @@ impl RaftCellsOperator<'_> {
     #[doc(hidden)]
     pub fn hold_control_metadata(&self, bytes: usize) -> Option<impl Send + Sync + 'static> {
         self.cells.control_budget().acquire(bytes)
+    }
+
+    /// Verification only: hold application ingress credit the same way.
+    #[doc(hidden)]
+    pub fn hold_ingress(&self, bytes: usize) -> Option<impl Send + Sync + 'static> {
+        self.cells.ingress_budget().acquire(bytes)
     }
 
     pub fn performance(&self) -> super::performance::RaftPerformanceSnapshot {

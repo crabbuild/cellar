@@ -17,6 +17,7 @@ pub(crate) mod completion;
 pub(crate) mod coordination_index;
 pub(crate) mod disaster;
 pub(crate) mod effects;
+mod entry_log;
 pub(crate) mod execution;
 mod filesystem;
 pub(crate) mod fleet_catalog;

@@ -59,6 +59,9 @@ pub(super) struct Services {
     state: Mutex<State>,
     finished: Notify,
     pub(super) memory: Arc<Budget>,
+    /// Application calls from their ingress to their reply. They never spend
+    /// control credit, and administration never waits behind them.
+    pub(super) ingress: Arc<Budget>,
 }
 
 pub(crate) struct ControlServiceLease {
@@ -107,11 +110,12 @@ impl Drop for ControlServiceLease {
 }
 
 impl Services {
-    pub(super) fn new(bytes: usize, items: usize) -> Arc<Self> {
+    pub(super) fn new(memory: Arc<Budget>, ingress: Arc<Budget>) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(State::default()),
             finished: Notify::new(),
-            memory: Budget::new(bytes, items),
+            memory,
+            ingress,
         })
     }
 
@@ -292,6 +296,10 @@ impl RaftCells {
 
     pub(crate) fn control_budget(&self) -> &Arc<Budget> {
         &self.handle.core.services.memory
+    }
+
+    pub(crate) fn ingress_budget(&self) -> &Arc<Budget> {
+        &self.handle.core.services.ingress
     }
 
     pub(crate) fn register_control_service(

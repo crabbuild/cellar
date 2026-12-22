@@ -174,8 +174,9 @@ struct PendingCell {
     prepared: CellPreparedCommand,
     request: CommandRequest,
     result: CellVersion,
-    _preview: Preview,
-    _prepared_image: std::sync::Arc<super::CellPreparedImage>,
+    /// Absent when capture proved the files and apply needs no image yet.
+    _preview: Option<Preview>,
+    _prepared_image: Option<std::sync::Arc<super::CellPreparedImage>>,
     submitted: bool,
     rpc_step: Option<u64>,
     rpc_prior_steps: u64,
@@ -281,23 +282,40 @@ impl WarmCellWriter {
         self.resume_checked(authority)
     }
 
+    /// Lend this writer's connection to one read-only query of exactly the
+    /// image it captured last. Fresh authority selects that image; the writer
+    /// supplies only its bytes.
+    pub(crate) fn lend_query(
+        &mut self,
+        image: cellar_logic::cell_group::CellImage,
+    ) -> Option<crate::storage::ImmutableQuery> {
+        self.working.lend_query(image)
+    }
+
+    /// Take the connection back. After an error the writer must close: no
+    /// command can use it again.
+    pub(crate) fn restore_query(
+        &mut self,
+        query: crate::storage::ImmutableQuery,
+    ) -> Result<(), ExecutionError> {
+        self.working.restore_query(query).map_err(storage)
+    }
+
     fn resume_checked(
         self,
         authority: CellExecutionAuthority,
     ) -> Result<CellPrivateExecutor, WarmResumeRefusal> {
         if authority.check().is_err()
+            || self.working.database().quiescent().is_none()
             || authority.route().schema_digest != self.options.application_digest
             || !self.working.matches_cell(&self.options, authority.image())
         {
             return Err(Box::new((self, authority)));
         }
-        // A quarantined inventory admits no new writer. Opening reports it.
-        if self
-            .options
-            .images
-            .root_store()
-            .is_some_and(|store| store.usage().map_or(true, |usage| usage.quarantined))
-        {
+        // The writer's complete disk bounds are reserved again before it can
+        // write. A full or quarantined inventory refuses here; opening then
+        // waits for capacity or reports the failure.
+        if self.working.resume(&self.options).is_err() {
             return Err(Box::new((self, authority)));
         }
         if self
@@ -351,7 +369,10 @@ impl CellPrivateRetirement {
     ) -> Result<(), ExecutionError> {
         use crate::raft::performance::Operation;
         let timer = performance.map(|p| p.timer(Operation::SqlCleanupPreviewRetire));
-        let retired = self.images.retire(&self.pending._preview).map_err(storage);
+        let retired = match &self.pending._preview {
+            Some(preview) => self.images.retire(preview).map_err(storage),
+            None => Ok(()),
+        };
         if let Some(timer) = timer {
             timer.finish(retired.is_ok());
         }
@@ -370,6 +391,17 @@ impl CellPrivateRetirement {
 }
 
 impl CellPrivateCleanup {
+    /// A parked writer whose proposal had no image of its own leaves only
+    /// memory and a log reservation to release.
+    pub(crate) fn is_light(&self) -> bool {
+        self.options.is_none()
+            && self.lock.is_none()
+            && self
+                .retirement
+                .as_ref()
+                .is_none_or(|retirement| retirement.pending._preview.is_none())
+    }
+
     /// A workspace rejected before a SQLite writer or lock was adopted.
     pub(crate) fn unopened_workspace(options: RootPrivateOptions) -> Self {
         Self {
@@ -518,6 +550,9 @@ impl CellPrivateExecutor {
         if authority.route().schema_digest != options.application_digest {
             return Err(ExecutionError::Invalid("cell execution schema"));
         }
+        // SQLite opens a written image. Write one still selected from the log
+        // before this producer owns a private directory.
+        let base = authority.image().sealed()?;
         let filesystem = options.host.filesystem();
         let directory = options.directory.clone();
         let mut acquired = None;
@@ -546,7 +581,7 @@ impl CellPrivateExecutor {
         };
         let working = match WorkingImage::open_cell(
             &options,
-            authority.image(),
+            &base,
             cell_image_history_digest(&authority.cell().version.history),
         ) {
             Ok(working) => working,
@@ -992,7 +1027,7 @@ impl CellPrivateExecutor {
             let database = self
                 .options
                 .images
-                .read_cell(&self.options, authority.image())
+                .read_cell(&self.options, &authority.image().sealed()?)
                 .map_err(storage)?;
             inspect(database.connection())?
         };
@@ -1181,7 +1216,7 @@ impl CellPrivateExecutor {
                 let database = self
                     .options
                     .images
-                    .read_cell(&self.options, authority.image())
+                    .read_cell(&self.options, &authority.image().sealed()?)
                     .map_err(storage)?;
                 inspect(database.connection())
             }
@@ -1240,10 +1275,9 @@ impl CellPrivateExecutor {
         let pending = self.pending.as_ref().ok_or(ExecutionError::Uncertain)?;
         // Only exact committed/reconciliation authority retires a private
         // preview. Pending retains its live pin through physical settlement.
-        self.options
-            .images
-            .retire(&pending._preview)
-            .map_err(storage)?;
+        if let Some(preview) = &pending._preview {
+            self.options.images.retire(preview).map_err(storage)?;
+        }
         pending
             .prepared
             .release_log_reservation()
@@ -1262,7 +1296,7 @@ impl CellPrivateExecutor {
         let database = self
             .options
             .images
-            .read_cell(&self.options, authority.image())
+            .read_cell(&self.options, &authority.image().sealed()?)
             .map_err(storage)?;
         let receipt = receipts::preflight(database.connection(), request, &self.options.limits)?
             .ok_or(ExecutionError::Invalid("committed cell receipt missing"))?;
@@ -1349,6 +1383,10 @@ impl CellPrivateExecutor {
                 .options
                 .images
                 .has_warm_workspace_headroom(self.options.limits)
+            && self
+                .working
+                .as_ref()
+                .is_some_and(|working| working.idle(&self.options).is_ok())
         {
             if let (Some(working), Some(lock)) = (self.working.take(), self.lock.take()) {
                 let warm = WarmCellWriter {

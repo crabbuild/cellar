@@ -21,8 +21,7 @@ impl Db {
         page_size: u32,
         max_wal_bytes: u64,
     ) -> Result<[u8; 32]> {
-        let mut overlay =
-            CommittedOverlay::open(self, length, page_size, max_wal_bytes, None, false)?;
+        let mut overlay = CommittedOverlay::open(self, length, page_size, max_wal_bytes, None)?;
         let mut hash = Sha256::new();
         let mut offset = 0;
         while offset < length {

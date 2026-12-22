@@ -21,6 +21,9 @@ pub(crate) struct CapturedUpdate {
     pub base: LtxImage,
     pub result: LtxImage,
     pub files: Vec<LtxUpdate>,
+    /// The files were checked, page by page, to turn the base into the image
+    /// SQLite committed. Without this they must be replayed before proposal.
+    pub proven: bool,
 }
 
 pub(crate) struct CapturedUpdateRef<'a> {
@@ -164,7 +167,7 @@ impl Working {
         let base_state = base
             .map(GenerationPin::state)
             .unwrap_or(ImageState::empty(1)?);
-        let (result_position, files) = capture_update(
+        let (result_position, files, _) = capture_update(
             &mut self.capture,
             &self.database,
             &options.limits,
@@ -189,6 +192,7 @@ impl Working {
             base: image_position(base_state),
             result: image_position(result),
             files,
+            proven: false,
         };
         self.frozen = Some(result);
         Ok(update)
@@ -244,7 +248,7 @@ pub(super) fn capture_update(
     database: &CommandDatabase,
     policy: &super::execution::ExecutionLimits,
     base_txid: TXID,
-) -> Result<(cellar_ltx::Pos, Vec<LtxUpdate>)> {
+) -> Result<(cellar_ltx::Pos, Vec<LtxUpdate>, Vec<ltx::BoundedLtx>)> {
     let limits = policy.envelope;
     let captured = capture.capture_with_limits(
         limits.max_files,
@@ -322,9 +326,13 @@ pub(super) fn capture_update(
             decoded_bytes: verified.decoded_bytes(),
             bytes,
         };
-        ensure!(files.insert(min, update).is_none(), "duplicate L0 range");
+        ensure!(
+            files.insert(min, (update, verified)).is_none(),
+            "duplicate L0 range"
+        );
     }
-    Ok((result_position, files.into_values().collect()))
+    let (files, decoded) = files.into_values().unzip();
+    Ok((result_position, files, decoded))
 }
 
 /// Derive a physical lookup identity; independent replay still verifies it.

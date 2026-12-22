@@ -302,7 +302,8 @@ impl Images {
 
     fn retain(&mut self, root: &PreparedGroupManifest) -> Result<()> {
         root.images.visit(&mut |_, _, pin, _, _| {
-            match (&mut *self, pin) {
+            // A pending image has no root of its own yet; keep what it changes.
+            match (&mut *self, &pin.written()) {
                 (_, CellImagePin::Empty) => (),
                 (Self::Materialized(store, refs), CellImagePin::Materialized(pin))
                     if store.owns(pin) =>

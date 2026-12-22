@@ -7,7 +7,7 @@
 use super::{
     image::{CacheLimits, ExtentImage, ExtentSource},
     store::{NodeWorkspace, SealedImageRoot, StoreError},
-    tree::{ExtentManifest, Geometry, ImageBinding, EXTENT_BYTES},
+    tree::{ChunkDigest, ExtentHasher, ExtentManifest, Geometry, ImageBinding, EXTENT_BYTES},
 };
 use crate::{
     paged_vfs,
@@ -15,7 +15,6 @@ use crate::{
     FileSystem, HostFile,
 };
 use rusqlite::ffi;
-use sha2::{Digest, Sha256};
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
@@ -24,6 +23,9 @@ use std::{
 #[cfg(test)]
 #[path = "working_tests.rs"]
 mod tests;
+
+/// Base extents whose chunk digests one workspace keeps, at most 32 KiB each.
+const MAX_RETAINED_DIGESTS: usize = 64;
 
 pub struct WorkspaceOptions {
     pub path: PathBuf,
@@ -260,10 +262,12 @@ pub(crate) trait MainFile {
     fn truncate(&mut self, size: u64) -> Result<(), i32>;
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct Slot {
     hydrated: bool,
     written_at: u64,
+    /// Digests of the complete base extent that was copied here.
+    base: Option<Arc<[ChunkDigest]>>,
 }
 
 struct State {
@@ -346,7 +350,7 @@ impl MainWorkspace {
                 .verify_extent(u32::try_from(index).map_err(|_| ffi::SQLITE_IOERR_READ)?)
                 .map_err(|_| ffi::SQLITE_IOERR_READ)?;
         }
-        let mut source_hash = Sha256::new();
+        let mut source = ExtentHasher::new();
         while offset < end {
             let count = (end - offset).min(65536) as usize;
             let bytes = self
@@ -359,7 +363,7 @@ impl MainWorkspace {
                 state.failed = true;
                 return Err(error);
             }
-            source_hash.update(&bytes);
+            source.update(&bytes);
             state.bytes_faulted = state
                 .bytes_faulted
                 .checked_add(count as u64)
@@ -370,23 +374,35 @@ impl MainWorkspace {
         // copy of its authenticated base. Check it independently before marking
         // the extent hydrated, including a surviving prefix after truncation.
         if start < end {
+            let length = (end - start) as u32;
             let verified = (|| {
-                let mut hash = Sha256::new();
+                let mut copy = ExtentHasher::new();
                 let mut offset = start;
                 while offset < end {
                     let mut bytes = vec![0; (end - offset).min(65536) as usize];
                     file.read(offset, &mut bytes)?;
-                    hash.update(&bytes);
+                    copy.update(&bytes);
                     offset += bytes.len() as u64;
                 }
-                if hash.finalize() != source_hash.finalize() {
+                let copy = copy.finish(length).map_err(|_| ffi::SQLITE_IOERR_DATA)?;
+                if source.finish(length).ok().as_ref() != Some(&copy) {
                     return Err(ffi::SQLITE_IOERR_DATA);
                 }
-                Ok(())
+                Ok(copy)
             })();
-            if let Err(error) = verified {
-                state.failed = true;
-                return Err(error);
+            let (id, digests) = match verified {
+                Ok(copy) => copy,
+                Err(error) => {
+                    state.failed = true;
+                    return Err(error);
+                }
+            };
+            let retained = state.slots.iter().filter(|slot| slot.base.is_some());
+            if retained.count() < MAX_RETAINED_DIGESTS
+                && u32::try_from(index)
+                    .is_ok_and(|index| self.base.manifest().extent(index) == Some(id))
+            {
+                state.slots[index].base = Some(digests.into());
             }
         }
         state.slots[index].hydrated = true;
@@ -555,6 +571,13 @@ impl MainWorkspace {
                 .filter_map(|(index, slot)| (slot.written_at > since).then_some(index as u32))
                 .collect(),
         })
+    }
+
+    /// Digests of one complete base extent, as copied into the main file. The
+    /// caller tracks every later change to it.
+    pub fn base_chunks(&self, index: u32) -> Option<Arc<[ChunkDigest]>> {
+        let state = self.state().ok()?;
+        state.slots.get(index as usize)?.base.clone()
     }
 
     pub fn unchanged(&self, sequence: u64) -> Result<(), i32> {

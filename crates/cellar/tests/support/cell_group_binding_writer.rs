@@ -4,7 +4,6 @@
 
 use super::rpc_progress::physical;
 use super::*;
-use cellar::raft::hosting::RaftCellsOperator;
 use std::sync::atomic::AtomicBool;
 
 const SCRIPT: &str = "binding-writer-service";
@@ -169,22 +168,7 @@ async fn run(rooted: bool, store: Arc<catalog_fault::Store>) -> Result<()> {
             let child_group = named_service::activate_at(&cluster, "binding-writer", 0).await?;
             let source_node = managed_fixture::leader(&cluster.hosts, cluster.history).await?;
             let target_node = (source_node + 1) % cluster.hosts.len();
-            let leader = managed_fixture::leader(&cluster.hosts, child_group).await?;
-            if leader != target_node {
-                RaftCellsOperator::new(&cluster.hosts[leader])
-                    .group(child_group)?
-                    .transfer_leader(MemberId::new(target_node as u64 + 1)?)
-                    .await?;
-            }
-            cellar::asyncrt::timeout(TIMEOUT, async {
-                loop {
-                    if managed_fixture::leader(&cluster.hosts, child_group).await? == target_node {
-                        return Ok::<_, anyhow::Error>(());
-                    }
-                    cellar::asyncrt::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await??;
+            managed_fixture::move_leader(&cluster.hosts, child_group, target_node).await?;
             let source_history = CellHistory {
                 cluster: cluster.history.cluster,
                 namespace: cluster.history.namespace,

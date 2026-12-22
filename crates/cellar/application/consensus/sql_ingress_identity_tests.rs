@@ -47,6 +47,20 @@ fn absence_and_matching_receipts_never_authorize_new_mutations() -> Result<()> {
 }
 
 #[test]
+fn minted_sequences_follow_the_clock_and_stay_in_signed_range() -> Result<()> {
+    const NOW: u64 = 1_800_000_000_000;
+    let tie = (1 << TIE_BITS) - 1;
+    assert!(sequence(NOW, tie)? < sequence(NOW + 1, 0)?);
+    assert_ne!(sequence(NOW, 0)?, sequence(NOW, 1)?);
+    let last_clock = (1 << (63 - TIE_BITS)) - 1;
+    assert_eq!(sequence(last_clock, tie)?, i64::MAX as u64);
+    for (clock, tie) in [(0, 1), (last_clock + 1, 0), (NOW, tie + 1)] {
+        assert!(sequence(clock, tie).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn fixed_stream_requires_reserved_sql_contract_and_nonce() -> Result<()> {
     use crate::application::consensus::{CommandId, Durability, RaftClass};
     use cellar_logic::cell_group::{CellHistory, CellId};

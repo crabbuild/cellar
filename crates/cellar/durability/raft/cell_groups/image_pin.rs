@@ -2,7 +2,8 @@
 
 //! Physical image proofs used while preparing complete group roots.
 
-use super::{CellManifestLeaf, ManifestError};
+use super::{pending::PendingImage, CellManifestLeaf, ManifestError};
+use crate::raft::execution::ExecutionError;
 use cellar_logic::cell_group::{CellHistory, CellImageCommitment};
 use cellar_ltx::{generation::GenerationPin, internal::SealedImageRoot};
 use sha2::{Digest, Sha256};
@@ -12,6 +13,9 @@ use std::sync::Arc;
 pub enum CellImagePin {
     Materialized(GenerationPin),
     Extents(Arc<SealedImageRoot>),
+    /// Committed, but still only in the log and memory. It supplies no bytes
+    /// until it is sealed, and no stored root can select it before that.
+    Pending(Arc<PendingImage>),
     /// Only the canonical zero-length image; never a missing-image fallback.
     Empty,
 }
@@ -29,6 +33,31 @@ pub fn cell_image_history_digest(history: &CellHistory) -> [u8; 32] {
 }
 
 impl CellImagePin {
+    /// This image, as written if it has been sealed since it was selected.
+    pub(super) fn settled(&self) -> Self {
+        match self {
+            Self::Pending(image) => image.sealed().unwrap_or_else(|| self.clone()),
+            pin => pin.clone(),
+        }
+    }
+
+    /// The physical image, writing a pending one first. Runs on a blocking
+    /// owner; the result proves these bytes, not a current serving authority.
+    pub(crate) fn sealed(&self) -> Result<Self, ExecutionError> {
+        match self {
+            Self::Pending(image) => image.seal(),
+            pin => Ok(pin.clone()),
+        }
+    }
+
+    /// The newest written image this pin keeps alive.
+    pub(super) fn written(&self) -> Self {
+        match self {
+            Self::Pending(image) => image.written(),
+            pin => pin.clone(),
+        }
+    }
+
     pub(super) fn check(
         &self,
         leaf: &CellManifestLeaf,
@@ -62,6 +91,7 @@ impl CellImagePin {
                             manifest_bytes: reference.encoded_length(),
                         }
             }
+            Self::Pending(pending) => pending.matches(leaf, schema),
             Self::Empty => {
                 image.txid == 0
                     && image.checksum == 0

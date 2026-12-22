@@ -162,7 +162,7 @@ impl Manager {
             }
         }
         if entry.needs_turn() {
-            entry.retry_at = now.saturating_add(interval);
+            entry.delay(now, interval);
             if entry.foreground_wake {
                 entry.retry_at = 0;
             }

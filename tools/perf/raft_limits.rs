@@ -124,8 +124,13 @@ pub fn shared(
     })
 }
 
-/// Back one shared live-image bank plus active and warm rooted writer workspaces.
-/// The generic 64-GiB extent default is not a lab disk reservation.
+/// Disk set aside for each parked writer. It charges the bytes its files hold,
+/// and a writer that finds this shared bank full closes instead of parking.
+const PARKED_WRITER_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Back one shared live-image bank, complete workspaces for active writers and
+/// the files of parked ones. The generic 64-GiB extent default is not a lab
+/// disk reservation.
 pub fn extents(host: &RaftHostOptions) -> Result<RaftExtentOptions> {
     use cellar::raft::verification::RootPrivateOptions;
     let workspace = RootPrivateOptions::workspace_bounds(host.execution)?.reservation()?;
@@ -134,12 +139,14 @@ pub fn extents(host: &RaftHostOptions) -> Result<RaftExtentOptions> {
         .warm_writers
         .saturating_add(active_workspaces)
         .min(1024);
+    let parked = PARKED_WRITER_BYTES * (total_workspaces - active_workspaces) as u64;
     let mut options = RaftExtentOptions::default();
     options.inventory.max_workspaces = options.inventory.max_workspaces.max(total_workspaces);
     options.inventory.max_roots = options.inventory.max_roots.max(16_384);
     options.inventory.max_objects = options.inventory.max_objects.max(32_768);
     options.inventory.max_bytes = workspace
-        .checked_mul(total_workspaces as u64)
+        .checked_mul(active_workspaces as u64)
+        .and_then(|n| n.checked_add(parked))
         .and_then(|n| n.checked_add(host.images.max_bytes))
         .and_then(|n| n.checked_add(4 * host.execution.max_image_bytes))
         .context("shared extent inventory reservation")?;

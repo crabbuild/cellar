@@ -777,21 +777,19 @@ async fn listing_an_idle_group_drives_its_deferred_root_without_ticks() -> Resul
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
-async fn a_small_page_quota_seals_deferred_roots_before_they_fill_it() -> Result<()> {
-    // Each write copies two or three pages here. Without an earlier seal the
-    // group exhausts this quota, and fails for good, before its 100th write.
-    let longest = defer_roots(256, 128, 16).await?;
-    ensure!(
-        (16..64).contains(&longest),
-        "{longest} entries stayed unsealed"
-    );
+async fn unsealed_roots_use_no_page_quota() -> Result<()> {
+    // Each write copies two or three pages here. If a replica stored them for
+    // every entry, the group would exhaust this quota, and fail for good,
+    // before its 100th write. The same holds for the replay after a crash.
+    let longest = defer_roots(256, 128, 120).await?;
+    ensure!(longest == 128, "{longest} entries stayed unsealed");
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
-async fn a_roomy_page_quota_defers_roots_up_to_the_entry_bound() -> Result<()> {
+async fn a_long_unsealed_run_replays_after_a_crash() -> Result<()> {
     let longest = defer_roots(32_768, 264, 256).await?;
-    ensure!(longest == 256, "{longest} entries stayed unsealed");
+    ensure!(longest == 264, "{longest} entries stayed unsealed");
     Ok(())
 }
 

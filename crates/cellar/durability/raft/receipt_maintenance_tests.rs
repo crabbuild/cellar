@@ -225,6 +225,81 @@ fn maintenance_requires_same_clock_and_real_transaction() -> anyhow::Result<()> 
 }
 
 #[test]
+fn expired_stateless_calls_leave_in_batches_far_below_the_ceiling() -> anyhow::Result<()> {
+    let ingress = crate::application::consensus::sql_ingress_identity::client();
+    let call = |sequence, deadline| CommandRequest {
+        id: CommandId::new(ingress, sequence).unwrap(),
+        ..request(1, 1, deadline)
+    };
+    let mut connection = database(&[1])?;
+    for (sequence, deadline) in [(100, 10), (250, 11), (900, 12), (901, 90_000)] {
+        receipts::record(&connection, &call(sequence, deadline), vec![1])?;
+    }
+    let limits = ReceiptMaintenanceLimits::default();
+    let cut = 10 + STATELESS_BATCH_MS;
+    assert!(
+        plan_stateless(&connection, cut, limits, None)?.is_none(),
+        "one command waits to cover a batch"
+    );
+    let cursor = Some(id(1));
+    let selected = plan_stateless(&connection, cut + 1, limits, cursor)?.unwrap();
+    assert_eq!(
+        selected.rows_removed, 3,
+        "every expired call leaves at once"
+    );
+    assert_eq!(
+        selected.next_cursor, cursor,
+        "the pressure scan keeps its place"
+    );
+    apply(&mut connection, &selected, cut + 1)?;
+    assert_eq!(receipts::client(&connection, ingress)?, Some((900, 900)));
+    assert_eq!(receipts::client(&connection, id(1))?, Some((3, 0)));
+    assert!(plan_stateless(&connection, cut + 1, limits, None)?.is_none());
+
+    // An open invocation keeps its row and every later one for its settlement.
+    let open = call(902, 100_000);
+    receipts::record_rpc_step(&connection, &open, &ExecutionLimits::default(), 1, 95_000)?;
+    receipts::record(&connection, &call(903, 100_000), vec![1])?;
+    let later = 200_000;
+    let selected = plan_stateless(&connection, later, limits, None)?.unwrap();
+    assert_eq!(selected.rows_removed, 1);
+    apply(&mut connection, &selected, later)?;
+    assert_eq!(receipts::client(&connection, ingress)?, Some((901, 901)));
+    let held = plan_stateless(&connection, later, limits, None)?.unwrap();
+    assert_eq!(held.rows_removed, 0);
+    let pressure = plan(&connection, later, limits, None)?;
+    assert_eq!(pressure.rows_removed, 2 + 2, "pressure covers both streams");
+    assert_eq!(pressure.reclaimed_slots(), 2 + 2 + 1);
+    Ok(())
+}
+
+#[test]
+fn stateless_batches_respect_their_row_bound() -> anyhow::Result<()> {
+    let ingress = crate::application::consensus::sql_ingress_identity::client();
+    let mut connection = database(&[])?;
+    for sequence in 0..10 {
+        let mut call = request(1, 1, 10);
+        call.id = CommandId::new(ingress, 1000 + sequence * 3)?;
+        receipts::record(&connection, &call, vec![1])?;
+    }
+    let limits = ReceiptMaintenanceLimits {
+        max_rows_per_command: 4,
+        ..Default::default()
+    };
+    for (removed, floor) in [(4, 1009), (4, 1021), (2, 1027)] {
+        let selected = plan_stateless(&connection, 20_000, limits, None)?.unwrap();
+        assert_eq!(selected.rows_removed, removed);
+        apply(&mut connection, &selected, 20_000)?;
+        assert_eq!(
+            receipts::client(&connection, ingress)?,
+            Some((floor, floor))
+        );
+    }
+    assert!(plan_stateless(&connection, 20_000, limits, None)?.is_none());
+    Ok(())
+}
+
+#[test]
 fn missing_contiguous_receipt_refuses_cleanup() -> anyhow::Result<()> {
     let connection = database(&[1])?;
     connection.execute(

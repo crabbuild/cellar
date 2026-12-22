@@ -380,6 +380,16 @@ async fn checkpoint_controller_busy_pool_preserves_apply_and_other_group_progres
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn checkpoint_controller_relieves_a_filling_materialized_log() -> Result<()> {
+    runtime_fixture::checkpoints_relieve_a_filling_log(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn checkpoint_controller_relieves_a_filling_extent_log() -> Result<()> {
+    runtime_fixture::checkpoints_relieve_a_filling_log(true).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn checkpoint_controller_materialized_progresses_with_full_apply_capacity() -> Result<()> {
     runtime_fixture::checkpoint_during_apply(false).await
 }

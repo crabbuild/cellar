@@ -86,11 +86,11 @@ async fn read(cell: &RaftCellHandle, proposal: u8) -> Result<i64> {
 
 pub async fn qualify() -> Result<()> {
     let mut failures = Vec::new();
-    for rooted in [false, true] {
+    for (rooted, written) in [(false, true), (true, true), (true, false)] {
         for durability in [Durability::Quorum, Durability::S3] {
-            if let Err(error) = run(rooted, durability).await {
+            if let Err(error) = run(rooted, written, durability).await {
                 failures.push(format!(
-                    "rooted={rooted} durability={durability:?}: {error:#}"
+                    "rooted={rooted} written={written} durability={durability:?}: {error:#}"
                 ));
             }
         }
@@ -102,14 +102,15 @@ pub async fn qualify() -> Result<()> {
     Ok(())
 }
 
-async fn run(rooted: bool, durability: Durability) -> Result<()> {
+async fn run(rooted: bool, written: bool, durability: Durability) -> Result<()> {
     let store = Arc::new(catalog_fault::Store::default());
-    let result = run_with_store(rooted, durability, store.clone()).await;
+    let result = run_with_store(rooted, written, durability, store.clone()).await;
     managed_fixture::memory::preserve_result(&store.inner, "checkpoint-submit", result).await
 }
 
 async fn run_with_store(
     rooted: bool,
+    written: bool,
     durability: Durability,
     store: Arc<catalog_fault::Store>,
 ) -> Result<()> {
@@ -148,6 +149,7 @@ async fn run_with_store(
     let mut fixture = Fixture::with_application(rooted, "Counter", application, store).await?;
     fixture.configuration = Some(configuration);
     fixture.sql_workers = 1;
+    fixture.written_applies = written;
     let log_gate = storage_fault::Gate::new(None);
     fixture.filesystem = Arc::new(storage_fault::FaultFileSystem {
         gate: log_gate.clone(),
@@ -226,8 +228,16 @@ async fn run_with_store(
                                 }
                             }).await;
                             let replicated = matches!(progress, Ok(Ok(())));
-                            let status = RaftCellsOperator::new(&cluster.hosts[0]).group(group)?.status().await?;
-                            ensure!(status.applied == before, "leader applied while SQL owner was held");
+                            let applied = async || Ok::<_, anyhow::Error>(RaftCellsOperator::new(&cluster.hosts[0]).group(group)?.status().await?.applied);
+                            if written {
+                                ensure!(applied().await? == before, "leader applied while SQL owner was held");
+                            } else {
+                                // Serving from the log entry needs neither files nor the SQL owner.
+                                cellar::asyncrt::timeout(Duration::from_secs(1), async {
+                                    while applied().await? == before { cellar::asyncrt::sleep(Duration::from_millis(10)).await; }
+                                    Ok::<_, anyhow::Error>(())
+                                }).await.context("leader apply waited for the held SQL owner")??;
+                            }
                             ensure!(!completed.load(Ordering::Acquire), "caller acknowledged without leader apply");
                             Ok::<_, anyhow::Error>(replicated)
                         }.await;
@@ -267,7 +277,7 @@ async fn run_with_store(
     }
     eprintln!(
         "CHECKPOINT_SUBMISSION {}",
-        json!({"rooted":rooted,"durability":format!("{durability:?}"),"replicatedWhileSqlHeld":work.as_ref().ok(),"valuesAndReplayVerified":work.is_ok(),"joinedClose":joined.is_ok()})
+        json!({"rooted":rooted,"written":written,"durability":format!("{durability:?}"),"replicatedWhileSqlHeld":work.as_ref().ok(),"valuesAndReplayVerified":work.is_ok(),"joinedClose":joined.is_ok()})
     );
     cluster.fixtures[0].domain.shutdown().await;
     let replicated = work?;

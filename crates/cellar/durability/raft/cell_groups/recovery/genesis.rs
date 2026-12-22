@@ -185,6 +185,11 @@ impl CellGroupApplier {
                             .map_err(crate::raft::execution::storage)?;
                     }
                 }
+                CellImagePin::Pending(_) => {
+                    return Err(crate::raft::execution::ExecutionError::Invalid(
+                        "unwritten recovery image",
+                    ))
+                }
                 CellImagePin::Empty => (),
             }
             Ok::<_, crate::raft::execution::ExecutionError>(())

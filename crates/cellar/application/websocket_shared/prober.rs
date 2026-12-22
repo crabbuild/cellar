@@ -232,9 +232,7 @@ async fn wake(scope: &Scope) {
     let Some(route) = &scope.route else {
         return;
     };
-    if let Err(error) =
-        native_websocket::submit(route, None, native_websocket::Request::lease()).await
-    {
+    if let Err(error) = native_websocket::submit(route, native_websocket::Request::lease()).await {
         tracing::warn!(target: "cellar::websocket::shared", %error, "session lease event failed");
     }
 }

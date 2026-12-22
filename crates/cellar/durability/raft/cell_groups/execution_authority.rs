@@ -399,6 +399,11 @@ impl CellExecutionAuthority {
         &self.image
     }
 
+    /// Whether this leader selects a committed mutation without its image.
+    pub(crate) fn defers_images(&self) -> bool {
+        self.group.defers_images.load(Ordering::Acquire)
+    }
+
     pub(crate) fn check_committed_entry(&self, bytes: &[u8]) -> Result<(), RuntimeError> {
         self.check()?;
         let cache = self.group.read()?;

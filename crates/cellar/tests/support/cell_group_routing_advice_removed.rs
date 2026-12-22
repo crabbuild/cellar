@@ -182,18 +182,37 @@ pub(super) async fn exercise(
     ensure!(callbacks.load(Ordering::Acquire) == before_lookup);
 
     // Leadership moved to member 5, absent from the original configuration.
-    // Public receipt replay and a query explicitly served by that new voter
-    // establish current client membership before injecting a role-only fault.
-    let replay = cell
-        .command(&increment, 1_i64.to_be_bytes().to_vec(), original_options)
-        .await?;
-    ensure!(
-        replay.version == original.version
-            && replay.witness == original.witness
-            && replay.result == original.result
-            && replay.durability == original.durability
-            && callbacks.load(Ordering::Acquire) == 1
-    );
+    // An ingress that last looked during the joint step still reaches that
+    // leader, but ignores advice from the newer revision. Replay the public
+    // receipt until the leader's own advice routes it without a probe: only an
+    // ingress with the exact current membership accepts that advice.
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let before = ingress_counters(ingress)?;
+            let replay = cell
+                .command(
+                    &increment,
+                    1_i64.to_be_bytes().to_vec(),
+                    original_options.clone(),
+                )
+                .await?;
+            ensure!(
+                replay.version == original.version
+                    && replay.witness == original.witness
+                    && replay.result == original.result
+                    && replay.durability == original.durability
+                    && callbacks.load(Ordering::Acquire) == 1
+            );
+            let after = ingress_counters(ingress)?;
+            let used: Vec<_> = after.iter().zip(before).map(|(a, b)| a - b).collect();
+            if used[..5] == [1, 0, 0, 0, 1] {
+                return Ok::<_, anyhow::Error>(());
+            }
+        }
+    })
+    .await
+    .context("ingress learned the current membership")??;
+    // The new voter itself also serves this ingress before the role-only fault.
     let replacement = cell
         .query(
             ProposalId::new([244; 16])?,

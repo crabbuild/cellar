@@ -147,6 +147,7 @@ impl Cells {
                             .hold_for_maintenance(&cell, &executor.rpc_activation_fence());
                     }
                     let mode = mode.entered();
+                    self.count_update(&input);
                     self.preparing.push_back(Preparing {
                         task: Preparation::new(*input, domain.clone(), mode).with_cleanup(cleanup),
                         executor,

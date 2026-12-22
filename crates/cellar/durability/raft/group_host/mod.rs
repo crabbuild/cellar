@@ -204,6 +204,12 @@ pub(crate) async fn start(
         events,
         transport,
     } = service;
+    // A proposer may not summarize more scheduling rows than the appliers that
+    // materialize its image accept.
+    options.execution.max_effect_rows = options
+        .execution
+        .max_effect_rows
+        .min(limits.max_effect_rows);
     let mut startup = Startup {
         service: Some(Infrastructure {
             log: log.clone(),
@@ -423,7 +429,7 @@ pub(crate) async fn start(
                             limits,
                         )
                         .await?;
-                    runtime.attach(permit, current).await?;
+                    runtime.attach_deferred(permit, current, &applier).await?;
 
                     appliers.push(applier);
                 }

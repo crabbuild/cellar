@@ -318,6 +318,8 @@ async fn run_mode_with_workers(
     // The one-worker variant requires physical group apply to leave SQL
     // available. Existing variants retain their original two-worker profile.
     fixture.sql_workers = workers;
+    // These gates hold one entry's own file writes.
+    fixture.written_applies = true;
     if checkpoint {
         // The physical worker gate is a third, fully admitted request beside
         // the two commands. Keep the original byte bank and all public profiles.

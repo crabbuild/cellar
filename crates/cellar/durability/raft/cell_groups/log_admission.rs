@@ -194,14 +194,13 @@ fn needs_automatic_leave(
         return Ok(true);
     }
     let cache = group.read()?;
+    let applied = node.raft.raft_log.applied;
     for entry in cache
         .entries
-        .values()
+        .range(applied.saturating_add(1), u64::MAX)
         .chain(node.raft.raft_log.unstable_entries())
     {
-        if entry.index > node.raft.raft_log.applied
-            && entry.get_entry_type() == EntryType::EntryConfChangeV2
-        {
+        if entry.index > applied && entry.get_entry_type() == EntryType::EntryConfChangeV2 {
             let change = ConfChangeV2::parse_from_bytes(&entry.data)
                 .map_err(|e| RuntimeError::Invalid(e.to_string()))?;
             if change.enter_joint() == Some(true) {

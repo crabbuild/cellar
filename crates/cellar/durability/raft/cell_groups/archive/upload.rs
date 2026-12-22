@@ -89,7 +89,8 @@ struct Owner {
 /// The only producer of immutable group archive objects. All new keys include a
 /// never-reused reservation generation. Reuse is restricted to its protected
 /// parent closure and confirmed objects of this pending owner; an arbitrary old
-/// content address cannot be resurrected. Every reuse still verifies a full GET.
+/// content address cannot be resurrected. No object is read back here: the
+/// verification before publication reads every object of the new closure.
 #[derive(Clone)]
 pub struct CellGroupArchiveUpload(Arc<Owner>);
 
@@ -278,9 +279,6 @@ impl PlannedPut<'_> {
 
     pub(super) async fn confirm(self) -> Result<super::objects::Object> {
         let Some(bytes) = self.bytes else {
-            self.upload
-                .get(self.kind.name(), &self.object, self.limit)
-                .await?;
             return Ok(self.object);
         };
         let confirmed = self

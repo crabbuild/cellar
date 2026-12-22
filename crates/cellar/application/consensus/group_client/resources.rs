@@ -72,6 +72,8 @@ pub struct CellGroupResourceUsage {
     pub host: CellGroupHostUsage,
     pub runtime: CellGroupRuntimeUsage,
     pub control: crate::raft::hosting::RaftBudgetUsage,
+    /// Application calls admitted from their ingress to their reply.
+    pub ingress: crate::raft::hosting::RaftBudgetUsage,
     pub control_services: CellGroupControlServiceUsage,
     pub sql: Option<CellSqlUsage>,
     pub serving_images: CellGroupImageUsage,
@@ -142,6 +144,7 @@ impl Resources {
             host: core.host.usage(),
             runtime: core.runtime.usage(),
             control: crate::raft::hosting::RaftBudgetUsage::capture(&core.services.memory),
+            ingress: crate::raft::hosting::RaftBudgetUsage::capture(&core.services.ingress),
             control_services: core.services.usage(),
             sql: self.sql.usage().ok(),
             serving_images: self.serving.capture(),
@@ -173,6 +176,14 @@ impl CellGroupResourceUsage {
             "",
             self.control_services.bytes,
         );
+        for (name, value) in [
+            ("ingress_items", self.ingress.items),
+            ("ingress_bytes", self.ingress.bytes),
+            ("ingress_capacity_items", self.ingress.max_items),
+            ("ingress_capacity_bytes", self.ingress.max_bytes),
+        ] {
+            sample(&mut out, name, "", value);
+        }
         sample(
             &mut out,
             "collection_sample_available",

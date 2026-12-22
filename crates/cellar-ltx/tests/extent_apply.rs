@@ -414,6 +414,127 @@ fn actual_sqlite_growth_and_vacuum_remove_unreachable_extents() {
     }
 }
 
+/// Every image a chain of files passes through, applied together and one by one.
+fn merged_chain(fixture: &Fixture, base: &[u8], images: &[Vec<u8>]) -> (u32, SealedImageRoot) {
+    let page_size = fixture.page_size;
+    let mut buffer = vec![0; EXTENT_BYTES as usize];
+    let root = fixture.seal(base, false, &mut buffer);
+    let mut before = base;
+    let mut files = Vec::new();
+    for (index, after) in images.iter().enumerate() {
+        files.push(delta(before, after, page_size, index as u64 + 2, false));
+        before = after;
+    }
+    let last = images.last().unwrap();
+    let mut update = fixture.update(
+        &root,
+        files.last().unwrap(),
+        last,
+        images.len() as u64 + 1,
+        false,
+    );
+    update.segments = files
+        .iter()
+        .map(|encoded| {
+            let file = ltx::decode_file_bounded(encoded, Default::default()).unwrap();
+            LtxSegment {
+                bytes: encoded,
+                min_txid: file.header().min_txid,
+                max_txid: file.header().max_txid,
+                page_count: file.pages().len(),
+                decoded_bytes: file.decoded_bytes(),
+            }
+        })
+        .collect();
+    let prepared = fixture
+        .store
+        .prepare_image_root(Some(&root), &update, &ApplyLimits::default(), &mut buffer)
+        .unwrap();
+    assert_eq!(prepared.image.reference(), update.result);
+    (prepared.work.extents_prepared, prepared.image)
+}
+
+#[test]
+fn a_chain_of_deltas_writes_each_extent_once() {
+    let (fixture, before) = Fixture::new(4096, 9 * 1024 * 1024);
+    let images = (8..40)
+        .map(|value| fixture.mutate(&format!("UPDATE counter SET value={value}")))
+        .collect::<Vec<_>>();
+    let (written, image) = merged_chain(&fixture, &before, &images);
+    assert_eq!(written, 1, "intermediate images were written");
+    fixture.query(&image, 39);
+}
+
+#[test]
+fn a_chain_that_shrinks_and_regrows_matches_its_last_image() {
+    let (fixture, before) = Fixture::new(4096, 9 * 1024 * 1024);
+    let images = [
+        "UPDATE counter SET value=8;INSERT INTO padding VALUES(zeroblob(6291456))",
+        "DELETE FROM padding;UPDATE counter SET value=9;VACUUM",
+        "INSERT INTO padding VALUES(randomblob(2097152));UPDATE counter SET value=10",
+        "INSERT INTO padding VALUES(randomblob(8388608));UPDATE counter SET value=11",
+        "UPDATE counter SET value=12",
+    ]
+    .map(|sql| fixture.mutate(sql));
+    assert!(images[1].len() < before.len() && images[3].len() > before.len());
+    // Cuts ending below, inside and beyond the first image's own length.
+    for count in 2..=images.len() {
+        let (fixture, before) = Fixture::new(4096, 9 * 1024 * 1024);
+        let (_, image) = merged_chain(&fixture, &before, &images[..count]);
+        fixture.query(&image, 7 + count as u64);
+    }
+}
+
+#[test]
+fn a_chain_cannot_hide_a_page_its_own_growth_left_out() {
+    let (fixture, before) = Fixture::new(4096, 5 * 1024 * 1024);
+    let mut buffer = vec![0; EXTENT_BYTES as usize];
+    let base = fixture.seal(&before, false, &mut buffer);
+    let grown = fixture.mutate("INSERT INTO padding VALUES(randomblob(65536))");
+    let last = fixture.mutate("UPDATE counter SET value=8");
+    let complete =
+        ltx::decode_file_bounded(&delta(&before, &grown, 4096, 2, false), Default::default())
+            .unwrap();
+    // The later file happens to supply the page that the first one omitted.
+    let omitted = (grown.len() / 4096) as u32;
+    let encode = |header: ltx::Header, pages: Vec<(u32, Vec<u8>)>| {
+        ltx::encode_file_v0_5_2(&header, &pages, 0).unwrap()
+    };
+    let first = encode(
+        complete.header(),
+        complete
+            .pages()
+            .iter()
+            .filter(|(page, _)| *page != omitted)
+            .cloned()
+            .collect(),
+    );
+    let second =
+        ltx::decode_file_bounded(&delta(&grown, &last, 4096, 3, false), Default::default())
+            .unwrap();
+    let mut pages = second.pages().to_vec();
+    pages.retain(|(page, _)| *page != omitted);
+    pages.push((omitted, last[last.len() - 4096..].to_vec()));
+    let second = encode(second.header(), pages);
+    let mut update = fixture.update(&base, &second, &last, 3, false);
+    update.segments = [&first, &second]
+        .map(|encoded| {
+            let file = ltx::decode_file_bounded(encoded, Default::default()).unwrap();
+            LtxSegment {
+                bytes: encoded,
+                min_txid: file.header().min_txid,
+                max_txid: file.header().max_txid,
+                page_count: file.pages().len(),
+                decoded_bytes: file.decoded_bytes(),
+            }
+        })
+        .into();
+    assert!(fixture
+        .store
+        .prepare_image_root(Some(&base), &update, &ApplyLimits::default(), &mut buffer)
+        .is_err());
+}
+
 #[test]
 fn incomplete_corrupt_and_misdeclared_transitions_expose_no_image_root() {
     let (fixture, before) = Fixture::new(4096, 5 * 1024 * 1024);

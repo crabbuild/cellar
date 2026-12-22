@@ -292,7 +292,7 @@ impl Worker {
             }));
         }
         // Successor tickets have priority over opportunistic idle work.
-        self.checkpoints.launch_covered(now, &self.shared)?;
+        self.checkpoints.launch_moved(now, &self.shared)?;
         self.shared
             .active_apply
             .store(self.jobs.len(), Ordering::Release);
@@ -501,10 +501,8 @@ impl Worker {
                     self.progress.send_replace(());
                 }
                 completed = self.archives.next(), if self.archives.running() => {
-                    if self.shared.checkpoints.is_some() {
-                        if let Some((group, index)) = completed.confirmed_cut() {
-                            self.checkpoints.covered(group, index);
-                        }
+                    if let Some(group) = completed.confirmed() {
+                        self.checkpoints.observe(group);
                     }
                     self.archives.complete(completed, &self.shared, now, false);
                     self.progress.send_replace(());
@@ -600,6 +598,7 @@ impl Worker {
                         }
                         CellGroupEffect::RootPersisted { manifest } => {
                             self.archives.root_persisted(group, manifest.position().index);
+                            self.checkpoints.observe(group);
                             self.progress.send_replace(());
                         }
                         CellGroupEffect::CheckpointPublished { manifest } => {
@@ -607,6 +606,8 @@ impl Worker {
                             if let Some(work) = self.checkpoints.observed(group, manifest.position().index.get(), &self.shared)? {
                                 self.resume_apply(group, work, now);
                             }
+                            // Hold the next cut now, while it is oldest.
+                            self.checkpoints.observe(group);
                             // Local compaction does not advance applied state.
                             self.progress.send_replace(());
                         }
@@ -636,7 +637,7 @@ impl Worker {
         error: CellGroupControllerError,
         now: u64,
     ) -> Result<(), CellGroupControllerError> {
-        if let Some(index) = self.checkpoints.idle_cut(&group) {
+        if self.checkpoints.without_successor(&group) {
             if matches!(
                 error,
                 CellGroupControllerError::Runtime(RuntimeError::StaleCompletion)
@@ -651,7 +652,7 @@ impl Worker {
                 )
             {
                 self.checkpoints.retry(group, &error, now, &self.shared);
-                self.checkpoints.covered(group, index);
+                self.checkpoints.observe(group);
                 return Ok(());
             }
         }

@@ -6,6 +6,7 @@
 use super::page_store::ManifestPageStore;
 use super::page_wire::{decode, encode, Page, PageRef};
 use crate::application::consensus::cell_routing_key;
+pub use crate::application::consensus::group_protocol::EffectSummary;
 use crate::raft::hosting::LtxImage;
 use cellar_logic::{cell_group::*, consensus::LogPosition};
 use std::cmp::Ordering;
@@ -77,34 +78,6 @@ impl ManifestLimits {
     }
 }
 
-/// Authenticated scheduling hints. Callbacks and delivery identity still come
-/// from the selected cell image; a summary grants no execution authority.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct EffectSummary {
-    pub next_alarm_unix_millis: Option<u64>,
-    pub next_outbox_unix_millis: Option<u64>,
-    pub next_call_unix_millis: Option<u64>,
-    pub pending_outbox: u64,
-    pub pending_inbox: u64,
-    /// Unresolved ordinary calls pin their exact child history and prevent park.
-    pub pending_calls: u64,
-}
-
-impl EffectSummary {
-    /// Earliest durable work hint. It grants no callback or delivery authority.
-    pub fn next_due_unix_millis(self) -> Option<u64> {
-        [
-            self.next_alarm_unix_millis,
-            self.next_outbox_unix_millis,
-            self.next_call_unix_millis,
-        ]
-        .into_iter()
-        .flatten()
-        .min()
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CellManifestLeaf {
     /// Original creation identity, retained atomically with every selected image.
@@ -130,18 +103,23 @@ impl CellManifestLeaf {
         }
     }
 
-    pub(super) fn validate(&self, route: &GroupRoute) -> Result<CellKey, ManifestError> {
-        if [
-            self.effects.next_alarm_unix_millis,
-            self.effects.next_outbox_unix_millis,
-            self.effects.next_call_unix_millis,
-        ]
-        .into_iter()
-        .flatten()
-        .any(|due| due > i64::MAX as u64)
-            || (self.effects.pending_outbox == 0) != self.effects.next_outbox_unix_millis.is_none()
-            || (self.effects.pending_calls != 0 && self.effects.next_call_unix_millis.is_none())
+    /// Whether `next` is this cell's following mutation in the same group.
+    pub(super) fn check_successor(&self, next: &Self) -> Result<(), ManifestError> {
+        if self.enrollment != next.enrollment
+            || self.version.history != next.version.history
+            || self.version.sequence.checked_next().ok() != Some(next.version.sequence)
+            || next.version.image.epoch != self.version.image.epoch
+            || next.version.image.txid <= self.version.image.txid
+            || next.last_mutation.index <= self.last_mutation.index
+            || next.last_mutation.term < self.last_mutation.term
         {
+            return Err(ManifestError::Conflict);
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate(&self, route: &GroupRoute) -> Result<CellKey, ManifestError> {
+        if !self.effects.is_canonical() {
             return Err(ManifestError::Invalid("effect summary"));
         }
         let key = cell_routing_key(route.history.namespace, &self.version.history.cell);
@@ -340,16 +318,7 @@ impl ManifestTree {
                 }
             }
             (Some(old), Some(expected)) if &old.version == expected => {
-                if old.enrollment != leaf.enrollment
-                    || old.version.history != leaf.version.history
-                    || old.version.sequence.checked_next().ok() != Some(leaf.version.sequence)
-                    || leaf.version.image.epoch != old.version.image.epoch
-                    || leaf.version.image.txid <= old.version.image.txid
-                    || leaf.last_mutation.index <= old.last_mutation.index
-                    || leaf.last_mutation.term < old.last_mutation.term
-                {
-                    return Err(ManifestError::Conflict);
-                }
+                old.check_successor(&leaf)?;
             }
             _ => return Err(ManifestError::Conflict),
         }

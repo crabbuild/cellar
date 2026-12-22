@@ -311,6 +311,7 @@ fn read_image(pin: &CellImagePin) -> Result<Vec<u8>> {
             Ok(bytes)
         }
         CellImagePin::Empty => Ok(Vec::new()),
+        CellImagePin::Pending(_) => anyhow::bail!("image is not written yet"),
     }
 }
 

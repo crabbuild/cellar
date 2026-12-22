@@ -311,7 +311,35 @@ pub(super) async fn setup_in_with_callback_blocker(
     filesystem: Arc<dyn cellar_ltx::FileSystem>,
     callback_blocker: bool,
 ) -> Result<(RuntimeCluster, GroupRoute, CellHistory, CellHistory)> {
-    let cluster = birth(rooted, class, root, filesystem.clone()).await?;
+    setup_in_with_options(
+        rooted,
+        class,
+        root,
+        filesystem,
+        callback_blocker,
+        RaftRuntimeOptions::default(),
+    )
+    .await
+}
+
+/// Every entry's files are written before it serves, so a held file write
+/// leaves that entry committed but unapplied in both image modes.
+pub(super) fn written_applies() -> RaftRuntimeOptions {
+    RaftRuntimeOptions {
+        root_seal_interval_ms: Some(0),
+        ..Default::default()
+    }
+}
+
+pub(super) async fn setup_in_with_options(
+    rooted: bool,
+    class: &RaftClass,
+    root: tempfile::TempDir,
+    filesystem: Arc<dyn cellar_ltx::FileSystem>,
+    callback_blocker: bool,
+    options: RaftRuntimeOptions,
+) -> Result<(RuntimeCluster, GroupRoute, CellHistory, CellHistory)> {
+    let cluster = birth(rooted, class, root, filesystem.clone(), options).await?;
     setup_cluster_named_with_callback_blocker(
         rooted,
         cluster,
@@ -328,20 +356,56 @@ pub(super) async fn setup_with_warm_readers(
     class: &RaftClass,
     warm_readers: usize,
 ) -> Result<(RuntimeCluster, GroupRoute, CellHistory, CellHistory)> {
+    setup_with_pools(true, class, |fixture, node| {
+        Ok(CellGroupSqlPool::start_with_warm_readers(
+            &fixture.cluster.voters[node].log,
+            apply::limits(),
+            warm_readers,
+        )?)
+    })
+    .await
+}
+
+/// A fixture whose nodes each admit `operations` SQL operations at once.
+pub(super) async fn setup_with_sql_operations(
+    rooted: bool,
+    class: &RaftClass,
+    operations: usize,
+) -> Result<(RuntimeCluster, GroupRoute, CellHistory, CellHistory)> {
+    setup_with_pools(rooted, class, |fixture, node| {
+        Ok(CellGroupSqlPool::start(
+            &fixture.cluster.voters[node].log,
+            CellSqlLimits {
+                queue_per_worker: operations,
+                max_pending_cells: operations,
+                group_pending_cells: operations,
+                ..apply::limits()
+            },
+        )?)
+    })
+    .await
+}
+
+async fn setup_with_pools(
+    rooted: bool,
+    class: &RaftClass,
+    start_pool: impl Fn(&RuntimeCluster, usize) -> Result<CellGroupSqlPool>,
+) -> Result<(RuntimeCluster, GroupRoute, CellHistory, CellHistory)> {
     let filesystem: Arc<dyn cellar_ltx::FileSystem> = Arc::new(DirectFileSystem);
-    let cluster = birth(true, class, tempfile::tempdir()?, filesystem.clone()).await?;
+    let cluster = birth(
+        rooted,
+        class,
+        tempfile::tempdir()?,
+        filesystem.clone(),
+        RaftRuntimeOptions::default(),
+    )
+    .await?;
     setup_cluster_with_pools(
-        true,
+        rooted,
         cluster,
         filesystem,
         ["registered-a", "registered-b"],
-        |fixture, node| {
-            Ok(CellGroupSqlPool::start_with_warm_readers(
-                &fixture.cluster.voters[node].log,
-                apply::limits(),
-                warm_readers,
-            )?)
-        },
+        start_pool,
     )
     .await
 }
@@ -351,9 +415,10 @@ async fn birth(
     class: &RaftClass,
     root: tempfile::TempDir,
     filesystem: Arc<dyn cellar_ltx::FileSystem>,
+    options: RaftRuntimeOptions,
 ) -> Result<Cluster> {
     Cluster::with_store_birth(
-        RaftRuntimeOptions::default(),
+        options,
         root,
         filesystem,
         class.schema_digest(),

@@ -3,6 +3,7 @@
 //! Durable storage views. Raft reads these bounded caches without disk I/O.
 
 use super::cell_groups::{GroupManifest, ManifestPins, PreparedGroupManifest};
+use super::entry_log::EntryLog;
 use super::member_state::GroupMembership;
 use super::storage::LogError;
 use crate::raft::hosting::ImageCommitment;
@@ -100,6 +101,7 @@ mod applied_root_tests {
             marker: marker(3),
             pins: ManifestPins::default(),
             commit: 4,
+            settling: None,
         });
         assert_eq!(cache.serving_manifest(), Some(&marker(3)));
         assert!(cache.serving_pins().is_some());
@@ -118,6 +120,42 @@ mod applied_root_tests {
         assert_eq!(cache.serving_manifest(), Some(&marker(3)));
         assert!(cache.serving_pins().is_none());
         assert_eq!(cache.serving_commit(), 5);
+    }
+
+    #[test]
+    fn a_later_applied_root_outlives_the_write_of_an_earlier_one() {
+        let applied = |index, settling: Option<u64>| AppliedRoot {
+            marker: marker(index),
+            pins: ManifestPins::default(),
+            commit: index,
+            settling: settling.map(marker),
+        };
+        let mut cache = genesis(ConfState {
+            voters: vec![1],
+            ..Default::default()
+        });
+        cache.group_manifest = Some(marker(1));
+        // The engine write of root 3 started before root 5 was applied.
+        cache.applied_root = Some(applied(3, Some(3)));
+        let mut next = cache.clone();
+        next.applied.position.index = LogIndex::new(3);
+        next.group_manifest = Some(marker(3));
+        next.retire_applied_root();
+        assert!(next.applied_root.is_none());
+
+        next.keep_applied_root(Some(applied(5, Some(3))));
+        assert_eq!(next.serving_manifest(), Some(&marker(5)));
+        assert!(next
+            .applied_root
+            .as_ref()
+            .is_some_and(|root| root.settling.is_none()));
+
+        // A durable root at or past the served one replaces it.
+        next.applied.position.index = LogIndex::new(5);
+        next.group_manifest = Some(marker(5));
+        next.keep_applied_root(Some(applied(5, None)));
+        assert!(next.applied_root.is_none());
+        assert_eq!(next.serving_manifest(), Some(&marker(5)));
     }
 }
 
@@ -316,6 +354,9 @@ pub struct GroupLog<S = GroupScope> {
     pub(crate) reclaimed: Arc<AtomicBool>,
     pub(crate) archive_compaction: Arc<super::cell_groups::archive_compaction::ArchiveCompaction>,
     pub(crate) consensus_claimed: Arc<AtomicBool>,
+    /// This replica applies ordinary mutations in memory and writes their
+    /// images later, so a verified proposal needs no image of its own.
+    pub(crate) defers_images: Arc<AtomicBool>,
     pub(crate) scratch_directory: std::path::PathBuf,
     pub(crate) snapshot_scratch: cellar_ltx::stream_snapshot::ScratchPool,
     pub(crate) filesystem: Arc<dyn cellar_ltx::FileSystem>,
@@ -361,12 +402,13 @@ impl<S> GroupLog<S> {
         }
     }
 
-    /// Serve the successor of the current serving root before its engine
-    /// write. The entry must be committed, cached and ordinary; a later
-    /// flush persists this root, and replay from the durable root after a
-    /// crash reproduces it exactly.
+    /// Serve a successor of `base`, the current serving root, before its engine
+    /// write. Every entry between them must be committed, cached and ordinary;
+    /// a later flush persists this root or one after it, and replay from the
+    /// durable root after a crash reproduces it exactly.
     pub(crate) fn publish_applied(
         &self,
+        base: &GroupManifest,
         prepared: &PreparedGroupManifest,
         commit: u64,
     ) -> Result<(), LogError> {
@@ -383,23 +425,47 @@ impl<S> GroupLog<S> {
         let serving = cache
             .serving_manifest()
             .ok_or_else(|| LogError::Invalid("applied root lacks a durable root".into()))?;
+        let first = serving.position().index.get() + 1;
         if !Arc::ptr_eq(&prepared.engine_owner, &self.owner)
-            || prepared.base.as_ref() != Some(serving)
-            || serving.position().index.get().checked_add(1) != Some(index)
+            || base != serving
+            || first > index
+            || (first == index && prepared.base.as_ref() != Some(serving))
             || marker.route() != serving.route()
             || index > commit
-            || cache.entries.get(&index).is_none_or(|entry| {
-                entry.term != marker.position().term.get()
-                    || entry.get_entry_type() != EntryType::EntryNormal
-            })
+            || cache.term(index) != Some(marker.position().term.get())
+            || !cache.ordinary_entries(first..=index)
         {
             return Err(LogError::Invalid("applied root binding".into()));
         }
+        let settling = cache
+            .applied_root
+            .take()
+            .and_then(|previous| previous.settling);
         cache.applied_root = Some(AppliedRoot {
             marker: marker.clone(),
             pins: prepared.images.clone(),
             commit,
+            settling,
         });
+        Ok(())
+    }
+
+    /// Let the engine write exactly this served root later, even after newer
+    /// entries have moved the serving root past it.
+    pub(crate) fn settle_applied(&self, root: &GroupManifest) -> Result<(), LogError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(LogError::Closed);
+        }
+        let mut cache = self
+            .cache
+            .write()
+            .map_err(|_| LogError::Corrupt("group cache poisoned".into()))?;
+        let applied = cache
+            .applied_root
+            .as_mut()
+            .filter(|applied| applied.marker == *root)
+            .ok_or_else(|| LogError::Invalid("settling root is not served".into()))?;
+        applied.settling = Some(root.clone());
         Ok(())
     }
 
@@ -616,7 +682,7 @@ impl Storage for ConsensusStorage {
         let maximum = max_size.into().unwrap_or(u64::MAX);
         let mut bytes = 0_u64;
         let mut entries = Vec::new();
-        for (_, entry) in cache.entries.range(low..high) {
+        for entry in cache.entries.range(low, high) {
             let next = bytes.saturating_add(entry.compute_size() as u64);
             if !entries.is_empty() && next > maximum {
                 break;
@@ -661,9 +727,7 @@ pub(crate) struct CachedGroup {
     pub conf_state: ConfState,
     pub membership: GroupMembership,
     pub snapshot: Snapshot,
-    // Metadata publications share immutable log storage. Log changes build a
-    // private map, preserving every retained cache view.
-    pub entries: Arc<BTreeMap<u64, Entry>>,
+    pub entries: EntryLog,
     pub applied: DurableApply,
     pub group_manifest: Option<GroupManifest>,
     /// Derived from the immutable mapping; never supplied by a write/snapshot.
@@ -690,6 +754,9 @@ pub(crate) struct AppliedRoot {
     pub pins: ManifestPins,
     /// The Raft commit index the owner had observed, at least the marker's.
     pub commit: u64,
+    /// An earlier served root whose files are being written, so that the
+    /// engine can still select it.
+    pub settling: Option<GroupManifest>,
 }
 
 impl CachedGroup {
@@ -709,6 +776,19 @@ impl CachedGroup {
             .or(self.manifest_pins.as_ref())
     }
 
+    /// Whether every one of these log entries is cached and ordinary.
+    fn ordinary_entries(&self, indices: std::ops::RangeInclusive<u64>) -> bool {
+        let mut next = *indices.start();
+        let end = *indices.end();
+        for entry in self.entries.range(next, end.saturating_add(1)) {
+            if entry.index != next || entry.get_entry_type() != EntryType::EntryNormal {
+                return false;
+            }
+            next += 1;
+        }
+        next == end + 1
+    }
+
     /// The commit index known to cover the serving root.
     pub(crate) fn serving_commit(&self) -> u64 {
         self.applied_root
@@ -720,13 +800,23 @@ impl CachedGroup {
 
     /// Drop an applied root that the durable root has caught up with.
     fn retire_applied_root(&mut self) {
-        if self
+        let durable = self.applied.position.index;
+        if let Some(root) = self
             .applied_root
-            .as_ref()
-            .is_some_and(|root| root.marker.position().index <= self.applied.position.index)
+            .take_if(|root| root.marker.position().index <= durable)
         {
-            self.applied_root = None;
+            drop(root);
+        } else if let Some(root) = &mut self.applied_root {
+            root.settling
+                .take_if(|settling| settling.position().index <= durable);
         }
+    }
+
+    /// Keep the root served when this write's cache was published. It may be
+    /// newer than the one this cache was prepared from.
+    pub(crate) fn keep_applied_root(&mut self, live: Option<AppliedRoot>) {
+        self.applied_root = live;
+        self.retire_applied_root();
     }
 
     /// Advance a verified image view across durable protocol-only entries. The
@@ -752,8 +842,8 @@ impl CachedGroup {
 
     pub fn last_index(&self) -> u64 {
         self.entries
-            .last_key_value()
-            .map_or(self.snapshot.get_metadata().index, |(&index, _)| index)
+            .last()
+            .map_or(self.snapshot.get_metadata().index, |entry| entry.index)
     }
 
     pub fn term(&self, index: u64) -> Option<u64> {
@@ -780,11 +870,7 @@ impl CachedGroup {
                 .map_or(0, |park| park.reserved_bytes())
             + self.snapshot.compute_size() as usize
             + self.conf_state.compute_size() as usize
-            + self
-                .entries
-                .values()
-                .map(|entry| entry.compute_size() as usize + 128)
-                .sum::<usize>()
+            + self.entries.bytes()
     }
 
     pub fn validate(&self, max_entries: usize) -> Result<(), LogError> {
@@ -843,19 +929,15 @@ impl CachedGroup {
         {
             return Err(LogError::Corrupt("incoherent Raft checkpoint".into()));
         }
-        let mut previous_index = metadata.index;
-        let mut previous_term = metadata.term;
-        for (&index, entry) in self.entries.iter() {
-            if previous_index.checked_add(1) != Some(index)
-                || index != entry.index
-                || index == u64::MAX
-                || entry.term < previous_term
-                || entry.term > self.hard_state.term
+        // The log itself is contiguous with rising terms. It must also start
+        // right after the snapshot and end within the current term.
+        if let Some((first, last)) = self.entries.first().zip(self.entries.last()) {
+            if metadata.index.checked_add(1) != Some(first.index)
+                || first.term < metadata.term
+                || last.term > self.hard_state.term
             {
                 return Err(LogError::Corrupt("noncontiguous Raft log".into()));
             }
-            previous_index = index;
-            previous_term = entry.term;
         }
         if let Some(image) = &self.applied.image {
             image.validate()?;
@@ -1008,7 +1090,7 @@ impl CachedGroup {
                         return Err(LogError::Invalid("snapshot park cut changed".into()));
                     }
                     prepared.membership().succeeds(&self.membership)?;
-                    next.entries = Arc::default();
+                    next.entries = EntryLog::default();
                     next.applied = DurableApply {
                         position: marker.position(),
                         image: None,
@@ -1060,12 +1142,7 @@ impl CachedGroup {
                     {
                         return Err(LogError::Invalid("local checkpoint binding/cut".into()));
                     }
-                    next.entries = Arc::new(
-                        next.entries
-                            .range((metadata.index + 1)..)
-                            .map(|(&index, entry)| (index, entry.clone()))
-                            .collect(),
-                    );
+                    next.entries.compact(metadata.index + 1)?;
                     next.checkpoint_manifest = Some(root.marker().clone());
                 }
                 SnapshotChange::Checkpoint(_) => {
@@ -1074,12 +1151,7 @@ impl CachedGroup {
                     {
                         return Err(LogError::Invalid("unapplied local snapshot".into()));
                     }
-                    next.entries = Arc::new(
-                        next.entries
-                            .range((metadata.index + 1)..)
-                            .map(|(&index, entry)| (index, entry.clone()))
-                            .collect(),
-                    );
+                    next.entries.compact(metadata.index + 1)?;
                 }
                 SnapshotChange::Install { applied, .. } => {
                     if metadata.index < self.hard_state.commit
@@ -1092,7 +1164,7 @@ impl CachedGroup {
                     {
                         return Err(LogError::Invalid("invalid snapshot install marker".into()));
                     }
-                    next.entries = Arc::default();
+                    next.entries = EntryLog::default();
                     next.applied = applied.clone();
                     next.conf_state = metadata.get_conf_state().clone();
                 }
@@ -1129,14 +1201,9 @@ impl CachedGroup {
                     "append would truncate the committed suffix".into(),
                 ));
             }
-            let entries = Arc::make_mut(&mut next.entries);
-            entries.split_off(&first.index);
-            entries.extend(
-                write
-                    .entries
-                    .iter()
-                    .map(|entry| (entry.index, entry.clone())),
-            );
+            next.entries
+                .append(&write.entries)
+                .map_err(|error| LogError::Invalid(error.to_string()))?;
         }
         if let Some(hard) = &write.hard_state {
             if hard.term < self.hard_state.term
@@ -1161,20 +1228,15 @@ impl CachedGroup {
         }
         if let Some(prepared) = &write.group_manifest {
             let marker = prepared.marker();
-            // A flush persists the published applied root across committed
+            // A flush persists a published applied root across committed
             // ordinary entries whose roots the owner applied in sequence.
-            let flush = self
-                .applied_root
-                .as_ref()
-                .is_some_and(|root| root.marker == *marker);
+            let flush = self.applied_root.as_ref().is_some_and(|root| {
+                root.marker == *marker || root.settling.as_ref() == Some(marker)
+            });
             if flush {
                 let last = marker.position().index.get();
                 if last > next.hard_state.commit
-                    || (self.applied.position.index.get() + 1..=last).any(|index| {
-                        next.entries
-                            .get(&index)
-                            .is_none_or(|entry| entry.get_entry_type() != EntryType::EntryNormal)
-                    })
+                    || !next.ordinary_entries(self.applied.position.index.get() + 1..=last)
                     || next.entries.get(&last).map(|entry| entry.term)
                         != Some(marker.position().term.get())
                 {
@@ -1310,8 +1372,11 @@ impl CachedGroup {
             && write.conf_state.is_none()
             && next
                 .entries
-                .range(self.applied.position.index.get() + 1..=next.applied.position.index.get())
-                .any(|(_, entry)| entry.get_entry_type() != EntryType::EntryNormal)
+                .range(
+                    self.applied.position.index.get() + 1,
+                    next.applied.position.index.get().saturating_add(1),
+                )
+                .any(|entry| entry.get_entry_type() != EntryType::EntryNormal)
         {
             return Err(LogError::Invalid(
                 "applied configuration lacks ConfState".into(),
@@ -1381,7 +1446,7 @@ pub(crate) fn genesis(conf_state: ConfState) -> CachedGroup {
         membership: GroupMembership::initial(&conf_state),
         conf_state,
         snapshot,
-        entries: Arc::default(),
+        entries: EntryLog::default(),
         group_manifest: None,
         recovery_genesis: None,
         manifest_pins: None,

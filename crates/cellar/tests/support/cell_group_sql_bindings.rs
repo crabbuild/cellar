@@ -3,7 +3,7 @@
 //! Public SQL bindings across separately managed RF3 source/database groups.
 
 use super::*;
-use cellar::raft::hosting::RaftCellsOperator;
+use cellar::raft::hosting::{RaftBudgetUsage, RaftCellsOperator};
 
 #[path = "cell_group_sql_operator.rs"]
 mod operator;
@@ -329,10 +329,11 @@ fn host_observation(host: &RaftCells, name: &str) -> Result<u64> {
 }
 
 /// A restarted voter has no cached route, so its first public read discovers
-/// the cell's history inside the read's own admitted control reservation.
-/// With exactly one free control item that read must still succeed: taking a
-/// second item for discovery refused it as `Overloaded`.
-async fn cold_read_with_one_control_item(
+/// the cell's history inside the read's own admitted ingress reservation.
+/// With exactly one free ingress item, and no control item at all, that read
+/// must still succeed: taking a second item for discovery refused it as
+/// `Overloaded`, and administration must never hold up application calls.
+async fn cold_read_with_one_ingress_item(
     cluster: &ManagedCluster,
     node: usize,
     expected: &serde_json::Value,
@@ -340,24 +341,29 @@ async fn cold_read_with_one_control_item(
     let host = &cluster.hosts[node];
     let discoveries = host_observation(host, "cell_resource_history_discoveries")?;
     let refusals = host_observation(host, "cell_name_discovery_admission_refusals")?;
-    let usage = RaftCellsOperator::new(host).resource_usage().control;
-    let free = usage
-        .max_items
-        .checked_sub(usage.items)
-        .filter(|free| *free > 0)
-        .context("no free control item before the cold read")?;
-    let held = (1..free)
+    let operator = RaftCellsOperator::new(host);
+    let usage = operator.resource_usage();
+    let free = |bank: RaftBudgetUsage| {
+        bank.max_items
+            .checked_sub(bank.items)
+            .filter(|free| *free > 0)
+            .context("no free item before the cold read")
+    };
+    let control = (0..free(usage.control)?)
         .map(|_| {
-            RaftCellsOperator::new(host)
+            operator
                 .hold_control_metadata(1)
                 .context("hold control item")
         })
         .collect::<Result<Vec<_>>>()?;
+    let ingress = (1..free(usage.ingress)?)
+        .map(|_| operator.hold_ingress(1).context("hold ingress item"))
+        .collect::<Result<Vec<_>>>()?;
     let read = public_sql(cluster, node, "ReadOnly", json!(null)).await;
-    drop(held);
+    drop((control, ingress));
     ensure!(
         read? == *expected,
-        "cold read-only SQL with one free control item"
+        "cold read-only SQL with one free ingress item"
     );
     ensure!(
         host_observation(host, "cell_resource_history_discoveries")? > discoveries,
@@ -504,7 +510,6 @@ async fn run(
         operator::before(&cluster, backend, sql_group).await?;
         eprintln!("SQL operator admission RustFS={} extents={rooted} host={}: PASS", backend.is_some(), if external { "Axum" } else { "native" });
         let public_hints_before = applied_hints(&cluster)?;
-        let sequence_hints_before = observations(&cluster, "cell_ingress_sequence_hints")?;
         let raced = futures_util::try_join!(
             public_sql(&cluster, 0, "IngressRace", json!(1)),
             public_sql(&cluster, 2, "IngressRace", json!(1)),
@@ -516,8 +521,6 @@ async fn run(
         }
         let raced = raced?;
         ensure!(raced == (json!(true), json!(true)));
-        ensure!(observations(&cluster, "cell_ingress_sequence_hints")? >= sequence_hints_before + 2,
-            "sequential SDK commands did not reuse their invocation's verified receipt candidate");
         ensure!(public_sql(&cluster, 1, "IngressRaceCount", json!(null)).await? == json!(2));
         // Public stateless calls share the operator's canonical database;
         // every voter must expose the same committed history.
@@ -584,7 +587,7 @@ async fn run(
         restart(&mut cluster).await?;
         managed_fixture::leader(&cluster.hosts, sql_group).await?;
         // Before any call warms a route cache on the restarted voters.
-        cold_read_with_one_control_item(&cluster, 1, &expected).await?;
+        cold_read_with_one_ingress_item(&cluster, 1, &expected).await?;
         let leader = managed_fixture::leader(&cluster.hosts, group).await?;
         let source = cluster.hosts[leader].cell(history)?;
         operator::after_restart(&cluster).await?;
@@ -612,8 +615,10 @@ async fn run(
             .body("10").send().await?;
         let status = response.status();
         let refused = response.text().await?;
+        // The command reads nothing first, so its own refusal may answer.
         ensure!(status == 503 && (refused.contains("DeadlineExceeded") || refused.contains("Unavailable")
-            || refused.contains("NotReady") || refused.contains("Timeout")), "quorum SQL refusal: {status} {refused}");
+            || refused.contains("NotReady") || refused.contains("NotLeader") || refused.contains("Timeout")),
+            "quorum SQL refusal: {status} {refused}");
         read_only::quorum_refused(&cluster).await?;
         let source = cluster.hosts[0].cell(source.history().clone())?;
         let options = bindings::options(17, Durability::Quorum)?;

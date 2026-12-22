@@ -137,40 +137,17 @@ impl RaftCells {
         let scope = history
             .scope()
             .map_err(|_| CommandFailure::CommandConflict)?;
+        let turn = self.inspection_turn(deadline).await?;
         // Match remote receiver authorization: an installed trust cut behind
         // the requested floor needs demand refresh, never a weaker floor or a
         // background polling delay. The refresh owns its existing reservation.
-        if let Some(previous) = self
-            .handle
-            .core
-            .transport
-            .lagging_inspection_trust(minimum_revision)
-            .map_err(|error| match error {
-                InspectionError::Overloaded => CommandFailure::Overloaded,
-                _ => CommandFailure::Unavailable,
-            })?
-        {
-            self.refresh_inspection_trust(previous, minimum_revision, deadline)
+        if let Some(previous) = self.lagging_inspection_trust(minimum_revision)? {
+            self.refresh_trust_in_turn(&turn, previous, minimum_revision, deadline)
                 .await?;
         }
-        let reader = self
-            .handle
-            .core
-            .fleet_inspection
-            .as_ref()
-            .ok_or(CommandFailure::UnsupportedCapability)?;
-        let remaining = deadline
-            .checked_sub(
-                self.handle
-                    .domain
-                    .mono_ms()
-                    .map_err(|_| CommandFailure::Unavailable)?,
-            )
-            .filter(|n| *n > 0)
-            .map(Duration::from_millis)
-            .ok_or(CommandFailure::VersionUnavailable)?;
+        let remaining = self.inspection_remaining(deadline)?;
         let authorization = if history.requests_partition() {
-            reader
+            turn.reader
                 .authorize_group_at_least(&scope, minimum_revision, remaining)
                 .await
         } else {
@@ -184,7 +161,7 @@ impl RaftCells {
                 .host
                 .namespace_directory(scope.cluster, scope.namespace)
                 .map_err(|_| CommandFailure::Unavailable)?;
-            reader
+            turn.reader
                 .authorize_router_observation_at_least(
                     &directory,
                     &scope,
@@ -198,6 +175,7 @@ impl RaftCells {
             | crate::raft::fleet_catalog::FleetCatalogError::Limit => CommandFailure::Overloaded,
             _ => CommandFailure::Unavailable,
         })?;
+        drop(turn);
         if !history.matches(&authorization) {
             return Err(CommandFailure::CommandConflict);
         }

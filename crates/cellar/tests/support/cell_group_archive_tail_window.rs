@@ -6,6 +6,9 @@ use super::*;
 use anyhow::ensure;
 use std::sync::atomic::Ordering;
 
+/// Small entries share an object. More than half of one keeps each on its own.
+const CHANGED_BYTES: usize = 600 * 1024;
+
 async fn entered(gate: &archive_store::ObjectIoGate) {
     loop {
         let changed = gate.entered.notified();
@@ -47,12 +50,16 @@ pub(super) async fn qualify(rooted: bool, backend: Arc<dyn ObjectStore>) -> Resu
                     .await?,
             );
         }
-        checkpoint_fixture::advance_partition(&mut cluster, name, &expected[name], rooted, Some(2))
+        let before = &expected[name];
+        let after = images::image(
+            Some(before),
+            &format!(
+                "UPDATE value SET n=n+1; UPDATE padding SET bytes=randomblob({CHANGED_BYTES});"
+            ),
+        )?;
+        checkpoint_fixture::advance_image(&mut cluster, name, before, &after, rooted, Some(2))
             .await?;
-        expected.insert(
-            name.into(),
-            images::image(Some(&expected[name]), "UPDATE value SET n=n+1")?,
-        );
+        expected.insert(name.into(), after);
     }
     let current = cluster.voters[0].owner.as_ref().unwrap().manifest().clone();
     let reference = archive
@@ -65,13 +72,22 @@ pub(super) async fn qualify(rooted: bool, backend: Arc<dyn ObjectStore>) -> Resu
         .iter()
         .map(|entry| tail_fixture::entry_path(&index, entry))
         .collect::<Result<Vec<_>>>()?;
-    ensure!(paths.len() == 4, "expected four real committed changes");
-    // Re-uploading the exact source rechecks the previously created entries.
-    // Hold their confirmation reads to observe the upload window independently
-    // of download/replay. Finishing the second first must preserve log order.
+    ensure!(
+        paths.len() == 4
+            && paths
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                == 4,
+        "expected four real committed changes in objects of their own"
+    );
+    // Re-uploading the exact source conflicts with the created entries. Hold
+    // their confirmation reads to observe the upload window independently of
+    // download/replay. Finishing the second first must preserve log order.
+    let reopened = reopen_upload(&cluster, &archive).await?;
     let hold = store.hold_object_reads(paths.clone());
     let mut uploading =
-        Box::pin(archive.upload_tail(&cluster.domain, &tails, &base, &group, &current));
+        Box::pin(reopened.upload_tail(&cluster.domain, &tails, &base, &group, &current));
     cellar::asyncrt::select! {
         result = &mut uploading => {
             result?;
@@ -98,9 +114,10 @@ pub(super) async fn qualify(rooted: bool, backend: Arc<dyn ObjectStore>) -> Resu
     // A one-entry successor can confirm its entry and index together. The
     // index alone cannot return a witness, even if its bytes already exist.
     let prefix = prefix.context("three-entry prefix")?;
+    let reopened = reopen_upload(&cluster, &archive).await?;
     let hold = store.hold_object_reads(vec![paths[3].clone(), index]);
     let mut extending =
-        Box::pin(archive.extend_tail(&cluster.domain, &tails, &prefix, &group, &current));
+        Box::pin(reopened.extend_tail(&cluster.domain, &tails, &prefix, &group, &current));
     cellar::asyncrt::select! {
         result = &mut extending => {
             result?;

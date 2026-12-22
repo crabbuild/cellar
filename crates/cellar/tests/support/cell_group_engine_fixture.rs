@@ -226,6 +226,12 @@ impl Cluster {
         birth_options: ClusterBirthOptions,
         domain: ExecutionDomain,
     ) -> Result<Self> {
+        // These owners have no clock: tests tick them, so a commit has to reach
+        // the other voters without waiting for a heartbeat.
+        let options = RaftRuntimeOptions {
+            tick_interval_ms: None,
+            ..options
+        };
         root.disable_cleanup(true);
         let minimum = birth_options.minimum;
         let log_limits = birth_options.log;
@@ -755,6 +761,7 @@ fn prepare(voter: &mut Voter, apply: &CellGroupApply) -> Result<PreparedGroupMan
 fn filesystem_effects(pin: &CellImagePin) -> Result<EffectSummary> {
     let bytes = match pin {
         CellImagePin::Empty => return Ok(Default::default()),
+        CellImagePin::Pending(_) => anyhow::bail!("image is not written yet"),
         CellImagePin::Materialized(pin) => {
             anyhow::ensure!(pin.state().length <= 64 * 1024 * 1024);
             images::read(pin)?
@@ -837,6 +844,7 @@ fn request(
             sequence: MutationSequence::new(sequence)?,
             base: image(cut.base),
             result: image(cut.result),
+            effects: Default::default(),
             files,
         })
     };

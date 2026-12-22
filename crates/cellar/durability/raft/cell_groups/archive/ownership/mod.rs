@@ -479,6 +479,8 @@ impl CellGroupArchiveRegistry {
             .await
     }
 
+    /// Both control objects. Every operation that opens the registry or
+    /// prepares an allocation starts from this complete observation.
     async fn load(&self) -> Result<(State, UpdateVersion)> {
         let identity_path = self.path("identity");
         let registry_path = self.path("registry");
@@ -499,7 +501,22 @@ impl CellGroupArchiveRegistry {
                 "archive registry identity changed",
             ));
         }
-        let (bytes, version) = registry?.ok_or(CellGroupArchiveError::MissingRegistry)?;
+        self.decode(registry?)
+    }
+
+    /// The mutable record alone, for the steps of an operation that already
+    /// began with `load`. The identity object is immutable, and this record
+    /// embeds the complete identity, which `check` compares.
+    async fn load_state(&self) -> Result<(State, UpdateVersion)> {
+        self.decode(
+            self.archive
+                .read_versioned(&self.path("registry"), MAX_CONTROL_BYTES)
+                .await?,
+        )
+    }
+
+    fn decode(&self, registry: Option<(Vec<u8>, UpdateVersion)>) -> Result<(State, UpdateVersion)> {
+        let (bytes, version) = registry.ok_or(CellGroupArchiveError::MissingRegistry)?;
         check_registry_version(&version)?;
         let state: State = serde_json::from_slice(&bytes)
             .map_err(|_| CellGroupArchiveError::Invalid("archive registry encoding"))?;
@@ -702,12 +719,12 @@ impl CellGroupArchiveRegistry {
             1
         };
         for _ in 0..attempts {
-            let (mut state, version) = self.load().await?;
+            let (mut state, version) = self.load_state().await?;
             if let Some(result) = state.reconcile(intent)? {
                 return Ok(result);
             }
             let revision = state.revision;
-            state.allocate(intent)?;
+            let allocation = state.allocate(intent)?;
             state.check(&self.identity)?;
             let outcome = self
                 .write(
@@ -716,8 +733,14 @@ impl CellGroupArchiveRegistry {
                     PutMode::Update(version),
                 )
                 .await;
+            // The store replaced exactly the version read above with exactly
+            // this state. Any other answer, including a lost one, says nothing
+            // about the record and needs a fresh observation of it.
+            if outcome.is_ok() {
+                return Ok(allocation);
+            }
             let observed = self
-                .load()
+                .load_state()
                 .await
                 .map_err(|_| CellGroupArchiveError::Unconfirmed)?
                 .0;
@@ -747,7 +770,7 @@ impl CellGroupArchiveRegistry {
         ticket: CellGroupArchiveUploadTicket,
         root: Descriptor,
     ) -> Result<CellGroupArchiveIntent> {
-        let state = self.load().await?.0;
+        let state = self.load_state().await?.0;
         self.intent(&state, Action::Publish { ticket, root })
     }
 
@@ -758,7 +781,7 @@ impl CellGroupArchiveRegistry {
         if !matches!(intent.action, Action::Publish { .. }) {
             return Err(CellGroupArchiveError::Invalid("publication intent purpose"));
         }
-        match self.load().await?.0.reconcile(intent)? {
+        match self.load_state().await?.0.reconcile(intent)? {
             Some(Allocation::Hold(hold)) => Ok(*hold),
             _ => Err(CellGroupArchiveError::Expired),
         }
@@ -768,7 +791,7 @@ impl CellGroupArchiveRegistry {
         if ticket.registry != self.identity.id {
             return Err(CellGroupArchiveError::Conflict);
         }
-        self.load()
+        self.load_state()
             .await?
             .0
             .pending
@@ -800,7 +823,7 @@ impl CellGroupArchiveRegistry {
         if hold.registry != self.identity.id {
             return Err(CellGroupArchiveError::Conflict);
         }
-        let state = self.load().await?.0;
+        let state = self.load_state().await?.0;
         if !state.retains(hold) {
             return Err(CellGroupArchiveError::Expired);
         }
@@ -980,7 +1003,7 @@ impl CellGroupArchiveRegistry {
     ) -> Result<()> {
         let _io = self.archive.admit()?;
         for _ in 0..8 {
-            let (mut state, version) = self.load().await?;
+            let (mut state, version) = self.load_state().await?;
             if !retire(&mut state)? {
                 return Ok(());
             }
@@ -992,8 +1015,12 @@ impl CellGroupArchiveRegistry {
                     PutMode::Update(version),
                 )
                 .await;
+            // As in `commit`: a confirmed replacement is the observation.
+            if outcome.is_ok() {
+                return Ok(());
+            }
             let mut observed = self
-                .load()
+                .load_state()
                 .await
                 .map_err(|_| CellGroupArchiveError::Unconfirmed)?
                 .0;

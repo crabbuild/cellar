@@ -32,6 +32,8 @@ pub(super) struct RootWorking {
     frozen: Option<RootState>,
     history: [u8; 32],
     reuses: u32,
+    /// Bytes of the last captured change files, kept until the next trim.
+    captured_bytes: u64,
 }
 
 impl RootWorking {
@@ -135,6 +137,7 @@ impl RootWorking {
             frozen: None,
             history,
             reuses: 0,
+            captured_bytes: 0,
         })
     }
 
@@ -143,15 +146,11 @@ impl RootWorking {
         options: &Options,
         base: &crate::raft::rooted::RootPublishedImage,
     ) -> bool {
-        self.matches_pin(options, &base.image())
+        self.matches_pin(options, RootState::of(&base.image()))
     }
 
-    pub fn matches_pin(
-        &self,
-        options: &Options,
-        base: &cellar_ltx::internal::SealedImageRoot,
-    ) -> bool {
-        self.frozen == Some(RootState::of(base))
+    pub fn matches_pin(&self, options: &Options, base: RootState) -> bool {
+        self.frozen == Some(base)
             && self.reuses < MAX_WARM_REUSES
             && options
                 .host
@@ -167,6 +166,31 @@ impl RootWorking {
                 .host
                 .metadata(&self.capture.wal_path())
                 .is_ok_and(|metadata| metadata.len <= RECYCLE_WAL_BYTES)
+    }
+
+    /// Refund the disk this quiescent writer does not use while it is parked.
+    /// Nothing may write through it again until `resume` succeeds.
+    pub fn idle(&self, options: &Options) -> Result<()> {
+        let workspace = options
+            .images
+            .workspace()
+            .ok_or_else(|| anyhow::anyhow!("admitted workspace required"))?;
+        let main = options
+            .host
+            .metadata(&options.directory.join("working.sqlite"))?
+            .len;
+        let wal = options.host.metadata(&self.capture.wal_path())?.len;
+        workspace.idle(main.saturating_add(wal).saturating_add(self.captured_bytes))?;
+        Ok(())
+    }
+
+    pub fn resume(&self, options: &Options) -> Result<()> {
+        let workspace = options
+            .images
+            .workspace()
+            .ok_or_else(|| anyhow::anyhow!("admitted workspace required"))?;
+        workspace.resume()?;
+        Ok(())
     }
 
     pub fn begin_mutation(&mut self) {
@@ -209,17 +233,17 @@ impl RootWorking {
         base: Option<&crate::raft::rooted::RootPublishedImage>,
     ) -> Result<CellUpdate> {
         Ok(self
-            .capture_pin(options, base.map(|base| base.image()).as_deref())?
+            .capture_pin(options, base.map(|base| RootState::of(&base.image())))?
             .bind(scope.clone(), options.application_digest, proposal))
     }
 
     pub fn capture_pin(
         &mut self,
         options: &Options,
-        base: Option<&cellar_ltx::internal::SealedImageRoot>,
+        base: Option<RootState>,
     ) -> Result<crate::raft::working::CapturedUpdate> {
-        let before = base.map(RootState::of).unwrap_or(self.initial);
-        let (position, files) = crate::raft::working::capture_update(
+        let before = base.unwrap_or(self.initial);
+        let (position, files, decoded) = crate::raft::working::capture_update(
             &mut self.capture,
             &self.database,
             &options.limits,
@@ -258,12 +282,16 @@ impl RootWorking {
             image: result,
             geometry: observed.manifest().geometry(),
         });
+        let proven = matches!(before.image.commitment, ImageCommitment::Extents(base)
+            if observed.proves(base.root(), decoded));
         self.observation = Some(observed);
+        self.captured_bytes = files.iter().map(|file| file.bytes.len() as u64).sum();
         self.reuses = self.reuses.saturating_add(1);
         Ok(crate::raft::working::CapturedUpdate {
             base: before.image,
             result,
             files,
+            proven,
         })
     }
 

@@ -1502,7 +1502,10 @@ impl Worker {
                     .get_entry::<EntryCodec>(mapping.key, index)
                     .map_err(engine_error)?
                     .ok_or_else(|| LogError::Corrupt("missing retained entry".into()))?;
-                Arc::make_mut(&mut cache.entries).insert(index, entry);
+                if entry.index != index {
+                    return Err(LogError::Corrupt("misplaced retained entry".into()));
+                }
+                cache.entries.append(&[entry])?;
                 if cache.bytes() > self.options.max_cache_bytes {
                     return Err(LogError::Overloaded);
                 }
@@ -1592,7 +1595,7 @@ impl Worker {
         let log_retention = if mapping.is_cells() {
             Some(
                 self.log_retention
-                    .register(mapping.key, cache.entries.values())?,
+                    .register(mapping.key, cache.entries.charge())?,
             )
         } else {
             None
@@ -1606,6 +1609,7 @@ impl Worker {
                 ),
             ),
             consensus_claimed: Arc::new(AtomicBool::new(false)),
+            defers_images: Arc::new(AtomicBool::new(false)),
             scratch_directory: self.options.directory.clone(),
             snapshot_scratch: self.snapshot_scratch.clone(),
             filesystem: self.filesystem.clone(),
@@ -2223,7 +2227,11 @@ impl Worker {
                 .cache
                 .write()
                 .map_err(|_| LogError::Corrupt("cache publication lock poisoned".into()))?;
+            // The owner may have served newer committed entries since `next`
+            // was prepared. This write never takes them back.
+            let served = cache.applied_root.take();
             *cache = next;
+            cache.keep_applied_root(served);
             write
                 .group
                 .metadata_bytes
@@ -2247,7 +2255,7 @@ impl Worker {
             if let Some(retention) = write.group.log_retention() {
                 let cache = write.group.read()?;
                 retention
-                    .publish(cache.entries.values(), leases)
+                    .publish(cache.entries.charge(), leases)
                     .map_err(|error| {
                         LogError::Corrupt(format!("retained log publication: {error}"))
                     })?;
@@ -2534,7 +2542,7 @@ impl Worker {
         cache.group_manifest.take();
         cache.checkpoint_manifest.take();
         cache.recovery_genesis.take();
-        cache.entries = Arc::default();
+        cache.entries = Default::default();
         cache.snapshot = ::raft::prelude::Snapshot::default();
         cache.conf_state = ConfState::default();
         cache.membership = super::member_state::GroupMembership::initial(&cache.conf_state);

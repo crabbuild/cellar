@@ -263,7 +263,7 @@ impl CellRoutingSession {
         self.command_performance = Some(performance);
     }
 
-    /// An incoming command already selected its destination. Its actual local
+    /// An incoming operation already selected its destination. Its actual local
     /// manifest supplies the range observation without another catalog round
     /// trip. This never populates the directory cache or authorizes SQL.
     pub(crate) fn begin_destination(
@@ -315,14 +315,6 @@ impl CellRoutingSession {
     pub(crate) fn using_cache(mut self, cache: Arc<RouteCache>) -> Self {
         self.route_cache = Some(cache);
         self
-    }
-
-    pub(crate) async fn begin_current(&mut self) -> Result<CellRouteAttempt, CellRoutingError> {
-        if self.attempts != 0 {
-            return Err(self.error(CellRoutingFailure::StaleAttempt));
-        }
-        self.cached = None;
-        self.next(None, false).await
     }
 
     pub(crate) fn maximum_attempts(&self) -> usize {

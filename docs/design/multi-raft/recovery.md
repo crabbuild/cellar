@@ -37,7 +37,9 @@ then the log entries after it. The archive does not vote, and it trails the vote
 - **A write acknowledged at `S3` is always in the archive.** The reply waits for a
   complete copy that a node has read back and checked.
 - **A write acknowledged at `Quorum` may be newer than the archive.** Only the voters'
-  disks protect it until the archive catches up.
+  disks protect it until the archive catches up. A busy group is copied about every ten
+  seconds, and sooner when its log fills. `CellGroupArchiveLimits::background_interval_ms`
+  sets the pause: a shorter one loses less, and costs more requests.
 - **A voter keeps its log until the archive covers it.** A slow object store therefore
   fills the log, and at its limit new writes fail with `Overloaded`.
 

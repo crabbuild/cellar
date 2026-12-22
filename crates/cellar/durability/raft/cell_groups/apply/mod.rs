@@ -2,13 +2,16 @@
 
 //! Worker-owned physical preparation; only the Raft owner can publish its result.
 
+mod deferred;
 pub(super) mod images;
 mod prefetch;
 mod recovery;
+pub(crate) use deferred::DeferredApply;
 pub(crate) use prefetch::{ApplyPreparation, PrefetchedApply};
 mod summary;
 mod transition;
 pub use images::CellGroupApplyImages;
+pub(crate) use summary::read as effect_summary;
 
 use super::*;
 use crate::application::consensus::group_protocol::GroupEntryLimits;

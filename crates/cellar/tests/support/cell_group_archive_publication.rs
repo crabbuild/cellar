@@ -60,40 +60,29 @@ pub(super) async fn dependency_reads_once(
     s.finish().await
 }
 
+/// An accepted conditional create is not read back by the upload. Nothing may
+/// be selected on its strength alone: publication reads every object first.
 pub(super) async fn create_then_confirm(rooted: bool, remote: Arc<dyn ObjectStore>) -> Result<()> {
-    for confirmation_denied in [false, true] {
+    for verification_denied in [false, true] {
         let store = archive_store::Store::around(Arc::new(object_store::prefix::PrefixStore::new(
             remote.clone(),
-            Path::from(if confirmation_denied {
-                "confirmation"
+            Path::from(if verification_denied {
+                "verification"
             } else {
                 "fresh"
             }),
         )));
         let mut s = Scenario::with_store(rooted, Default::default(), store).await?;
-        if confirmation_denied {
-            let created = s.remote.immutable_creates.load(Ordering::Acquire);
-            s.remote.deny_chunk_reads.store(true, Ordering::Release);
-            let denied = s.checkpoint(&s.upload).await;
-            anyhow::ensure!(
-                denied.is_err(),
-                "unconfirmed object upload returned success"
-            );
-            anyhow::ensure!(
-                s.remote.immutable_creates.load(Ordering::Acquire) > created,
-                "confirmation must fail after an actual conditional create"
-            );
-            anyhow::ensure!(
-                s.remote.denied_chunk_reads.load(Ordering::Acquire) > 0,
-                "created bytes were not independently read"
-            );
-            s.remote.deny_chunk_reads.store(false, Ordering::Release);
-        } else {
-            s.remote
-                .lose_immutable_put_response
-                .store(true, Ordering::Release);
-        }
+        s.remote
+            .lose_immutable_put_response
+            .store(!verification_denied, Ordering::Release);
+        s.remote
+            .deny_chunk_reads
+            .store(verification_denied, Ordering::Release);
+        let created = s.remote.immutable_creates.load(Ordering::Acquire);
+        s.remote.object_gets.lock().unwrap().clear();
         let checkpoint = s.checkpoint(&s.upload).await?;
+        anyhow::ensure!(s.remote.immutable_creates.load(Ordering::Acquire) > created + 1);
         anyhow::ensure!(
             s.remote.immutable_missing_gets.load(Ordering::Acquire) == 0,
             "fresh immutable upload issued a speculative missing GET"
@@ -102,6 +91,30 @@ pub(super) async fn create_then_confirm(rooted: bool, remote: Arc<dyn ObjectStor
             !s.remote.lose_immutable_put_response.load(Ordering::Acquire),
             "lost immutable create response was not exercised"
         );
+        let reads: usize = s.remote.object_gets.lock().unwrap().values().sum();
+        anyhow::ensure!(
+            reads == usize::from(!verification_denied),
+            "only an ambiguous create needs a read, got {reads}"
+        );
+        if verification_denied {
+            let tail = s.tail(&s.upload, &checkpoint).await?;
+            anyhow::ensure!(
+                s.publish(&s.upload, &tail).await.is_err(),
+                "publication selected objects that it could not read"
+            );
+            anyhow::ensure!(
+                s.remote.denied_chunk_reads.load(Ordering::Acquire) > 0,
+                "created bytes were not independently read"
+            );
+            anyhow::ensure!(
+                matches!(
+                    s.registry.prepare_acquire(&s.cluster.domain).await,
+                    Err(CellGroupArchiveError::Unconfirmed)
+                ),
+                "a refused publication left a selected root"
+            );
+            s.remote.deny_chunk_reads.store(false, Ordering::Release);
+        }
         let puts = s.remote.puts.load(Ordering::Acquire);
         anyhow::ensure!(s.checkpoint(&s.upload).await? == checkpoint);
         anyhow::ensure!(
@@ -132,21 +145,33 @@ pub(super) async fn create_then_confirm(rooted: bool, remote: Arc<dyn ObjectStor
         let mut damaged = original.to_vec();
         damaged[0] ^= 0x80;
         s.remote.inner.put(selected, damaged.clone().into()).await?;
-        let rejected = s.checkpoint(&s.upload).await;
-        anyhow::ensure!(
-            matches!(rejected, Err(error) if matches!(
-                error.downcast_ref::<CellGroupArchiveError>(), Some(CellGroupArchiveError::Invalid("object digest/length"))
-            )),
-            "corrupt immutable object was not refused"
-        );
+        // An owner that did not create the object compares its bytes. The one
+        // that did relies on publication, which refuses them as well.
+        let cold = s
+            .registry
+            .open_upload(&s.archive_domain, &s.owners, &s.upload.ticket(), &s.tails)
+            .await?;
+        let tail = s.tail(&s.upload, &checkpoint).await?;
+        for (step, refused) in [
+            ("upload", s.checkpoint(&cold).await.err()),
+            ("publication", s.publish(&s.upload, &tail).await.err()),
+        ] {
+            anyhow::ensure!(
+                refused.as_ref().is_some_and(|error| matches!(
+                    error.downcast_ref::<CellGroupArchiveError>(),
+                    Some(CellGroupArchiveError::Invalid("object digest/length"))
+                )),
+                "{step} accepted a corrupt immutable object: {refused:?}"
+            );
+        }
+        drop(cold);
         anyhow::ensure!(
             s.remote.inner.get(selected).await?.bytes().await?.as_ref() == damaged,
             "conditional retry overwrote corruption evidence"
         );
         // Restore only this deliberately injected fault, after proving that
-        // upload refused it and preserved the damaged bytes.
+        // both refused it and preserved the damaged bytes.
         s.remote.inner.put(selected, original.into()).await?;
-        let tail = s.tail(&s.upload, &checkpoint).await?;
         let coverage = s.publish(&s.upload, &tail).await?;
         tail_fixture::check_images(&s.cluster, coverage.recovery().manifest(), &s.expected).await?;
         let hold = coverage.hold().clone();
@@ -207,17 +232,18 @@ pub(super) async fn paired_cut_confirmations(rooted: bool) -> Result<()> {
         assert_eq!(s.tails.usage().operations, 0);
         s.remote.inner.put(&paths[failed], original.into()).await?;
     }
-    // A concurrent abort during a warm retry invalidates the pair.
+    // A concurrent abort during a retry invalidates the pair.
+    let upload = s
+        .registry
+        .open_upload(&s.archive_domain, &s.owners, &s.upload.ticket(), &s.tails)
+        .await?;
     let hold = s.remote.hold_object_reads(paths);
-    let mut pending = Box::pin(s.upload.upload_cut(
-        &s.archive_domain,
-        &s.tails,
-        source(&sources, &s.cluster)?,
-    ));
+    let mut pending =
+        Box::pin(upload.upload_cut(&s.archive_domain, &s.tails, source(&sources, &s.cluster)?));
     cellar::asyncrt::select! {
         result = &mut pending => {
             result?;
-            anyhow::bail!("warm retry skipped a confirmation");
+            anyhow::bail!("retry skipped a confirmation");
         }
         result = tokio::time::timeout(Duration::from_secs(5), hold.0.until_started(3)) => result?,
     }
@@ -244,18 +270,22 @@ pub(super) async fn moving_upload_cut(rooted: bool) -> Result<()> {
     let captured = source(&sources, &s.cluster)?;
     let original = captured.marker().clone();
     // The producer releases the source once it has read every chunk, even
-    // while writes are pending. This upload already wrote the same chunks for
-    // the checkpoint above, so it confirms each with a read instead of a new
-    // create. Holding the first two reads fills the upload's two-write window;
+    // while writes are pending. This reopened upload does not know the chunks
+    // of the checkpoint above, so each create conflicts and is confirmed with
+    // a read. Holding the first two reads fills the upload's two-write window;
     // with two more chunks behind them the producer blocks mid-read and the
     // source stays pinned while quorum moves.
+    let upload = s
+        .registry
+        .open_upload(&s.archive_domain, &s.owners, &s.upload.ticket(), &s.tails)
+        .await?;
     let objects = chunk_objects(&path, &index, |_| true);
     anyhow::ensure!(
         objects.len() >= 4,
         "cut has too few chunks to block its producer"
     );
     let hold = s.remote.hold_object_reads(objects[..2].to_vec());
-    let mut pending = Box::pin(s.upload.upload_cut(&s.archive_domain, &s.tails, captured));
+    let mut pending = Box::pin(upload.upload_cut(&s.archive_domain, &s.tails, captured));
     let entered = Box::pin(tokio::time::timeout(
         Duration::from_secs(5),
         hold.0.until_started(3),
@@ -291,8 +321,7 @@ pub(super) async fn moving_upload_cut(rooted: bool) -> Result<()> {
     assert_eq!(sources.usage().sources, 0);
     // The same single-source pool must admit the independent receiver. Upload
     // cannot retain its source slot while waiting for physical verification.
-    let prepared = s
-        .upload
+    let prepared = upload
         .prepare_publication(
             &s.archive_domain,
             &s.tails,

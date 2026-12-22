@@ -12,6 +12,9 @@ use crate::raft::{
 use std::pin::Pin;
 
 const ACTION_BYTES: usize = 128 * 1024;
+/// How long a refused handoff waits before it asks again, and the least time it
+/// leaves for that attempt.
+const HANDOFF_RETRY_MS: u64 = 10;
 
 struct Local {
     command: FleetExecutionCommand,
@@ -215,11 +218,15 @@ impl RaftCells {
 }
 
 impl RaftGroupHandle {
-    /// Admit a handoff only if the actual owner still matches the caller's term
-    /// and membership revision and the target is a caught-up incoming voter.
-    /// The invocation deadline is rechecked after queuing, before mutation.
-    /// Acceptance is not election completion. Expiry/close after dispatch does
-    /// not establish whether a handoff was admitted; observe the group again.
+    /// Hand the group to another incoming voter, waiting within `timeout` for
+    /// that voter to hold the whole log: two voters acknowledge a command, so
+    /// the third can still lack the last entry right after it.
+    ///
+    /// The actual owner rechecks the caller's term, membership revision and
+    /// deadline on every attempt, after queuing and before mutation. `NotReady`
+    /// therefore proves that nothing was handed over. Acceptance is not election
+    /// completion. Expiry/close after dispatch does not establish whether a
+    /// handoff was admitted; observe the group again.
     pub fn transfer_leadership(
         &self,
         transfer: crate::raft::completion::LeadershipTransfer,
@@ -229,18 +236,35 @@ impl RaftGroupHandle {
         let group = self.clone();
         async move {
             let deadline = deadline?;
-            group.control_live(deadline)?;
-            super::drain::within(
-                &group.owner.handle.domain,
-                deadline,
-                group.owner.handle.core.runtime.transfer_leadership_before(
-                    group.history,
-                    transfer,
+            let domain = &group.owner.handle.domain;
+            loop {
+                group.control_live(deadline)?;
+                let handoff = super::drain::within(
+                    domain,
                     deadline,
-                ),
-            )
-            .await?;
-            group.control_live(deadline)
+                    group.owner.handle.core.runtime.transfer_leadership_before(
+                        group.history,
+                        transfer,
+                        deadline,
+                    ),
+                )
+                .await;
+                if handoff != Err(RuntimeError::NotReady) {
+                    handoff?;
+                    return group.control_live(deadline);
+                }
+                // No attempt is in flight here, so the refusal is still the
+                // answer when too little time is left for another one.
+                let now = domain.mono_ms().map_err(|_| RuntimeError::Closed)?;
+                domain
+                    .sleep_until(deadline.min(now.saturating_add(HANDOFF_RETRY_MS)))
+                    .map_err(|_| RuntimeError::Closed)?
+                    .await;
+                let now = domain.mono_ms().map_err(|_| RuntimeError::Closed)?;
+                if now.saturating_add(HANDOFF_RETRY_MS) >= deadline {
+                    return handoff;
+                }
+            }
         }
     }
 

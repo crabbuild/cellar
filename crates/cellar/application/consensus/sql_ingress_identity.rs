@@ -1,11 +1,13 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! One persistent client stream per database, independent of node incarnations.
-//! A consumed fingerprint can prove a competing request owns a sequence. Missing
+//! Stateless calls share one persistent client per database. Each call mints its
+//! own time-ordered sequence, so no call reads the stream before it writes. A
+//! consumed fingerprint can prove a competing request owns a sequence. Missing
 //! or pruned receipts never establish that a submitted request cannot commit.
 
 use anyhow::{ensure, Result};
-use cellar_logic::consensus::ClientId;
+use cellar_logic::consensus::{ClientId, CommandId};
+use rand::RngCore as _;
 use rusqlite::{Connection, OptionalExtension};
 
 pub(super) const OPERATION: &str = "__sqlIngressSequence";
@@ -17,8 +19,29 @@ pub(super) fn native_digest() -> [u8; 32] {
 
 const CLIENT: [u8; 16] = *b"SQLIngressLane01";
 
+/// Random low bits separate calls minted in one millisecond. The clock keeps 42
+/// bits, so a sequence also fits a signed 64-bit integer.
+const TIE_BITS: u32 = 21;
+
 pub(crate) fn client() -> ClientId {
     ClientId::new(CLIENT).expect("nonzero compiled SQL ingress identity")
+}
+
+/// Name one new call. Equal sequences are possible but harmless: the receipt's
+/// fingerprint refuses the second call, which then proves the conflict and mints
+/// again. Order follows the clock only so receipts expire in sequence order.
+pub(crate) fn mint() -> Result<CommandId> {
+    let clock = u64::try_from(crate::asyncrt::wall_ms())?;
+    let tie = crate::asyncrt::rng("stateless-ingress-sequence").next_u64() >> (64 - TIE_BITS);
+    Ok(CommandId::new(client(), sequence(clock, tie)?)?)
+}
+
+fn sequence(clock_ms: u64, tie: u64) -> Result<u64> {
+    ensure!(
+        clock_ms != 0 && clock_ms < 1 << (63 - TIE_BITS) && tie < 1 << TIE_BITS,
+        super::CommandFailure::Unavailable
+    );
+    Ok(clock_ms << TIE_BITS | tie)
 }
 
 pub(crate) struct Observation {
@@ -65,9 +88,11 @@ pub(crate) fn observe(
         return Ok(output);
     }
     ensure!(tables == 3, super::CommandFailure::CorruptState);
+    // A stateless commit leaves the client row alone, so take the newest receipt.
     let state: Option<(Vec<u8>, Vec<u8>)> = connection
         .query_row(
-            "SELECT last_sequence,expired_through FROM __sys_raft_clients WHERE client_id=?1",
+            "SELECT max(last_sequence,coalesce((SELECT max(sequence) FROM __sys_raft_receipts WHERE client_id=?1),last_sequence)),expired_through
+             FROM __sys_raft_clients WHERE client_id=?1",
             [CLIENT.as_slice()],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
