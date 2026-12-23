@@ -5,7 +5,7 @@
 Give a cell its own container or sandbox, and control it with one API from Rust, Python
 and TypeScript.
 
-[Design](https://github.com/crabbuild/cellar/blob/v0.3.1/docs/design/containers.md) · [Runnable example](https://github.com/crabbuild/cellar/blob/v0.3.1/examples/native-container/README.md) · [Operation matrix](https://github.com/crabbuild/cellar/blob/v0.3.1/crates/cellar-container/compatibility.md) · [Integrations guide](https://github.com/crabbuild/cellar/blob/v0.3.1/docs/09-integrations.md)
+[Design](https://github.com/crabbuild/cellar/blob/v0.4.0/docs/design/containers.md) · [Runnable example](https://github.com/crabbuild/cellar/blob/v0.4.0/examples/native-container/README.md) · [Operation matrix](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-container/compatibility.md) · [Integrations guide](https://github.com/crabbuild/cellar/blob/v0.4.0/docs/09-integrations.md)
 
 ```mermaid
 flowchart LR
@@ -88,21 +88,21 @@ class Sandbox:
 ```
 
 TypeScript uses camel case, such as `ctx.container.execOutput({ cmd: ["/app/tool"] }, 4096)`.
-[Declare the class and its image](https://github.com/crabbuild/cellar/blob/v0.3.1/crates/cellar-container/docker.md#declare-a-container) in your project file.
+[Declare the class and its image](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-container/docker.md#declare-a-container) in your project file.
 
 ## Choose a provider
 
 | Provider | Runs on | Choose it for |
 | --- | --- | --- |
-| [Local engine](https://github.com/crabbuild/cellar/blob/v0.3.1/crates/cellar-container/docker.md), the default | Docker or Podman on the cell's node | Every operation except snapshots |
-| [Cloudflare](https://github.com/crabbuild/cellar/blob/v0.3.1/crates/cellar-container/cloudflare.md) | Cloudflare Containers, behind your Worker | Hosted processes, terminals, HTTP ports and snapshots |
-| [Modal](https://github.com/crabbuild/cellar/blob/v0.3.1/crates/cellar-container/modal.md) | Modal Sandboxes, behind your gateway | Commands and files in an image that you define in Python |
-| [Daytona](https://github.com/crabbuild/cellar/blob/v0.3.1/crates/cellar-container/daytona.md) | Daytona sandboxes | Commands and files from a snapshot |
-| [E2B](https://github.com/crabbuild/cellar/blob/v0.3.1/crates/cellar-container/e2b.md) | E2B sandboxes | Commands and files from a template |
-| [Runloop](https://github.com/crabbuild/cellar/blob/v0.3.1/crates/cellar-container/runloop.md) | Runloop Devboxes | Commands that must have no network |
-| [Vercel](https://github.com/crabbuild/cellar/blob/v0.3.1/crates/cellar-container/vercel.md) | Vercel Sandboxes | Commands and files in a Vercel project |
-| [Fenced controller](https://github.com/crabbuild/cellar/blob/v0.3.1/crates/cellar-container/controller.md) | Docker on a separate trusted host | Cells in a shared Raft group |
-| [Your own](https://github.com/crabbuild/cellar/blob/v0.3.1/crates/cellar-container/providers.md) | Anything | A backend that Cellar does not ship |
+| [Local engine](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-container/docker.md), the default | Docker or Podman on the cell's node | Every operation except snapshots |
+| [Cloudflare](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-container/cloudflare.md) | Cloudflare Containers, behind your Worker | Hosted processes, terminals, HTTP ports and snapshots |
+| [Modal](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-container/modal.md) | Modal Sandboxes, behind your gateway | Commands and files in an image that you define in Python |
+| [Daytona](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-container/daytona.md) | Daytona sandboxes | Commands and files from a snapshot |
+| [E2B](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-container/e2b.md) | E2B sandboxes | Commands and files from a template |
+| [Runloop](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-container/runloop.md) | Runloop Devboxes | Commands that must have no network |
+| [Vercel](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-container/vercel.md) | Vercel Sandboxes | Commands and files in a Vercel project |
+| [Fenced controller](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-container/controller.md) | Docker on a separate trusted host | Cells in a shared Raft group |
+| [Your own](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-container/providers.md) | Anything | A backend that Cellar does not ship |
 
 Every provider except the local engine is experimental. Test your own account, image and
 failure handling before you depend on one in production.
@@ -133,7 +133,7 @@ async fn running(adapter: &Adapter, ctx: &Context) -> anyhow::Result<bool> {
 }
 ```
 
-The [wire reference](https://github.com/crabbuild/cellar/blob/v0.3.1/crates/cellar-container/providers.md#wire-reference) lists each operation's input and
+The [wire reference](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-container/providers.md#wire-reference) lists each operation's input and
 result.
 
 ## Check what is supported
@@ -154,7 +154,7 @@ assert_eq!(capabilities.max_resources, Some(64));
 | Field | Meaning |
 | --- | --- |
 | `operations` | What you can call. Anything else is refused before it reaches the provider. |
-| `fencing` | How strongly the provider [enforces ownership](https://github.com/crabbuild/cellar/blob/v0.3.1/crates/cellar-container/compatibility.md#ownership) |
+| `fencing` | How strongly the provider [enforces ownership](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-container/compatibility.md#ownership) |
 | `max_body_bytes` | Limit for each body, chunk or result |
 | `max_resources` | Open handles for each event. `null` means unknown, not unlimited. |
 | `exec_pty` | Whether processes can have a terminal |
@@ -176,12 +176,12 @@ In Python and TypeScript, call `await ctx.container.capabilities()`.
 
 | To | Read |
 | --- | --- |
-| Follow processes, call ports, intercept outbound HTTP | [Processes, ports and streams](https://github.com/crabbuild/cellar/blob/v0.3.1/crates/cellar-container/streams.md) |
-| Move data in and out | [Files](https://github.com/crabbuild/cellar/blob/v0.3.1/crates/cellar-container/files.md) |
-| Use several providers, and recover from a lost reply | [Named slots and recovery](https://github.com/crabbuild/cellar/blob/v0.3.1/crates/cellar-container/bindings.md) |
-| Delete sandboxes that nobody uses | [Scheduled cleanup](https://github.com/crabbuild/cellar/blob/v0.3.1/crates/cellar-container/supervision.md) |
-| Own many sandboxes by name | [Named sandboxes](https://github.com/crabbuild/cellar/blob/v0.3.1/crates/cellar-container/allocations.md) |
-| Use containers from Workers code | [@cellar/cloudflare](https://github.com/crabbuild/cellar/blob/v0.3.1/packages/cellar-cloudflare/README.md) |
+| Follow processes, call ports, intercept outbound HTTP | [Processes, ports and streams](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-container/streams.md) |
+| Move data in and out | [Files](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-container/files.md) |
+| Use several providers, and recover from a lost reply | [Named slots and recovery](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-container/bindings.md) |
+| Delete sandboxes that nobody uses | [Scheduled cleanup](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-container/supervision.md) |
+| Own many sandboxes by name | [Named sandboxes](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-container/allocations.md) |
+| Use containers from Workers code | [@cellar/cloudflare](https://github.com/crabbuild/cellar/blob/v0.4.0/packages/cellar-cloudflare/README.md) |
 
 ## Test a change
 
@@ -190,5 +190,5 @@ cargo nextest run -p cellar-container --locked --lib --test-threads=1
 cargo test -p cellar-container --locked --doc
 ```
 
-These tests need no cloud account. [Provider request contracts](https://github.com/crabbuild/cellar/blob/v0.3.1/tools/qualification/providers/README.md)
+These tests need no cloud account. [Provider request contracts](https://github.com/crabbuild/cellar/blob/v0.4.0/tools/qualification/providers/README.md)
 shows how to check them against a real Docker engine.

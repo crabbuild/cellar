@@ -6,9 +6,9 @@ The pure decision core of Cellar. It decides when a cell starts, who owns it, wh
 writes are proven, and when it may leave. The host carries those decisions out.
 
 This crate is for people who change or verify the runtime. To write an application, use
-[`cellar::sdk`](https://github.com/crabbuild/cellar/blob/v0.3.1/crates/cellar/README.md).
+[`cellar::sdk`](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar/README.md).
 
-![The actor calls the pure decision core, executes effects through adapters and receives versioned completion events.](https://raw.githubusercontent.com/crabbuild/cellar/v0.3.1/docs/diagrams/decision-loop.svg)
+![The actor calls the pure decision core, executes effects through adapters and receives versioned completion events.](https://raw.githubusercontent.com/crabbuild/cellar/v0.4.0/docs/diagrams/decision-loop.svg)
 
 ## One function, events in, effects out
 
@@ -31,7 +31,7 @@ on_event(&mut state, Event::OwnerRead { op, now_ms: 0, result: Ok(None) });
 assert!(matches!(state.phase("Account:held"), Some(Phase::Acquiring { .. })));
 ```
 
-In production, one [actor](https://github.com/crabbuild/cellar/blob/v0.3.1/crates/cellar/actor/mod.rs) makes these calls, one event at a
+In production, one [actor](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar/actor/mod.rs) makes these calls, one event at a
 time.
 
 ## What belongs here
@@ -52,23 +52,23 @@ rarely shows.
 
 | Area | Source |
 | --- | --- |
-| State, events, effects and cell phases | [lib.rs](https://github.com/crabbuild/cellar/blob/v0.3.1/crates/cellar-logic/lib.rs), [types.rs](https://github.com/crabbuild/cellar/blob/v0.3.1/crates/cellar-logic/types.rs) |
-| Routing, and which failures may be sent again | [routing.rs](https://github.com/crabbuild/cellar/blob/v0.3.1/crates/cellar-logic/routing.rs) |
-| Durability proofs and the output gate | [durability.rs](https://github.com/crabbuild/cellar/blob/v0.3.1/crates/cellar-logic/durability.rs), [output_gate.rs](https://github.com/crabbuild/cellar/blob/v0.3.1/crates/cellar-logic/output_gate.rs), [log_tier.rs](https://github.com/crabbuild/cellar/blob/v0.3.1/crates/cellar-logic/log_tier.rs) |
-| Recovery before a takeover | [restore.rs](https://github.com/crabbuild/cellar/blob/v0.3.1/crates/cellar-logic/restore.rs) |
-| Alarms, wakes, cron and queues | [alarm.rs](https://github.com/crabbuild/cellar/blob/v0.3.1/crates/cellar-logic/alarm.rs), [wake.rs](https://github.com/crabbuild/cellar/blob/v0.3.1/crates/cellar-logic/wake.rs), [cron.rs](https://github.com/crabbuild/cellar/blob/v0.3.1/crates/cellar-logic/cron.rs), [queue.rs](https://github.com/crabbuild/cellar/blob/v0.3.1/crates/cellar-logic/queue.rs) |
-| Event streams | [event_stream.rs](https://github.com/crabbuild/cellar/blob/v0.3.1/crates/cellar-logic/event_stream.rs), [subscription_lifecycle.rs](https://github.com/crabbuild/cellar/blob/v0.3.1/crates/cellar-logic/subscription_lifecycle.rs) |
-| Eviction, memory pressure and balancing | [pressure.rs](https://github.com/crabbuild/cellar/blob/v0.3.1/crates/cellar-logic/pressure.rs), [rebalance.rs](https://github.com/crabbuild/cellar/blob/v0.3.1/crates/cellar-logic/rebalance.rs) |
-| Draining | [drain.rs](https://github.com/crabbuild/cellar/blob/v0.3.1/crates/cellar-logic/drain.rs) |
-| Raft groups: commands, placement and leadership | [cell_group.rs](https://github.com/crabbuild/cellar/blob/v0.3.1/crates/cellar-logic/cell_group.rs), [raft_placement.rs](https://github.com/crabbuild/cellar/blob/v0.3.1/crates/cellar-logic/raft_placement.rs), [raft_leadership.rs](https://github.com/crabbuild/cellar/blob/v0.3.1/crates/cellar-logic/raft_leadership.rs) |
-| Raft fleet planning: capacity, balance and repair | [raft_fleet](https://github.com/crabbuild/cellar/blob/v0.3.1/crates/cellar-logic/raft_fleet/mod.rs) |
+| State, events, effects and cell phases | [lib.rs](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-logic/lib.rs), [types.rs](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-logic/types.rs) |
+| Routing, and which failures may be sent again | [routing.rs](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-logic/routing.rs) |
+| Durability proofs and the output gate | [durability.rs](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-logic/durability.rs), [output_gate.rs](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-logic/output_gate.rs), [log_tier.rs](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-logic/log_tier.rs) |
+| Recovery before a takeover | [restore.rs](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-logic/restore.rs) |
+| Alarms, wakes, cron and queues | [alarm.rs](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-logic/alarm.rs), [wake.rs](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-logic/wake.rs), [cron.rs](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-logic/cron.rs), [queue.rs](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-logic/queue.rs) |
+| Event streams | [event_stream.rs](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-logic/event_stream.rs), [subscription_lifecycle.rs](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-logic/subscription_lifecycle.rs) |
+| Eviction, memory pressure and balancing | [pressure.rs](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-logic/pressure.rs), [rebalance.rs](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-logic/rebalance.rs) |
+| Draining | [drain.rs](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-logic/drain.rs) |
+| Raft groups: commands, placement and leadership | [cell_group.rs](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-logic/cell_group.rs), [raft_placement.rs](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-logic/raft_placement.rs), [raft_leadership.rs](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-logic/raft_leadership.rs) |
+| Raft fleet planning: capacity, balance and repair | [raft_fleet](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-logic/raft_fleet/mod.rs) |
 
 ## Change a decision
 
 1. Find where the event enters `on_event`, and read the state that it touches.
 2. Add or change the event, the effect or the transition. Give each new asynchronous
    step an operation number, and ignore completions that no longer match.
-3. Run the new effect in an [adapter](https://github.com/crabbuild/cellar/blob/v0.3.1/crates/cellar/actor/mod.rs).
+3. Run the new effect in an [adapter](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar/actor/mod.rs).
 4. Test the order that used to fail, with the late and the lost completion too. Call
    `state.validate()` after each step.
 
@@ -82,8 +82,8 @@ Keep these rules, whatever you change:
   still checks capacity, quorum and node state before each one. When a planner finds no
   plan, that does not prove that none exists.
 
-Read [architecture](https://github.com/crabbuild/cellar/blob/v0.3.1/docs/03-architecture.md) and the
-[ownership decision](https://github.com/crabbuild/cellar/blob/v0.3.1/docs/adr/002-cell-authority-and-proof.md) before you change
+Read [architecture](https://github.com/crabbuild/cellar/blob/v0.4.0/docs/03-architecture.md) and the
+[ownership decision](https://github.com/crabbuild/cellar/blob/v0.4.0/docs/adr/002-cell-authority-and-proof.md) before you change
 ownership, recovery or the gate.
 
 ## Test it
@@ -94,8 +94,8 @@ cargo nextest run -p cellar-logic --lib --tests --locked
 ```
 
 Name `--lib` yourself: the manifest leaves the library's unit tests out by default. Test
-sequences of events in [tests](https://github.com/crabbuild/cellar/tree/v0.3.1/crates/cellar-logic/tests). Simulation suites behind `cellar_internal_tests`
+sequences of events in [tests](https://github.com/crabbuild/cellar/tree/v0.4.0/crates/cellar-logic/tests). Simulation suites behind `cellar_internal_tests`
 need an external harness and do not run here.
 
 A change that the host can observe also needs a
-[host integration test](https://github.com/crabbuild/cellar/blob/v0.3.1/docs/19-testing-qualification.md).
+[host integration test](https://github.com/crabbuild/cellar/blob/v0.4.0/docs/19-testing-qualification.md).
