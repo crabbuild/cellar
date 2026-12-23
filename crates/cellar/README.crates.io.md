@@ -8,7 +8,7 @@ account or a room, with its own code and its own SQLite database.
 This crate contains the application SDK, the node that runs your cells, and the `cellar`
 command.
 
-[Overview](https://github.com/crabbuild/cellar/blob/v0.3.0/docs/01-overview.md) · [Quickstart](https://github.com/crabbuild/cellar/blob/v0.3.0/docs/02-quickstart.md) · [Examples](https://github.com/crabbuild/cellar/blob/v0.3.0/examples/README.md) · [API map](https://github.com/crabbuild/cellar/blob/v0.3.0/docs/22-api-reference.md)
+[Overview](https://github.com/crabbuild/cellar/blob/v0.4.0/docs/01-overview.md) · [Quickstart](https://github.com/crabbuild/cellar/blob/v0.4.0/docs/02-quickstart.md) · [Examples](https://github.com/crabbuild/cellar/blob/v0.4.0/examples/README.md) · [API map](https://github.com/crabbuild/cellar/blob/v0.4.0/docs/22-api-reference.md)
 
 ## Write an application
 
@@ -93,7 +93,7 @@ cellar dev project.json
 
 `curl http://127.0.0.1:9876/` prints `{"count":1}`, then `{"count":2}`, also after a
 restart. `cellar` builds with `--locked`, so keep `Cargo.lock` in your repository.
-[native-counter](https://github.com/crabbuild/cellar/blob/v0.3.0/examples/native-counter/README.md) adds cell names, methods and
+[native-counter](https://github.com/crabbuild/cellar/blob/v0.4.0/examples/native-counter/README.md) adds cell names, methods and
 static files.
 
 ## Library or command
@@ -102,9 +102,9 @@ static files.
 | --- | --- |
 | Write cells, call them, store data | `cellar::sdk` |
 | Run your cells as a server | `sdk::Host` in your `main`, as above |
-| Run a node inside a larger program | `sdk::Node`. See [embedding](https://github.com/crabbuild/cellar/blob/v0.3.0/docs/10-embedding.md). |
-| Build, test and publish a package | [`cellar dev`, `build`, `deploy`](https://github.com/crabbuild/cellar/blob/v0.3.0/docs/12-packaging-deployment.md) |
-| Inspect a fleet or its data | [`cellar diagnose`, `sql`, `kv`, `queue`](https://github.com/crabbuild/cellar/blob/v0.3.0/docs/23-cli-reference.md) |
+| Run a node inside a larger program | `sdk::Node`. See [embedding](https://github.com/crabbuild/cellar/blob/v0.4.0/docs/10-embedding.md). |
+| Build, test and publish a package | [`cellar dev`, `build`, `deploy`](https://github.com/crabbuild/cellar/blob/v0.4.0/docs/12-packaging-deployment.md) |
+| Inspect a fleet or its data | [`cellar diagnose`, `sql`, `kv`, `queue`](https://github.com/crabbuild/cellar/blob/v0.4.0/docs/23-cli-reference.md) |
 
 Your cells are compiled into your own executable. The `cellar` command builds and starts
 that executable, and cannot run cells by itself.
@@ -118,22 +118,22 @@ The default build has everything that this page shows.
 | `qualification-sql-reply-loss` | Off | Test probes for lost replies. Do not enable it in an application. |
 
 Axum routes, Python and JavaScript live in separate crates:
-[cellar-axum](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-axum/README.md), [cellar-python](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-python/README.md) and
-[cellar-javascript](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-javascript/README.md).
+[cellar-axum](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-axum/README.md), [cellar-python](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-python/README.md) and
+[cellar-javascript](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-javascript/README.md).
 
 ## Work on this crate
 
-![Axum and administration integrate with the Cellar host, which uses logic, native primitives and LTX replication.](https://raw.githubusercontent.com/crabbuild/cellar/v0.3.0/docs/diagrams/workspace-crates.svg)
+![Axum and administration integrate with the Cellar host, which uses logic, native primitives and LTX replication.](https://raw.githubusercontent.com/crabbuild/cellar/v0.4.0/docs/diagrams/workspace-crates.svg)
 
 | Directory | Contents |
 | --- | --- |
-| [application](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar/application/README.md) | Handlers, storage, bindings and everything else in the SDK |
+| [application](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar/application/README.md) | Handlers, storage, bindings and everything else in the SDK |
 | `actor`, `runtime`, `execution` | The decision loop, activations and task ownership |
 | `node`, `transport`, `fleet` | Startup, HTTP, peers, leases and ownership |
 | `storage`, `durability` | SQLite, object stores, logs, replication and Raft |
 | `cli`, `deployment` | Commands and the package format |
 
-[lib.rs](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar/lib.rs) maps these files to public module paths, so a module name can differ
+[lib.rs](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar/lib.rs) maps these files to public module paths, so a module name can differ
 from its directory. Keep those paths when you move code.
 
 ```sh
@@ -142,7 +142,7 @@ cargo nextest run -p cellar-main --lib --locked
 cargo test -p cellar-main --doc --locked
 ```
 
-Read [architecture](https://github.com/crabbuild/cellar/blob/v0.3.0/docs/03-architecture.md) first, then
-[contributing](https://github.com/crabbuild/cellar/blob/v0.3.0/CONTRIBUTING.md). Changes to lifecycle, durability or recovery also
-need the [fleet harnesses](https://github.com/crabbuild/cellar/blob/v0.3.0/docs/19-testing-qualification.md). Do not enable
+Read [architecture](https://github.com/crabbuild/cellar/blob/v0.4.0/docs/03-architecture.md) first, then
+[contributing](https://github.com/crabbuild/cellar/blob/v0.4.0/CONTRIBUTING.md). Changes to lifecycle, durability or recovery also
+need the [fleet harnesses](https://github.com/crabbuild/cellar/blob/v0.4.0/docs/19-testing-qualification.md). Do not enable
 `cellar_internal_tests`, which needs an external harness.
