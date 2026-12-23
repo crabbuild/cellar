@@ -5,9 +5,9 @@
 Write Cellar handlers with Axum, and serve them from Cellar's HTTP server or your
 own.
 
-[Design](https://github.com/crabbuild/cellar/blob/v0.3.0/docs/design/http-hosting.md) · [Runnable example](https://github.com/crabbuild/cellar/blob/v0.3.0/examples/axum-counter/README.md) · [SDK guide](https://github.com/crabbuild/cellar/blob/v0.3.0/docs/05-sdk-and-lifetimes.md)
+[Design](https://github.com/crabbuild/cellar/blob/v0.3.1/docs/design/http-hosting.md) · [Runnable example](https://github.com/crabbuild/cellar/blob/v0.3.1/examples/axum-counter/README.md) · [SDK guide](https://github.com/crabbuild/cellar/blob/v0.3.1/docs/05-sdk-and-lifetimes.md)
 
-![Cellar-owned HTTP and an application-owned Axum server dispatch into the same node and cells.](https://raw.githubusercontent.com/crabbuild/cellar/v0.3.0/docs/diagrams/hosting-modes.svg)
+![Cellar-owned HTTP and an application-owned Axum server dispatch into the same node and cells.](https://raw.githubusercontent.com/crabbuild/cellar/v0.3.1/docs/diagrams/hosting-modes.svg)
 
 ## Route requests to cells
 
@@ -70,8 +70,8 @@ let app = Router::new()
     .fallback_service(CellarService::new(ingress.clone()));
 ```
 
-The [complete host](https://github.com/crabbuild/cellar/blob/v0.3.0/examples/axum-counter/axum_host.rs) shows listeners,
-policies and an ordered shutdown. [HTTP hosting](https://github.com/crabbuild/cellar/blob/v0.3.0/docs/design/http-hosting.md)
+The [complete host](https://github.com/crabbuild/cellar/blob/v0.3.1/examples/axum-counter/axum_host.rs) shows listeners,
+policies and an ordered shutdown. [HTTP hosting](https://github.com/crabbuild/cellar/blob/v0.3.1/docs/design/http-hosting.md)
 explains admission, shutdown and middleware limits.
 
 ## Stream a response
@@ -149,9 +149,9 @@ ApplicationBuilder::default()
 
 ## Serve Raft classes
 
-`raft_class` registers a [`RaftClass`](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar/application/README.md) beside the
+`raft_class` registers a [`RaftClass`](https://github.com/crabbuild/cellar/blob/v0.3.1/crates/cellar/application/README.md) beside the
 other cells. Call it from an authenticated handler through a `RaftCellHandle`, as
-the [Raft counter](https://github.com/crabbuild/cellar/blob/v0.3.0/examples/raft-counter/README.md) does. Cell routes cannot
+the [Raft counter](https://github.com/crabbuild/cellar/blob/v0.3.1/examples/raft-counter/README.md) does. Cell routes cannot
 reach these classes.
 
 ## Test a change

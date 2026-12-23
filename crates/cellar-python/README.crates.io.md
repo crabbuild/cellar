@@ -6,7 +6,7 @@ Write Cellar cells in Python. Your async handlers run on a trusted CPython 3.14
 interpreter inside the native Rust host, which keeps ownership, SQLite storage and
 durability.
 
-[Design](https://github.com/crabbuild/cellar/blob/v0.3.0/docs/design/language-runtimes.md) · [Runnable example](https://github.com/crabbuild/cellar/blob/v0.3.0/examples/python/README.md) · [Packaging and tools](https://github.com/crabbuild/cellar/blob/v0.3.0/tools/python/README.md) · [Internals](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-python/runtime/README.md)
+[Design](https://github.com/crabbuild/cellar/blob/v0.3.1/docs/design/language-runtimes.md) · [Runnable example](https://github.com/crabbuild/cellar/blob/v0.3.1/examples/python/README.md) · [Packaging and tools](https://github.com/crabbuild/cellar/blob/v0.3.1/tools/python/README.md) · [Internals](https://github.com/crabbuild/cellar/blob/v0.3.1/crates/cellar-python/runtime/README.md)
 
 ```text
 One native process
@@ -86,12 +86,12 @@ fn main() -> anyhow::Result<()> {
 | Use `run_until_observed`, not `Host::run` | `Host::run` ends the process and can skip Python's cleanup |
 | Pass each node's outcome to `record_node` | `report.complete()` then covers the node as well as Python |
 
-The [project file](https://github.com/crabbuild/cellar/blob/v0.3.0/docs/02-quickstart.md#3-see-how-it-works) names the binary
+The [project file](https://github.com/crabbuild/cellar/blob/v0.3.1/docs/02-quickstart.md#3-see-how-it-works) names the binary
 and its cells, and binds `COUNTERS` to `Counter`.
 
 ## Run it
 
-The [bindings example](https://github.com/crabbuild/cellar/blob/v0.3.0/examples/bindings/README.md#python) is this
+The [bindings example](https://github.com/crabbuild/cellar/blob/v0.3.1/examples/bindings/README.md#python) is this
 application, ready to run. It needs CPython 3.14 with a shared `libpython`, and no
 pip packages:
 
@@ -113,25 +113,25 @@ a project file changes. Nothing reloads Python code in place.
 
 | To | Write | Learn more |
 | --- | --- | --- |
-| Store JSON in this cell | `await ctx.storage.apply(puts={"count": 1})` | [Storage](https://github.com/crabbuild/cellar/blob/v0.3.0/docs/06-storage-transactions.md) |
-| Query this cell's SQLite database | `await ctx.storage.sql("SELECT total FROM orders WHERE id = ?", [42])` | [Storage](https://github.com/crabbuild/cellar/blob/v0.3.0/docs/06-storage-transactions.md) |
-| Share data between cells | `await ctx.kv("CACHE").put("greeting", "hello", ttl_seconds=3600)`, `await ctx.sql("DB").query("SELECT 1")` | [Python example](https://github.com/crabbuild/cellar/blob/v0.3.0/examples/python/README.md) |
-| Wake this cell later | `await ctx.storage.set_alarm(await ctx.now_ms() + 1000)` | [Alarms](https://github.com/crabbuild/cellar/blob/v0.3.0/docs/08-asynchronous-work.md#alarms) |
-| Queue a job | `await ctx.queue("JOBS").send({"id": 42})` | [Queues](https://github.com/crabbuild/cellar/blob/v0.3.0/docs/08-asynchronous-work.md#queues) |
-| Run on a calendar | `async def scheduled(event, ctx)`, with `crons` in the project file | [Schedules](https://github.com/crabbuild/cellar/blob/v0.3.0/docs/08-asynchronous-work.md#cron-schedules) |
-| Run a process in steps | No workflow API. Save each step together with the next alarm. | [Agent example](https://github.com/crabbuild/cellar/blob/v0.3.0/examples/python-agent/README.md) |
-| Publish durable events | No Python API. Publish them from Rust. | [Event delivery](https://github.com/crabbuild/cellar/blob/v0.3.0/docs/26-event-delivery.md) |
-| Stream a response | `return StreamingResponse.sse(events())` | [Streaming](https://github.com/crabbuild/cellar/blob/v0.3.0/docs/27-streaming-and-websockets.md) |
-| Accept a WebSocket | `await socket.accept(hibernating=True)` | [WebSockets](https://github.com/crabbuild/cellar/blob/v0.3.0/docs/27-streaming-and-websockets.md) |
-| Call another cell | `await ctx.namespace("COUNTERS").get_by_name("alice").fetch(request)` | [Bindings](https://github.com/crabbuild/cellar/blob/v0.3.0/examples/bindings/README.md) |
-| Call a typed method | `await CounterClient.bind(ctx, "COUNTERS", "alice").increment(message)` | [Typed RPC](https://github.com/crabbuild/cellar/blob/v0.3.0/docs/design/typed-rpc.md) |
-| Control a container | `await ctx.container.exec_output(["ls", "/data"])` | [Containers](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-container/README.md) |
-| Start a named sandbox | `await ctx.sandboxes.start("build-123", "SANDBOXES")` | [Sandboxes](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-container/allocations.md) |
-| Read and write files | `await ctx.fs.write_file("/notes.txt", b"hello")` | [Filesystem](https://github.com/crabbuild/cellar/blob/v0.3.0/docs/design/filesystem.md) |
+| Store JSON in this cell | `await ctx.storage.apply(puts={"count": 1})` | [Storage](https://github.com/crabbuild/cellar/blob/v0.3.1/docs/06-storage-transactions.md) |
+| Query this cell's SQLite database | `await ctx.storage.sql("SELECT total FROM orders WHERE id = ?", [42])` | [Storage](https://github.com/crabbuild/cellar/blob/v0.3.1/docs/06-storage-transactions.md) |
+| Share data between cells | `await ctx.kv("CACHE").put("greeting", "hello", ttl_seconds=3600)`, `await ctx.sql("DB").query("SELECT 1")` | [Python example](https://github.com/crabbuild/cellar/blob/v0.3.1/examples/python/README.md) |
+| Wake this cell later | `await ctx.storage.set_alarm(await ctx.now_ms() + 1000)` | [Alarms](https://github.com/crabbuild/cellar/blob/v0.3.1/docs/08-asynchronous-work.md#alarms) |
+| Queue a job | `await ctx.queue("JOBS").send({"id": 42})` | [Queues](https://github.com/crabbuild/cellar/blob/v0.3.1/docs/08-asynchronous-work.md#queues) |
+| Run on a calendar | `async def scheduled(event, ctx)`, with `crons` in the project file | [Schedules](https://github.com/crabbuild/cellar/blob/v0.3.1/docs/08-asynchronous-work.md#cron-schedules) |
+| Run a process in steps | No workflow API. Save each step together with the next alarm. | [Agent example](https://github.com/crabbuild/cellar/blob/v0.3.1/examples/python-agent/README.md) |
+| Publish durable events | No Python API. Publish them from Rust. | [Event delivery](https://github.com/crabbuild/cellar/blob/v0.3.1/docs/26-event-delivery.md) |
+| Stream a response | `return StreamingResponse.sse(events())` | [Streaming](https://github.com/crabbuild/cellar/blob/v0.3.1/docs/27-streaming-and-websockets.md) |
+| Accept a WebSocket | `await socket.accept(hibernating=True)` | [WebSockets](https://github.com/crabbuild/cellar/blob/v0.3.1/docs/27-streaming-and-websockets.md) |
+| Call another cell | `await ctx.namespace("COUNTERS").get_by_name("alice").fetch(request)` | [Bindings](https://github.com/crabbuild/cellar/blob/v0.3.1/examples/bindings/README.md) |
+| Call a typed method | `await CounterClient.bind(ctx, "COUNTERS", "alice").increment(message)` | [Typed RPC](https://github.com/crabbuild/cellar/blob/v0.3.1/docs/design/typed-rpc.md) |
+| Control a container | `await ctx.container.exec_output(["ls", "/data"])` | [Containers](https://github.com/crabbuild/cellar/blob/v0.3.1/crates/cellar-container/README.md) |
+| Start a named sandbox | `await ctx.sandboxes.start("build-123", "SANDBOXES")` | [Sandboxes](https://github.com/crabbuild/cellar/blob/v0.3.1/crates/cellar-container/allocations.md) |
+| Read and write files | `await ctx.fs.write_file("/notes.txt", b"hello")` | [Filesystem](https://github.com/crabbuild/cellar/blob/v0.3.1/docs/design/filesystem.md) |
 
 ## Python API
 
-[`cellar.py`](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-python/python/cellar.py) defines every name below. A handler must be an
+[`cellar.py`](https://github.com/crabbuild/cellar/blob/v0.3.1/crates/cellar-python/python/cellar.py) defines every name below. A handler must be an
 `async def`. A cell class needs a constructor without arguments, at module level.
 
 | Event | Handler | Register it in Rust |
@@ -184,12 +184,12 @@ changed nothing, and `unknown` proves nothing. The SDK never repeats a mutation.
 | `asyncio.CancelledError` | Not set | Re-raise it. Writes that committed stay committed. |
 
 Alarms, queue messages and cron events can arrive twice. Save a
-[business key with the effect](https://github.com/crabbuild/cellar/blob/v0.3.0/docs/08-asynchronous-work.md#expect-every-job-twice),
-and [a receipt for each client command](https://github.com/crabbuild/cellar/blob/v0.3.0/docs/06-storage-transactions.md#make-a-command-safe-to-retry).
+[business key with the effect](https://github.com/crabbuild/cellar/blob/v0.3.1/docs/08-asynchronous-work.md#expect-every-job-twice),
+and [a receipt for each client command](https://github.com/crabbuild/cellar/blob/v0.3.1/docs/06-storage-transactions.md#make-a-command-safe-to-retry).
 
 ## Serve a class from a cell group
 
-A [Raft cell group](https://github.com/crabbuild/cellar/blob/v0.3.0/docs/design/multi-raft/cell-groups.md) can own a class
+A [Raft cell group](https://github.com/crabbuild/cellar/blob/v0.3.1/docs/design/multi-raft/cell-groups.md) can own a class
 instead of a single node. Register its events, then declare the schema:
 
 ```rust
@@ -210,9 +210,9 @@ fn register_counter(app: &str, schema_digest: [u8; 32]) -> anyhow::Result<Source
 - A class with WebSocket events needs `websocket_close`, and its sockets must
   hibernate. Use `.shared_cell_sse("Counter")?` and `ctx.open_sse()` to push events.
 - `.shared_facet("Counter", "Ledger", digest)?` lets `ctx.facets` open a child with
-  its own database, as in the [facets example](https://github.com/crabbuild/cellar/blob/v0.3.0/examples/facets/README.md).
+  its own database, as in the [facets example](https://github.com/crabbuild/cellar/blob/v0.3.1/examples/facets/README.md).
 - Operations without a replicated owner raise `UnsupportedCapability`. See
-  [primitives on cell groups](https://github.com/crabbuild/cellar/blob/v0.3.0/docs/design/multi-raft/primitives.md).
+  [primitives on cell groups](https://github.com/crabbuild/cellar/blob/v0.3.1/docs/design/multi-raft/primitives.md).
 
 ## Package dependencies
 
@@ -229,9 +229,9 @@ flowchart LR
 
 | To | Use |
 | --- | --- |
-| Import from a virtual environment during development | `Options::module_paths`, as [the example host](https://github.com/crabbuild/cellar/blob/v0.3.0/examples/python/main.rs) does |
+| Import from a virtual environment during development | `Options::module_paths`, as [the example host](https://github.com/crabbuild/cellar/blob/v0.3.1/examples/python/main.rs) does |
 | Refuse any other version of a package | `Source::require_distribution("pydantic", "2.12.3")` |
-| Ship CPython and packages with the application | [Package an environment](https://github.com/crabbuild/cellar/blob/v0.3.0/tools/python/README.md#package-an-environment) |
+| Ship CPython and packages with the application | [Package an environment](https://github.com/crabbuild/cellar/blob/v0.3.1/tools/python/README.md#package-an-environment) |
 | Refuse a deployment made for another environment | `Host::runtime_inventory`, as in the same host |
 | Give Python environment variables | `Options::environment`. Python sees only these. |
 
@@ -255,7 +255,7 @@ whenever yours awaits, and only then.
 | In-memory state | Treat object fields as a cache for one activation |
 
 A blocked loop or a crash in a native extension stops every cell on the node. Run the
-host under [`cellar supervise`](https://github.com/crabbuild/cellar/blob/v0.3.0/tools/python/README.md#process-supervision),
+host under [`cellar supervise`](https://github.com/crabbuild/cellar/blob/v0.3.1/tools/python/README.md#process-supervision),
 which probes Python itself and restarts the process.
 
 Free-threaded `python3.14t` needs its own host build and `cp314t` wheels. An
@@ -263,7 +263,7 @@ extension without support turns the GIL back on, so check `sys._is_gil_enabled()
 
 ## Limits
 
-Set these fields of [`Options`](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-python/runtime/mod.rs), which also lists the defaults:
+Set these fields of [`Options`](https://github.com/crabbuild/cellar/blob/v0.3.1/crates/cellar-python/runtime/mod.rs), which also lists the defaults:
 
 | Option | It limits | Past the limit |
 | --- | --- | --- |
@@ -275,11 +275,11 @@ Set these fields of [`Options`](https://github.com/crabbuild/cellar/blob/v0.3.0/
 | `max_operations` | SDK calls in one invocation | `Overloaded`, before the call starts |
 
 - Python code is trusted. It shares the process, its permissions and its memory with
-  the host. Run untrusted code in a [container](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-container/README.md).
+  the host. Run untrusted code in a [container](https://github.com/crabbuild/cellar/blob/v0.3.1/crates/cellar-container/README.md).
 - JSON values hold 64-bit integers, finite floats and string keys.
 - Workflows, the outbox, event streams, blob bindings, binary SQL parameters and
   `wait_until` have no Python API. ASGI frameworks need an adapter such as the one in
-  the [FastAPI example](https://github.com/crabbuild/cellar/blob/v0.3.0/examples/python-fastapi/README.md).
+  the [FastAPI example](https://github.com/crabbuild/cellar/blob/v0.3.1/examples/python-fastapi/README.md).
 
 ## Troubleshooting
 
@@ -299,7 +299,7 @@ Set these fields of [`Options`](https://github.com/crabbuild/cellar/blob/v0.3.0/
 
 `cellar.py` uses only the standard library, so you can import your module with plain
 Python and test its handlers against a fake `ctx`, as the
-[agent tests](https://github.com/crabbuild/cellar/blob/v0.3.0/examples/python-agent/test_app.py) do:
+[agent tests](https://github.com/crabbuild/cellar/blob/v0.3.1/examples/python-agent/test_app.py) do:
 
 ```sh
 PYTHONPATH="crates/cellar-python/python:examples/bindings" \
@@ -307,7 +307,7 @@ PYTHONPATH="crates/cellar-python/python:examples/bindings" \
 ```
 
 To test this crate, run its native build, then the embedded suites. The typed RPC
-suites also [need Protobuf](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-python/runtime/README.md#run-the-tests):
+suites also [need Protobuf](https://github.com/crabbuild/cellar/blob/v0.3.1/crates/cellar-python/runtime/README.md#run-the-tests):
 
 ```sh
 cargo check --locked -p cellar-python --no-default-features --lib
