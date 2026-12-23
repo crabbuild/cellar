@@ -347,6 +347,17 @@ pub trait FileSystem: Send + Sync {
 
     fn sync_all(&self, path: &Path) -> io::Result<()>;
 
+    /// Make the contents of `paths` durable no later than any change that this
+    /// filesystem makes after this call returns.
+    ///
+    /// Success orders those contents and proves nothing else. They are durable
+    /// once a later [`sync_all`](Self::sync_all) succeeds, so a caller that
+    /// stages files and publishes them with a rename needs one full sync, of
+    /// the directory.
+    fn sync_staged(&self, paths: &[&Path]) -> io::Result<()> {
+        paths.iter().try_for_each(|path| self.sync_all(path))
+    }
+
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
 
     fn remove_file(&self, path: &Path) -> io::Result<()>;
@@ -690,6 +701,69 @@ fn clone_read_write_direct(_source: &Path, _destination: &Path) -> io::Result<Op
     Ok(None)
 }
 
+/// `sync_all` empties the drive's cache here. A barrier only keeps everything
+/// that the drive received so far ahead of later writes, which costs far less.
+#[cfg(target_os = "macos")]
+#[allow(clippy::disallowed_methods)]
+fn sync_staged_direct(paths: &[&Path]) -> io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+
+    fn retry(mut call: impl FnMut() -> libc::c_int) -> io::Result<()> {
+        loop {
+            if call() != -1 {
+                return Ok(());
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+
+    let Some((last, earlier)) = paths.split_last() else {
+        return Ok(());
+    };
+    for path in earlier {
+        let file = std::fs::File::open(path)?;
+        // SAFETY: this live file owns the descriptor for each synchronous call.
+        retry(|| unsafe { libc::fsync(file.as_raw_fd()) })?;
+    }
+    let file = std::fs::File::open(last)?;
+    // SAFETY: as above. F_BARRIERFSYNC takes no argument.
+    let barrier = retry(|| unsafe { libc::fcntl(file.as_raw_fd(), libc::F_BARRIERFSYNC) });
+    match barrier.as_ref().map_err(io::Error::raw_os_error) {
+        // This volume has no barriers. A full sync also covers the earlier
+        // files. No other failure may be retried: a second sync can succeed
+        // although the first one lost the data.
+        Err(Some(libc::ENOTTY | libc::ENOTSUP | libc::EOPNOTSUPP | libc::EINVAL)) => {
+            file.sync_all()
+        }
+        _ => barrier,
+    }
+}
+
+/// Sync the files at the same time, so a journal can commit them together.
+#[cfg(not(target_os = "macos"))]
+#[allow(clippy::disallowed_methods)]
+fn sync_staged_direct(paths: &[&Path]) -> io::Result<()> {
+    let sync = |path: &Path| std::fs::File::open(path)?.sync_all();
+    let Some((last, earlier)) = paths.split_last() else {
+        return Ok(());
+    };
+    std::thread::scope(|scope| {
+        let mut running = Vec::with_capacity(earlier.len());
+        for path in earlier {
+            running.push(std::thread::Builder::new().spawn_scoped(scope, move || sync(path))?);
+        }
+        sync(last)?;
+        for file in running {
+            file.join()
+                .map_err(|_| io::Error::other("a staged file sync panicked"))??;
+        }
+        Ok(())
+    })
+}
+
 fn file_metadata(metadata: std::fs::Metadata) -> HostMetadata {
     let modified_unix_millis = metadata
         .modified()
@@ -848,6 +922,10 @@ impl FileSystem for DirectFileSystem {
 
     fn sync_all(&self, path: &Path) -> io::Result<()> {
         std::fs::File::open(path)?.sync_all()
+    }
+
+    fn sync_staged(&self, paths: &[&Path]) -> io::Result<()> {
+        sync_staged_direct(paths)
     }
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
@@ -1135,5 +1213,28 @@ mod tests {
             Duration::from_secs(3)
         );
         assert_eq!(peer.now_unix_millis(), 42);
+    }
+
+    #[test]
+    fn a_staged_sync_covers_every_file_and_reports_a_missing_one() {
+        let root = tempfile::tempdir().unwrap();
+        let files = ["first", "second", "third"].map(|name| root.path().join(name));
+        for file in &files {
+            DirectFileSystem.write(file, b"content").unwrap();
+        }
+        let absent = root.path().join("absent");
+        for count in 0..=files.len() {
+            let mut paths = files[..count]
+                .iter()
+                .map(PathBuf::as_path)
+                .collect::<Vec<_>>();
+            DirectFileSystem.sync_staged(&paths).unwrap();
+            for position in 0..count {
+                let staged = std::mem::replace(&mut paths[position], &absent);
+                let error = DirectFileSystem.sync_staged(&paths).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::NotFound);
+                paths[position] = staged;
+            }
+        }
     }
 }
