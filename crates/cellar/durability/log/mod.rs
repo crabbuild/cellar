@@ -57,6 +57,8 @@ mod bundle_snapshot;
 mod command;
 #[cfg(test)]
 mod follower_batch_tests;
+#[cfg(test)]
+mod follower_crash_tests;
 mod follower_file;
 mod follower_index;
 mod follower_state;
@@ -1648,14 +1650,11 @@ impl FollowerStore {
     /// five directories deep, and a leaf-only fsync leaves the three
     /// intermediate entries outside the barrier the acknowledgment claims.
     ///
-    /// The chain is walked on every persist, not only when `create_dir_all`
+    /// Every process walks the chain once, not only when `create_dir_all`
     /// reports a fresh directory. A predecessor process can create the
     /// chain and die before its own barrier completes; this process would
     /// then find the directories present, skip the fsync, and acknowledge
-    /// over a chain that was never durable. The price is five directory
-    /// fsyncs for each persist — eleven for an uncached append, which
-    /// persists twice for the truncate and syncs the leaf once more for the
-    /// entry files.
+    /// over a chain that was never durable.
     fn sync_namespace_to_data_root(&self, leaf: &Path) -> anyhow::Result<()> {
         let data_root = self
             .root
@@ -1676,13 +1675,12 @@ impl FollowerStore {
 
     /// Make the leader directory durable, and the first time this process
     /// commits anything for `leader`, its ancestor chain as well. The leaf
-    /// sync makes a rename or a new batch file durable on every commit; the
-    /// ancestor chain only holds the directory's creation, so it is synced
-    /// once per (process, leader) rather than on every append serve cycle,
-    /// and a failed chain sync re-arms so the next commit retries it. A
+    /// sync makes the state's rename and a new batch file durable on every
+    /// commit; the ancestor chain only holds the directory's creation, so it
+    /// is synced once per (process, leader) rather than on every append serve
+    /// cycle, and a failed chain sync re-arms so the next commit retries it. A
     /// predecessor can create the chain and die before its own barrier
-    /// completes, so a directory that already exists proves nothing. Both
-    /// the state chain and the batch commit go through here: a batch
+    /// completes, so a directory that already exists proves nothing. A batch
     /// acknowledged over a chain this process never synced would claim a
     /// durability its directory entries do not have.
     fn sync_leader_directory(&self, leader: &str, dir: &Path) -> anyhow::Result<()> {
@@ -2067,13 +2065,20 @@ impl FollowerStore {
 
     #[doc(hidden)]
     pub fn persist(&self, leader: &str, state: FollowerState) -> anyhow::Result<()> {
-        self.persist_timed(leader, state).map(|_| ())
+        self.persist_timed(leader, state, None).map(|_| ())
     }
 
+    /// Publish `state`, and with it a `batch` that this commit has written but
+    /// not synced. One directory sync makes both durable: it covers the batch's
+    /// name and the state's rename, and both contents are ordered before that
+    /// rename. A crash in between leaves the previous state, or the new one with
+    /// its batch, because filesystems keep the changes of a directory in order.
+    /// Should one not, recovery refuses a state whose batch is missing.
     fn persist_timed(
         &self,
         leader: &str,
         state: FollowerState,
+        batch: Option<&Path>,
     ) -> anyhow::Result<FollowerPersistTiming> {
         validate_log_leader(leader)?;
         let dir = self.dir(leader);
@@ -2085,7 +2090,8 @@ impl FollowerStore {
             .write(&tmp, &follower_state::encode(leader, &self.node, state)?)?;
         let write_us = mono_us().saturating_sub(write_started);
         let fsync_started = mono_us();
-        self.filesystem.sync_all(&tmp)?;
+        let staged = batch.into_iter().chain([tmp.as_path()]).collect::<Vec<_>>();
+        self.filesystem.sync_staged(&staged)?;
         let fsync_us = mono_us().saturating_sub(fsync_started);
         let rename_started = mono_us();
         self.filesystem.rename(&tmp, &path)?;
@@ -2216,7 +2222,7 @@ impl FollowerStore {
                 .collect()
         }
         // Reserve before entering the follower commit path. The guard
-        // covers the accepted entries and encoded copy through both fsyncs.
+        // covers the accepted entries and encoded copy through both syncs.
         let _commit = if let Some(profile) = &self.profile {
             let charge = (batch.entry_bytes.unwrap_or_default() + 72) * 2;
             let Some(slot) = profile.receiver.enter() else {
@@ -2327,12 +2333,11 @@ impl FollowerStore {
         // resulting follower state. The state file must independently retain
         // the acknowledged end before answering: if a committed batch later
         // disappears, scanning only the remaining batches could certify a
-        // shorter (or empty) fragment as complete. Both barriers are per burst,
-        // not per frame. A torn batch has no valid digest and is ignored.
+        // shorter (or empty) fragment as complete. Both files become durable
+        // together, once per burst and not per frame. A torn batch has no valid
+        // digest and is ignored.
         let persist_started = mono_ms();
         let mut entry_write_us = 0_u64;
-        let mut entry_fsync_us = 0_u64;
-        let mut entry_directory_us = 0_u64;
         // Each frame's answer needs its own last sequence after the frames
         // have given up their entries to the commit below.
         let frame_count = frames.len();
@@ -2407,6 +2412,7 @@ impl FollowerStore {
         }
 
         let mut commit_ok = true;
+        let mut batch_path = None;
         if !accepted.is_empty() {
             let first = accepted
                 .first()
@@ -2433,33 +2439,9 @@ impl FollowerStore {
             }
             let encoded = encode_committed_batch(new_state, &accepted);
             let write_started = mono_us();
-            let write = self.filesystem.write(&path, &encoded);
+            commit_ok = self.filesystem.write(&path, &encoded).is_ok();
             entry_write_us = mono_us().saturating_sub(write_started);
-            let write = write.and_then(|()| {
-                let fsync_started = mono_us();
-                let result = self.filesystem.sync_all(&path);
-                entry_fsync_us = mono_us().saturating_sub(fsync_started);
-                result
-            });
-            if write.is_err() {
-                commit_ok = false;
-            } else {
-                let directory_started = mono_us();
-                if let Err(error) = self.sync_leader_directory(&leader, &dir) {
-                    // The complete file can survive despite a failed barrier.
-                    // Recovering it is safe because its own fsync finished; if
-                    // its name disappears, the failed append was never acked.
-                    warn!(
-                        leader,
-                        epoch,
-                        end = state.end,
-                        %error,
-                        "append refused: batch directory sync failed"
-                    );
-                    commit_ok = false;
-                }
-                entry_directory_us = mono_us().saturating_sub(directory_started);
-            }
+            batch_path = Some(path);
         }
         let handle_ms = mono_us().saturating_sub(_emit.handled) / 1000;
         let persist_ms = mono_ms().saturating_sub(persist_started);
@@ -2471,7 +2453,7 @@ impl FollowerStore {
             // recovered a batch whose previous state commit was never acked.
             // Returning its end without this barrier would reopen the same
             // missing-batch hole. Cache advancement occurs only after persist.
-            let persisted = self.persist_timed(&leader, new_state);
+            let persisted = self.persist_timed(&leader, new_state, batch_path.as_deref());
             if persisted.is_ok() && (!accepted.is_empty() || new_state.base > state.base) {
                 // Reclaim only after the independent base/end is durable.
                 // Best-effort deletion may retain already-covered files.
@@ -2491,8 +2473,6 @@ impl FollowerStore {
             persist_ms,
             state_ms = mono_ms().saturating_sub(state_started),
             entry_write_us,
-            entry_fsync_us,
-            entry_directory_us,
             state_write_us = state_timing.write_us,
             state_fsync_us = state_timing.fsync_us,
             state_rename_us = state_timing.rename_us,
@@ -2504,7 +2484,9 @@ impl FollowerStore {
                 profile.receiver.completed(
                     mono_ms(),
                     committed_entry_bytes(&accepted).unwrap_or_default() as u64,
-                    entry_fsync_us.saturating_add(state_timing.fsync_us),
+                    state_timing
+                        .fsync_us
+                        .saturating_add(state_timing.directory_us),
                 );
             } else if !state_ok {
                 profile.receiver.decline();
