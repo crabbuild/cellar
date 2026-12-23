@@ -56,7 +56,7 @@ impl Executor {
         TRACE.call_once(|| {
             let _ = tracing_subscriber::fmt()
                 .with_env_filter(
-                    "cellar::actor::effects=info,cellar::actor=warn,cellar::node::driver=info,store=debug",
+                    "cellar::actor::effects=info,cellar::actor=warn,cellar::daemon::driver=info,store=debug",
                 )
                 .with_ansi(false)
                 .with_test_writer()
