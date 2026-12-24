@@ -1,7 +1,11 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 #![doc = include_str!("../unkernel.md")]
+#[cfg(feature = "unkernel")]
+mod node;
 mod process;
+#[cfg(feature = "unkernel-wasmtime")]
+mod wasm;
 
 use crate::{
     Environment, Fencing, Limits, Operation, Ownership, Provider, ProviderFuture, ProviderSession,
@@ -11,29 +15,38 @@ use anyhow::{ensure, Context as _, Result};
 use cellar::{asyncrt, sdk::Context};
 use process::Run;
 use serde_json::{json, Value};
+#[cfg(feature = "unkernel")]
+use std::path::PathBuf;
 use std::{
     collections::HashMap,
-    path::PathBuf,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex, Weak,
     },
     time::Duration,
 };
+#[cfg(feature = "unkernel-wasmtime")]
+pub use wasm::Image;
 
-/// Host-only settings. The package path is the installed node_modules/unkernel
-/// directory. Both paths must be absolute and under the operator's control.
+enum Runtime {
+    #[cfg(feature = "unkernel")]
+    Node { node: PathBuf, package: PathBuf },
+    #[cfg(feature = "unkernel-wasmtime")]
+    Wasmtime(Arc<Image>),
+}
+
+/// Host-only settings. Select a backend explicitly before serving requests.
 pub struct Config {
     class: String,
-    node: PathBuf,
-    package: PathBuf,
+    runtime: Runtime,
     memory_mib: u32,
     max_guests: usize,
     lifetime: Duration,
 }
 
 impl Config {
-    /// Default to four 96 MiB guests and a hard ten minute lifetime.
+    /// Use an operator-controlled Node executable and installed package directory.
+    #[cfg(feature = "unkernel")]
     pub fn new(
         class: impl Into<String>,
         node: impl Into<PathBuf>,
@@ -44,24 +57,38 @@ impl Config {
         let node = node.into();
         let package = package.into();
         ensure!(
+            node.is_absolute() && package.is_absolute(),
+            "unkernel requires absolute host paths"
+        );
+        Self::configured(class, Runtime::Node { node, package }, ownership)
+    }
+
+    /// Run a compiled kernel in this process without a Node executable or SDK.
+    #[cfg(feature = "unkernel-wasmtime")]
+    pub fn wasmtime(
+        class: impl Into<String>,
+        image: Arc<Image>,
+        ownership: Ownership,
+    ) -> Result<Self> {
+        Self::configured(class.into(), Runtime::Wasmtime(image), ownership)
+    }
+
+    fn configured(class: String, runtime: Runtime, ownership: Ownership) -> Result<Self> {
+        ensure!(
             ownership == Ownership::LocalChecksAndExpiry,
             "unkernel cannot fence a former fleet owner"
         );
-        ensure!(
-            !class.is_empty() && node.is_absolute() && package.is_absolute(),
-            "unkernel requires a class and absolute host paths"
-        );
+        ensure!(!class.is_empty(), "unkernel requires a class");
         Ok(Self {
             class,
-            node,
-            package,
+            runtime,
             memory_mib: 96,
             max_guests: 4,
             lifetime: Duration::from_secs(600),
         })
     }
 
-    /// The memory setting sizes guest RAM only. Budget Node and Wasm overhead separately.
+    /// The memory setting sizes guest RAM only. Budget runtime overhead separately.
     pub fn limits(
         mut self,
         max_guests: usize,
@@ -302,7 +329,7 @@ impl Session {
                 if op == Exec {
                     *self.handles.lock().unwrap() = Some(Arc::downgrade(&run));
                 }
-                let value = run.call(op.name(), self.id, input, limit).await?;
+                let value = run.call(op, self.id, input, limit).await?;
                 if op == Fetch {
                     // Both port APIs return a complete response in the first frame.
                     crate::results::validate(FetchStream, &value, limit)?;

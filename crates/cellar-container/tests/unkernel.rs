@@ -1,6 +1,6 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-#![cfg(feature = "unkernel")]
+#![cfg(any(feature = "unkernel", feature = "unkernel-wasmtime"))]
 #![allow(clippy::disallowed_methods)]
 
 use anyhow::{ensure, Result};
@@ -23,7 +23,10 @@ impl Application for App {
             let Invocation::Fetch(request) = event else {
                 return Ok(Output::Done);
             };
-            let name = if request.url.ends_with("/full") || request.url.ends_with("/reuse") {
+            let name = if matches!(
+                request.url.rsplit('/').next(),
+                Some("full" | "reuse" | "busy")
+            ) {
                 "bob"
             } else {
                 "alice"
@@ -92,6 +95,22 @@ impl Cell for Root {
                 "full" => {
                     ensure!(!session.running_snapshot(&context)?);
                     ensure!(start().await.unwrap_err().is::<Validation>());
+                }
+                "restored" => {
+                    ensure!(!session.running_snapshot(&context)?);
+                    ensure!(context.storage()?.get_json("progress")? == Some(json!(42)));
+                    start().await?;
+                    let command = ["sh", "-c", r#"test ! -e "$1" && uname -s"#, "check", file];
+                    let result = call(
+                        ExecOutput,
+                        json!({"options":{"cmd":command},"max_bytes":32}),
+                    )
+                    .await?;
+                    ensure!(
+                        result["exit_code"] == 0 && result["stdout"] == "TGludXgK",
+                        "{result}"
+                    );
+                    call(Destroy, json!({})).await?;
                 }
                 "expiry" => {
                     start().await?;
@@ -166,6 +185,25 @@ impl Cell for Root {
                     call(Destroy, json!({})).await?;
                     ensure!(!session.running_snapshot(&context)?);
                 }
+                "busy" => {
+                    // Exercise two guests sharing one compiled image. Bob must
+                    // have private RAM and his interruption must spare Alice.
+                    start().await?;
+                    ensure!(call(ReadFile, json!({"path":file,"max_bytes":3}))
+                        .await
+                        .is_err());
+                    let data = "AP8q".repeat(2048);
+                    call(WriteFile, json!({"path":file,"mode":384,"data":data})).await?;
+                    ensure!(call(ReadFile, json!({"path":file,"max_bytes":8192})).await? == data);
+                    let work = call(
+                        ExecOutput,
+                        json!({"options":{"cmd":["sh","-c","while :; do :; done"]},"max_bytes":32}),
+                    );
+                    ensure!(cellar::asyncrt::timeout(Duration::from_secs(1), work)
+                        .await
+                        .is_err());
+                    ensure!(call(Monitor, json!({})).await? == 137);
+                }
                 "cancel" => {
                     start().await?;
                     let work = call(
@@ -195,6 +233,7 @@ impl Cell for Root {
     }
 }
 
+#[cfg(feature = "unkernel")]
 #[test]
 fn configuration_requires_explicit_ownership_and_host_paths() {
     assert!(Config::new("Counter", "/node", "/sdk", Ownership::RequireProviderFence).is_err());
@@ -203,45 +242,91 @@ fn configuration_requires_explicit_ownership_and_host_paths() {
     assert!(config.limits(0, 96, Duration::from_secs(60)).is_err());
 }
 
+const LIFECYCLE: &[(&str, usize)] = &[
+    ("start", 1),
+    ("full", 1),
+    ("files", 0),
+    ("replace", 0),
+    ("cancel", 0),
+    ("exit", 0),
+    ("start", 1),
+];
+const EXPIRY: &[(&str, usize)] = &[("expiry", 0), ("reuse", 0)];
+
+#[cfg(feature = "unkernel-wasmtime")]
+#[test]
+fn refuse_a_different_kernel_before_compilation() {
+    assert!(cellar_container::unkernel::Image::compile(b"not unkernel").is_err());
+}
+
+#[cfg(feature = "unkernel-wasmtime")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires python3 tools/qualification/unkernel/fetch.py"]
+async fn embedded_wasmtime_without_node() -> Result<()> {
+    use cellar_container::unkernel::Image;
+    let kernel = std::fs::read(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tools/qualification/unkernel/unkernel.wasm"),
+    )?;
+    let image = Arc::new(Image::compile(&kernel)?);
+    drop(kernel);
+    ensure!(Config::wasmtime("Counter", image.clone(), Ownership::RequireProviderFence).is_err());
+    let config = || Config::wasmtime("Counter", image.clone(), Ownership::LocalChecksAndExpiry);
+    let directory = tempfile::tempdir()?;
+    exercise(&directory, config()?, 1, 120, LIFECYCLE).await?;
+    exercise(&directory, config()?, 1, 120, &[("restored", 0)]).await?;
+    exercise(
+        &directory,
+        config()?,
+        2,
+        120,
+        &[("start", 1), ("busy", 1), ("files", 0)],
+    )
+    .await?;
+    exercise(&directory, config()?, 1, 6, EXPIRY).await
+}
+
+#[cfg(feature = "unkernel")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires Node >=24.20 and npm ci in tools/qualification/unkernel"]
 async fn cell_owns_a_bounded_disposable_linux_guest() -> Result<()> {
-    exercise(
-        Duration::from_secs(120),
-        &[
-            ("start", 1),
-            ("full", 1),
-            ("files", 0),
-            ("replace", 0),
-            ("cancel", 0),
-            ("exit", 0),
-            ("start", 1),
-        ],
-    )
-    .await
+    exercise(&tempfile::tempdir()?, node_config()?, 1, 120, LIFECYCLE).await
 }
 
+#[cfg(feature = "unkernel")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires Node >=24.20 and npm ci in tools/qualification/unkernel"]
 async fn expiry_releases_the_only_guest_slot_for_another_cell() -> Result<()> {
-    exercise(Duration::from_secs(6), &[("expiry", 0), ("reuse", 0)]).await
+    exercise(&tempfile::tempdir()?, node_config()?, 1, 6, EXPIRY).await
 }
 
-async fn exercise(lifetime: Duration, steps: &[(&str, usize)]) -> Result<()> {
+#[cfg(feature = "unkernel")]
+fn node_config() -> Result<Config> {
     let executable = std::process::Command::new("node")
         .args(["-p", "process.execPath"])
         .output()?;
     ensure!(executable.status.success());
-    let config = Config::new(
+    Config::new(
         "Counter",
         String::from_utf8(executable.stdout)?.trim(),
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tools/qualification/unkernel/node_modules/unkernel"),
         Ownership::LocalChecksAndExpiry,
-    )?
-    .limits(1, 96, lifetime)?;
-    let provider = Arc::new(Unkernel::new(config));
-    let directory = tempfile::tempdir()?;
+    )
+}
+
+async fn exercise(
+    directory: &tempfile::TempDir,
+    config: Config,
+    capacity: usize,
+    lifetime: u64,
+    steps: &[(&str, usize)],
+) -> Result<()> {
+    let provider = Arc::new(Unkernel::new(config.limits(
+        capacity,
+        96,
+        Duration::from_secs(lifetime),
+    )?));
     let (node, address) = native::start_configured(
         directory.path(),
         Arc::new(App(Adapter::new(provider.clone()))),

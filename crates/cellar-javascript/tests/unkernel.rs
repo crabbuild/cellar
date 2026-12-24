@@ -21,6 +21,29 @@ mod native;
 #[test]
 #[ignore = "requires Node >=24.20 and npm ci in tools/qualification/unkernel"]
 fn durable_objects_keep_storage_and_discard_compute() -> Result<()> {
+    exercise(|executable, root| {
+        Config::new(
+            "Counter",
+            executable,
+            root.join("../../tools/qualification/unkernel/node_modules/unkernel"),
+            Ownership::LocalChecksAndExpiry,
+        )
+    })
+}
+
+#[cfg(feature = "test-unkernel-wasmtime")]
+#[test]
+#[ignore = "requires the Node Worker and python3 tools/qualification/unkernel/fetch.py"]
+fn durable_objects_with_wasmtime_guests() -> Result<()> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tools/qualification/unkernel/unkernel.wasm");
+    let image = Arc::new(cellar_container::unkernel::Image::compile(&std::fs::read(
+        path,
+    )?)?);
+    exercise(|_, _| Config::wasmtime("Counter", image.clone(), Ownership::LocalChecksAndExpiry))
+}
+
+fn exercise(config: impl Fn(&std::path::Path, &std::path::Path) -> Result<Config>) -> Result<()> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let executable = std::process::Command::new("node")
         .args(["-p", "process.execPath"])
@@ -29,12 +52,7 @@ fn durable_objects_keep_storage_and_discard_compute() -> Result<()> {
     let executable = PathBuf::from(String::from_utf8(executable.stdout)?.trim());
     let directory = tempfile::tempdir()?;
     for restart in [false, true] {
-        let provider = Arc::new(Unkernel::new(Config::new(
-            "Counter",
-            &executable,
-            root.join("../../tools/qualification/unkernel/node_modules/unkernel"),
-            Ownership::LocalChecksAndExpiry,
-        )?));
+        let provider = Arc::new(Unkernel::new(config(&executable, &root)?));
         let source = Source::module()
             .workers_lifetimes()
             .events([EventKind::Fetch])

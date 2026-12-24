@@ -15,8 +15,12 @@ path = "lib.rs"
 
 [features]
 unkernel = ["tokio/process"]
+unkernel-wasmtime = ["dep:wasmtime", "dep:wasmparser", "dep:wasm-encoder"]
 
 [dependencies]
+wasmparser = { workspace = true, optional = true }
+wasm-encoder = { workspace = true, optional = true }
+wasmtime = { workspace = true, optional = true }
 rand.workspace = true
 chrono.workspace = true
 sha1.workspace = true

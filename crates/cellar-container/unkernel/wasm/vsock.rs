@@ -1,0 +1,400 @@
+// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+//! Host-initiated virtio-vsock streams to the bundled kwtty service only.
+use anyhow::{ensure, Context as _, Result};
+use bytes::Bytes;
+use cellar::asyncrt;
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        mpsc, Arc,
+    },
+    time::Duration,
+};
+use tokio::sync::{mpsc as channel, oneshot};
+
+pub(super) const WINDOW: u32 = 128 * 1024;
+const PORT: u32 = 1022;
+
+// virtio_vsock_hdr operations. Only a host REQUEST opens a stream.
+const REQUEST: u16 = 1;
+const RESPONSE: u16 = 2;
+const RESET: u16 = 3;
+const SHUTDOWN: u16 = 4;
+const DATA: u16 = 5;
+const CREDIT_UPDATE: u16 = 6;
+const CREDIT_REQUEST: u16 = 7;
+
+type Ack = oneshot::Sender<()>;
+
+enum Request {
+    Open(channel::UnboundedSender<Bytes>, Ack),
+    Send(Bytes, Ack),
+    Consumed(u32),
+    Close,
+}
+
+#[derive(Clone)]
+pub(super) struct Client {
+    tx: mpsc::Sender<(u32, Request)>,
+    next: Arc<AtomicU32>,
+}
+
+pub(super) struct Stream {
+    tx: mpsc::Sender<(u32, Request)>,
+    port: u32,
+    rx: channel::UnboundedReceiver<Bytes>,
+    data: Bytes,
+    pending: Option<(oneshot::Receiver<()>, usize)>,
+}
+
+impl Client {
+    pub async fn connect(&self) -> Result<Stream> {
+        // Only retry a refused vsock handshake before any OPEN payload.
+        loop {
+            let port = self.next.fetch_add(1, Ordering::Relaxed);
+            let (tx, rx) = channel::unbounded_channel();
+            let (ack, opened) = oneshot::channel();
+            self.tx
+                .send((port, Request::Open(tx, ack)))
+                .map_err(|_| anyhow::anyhow!("kernel stopped"))?;
+            let s = Stream {
+                tx: self.tx.clone(),
+                port,
+                rx,
+                data: Bytes::new(),
+                pending: None,
+            };
+            if opened.await.is_ok() {
+                return Ok(s);
+            }
+            asyncrt::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        let _ = self.tx.send((self.port, Request::Close));
+    }
+}
+
+pub(super) struct Writer {
+    tx: mpsc::Sender<(u32, Request)>,
+    port: u32,
+}
+
+impl Writer {
+    pub fn finish(&self) {
+        let (ack, _) = oneshot::channel();
+        let _ = self.tx.send((
+            self.port,
+            Request::Send(Bytes::from_static(&[7, 0, 0, 0]), ack),
+        ));
+    }
+
+    pub async fn send(&self, data: Bytes) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let (ack, sent) = oneshot::channel();
+        self.tx
+            .send((self.port, Request::Send(data, ack)))
+            .map_err(|_| anyhow::anyhow!("kernel stopped"))?;
+        sent.await.context("closed guest socket")
+    }
+}
+
+impl Stream {
+    pub fn writer(&self) -> Writer {
+        Writer {
+            tx: self.tx.clone(),
+            port: self.port,
+        }
+    }
+
+    pub async fn next(&mut self) -> Option<Bytes> {
+        let data = self.rx.recv().await?;
+        let _ = self
+            .tx
+            .send((self.port, Request::Consumed(data.len() as u32)));
+        Some(data)
+    }
+
+    pub async fn read(&mut self, mut n: usize) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(n);
+        while n != 0 {
+            if self.data.is_empty() {
+                self.data = self.next().await.context("guest connection lost")?;
+            }
+            let take = n.min(self.data.len());
+            out.extend_from_slice(&self.data.split_to(take));
+            n -= take;
+        }
+        Ok(out)
+    }
+}
+
+struct Socket {
+    // The receive window bounds unread bytes. Return credits only when
+    // the Stream drains a packet, never merely because it was queued.
+    tx: channel::UnboundedSender<Bytes>,
+    opening: Option<Ack>,
+    pending: VecDeque<(Bytes, Ack)>,
+    received: u32,
+    consumed: u32,
+    sent: u32,
+    available: u32,
+}
+
+pub(super) struct Bus {
+    cid: u32,
+    max: usize,
+    rx: mpsc::Receiver<(u32, Request)>,
+    sockets: HashMap<u32, Socket>,
+    packets: VecDeque<Vec<u8>>,
+}
+
+impl Bus {
+    pub fn new() -> (Client, Self) {
+        let (tx, rx) = mpsc::channel();
+        (
+            Client {
+                tx,
+                next: Arc::new(AtomicU32::new(65536)),
+            },
+            Self {
+                cid: 0,
+                max: 0,
+                rx,
+                sockets: HashMap::new(),
+                packets: VecDeque::new(),
+            },
+        )
+    }
+
+    pub fn init(&mut self, cid: u32, max: usize) {
+        self.cid = cid;
+        self.max = max.saturating_sub(44).min(4096);
+    }
+
+    pub fn active(&self) -> bool {
+        self.max != 0
+    }
+
+    pub fn len(&self) -> usize {
+        self.packets.front().map_or(0, Vec::len)
+    }
+
+    pub fn pop(&mut self) -> Option<Vec<u8>> {
+        self.packets.pop_front()
+    }
+
+    fn packet(&mut self, port: u32, op: u16, data: &[u8]) -> Result<()> {
+        ensure!(self.packets.len() < 4096, "vsock queue full");
+        let mut pkt = Vec::with_capacity(44 + data.len());
+        let forwarded = self.sockets.get(&port).map_or(0, |s| s.consumed);
+        for field in [
+            2,
+            0,
+            self.cid,
+            0,
+            port,
+            PORT,
+            data.len() as u32,
+            1 | (u32::from(op) << 16),
+            0,
+            WINDOW,
+            forwarded,
+        ] {
+            pkt.extend_from_slice(&field.to_le_bytes());
+        }
+        pkt.extend_from_slice(data);
+        self.packets.push_back(pkt);
+        Ok(())
+    }
+
+    fn flush(&mut self, port: u32) -> Result<()> {
+        while let Some(socket) = self.sockets.get_mut(&port) {
+            let Some((data, _)) = socket.pending.front_mut() else {
+                break;
+            };
+            let n = data.len().min(socket.available as usize).min(self.max);
+            if n == 0 {
+                break;
+            }
+            let chunk = data.split_to(n);
+            socket.sent = socket.sent.wrapping_add(n as u32);
+            socket.available -= n as u32;
+            if data.is_empty() {
+                if let Some((_, ack)) = socket.pending.pop_front() {
+                    let _ = ack.send(());
+                }
+            }
+            self.packet(port, DATA, &chunk)?;
+        }
+        Ok(())
+    }
+
+    pub fn send(&mut self, h: [u8; 44], data: &[u8]) -> Result<()> {
+        let field = |p: usize| u32::from_le_bytes(h[p..p + 4].try_into().unwrap());
+        let port = field(20);
+        let op = (field(28) >> 16) as u16;
+        if field(16) != PORT || !self.sockets.contains_key(&port) {
+            return Ok(());
+        }
+        let socket = self.sockets.get_mut(&port).unwrap();
+        socket.available = field(36).saturating_sub(socket.sent.wrapping_sub(field(40)));
+        match op {
+            RESPONSE => {
+                if let Some(ack) = socket.opening.take() {
+                    let _ = ack.send(());
+                }
+            }
+            RESET => {
+                self.sockets.remove(&port);
+            }
+            SHUTDOWN if field(32) & 2 != 0 => {
+                self.packet(port, RESET, &[])?;
+                self.sockets.remove(&port);
+            }
+            SHUTDOWN | CREDIT_UPDATE => {}
+            DATA => {
+                let n = data.len() as u32;
+                ensure!(
+                    n <= WINDOW.saturating_sub(socket.received.wrapping_sub(socket.consumed)),
+                    "vsock credit exceeded"
+                );
+                socket.received = socket.received.wrapping_add(n);
+                if n > 0 {
+                    let _ = socket.tx.send(Bytes::copy_from_slice(data));
+                }
+            }
+            CREDIT_REQUEST => self.packet(port, CREDIT_UPDATE, &[])?,
+            _ => anyhow::bail!("invalid vsock operation"),
+        }
+        self.flush(port)
+    }
+
+    pub fn pump(&mut self, wait: Duration) -> Result<bool> {
+        if !self.active() {
+            return Ok(false);
+        }
+        let mut wait = if self.packets.is_empty() {
+            wait
+        } else {
+            Duration::ZERO
+        };
+        for _ in 0..128 {
+            let req = if wait.is_zero() {
+                self.rx.try_recv().ok()
+            } else {
+                self.rx.recv_timeout(wait).ok()
+            };
+            let Some((port, req)) = req else {
+                break;
+            };
+            wait = Duration::ZERO;
+            match req {
+                Request::Open(tx, ack) => {
+                    ensure!(self.sockets.len() < 128, "guest connection limit");
+                    self.sockets.insert(
+                        port,
+                        Socket {
+                            tx,
+                            opening: Some(ack),
+                            pending: VecDeque::new(),
+                            received: 0,
+                            consumed: 0,
+                            sent: 0,
+                            available: 0,
+                        },
+                    );
+                    self.packet(port, REQUEST, &[])?;
+                }
+                Request::Send(bytes, ack) => {
+                    if let Some(socket) = self.sockets.get_mut(&port) {
+                        socket.pending.push_back((bytes, ack));
+                        self.flush(port)?;
+                    }
+                }
+                Request::Consumed(n) => {
+                    if let Some(socket) = self.sockets.get_mut(&port) {
+                        socket.consumed = socket.consumed.wrapping_add(n);
+                        self.packet(port, CREDIT_UPDATE, &[])?;
+                    }
+                }
+                Request::Close => {
+                    if self.sockets.remove(&port).is_some() {
+                        self.packet(port, RESET, &[])?;
+                    }
+                }
+            }
+        }
+        Ok(!self.packets.is_empty())
+    }
+}
+
+// After kwtty accepts CONNECT the stream carries raw guest TCP bytes. Hyper
+// uses this transport directly, so no host DNS or host sockets are involved.
+use std::{
+    future::Future,
+    io,
+    pin::Pin,
+    task::{ready, Context, Poll},
+};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+impl AsyncRead for Stream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.data.is_empty() {
+            let Some(data) = ready!(self.rx.poll_recv(cx)) else {
+                return Poll::Ready(Ok(()));
+            };
+            let _ = self
+                .tx
+                .send((self.port, Request::Consumed(data.len() as u32)));
+            self.data = data;
+        }
+        let n = out.remaining().min(self.data.len());
+        out.put_slice(&self.data.split_to(n));
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for Stream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        input: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.pending.is_none() {
+            if input.is_empty() {
+                return Poll::Ready(Ok(0));
+            }
+            let (ack, sent) = oneshot::channel();
+            self.tx
+                .send((self.port, Request::Send(Bytes::copy_from_slice(input), ack)))
+                .map_err(|_| io::ErrorKind::BrokenPipe)?;
+            self.pending = Some((sent, input.len()));
+        }
+        let (sent, n) = self.pending.as_mut().unwrap();
+        ready!(Pin::new(sent).poll(cx)).map_err(|_| io::ErrorKind::BrokenPipe)?;
+        let n = *n;
+        self.pending = None;
+        Poll::Ready(Ok(n))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}

@@ -111,9 +111,10 @@ jobs:
       - name: Disposable Linux guests through Rust cells and Durable Objects
         if: matrix.profile == 'node-only'
         run: |
+          python3 tools/qualification/unkernel/fetch.py
           npm ci --prefix tools/qualification/unkernel --ignore-scripts
           cargo test --locked -p cellar-container -p cellar-javascript \
-            --features cellar-container/unkernel,cellar-javascript/node \
+            --features cellar-container/unkernel,cellar-javascript/node,cellar-javascript/test-unkernel-wasmtime \
             --test unkernel -- --include-ignored --test-threads=1
       - name: Preserve filesystem proof and shutdown ledgers
         if: always() && (matrix.profile == 'adapters' || matrix.profile == 'node-only')

@@ -25,7 +25,7 @@ mod remote_http;
 mod response;
 mod results;
 pub mod runloop;
-#[cfg(feature = "unkernel")]
+#[cfg(any(feature = "unkernel", feature = "unkernel-wasmtime"))]
 pub mod unkernel;
 mod values;
 pub mod vercel;
