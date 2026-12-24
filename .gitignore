@@ -19,6 +19,7 @@ console-audit.sqlite*
 /examples/javascript/app.bundle.js*
 !/examples/javascript/package-lock.json
 !/tools/javascript/package-lock.json
+!/tools/qualification/unkernel/package-lock.json
 !/tools/sandbox/compat/package-lock.json
 !/tools/sandbox/cloudflare-v1/package-lock.json
 !/tools/rpc/package-lock.json

@@ -95,6 +95,7 @@ TypeScript uses camel case, such as `ctx.container.execOutput({ cmd: ["/app/tool
 | Provider | Runs on | Choose it for |
 | --- | --- | --- |
 | [Local engine](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-container/docker.md), the default | Docker or Podman on the cell's node | Every operation except snapshots |
+| [unkernel](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-container/unkernel.md) | Linux in WebAssembly on the owner node | Disposable offline shells and HTTP services without Docker |
 | [Cloudflare](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-container/cloudflare.md) | Cloudflare Containers, behind your Worker | Hosted processes, terminals, HTTP ports and snapshots |
 | [Modal](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-container/modal.md) | Modal Sandboxes, behind your gateway | Commands and files in an image that you define in Python |
 | [Daytona](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-container/daytona.md) | Daytona sandboxes | Commands and files from a snapshot |

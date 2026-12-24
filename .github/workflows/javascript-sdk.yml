@@ -108,6 +108,13 @@ jobs:
           CELLAR_FS_JS_PROOF_REPORT_DIR: ${{ runner.temp }}/filesystem-proof-node
           CELLAR_FS_CONCURRENCY_REPORT_DIR: ${{ runner.temp }}/filesystem-concurrency-node
         run: cargo test --locked -p cellar-javascript --no-default-features --features node -- --test-threads=1
+      - name: Disposable Linux guests through Rust cells and Durable Objects
+        if: matrix.profile == 'node-only'
+        run: |
+          npm ci --prefix tools/qualification/unkernel --ignore-scripts
+          cargo test --locked -p cellar-container -p cellar-javascript \
+            --features cellar-container/unkernel,cellar-javascript/node \
+            --test unkernel -- --include-ignored --test-threads=1
       - name: Preserve filesystem proof and shutdown ledgers
         if: always() && (matrix.profile == 'adapters' || matrix.profile == 'node-only')
         uses: actions/upload-artifact@v4

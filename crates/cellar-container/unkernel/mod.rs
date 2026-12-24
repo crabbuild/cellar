@@ -1,0 +1,405 @@
+// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+#![doc = include_str!("../unkernel.md")]
+mod process;
+
+use crate::{
+    Environment, Fencing, Limits, Operation, Ownership, Provider, ProviderFuture, ProviderSession,
+    Reconciliation, ReconciliationState, Validation,
+};
+use anyhow::{ensure, Context as _, Result};
+use cellar::{asyncrt, sdk::Context};
+use process::Run;
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, Weak,
+    },
+    time::Duration,
+};
+
+/// Host-only settings. The package path is the installed node_modules/unkernel
+/// directory. Both paths must be absolute and under the operator's control.
+pub struct Config {
+    class: String,
+    node: PathBuf,
+    package: PathBuf,
+    memory_mib: u32,
+    max_guests: usize,
+    lifetime: Duration,
+}
+
+impl Config {
+    /// Default to four 96 MiB guests and a hard ten minute lifetime.
+    pub fn new(
+        class: impl Into<String>,
+        node: impl Into<PathBuf>,
+        package: impl Into<PathBuf>,
+        ownership: Ownership,
+    ) -> Result<Self> {
+        let class = class.into();
+        let node = node.into();
+        let package = package.into();
+        ensure!(
+            ownership == Ownership::LocalChecksAndExpiry,
+            "unkernel cannot fence a former fleet owner"
+        );
+        ensure!(
+            !class.is_empty() && node.is_absolute() && package.is_absolute(),
+            "unkernel requires a class and absolute host paths"
+        );
+        Ok(Self {
+            class,
+            node,
+            package,
+            memory_mib: 96,
+            max_guests: 4,
+            lifetime: Duration::from_secs(600),
+        })
+    }
+
+    /// The memory setting sizes guest RAM only. Budget Node and Wasm overhead separately.
+    pub fn limits(
+        mut self,
+        max_guests: usize,
+        memory_mib: u32,
+        lifetime: Duration,
+    ) -> Result<Self> {
+        ensure!(
+            max_guests > 0
+                && (64..=2048).contains(&memory_mib)
+                && (Duration::from_secs(1)..=Duration::from_secs(3600)).contains(&lifetime),
+            "invalid unkernel limits"
+        );
+        self.max_guests = max_guests;
+        self.memory_mib = memory_mib;
+        self.lifetime = lifetime;
+        Ok(self)
+    }
+}
+
+struct Slot {
+    // Keep the domain allocation unique even after its last strong reference.
+    _domain: Weak<dyn Send + Sync>,
+    lifecycle: tokio::sync::Mutex<()>,
+    run: Mutex<Option<Arc<Run>>>,
+}
+
+impl Slot {
+    fn current(&self) -> Option<Arc<Run>> {
+        self.run.lock().unwrap().clone()
+    }
+}
+
+#[derive(Hash, PartialEq, Eq)]
+struct Key {
+    domain: usize,
+    scope: String,
+    epoch: u64,
+}
+
+struct Host {
+    config: Config,
+    slots: Mutex<HashMap<Key, Arc<Slot>>>,
+    next: AtomicU64,
+}
+
+/// A process-local provider. Share one instance across invocations of the configured class.
+#[derive(Clone)]
+pub struct Unkernel(Arc<Host>);
+
+impl Unkernel {
+    pub fn new(config: Config) -> Self {
+        Self(Arc::new(Host {
+            config,
+            slots: Mutex::default(),
+            next: AtomicU64::new(1),
+        }))
+    }
+
+    /// Number of unreaped guests, including boots and shutdowns.
+    pub fn active_guests(&self) -> usize {
+        self.0
+            .slots
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|s| s.current().is_some_and(|r| r.live()))
+            .count()
+    }
+}
+
+impl Provider for Unkernel {
+    fn name(&self) -> &str {
+        "unkernel"
+    }
+
+    fn environment(&self) -> Environment {
+        Environment::Linux
+    }
+
+    fn fencing(&self) -> Fencing {
+        Fencing::LocalChecksAndExpiry
+    }
+
+    fn max_resources(&self) -> Option<usize> {
+        Some(32)
+    }
+
+    fn max_body_bytes(&self) -> usize {
+        1024 * 1024
+    }
+
+    fn synchronous_running(&self) -> bool {
+        true
+    }
+
+    fn queued_lifecycle(&self) -> bool {
+        true
+    }
+
+    fn exec_pty(&self) -> bool {
+        true
+    }
+
+    fn operations(&self) -> &[Operation] {
+        use Operation::*;
+        &[
+            Running,
+            Reconcile,
+            Start,
+            Monitor,
+            Signal,
+            Destroy,
+            ExecOutput,
+            ReadFile,
+            WriteFile,
+            StatFile,
+            ListFiles,
+            WaitPort,
+            Fetch,
+            FetchStream,
+            Exec,
+            ReadStdout,
+            ReadStderr,
+            WriteStdin,
+            CloseStdin,
+            WaitExec,
+            KillExec,
+            ExecInfo,
+            ResizeExec,
+            Release,
+        ]
+    }
+
+    fn open(&self) -> Box<dyn ProviderSession> {
+        Box::new(Session {
+            host: self.0.clone(),
+            id: self.0.next.fetch_add(1, Ordering::Relaxed),
+            handles: Mutex::default(),
+        })
+    }
+}
+
+struct Session {
+    host: Arc<Host>,
+    id: u64,
+    handles: Mutex<Option<Weak<Run>>>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Some(run) = self
+            .handles
+            .get_mut()
+            .unwrap()
+            .take()
+            .and_then(|r| r.upgrade())
+        {
+            run.retire(self.id);
+        }
+    }
+}
+
+impl Session {
+    fn key(&self, context: &Context) -> Result<Key> {
+        let cell = context.identity().context(Validation)?;
+        ensure!(cell.class == self.host.config.class, Validation);
+        Ok(Key {
+            domain: Arc::as_ptr(&asyncrt::services()) as usize,
+            scope: cell.scope.clone(),
+            epoch: cell.epoch,
+        })
+    }
+
+    fn slot(&self, context: &Context, create: bool) -> Result<Option<Arc<Slot>>> {
+        let key = self.key(context)?;
+        let mut slots = self.host.slots.lock().unwrap();
+        if !create || slots.contains_key(&key) {
+            return Ok(slots.get(&key).cloned());
+        }
+        slots.retain(|_, slot| {
+            Arc::strong_count(slot) > 1 || slot.current().is_some_and(|r| r.live())
+        });
+        ensure!(slots.len() < self.host.config.max_guests, Validation);
+        let domain = Arc::downgrade(&asyncrt::services());
+        let slot = Arc::new(Slot {
+            _domain: domain,
+            lifecycle: Default::default(),
+            run: Mutex::default(),
+        });
+        slots.insert(key, slot.clone());
+        Ok(Some(slot))
+    }
+
+    async fn perform(
+        &self,
+        context: &Context,
+        op: Operation,
+        input: Value,
+        limit: usize,
+    ) -> Result<Value> {
+        use Operation::*;
+        self.preflight(context, op, &input)?;
+        let slot = self.slot(context, op == Start)?;
+        let current = slot.as_ref().and_then(|slot| slot.current());
+        match op {
+            Running => Ok(json!(current.is_some_and(|run| run.running()))),
+            Reconcile => {
+                let state = if current.is_some_and(|run| run.running()) {
+                    ReconciliationState::Running
+                } else {
+                    ReconciliationState::Stopped
+                };
+                Ok(Reconciliation::value(state, None))
+            }
+            Monitor => Ok(json!(current.context(Validation)?.wait().await?)),
+            Start | Destroy => {
+                let Some(slot) = slot else {
+                    return Ok(Value::Null);
+                };
+                let _control = slot.lifecycle.lock().await;
+                context.container_provider_authority()?;
+                if let Some(old) = slot.current().filter(|run| run.live()) {
+                    old.stop().await?;
+                }
+                if op == Destroy {
+                    return Ok(Value::Null);
+                }
+                context.container_provider_authority()?;
+                let id = self.host.next.fetch_add(1, Ordering::Relaxed).to_string();
+                let run = Run::spawn(&self.host.config, id).await?;
+                context.container_provider_authority()?;
+                *slot.run.lock().unwrap() = Some(run.clone());
+                run.start(input).await?;
+                Ok(json!(run.id))
+            }
+            _ => {
+                let run = current.filter(|run| run.running()).context(Validation)?;
+                if op == Exec {
+                    *self.handles.lock().unwrap() = Some(Arc::downgrade(&run));
+                }
+                let value = run.call(op.name(), self.id, input, limit).await?;
+                if op == Fetch {
+                    // Both port APIs return a complete response in the first frame.
+                    crate::results::validate(FetchStream, &value, limit)?;
+                }
+                Ok(value)
+            }
+        }
+    }
+}
+
+impl ProviderSession for Session {
+    fn running_snapshot(&self, context: &Context) -> Result<bool> {
+        Ok(self
+            .slot(context, false)?
+            .and_then(|s| s.current())
+            .is_some_and(|r| r.running()))
+    }
+
+    fn preflight(&self, context: &Context, op: Operation, input: &Value) -> Result<()> {
+        self.key(context)?;
+        validate(op, input).context(Validation)
+    }
+
+    fn execute<'a>(
+        &'a self,
+        context: &'a Context,
+        op: Operation,
+        input: Value,
+        limits: &'a Limits,
+    ) -> ProviderFuture<'a> {
+        Box::pin(self.perform(context, op, input, limits.max_body_bytes))
+    }
+}
+
+fn validate(op: Operation, input: &Value) -> Result<()> {
+    use Operation::*;
+    let options = &input["options"];
+    if matches!(op, Start | Exec | ExecOutput) {
+        ensure!(
+            serde_json::to_vec(options)?.len() <= 65536,
+            "guest options too large"
+        );
+        if let Some(env) = options["env"].as_array() {
+            for pair in env {
+                ensure!(
+                    pair[0]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty() && !s.contains(['=', '\0']))
+                        && pair[1].as_str().is_some_and(|s| !s.contains('\0')),
+                    "invalid guest environment"
+                );
+            }
+        }
+    }
+    match op {
+        Start => {
+            crate::queued::validate(op, input)?;
+            ensure!(
+                options["enable_internet"] != true
+                    && options["snapshot"].is_null()
+                    && options["labels"].as_array().is_none_or(Vec::is_empty),
+                "unsupported unkernel start options"
+            );
+            if let Some(args) = options["entrypoint"].as_array() {
+                ensure!(
+                    args.first()
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty()),
+                    "invalid guest entrypoint"
+                );
+            }
+        }
+        Exec | ExecOutput => {
+            ensure!(
+                op != ExecOutput || options["pty"].is_null(),
+                "bounded terminals unsupported"
+            );
+            ensure!(
+                options["user"]
+                    .as_str()
+                    .is_none_or(|u| !u.is_empty() && !u.contains([':', '\0']))
+                    && options["cwd"].as_str().is_none_or(|s| !s.contains('\0')),
+                "invalid guest user or directory"
+            );
+        }
+        Signal | KillExec => ensure!(
+            matches!(input["signal"].as_u64(), Some(1 | 2 | 9 | 15)),
+            "unsupported guest signal"
+        ),
+        Fetch | FetchStream => {
+            let url = url::Url::parse(crate::values::field(&input["request"], "url")?)?;
+            ensure!(
+                matches!(url.scheme(), "http" | "https") && url.as_str().len() <= 8192,
+                "invalid port URL"
+            );
+        }
+        _ => {}
+    }
+    Ok(())
+}

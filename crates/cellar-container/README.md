@@ -95,6 +95,7 @@ TypeScript uses camel case, such as `ctx.container.execOutput({ cmd: ["/app/tool
 | Provider | Runs on | Choose it for |
 | --- | --- | --- |
 | [Local engine](docker.md), the default | Docker or Podman on the cell's node | Every operation except snapshots |
+| [unkernel](unkernel.md) | Linux in WebAssembly on the owner node | Disposable offline shells and HTTP services without Docker |
 | [Cloudflare](cloudflare.md) | Cloudflare Containers, behind your Worker | Hosted processes, terminals, HTTP ports and snapshots |
 | [Modal](modal.md) | Modal Sandboxes, behind your gateway | Commands and files in an image that you define in Python |
 | [Daytona](daytona.md) | Daytona sandboxes | Commands and files from a snapshot |

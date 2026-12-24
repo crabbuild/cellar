@@ -35,7 +35,7 @@ cellar-axum.workspace = true
 cellar-primitive-coverage.workspace = true
 object_store.workspace = true
 sha2.workspace = true
-cellar-container.workspace = true
+cellar-container = { workspace = true, features = ["unkernel"] }
 tar.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true

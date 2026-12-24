@@ -13,6 +13,9 @@ description = "Container and sandbox provider adapters for Cellar applications"
 [lib]
 path = "lib.rs"
 
+[features]
+unkernel = ["tokio/process"]
+
 [dependencies]
 rand.workspace = true
 chrono.workspace = true
