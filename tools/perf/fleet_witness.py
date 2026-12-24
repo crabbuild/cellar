@@ -410,6 +410,63 @@ def read_batch(raw):
     return epoch, rows
 
 
+JOURNAL_LIMIT = 1 << 20
+JOURNAL_FILES = {"state.json": 4096, "redo-a.log": JOURNAL_LIMIT, "redo-b.log": 2 * JOURNAL_LIMIT}
+
+
+def read_journal(root, leader, node, epoch, checkpoint):
+    """Check a quiescent held-upload cut. Both copies and every end must agree."""
+    def bounded(name):
+        path = root / name
+        require(path.is_file() and path.stat().st_size <= JOURNAL_FILES[name], "missing or oversized journal file")
+        return path.read_bytes()
+
+    anchor = bounded("state.json")
+    record = json.loads(anchor)
+    state = record["state"]
+    require(record["format"] == 1 and record["leader"] == leader and record["node"] == node
+            and state == dict(fragment_epoch=epoch, base=0, end=checkpoint, sealed_to=0),
+            "foreign follower checkpoint")
+    digest = hashlib.sha256(b"cellar-follower-state\0" + struct.pack("<I", 1))
+    for identity in (leader.encode(), node.encode()):
+        digest.update(struct.pack("<I", len(identity)) + identity)
+    digest.update(struct.pack("<4Q", epoch, 0, checkpoint, 0))
+    if record.get("journal"):
+        digest.update(b"ordered-mirrored-journal-1")
+    require(digest.hexdigest() == record["checksum"], "invalid follower checkpoint checksum")
+    if not record.get("journal"):
+        require(not any((root / name).exists() for name in ("redo-a.log", "redo-b.log")),
+                "unexpected journal at inactive cut")
+        return []
+
+    a, b = bounded("redo-a.log"), bounded("redo-b.log")
+    require(len(a) == JOURNAL_LIMIT and len(b) == 2 * JOURNAL_LIMIT and a == b[:JOURNAL_LIMIT],
+            "inconsistent journal copies")
+    proofs = b[JOURNAL_LIMIT:]
+    chain = hashlib.sha256(anchor).digest()
+    offset, rows = 0, []
+    while offset < JOURNAL_LIMIT and a[offset] != 0xf5:
+        magic, size = struct.unpack_from("<4sI", a, offset)
+        end = offset + 8 + size
+        require(magic == b"CLJ1" and size + 41 <= JOURNAL_LIMIT // 4 and end + 33 <= len(a),
+                "invalid journal framing")
+        body = a[offset + 8:end]
+        chain = hashlib.sha256(chain + struct.pack("<Q", offset) + body).digest()
+        require(a[end:end + 33] == chain + bytes([0xa5]), "invalid journal chain")
+        term, batch = read_batch(body)
+        require(term == epoch and batch[0]["seq"] == checkpoint + len(rows) + 1, "journal gap")
+        rows.extend(batch)
+        stamp = struct.pack("<QQ", rows[-1]["seq"], epoch) + chain
+        stamp += hashlib.sha256(stamp).digest()
+        following = (end + 33 + 4095) // 4096 * 4096
+        require(proofs[offset:following] == stamp.ljust(following - offset, bytes([0xf5])),
+                "invalid journal publication")
+        offset = following
+    require(a[offset:] == proofs[offset:] == bytes([0xf5]) * (JOURNAL_LIMIT - offset),
+            "unaccounted journal suffix")
+    return rows
+
+
 def archive(lab, node, lease):
     session = Path("peerlog/node1") / lease["lineage"] / lease["generation"]
     disk = lab.root / node
@@ -418,6 +475,11 @@ def archive(lab, node, lease):
     for path in (disk / session).glob("*.batch"):
         require(path.stat().st_size <= 16 << 20, "oversize test batch")
         (target / path.name).write_bytes(path.read_bytes())
+    for name, limit in JOURNAL_FILES.items():
+        path = disk / session / name
+        if path.exists():
+            require(path.stat().st_size <= limit, "oversize follower journal")
+            (target / name).write_bytes(path.read_bytes())
     return dict(identity=disk_identity(disk), session=str(session), lineage=lab.lease(node)["lineage"])
 
 
@@ -485,6 +547,8 @@ def verify_disks(root, cut, count):
                     "foreign follower batch")
             entries.extend(rows)
         entries.sort(key=lambda row: row["seq"])
+        entries.extend(read_journal(root / "archive" / node / session, session.removeprefix("peerlog/"),
+                                    node, lease["log"]["epoch"], len(entries)))
         require(len(entries) >= count and len({r["cell"] for r in entries}) == 1
                 and all(r["seq"] == i and r["epoch"] == cut["original"]["epoch"] for i, r in enumerate(entries, 1))
                 and all(a["txid"] < b["txid"] for a, b in zip(entries, entries[1:])),
