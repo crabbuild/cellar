@@ -138,12 +138,19 @@ async fn an_append_that_failed_leaves_its_room_to_others() -> anyhow::Result<()>
             let files = || profile.spool.lock().unwrap().sample()["files"].clone();
             assert!(append(1).await.ok);
             assert_eq!(files(), 1);
-            // A directory with this name fails the write of any batch.
-            let obstacle = store.dir(&leader).join(STAGED_BATCH);
+            // A directory with this name fails the commit after the batch is written.
+            let staged = store.dir(&leader).join(STAGED_BATCH);
+            let obstacle = store.dir(&leader).join("state.json.tmp");
             DirectFileSystem.create_dir_all(&obstacle)?;
             assert!(!append(2).await.ok);
             assert_eq!(files(), 1);
+            assert!(DirectFileSystem.metadata(&staged).is_err());
             DirectFileSystem.remove_dir_all(&obstacle)?;
+            // The charge stays as long as something can still take that room.
+            DirectFileSystem.create_dir_all(&staged)?;
+            assert!(!append(2).await.ok);
+            assert_eq!(files(), 2);
+            DirectFileSystem.remove_dir_all(&staged)?;
             assert!(append(2).await.ok);
             assert_eq!(files(), 2);
             anyhow::Ok(())

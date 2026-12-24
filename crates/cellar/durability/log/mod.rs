@@ -2165,6 +2165,16 @@ impl FollowerStore {
         .is_ok()
     }
 
+    /// Delete what an append left that failed, or that a crash interrupted, before
+    /// its batch got a name. Nobody acknowledged it.
+    fn discard_staged(&self, leader: &str) -> std::io::Result<()> {
+        let staged = self.dir(leader).join(STAGED_BATCH);
+        match self.filesystem.remove_file(&staged) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
+    }
+
     fn remove_entries_below(&self, leader: &str, seq: u64) -> anyhow::Result<()> {
         let dir = self.dir(leader);
         let read = match self.filesystem.read_dir(&dir) {
@@ -2501,10 +2511,13 @@ impl FollowerStore {
                 );
             } else if !state_ok {
                 profile.receiver.decline();
-                // The commit may have failed before its batch got a name.
+                // The commit may have failed before its batch got a name. The
+                // charge then stays until the staged file is gone.
                 if let Some(path) = batch_path {
                     let found = self.filesystem.metadata(&path);
-                    if found.is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) {
+                    if found.is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                        && self.discard_staged(&leader).is_ok()
+                    {
                         profile.spool.lock().unwrap().removed(&path);
                     }
                 }
@@ -2610,6 +2623,8 @@ impl FollowerStore {
             if !closed {
                 continue;
             }
+            // No later append replaces this file, and its session keeps its directory.
+            let _ = self.discard_staged(&leader);
             if state.base == state.end
                 && self
                     .filesystem
