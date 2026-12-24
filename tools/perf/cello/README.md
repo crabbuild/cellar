@@ -23,7 +23,7 @@ Go 1.26.0, Python 3.15, OpenSSH and curl with AWS signing.
 ```sh
 set -eu
 kit=tools/perf/cello
-work=$(mktemp -d "$HOME/Workspace/fleet.XXXXXXXX")
+work=$(mktemp -d "$HOME/Workspace/CrabBuild/fleet.XXXXXXXX")
 bash "$kit/build.sh" "$work/bin" origin/main HEAD
 python3 "$kit/run.py" --baseline "$work/bin/baseline" \
   --candidate "$work/bin/candidate" --out "$work/results" --seconds 6 --cycles 1

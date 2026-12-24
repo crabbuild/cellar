@@ -6,7 +6,7 @@ if [[ $# != 3 ]]; then
     echo "usage: bash build.sh NEW_OUTPUT_DIRECTORY BASELINE_REF CANDIDATE_REF" >&2
     exit 2
 fi
-for dir in "$HOME/.cargo/targets/" "$HOME/Workspace/"; do
+for dir in "$HOME/.cargo/targets/" "$HOME/Workspace/CrabBuild/"; do
     if [[ $(df -P "$dir" | awk 'END {print $NF}') != /Volumes/Workspace ]]; then
         echo "Mount /Volumes/Workspace before building ($dir)" >&2
         exit 1
@@ -16,7 +16,7 @@ baseline=$(git rev-parse --verify --end-of-options "$2^{commit}")
 candidate=$(git rev-parse --verify --end-of-options "$3^{commit}")
 mkdir "$1"
 out=$(cd "$1" && pwd -P)
-scratch=$(mktemp -d "$HOME/Workspace/cello-build.XXXXXXXX")
+scratch=$(mktemp -d "$HOME/Workspace/CrabBuild/cello-build.XXXXXXXX")
 cleanup() {
     if [[ -e "$scratch/src/.git" ]]; then
         git worktree remove --force "$scratch/src"
