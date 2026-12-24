@@ -1,0 +1,47 @@
+#!/bin/bash
+# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Runs only in a new, isolated guest. Both engines use the same per-trial bucket.
+set -euo pipefail
+# shellcheck source=/dev/null
+source keys
+: "${endpoint:?missing guest endpoint}"
+action=$1
+bucket=$2
+case "$action" in
+  deploy)
+    export CELLO_ESBUILD="$HOME/esbuild"
+    exec ./cello deploy app --bucket "s3://$bucket" --endpoint "$endpoint" ;;
+  inspect)
+    echo "header = \"Authorization: Bearer $CELLO_OPERATOR_TOKEN\"" |
+      curl --config - -fsS --max-time 5 http://127.0.0.1:8081/state
+    exit ;;
+  stop)
+    if [[ -s "$bucket.pid" ]]; then
+      p=$(cat "$bucket.pid")
+      if [[ -r "/proc/$p/comm" ]] && grep -Eq '^(cello|cellar)$' "/proc/$p/comm"; then
+        kill -KILL "$p"
+      fi
+    fi
+    exit ;;
+esac
+
+node=$3
+ip=$4
+transport=$5
+mkdir "$bucket"
+export RUST_LOG=warn
+export CELLAR_PERF_NODE="$node" CELLAR_PERF_DATA_DIR="$HOME/$bucket"
+export CELLAR_PERF_DURABILITY=fleet CELLAR_PERF_THREADS=2 CELLAR_PERF_REBALANCE=false
+export CELLO_NODE="$node" CELLO_WATCH="$HOME/$bucket" CELLO_DURABILITY=fleet
+export CELLO_TOKIO_THREADS=2 CELLO_REBALANCE_INTERVAL_MS=0 CELLO_MAX_RESIDENT_CELLS=256
+if [[ "$transport" == http ]]; then
+  export CELLAR_PERF_LOG_TRANSPORT=http CELLO_LOG_TRANSPORT=http CELLO_LOG_PIPELINE=4 CELLO_LOG_WINDOW=0
+fi
+echo $$ > "$bucket.pid"
+case "$action" in
+  baseline|candidate) cp "$action" cellar; engine=cellar ;;
+  cello) engine=cello; bucket="s3://$bucket" ;;
+  *) exit 1 ;;
+esac
+exec "./$engine" --bucket "$bucket" --endpoint "$endpoint" --region us-east-1 \
+  --listen 0.0.0.0:8080 --internal-listen 0.0.0.0:8081 --advertise "$ip:8081"
