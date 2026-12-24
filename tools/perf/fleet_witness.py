@@ -756,7 +756,7 @@ def sha(path):
 
 def checksums(root):
     paths = [p for p in root.iterdir() if p.is_file() and p.name != "checksums.json"]
-    paths.extend((root / "archive").rglob("*.batch"))
+    paths.extend(p for p in (root / "archive").rglob("*") if p.is_file())
     return {str(p.relative_to(root)): sha(p) for p in sorted(paths)}
 
 
