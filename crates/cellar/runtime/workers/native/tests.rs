@@ -556,6 +556,7 @@ async fn source_recovery_retains_unavailable_application_alarms_without_consumin
                         path: ordinary.to_str().unwrap(),
                         epoch: 1,
                         replicated_wake: false,
+                        replicated: false,
                         vfs: None
                     })
                 )
@@ -573,6 +574,7 @@ async fn source_recovery_retains_unavailable_application_alarms_without_consumin
                 path: path.to_str().unwrap(),
                 epoch,
                 replicated_wake: false,
+                replicated: false,
                 vfs: None,
             });
             worker.own_cell(scope, storage(1))?;
@@ -663,7 +665,15 @@ async fn source_recovery_admits_provider_only_cleanup_and_refuses_retired_only_c
             let cells = storage::Cells::default();
             let checkpoint = {
                 let _installed = cells.install();
-                storage::open_at_epoch(scope, path.to_str().unwrap(), 1, false, None, false)?;
+                storage::open_at_epoch(
+                    scope,
+                    path.to_str().unwrap(),
+                    1,
+                    false,
+                    false,
+                    None,
+                    false,
+                )?;
                 assert!(!storage::outbox::retained_source(scope)?);
                 storage::set_alarm(scope, 9000)?;
                 let checkpoint = storage::container_bindings::compare_exchange(
@@ -701,6 +711,7 @@ async fn source_recovery_admits_provider_only_cleanup_and_refuses_retired_only_c
                     path: path.to_str().unwrap(),
                     epoch: 2,
                     replicated_wake: false,
+                    replicated: false,
                     vfs: None,
                 }),
             )?;
@@ -730,6 +741,7 @@ async fn source_recovery_admits_provider_only_cleanup_and_refuses_retired_only_c
                         path: path.to_str().unwrap(),
                         epoch: 3,
                         replicated_wake: false,
+                        replicated: false,
                         vfs: None,
                     })
                 )

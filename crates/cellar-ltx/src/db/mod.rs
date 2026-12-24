@@ -62,6 +62,8 @@ use rusqlite::OpenFlags;
 use std::collections::HashMap;
 use std::ffi::c_int;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 mod extents;
@@ -301,9 +303,67 @@ struct CaptureOutput {
     files: Vec<CapturedLtx>,
 }
 
+/// The disk sync that a replicated writer's checkpoints left out.
+///
+/// [`Db::take_owed_sync`] returns it.
+pub struct OwedSync {
+    host: crate::LtxHost,
+    /// The WAL, then the database.
+    files: [PathBuf; 2],
+    outcome: Arc<SyncOutcome>,
+}
+
+impl OwedSync {
+    /// Writes both files to the disk, without any access to the [`Db`].
+    ///
+    /// After a failure the `Db` refuses every capture, so nobody acknowledges a
+    /// write on top of a page that may be lost. Rebuild it from the replica.
+    pub fn run(self) -> Result<()> {
+        let [wal, database] = &self.files;
+        let _running = self.outcome.running();
+        match self.host.filesystem().sync_staged(&[wal, database]) {
+            // The writer closed meanwhile, and that settled its files.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => {
+                self.outcome.lost_page.store(true, Ordering::Release);
+                Err(error.into())
+            }
+            Ok(()) => Ok(()),
+        }
+    }
+}
+
+/// What the owed syncs of one writer found.
+#[derive(Default)]
+struct SyncOutcome {
+    /// Held by a sync until its result is in `lost_page`.
+    running: Mutex<()>,
+    /// Stays set. The operating system reports a lost page to one sync, and one
+    /// that opens the file after it can succeed.
+    lost_page: AtomicBool,
+}
+
+impl SyncOutcome {
+    fn running(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.running.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn check(&self) -> Result<()> {
+        if self.lost_page.load(Ordering::Acquire) {
+            return Err(Error::Other(
+                "a failed sync may have lost a page of this database".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub struct Db {
     host: crate::LtxHost,
     durability: CaptureDurability,
+    /// A checkpoint of this replicated writer copied pages without a sync.
+    owes_sync: bool,
+    sync_outcome: Arc<SyncOutcome>,
     incremental_capture_only: bool,
     capture_output: Option<CaptureOutput>,
     path: PathBuf,
@@ -452,11 +512,17 @@ impl Db {
         Self::open_with_host_and_optional_vfs(path, host, Some(vfs), CaptureDurability::Durable)
     }
 
-    /// Opens a replicated writer with normal SQLite durability. New L0 cuts
-    /// are atomically staged for readers without a per-cut file sync. The
-    /// caller must prove durability elsewhere before acknowledging writes,
-    /// recover from that authority after a crash, and call
-    /// [`Self::sync_replication_cursor`] before certifying a local reload.
+    /// Opens a replicated writer, whose files are never the last copy of a
+    /// write. Its SQLite connections and new L0 cuts omit disk syncs, so a
+    /// checkpoint holds SQLite's writer lock for its copy alone.
+    ///
+    /// The caller must prove durability elsewhere before acknowledging writes
+    /// and recover from that authority after a crash. Every other writer
+    /// connection should use `synchronous=OFF` too. A disk can still fail to
+    /// write a page, so the caller runs [`Self::take_owed_sync`] now and then.
+    /// Before a later process may open these files again, call
+    /// [`Self::sync_replication_cursor`] for their position and
+    /// [`Self::close_and_sync`] for the database.
     /// As with [`Self::open`], open capture before other writers.
     pub fn open_replicated_with_host(
         path: impl AsRef<Path>,
@@ -579,7 +645,7 @@ impl Db {
         };
         let conn = open(&path).map_err(sql_err)?;
         disable_lookaside(&conn)?;
-        if durability == CaptureDurability::Disposable {
+        if durability != CaptureDurability::Durable {
             conn.pragma_update(None, "synchronous", "OFF")
                 .map_err(sql_err)?;
         }
@@ -619,7 +685,7 @@ impl Db {
         // Dedicated read-lock connection (mirrors a second pooled connection).
         let rtx_conn = open(&path).map_err(sql_err)?;
         disable_lookaside(&rtx_conn)?;
-        if durability == CaptureDurability::Disposable {
+        if durability != CaptureDurability::Durable {
             rtx_conn
                 .pragma_update(None, "synchronous", "OFF")
                 .map_err(sql_err)?;
@@ -639,6 +705,8 @@ impl Db {
         let mut db = Db {
             host,
             durability,
+            owes_sync: false,
+            sync_outcome: Arc::default(),
             incremental_capture_only: false,
             capture_output: None,
             path,
@@ -1324,6 +1392,7 @@ impl Db {
         between: Option<Box<dyn FnOnce()>>,
         inline: Option<&mut InlineCut>,
     ) -> Result<(i64, i64, bool)> {
+        self.sync_outcome.check()?;
         // Use the last synced WAL offset as the logical size for checkpoint
         // decisions; on the first sync fall back to file size (db.go:1062-1069).
         let mut orig_wal_size = self.last_synced_wal_offset;
@@ -1718,6 +1787,10 @@ impl Db {
     /// written (there were new pages or we were snapshotting). Atomic
     /// tmp→fsync→rename with the pos cache + anti-feedback flags updated after.
     fn sync_inner(&mut self, mut info: SyncInfo, inline: Option<&mut InlineCut>) -> Result<bool> {
+        // A first image reads what its creation or its restore has just written.
+        if info.snapshotting && self.pos()?.txid != TXID(0) {
+            self.settle_files()?;
+        }
         let phase = crate::host::telemetry_us();
         // A capture that starts at the WAL header reads a logical WAL with no
         // backfilled prefix: the first sync, a restart, or a boundary image.
@@ -2172,7 +2245,39 @@ impl Db {
     /// the synchronous `Db`. `&mut self` serializes `sync`, `checkpoint`, and
     /// `snapshot`, and one blocking thread owns the `Db`.
     pub fn checkpoint(&mut self, mode: CheckpointMode) -> Result<()> {
-        self.checkpoint_with_passive_hooks(mode, None, None, None)
+        let result = self.checkpoint_with_passive_hooks(mode, None, None, None);
+        // Only now: an image on the way settles only what was copied before it.
+        self.owes_sync |= self.durability == CaptureDurability::Replicated;
+        result
+    }
+
+    /// Takes the disk sync that this replicated writer's checkpoints left out.
+    ///
+    /// A checkpoint lets SQLite overwrite a page's only other local copy. If the
+    /// disk then fails to write that page, SQLite can read its old content later,
+    /// and only a sync tells. Run this one soon, where no commit waits for it.
+    pub fn take_owed_sync(&mut self) -> Option<OwedSync> {
+        std::mem::take(&mut self.owes_sync).then(|| {
+            let mut wal = self.path.clone().into_os_string();
+            wal.push("-wal");
+            OwedSync {
+                host: self.host.clone(),
+                files: [wal.into(), self.path.clone()],
+                outcome: self.sync_outcome.clone(),
+            }
+        })
+    }
+
+    /// Makes sure that the disk lost no page before a whole image, or the last
+    /// copy at a close, reads these files.
+    ///
+    /// Any connection may have checkpointed, so this does not go by `owes_sync`.
+    fn settle_files(&mut self) -> Result<()> {
+        self.owes_sync |= self.durability == CaptureDurability::Replicated;
+        self.take_owed_sync().map_or(Ok(()), OwedSync::run)?;
+        // Another thread can still run an earlier one.
+        drop(self.sync_outcome.running());
+        self.sync_outcome.check()
     }
 
     fn checkpoint_with_passive_hooks(
@@ -2438,6 +2543,7 @@ impl Db {
             ));
         }
 
+        self.settle_files()?;
         let pos = self.pos()?;
 
         let db_size = self.db_file_size()?;
@@ -2488,6 +2594,31 @@ impl Db {
         self.release_read_lock()?;
         // The connection is dropped here, closing it.
         Ok(())
+    }
+
+    /// Closes the database, then persists the files that it leaves behind.
+    ///
+    /// Close every other connection first. The last one to close copies the WAL
+    /// into the database, and a replicated writer does that without a sync.
+    pub fn close_and_sync(mut self) -> Result<()> {
+        self.settle_files()?;
+        let (host, path) = (self.host.clone(), self.path.clone());
+        let outcome = self.sync_outcome.clone();
+        self.close()?;
+        // SQLite keeps the WAL if it could not copy all of it.
+        let mut wal = path.clone().into_os_string();
+        wal.push("-wal");
+        match host.sync_all(Path::new(&wal)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            synced => synced?,
+        }
+        host.sync_all(&path)?;
+        if let Some(folder) = path.parent().filter(|folder| *folder != Path::new("")) {
+            host.sync_all(folder)?;
+        }
+        // An owed sync that began meanwhile may be the only one that failed.
+        drop(outcome.running());
+        outcome.check()
     }
 }
 

@@ -189,7 +189,7 @@ async fn run_once(mutation: Mutation, reopen: bool) -> Result<()> {
         let source_path = directory.path().join("source.sqlite");
         for (scope, path) in [(destination.as_str(), &destination_path), (source, &source_path)] {
             worker.own_cell(scope, Some(CellStorage {
-                path: path.to_str().unwrap(), epoch: 1, replicated_wake: false, vfs: None,
+                path: path.to_str().unwrap(), epoch: 1, replicated_wake: false, replicated: false, vfs: None,
             }))?;
         }
         let _cells = worker.cells.install();
@@ -288,7 +288,7 @@ async fn run_once(mutation: Mutation, reopen: bool) -> Result<()> {
         if reopen {
             worker.own_cell(&destination, None)?;
             worker.own_cell(&destination, Some(CellStorage {
-                path: destination_path.to_str().unwrap(), epoch: 2, replicated_wake: false, vfs: None,
+                path: destination_path.to_str().unwrap(), epoch: 2, replicated_wake: false, replicated: false, vfs: None,
             }))?;
             calls.destination = worker.context(Some(&destination), None, None, false)?;
         }

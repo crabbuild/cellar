@@ -212,6 +212,7 @@ pub(crate) async fn check_native_facet_lifecycles() -> Result<()> {
                 path: root_file,
                 epoch: 7,
                 replicated_wake: false,
+                replicated: false,
                 vfs: None,
             }),
         )
@@ -559,6 +560,7 @@ pub(crate) async fn check_native_facet_lifecycles() -> Result<()> {
                     path: root_file,
                     epoch: 7,
                     replicated_wake: false,
+                    replicated: false,
                     vfs: None,
                 }),
             )?;
@@ -646,6 +648,7 @@ async fn check_erasure_cannot_reopen_source() -> Result<()> {
                 path: root_file.to_str().unwrap(),
                 epoch: 1,
                 replicated_wake: false,
+                replicated: false,
                 vfs: None,
             }),
         )

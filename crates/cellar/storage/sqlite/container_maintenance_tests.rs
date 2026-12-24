@@ -32,7 +32,7 @@ fn open(dir: &tempfile::TempDir, epoch: u64) -> anyhow::Result<String> {
         .join("cell.sqlite")
         .to_string_lossy()
         .into_owned();
-    open_at_epoch(SCOPE, &path, epoch, true, None, false)?;
+    open_at_epoch(SCOPE, &path, epoch, true, false, None, false)?;
     Ok(path)
 }
 

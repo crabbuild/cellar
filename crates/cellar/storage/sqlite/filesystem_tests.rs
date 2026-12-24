@@ -19,6 +19,7 @@ fn open_connection(directory: &tempfile::TempDir) -> Result<()> {
         directory.path().join("cell.sqlite").to_str().unwrap(),
         1,
         true,
+        false,
         None,
         false,
     )
