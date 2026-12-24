@@ -62,6 +62,7 @@ mod follower_batch_tests;
 mod follower_crash_tests;
 mod follower_file;
 mod follower_index;
+mod follower_journal;
 mod follower_state;
 mod lane_batch;
 mod profile;
@@ -1588,6 +1589,7 @@ pub struct FollowerStore {
     /// batch or a gap between valid batches. Keep that evidence beside the
     /// recovered state, so an empty recovered range cannot certify completeness.
     logs: Mutex<HashMap<String, LoadedFollowerState>>,
+    journals: Mutex<HashMap<String, follower_journal::Cursor>>,
     /// Per-leader mutual exclusion over the whole read-modify-write of a
     /// fragment. Without it, an append that loaded state before a seal
     /// persists writes the stale `sealed_to` back afterwards — the seal
@@ -1603,6 +1605,20 @@ pub struct FollowerStore {
     synced_namespaces: Mutex<std::collections::BTreeSet<String>>,
     #[cfg(cellar_internal_tests)]
     directory_sync_for_test: Arc<DirectorySyncForTest>,
+}
+
+fn append_replies(lasts: Vec<Option<u64>>, new_state: FollowerState) -> Vec<AppendResp> {
+    lasts
+        .into_iter()
+        .map(|last| {
+            let last = last.unwrap_or(new_state.end);
+            AppendResp {
+                ok: new_state.end >= last,
+                end: new_state.end,
+                epoch: Some(new_state.fragment_epoch),
+            }
+        })
+        .collect()
 }
 
 impl FollowerStore {
@@ -1622,6 +1638,7 @@ impl FollowerStore {
             bucket,
             node: node.to_string(),
             logs: Mutex::new(HashMap::new()),
+            journals: Mutex::new(HashMap::new()),
             guards: Mutex::new(HashMap::new()),
             tail_transfers: Arc::new(tokio::sync::Semaphore::new(2)),
             synced_namespaces: Mutex::new(std::collections::BTreeSet::new()),
@@ -1974,6 +1991,17 @@ impl FollowerStore {
             &self.node,
         )
         .with_context(|| format!("invalid follower state for {leader}"))?;
+        let seed = match seed {
+            Some((checkpoint, true)) => {
+                let recovered = self.fold_journal(leader, checkpoint, None, filesystem)?;
+                Some(recovered)
+            }
+            inactive => {
+                let checkpoint = inactive.map(|(state, _)| state);
+                Self::check_inactive_journal(filesystem, &self.dir(leader), checkpoint)?;
+                checkpoint
+            }
+        };
         // Use one directory observation for both recovery and its evidence.
         // A second scan could lose the invalid or later file that explains why
         // recovery stopped, then certify the shortened state as complete.
@@ -2091,7 +2119,10 @@ impl FollowerStore {
 
     #[doc(hidden)]
     pub fn persist(&self, leader: &str, state: FollowerState) -> anyhow::Result<()> {
-        self.persist_timed(leader, state, None).map(|_| ())
+        self.checkpoint_journal(leader)?;
+        self.persist_timed(leader, state, None, false)?;
+        self.cache_state(leader, state);
+        Ok(())
     }
 
     /// Publish `state`, and with it the `batch` that this commit has written to
@@ -2105,6 +2136,7 @@ impl FollowerStore {
         leader: &str,
         state: FollowerState,
         batch: Option<&Path>,
+        journal: bool,
     ) -> anyhow::Result<FollowerPersistTiming> {
         validate_log_leader(leader)?;
         let dir = self.dir(leader);
@@ -2112,8 +2144,10 @@ impl FollowerStore {
         let path = dir.join("state.json");
         let tmp = dir.join("state.json.tmp");
         let write_started = mono_us();
-        self.filesystem
-            .write(&tmp, &follower_state::encode(leader, &self.node, state)?)?;
+        self.filesystem.write(
+            &tmp,
+            &follower_state::encode_checkpoint(leader, &self.node, state, journal)?,
+        )?;
         let write_us = mono_us().saturating_sub(write_started);
         let batch = batch.map(|batch| (dir.join(STAGED_BATCH), batch));
         let staged = batch.iter().map(|(staged, _)| staged.as_path());
@@ -2130,7 +2164,6 @@ impl FollowerStore {
         let dir_started = mono_us();
         self.sync_leader_directory(leader, &dir)?;
         let directory_us = mono_us().saturating_sub(dir_started);
-        self.cache_state(leader, state);
         Ok(FollowerPersistTiming {
             write_us,
             fsync_us,
@@ -2171,7 +2204,10 @@ impl FollowerStore {
         // A damaged old batch has no readable epoch. If cleanup fails, its
         // range can poison the new fragment's completeness evidence. Refuse
         // adoption until cleanup succeeds; persist also syncs these deletions.
-        if let Err(error) = self.remove_entries_below(leader, u64::MAX) {
+        if let Err(error) = self
+            .checkpoint_journal(leader)
+            .and_then(|_| self.remove_entries_below(leader, u64::MAX))
+        {
             warn!(leader, epoch, %error, "fragment adoption could not remove the old files");
             return false;
         }
@@ -2451,6 +2487,34 @@ impl FollowerStore {
             new_state.base = truncated.base;
         }
 
+        // Materialize any outstanding journal before returning to immutable
+        // batches. Both paths run under the same fragment guard and permits.
+        let journal = crate::asyncrt::blocking_region(|| {
+            self.journal_commit(&leader, state, new_state, &accepted)
+        });
+        match journal {
+            Err(error) => {
+                warn!(leader, %error, "follower journal commit failed");
+                return refusals(frame_count, state);
+            }
+            Ok(Some(elapsed)) => {
+                info!(
+                    event = "log_append_serve",
+                    leader,
+                    frames = frame_count,
+                    entries = total_entries,
+                    guard_ms = _emit.guard_us / 1000,
+                    entry_write_us = elapsed.write_us,
+                    state_write_us = 0,
+                    state_fsync_us = elapsed.fsync_us,
+                    state_rename_us = 0,
+                    state_directory_us = elapsed.directory_us,
+                    "follower persisted journal append"
+                );
+                return append_replies(lasts, new_state);
+            }
+            Ok(None) => {}
+        }
         let mut commit_ok = true;
         let mut batch_path = None;
         if !accepted.is_empty() {
@@ -2500,7 +2564,8 @@ impl FollowerStore {
             // task until the full barrier finishes. Other leaders and lease
             // renewals can progress while this worker waits for the disk.
             crate::asyncrt::blocking_region(|| {
-                let persisted = self.persist_timed(&leader, new_state, batch_path.as_deref());
+                let persisted =
+                    self.persist_timed(&leader, new_state, batch_path.as_deref(), false);
                 if persisted.is_ok() && (!accepted.is_empty() || new_state.base > state.base) {
                     // Reclaim only after the independent base/end is durable.
                     // Best-effort deletion may retain already-covered files.
@@ -2553,17 +2618,8 @@ impl FollowerStore {
         if !state_ok {
             return refusals(frame_count, state);
         }
-        lasts
-            .into_iter()
-            .map(|last| {
-                let last = last.unwrap_or(new_state.end);
-                AppendResp {
-                    ok: new_state.end >= last,
-                    end: new_state.end,
-                    epoch: Some(new_state.fragment_epoch),
-                }
-            })
-            .collect()
+        self.cache_state(&leader, new_state);
+        append_replies(lasts, new_state)
     }
 
     /// Persist the seal mark BEFORE answering: once the response leaves,
@@ -2669,6 +2725,9 @@ impl FollowerStore {
                 );
                 continue;
             }
+            if self.checkpoint_journal(&leader).is_err() {
+                continue;
+            }
             let _ = self.remove_entries_below(&leader, u64::MAX);
             if self
                 .persist(
@@ -2728,6 +2787,7 @@ impl FollowerStore {
         // Only checksum-protected committed batches supply retained entries.
         // Unsupported development layouts cannot supply recovery evidence.
         let state = self.load_cancellable(&req.leader, Some(cancelled.clone()), filesystem)?;
+        self.checkpoint_journal(&req.leader)?;
         let base = state.base;
         let end = state.end;
         let mut batch_scan = self.scan_committed_batches_cancellable(

@@ -46,6 +46,16 @@ body chunks, RPC replies, WebSocket messages and outbound calls.
 | Survives | Loss of the owner and all but one follower | Loss of every node |
 | Available | Two or more live nodes | Always |
 
+For small appends under a durable data root, a follower can reuse two
+[preallocated journal files](../../crates/cellar/durability/log/follower_journal.rs)
+per active owner session. Each holds up to 1 MiB on the same disk. Both must
+sync before confirmation. The follower checkpoints the retained rows and the
+independent end before recycling either file.
+
+Keep the entire session directory
+together during recovery. A missing required file blocks certification.
+The protected profile continues to account for individual immutable batches.
+
 ## Use it
 
 Fleet proofs are the default. Run the same executable on every node:

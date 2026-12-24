@@ -18,10 +18,18 @@ struct Record {
     leader: String,
     node: String,
     state: FollowerState,
+    // Journal names are meaningful only after this independent barrier.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    journal: bool,
     checksum: String,
 }
 
-fn checksum(leader: &str, node: &str, state: FollowerState) -> anyhow::Result<String> {
+fn checksum(
+    leader: &str,
+    node: &str,
+    state: FollowerState,
+    journal: bool,
+) -> anyhow::Result<String> {
     validate_log_leader(leader)?;
     anyhow::ensure!(
         leader.len() <= 1024 && !node.is_empty() && node.len() <= 1024,
@@ -41,16 +49,30 @@ fn checksum(leader: &str, node: &str, state: FollowerState) -> anyhow::Result<St
     for number in [state.fragment_epoch, state.base, state.end, state.sealed_to] {
         hash.update(number.to_le_bytes());
     }
+    if journal {
+        hash.update(b"mirrored-journal-1");
+    }
     Ok(format!("{:x}", hash.finalize()))
 }
 
+#[cfg(test)]
 pub(super) fn encode(leader: &str, node: &str, state: FollowerState) -> anyhow::Result<Vec<u8>> {
+    encode_checkpoint(leader, node, state, false)
+}
+
+pub(super) fn encode_checkpoint(
+    leader: &str,
+    node: &str,
+    state: FollowerState,
+    journal: bool,
+) -> anyhow::Result<Vec<u8>> {
     let bytes = serde_json::to_vec(&Record {
         format: 1,
         leader: leader.to_owned(),
         node: node.to_owned(),
         state,
-        checksum: checksum(leader, node, state)?,
+        journal,
+        checksum: checksum(leader, node, state, journal)?,
     })?;
     anyhow::ensure!(
         bytes.len() <= MAX_BYTES,
@@ -59,7 +81,7 @@ pub(super) fn encode(leader: &str, node: &str, state: FollowerState) -> anyhow::
     Ok(bytes)
 }
 
-pub(super) fn decode(bytes: &[u8], leader: &str, node: &str) -> anyhow::Result<FollowerState> {
+fn decode(bytes: &[u8], leader: &str, node: &str) -> anyhow::Result<(FollowerState, bool)> {
     anyhow::ensure!(
         bytes.len() <= MAX_BYTES,
         "follower state exceeds format bound"
@@ -74,10 +96,10 @@ pub(super) fn decode(bytes: &[u8], leader: &str, node: &str) -> anyhow::Result<F
         "follower state identity mismatch"
     );
     anyhow::ensure!(
-        record.checksum == checksum(leader, node, record.state)?,
+        record.checksum == checksum(leader, node, record.state, record.journal)?,
         "follower state checksum mismatch"
     );
-    Ok(record.state)
+    Ok((record.state, record.journal))
 }
 
 pub(super) fn load(
@@ -85,7 +107,7 @@ pub(super) fn load(
     path: &Path,
     leader: &str,
     node: &str,
-) -> anyhow::Result<Option<FollowerState>> {
+) -> anyhow::Result<Option<(FollowerState, bool)>> {
     super::follower_file::read(filesystem, path, MAX_BYTES, "follower state")?
         .map(|bytes| decode(&bytes, leader, node))
         .transpose()
