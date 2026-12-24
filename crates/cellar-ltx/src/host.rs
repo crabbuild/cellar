@@ -14,6 +14,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[path = "host_activity.rs"]
 mod activity;
 pub use activity::IoActivity;
+#[path = "host_disposable.rs"]
+mod disposable;
+pub use disposable::DisposableFileSystem;
 #[path = "host_durable.rs"]
 mod durable;
 pub use durable::{create_dir_all_durable, RootedFileSystem};
