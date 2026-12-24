@@ -537,12 +537,14 @@ async fn run(
             }
         }
         if warm_cache {
-            // The measurement profile paces quiet background archive turns at
-            // two seconds (`raft_limits::shared`). A follower can carry a
-            // transient archive error across several retry intervals, so the
-            // liveness bound must clear that cadence; the cache inventory
-            // assertions below remain exact.
-            tokio::time::timeout(Duration::from_secs(30), async {
+            // The measurement profile paces quiet background archive turns
+            // (`raft_limits::shared`). A follower can carry a transient archive
+            // error across several of these intervals, so the liveness bound
+            // must clear that cadence; the cache inventory assertions below
+            // remain exact.
+            let archive = shared.archive.context("measurement archive options")?;
+            let interval = Duration::from_millis(archive.io.background_interval_ms);
+            tokio::time::timeout(Duration::from_secs(30) + interval * 9, async {
                 loop {
                     let mut caught_up = true;
                     for service in &services {
