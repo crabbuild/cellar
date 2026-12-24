@@ -53,7 +53,7 @@ async fn run_case(
         let _cells = cells.install();
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("stream.sqlite");
-        crate::storage::open_at_epoch(SCOPE, path.to_str().unwrap(), 1, true, None, false)?;
+        crate::storage::open_at_epoch(SCOPE, path.to_str().unwrap(), 1, true, false, None, false)?;
         let config = crate::worker_config::WorkerConfig::new(WorkerConfigOptions {
             src: String::new(),
             script_name: "retention-test".into(),

@@ -100,8 +100,8 @@ SHARDS = (
     --test=hosted_providers --test=json --test=lifecycle --test=named_allocations
     --test=node_lease_readback --test=openapi --test=pattern --test=primitives --test=private_clone
     --test=providers --test=raft_command --test=raft_fleet_ledger --test=raft_fleet_repair
-    --test=raft_fleet_scale_in --test=raft_fleet_topology --test=replacement --test=restore_inventory
-    --test=routing_cache --test=rpc_control_allocation
+    --test=raft_fleet_scale_in --test=raft_fleet_topology --test=replacement --test=replicated_syncs
+    --test=restore_inventory --test=routing_cache --test=rpc_control_allocation
     --test=rpc_response_ownership --test=sandbox_fleet --test=sdk_events --test=service --test=sql
     --test=startup_confirmation --test=stream_snapshot --test=stream_snapshot_cache --test=streaming
     --test=streams --test=supervision --test=supervision_fleet --test=vercel --test=web

@@ -200,7 +200,7 @@ async fn disposable_capture_restores_without_sync_but_default_requires_it() {
 }
 
 #[test]
-fn replicated_capture_skips_only_per_cut_sync_and_seals_the_reload_cursor() {
+fn a_replicated_capture_syncs_no_cut_and_seals_the_reload_cursor() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("replicated.sqlite");
     let host = LtxHost::default().with_filesystem(Arc::new(RejectCaptureSync));

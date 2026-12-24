@@ -205,6 +205,9 @@ pub struct CellStorage<'a> {
     /// Fleet ownership supplies persistent writer epochs. Standalone ownership
     /// resets on restart and never publishes discovery objects.
     pub replicated_wake: bool,
+    /// The bucket or the followers hold every acknowledged write, so the file at
+    /// `path` never has to survive a machine crash.
+    pub replicated: bool,
     /// The activation's paged VFS, when its restore paged. The file at `path`
     /// is then sparse; opening it without this VFS reads holes as data.
     pub vfs: Option<&'a str>,

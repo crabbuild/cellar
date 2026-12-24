@@ -83,8 +83,13 @@ old files may go.
 | --- | --- | --- |
 | `Db::open`, then `sync` | You want one call for capture and checkpoints | Capture continues from the saved position |
 | `Db::open`, then `capture` and `checkpoint_if_due` | You schedule checkpoints yourself | The same |
-| `Db::open_replicated_with_host` | You prove every write elsewhere before you acknowledge it. Capture then skips the sync of each file | Recover from the replica. Reuse the local copy only after a final `sync_replication_cursor` |
+| `Db::open_replicated_with_host` | You prove every write elsewhere before you acknowledge it. Commits and passive checkpoints then wait for no sync | Recover from the replica. Reuse the local copy only after a final `sync_replication_cursor` and `close_and_sync` |
 | `Db::open_disposable_with_host` | The database is a scratch copy of an image that is safe elsewhere | Discard the copy and its files |
+
+A replicated writer still has to notice a page that the disk failed to write. After a
+checkpoint, run the sync from `take_owed_sync` on a thread that no commit waits for. If
+it fails, the writer refuses every later capture, so rebuild it from the replica. A
+capture of the whole database syncs the files itself first.
 
 ## Rules for contributors
 

@@ -1621,6 +1621,7 @@ impl RuntimeManager {
                     path: path_text(&db_path),
                     epoch,
                     replicated_wake: self.wake.is_some(),
+                    replicated: self.replication.is_some(),
                     vfs: paged_vfs.as_deref(),
                 },
             )

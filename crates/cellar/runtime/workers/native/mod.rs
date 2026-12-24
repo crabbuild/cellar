@@ -385,6 +385,7 @@ impl NativeWorker {
                 authority.path,
                 authority.epoch,
                 authority.replicated_wake,
+                authority.replicated,
                 authority.vfs,
                 self.config.compat.sqlite_vec,
             )?;

@@ -4021,8 +4021,9 @@ impl LtxRepl {
             && removed
                 .as_ref()
                 .is_some_and(|handle| handle.paged_vfs.is_none());
-        let (staged, close_result) =
-            removed.map_or((None, Ok(())), |handle| close_replica_staged(&handle));
+        let (staged, close_result) = removed.map_or((None, Ok(())), |handle| {
+            close_replica_staged(&handle, preserve_local)
+        });
         self.finish_remove_local(cell, epoch, preserve_local, close_result);
         staged
     }
@@ -4396,9 +4397,11 @@ impl LtxRepl {
             .ok_or_else(|| anyhow!("missing reload replica for {cell} epoch {epoch}"))?;
         // No capture can replace the cursor after the take. A failed barrier
         // must prevent a certificate even though the remote proof succeeded.
+        // The writers skipped every sync, so this close is also the only thing
+        // that keeps a machine crash from tearing the certified database.
         asyncrt::blocking(move || {
             db.sync_replication_cursor()?;
-            db.close()
+            db.close_and_sync()
         })
         .await?
         .map_err(|error| anyhow!("close managed replica for {cell} epoch {epoch}: {error}"))?;
@@ -5344,10 +5347,11 @@ async fn sync_loop(
     }
 }
 
-/// Pace optional age checkpoints across residents instead of making every
-/// aged cell in a proof round perform maintenance at once. One database is
-/// visited per tick, with one blocking job in flight. Size thresholds remain
-/// enforced by every foreground capture, regardless of maintenance backlog.
+/// Pace optional age checkpoints, and the syncs that checkpoints left out, across
+/// residents instead of making every aged cell in a proof round perform
+/// maintenance at once. One database is visited per tick, with one blocking job
+/// in flight. Size thresholds remain enforced by every foreground capture,
+/// regardless of maintenance backlog.
 async fn maintenance_loop(cells: Arc<Mutex<BTreeMap<(String, u64), CellHandle>>>, stop: StopToken) {
     let mut tick = asyncrt::interval(Duration::from_millis(10));
     tick.set_missed_tick_behavior(asyncrt::MissedTickBehavior::Delay);
@@ -5379,11 +5383,19 @@ async fn maintenance_loop(cells: Arc<Mutex<BTreeMap<(String, u64), CellHandle>>>
         let checkpoint = handle.checkpoint_gate.clone().lock_owned().await;
         let result = asyncrt::blocking(move || {
             let _checkpoint = checkpoint;
-            let mut replica = handle.replica.lock().unwrap();
-            if let Some(db) = managed_db_mut(&mut replica) {
-                db.checkpoint_if_due()?;
-            }
-            Ok::<_, cellar_ltx::Error>(())
+            let owed = {
+                let mut replica = handle.replica.lock().unwrap();
+                match managed_db_mut(&mut replica) {
+                    Some(db) => {
+                        db.checkpoint_if_due()?;
+                        db.take_owed_sync()
+                    }
+                    None => None,
+                }
+            };
+            // The replica is free again, so no commit waits for this sync. If it
+            // fails, the next capture fails too, and that resets the cell.
+            owed.map_or(Ok(()), cellar_ltx::db::OwedSync::run)
         })
         .await;
         match result {
@@ -6464,7 +6476,7 @@ fn take_replica_db(handle: &CellHandle) -> Option<Db> {
 /// the `Cell` alive after registry removal, but none can keep the database once
 /// this function takes it through the same mutex used by every capture.
 fn close_replica(handle: &CellHandle) -> anyhow::Result<()> {
-    close_replica_staged(handle).1
+    close_replica_staged(handle, false).1
 }
 
 /// Close the managed database, and return the position staged at the close
@@ -6473,12 +6485,20 @@ fn close_replica(handle: &CellHandle) -> anyhow::Result<()> {
 /// ship a later position from this handle. A failed close still returns the
 /// position, because no capture can reach the database after the take. Every
 /// close takes the database through the same gate as clean reload.
-fn close_replica_staged(handle: &CellHandle) -> (Option<u64>, anyhow::Result<()>) {
+///
+/// `keep` asks for a database file that a later process may trust. The writers
+/// skip every sync, so without one here a machine crash could tear that file.
+fn close_replica_staged(handle: &CellHandle, keep: bool) -> (Option<u64>, anyhow::Result<()>) {
     let Some(mut db) = take_replica_db(handle) else {
         return (None, Ok(()));
     };
     let staged = db.pos().ok().map(|pos| pos.txid.0);
-    (staged, db.close().map_err(|error| anyhow!(error)))
+    let closed = if keep {
+        db.close_and_sync()
+    } else {
+        db.close()
+    };
+    (staged, closed.map_err(|error| anyhow!(error)))
 }
 
 impl Drop for LtxRepl {
