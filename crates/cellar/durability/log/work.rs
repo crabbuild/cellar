@@ -109,7 +109,11 @@ impl Spool {
                 if entry.is_dir {
                     ensure!(depth < 3, "unexpected directory in follower session");
                     dirs.push((entry.path, depth + 1));
-                } else if entry.path.extension().is_some_and(|ext| ext == "batch") {
+                } else if entry
+                    .path
+                    .extension()
+                    .is_some_and(|ext| ext == "batch" || ext == "wal")
+                {
                     let bytes = fs.metadata(&entry.path)?.len;
                     ensure!(
                         bytes > 0 && spool.reserve(&entry.path, bytes),

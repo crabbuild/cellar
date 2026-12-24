@@ -266,7 +266,7 @@ class Lab:
     def lease(self, node="node1"):
         return json.loads(self.get(f"nodes/{node}.json"))
 
-    def launch(self, node, fresh=False, policy=None, advertise=None, supervisor=None, rebalance=False):
+    def launch(self, node, fresh=False, policy=None, advertise=None, supervisor=None, rebalance=False, ttl_ms=None):
         if node not in self.ports:
             self.ports[node] = address(), address()
         public, internal = self.ports[node]
@@ -275,6 +275,8 @@ class Lab:
                    CELLAR_PERF_DURABILITY=self.mode, CELLAR_PERF_LOG_LEVEL="warn",
                    CELLAR_PERF_LOG_TRANSPORT=self.transport,
                    AWS_ACCESS_KEY_ID=self.access, AWS_SECRET_ACCESS_KEY=self.secret)
+        if ttl_ms is not None:
+            env["CELLAR_PERF_TTL_MS"] = str(ttl_ms)
         if rebalance:
             env["CELLAR_PERF_REBALANCE"] = "true"
             env["CELLAR_PERF_LOG_LEVEL"] = "info"
@@ -410,12 +412,46 @@ def read_batch(raw):
     return epoch, rows
 
 
+def read_wal(path, node, leader, epoch):
+    """Independently check both sides of a follower segment at the fault cut."""
+    size, page = 4 << 20, 4096
+    require(path.stat().st_size == size and re.fullmatch(r"[1-9][0-9]*", path.stem), "bad WAL size or name")
+    raw = path.read_bytes()
+    first = expected = int(path.stem)
+    offset, limit = 0, size
+    rows = []
+    while offset < limit:
+        header = raw[limit - page:limit - page + 64]
+        if not any(header):
+            require(not any(raw[offset:limit]), "missing WAL descriptor")
+            break
+        limit -= page
+        term, seq, last, length = struct.unpack("<4Q", header[:32])
+        require(term == epoch and seq == expected <= last < first + 256 and offset + length <= limit,
+                "invalid WAL descriptor")
+        payload = raw[offset:offset + length]
+        digest = hashlib.sha256(b"cellar-follower-wal-1")
+        for identity in (node.encode(), leader.encode()):
+            digest.update(struct.pack("<Q", len(identity)) + identity)
+        digest.update(struct.pack("<QQ", first, offset) + header[:32] + payload[-32:])
+        require(digest.digest() == header[32:], "invalid WAL checksum")
+        term, batch = read_batch(payload)
+        require(term == epoch and (batch[0]["seq"], batch[-1]["seq"]) == (seq, last), "foreign WAL batch")
+        rows.extend(batch)
+        offset += (length + page - 1) // page * page
+        expected = last + 1
+    require(rows, "empty WAL segment")
+    return rows
+
+
 def archive(lab, node, lease):
     session = Path("peerlog/node1") / lease["lineage"] / lease["generation"]
     disk = lab.root / node
     target = lab.root / "archive" / node / session
     target.mkdir(parents=True)
-    for path in (disk / session).glob("*.batch"):
+    for path in (disk / session).iterdir():
+        if path.suffix not in (".batch", ".wal"):
+            continue
         require(path.stat().st_size <= 16 << 20, "oversize test batch")
         (target / path.name).write_bytes(path.read_bytes())
     return dict(identity=disk_identity(disk), session=str(session), lineage=lab.lease(node)["lineage"])
@@ -484,6 +520,8 @@ def verify_disks(root, cut, count):
             require(epoch == lease["log"]["epoch"] and path.name == f"{rows[0]['seq']}-{rows[-1]['seq']}.batch",
                     "foreign follower batch")
             entries.extend(rows)
+        for path in (root / "archive" / node / session).glob("*.wal"):
+            entries.extend(read_wal(path, node, session.removeprefix("peerlog/"), lease["log"]["epoch"]))
         entries.sort(key=lambda row: row["seq"])
         require(len(entries) >= count and len({r["cell"] for r in entries}) == 1
                 and all(r["seq"] == i and r["epoch"] == cut["original"]["epoch"] for i, r in enumerate(entries, 1))
@@ -693,6 +731,7 @@ def sha(path):
 def checksums(root):
     paths = [p for p in root.iterdir() if p.is_file() and p.name != "checksums.json"]
     paths.extend((root / "archive").rglob("*.batch"))
+    paths.extend((root / "archive").rglob("*.wal"))
     return {str(p.relative_to(root)): sha(p) for p in sorted(paths)}
 
 

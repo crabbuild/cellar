@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::sync::{atomic::AtomicBool, Arc};
 
-const RECORD_BYTES: usize = 120;
+const RECORD_BYTES: usize = 136;
 const CHUNK_RECORDS: usize = 128;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -23,6 +23,9 @@ pub(super) struct BatchMeta {
     pub last: u64,
     pub state: FollowerState,
     pub bytes: u64,
+    /// Zero for standalone batches. WAL locations survive the scratch sort.
+    pub segment: u64,
+    pub offset: u64,
     pub digest: [u8; 32],
 }
 
@@ -44,6 +47,8 @@ impl BatchMeta {
             self.state.end,
             self.state.sealed_to,
             self.bytes,
+            self.segment,
+            self.offset,
         ] {
             out.extend_from_slice(&value.to_le_bytes());
         }
@@ -55,7 +60,7 @@ impl BatchMeta {
     fn decode(bytes: &[u8]) -> Result<Self> {
         ensure!(bytes.len() == RECORD_BYTES, "short follower index record");
         ensure!(
-            Sha256::digest(&bytes[..88]).as_slice() == &bytes[88..],
+            Sha256::digest(&bytes[..104]).as_slice() == &bytes[104..],
             "follower index checksum mismatch"
         );
         let value = |offset| {
@@ -71,7 +76,9 @@ impl BatchMeta {
                 sealed_to: value(40),
             },
             bytes: value(48),
-            digest: bytes[56..88].try_into().expect("fixed digest"),
+            segment: value(56),
+            offset: value(64),
+            digest: bytes[72..104].try_into().expect("fixed digest"),
         })
     }
 }

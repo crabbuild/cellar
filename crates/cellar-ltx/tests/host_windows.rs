@@ -281,3 +281,21 @@ fn native_window_offsets_cross_four_gib_without_allocating_the_sparse_prefix() {
         "short native reads reported progress"
     );
 }
+
+#[test]
+fn preallocated_segment_has_zeroed_gaps_and_persistent_endpoints() -> io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("new.wal");
+    let mut file = DirectFileSystem.create_read_write(&path)?;
+    file.preallocate(16384)?;
+    assert_eq!(file.file_len()?, 16384);
+    file.write_all_at(0, b"begin")?;
+    file.write_all_at(16381, b"end")?;
+    file.sync_all()?;
+    drop(file);
+    let mut file = DirectFileSystem.open(&path)?;
+    assert_eq!(file.read_exact_at(0, 5)?, b"begin");
+    assert_eq!(file.read_exact_at(5, 16376)?, vec![0; 16376]);
+    assert_eq!(file.read_exact_at(16381, 3)?, b"end");
+    Ok(())
+}

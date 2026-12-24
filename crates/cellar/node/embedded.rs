@@ -1180,7 +1180,7 @@ async fn prepare(
                 Some(Arc::new(ownership.bucket_client())),
                 &node,
             )
-            .with_profile(ownership.profile()),
+            .with_fleet_storage(ownership.profile()),
         )
     });
     let app = AppHandle {

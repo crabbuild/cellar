@@ -9,6 +9,7 @@ use cellar_ltx::{DirectFileSystem, FileSystem, HostDirEntry, HostFile, HostMetad
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::io;
+use std::sync::atomic::AtomicBool;
 
 const LEADER: &str = "leader/11111111111111111111111111111111/generation";
 const APPENDS: u64 = 4;
@@ -29,7 +30,34 @@ enum Step {
 
 /// Record what the follower asks of its disk. The model decides what it kept.
 #[derive(Default)]
-struct Recorder(Mutex<Vec<Step>>);
+struct Recorder(Mutex<Vec<Step>>, Arc<AtomicBool>);
+
+struct AppendFile(HostFile, Arc<AtomicBool>);
+
+impl cellar_ltx::HostFileIo for AppendFile {
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.0.write_all(bytes)
+    }
+
+    fn read_exact_at(&mut self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        self.0.read_exact_at(offset, len)
+    }
+
+    fn write_all_at(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        self.0.write_all_at(offset, bytes)
+    }
+
+    fn file_len(&mut self) -> io::Result<u64> {
+        self.0.file_len()
+    }
+
+    fn sync_all(&mut self) -> io::Result<()> {
+        if self.1.load(Ordering::Acquire) {
+            return Err(io::Error::other("injected WAL sync failure"));
+        }
+        self.0.sync_all()
+    }
+}
 
 impl Recorder {
     fn record(&self, step: Step) {
@@ -42,6 +70,17 @@ fn name(path: &Path) -> String {
 }
 
 impl FileSystem for Recorder {
+    fn create_read_write(&self, path: &Path) -> io::Result<HostFile> {
+        DirectFileSystem.create_read_write(path)
+    }
+
+    fn open_read_write(&self, path: &Path) -> io::Result<HostFile> {
+        Ok(HostFile::from_io(AppendFile(
+            DirectFileSystem.open_read_write(path)?,
+            self.1.clone(),
+        )))
+    }
+
     fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
         DirectFileSystem.read(path)
     }
@@ -72,6 +111,9 @@ impl FileSystem for Recorder {
     }
 
     fn sync_all(&self, path: &Path) -> io::Result<()> {
+        if path.extension().is_some_and(|ext| ext == "wal") && self.1.load(Ordering::Acquire) {
+            return Err(io::Error::other("injected WAL recovery sync failure"));
+        }
         let is_dir = DirectFileSystem.metadata(path)?.is_dir;
         self.record(Step::Sync((!is_dir).then(|| name(path))));
         Ok(())
@@ -392,6 +434,45 @@ async fn an_append_waits_for_one_staged_and_one_directory_sync() -> anyhow::Resu
             "state.json.tmp".into(),
         ];
         assert_eq!(syncs, [Step::Stage(staged), Step::Sync(None)]);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn wal_sync_failure_cannot_be_recredited_from_cached_bytes() -> anyhow::Result<()> {
+    in_domain(async {
+        let root = tempfile::tempdir()?;
+        let recorder = Arc::new(Recorder::default());
+        let mut store = FollowerStore::new(root.path(), None, "witness").with_fleet_storage(None);
+        store.filesystem = recorder.clone();
+        store.persist(
+            LEADER,
+            FollowerState {
+                fragment_epoch: 7,
+                ..Default::default()
+            },
+        )?;
+        let request = |seq| AppendReq {
+            leader: LEADER.into(),
+            epoch: 7,
+            truncate_to: 0,
+            entries: vec![entry(seq)],
+        };
+        assert!(append_confirms(7, 1, &store.append(request(1)).await));
+        recorder.0.lock().unwrap().clear();
+        assert!(append_confirms(7, 2, &store.append(request(2)).await));
+        assert!(
+            recorder.0.lock().unwrap().is_empty(),
+            "steady append touched namespace or checkpoint"
+        );
+        recorder.1.store(true, Ordering::Release);
+        for _ in 0..2 {
+            let refused = store.append(request(3)).await;
+            assert!(!refused.ok && refused.epoch.is_none());
+        }
+        recorder.1.store(false, Ordering::Release);
+        assert!(append_confirms(7, 3, &store.append(request(3)).await));
         Ok(())
     })
     .await

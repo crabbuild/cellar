@@ -127,6 +127,21 @@ async fn payload_audit_distinguishes_same_length_values_without_mutating_state()
                 assert_eq!(value["payload_bytes"], payload.len());
                 assert_eq!(value["payload_sha256"], digest);
             }
+            for (method, op, n) in [
+                ("POST", "init", 0),
+                ("POST", "write", 1),
+                ("POST", "write", 2),
+                ("GET", "read", 2),
+            ] {
+                let mut fetch = request(method, "", false);
+                fetch.headers.push(("X-Cellar-SQL".into(), op.into()));
+                let reply = runtime
+                    .fetch_cell(scope.into(), Some("audit".into()), fetch, None)
+                    .await?;
+                let value: serde_json::Value = serde_json::from_slice(&reply.body)?;
+                assert_eq!(value["writes"], n);
+                assert_eq!(reply.write_position.is_some(), method == "POST");
+            }
             Ok::<_, anyhow::Error>(())
         })
         .await;

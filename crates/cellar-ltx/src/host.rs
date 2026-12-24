@@ -135,6 +135,12 @@ pub trait HostFileIo: Send {
         ))
     }
 
+    /// Size a new, empty file, reserving disk blocks where supported.
+    /// Success guarantees length only. Callers still need a durability barrier.
+    fn preallocate(&mut self, length: u64) -> io::Result<()> {
+        self.set_len(length)
+    }
+
     fn set_len(&mut self, _length: u64) -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -189,6 +195,12 @@ impl HostFile {
 
     pub fn write_all_at(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
         let result = self.inner.write_all_at(offset, bytes);
+        self.record_activity(result)
+    }
+
+    /// Pre-size an empty file through the owning filesystem.
+    pub fn preallocate(&mut self, length: u64) -> io::Result<()> {
+        let result = self.inner.preallocate(length);
         self.record_activity(result)
     }
 
@@ -544,6 +556,25 @@ impl HostFileIo for DirectFile {
             self.file.seek(SeekFrom::Start(offset))?;
             self.file.write_all(bytes)
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn preallocate(&mut self, length: u64) -> io::Result<()> {
+        use std::os::fd::AsRawFd as _;
+        let len = libc::off_t::try_from(length)
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        if len > 0 {
+            // SAFETY: the file owns its descriptor throughout this synchronous
+            // call. Mode zero allocates the range and extends the empty file.
+            if unsafe { libc::fallocate(self.file.as_raw_fd(), 0, 0, len) } == 0 {
+                return Ok(());
+            }
+            let error = io::Error::last_os_error();
+            if !matches!(error.raw_os_error(), Some(libc::EOPNOTSUPP | libc::ENOSYS)) {
+                return Err(error);
+            }
+        }
+        self.set_len(length)
     }
 
     fn set_len(&mut self, length: u64) -> io::Result<()> {

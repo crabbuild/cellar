@@ -3395,8 +3395,9 @@ impl LtxRepl {
             budget_ms: self.durability_timeout_ms,
         };
         let started = wait.started_ms;
-        let protected =
-            registered_durability(&self.registration).filter(|t| t.manager.exposure.is_some());
+        let registered = registered_durability(&self.registration);
+        let observations = registered.as_ref().map(|t| t.manager.observations.clone());
+        let protected = registered.filter(|t| t.manager.exposure.is_some());
         let admission = protected
             .as_ref()
             .and_then(|t| t.manager.proof_grant(false));
@@ -3415,8 +3416,18 @@ impl LtxRepl {
                     self.wake_bucket();
                 }
             }
-            let shipped = has_credit && ticket > handle.bucket_through.load(Ordering::SeqCst);
-            if handle.synced_seq.load(Ordering::SeqCst) >= ticket || shipped {
+            let bucket_required = ticket <= handle.bucket_through.load(Ordering::SeqCst);
+            let shipped = has_credit && !bucket_required;
+            let bucket_ready = handle.synced_seq.load(Ordering::SeqCst) >= ticket;
+            if bucket_ready || shipped {
+                if let Some(stats) = &observations {
+                    stats.proof(
+                        asyncrt::mono_ms().saturating_sub(started),
+                        bucket_ready,
+                        shipped,
+                        bucket_required,
+                    );
+                }
                 let source = if shipped {
                     cellar_logic::ProofSource::Fleet
                 } else {
@@ -3451,6 +3462,14 @@ impl LtxRepl {
                 deadline
             };
             if asyncrt::mono_ms() >= deadline {
+                if let Some(stats) = &observations {
+                    stats.proof(
+                        asyncrt::mono_ms().saturating_sub(started),
+                        false,
+                        false,
+                        bucket_required,
+                    );
+                }
                 anyhow::bail!("ltx durability timed out for {cell} epoch {epoch}");
             }
             let _ = asyncrt::timeout_at(deadline, ready).await;
@@ -5394,6 +5413,20 @@ async fn maintenance_loop(cells: Arc<Mutex<BTreeMap<(String, u64), CellHandle>>>
     }
 }
 
+/// Reuse only the exact next L0. On a backlog the first mismatch drops
+/// the inline tip and the entire missing prefix comes from staged files.
+fn fleet_cut(
+    db: &cellar_ltx::Db,
+    txid: TXID,
+    inline: Option<cellar_ltx::db::CapturedLtx>,
+    reserve: impl FnOnce(u64) -> bool,
+) -> cellar_ltx::Result<Option<Vec<u8>>> {
+    if let Some(cut) = inline.filter(|cut| cut.txid == txid) {
+        return Ok(reserve(cut.bytes.len() as u64).then(|| cut.bytes.into_vec()));
+    }
+    db.read_l0_if(txid, reserve)
+}
+
 /// A round has one shared allowance across every blocking capture worker.
 /// Include the encoded bundle footer, framing and cell identity. The ship
 /// pipeline and bundle uploader own independent rounds.
@@ -5806,22 +5839,17 @@ async fn ship_loop(
             continue;
         }
         let round = asyncrt::mono_ms();
-        // Capture fans out across cells: each chunk syncs and reads its
-        // cells exactly as the serial walk did — per-cell contiguity and
-        // the completeness check are per cell, so cross-cell order is
-        // free — and the fan-out is what keeps a network disk's per-cell
-        // sync latency out of the round's serial cost (#140, stage 2).
-        let workers = work.len().clamp(1, CAPTURE_WORKERS);
-        let mut chunks: Vec<Vec<((String, u64), CellHandle)>> =
-            (0..workers).map(|_| Vec::new()).collect();
-        for (index, item) in work.into_iter().enumerate() {
-            chunks[index % workers].push(item);
-        }
+        // Claim one cell at a time. A slow checkpoint on one worker must
+        // not strand the remaining cells from a fixed chunk behind it.
+        // Each key appears once; the ledger still applies rounds in order.
+        let workers = work.len().min(CAPTURE_WORKERS);
+        let pending = Arc::new(Mutex::new(work.into_iter()));
 
         type Credits = Vec<(CellHandle, u64, u64)>;
         let spawned = asyncrt::mono_us();
         let budget = Arc::new(Mutex::new(CaptureBudget::default()));
-        let captures = futures_util::future::join_all(chunks.into_iter().map(|chunk| {
+        let captures = futures_util::future::join_all((0..workers).map(|_| {
+            let pending = pending.clone();
             let budget = budget.clone();
             asyncrt::blocking(move || {
                 // The closed-book ledger: pool_wait is the blocking-pool
@@ -5847,7 +5875,8 @@ async fn ship_loop(
                     std::hint::black_box(asyncrt::mono_us());
                 }
                 let probe_us = asyncrt::mono_us().saturating_sub(probe_started);
-                for ((cell, epoch), handle) in chunk {
+                let claims = std::iter::from_fn(|| pending.lock().unwrap().next());
+                for ((cell, epoch), handle) in claims {
                     // Tickets taken before the capture are covered by it —
                     // the same discipline as sync_cell.
                     let tickets = handle.req_seq.load(Ordering::SeqCst);
@@ -5859,7 +5888,9 @@ async fn ship_loop(
                     let Some(db) = managed_db_mut(&mut replica) else {
                         continue;
                     };
-                    let synced = db.capture();
+                    // Keep at most one small encoder buffer per active worker.
+                    // The shared round budget still gates every admitted row.
+                    let synced = db.capture_with_inline_cut(64 << 10);
                     sync_us += asyncrt::mono_us().saturating_sub(sync_started);
                     let cell_timing = db.last_sync_timing();
                     timing.prepare_us += cell_timing.prepare_us;
@@ -5885,10 +5916,9 @@ async fn ship_loop(
                     }
                     read_kinds[cell_timing.wal_read_kind.min(3) as usize] += 1;
                     read_bytes += cell_timing.wal_read_bytes;
-                    if synced.is_err() {
+                    let Ok((pos, mut inline)) = synced else {
                         continue;
-                    }
-                    let Ok(pos) = db.pos() else { continue };
+                    };
                     let from = handle
                         .submitted_txid
                         .load(Ordering::SeqCst)
@@ -5898,7 +5928,7 @@ async fn ship_loop(
                     let first_entry = entries.len();
                     let read_started = asyncrt::mono_us();
                     for txid in from..=pos.txid.0 {
-                        match db.read_l0_if(TXID(txid), |size| {
+                        match fleet_cut(db, TXID(txid), inline.take(), |size| {
                             let mut budget = budget.lock().unwrap();
                             match budget.reserve(cell.len(), size) {
                                 CaptureResult::Reserved => true,

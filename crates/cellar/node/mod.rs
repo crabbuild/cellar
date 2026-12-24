@@ -5235,7 +5235,7 @@ async fn async_main(
                 Some(Arc::new(bucket_ownership.bucket_client())),
                 &node,
             )
-            .with_profile(bucket_ownership.profile()),
+            .with_fleet_storage(bucket_ownership.profile()),
         )),
         _ => None,
     };

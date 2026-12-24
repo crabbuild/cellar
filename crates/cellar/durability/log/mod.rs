@@ -62,6 +62,8 @@ mod follower_crash_tests;
 mod follower_file;
 mod follower_index;
 mod follower_state;
+mod follower_wal;
+mod observations;
 mod profile;
 mod work;
 pub(crate) use profile::Profile;
@@ -580,7 +582,7 @@ impl BundleIndex {
 /// taken over. The claimant beats every `RECOVERY_HEARTBEAT`, so a live
 /// claimant is never mistaken for a dead one by a slow bucket round trip.
 pub(crate) const RECOVERY_CLAIM_TTL: std::time::Duration = std::time::Duration::from_secs(30);
-const RECOVERY_CLAIM_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+
 const RECOVERY_HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(5);
 /// How long a boot waits behind another node's live claim before it says
 /// so again in the log.
@@ -1513,6 +1515,8 @@ fn decode_committed_batch(bytes: &[u8]) -> anyhow::Result<CommittedBatch> {
 
 fn committed_batch_meta(bytes: &[u8], batch: &CommittedBatch) -> follower_index::BatchMeta {
     follower_index::BatchMeta {
+        segment: 0,
+        offset: 0,
         first: batch.entries[0].seq,
         last: batch.state.end,
         state: batch.state,
@@ -1553,6 +1557,8 @@ struct FollowerPersistTiming {
 /// persists the seal mark before it sends the response, so the mark survives a
 /// follower restart. Only this current session layout is discovered.
 pub struct FollowerStore {
+    wal_enabled: bool,
+    writers: Mutex<HashMap<String, follower_wal::Cursor>>,
     profile: Option<Arc<Profile>>,
     root: PathBuf,
     filesystem: Arc<dyn cellar_ltx::FileSystem>,
@@ -1580,7 +1586,10 @@ pub struct FollowerStore {
 }
 
 impl FollowerStore {
-    pub(crate) fn with_profile(mut self, profile: Option<&Arc<Profile>>) -> Self {
+    /// Production follower. Protected profiles reserve each immutable batch
+    /// against a spool budget and continue to use the bounded batch path.
+    pub(crate) fn with_fleet_storage(mut self, profile: Option<&Arc<Profile>>) -> Self {
+        self.wal_enabled = profile.is_none();
         self.profile = profile.cloned();
         self
     }
@@ -1591,6 +1600,8 @@ impl FollowerStore {
         let directory_filesystem = filesystem.clone();
         Self {
             profile: None,
+            wal_enabled: false,
+            writers: Mutex::new(HashMap::new()),
             root: root.join("peerlog"),
             filesystem,
             bucket,
@@ -1790,7 +1801,7 @@ impl FollowerStore {
                 if item
                     .path
                     .extension()
-                    .is_some_and(|suffix| suffix == "batch")
+                    .is_some_and(|suffix| suffix == "batch" || suffix == "wal")
                 {
                     unknown_unreadable_range = true;
                     warn!(
@@ -1805,6 +1816,21 @@ impl FollowerStore {
                 !name.ends_with(".entry") && !name.ends_with(".entries"),
                 "unsupported follower entry layout for {leader}; recreate development state"
             );
+            if name.ends_with(".wal") {
+                if let Err(error) =
+                    self.scan_wal(filesystem, leader, name, &mut batches, cancelled.as_deref())
+                {
+                    if !cancelled
+                        .as_deref()
+                        .is_some_and(|flag| flag.load(Ordering::Acquire))
+                    {
+                        self.logs.lock().unwrap().remove(leader);
+                        self.writers.lock().unwrap().remove(leader);
+                    }
+                    return Err(error.context("cannot certify follower WAL"));
+                }
+                continue;
+            }
             if !name.ends_with(".batch") {
                 continue;
             }
@@ -2040,16 +2066,25 @@ impl FollowerStore {
             .dir(leader)
             .join(format!("{}-{}.batch", meta.first, meta.last));
         let result = (|| {
-            let bytes = follower_file::read(
-                filesystem,
-                &path,
-                COMMITTED_BATCH_MAX_BYTES,
-                "follower batch",
-            )?
-            .context("indexed follower batch disappeared")?;
+            let bytes = if meta.segment != 0 {
+                follower_wal::read_indexed(filesystem, &self.dir(leader), meta)?
+            } else {
+                follower_file::read(
+                    filesystem,
+                    &path,
+                    COMMITTED_BATCH_MAX_BYTES,
+                    "follower batch",
+                )?
+                .context("indexed follower batch disappeared")?
+            };
             let batch = decode_committed_batch(&bytes)?;
             anyhow::ensure!(
-                committed_batch_meta(&bytes, &batch) == meta,
+                committed_batch_meta(&bytes, &batch)
+                    == follower_index::BatchMeta {
+                        segment: 0,
+                        offset: 0,
+                        ..meta
+                    },
                 "indexed follower batch changed"
             );
             Ok(batch)
@@ -2083,6 +2118,9 @@ impl FollowerStore {
         validate_log_leader(leader)?;
         let dir = self.dir(leader);
         self.filesystem.create_dir_all(&dir)?;
+        // A seal, a checkpoint at base == end or an epoch change must not
+        // leave an append cursor whose first commit is no longer required.
+        let writer = self.writers.lock().unwrap().remove(leader);
         let path = dir.join("state.json");
         let tmp = dir.join("state.json.tmp");
         let write_started = mono_us();
@@ -2100,6 +2138,15 @@ impl FollowerStore {
         self.sync_leader_directory(leader, &dir)?;
         let directory_us = mono_us().saturating_sub(dir_started);
         self.cache_state(leader, state);
+        // Empty probes can advance the base without closing the segment.
+        // Restore only after the checkpoint barrier, and only if loss of
+        // this file would still leave a hole below the checkpoint's end.
+        if let Some(cursor) = writer.filter(|c| batch.is_none() && c.required_by(state)) {
+            self.writers
+                .lock()
+                .unwrap()
+                .insert(leader.to_owned(), cursor);
+        }
         Ok(FollowerPersistTiming {
             write_us,
             fsync_us,
@@ -2158,6 +2205,22 @@ impl FollowerStore {
 
     fn remove_entries_below(&self, leader: &str, seq: u64) -> anyhow::Result<()> {
         let dir = self.dir(leader);
+        if seq == 0 {
+            return Ok(());
+        }
+        // Once a durable checkpoint covers the complete verified tail, even
+        // the last short segment can be reclaimed. Otherwise use the WAL
+        // span bound, retaining any segment that may straddle the base.
+        let all_covered = seq == u64::MAX
+            || self.logs.lock().unwrap().get(leader).is_some_and(|loaded| {
+                loaded.disk_recovery_gap.is_none()
+                    && !loaded.acknowledged_range_missing
+                    && loaded.state.base == loaded.state.end
+                    && loaded.state.end <= seq
+            });
+        if all_covered {
+            self.writers.lock().unwrap().remove(leader);
+        }
         let read = match self.filesystem.read_dir(&dir) {
             Ok(read) => read,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -2168,7 +2231,9 @@ impl FollowerStore {
             let Some(name) = name.to_str() else { continue };
             // Reclaim a committed batch only when its whole range is covered.
             // Straddling batches retain their covered prefix as harmless data.
-            if follower_batch_range(name, ".batch").is_some_and(|(_, last)| last <= seq) {
+            if follower_batch_range(name, ".batch").is_some_and(|(_, last)| last <= seq)
+                || follower_wal::covered(name, if all_covered { u64::MAX } else { seq })
+            {
                 self.filesystem.remove_file(&item.path)?;
                 if let Some(profile) = &self.profile {
                     profile.spool.lock().unwrap().removed(&item.path);
@@ -2325,17 +2390,16 @@ impl FollowerStore {
             sealed_to: state.sealed_to,
         };
         let dir = self.dir(&leader);
-        if self.filesystem.create_dir_all(&dir).is_err() {
+        if !(self.wal_enabled && self.writers.lock().unwrap().contains_key(&leader))
+            && self.filesystem.create_dir_all(&dir).is_err()
+        {
             return refusals(frames.len(), state);
         }
-        // The accepted prefix of every frame in the burst persists as ONE
-        // checksum-protected commit file. It carries the entries and their
-        // resulting follower state. The state file must independently retain
-        // the acknowledged end before answering: if a committed batch later
-        // disappears, scanning only the remaining batches could certify a
-        // shorter (or empty) fragment as complete. Both files become durable
-        // together, once per burst and not per frame. A torn batch has no valid
-        // digest and is ignored.
+        // One checksummed CLB1 record covers the accepted burst. Before
+        // replying, make the first end of every file independently durable
+        // in state.json. Later WAL records get a separate end descriptor
+        // and a single file barrier. Losing a whole segment must leave a
+        // hole in the retained range, even for the last segment.
         let persist_started = mono_ms();
         let mut entry_write_us = 0_u64;
         // Each frame's answer needs its own last sequence after the frames
@@ -2411,7 +2475,7 @@ impl FollowerStore {
             new_state.base = truncated.base;
         }
 
-        let mut commit_ok = true;
+        let mut wal = None;
         let mut batch_path = None;
         if !accepted.is_empty() {
             let first = accepted
@@ -2439,15 +2503,32 @@ impl FollowerStore {
             }
             let encoded = encode_committed_batch(new_state, &accepted);
             let write_started = mono_us();
-            commit_ok = self.filesystem.write(&path, &encoded).is_ok();
-            entry_write_us = mono_us().saturating_sub(write_started);
+            if self.wal_enabled {
+                match crate::asyncrt::blocking_region(|| {
+                    self.append_wal(&leader, first, new_state, &encoded)
+                }) {
+                    Ok(timing) => wal = timing,
+                    Err(error) => {
+                        self.logs.lock().unwrap().remove(&leader);
+                        warn!(%error, "follower WAL commit failed; refusing append");
+                        return refusals(frame_count, state);
+                    }
+                }
+            }
+            if wal.is_none() && self.filesystem.write(&path, &encoded).is_err() {
+                return refusals(frame_count, state);
+            }
+            entry_write_us = wal.as_ref().map_or_else(
+                || mono_us().saturating_sub(write_started),
+                |timing| timing.write_us,
+            );
             batch_path = Some(path);
         }
         let handle_ms = mono_us().saturating_sub(_emit.handled) / 1000;
         let persist_ms = mono_ms().saturating_sub(persist_started);
         let state_started = mono_ms();
-        let state_persist = if !commit_ok {
-            Err(anyhow!("the follower batch did not reach its commit point"))
+        let state_persist = if let Some(timing) = wal {
+            Ok(timing)
         } else {
             // Also persist duplicate/probe responses: a cold load may have
             // recovered a batch whose previous state commit was never acked.
@@ -2598,8 +2679,9 @@ impl FollowerStore {
                     .metadata(&self.dir(&leader).join("state.json"))
                     .is_ok_and(|metadata| metadata.is_file)
             {
-                // Already empty; nothing to remove, and the state file
-                // stays as the seal-mark carrier.
+                // Retry any best-effort reclamation missed after the
+                // checkpoint. The state file stays as the seal-mark carrier.
+                let _ = self.remove_entries_below(&leader, state.base);
                 let _ = self.persist(
                     &leader,
                     FollowerState {
@@ -3272,11 +3354,11 @@ pub enum HedgeMode {
 }
 
 fn resolve_hedge_ms(
-    tuning: &LaneTuning,
+    tuning: &Lane,
     policy: &cellar_logic::log_evict::EvictionPolicy,
     health: &Arc<Mutex<cellar_logic::log_evict::FollowerHealth>>,
 ) -> u64 {
-    match tuning.hedge {
+    match tuning.options.hedge {
         HedgeMode::Fixed(ms) => ms,
         HedgeMode::Adaptive => health.lock().unwrap().hedge_deadline_ms(policy, mono_ms()),
     }
@@ -3292,6 +3374,11 @@ pub struct LaneTuning {
     pub stream_transport: bool,
 }
 
+struct Lane {
+    options: LaneTuning,
+    observations: Arc<observations::Observations>,
+}
+
 /// Resolve one append's answer: the health sample, the rtt event, the
 /// confirmation reading, the window accounting, and the caller's oneshot.
 /// Shared by the serial lane, the stream lane, and the stream lane's
@@ -3302,7 +3389,7 @@ fn resolve_append(
     member: &Member,
     policy: &cellar_logic::log_evict::EvictionPolicy,
     health: &Arc<Mutex<cellar_logic::log_evict::FollowerHealth>>,
-    tuning: &LaneTuning,
+    tuning: &Lane,
     job: LaneJob,
     started: u64,
     write_ms: u64,
@@ -3345,10 +3432,15 @@ fn resolve_append(
         }
         AppendSend::Answered(_) | AppendSend::Failed(_) => None,
     };
+    tuning.observations.append(
+        started.saturating_sub(job.enqueued),
+        done.saturating_sub(started),
+        outcome.is_some(),
+    );
     // The window accounting settles BEFORE the round future can
     // resolve: by the time the ship loop sees a completed round, every
     // one of its lane slots is already released.
-    if let Some((window, index)) = &tuning.stream {
+    if let Some((window, index)) = &tuning.options.stream {
         window.answered(*index, job.bytes);
         if let Some((_, end)) = &outcome {
             if let Some(watermark) = window.confirmed(*index, *end) {
@@ -3371,7 +3463,7 @@ async fn http_append_job(
     transport: &Arc<dyn LogTransport>,
     policy: &cellar_logic::log_evict::EvictionPolicy,
     health: &Arc<Mutex<cellar_logic::log_evict::FollowerHealth>>,
-    tuning: &LaneTuning,
+    tuning: &Lane,
     job: LaneJob,
 ) {
     let started = mono_ms();
@@ -3462,10 +3554,34 @@ pub async fn member_lane(
     policy: Arc<cellar_logic::log_evict::EvictionPolicy>,
     health: Arc<Mutex<cellar_logic::log_evict::FollowerHealth>>,
     tuning: LaneTuning,
+    jobs: tokio::sync::mpsc::UnboundedReceiver<LaneJob>,
+    stop: crate::ltx_repl::StopToken,
+) {
+    run_lane(
+        member,
+        transport,
+        policy,
+        health,
+        Lane {
+            options: tuning,
+            observations: Default::default(),
+        },
+        jobs,
+        stop,
+    )
+    .await;
+}
+
+async fn run_lane(
+    member: Member,
+    transport: Arc<dyn LogTransport>,
+    policy: Arc<cellar_logic::log_evict::EvictionPolicy>,
+    health: Arc<Mutex<cellar_logic::log_evict::FollowerHealth>>,
+    tuning: Lane,
     mut jobs: tokio::sync::mpsc::UnboundedReceiver<LaneJob>,
     stop: crate::ltx_repl::StopToken,
 ) {
-    if tuning.stream_transport {
+    if tuning.options.stream_transport {
         stream_lane(
             &member, &transport, &policy, &health, &tuning, &mut jobs, &stop,
         )
@@ -3624,7 +3740,7 @@ async fn stream_lane(
     transport: &Arc<dyn LogTransport>,
     policy: &cellar_logic::log_evict::EvictionPolicy,
     health: &Arc<Mutex<cellar_logic::log_evict::FollowerHealth>>,
-    tuning: &LaneTuning,
+    tuning: &Lane,
     jobs: &mut tokio::sync::mpsc::UnboundedReceiver<LaneJob>,
     stop: &crate::ltx_repl::StopToken,
 ) {
@@ -3657,7 +3773,7 @@ async fn stream_lane(
         member: &Member,
         policy: &cellar_logic::log_evict::EvictionPolicy,
         health: &Arc<Mutex<cellar_logic::log_evict::FollowerHealth>>,
-        tuning: &LaneTuning,
+        tuning: &Lane,
         inflight: &mut std::collections::VecDeque<StreamInFlight>,
     ) {
         for entry in inflight.drain(..) {
@@ -4071,7 +4187,7 @@ async fn stream_lane(
         transport: &Arc<dyn LogTransport>,
         policy: &cellar_logic::log_evict::EvictionPolicy,
         health: &Arc<Mutex<cellar_logic::log_evict::FollowerHealth>>,
-        tuning: &LaneTuning,
+        tuning: &Lane,
         inflight: &mut std::collections::VecDeque<StreamInFlight>,
     ) -> Option<StreamConnection> {
         let retired = established.retire().await;
@@ -4084,7 +4200,7 @@ async fn stream_lane(
         transport: &Arc<dyn LogTransport>,
         policy: &cellar_logic::log_evict::EvictionPolicy,
         health: &Arc<Mutex<cellar_logic::log_evict::FollowerHealth>>,
-        tuning: &LaneTuning,
+        tuning: &Lane,
         inflight: &mut std::collections::VecDeque<StreamInFlight>,
     ) -> Option<StreamConnection> {
         if !retired.permits_replay() {
@@ -4289,6 +4405,7 @@ pub(crate) const EPOCH_GC_CELLS_PER_PASS: usize = 32;
 /// Everything node-log recovery needs from the node: the bucket, the signed
 /// peer client, address resolution, and the raw per-cell upload.
 pub struct NodeLogManager {
+    pub(crate) observations: Arc<observations::Observations>,
     transport_budget: Arc<Mutex<work::Transport>>,
     pub(crate) exposure: Option<Mutex<crate::ltx_repl::Exposure>>,
     followers: log_tier::FollowerPolicy,
@@ -4937,6 +5054,7 @@ impl NodeLogManager {
             session: session.to_string(),
             live_log,
             bucket,
+            observations: Default::default(),
             transport_budget: Default::default(),
             exposure: ownership.profile().map(|profile| {
                 let policy = &profile.policy;
@@ -5437,6 +5555,15 @@ impl NodeLogManager {
     }
 
     pub(crate) async fn recover_as(&self, dead: &str, mode: RecoverMode) -> anyhow::Result<()> {
+        self.recover_observed(dead, mode, None).await
+    }
+
+    async fn recover_observed(
+        &self,
+        dead: &str,
+        mode: RecoverMode,
+        mut observed: Option<FoldedRead>,
+    ) -> anyhow::Result<()> {
         validate_log_leader(dead)?;
         let recovery_lock = {
             let mut locks = self.recovery_locks.lock().unwrap();
@@ -5454,7 +5581,14 @@ impl NodeLogManager {
         // for a boot or a cold route, has nothing to add; waiting here held
         // the maintenance ticker for the length of the recovery.
         let _single_flight = match mode {
-            RecoverMode::Boot => recovery_lock.lock().await,
+            RecoverMode::Boot => match recovery_lock.try_lock() {
+                Ok(guard) => guard,
+                Err(_) => {
+                    // A local recovery may finish before we acquire the guard.
+                    observed = None;
+                    recovery_lock.lock().await
+                }
+            },
             RecoverMode::Sweep => match recovery_lock.try_lock() {
                 Ok(guard) => guard,
                 Err(_) => {
@@ -5463,7 +5597,7 @@ impl NodeLogManager {
                 }
             },
         };
-        self.recover_serial(dead, mode).await
+        self.recover_serial(dead, mode, observed).await
     }
 
     /// Refresh the claim's heartbeat once `RECOVERY_HEARTBEAT` has passed.
@@ -5495,11 +5629,23 @@ impl NodeLogManager {
         Ok(())
     }
 
-    async fn recover_serial(&self, dead: &str, mode: RecoverMode) -> anyhow::Result<()> {
+    async fn recover_serial(
+        &self,
+        dead: &str,
+        mode: RecoverMode,
+        mut observed: Option<FoldedRead>,
+    ) -> anyhow::Result<()> {
         let stale_after_ms = RECOVERY_CLAIM_TTL.as_millis() as u64;
         for _attempt in 0..5 {
             let claim_started = mono_ms();
-            let Some(folded) = read_record(&self.bucket, dead).await? else {
+            // Only Open has an obligatory compare-and-swap before any
+            // gather. Use the verified takeover read for this first CAS.
+            // A failed CAS always re-reads, even for the same generation.
+            let current = match observed.take().filter(|r| r.record.state == LogState::Open) {
+                Some(open) => Some(open),
+                None => read_record(&self.bucket, dead).await?,
+            };
+            let Some(folded) = current else {
                 return Ok(());
             };
             let FoldedRead {
@@ -5562,8 +5708,8 @@ impl NodeLogManager {
                     }
                     let waited_from = mono_ms();
                     let mut reported = waited_from;
-                    loop {
-                        crate::asyncrt::sleep(RECOVERY_CLAIM_POLL).await;
+                    for delay in startup_retry::claim_polls() {
+                        crate::asyncrt::sleep(delay).await;
                         let Some(current) = read_record(&self.bucket, dead).await? else {
                             return Ok(());
                         };
@@ -5910,9 +6056,10 @@ impl NodeLogManager {
         match log_tier::takeover_gate(folded.as_ref().map(|folded| &folded.record)) {
             log_tier::TakeoverGate::BucketComplete => {}
             log_tier::TakeoverGate::RecoverFirst => {
-                self.recover_as(
+                self.recover_observed(
                     &session.expect("a record implies a session"),
                     RecoverMode::Boot,
+                    folded,
                 )
                 .await?
             }
@@ -6173,6 +6320,7 @@ impl NodeLogManager {
                 "follower":self.ownership.profile().map(|profile|serde_json::json!({
                     "commit":profile.commit_buffers.sample(),"spool":profile.spool.lock().unwrap().sample()
                 }))},
+            "replication": self.observations.sample(),
             "assignment_changes":changes, "reduced_width_ms":reduced_ms,
             "receiver_pressure":self.ownership.profile().map(|p|p.pressure()),
             "receiver_declines":self.ownership.profile().map(|p|p.receiver.declined()),
@@ -6497,15 +6645,18 @@ impl NodeLogManager {
             let (send, receive) = tokio::sync::mpsc::unbounded_channel();
             self.child_tasks.spawn_owned(
                 "node_log_member_lane",
-                member_lane(
+                run_lane(
                     member.clone(),
                     self.transport.clone(),
                     self.policy.clone(),
                     self.health.clone(),
-                    LaneTuning {
-                        hedge,
-                        stream: stream.clone().map(|window| (window, index)),
-                        stream_transport,
+                    Lane {
+                        observations: self.observations.clone(),
+                        options: LaneTuning {
+                            hedge,
+                            stream: stream.clone().map(|window| (window, index)),
+                            stream_transport,
+                        },
                     },
                     receive,
                     self.task_stop.clone(),

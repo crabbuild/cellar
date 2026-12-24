@@ -4643,6 +4643,7 @@ impl Actor {
         let owner = manager.and_then(|manager| manager.owner_observation());
         serde_json::json!({
             "generation": self.lease_spec.generation,
+            "lease_ttl_ms": self.lease_spec.ttl_ms,
             "sampled_ms": now_ms(),
             "completeness": "partial",
             "authoritative": self.state.ready_to_serve(),

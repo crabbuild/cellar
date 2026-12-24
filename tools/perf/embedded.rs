@@ -148,7 +148,11 @@ pub(super) fn run_observed(
     // as its Raft frontend. Historical workload profiles keep their defaults.
     let primitive = std::env::var_os("CELLAR_PERF_PRIMITIVE").is_some();
     let operation_ms = if primitive { 5_000 } else { 30_000 };
-    let lease_ms = if primitive { 5_000 } else { 10_000 };
+    let lease_ms = setting(
+        "CELLAR_PERF_TTL_MS",
+        if primitive { 5_000u64 } else { 10_000 },
+    )?;
+    ensure!(lease_ms > 0, "invalid lease duration");
     let peer_key: [u8; 32] = base64::engine::general_purpose::STANDARD
         .decode(std::env::var("CELLAR_PERF_PEER_KEY")?)
         .context("invalid CELLAR_PERF_PEER_KEY encoding")?

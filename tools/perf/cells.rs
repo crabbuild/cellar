@@ -26,6 +26,32 @@ impl Cell for Entity {
                 bail!("performance cells accept HTTP requests");
             };
             let storage = context.storage()?;
+            if let Some((_, op)) = request
+                .headers
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case("x-cellar-sql"))
+            {
+                let sql = match (request.method.as_str(), op.as_str()) {
+                    ("POST", "init") => {
+                        storage.sql("CREATE TABLE IF NOT EXISTS ticks(id INTEGER PRIMARY KEY, n INTEGER NOT NULL)", &[])?;
+                        storage.sql("INSERT OR IGNORE INTO ticks VALUES(1,0)", &[])?;
+                        "SELECT n FROM ticks WHERE id=1"
+                    }
+                    ("POST", "write") => "UPDATE ticks SET n=n+1 WHERE id=1 RETURNING n",
+                    ("GET", "read") => "SELECT n FROM ticks WHERE id=1",
+                    _ => bail!("expected a SQL counter operation"),
+                };
+                let (_, rows, _) = storage.sql(sql, &[])?;
+                let n = rows
+                    .first()
+                    .and_then(|row| row.first())
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| anyhow::anyhow!("missing counter value"))?;
+                let reply = serde_json::json!({"writes":n,"node":self.node.as_ref()});
+                return Ok(Output::Http(
+                    Response::from_json(&reply)?.into_http(&context)?,
+                ));
+            }
             let verify_payload = request.method == "GET"
                 && request.headers.iter().any(|(key, value)| {
                     key.eq_ignore_ascii_case("x-cellar-verify-payload") && value == "sha256"

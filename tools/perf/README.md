@@ -2,8 +2,8 @@
 
 # Performance and fault tools
 
-Measure Cellar, or check what survives a failure, inside one local virtual
-machine.
+Measure Cellar and check what survives a failure. Most tools use one local
+virtual machine. The native SQL lab also supports three Linux hosts.
 
 [Testing and qualification](../../docs/19-testing-qualification.md) · [Capacity and scaling](../../docs/16-capacity-scaling.md) · [Raft campaign tools](../multi-raft/README.md)
 
@@ -21,6 +21,7 @@ store says nothing about independent hosts, zones or cloud S3 latency.
 
 | Question | Tool | Guide |
 | --- | --- | --- |
+| Can three Linux machines sustain native SQLite writes and recover an owner? | `linux_fleet.py` | [Linux SQL lab](linux_fleet.md) |
 | How fast are durable writes on one node and on three? | `run.py` | [Measure a fleet](#measure-a-fleet) |
 | Do acknowledged writes survive a killed or isolated node? | `faults.py` | [Inject faults](#inject-faults) |
 | Does protected Fleet durability hold at each failure point? | `fleet_matrix.py` | [Protected Fleet labs](#test-protected-fleet-durability) |

@@ -21,6 +21,8 @@ fn record(sequence: u64) -> BatchMeta {
             sealed_to: 8,
         },
         bytes: sequence + 100,
+        segment: sequence / 10,
+        offset: sequence % 10 * 4096,
         digest: [sequence as u8; 32],
     }
 }
