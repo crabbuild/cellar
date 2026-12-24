@@ -110,7 +110,8 @@ impl Pools {
             .await??;
         let base = directory.join("archive-verifier");
         let images =
-            resources::Images::open(log, base.clone(), options, &prepared.namespaces).await?;
+            resources::Images::open_verifier(log, base.clone(), options, &prepared.namespaces)
+                .await?;
         let collectible = images.adopt_verifier(log).await?;
         for assignment in prepared
             .groups
