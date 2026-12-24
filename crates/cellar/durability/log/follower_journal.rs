@@ -5,7 +5,9 @@
 //! Two independent files each carry the entire transition. Their names and
 //! initialized storage are durable before state.json authorizes use. Each
 //! record starts on a fresh block. A reply requires both original handles to
-//! have completed a full sync. No name changes on the steady-state path.
+//! have completed a full sync. Only after the first sync may the second
+//! file publish an independent end on its own fresh block.
+//! No name changes on the steady-state path.
 //! Checkpointing makes the retained rows and the new, independent end durable
 //! before the pair can be discarded or reused.
 
@@ -25,6 +27,12 @@ mod tests;
 
 const NAMES: [&str; 2] = ["redo-a.log", "redo-b.log"];
 const LIMIT: usize = 1024 * 1024;
+
+// B has one additional publication block per possible record start. No
+// write to the next slot can tear an earlier end, even for tiny appends.
+const SIZES: [usize; 2] = [LIMIT, 2 * LIMIT];
+const END_RECORD: usize = 16 + TAG;
+const PUBLICATION: usize = END_RECORD + TAG;
 const BLOCK: usize = 4096;
 const MAGIC: &[u8; 4] = b"CLJ1";
 const HEADER: usize = 8;
@@ -35,33 +43,39 @@ const COMPLETE: u8 = 0xa5;
 // A zero-filled hole is evidence of loss, never the unwritten suffix.
 const UNUSED: u8 = 0xf5;
 
-// A prefix write into a previously initialized slot can reach neither the last
-// byte nor a later slot. A complete but invalid image is damage, not EOF.
-// One intact copy always wins over a torn copy, including a torn header.
-fn interrupted(bytes: &[u8]) -> bool {
-    let Some(last) = bytes.iter().rposition(|&b| b != UNUSED) else {
-        return true;
-    };
-    if last < HEADER {
-        return MAGIC.starts_with(&bytes[..(last + 1).min(MAGIC.len())]);
+fn unused(bytes: &[u8]) -> bool {
+    bytes.iter().all(|&byte| byte == UNUSED)
+}
+
+fn partial(bytes: &[u8], expected: &[u8]) -> bool {
+    bytes.len() == expected.len()
+        && bytes
+            .iter()
+            .zip(expected)
+            .all(|(&a, &b)| a == UNUSED || a == b)
+}
+
+// A previous, valid state.json cannot conceal a newer publication even
+// when the first record in both data images is unreadable.
+fn check_retired(proofs: &[u8], checkpoint: FollowerState) -> anyhow::Result<()> {
+    for slot in proofs.chunks(BLOCK) {
+        let Some(stamp) = slot.get(..PUBLICATION) else {
+            continue;
+        };
+        let (record, digest) = stamp.split_at(END_RECORD);
+        // Initialization and a crash while publishing the last record may
+        // both leave a partial block beside an inactive checkpoint.
+        if unused(stamp) || Sha256::digest(record).as_slice() != digest {
+            continue;
+        }
+        let end = u64::from_le_bytes(record[..8].try_into().expect("fixed end"));
+        let epoch = u64::from_le_bytes(record[8..16].try_into().expect("fixed epoch"));
+        ensure!(
+            (epoch, end) <= (checkpoint.fragment_epoch, checkpoint.end),
+            "unaccounted follower journal end"
+        );
     }
-    if !bytes.starts_with(MAGIC) {
-        return false;
-    }
-    let len = u32::from_le_bytes(bytes[4..HEADER].try_into().expect("fixed header")) as usize;
-    if len > LIMIT / 4 {
-        return false;
-    }
-    let size = HEADER + len + TRAILER;
-    size <= LIMIT / 4
-        && size <= bytes.len()
-        && last < size - 1
-        && !bytes.chunks(BLOCK).skip(1).any(|chunk| {
-            chunk.starts_with(MAGIC)
-                && chunk
-                    .get(HEADER..)
-                    .is_some_and(|body| body.starts_with(super::COMMITTED_BATCH_MAGIC))
-        })
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -91,20 +105,47 @@ impl Cursor {
         hash.finalize().into()
     }
 
-    fn record(&self, body: &[u8]) -> Vec<u8> {
+    fn record(&self, body: &[u8]) -> (Vec<u8>, [u8; TAG]) {
+        let tag = self.tag(body);
         let mut bytes = Vec::with_capacity(HEADER + body.len() + TRAILER);
         bytes.extend_from_slice(MAGIC);
         bytes.extend_from_slice(&(body.len() as u32).to_le_bytes());
         bytes.extend_from_slice(body);
-        bytes.extend_from_slice(&self.tag(body));
+        bytes.extend_from_slice(&tag);
         bytes.push(COMPLETE);
-        bytes
+        (bytes, tag)
     }
 
-    fn advance(&mut self, body: &[u8], end: u64) {
-        self.chain = self.tag(body);
+    fn publication(&self) -> [u8; PUBLICATION] {
+        let mut proof = [0; PUBLICATION];
+        proof[..8].copy_from_slice(&self.end.to_le_bytes());
+        proof[8..16].copy_from_slice(&self.checkpoint.fragment_epoch.to_le_bytes());
+        proof[16..END_RECORD].copy_from_slice(&self.chain);
+        let checksum = Sha256::digest(&proof[..END_RECORD]);
+        proof[END_RECORD..].copy_from_slice(&checksum);
+        proof
+    }
+
+    fn advance(&mut self, size: usize, chain: [u8; TAG], end: u64) {
+        self.chain = chain;
         self.end = end;
-        self.offset += (HEADER + body.len() + TRAILER).next_multiple_of(BLOCK);
+        self.offset += size.next_multiple_of(BLOCK);
+    }
+
+    // Before the first barrier either image may have arbitrary unwritten
+    // sectors. An intact batch with a foreign chain is not a torn write.
+    fn possible_tear(&self, bytes: &[u8]) -> bool {
+        if !unused(&bytes[bytes.len().min(LIMIT / 4)..]) || !partial(&bytes[..4], MAGIC) {
+            return false;
+        }
+        let n = u32::from_le_bytes(bytes[4..HEADER].try_into().expect("fixed header")) as usize;
+        let Some(frame) = bytes[HEADER..].get(..n.saturating_add(TRAILER)) else {
+            return true;
+        };
+        let (body, trailer) = frame.split_at(n);
+        decode_committed_batch(body).is_err()
+            || (partial(&trailer[..TAG], &self.tag(body))
+                && matches!(trailer[TAG], UNUSED | COMPLETE))
     }
 
     fn verified<'a>(&self, bytes: &'a [u8]) -> Option<&'a [u8]> {
@@ -123,10 +164,17 @@ impl Cursor {
         images: [&[u8]; 2],
         expected: Option<Cursor>,
     ) -> anyhow::Result<(FollowerState, Vec<Entry>)> {
+        let [a, b] = images;
+        ensure!(
+            a.len() == SIZES[0] && b.len() == SIZES[1],
+            "truncated follower journal"
+        );
+        let (b, proofs) = b.split_at(LIMIT);
         let mut state = self.checkpoint;
         let mut entries = Vec::new();
         while self.offset < LIMIT {
-            let [left, right] = images.map(|image| &image[self.offset..]);
+            let proof = &proofs[self.offset..];
+            let [left, right] = [a, b].map(|image| &image[self.offset..]);
             let body = match (self.verified(left), self.verified(right)) {
                 (Some(a), Some(b)) => {
                     ensure!(a == b, "conflicting follower journal records");
@@ -134,10 +182,10 @@ impl Cursor {
                 }
                 (Some(a), None) | (None, Some(a)) => a,
                 (None, None) => {
-                    // A torn attempt may leave a prefix. Neither a complete
-                    // damaged pair nor a gap before a later frame is an EOF.
+                    // Even a partial publication means A was synced. Missing
+                    // both copies at or before that point is never EOF.
                     ensure!(
-                        interrupted(left) && interrupted(right),
+                        unused(proof) && self.possible_tear(left) && self.possible_tear(right),
                         "damaged or discontinuous follower journal"
                     );
                     break;
@@ -152,7 +200,23 @@ impl Cursor {
                 "invalid follower journal transition"
             );
             state = batch.state;
-            self.advance(body, state.end);
+            ensure!(
+                HEADER + body.len() + TRAILER <= LIMIT / 4,
+                "oversized journal record"
+            );
+            let offset = self.offset;
+            self.advance(HEADER + body.len() + TRAILER, self.tag(body), state.end);
+            let published = self.publication();
+            let stamp = &proof[..PUBLICATION];
+            // A crash in the second barrier can leave any subset of the
+            // stamp. Only the last record can be uncertain. Fold it through
+            // the durable checkpoint before returning any credit.
+            ensure!(
+                unused(&proof[PUBLICATION..self.offset - offset])
+                    && (stamp == published
+                        || (unused(&proof[PUBLICATION..]) && partial(stamp, &published))),
+                "invalid follower journal publication"
+            );
             entries.extend(batch.entries);
         }
         if let Some(expected) = expected {
@@ -165,29 +229,28 @@ impl Cursor {
     }
 }
 
-// Sync the descriptors that did the writes, so a deferred error cannot be
-// missed by reopening the paths. Scoped work always joins before returning.
-fn sync_pair([a, b]: &mut [HostFile; 2]) -> std::io::Result<()> {
-    std::thread::scope(|scope| {
-        let first = std::thread::Builder::new().spawn_scoped(scope, || a.sync_all())?;
-        let second = b.sync_all();
-        first
-            .join()
-            .map_err(|_| std::io::Error::other("journal sync panicked"))??;
-        second
-    })
+// Use the original descriptors so neither deferred error can be missed.
+// No publication byte can reach disk before at least one complete image.
+fn sync_pair(
+    [a, b]: &mut [HostFile; 2],
+    offset: usize,
+    proof: &[u8; PUBLICATION],
+) -> std::io::Result<()> {
+    a.sync_all()?;
+    b.write_all_at_window((LIMIT + offset) as u64, proof)?;
+    b.sync_all()
 }
 
 fn open_pair(fs: &dyn FileSystem, dir: &Path) -> anyhow::Result<[HostFile; 2]> {
-    let open = |name: &str| -> anyhow::Result<_> {
-        let mut file = fs.open_read_write(&dir.join(name))?;
+    let open = |i: usize| -> anyhow::Result<_> {
+        let mut file = fs.open_read_write(&dir.join(NAMES[i]))?;
         ensure!(
-            file.file_len()? == LIMIT as u64,
+            file.file_len()? == SIZES[i] as u64,
             "follower journal size changed"
         );
         Ok(file)
     };
-    Ok([open(NAMES[0])?, open(NAMES[1])?])
+    Ok([open(0)?, open(1)?])
 }
 
 impl FollowerStore {
@@ -199,21 +262,32 @@ impl FollowerStore {
         dir: &Path,
         checkpoint: Option<FollowerState>,
     ) -> anyhow::Result<()> {
-        for name in NAMES {
+        for (name, size) in NAMES.into_iter().zip(SIZES) {
             let Some(bytes) =
-                follower_file::read(fs, &dir.join(name), LIMIT, "inactive follower journal")?
+                follower_file::read(fs, &dir.join(name), size, "inactive follower journal")?
             else {
                 continue;
             };
             let checkpoint = checkpoint.context("missing follower state beside journal")?;
-            if bytes.len() < HEADER || !bytes.starts_with(MAGIC) || interrupted(&bytes) {
+            if let Some(proofs) = bytes.get(LIMIT..) {
+                check_retired(proofs, checkpoint)?;
+            }
+            // A crash while creating the files can leave just the fill.
+            // After a fold, the first attempt may itself have torn.
+            let data = &bytes[..bytes.len().min(LIMIT)];
+            if data.len() < HEADER || !data.starts_with(MAGIC) {
                 continue;
             }
-            let n = u32::from_le_bytes(bytes[4..HEADER].try_into().expect("fixed header")) as usize;
-            let body = bytes[HEADER..]
-                .get(..n)
-                .context("invalid inactive follower journal")?;
-            let batch = decode_committed_batch(body)?;
+            let n = u32::from_le_bytes(data[4..HEADER].try_into().expect("fixed header")) as usize;
+            let Some(frame) = data[HEADER..].get(..n.saturating_add(TRAILER)) else {
+                continue;
+            };
+            if frame[n + TAG] != COMPLETE {
+                continue;
+            }
+            let Ok(batch) = decode_committed_batch(&frame[..n]) else {
+                continue;
+            };
             ensure!(
                 batch.state.fragment_epoch < checkpoint.fragment_epoch
                     || (batch.state.fragment_epoch == checkpoint.fragment_epoch
@@ -230,8 +304,8 @@ impl FollowerStore {
         // A visible prior checkpoint may have lost its final directory
         // barrier in a crash. Stabilize it before recycling old names.
         self.sync_leader_directory(leader, &dir)?;
-        let initial = vec![UNUSED; LIMIT];
-        for name in NAMES {
+        let initial = vec![UNUSED; SIZES[1]];
+        for (name, size) in NAMES.into_iter().zip(SIZES) {
             let path = dir.join(name);
             match fs.remove_file(&path) {
                 Ok(()) => {}
@@ -239,7 +313,7 @@ impl FollowerStore {
                 Err(e) => return Err(e.into()),
             }
             let mut file = fs.create_read_write(&path)?;
-            file.write_all_at_window(0, &initial)?;
+            file.write_all_at_window(0, &initial[..size])?;
             file.sync_all()?;
         }
         self.sync_directory(&dir)?;
@@ -314,7 +388,7 @@ impl FollowerStore {
             "stale follower journal"
         );
         let body = encode_committed_batch(state, entries);
-        let bytes = cursor.record(&body);
+        let (bytes, chain) = cursor.record(&body);
         ensure!(
             matches!(follower_state::load(self.filesystem.as_ref(),&self.dir(leader).join("state.json"),leader,&self.node)?,
             Some((saved,true)) if saved==cursor.checkpoint),
@@ -325,9 +399,10 @@ impl FollowerStore {
             file.write_all_at_window(cursor.offset as u64, &bytes)?;
         }
         let written = mono_us();
-        sync_pair(&mut files)?;
+        let offset = cursor.offset;
+        cursor.advance(bytes.len(), chain, state.end);
+        sync_pair(&mut files, offset, &cursor.publication())?;
         let synced = mono_us();
-        cursor.advance(&body, state.end);
         self.journals
             .lock()
             .unwrap()
@@ -372,15 +447,13 @@ impl FollowerStore {
         fs: &dyn FileSystem,
     ) -> anyhow::Result<FollowerState> {
         let dir = self.dir(leader);
-        let read = |name: &str| -> anyhow::Result<_> {
-            let image = follower_file::read(fs, &dir.join(name), LIMIT, "follower journal")?
+        let read = |i: usize| -> anyhow::Result<_> {
+            let image = follower_file::read(fs, &dir.join(NAMES[i]), SIZES[i], "follower journal")?
                 .context("missing follower journal")?;
-            ensure!(image.len() == LIMIT, "truncated follower journal");
             Ok(image)
         };
         let cursor = Cursor::new(leader, &self.node, checkpoint)?;
-        let (state, mut entries) =
-            cursor.recover([&read(NAMES[0])?, &read(NAMES[1])?], expected)?;
+        let (state, mut entries) = cursor.recover([&read(0)?, &read(1)?], expected)?;
         entries.retain(|entry| entry.seq > state.base);
         let path = if let Some(first) = entries.first() {
             let path = dir.join(format!("{}-{}.batch", first.seq, state.end));

@@ -48,9 +48,12 @@ body chunks, RPC replies, WebSocket messages and outbound calls.
 
 For small appends under a durable data root, a follower can reuse two
 [preallocated journal files](../../crates/cellar/durability/log/follower_journal.rs)
-per active owner session. Each holds up to 1 MiB on the same disk. Both must
-sync before confirmation. The follower checkpoints the retained rows and the
-independent end before recycling either file.
+per active owner session on the same disk. Each holds 1 MiB of data. After
+syncing the first copy, the follower publishes the end and chain in a separate
+1 MiB region of the second file, then syncs that file before confirmation.
+Recovery can use either valid copy. A torn attempt before publication can leave
+the previous prefix intact. Any publication without a valid copy blocks recovery.
+The follower checkpoints the retained rows and end before recycling either file.
 
 Keep the entire session directory
 together during recovery. A missing required file blocks certification.

@@ -50,7 +50,7 @@ fn checksum(
         hash.update(number.to_le_bytes());
     }
     if journal {
-        hash.update(b"mirrored-journal-1");
+        hash.update(b"ordered-mirrored-journal-1");
     }
     Ok(format!("{:x}", hash.finalize()))
 }

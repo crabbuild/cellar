@@ -53,12 +53,14 @@ fn interrupted_mirrors_preserve_the_previous_commit() -> anyhow::Result<()> {
     let begin = Cursor::new(LEADER, "node", state(1))?;
     let mut next = begin;
     let body = encode_committed_batch(state(2), &request(2, 16).entries);
-    let first = next.record(&body);
-    next.advance(&body, 2);
-    let second = next.record(&encode_committed_batch(state(3), &request(3, 16).entries));
+    let (first, _) = next.record(&body);
+    next.advance(first.len(), next.tag(&body), 2);
+    let (second, _) = next.record(&encode_committed_batch(state(3), &request(3, 16).entries));
     let mut image = vec![UNUSED; LIMIT];
     image[..first.len()].copy_from_slice(&first);
-    let mut right = image.clone();
+    let mut right = vec![UNUSED; SIZES[1]];
+    right[..LIMIT].copy_from_slice(&image);
+    right[LIMIT..LIMIT + PUBLICATION].copy_from_slice(&next.publication());
     for n in [
         0,
         1,
@@ -89,19 +91,19 @@ fn interrupted_mirrors_preserve_the_previous_commit() -> anyhow::Result<()> {
 fn wrong_session_conflict_and_known_short_suffix_are_rejected() -> anyhow::Result<()> {
     let cursor = Cursor::new(LEADER, "node", state(1))?;
     let mut a = vec![UNUSED; LIMIT];
-    let mut b = a.clone();
+    let mut b = vec![UNUSED; SIZES[1]];
     let body = encode_committed_batch(state(2), &request(2, 16).entries);
     let mut expected = cursor;
-    expected.advance(&body, 2);
+    expected.advance(HEADER + body.len() + TRAILER, expected.tag(&body), 2);
     assert!(cursor.recover([&a, &b], Some(expected)).is_err());
-    let holes = vec![0u8; LIMIT];
-    assert!(cursor.recover([&holes, &holes], None).is_err());
-    let record = cursor.record(&body);
+    let holes = vec![0u8; SIZES[1]];
+    assert!(cursor.recover([&holes[..LIMIT], &holes], None).is_err());
+    let (record, _) = cursor.record(&body);
     a[..record.len()].copy_from_slice(&record);
     assert!(Cursor::new(LEADER, "another", state(1))?
         .recover([&a, &b], None)
         .is_err());
-    let different = cursor.record(&encode_committed_batch(state(2), &request(2, 32).entries));
+    let (different, _) = cursor.record(&encode_committed_batch(state(2), &request(2, 32).entries));
     b[..different.len()].copy_from_slice(&different);
     assert!(cursor.recover([&a, &b], None).is_err());
     Ok(())
@@ -185,12 +187,29 @@ async fn missing_copy_cannot_credit_a_probe_or_a_shorter_cold_tail() -> anyhow::
     result
 }
 
-struct SyncFault(bool);
+struct SyncFault {
+    fail_sync: bool,
+    fail_write: bool,
+    calls: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    name: &'static str,
+}
 
 impl HostFileIo for SyncFault {
     fn sync_all(&mut self) -> io::Result<()> {
-        if self.0 {
+        self.calls.lock().unwrap().push(self.name);
+        if self.fail_sync {
             Err(io::Error::other("injected sync failure"))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn write_all_at(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        self.calls.lock().unwrap().push("publish");
+        assert_eq!(offset, (LIMIT + BLOCK) as u64);
+        assert_eq!(bytes, &[1; PUBLICATION]);
+        if self.fail_write {
+            Err(io::Error::other("injected publication failure"))
         } else {
             Ok(())
         }
@@ -211,11 +230,26 @@ impl HostFileIo for SyncFault {
 
 #[test]
 fn either_sync_failure_refuses_the_commit() {
-    for a in [false, true] {
-        for b in [false, true] {
-            let mut files = [a, b].map(|fail| HostFile::from_io(SyncFault(fail)));
-            assert_eq!(sync_pair(&mut files).is_ok(), !a && !b);
-        }
+    for fail in ["first", "publish", "second", "none"] {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut files = ["first", "second"].map(|name| {
+            HostFile::from_io(SyncFault {
+                fail_sync: name == fail,
+                fail_write: fail == "publish",
+                calls: calls.clone(),
+                name,
+            })
+        });
+        assert_eq!(
+            sync_pair(&mut files, BLOCK, &[1; PUBLICATION]).is_ok(),
+            fail == "none"
+        );
+        let order = ["first", "publish", "second"];
+        let count = order
+            .iter()
+            .position(|&step| step == fail)
+            .map_or(3, |n| n + 1);
+        assert_eq!(*calls.lock().unwrap(), &order[..count]);
     }
 }
 
@@ -240,11 +274,8 @@ async fn failed_checkpoint_does_not_retire_the_mirrors_or_allow_a_stale_anchor(
             assert!(store.tail(&tail()).await.is_err());
             assert!(store.append(request(3, 8)).await.epoch.is_none());
             assert_eq!(DirectFileSystem.read(&path)?, active);
-            for name in NAMES {
-                assert_eq!(
-                    DirectFileSystem.metadata(&dir.join(name))?.len,
-                    LIMIT as u64
-                );
+            for (name, size) in NAMES.into_iter().zip(SIZES) {
+                assert_eq!(DirectFileSystem.metadata(&dir.join(name))?.len, size as u64);
             }
             drop(store);
             DirectFileSystem.remove_dir_all(&obstacle)?;
@@ -260,4 +291,141 @@ async fn failed_checkpoint_does_not_retire_the_mirrors_or_allow_a_stale_anchor(
         .await?;
     domain.shutdown().await;
     result
+}
+
+#[tokio::test]
+async fn cold_recovery_distinguishes_torn_staging_from_published_damage() -> anyhow::Result<()> {
+    #[derive(Clone, Copy, Debug)]
+    enum Fault {
+        TornStaging,
+        TornPublication,
+        LostPage,
+        LostMarker,
+        LostMarkers,
+        LostRecords,
+        WrongEnd,
+        Gap,
+    }
+    use Fault::*;
+    for fault in [
+        TornStaging,
+        TornPublication,
+        LostPage,
+        LostMarker,
+        LostMarkers,
+        LostRecords,
+        WrongEnd,
+        Gap,
+    ] {
+        let root = tempfile::tempdir()?;
+        let domain = test_domain(root.path())?;
+        let result = domain
+            .run(async {
+                let fresh = || FollowerStore::new(root.path(), None, "node");
+                let store = fresh();
+                store.persist(LEADER, state(0))?;
+                for n in 1..=2 {
+                    assert!(store.append(request(n, 8)).await.ok);
+                }
+                assert!(store.append(request(3, 4 * BLOCK)).await.ok);
+                let dir = store.dir(LEADER);
+                drop(store);
+                for (i, name) in NAMES.into_iter().enumerate() {
+                    let path = dir.join(name);
+                    let image = DirectFileSystem.read(&path)?;
+                    let mark = image[..LIMIT].iter().rposition(|&b| b != UNUSED).unwrap();
+                    assert_eq!(image[mark], COMPLETE);
+                    let mut file = DirectFileSystem.open_read_write(&path)?;
+                    let proof = (LIMIT + BLOCK) as u64;
+                    match fault {
+                        TornStaging => {
+                            // The last sector reached both files before the middle
+                            // one. No end could have been issued at this point.
+                            file.write_all_at((2 * BLOCK) as u64, &[UNUSED; BLOCK])?;
+                            if i == 1 {
+                                file.write_all_at(proof, &[UNUSED; PUBLICATION])?;
+                            }
+                        }
+                        TornPublication if i == 1 => {
+                            file.write_all_at(proof + 3, &[UNUSED; 19])?;
+                            file.write_all_at((2 * BLOCK) as u64, &[UNUSED; BLOCK])?;
+                        }
+                        LostPage if i == 0 => file.write_all_at((2 * BLOCK) as u64, &[0; BLOCK])?,
+                        LostMarker if i == 0 => file.write_all_at(mark as u64, &[0])?,
+                        LostMarkers => file.write_all_at(mark as u64, &[0])?,
+                        LostRecords => file.write_all_at(BLOCK as u64, &[UNUSED; 5 * BLOCK])?,
+                        WrongEnd if i == 1 => file.write_all_at(proof, &2u64.to_le_bytes())?,
+                        Gap => {
+                            file.write_all_at(0, &[UNUSED; BLOCK])?;
+                            if i == 1 {
+                                file.write_all_at(LIMIT as u64, &[UNUSED; PUBLICATION])?;
+                            }
+                        }
+                        _ => {}
+                    }
+                    file.sync_all()?;
+                }
+                let cold = fresh();
+                let observed = cold.tail(&tail()).await;
+                match fault {
+                    LostMarkers | LostRecords | WrongEnd | Gap => {
+                        assert!(observed.is_err(), "{fault:?}");
+                        assert!(fresh().tail(&tail()).await.is_err(), "{fault:?}");
+                    }
+                    _ => {
+                        let saved = observed?;
+                        let end = if matches!(fault, TornStaging) { 2 } else { 3 };
+                        assert!(saved.range.complete);
+                        assert_eq!(saved.range.end, end);
+                        assert_eq!(saved.entries.len() as u64, end);
+                        for entry in saved.entries {
+                            let size = if entry.seq == 3 { 4 * BLOCK } else { 8 };
+                            assert_eq!(entry.bytes, vec![entry.seq as u8; size]);
+                        }
+                        assert!(cold.append(request(end + 1, 32)).await.ok);
+                        assert_eq!(fresh().tail(&tail()).await?.range.end, end + 1);
+                    }
+                }
+                anyhow::Ok(())
+            })
+            .await?;
+        domain.shutdown().await;
+        result?;
+    }
+    Ok(())
+}
+
+#[test]
+fn publication_survives_missing_headers_and_detects_stale_authority() -> anyhow::Result<()> {
+    let begin = Cursor::new(LEADER, "node", state(1))?;
+    let (record, chain) = begin.record(&encode_committed_batch(
+        state(2),
+        &request(2, 3 * BLOCK).entries,
+    ));
+    let mut next = begin;
+    next.advance(record.len(), chain, 2);
+    let mut a = vec![UNUSED; LIMIT];
+    let mut b = vec![UNUSED; SIZES[1]];
+    b[LIMIT..LIMIT + PUBLICATION].copy_from_slice(&next.publication());
+    assert!(begin.recover([&a, &b], None).is_err());
+    assert!(check_retired(&b[LIMIT..], state(1)).is_err());
+    check_retired(&b[LIMIT..], state(2))?;
+    // Every sector subset before publication can preserve only the
+    // checkpoint or the full, verified next row.
+    b[LIMIT..LIMIT + PUBLICATION].fill(UNUSED);
+    for mask in 0..16 {
+        for (i, chunk) in record.chunks(BLOCK).enumerate() {
+            let start = i * BLOCK;
+            let target = &mut a[start..start + chunk.len()];
+            if mask & (1 << i) == 0 {
+                target.fill(UNUSED);
+            } else {
+                target.copy_from_slice(chunk);
+            }
+        }
+        b[..LIMIT].copy_from_slice(&a);
+        let end = begin.recover([&a, &b], None)?.0.end;
+        assert_eq!(end, if mask == 15 { 2 } else { 1 });
+    }
+    Ok(())
 }
