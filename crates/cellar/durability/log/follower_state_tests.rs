@@ -193,7 +193,7 @@ impl FileSystem for Filesystem {
 
     fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
         self.0.mutation();
-        if matches!(self.0.fault, Fault::DiskFull) && path.ends_with("2-2.batch") {
+        if matches!(self.0.fault, Fault::DiskFull) && path.ends_with(super::super::STAGED_BATCH) {
             return Err(io::Error::from(io::ErrorKind::StorageFull));
         }
         DirectFileSystem.write(path, bytes)
@@ -201,7 +201,7 @@ impl FileSystem for Filesystem {
 
     fn sync_all(&self, path: &Path) -> io::Result<()> {
         self.0.mutation();
-        if path.ends_with("1-1.batch") {
+        if path.ends_with(super::super::STAGED_BATCH) {
             if let Fault::PauseSync { entered, release } = &self.0.fault {
                 entered.notify_one();
                 release

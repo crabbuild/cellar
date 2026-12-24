@@ -34,8 +34,9 @@ before the reply leaves. Otherwise the reply waits for the object-store upload.
 ```
 
 Ordinary followers pre-size [log segments](../crates/cellar/durability/log/follower_wal.rs)
-and sync each append before replying. A new segment also requires a durable
-directory entry and checkpoint. Large batches and followers with protected
+and publish new segments with a durable directory entry and checkpoint.
+For later appends they sync the data and descriptor, then sync publication
+marks before replying. Recovery can discard an interrupted final append. Large batches and followers with protected
 spool budgets use individual commit files.
 
 An ordinary fleet does not look at zones when it picks followers:

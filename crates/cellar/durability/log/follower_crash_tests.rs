@@ -221,15 +221,15 @@ impl Disk {
         self.shown(|_| true)[name]
     }
 
-    /// Every directory that a crash can leave, and the files in it that are torn.
-    /// An `ordered` disk never keeps a change without the ones before it.
-    fn crashes(&self, ordered: bool) -> BTreeSet<(Files, BTreeSet<String>)> {
+    /// Every directory that a crash can leave. An `ordered` disk never keeps a
+    /// change without the ones before it.
+    fn crashes(&self, ordered: bool) -> BTreeSet<Files> {
         let mut crashes = BTreeSet::new();
         for kept in 0..1_usize << self.changes.len() {
             if ordered && !(kept + 1).is_power_of_two() {
                 continue;
             }
-            let mut variants = vec![(Files::new(), BTreeSet::new())];
+            let mut variants = vec![Files::new()];
             for (name, content) in self.shown(|index| kept >> index & 1 == 1) {
                 let (bytes, promise) = &self.contents[content];
                 let is_whole = match promise {
@@ -241,14 +241,11 @@ impl Disk {
                 let lengths = &lengths[..if is_whole { 1 } else { 3 }];
                 variants = variants
                     .iter()
-                    .flat_map(|(files, torn)| {
+                    .flat_map(|files| {
                         lengths.iter().map(|length| {
-                            let (mut files, mut torn) = (files.clone(), torn.clone());
+                            let mut files = files.clone();
                             files.insert(name.clone(), bytes[..*length].to_vec());
-                            if *length != bytes.len() {
-                                torn.insert(name.clone());
-                            }
-                            (files, torn)
+                            files
                         })
                     })
                     .collect();
@@ -330,14 +327,14 @@ async fn recover_from_crashes(steps: &[Step]) -> anyhow::Result<(u32, u32)> {
             .filter(|step| matches!(step, Step::Acknowledge(_)))
             .count() as u64;
         let is_settled = matches!(done.last(), Some(Step::Acknowledge(_)));
-        let next = format!("{0}-{0}.batch", acknowledged + 1);
         let disk = Disk::after(done);
         for ordered in [true, false] {
-            for (files, torn) in disk.crashes(ordered) {
+            for files in disk.crashes(ordered) {
                 let context = || format!("after {:?}: {:?}", done.last(), files.keys());
                 let Some(tail) = recover(&files).await? else {
-                    // Only the append that the crash interrupted may cost the rest.
-                    let is_excused = !is_settled && (!ordered || torn.contains(&next));
+                    // A crash can hit every follower in the same append. If each of
+                    // them refused then, nobody could recover the log.
+                    let is_excused = !is_settled && !ordered;
                     anyhow::ensure!(is_excused, "refused {}", context());
                     refused += 1;
                     continue;
@@ -367,7 +364,7 @@ async fn no_crash_loses_an_acknowledged_entry() -> anyhow::Result<()> {
         let steps = record_appends(root.path()).await?;
         let (certified, refused) = recover_from_crashes(&steps).await?;
         // The model must reach both answers, or it proves nothing.
-        assert!(certified > 50 && refused > 50, "{certified} and {refused}");
+        assert!(certified > 50 && refused > 0, "{certified} and {refused}");
         Ok(())
     })
     .await
@@ -390,22 +387,49 @@ async fn crashes_reveal_every_missing_or_misplaced_sync() -> anyhow::Result<()> 
         };
         let mut without_directory = steps.clone();
         without_directory.retain(|step| *step != Step::Sync(None));
-        let mut renamed_first = steps.clone();
-        for pair in 1..renamed_first.len() {
-            if let [Step::Stage(names), Step::Rename(from, to)] = &renamed_first[pair - 1..=pair] {
-                let names = names
+        let named_before_its_sync = |file: &str| {
+            let mut moved = Vec::<Step>::new();
+            for step in &steps {
+                let stage = moved
                     .iter()
-                    .map(|name| if name == from { to } else { name }.clone());
-                let staged = Step::Stage(names.collect());
-                renamed_first.swap(pair - 1, pair);
-                renamed_first[pair] = staged;
+                    .rposition(|step| matches!(step, Step::Stage(_)));
+                match (step, stage) {
+                    (Step::Rename(from, to), Some(stage)) if from == file => {
+                        if let Step::Stage(names) = &mut moved[stage] {
+                            let named = names.iter_mut().filter(|name| *name == from);
+                            named.for_each(|name| name.clone_from(to));
+                        }
+                        moved.insert(stage, step.clone());
+                    }
+                    _ => moved.push(step.clone()),
+                }
+            }
+            moved
+        };
+        let mut state_first = steps.clone();
+        for pair in 1..state_first.len() {
+            if matches!(
+                state_first[pair - 1..=pair],
+                [Step::Rename(..), Step::Rename(..)]
+            ) {
+                state_first.swap(pair - 1, pair);
             }
         }
         for (broken, steps, expected) in [
-            ("batch not synced", unstaged(".batch"), "refused"),
+            ("batch not synced", unstaged(STAGED_BATCH), "refused"),
             ("state not synced", unstaged("state.json.tmp"), "refused"),
             ("directory not synced", without_directory, "lost"),
-            ("state renamed before its sync", renamed_first, "refused"),
+            (
+                "batch named before its sync",
+                named_before_its_sync(STAGED_BATCH),
+                "refused",
+            ),
+            (
+                "state named before its sync",
+                named_before_its_sync("state.json.tmp"),
+                "refused",
+            ),
+            ("state named before its batch", state_first, "refused"),
         ] {
             let error = recover_from_crashes(&steps).await.unwrap_err();
             assert!(error.to_string().starts_with(expected), "{broken}: {error}");
@@ -429,10 +453,7 @@ async fn an_append_waits_for_one_staged_and_one_directory_sync() -> anyhow::Resu
             .filter(|step| matches!(step, Step::Stage(_) | Step::Sync(_)))
             .cloned()
             .collect::<Vec<_>>();
-        let staged = vec![
-            format!("{APPENDS}-{APPENDS}.batch"),
-            "state.json.tmp".into(),
-        ];
+        let staged = vec![STAGED_BATCH.into(), "state.json.tmp".into()];
         assert_eq!(syncs, [Step::Stage(staged), Step::Sync(None)]);
         Ok(())
     })
@@ -460,7 +481,15 @@ async fn wal_sync_failure_cannot_be_recredited_from_cached_bytes() -> anyhow::Re
             entries: vec![entry(seq)],
         };
         assert!(append_confirms(7, 1, &store.append(request(1)).await));
-        recorder.0.lock().unwrap().clear();
+        {
+            let mut steps = recorder.0.lock().unwrap();
+            assert!(steps.windows(3).any(|steps| matches!(steps,
+                [Step::Stage(files), Step::Rename(tmp, wal), Step::Rename(_, state)]
+                if files.as_slice() == [STAGED_BATCH, "state.json.tmp"]
+                    && tmp == STAGED_BATCH && wal == "1.wal" && state == "state.json"
+            )));
+            steps.clear();
+        }
         assert!(append_confirms(7, 2, &store.append(request(2)).await));
         assert!(
             recorder.0.lock().unwrap().is_empty(),

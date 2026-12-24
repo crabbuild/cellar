@@ -145,7 +145,11 @@ fn follower_spool_refunds_only_on_removal_and_rebuilds_from_disk() -> anyhow::Re
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("1-1.batch");
     DirectFileSystem.write(&path, &[0; 32])?;
+    // Nobody counts what a crash left of an append, so it may not stay.
+    let staged = directory.path().join(STAGED_BATCH);
+    DirectFileSystem.write(&staged, &[0; 64])?;
     let mut spool = work::Spool::recover(&DirectFileSystem, directory.path())?;
+    assert!(DirectFileSystem.metadata(&staged).is_err());
     let second = directory.path().join("2-2.batch");
     assert!(!spool.reserve(&second, 1 << 30));
     assert!(spool.reserve(&second, (1 << 30) - 32));

@@ -4,7 +4,10 @@
 //! in state.json. Losing the segment therefore leaves a hole even if it was
 //! the last one. Later commits only touch that pre-sized file. CLB1 payloads
 //! grow forward and their independent checksummed end records grow backward.
-//! No append rewrites a page containing a prior record. A fresh process scans
+//! On an existing segment the payload and descriptor reach disk before
+//! either publication byte is written. A crash may leave either byte, but
+//! never a published partial body. No append rewrites a prior record.
+//! A fresh process scans
 //! both sides and starts a new segment instead of recycling uncertain space.
 
 use super::{
@@ -28,6 +31,11 @@ const RECORD: usize = 64;
 // Also bounds how long a fully covered file can survive a truncate. Its
 // filename provides a conservative upper bound without reading old payloads.
 const SPAN: u64 = 256;
+
+// Keep descriptor pages separate even when the length of an interrupted
+// record is unknowable. This lets recovery rule out a later publication.
+const DATA_END: u64 = SIZE - SPAN * PAGE;
+const PUBLISHED: u8 = 1;
 
 #[derive(Clone, Copy)]
 pub(super) struct Cursor {
@@ -60,9 +68,14 @@ impl Cursor {
         let limit = self.limit.checked_sub(PAGE)?;
         let offset = self
             .offset
+            .checked_add(1)? // publication byte precedes the CLB1 payload
             .checked_add(bytes)?
             .checked_next_multiple_of(PAGE)?;
-        if bytes == 0 || last < self.next || last.checked_sub(self.first)? >= SPAN || offset > limit
+        if bytes == 0
+            || last < self.next
+            || last.checked_sub(self.first)? >= SPAN
+            || offset > DATA_END
+            || limit < DATA_END
         {
             return None;
         }
@@ -128,7 +141,7 @@ pub(super) fn read_indexed(
 ) -> Result<Vec<u8>> {
     let mut file = fs.open(&dir.join(format!("{}.wal", meta.segment)))?;
     ensure!(
-        file.file_len()? == SIZE && meta.bytes <= SIZE && meta.offset <= SIZE - meta.bytes,
+        file.file_len()? == SIZE && meta.bytes <= DATA_END && meta.offset <= DATA_END - meta.bytes,
         "invalid indexed follower WAL range"
     );
     read(&mut file, meta.offset, meta.bytes as usize)
@@ -151,19 +164,27 @@ impl FollowerStore {
             "truncated or oversized follower WAL"
         );
         let mut cursor = Cursor::new(first, 0);
-        while cursor.offset < cursor.limit {
+        while cursor.offset < DATA_END && cursor.limit > DATA_END {
             check_follower_work(cancelled)?;
-            let header = read(&mut file, cursor.limit - PAGE, RECORD)?;
-            if header.iter().all(|&b| b == 0) {
-                // A missing final descriptor must not hide a retained payload.
-                // Check the whole gap, including later descriptors, in bounded reads.
-                let mut at = cursor.offset;
-                while at < cursor.limit {
+            let slot = cursor.limit - PAGE;
+            let descriptor = read(&mut file, slot, RECORD + 1)?;
+            let header = &descriptor[..RECORD];
+            let front = read(&mut file, cursor.offset, 1)?[0];
+            let back = descriptor[RECORD];
+            ensure!(
+                front <= PUBLISHED && back <= PUBLISHED,
+                "invalid WAL publication mark"
+            );
+            if front == 0 && back == 0 {
+                // Only the final, unpublished slot may contain a torn write.
+                // A later descriptor would mean damage to an earlier slot.
+                let mut at = DATA_END;
+                while at < slot {
                     check_follower_work(cancelled)?;
-                    let len = (cursor.limit - at).min(64 << 10);
+                    let len = (slot - at).min(64 << 10);
                     ensure!(
                         read(&mut file, at, len as usize)?.iter().all(|&b| b == 0),
-                        "incomplete follower WAL record"
+                        "hole in follower WAL"
                     );
                     at += len;
                 }
@@ -180,7 +201,7 @@ impl FollowerStore {
             let next = cursor
                 .advance(last, size)
                 .context("invalid follower WAL bounds")?;
-            let bytes = read(&mut file, cursor.offset, size as usize)?;
+            let bytes = read(&mut file, cursor.offset + 1, size as usize)?;
             let batch = decode_committed_batch(&bytes)?;
             let mut meta = committed_batch_meta(&bytes, &batch);
             ensure!(
@@ -191,7 +212,7 @@ impl FollowerStore {
                 "invalid follower WAL commit"
             );
             meta.segment = first;
-            meta.offset = cursor.offset;
+            meta.offset = cursor.offset + 1;
             index.push(meta)?;
             cursor = next;
         }
@@ -228,7 +249,7 @@ impl FollowerStore {
             .unwrap_or((fresh, initial));
         let dir = self.dir(leader);
         let path = dir.join(format!("{}.wal", cursor.first));
-        let tmp = dir.join("segment.tmp");
+        let tmp = dir.join(super::STAGED_BATCH);
         let creating = cursor.offset == 0;
         let fs = self.filesystem.as_ref();
         let started = mono_us();
@@ -238,10 +259,7 @@ impl FollowerStore {
                 Err(e) => return Err(e.into()),
                 Ok(_) => anyhow::bail!("refusing to replace follower WAL"),
             }
-            match fs.remove_file(&tmp) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-                _ => {}
-            }
+            self.discard_staged(leader)?;
             let mut f = match fs.create_read_write(&tmp) {
                 Ok(f) => f,
                 Err(e) if e.kind() == std::io::ErrorKind::Unsupported => return Ok(None),
@@ -253,15 +271,24 @@ impl FollowerStore {
             fs.open_read_write(&path)?
         };
         ensure!(file.file_len()? == SIZE, "wrong follower WAL size");
-        file.write_all_at(cursor.offset, bytes)?;
+        file.write_all_at(cursor.offset + 1, bytes)?;
         file.write_all_at(
             next.limit,
             &record(&self.node, leader, cursor, state.end, bytes),
         )?;
-        let write_us = mono_us().saturating_sub(started);
+        // A new segment is invisible under STAGED_BATCH until persist_timed
+        // orders both files before their renames. Inside a published segment,
+        // barrier the record first so either mark proves a complete body.
+        let barrier = mono_us();
+        if !creating {
+            file.sync_all()?;
+        }
+        let stage_us = mono_us().saturating_sub(barrier);
+        file.write_all_at(cursor.offset, &[PUBLISHED])?;
+        file.write_all_at(next.limit + RECORD as u64, &[PUBLISHED])?;
+        let write_us = mono_us().saturating_sub(started).saturating_sub(stage_us);
         let mut timing = if creating {
             drop(file);
-            fs.rename(&tmp, &path)?;
             self.persist_timed(leader, state, Some(&path))?
         } else {
             let sync = mono_us();
@@ -272,6 +299,7 @@ impl FollowerStore {
                 ..Default::default()
             }
         };
+        timing.fsync_us += stage_us;
         timing.write_us += write_us;
         self.writers.lock().unwrap().insert(leader.to_owned(), next);
         if creating {

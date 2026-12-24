@@ -419,17 +419,21 @@ def read_wal(path, node, leader, epoch):
     raw = path.read_bytes()
     first = expected = int(path.stem)
     offset, limit = 0, size
+    data_end = size - 256 * page
     rows = []
-    while offset < limit:
-        header = raw[limit - page:limit - page + 64]
-        if not any(header):
-            require(not any(raw[offset:limit]), "missing WAL descriptor")
+    while offset < data_end and limit > data_end:
+        slot = limit - page
+        front, back = raw[offset], raw[slot + 64]
+        if not front and not back:
+            require(not any(raw[data_end:slot]), "hole in WAL descriptors")
             break
-        limit -= page
+        require(front <= 1 and back <= 1, "invalid WAL publication mark")
+        limit = slot
+        header = raw[slot:slot + 64]
         term, seq, last, length = struct.unpack("<4Q", header[:32])
-        require(term == epoch and seq == expected <= last < first + 256 and offset + length <= limit,
+        require(term == epoch and seq == expected <= last < first + 256 and offset + 1 + length <= data_end,
                 "invalid WAL descriptor")
-        payload = raw[offset:offset + length]
+        payload = raw[offset + 1:offset + 1 + length]
         digest = hashlib.sha256(b"cellar-follower-wal-1")
         for identity in (node.encode(), leader.encode()):
             digest.update(struct.pack("<Q", len(identity)) + identity)
@@ -438,7 +442,7 @@ def read_wal(path, node, leader, epoch):
         term, batch = read_batch(payload)
         require(term == epoch and (batch[0]["seq"], batch[-1]["seq"]) == (seq, last), "foreign WAL batch")
         rows.extend(batch)
-        offset += (length + page - 1) // page * page
+        offset += (length + 1 + page - 1) // page * page
         expected = last + 1
     require(rows, "empty WAL segment")
     return rows

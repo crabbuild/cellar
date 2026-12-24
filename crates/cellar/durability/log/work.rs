@@ -119,6 +119,9 @@ impl Spool {
                         bytes > 0 && spool.reserve(&entry.path, bytes),
                         "protected follower spool exceeds budget"
                     );
+                } else if entry.path.ends_with(super::STAGED_BATCH) {
+                    // Nobody acknowledged this append, which a crash interrupted.
+                    fs.remove_file(&entry.path)?;
                 }
             }
         }

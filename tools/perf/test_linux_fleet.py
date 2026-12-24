@@ -83,16 +83,28 @@ class FleetTest(unittest.TestCase):
                 header = struct.pack("<4Q", 7, seq, seq, len(payload))
                 identity = struct.pack("<Q5sQ4sQQ", 5, b"node2", 4, b"test", 1, start)
                 digest = hashlib.sha256(b"cellar-follower-wal-1" + identity + header + payload[-32:]).digest()
-                wal[start:start + len(payload)] = payload
+                wal[start] = wal[end + 64] = 1
+                wal[start + 1:start + 1 + len(payload)] = payload
                 wal[end:end + 64] = header + digest
             path.write_bytes(wal)
             rows = read_wal(path, "node2", "test", 7)
             self.assertEqual([row["seq"] for row in rows], [1, 2])
             with self.assertRaises(RuntimeError):
                 read_wal(path, "node3", "test", 7)
-            for offset, count in [(4096, 1), (size - 8192, 64), (size - 4096, 64)]:
+            for offset, count in [(4097, 1), (size - 8192, 64), (size - 4096, 64)]:
                 damaged = wal.copy()
                 damaged[offset:offset + count] = bytes(count)
                 path.write_bytes(damaged)
                 with self.assertRaises(RuntimeError):
                     read_wal(path, "node2", "test", 7)
+
+            # A torn final record before publication does not certify a write.
+            wal[4096] = wal[size - 8192 + 64] = 0
+            wal[4097] = 0
+            path.write_bytes(wal)
+            self.assertEqual([row["seq"] for row in read_wal(path, "node2", "test", 7)], [1])
+            # A hole before a later descriptor must never shorten the log.
+            wal[0] = wal[size - 4096 + 64] = 0
+            path.write_bytes(wal)
+            with self.assertRaises(RuntimeError):
+                read_wal(path, "node2", "test", 7)

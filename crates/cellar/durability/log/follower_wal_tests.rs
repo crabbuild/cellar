@@ -191,3 +191,77 @@ async fn duplicate_and_partial_truncation_probes_keep_the_live_segment() -> Resu
     domain.shutdown().await;
     result
 }
+
+#[tokio::test]
+async fn interrupted_segment_creation_never_publishes_a_partial_wal() -> Result<()> {
+    let domain = crate::asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let result = domain
+        .run(async {
+            let dir = tempfile::tempdir()?;
+            let s = store(dir.path());
+            seed(&s)?;
+            assert!(s.append(append(1, 0)).await.ok);
+            let root = s.dir(LEADER);
+            let obstacle = root.join("state.json.tmp");
+            DirectFileSystem.create_dir_all(&obstacle)?;
+            // A new process starts a fresh segment. Block its checkpoint after
+            // the segment write, then simulate a torn staged file at restart.
+            let cold = store(dir.path());
+            assert!(!cold.append(append(2, 0)).await.ok);
+            assert!(DirectFileSystem.metadata(&root.join("2.wal")).is_err());
+            let staged = root.join(super::super::STAGED_BATCH);
+            DirectFileSystem.open_read_write(&staged)?.set_len(12)?;
+            DirectFileSystem.remove_dir_all(&obstacle)?;
+            let retry = store(dir.path());
+            let tail = retry.tail(&req()).await?;
+            assert!(tail.range.complete);
+            assert_eq!(tail.range.end, 1);
+            assert!(retry.append(append(2, 0)).await.ok);
+            assert!(DirectFileSystem.metadata(&staged).is_err());
+            assert_eq!(store(dir.path()).tail(&req()).await?.entries.len(), 2);
+            anyhow::Ok(())
+        })
+        .await?;
+    domain.shutdown().await;
+    result
+}
+
+#[tokio::test]
+async fn interrupted_wal_append_recovers_the_prefix_at_each_publication_cut() -> Result<()> {
+    let domain = crate::asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let result = domain
+        .run(async {
+            for (front, back) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                let dir = tempfile::tempdir()?;
+                let s = store(dir.path());
+                seed(&s)?;
+                assert!(s.append(append(1, 0)).await.ok);
+                assert!(s.append(append(2, 0)).await.ok);
+                let mut file = DirectFileSystem.open_read_write(&s.dir(LEADER).join("1.wal"))?;
+                let slot = SIZE - 2 * PAGE;
+                file.write_all_at(PAGE, &[front])?;
+                file.write_all_at(slot + RECORD as u64, &[back])?;
+                let published = front != 0 || back != 0;
+                if !published {
+                    // Before the first barrier both sides can be arbitrarily torn.
+                    file.write_all_at(PAGE + 1, &[0; 26])?;
+                    file.write_all_at(slot + 24, &u64::MAX.to_le_bytes())?;
+                }
+                file.sync_all()?;
+                let cold = store(dir.path());
+                let tail = cold.tail(&req()).await?;
+                assert!(tail.range.complete);
+                let end = if published { 2 } else { 1 };
+                assert_eq!(tail.range.end, end);
+                assert_eq!(tail.entries.len() as u64, end);
+                assert!(cold.append(append(end + 1, 0)).await.ok);
+                let recovered = store(dir.path()).tail(&req()).await?;
+                assert!(recovered.range.complete);
+                assert_eq!(recovered.range.end, end + 1);
+            }
+            anyhow::Ok(())
+        })
+        .await?;
+    domain.shutdown().await;
+    result
+}
