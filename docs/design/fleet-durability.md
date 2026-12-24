@@ -134,6 +134,7 @@ No node can claim a cell until its previous owner's log is sealed.
 | --- | --- | --- |
 | Owner stops, and one follower survives | No acknowledged write is lost | No loss |
 | Followers stop, and the owner survives | No loss. Writes wait for the bucket | No effect |
+| Every node stops, and their disks survive | No loss. Recovery starts when the nodes are back, even if the crash interrupted every follower in an append | No loss |
 | Owner stops, and every follower log is lost before the upload | Acknowledged writes may be missing. Recovery blocks | No loss |
 | Object store unreachable past the node lease (`CELLAR_TTL_MS`) | Nodes fence themselves. No acknowledged write is lost | Same |
 | Object-store data lost | Restore from a [backup](../18-recovery-backup.md) | Same |

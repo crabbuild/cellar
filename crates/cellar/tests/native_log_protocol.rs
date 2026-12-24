@@ -120,6 +120,11 @@ async fn follower_gc_discovers_current_sessions_and_requires_closed_authority() 
                 store.persist("flat", seed).is_err(),
                 "native access wrote a former flat session"
             );
+            let interrupted_append = |node: &str| {
+                directory.path().join(format!(
+                    "peerlog/{node}/00000000000000000000000000000001/process-generation/batch.tmp"
+                ))
+            };
             for (node, state) in [("closed", "sealed"), ("active", "open")] {
                 let mut record = lease(node, 0);
                 record["log"] = serde_json::json!({
@@ -133,8 +138,13 @@ async fn follower_gc_discovers_current_sessions_and_requires_closed_authority() 
                     &format!("{node}/00000000000000000000000000000001/process-generation"),
                     seed,
                 )?;
+                std::fs::write(interrupted_append(node), b"no acknowledged entry")?;
             }
             store.gc_fragments().await;
+            ensure!(
+                !interrupted_append("closed").exists() && interrupted_append("active").exists(),
+                "GC kept the interrupted append of a closed fragment or took an active one's"
+            );
             ensure!(
                 std::fs::read(&flat_path)? == flat_bytes,
                 "GC rewrote unsupported development state"
