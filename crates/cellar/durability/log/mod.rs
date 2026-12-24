@@ -42,6 +42,7 @@ use tracing::warn;
 use futures_util::FutureExt;
 use futures_util::StreamExt;
 
+use self::lane_batch::LaneBatch;
 use crate::bucket::Bucket;
 use crate::log_options::LogOptions;
 use crate::ltx_repl::ShipEntry;
@@ -62,6 +63,7 @@ mod follower_crash_tests;
 mod follower_file;
 mod follower_index;
 mod follower_state;
+mod lane_batch;
 mod profile;
 mod work;
 pub(crate) use profile::Profile;
@@ -1063,14 +1065,34 @@ fn decode_entry(buf: &mut &[u8]) -> anyhow::Result<Entry> {
 }
 
 pub fn encode_append(req: &AppendReq) -> Vec<u8> {
-    let mut out = Vec::with_capacity(work::frame_size(req).unwrap_or_default());
+    encode_lane_append(req, &[])
+}
+
+// Concatenate entries directly into the existing CLA1 body. Keep the first
+// round's conservative truncate watermark: later rounds may already have
+// bucket coverage for entries inside this very append.
+fn encode_lane_append(req: &AppendReq, following: &[LaneJob]) -> Vec<u8> {
+    let extra = following
+        .iter()
+        .map(|job| committed_entry_bytes(&job.req.entries).unwrap_or_default())
+        .sum::<usize>();
+    let mut out = Vec::with_capacity(work::frame_size(req).unwrap_or_default() + extra);
     out.extend_from_slice(APPEND_MAGIC);
     out.extend_from_slice(&(req.leader.len() as u16).to_le_bytes());
     out.extend_from_slice(req.leader.as_bytes());
     out.extend_from_slice(&req.epoch.to_le_bytes());
     out.extend_from_slice(&req.truncate_to.to_le_bytes());
-    out.extend_from_slice(&(req.entries.len() as u32).to_le_bytes());
-    for entry in &req.entries {
+    let count = req.entries.len()
+        + following
+            .iter()
+            .map(|job| job.req.entries.len())
+            .sum::<usize>();
+    out.extend_from_slice(&(count as u32).to_le_bytes());
+    for entry in req
+        .entries
+        .iter()
+        .chain(following.iter().flat_map(|job| &job.req.entries))
+    {
         encode_entry(entry, &mut out);
     }
     out
@@ -2474,13 +2496,18 @@ impl FollowerStore {
             // recovered a batch whose previous state commit was never acked.
             // Returning its end without this barrier would reopen the same
             // missing-batch hole. Cache advancement occurs only after persist.
-            let persisted = self.persist_timed(&leader, new_state, batch_path.as_deref());
-            if persisted.is_ok() && (!accepted.is_empty() || new_state.base > state.base) {
-                // Reclaim only after the independent base/end is durable.
-                // Best-effort deletion may retain already-covered files.
-                let _ = self.remove_entries_below(&leader, new_state.base);
-            }
-            persisted
+            // Keep the fragment guard and the admission permits on this
+            // task until the full barrier finishes. Other leaders and lease
+            // renewals can progress while this worker waits for the disk.
+            crate::asyncrt::blocking_region(|| {
+                let persisted = self.persist_timed(&leader, new_state, batch_path.as_deref());
+                if persisted.is_ok() && (!accepted.is_empty() || new_state.base > state.base) {
+                    // Reclaim only after the independent base/end is durable.
+                    // Best-effort deletion may retain already-covered files.
+                    let _ = self.remove_entries_below(&leader, new_state.base);
+                }
+                persisted
+            })
         };
         let state_ok = state_persist.is_ok();
         let state_timing = state_persist.unwrap_or_default();
@@ -3194,7 +3221,7 @@ impl FleetShipper {
     }
 
     async fn post_append(&self, member: &Member, req: &AppendReq) -> AppendSend {
-        post_append_to(&self.transport, &self.policy, member, req).await
+        post_append_to(&self.transport, &self.policy, member, req, &[]).await
     }
 
     fn is_active(&self) -> bool {
@@ -3249,10 +3276,11 @@ async fn post_append_to(
     policy: &cellar_logic::log_evict::EvictionPolicy,
     member: &Member,
     req: &AppendReq,
+    following: &[LaneJob],
 ) -> AppendSend {
     let deadline = std::time::Duration::from_millis(policy.backstop_ms.saturating_add(100));
     let encode_started = mono_us();
-    let body = encode_append(req);
+    let body = encode_lane_append(req, following);
     let encode_us = mono_us().saturating_sub(encode_started);
     let body_len = body.len();
     let bytes = match transport
@@ -3336,11 +3364,12 @@ fn resolve_append(
     policy: &cellar_logic::log_evict::EvictionPolicy,
     health: &Arc<Mutex<cellar_logic::log_evict::FollowerHealth>>,
     tuning: &LaneTuning,
-    job: LaneJob,
+    batch: impl Into<LaneBatch>,
     started: u64,
     write_ms: u64,
     resp: AppendSend,
 ) {
+    let batch = batch.into();
     let done = mono_ms();
     health
         .lock()
@@ -3349,16 +3378,17 @@ fn resolve_append(
     info!(
         event = "log_append_rtt",
         member = member.node,
-        entries = job.req.entries.len(),
-        lane_wait_ms = started.saturating_sub(job.enqueued),
+        entries = batch.entry_count(),
+        rounds = batch.following.len() + 1,
+        lane_wait_ms = started.saturating_sub(batch.first.enqueued),
         rtt_ms = done.saturating_sub(started),
         write_ms,
         "append round trip completed"
     );
-    let last = job.req.entries.last().map_or(0, |entry| entry.seq);
+    let last = batch.last_seq();
     let outcome = match resp {
-        AppendSend::Answered(resp) if append_confirms(job.req.epoch, last, &resp) => {
-            Some((member.node.clone(), resp.end))
+        AppendSend::Answered(resp) if append_confirms(batch.first.req.epoch, last, &resp) => {
+            Some(resp.end)
         }
         AppendSend::Incapable(error) => {
             // Fast rejections read as healthy latency samples, so
@@ -3378,26 +3408,31 @@ fn resolve_append(
         }
         AppendSend::Answered(_) | AppendSend::Failed(_) => None,
     };
-    // The window accounting settles BEFORE the round future can
-    // resolve: by the time the ship loop sees a completed round, every
-    // one of its lane slots is already released.
-    if let Some((window, index)) = &tuning.stream {
-        window.answered(*index, job.bytes);
-        if let Some((_, end)) = &outcome {
-            if let Some(watermark) = window.confirmed(*index, *end) {
-                info!(
-                    event = "log_watermark_advance",
-                    watermark,
-                    member = member.node,
-                    "fleet watermark advanced"
-                );
+    // One health sample per POST. A short or wrong-epoch answer cannot
+    // confirm the combined append. Each original round still needs its
+    // other member replies, activation fence and ordered ledger credit.
+    for job in batch.jobs() {
+        // The window accounting settles BEFORE the round future can
+        // resolve: by the time the ship loop sees a completed round, every
+        // one of its lane slots is already released.
+        if let Some((window, index)) = &tuning.stream {
+            window.answered(*index, job.bytes);
+            if let Some(end) = &outcome {
+                if let Some(watermark) = window.confirmed(*index, *end) {
+                    info!(
+                        event = "log_watermark_advance",
+                        watermark,
+                        member = member.node,
+                        "fleet watermark advanced"
+                    );
+                }
             }
         }
+        let _ = job.resp.send(outcome.map(|end| (member.node.clone(), end)));
     }
-    let _ = job.resp.send(outcome);
 }
 
-/// One job through the one-shot HTTP path, hedged: the serial lane's whole
+/// One batch through the one-shot HTTP path, hedged: the serial lane's whole
 /// step, used when the host selects individual HTTP requests.
 async fn http_append_job(
     member: &Member,
@@ -3405,11 +3440,13 @@ async fn http_append_job(
     policy: &cellar_logic::log_evict::EvictionPolicy,
     health: &Arc<Mutex<cellar_logic::log_evict::FollowerHealth>>,
     tuning: &LaneTuning,
-    job: LaneJob,
+    batch: LaneBatch,
 ) {
     let started = mono_ms();
     health.lock().unwrap().append_started(&member.node, started);
-    let last = job.req.entries.last().map_or(0, |entry| entry.seq);
+    let last = batch.last_seq();
+    let req = &batch.first.req;
+    let send = || post_append_to(transport, policy, member, req, &batch.following);
     // The hedge: appends are idempotent per sequence — a duplicate of a
     // persisted range refuses with an end that covers it, which
     // `append_confirms` reads as the ack — so a round trip stuck in a
@@ -3433,9 +3470,9 @@ async fn http_append_job(
     // at most `hedge_ms` longer than the un-hedged path did.
     let hedge_ms = resolve_hedge_ms(tuning, policy, health);
     let resp = if hedge_ms == 0 {
-        post_append_to(transport, policy, member, &job.req).await
+        send().await
     } else {
-        let mut original = std::pin::pin!(post_append_to(transport, policy, member, &job.req));
+        let mut original = std::pin::pin!(send());
         let inside_deadline = crate::asyncrt::select_biased! {
             "the original response wins a tie with the hedge deadline so no duplicate is sent";
             resp = &mut original => Some(resp),
@@ -3449,24 +3486,23 @@ async fn http_append_job(
                 info!(
                     event = "log_append_hedge",
                     member = member.node,
-                    entries = job.req.entries.len(),
+                    entries = batch.entry_count(),
                     hedge_ms,
                     "append hedged after the deadline"
                 );
-                let mut hedged =
-                    std::pin::pin!(post_append_to(transport, policy, member, &job.req));
+                let mut hedged = std::pin::pin!(send());
                 let (winner, winner_is_original) = crate::asyncrt::select_biased! {
                     "the original attempt wins simultaneous replies so it retains the verdict";
                     resp = &mut original => (resp, true),
                     resp = &mut hedged => (resp, false),
                 };
-                if send_confirms(job.req.epoch, last, &winner) {
+                if send_confirms(req.epoch, last, &winner) {
                     winner
                 } else if winner_is_original {
                     // Give the duplicate the rest of its deadline, and
                     // take it only to upgrade a non-confirmation.
                     let late = hedged.await;
-                    if send_confirms(job.req.epoch, last, &late) {
+                    if send_confirms(req.epoch, last, &late) {
                         late
                     } else {
                         winner
@@ -3479,7 +3515,7 @@ async fn http_append_job(
             }
         }
     };
-    resolve_append(member, policy, health, tuning, job, started, 0, resp);
+    resolve_append(member, policy, health, tuning, batch, started, 0, resp);
 }
 
 /// One member's ordered append lane. A single worker serves the member's
@@ -3505,14 +3541,15 @@ pub async fn member_lane(
         .await;
         return;
     }
+    let mut carry = None;
     loop {
         let job = crate::asyncrt::select_biased! {
             "a stop signal that ties queued work prevents the lane from taking another job";
             _ = stop.stopped() => break,
-            job = jobs.recv() => job,
+            job = LaneBatch::receive(&mut jobs, &mut carry) => job,
         };
-        let Some(job) = job else { break };
-        let work = http_append_job(&member, &transport, &policy, &health, &tuning, job);
+        let Some(batch) = job else { break };
+        let work = http_append_job(&member, &transport, &policy, &health, &tuning, batch);
         tokio::pin!(work);
         crate::asyncrt::select_biased! {
             "a stop signal that ties one-shot completion ends the lane before more work";
@@ -4029,7 +4066,7 @@ async fn stream_lane(
                         .map(|job| job.req.clone())
                         .expect("checked job.is_some");
                     hedge_rx = Some(Box::pin(async move {
-                        post_append_to(&transport, &policy_owned, &member_owned, &req).await
+                        post_append_to(&transport, &policy_owned, &member_owned, &req, &[]).await
                     }));
                 }
             }
