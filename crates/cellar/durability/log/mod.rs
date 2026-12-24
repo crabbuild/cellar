@@ -1333,6 +1333,10 @@ pub struct FollowerState {
 //   batch: "CLB1" fragment_epoch base end sealed_to count entry* sha256
 const COMMITTED_BATCH_MAGIC: &[u8; 4] = b"CLB1";
 const COMMITTED_BATCH_DIGEST_LEN: usize = 32;
+/// A batch gets its own name once its content is ordered before that name. So an
+/// append that a crash interrupts leaves this file, which the next one replaces,
+/// and an unreadable batch always means damage.
+const STAGED_BATCH: &str = "batch.tmp";
 
 // One commit can merge frames, but its total encoded entry bytes stay within
 // one frame's budget. The stream carries any additional frame into the next
@@ -2068,11 +2072,11 @@ impl FollowerStore {
         self.persist_timed(leader, state, None).map(|_| ())
     }
 
-    /// Publish `state`, and with it a `batch` that this commit has written but
-    /// not synced. One directory sync makes both durable: it covers the batch's
-    /// name and the state's rename, and both contents are ordered before that
-    /// rename. A crash in between leaves the previous state, or the new one with
-    /// its batch, because filesystems keep the changes of a directory in order.
+    /// Publish `state`, and with it the `batch` that this commit has written to
+    /// `STAGED_BATCH`. One directory sync makes both durable: it covers both
+    /// renames, and both contents are ordered before them. The batch goes first.
+    /// So a crash in between leaves the previous state, or the new one with its
+    /// batch, because filesystems keep the changes of a directory in order.
     /// Should one not, recovery refuses a state whose batch is missing.
     fn persist_timed(
         &self,
@@ -2089,11 +2093,16 @@ impl FollowerStore {
         self.filesystem
             .write(&tmp, &follower_state::encode(leader, &self.node, state)?)?;
         let write_us = mono_us().saturating_sub(write_started);
+        let batch = batch.map(|batch| (dir.join(STAGED_BATCH), batch));
+        let staged = batch.iter().map(|(staged, _)| staged.as_path());
+        let staged = staged.chain([tmp.as_path()]).collect::<Vec<_>>();
         let fsync_started = mono_us();
-        let staged = batch.into_iter().chain([tmp.as_path()]).collect::<Vec<_>>();
         self.filesystem.sync_staged(&staged)?;
         let fsync_us = mono_us().saturating_sub(fsync_started);
         let rename_started = mono_us();
+        if let Some((staged, batch)) = &batch {
+            self.filesystem.rename(staged, batch)?;
+        }
         self.filesystem.rename(&tmp, &path)?;
         let rename_us = mono_us().saturating_sub(rename_started);
         let dir_started = mono_us();
@@ -2334,8 +2343,7 @@ impl FollowerStore {
         // the acknowledged end before answering: if a committed batch later
         // disappears, scanning only the remaining batches could certify a
         // shorter (or empty) fragment as complete. Both files become durable
-        // together, once per burst and not per frame. A torn batch has no valid
-        // digest and is ignored.
+        // together, once per burst and not per frame.
         let persist_started = mono_ms();
         let mut entry_write_us = 0_u64;
         // Each frame's answer needs its own last sequence after the frames
@@ -2439,7 +2447,10 @@ impl FollowerStore {
             }
             let encoded = encode_committed_batch(new_state, &accepted);
             let write_started = mono_us();
-            commit_ok = self.filesystem.write(&path, &encoded).is_ok();
+            commit_ok = self
+                .filesystem
+                .write(&dir.join(STAGED_BATCH), &encoded)
+                .is_ok();
             entry_write_us = mono_us().saturating_sub(write_started);
             batch_path = Some(path);
         }
@@ -2490,6 +2501,13 @@ impl FollowerStore {
                 );
             } else if !state_ok {
                 profile.receiver.decline();
+                // The commit may have failed before its batch got a name.
+                if let Some(path) = batch_path {
+                    let found = self.filesystem.metadata(&path);
+                    if found.is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) {
+                        profile.spool.lock().unwrap().removed(&path);
+                    }
+                }
             }
         }
         if !state_ok {
@@ -2679,10 +2697,10 @@ impl FollowerStore {
         if !covered {
             self.mark_missing_range(&req.leader, state);
         }
-        // A checksum-invalid batch above `base` is ambiguous after a restart:
-        // it can be an unacknowledged interrupted write, or a committed batch
-        // damaged after its acknowledgement. Treating it as complete can lose
-        // data, so the recovered gap stays until retransmission covers its end.
+        // A checksum-invalid batch above `base` was whole when it got its name,
+        // and may have been acknowledged before it was damaged. Treating it as
+        // complete can lose data, so the recovered gap stays until
+        // retransmission covers its end.
         // Replay can use different batch boundaries and leave the torn file
         // behind. Sequence coverage, not the health of every overlapping file,
         // proves that its retained rows have replacements. An unparseable name
