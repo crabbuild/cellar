@@ -1,0 +1,9 @@
+{
+  "name": "perf-cells",
+  "main": "index.js",
+  "compatibility_date": "2026-01-01",
+  "durable_objects": {
+    "bindings": [{ "name": "ENTITIES", "class_name": "Entity" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Entity"] }]
+}

@@ -46,6 +46,21 @@ body chunks, RPC replies, WebSocket messages and outbound calls.
 | Survives | Loss of the owner and all but one follower | Loss of every node |
 | Available | Two or more live nodes | Always |
 
+For small appends under a durable root, each session can use two 1 MiB
+[journals](../../crates/cellar/durability/log/follower_journal.rs)
+on the same disk. After syncing the first copy, the follower publishes the end
+and chain in an extra 1 MiB region of the second file and syncs it before
+confirmation.
+
+Recovery can use either valid copy. Before publication, a torn append leaves
+the previous prefix recoverable. Any publication without a valid copy blocks
+recovery. The follower checkpoints the retained rows and end before recycling
+either file.
+
+Keep the entire session directory
+together during recovery. A missing required file blocks certification.
+The protected profile continues to account for individual immutable batches.
+
 ## Use it
 
 Fleet proofs are the default. Run the same executable on every node:

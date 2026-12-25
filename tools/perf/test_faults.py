@@ -7,12 +7,13 @@ import http.server
 import io
 import json
 import pathlib
+import struct
 import tempfile
 import threading
 import unittest
 from unittest import mock
 
-from fleet_witness import check_cut, check_decisions, operations_from_journal, replica, read_batch
+from fleet_witness import check_cut, check_decisions, operations_from_journal, replica, read_batch, read_journal
 from faults import Ledger, LostResponse, audit_run, validate_isolation, validate_reply, validate_snapshot
 
 
@@ -281,6 +282,35 @@ class WitnessTests(unittest.TestCase):
             ledger.close()
             with self.assertRaisesRegex(RuntimeError, "original receipt"):
                 operations_from_journal(ledger.path.with_suffix(".jsonl"))
+
+    def test_held_upload_cut_requires_both_journals_and_an_independent_end(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            state = dict(fragment_epoch=7, base=0, end=1, sealed_to=0)
+            digest = hashlib.sha256(b"cellar-follower-state\0" + struct.pack("<I", 1))
+            digest.update(struct.pack("<I", 1) + b"L" + struct.pack("<I", 1) + b"N")
+            digest.update(struct.pack("<4Q", 7, 0, 1, 0) + b"ordered-mirrored-journal-1")
+            anchor = json.dumps(dict(format=1, leader="L", node="N", state=state, journal=True,
+                                     checksum=digest.hexdigest()), separators=(",", ":")).encode()
+            (root / "state.json").write_bytes(anchor)
+            batch = struct.pack("<4sQQQQI", b"CLB1", 7, 0, 2, 0, 1)
+            batch += struct.pack("<4sQHcQQI", b"CLE1", 2, 1, b"c", 1, 2, 1) + b"x"
+            batch += hashlib.sha256(batch).digest()
+            chain = hashlib.sha256(hashlib.sha256(anchor).digest() + bytes(8) + batch).digest()
+            frame = struct.pack("<4sI", b"CLJ1", len(batch)) + batch + chain + bytes([0xa5])
+            image = frame.ljust(1 << 20, bytes([0xf5]))
+            stamp = struct.pack("<QQ", 2, 7) + chain
+            proof = (stamp + hashlib.sha256(stamp).digest()).ljust(1 << 20, bytes([0xf5]))
+            (root / "redo-a.log").write_bytes(image)
+            second = root / "redo-b.log"
+            second.write_bytes(image + proof)
+            self.assertEqual(read_journal(root, "L", "N", 7, 1)[0]["seq"], 2)
+            second.write_bytes(image + bytes([0xf5]) * len(proof))
+            with self.assertRaisesRegex(RuntimeError, "publication"):
+                read_journal(root, "L", "N", 7, 1)
+            second.write_bytes(bytes(len(image)) + proof)
+            with self.assertRaisesRegex(RuntimeError, "copies"):
+                read_journal(root, "L", "N", 7, 1)
 
     def test_damaged_batch_is_not_a_witness(self):
         with self.assertRaisesRegex(RuntimeError, "checksum"):

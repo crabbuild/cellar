@@ -42,6 +42,7 @@ use tracing::warn;
 use futures_util::FutureExt;
 use futures_util::StreamExt;
 
+use self::lane_batch::LaneBatch;
 use crate::bucket::Bucket;
 use crate::log_options::LogOptions;
 use crate::ltx_repl::ShipEntry;
@@ -61,7 +62,9 @@ mod follower_batch_tests;
 mod follower_crash_tests;
 mod follower_file;
 mod follower_index;
+mod follower_journal;
 mod follower_state;
+mod lane_batch;
 mod profile;
 mod work;
 pub(crate) use profile::Profile;
@@ -1063,14 +1066,34 @@ fn decode_entry(buf: &mut &[u8]) -> anyhow::Result<Entry> {
 }
 
 pub fn encode_append(req: &AppendReq) -> Vec<u8> {
-    let mut out = Vec::with_capacity(work::frame_size(req).unwrap_or_default());
+    encode_lane_append(req, &[])
+}
+
+// Concatenate entries directly into the existing CLA1 body. Keep the first
+// round's conservative truncate watermark: later rounds may already have
+// bucket coverage for entries inside this very append.
+fn encode_lane_append(req: &AppendReq, following: &[LaneJob]) -> Vec<u8> {
+    let extra = following
+        .iter()
+        .map(|job| committed_entry_bytes(&job.req.entries).unwrap_or_default())
+        .sum::<usize>();
+    let mut out = Vec::with_capacity(work::frame_size(req).unwrap_or_default() + extra);
     out.extend_from_slice(APPEND_MAGIC);
     out.extend_from_slice(&(req.leader.len() as u16).to_le_bytes());
     out.extend_from_slice(req.leader.as_bytes());
     out.extend_from_slice(&req.epoch.to_le_bytes());
     out.extend_from_slice(&req.truncate_to.to_le_bytes());
-    out.extend_from_slice(&(req.entries.len() as u32).to_le_bytes());
-    for entry in &req.entries {
+    let count = req.entries.len()
+        + following
+            .iter()
+            .map(|job| job.req.entries.len())
+            .sum::<usize>();
+    out.extend_from_slice(&(count as u32).to_le_bytes());
+    for entry in req
+        .entries
+        .iter()
+        .chain(following.iter().flat_map(|job| &job.req.entries))
+    {
         encode_entry(entry, &mut out);
     }
     out
@@ -1566,6 +1589,7 @@ pub struct FollowerStore {
     /// batch or a gap between valid batches. Keep that evidence beside the
     /// recovered state, so an empty recovered range cannot certify completeness.
     logs: Mutex<HashMap<String, LoadedFollowerState>>,
+    journals: Mutex<HashMap<String, follower_journal::Cursor>>,
     /// Per-leader mutual exclusion over the whole read-modify-write of a
     /// fragment. Without it, an append that loaded state before a seal
     /// persists writes the stale `sealed_to` back afterwards — the seal
@@ -1581,6 +1605,20 @@ pub struct FollowerStore {
     synced_namespaces: Mutex<std::collections::BTreeSet<String>>,
     #[cfg(cellar_internal_tests)]
     directory_sync_for_test: Arc<DirectorySyncForTest>,
+}
+
+fn append_replies(lasts: Vec<Option<u64>>, new_state: FollowerState) -> Vec<AppendResp> {
+    lasts
+        .into_iter()
+        .map(|last| {
+            let last = last.unwrap_or(new_state.end);
+            AppendResp {
+                ok: new_state.end >= last,
+                end: new_state.end,
+                epoch: Some(new_state.fragment_epoch),
+            }
+        })
+        .collect()
 }
 
 impl FollowerStore {
@@ -1600,6 +1638,7 @@ impl FollowerStore {
             bucket,
             node: node.to_string(),
             logs: Mutex::new(HashMap::new()),
+            journals: Mutex::new(HashMap::new()),
             guards: Mutex::new(HashMap::new()),
             tail_transfers: Arc::new(tokio::sync::Semaphore::new(2)),
             synced_namespaces: Mutex::new(std::collections::BTreeSet::new()),
@@ -1952,6 +1991,17 @@ impl FollowerStore {
             &self.node,
         )
         .with_context(|| format!("invalid follower state for {leader}"))?;
+        let seed = match seed {
+            Some((checkpoint, true)) => {
+                let recovered = self.fold_journal(leader, checkpoint, None, filesystem)?;
+                Some(recovered)
+            }
+            inactive => {
+                let checkpoint = inactive.map(|(state, _)| state);
+                Self::check_inactive_journal(filesystem, &self.dir(leader), checkpoint)?;
+                checkpoint
+            }
+        };
         // Use one directory observation for both recovery and its evidence.
         // A second scan could lose the invalid or later file that explains why
         // recovery stopped, then certify the shortened state as complete.
@@ -2069,7 +2119,10 @@ impl FollowerStore {
 
     #[doc(hidden)]
     pub fn persist(&self, leader: &str, state: FollowerState) -> anyhow::Result<()> {
-        self.persist_timed(leader, state, None).map(|_| ())
+        self.checkpoint_journal(leader)?;
+        self.persist_timed(leader, state, None, false)?;
+        self.cache_state(leader, state);
+        Ok(())
     }
 
     /// Publish `state`, and with it the `batch` that this commit has written to
@@ -2083,6 +2136,7 @@ impl FollowerStore {
         leader: &str,
         state: FollowerState,
         batch: Option<&Path>,
+        journal: bool,
     ) -> anyhow::Result<FollowerPersistTiming> {
         validate_log_leader(leader)?;
         let dir = self.dir(leader);
@@ -2090,8 +2144,10 @@ impl FollowerStore {
         let path = dir.join("state.json");
         let tmp = dir.join("state.json.tmp");
         let write_started = mono_us();
-        self.filesystem
-            .write(&tmp, &follower_state::encode(leader, &self.node, state)?)?;
+        self.filesystem.write(
+            &tmp,
+            &follower_state::encode_checkpoint(leader, &self.node, state, journal)?,
+        )?;
         let write_us = mono_us().saturating_sub(write_started);
         let batch = batch.map(|batch| (dir.join(STAGED_BATCH), batch));
         let staged = batch.iter().map(|(staged, _)| staged.as_path());
@@ -2108,7 +2164,6 @@ impl FollowerStore {
         let dir_started = mono_us();
         self.sync_leader_directory(leader, &dir)?;
         let directory_us = mono_us().saturating_sub(dir_started);
-        self.cache_state(leader, state);
         Ok(FollowerPersistTiming {
             write_us,
             fsync_us,
@@ -2149,7 +2204,10 @@ impl FollowerStore {
         // A damaged old batch has no readable epoch. If cleanup fails, its
         // range can poison the new fragment's completeness evidence. Refuse
         // adoption until cleanup succeeds; persist also syncs these deletions.
-        if let Err(error) = self.remove_entries_below(leader, u64::MAX) {
+        if let Err(error) = self
+            .checkpoint_journal(leader)
+            .and_then(|_| self.remove_entries_below(leader, u64::MAX))
+        {
             warn!(leader, epoch, %error, "fragment adoption could not remove the old files");
             return false;
         }
@@ -2429,6 +2487,34 @@ impl FollowerStore {
             new_state.base = truncated.base;
         }
 
+        // Materialize any outstanding journal before returning to immutable
+        // batches. Both paths run under the same fragment guard and permits.
+        let journal = crate::asyncrt::blocking_region(|| {
+            self.journal_commit(&leader, state, new_state, &accepted)
+        });
+        match journal {
+            Err(error) => {
+                warn!(leader, %error, "follower journal commit failed");
+                return refusals(frame_count, state);
+            }
+            Ok(Some(elapsed)) => {
+                info!(
+                    event = "log_append_serve",
+                    leader,
+                    frames = frame_count,
+                    entries = total_entries,
+                    guard_ms = _emit.guard_us / 1000,
+                    entry_write_us = elapsed.write_us,
+                    state_write_us = 0,
+                    state_fsync_us = elapsed.fsync_us,
+                    state_rename_us = 0,
+                    state_directory_us = elapsed.directory_us,
+                    "follower persisted journal append"
+                );
+                return append_replies(lasts, new_state);
+            }
+            Ok(None) => {}
+        }
         let mut commit_ok = true;
         let mut batch_path = None;
         if !accepted.is_empty() {
@@ -2474,13 +2560,19 @@ impl FollowerStore {
             // recovered a batch whose previous state commit was never acked.
             // Returning its end without this barrier would reopen the same
             // missing-batch hole. Cache advancement occurs only after persist.
-            let persisted = self.persist_timed(&leader, new_state, batch_path.as_deref());
-            if persisted.is_ok() && (!accepted.is_empty() || new_state.base > state.base) {
-                // Reclaim only after the independent base/end is durable.
-                // Best-effort deletion may retain already-covered files.
-                let _ = self.remove_entries_below(&leader, new_state.base);
-            }
-            persisted
+            // Keep the fragment guard and the admission permits on this
+            // task until the full barrier finishes. Other leaders and lease
+            // renewals can progress while this worker waits for the disk.
+            crate::asyncrt::blocking_region(|| {
+                let persisted =
+                    self.persist_timed(&leader, new_state, batch_path.as_deref(), false);
+                if persisted.is_ok() && (!accepted.is_empty() || new_state.base > state.base) {
+                    // Reclaim only after the independent base/end is durable.
+                    // Best-effort deletion may retain already-covered files.
+                    let _ = self.remove_entries_below(&leader, new_state.base);
+                }
+                persisted
+            })
         };
         let state_ok = state_persist.is_ok();
         let state_timing = state_persist.unwrap_or_default();
@@ -2526,17 +2618,8 @@ impl FollowerStore {
         if !state_ok {
             return refusals(frame_count, state);
         }
-        lasts
-            .into_iter()
-            .map(|last| {
-                let last = last.unwrap_or(new_state.end);
-                AppendResp {
-                    ok: new_state.end >= last,
-                    end: new_state.end,
-                    epoch: Some(new_state.fragment_epoch),
-                }
-            })
-            .collect()
+        self.cache_state(&leader, new_state);
+        append_replies(lasts, new_state)
     }
 
     /// Persist the seal mark BEFORE answering: once the response leaves,
@@ -2642,6 +2725,9 @@ impl FollowerStore {
                 );
                 continue;
             }
+            if self.checkpoint_journal(&leader).is_err() {
+                continue;
+            }
             let _ = self.remove_entries_below(&leader, u64::MAX);
             if self
                 .persist(
@@ -2701,6 +2787,7 @@ impl FollowerStore {
         // Only checksum-protected committed batches supply retained entries.
         // Unsupported development layouts cannot supply recovery evidence.
         let state = self.load_cancellable(&req.leader, Some(cancelled.clone()), filesystem)?;
+        self.checkpoint_journal(&req.leader)?;
         let base = state.base;
         let end = state.end;
         let mut batch_scan = self.scan_committed_batches_cancellable(
@@ -3194,7 +3281,7 @@ impl FleetShipper {
     }
 
     async fn post_append(&self, member: &Member, req: &AppendReq) -> AppendSend {
-        post_append_to(&self.transport, &self.policy, member, req).await
+        post_append_to(&self.transport, &self.policy, member, req, &[]).await
     }
 
     fn is_active(&self) -> bool {
@@ -3249,10 +3336,11 @@ async fn post_append_to(
     policy: &cellar_logic::log_evict::EvictionPolicy,
     member: &Member,
     req: &AppendReq,
+    following: &[LaneJob],
 ) -> AppendSend {
     let deadline = std::time::Duration::from_millis(policy.backstop_ms.saturating_add(100));
     let encode_started = mono_us();
-    let body = encode_append(req);
+    let body = encode_lane_append(req, following);
     let encode_us = mono_us().saturating_sub(encode_started);
     let body_len = body.len();
     let bytes = match transport
@@ -3336,11 +3424,12 @@ fn resolve_append(
     policy: &cellar_logic::log_evict::EvictionPolicy,
     health: &Arc<Mutex<cellar_logic::log_evict::FollowerHealth>>,
     tuning: &LaneTuning,
-    job: LaneJob,
+    batch: impl Into<LaneBatch>,
     started: u64,
     write_ms: u64,
     resp: AppendSend,
 ) {
+    let batch = batch.into();
     let done = mono_ms();
     health
         .lock()
@@ -3349,16 +3438,17 @@ fn resolve_append(
     info!(
         event = "log_append_rtt",
         member = member.node,
-        entries = job.req.entries.len(),
-        lane_wait_ms = started.saturating_sub(job.enqueued),
+        entries = batch.entry_count(),
+        rounds = batch.following.len() + 1,
+        lane_wait_ms = started.saturating_sub(batch.first.enqueued),
         rtt_ms = done.saturating_sub(started),
         write_ms,
         "append round trip completed"
     );
-    let last = job.req.entries.last().map_or(0, |entry| entry.seq);
+    let last = batch.last_seq();
     let outcome = match resp {
-        AppendSend::Answered(resp) if append_confirms(job.req.epoch, last, &resp) => {
-            Some((member.node.clone(), resp.end))
+        AppendSend::Answered(resp) if append_confirms(batch.first.req.epoch, last, &resp) => {
+            Some(resp.end)
         }
         AppendSend::Incapable(error) => {
             // Fast rejections read as healthy latency samples, so
@@ -3378,26 +3468,31 @@ fn resolve_append(
         }
         AppendSend::Answered(_) | AppendSend::Failed(_) => None,
     };
-    // The window accounting settles BEFORE the round future can
-    // resolve: by the time the ship loop sees a completed round, every
-    // one of its lane slots is already released.
-    if let Some((window, index)) = &tuning.stream {
-        window.answered(*index, job.bytes);
-        if let Some((_, end)) = &outcome {
-            if let Some(watermark) = window.confirmed(*index, *end) {
-                info!(
-                    event = "log_watermark_advance",
-                    watermark,
-                    member = member.node,
-                    "fleet watermark advanced"
-                );
+    // One health sample per POST. A short or wrong-epoch answer cannot
+    // confirm the combined append. Each original round still needs its
+    // other member replies, activation fence and ordered ledger credit.
+    for job in batch.jobs() {
+        // The window accounting settles BEFORE the round future can
+        // resolve: by the time the ship loop sees a completed round, every
+        // one of its lane slots is already released.
+        if let Some((window, index)) = &tuning.stream {
+            window.answered(*index, job.bytes);
+            if let Some(end) = &outcome {
+                if let Some(watermark) = window.confirmed(*index, *end) {
+                    info!(
+                        event = "log_watermark_advance",
+                        watermark,
+                        member = member.node,
+                        "fleet watermark advanced"
+                    );
+                }
             }
         }
+        let _ = job.resp.send(outcome.map(|end| (member.node.clone(), end)));
     }
-    let _ = job.resp.send(outcome);
 }
 
-/// One job through the one-shot HTTP path, hedged: the serial lane's whole
+/// One batch through the one-shot HTTP path, hedged: the serial lane's whole
 /// step, used when the host selects individual HTTP requests.
 async fn http_append_job(
     member: &Member,
@@ -3405,11 +3500,13 @@ async fn http_append_job(
     policy: &cellar_logic::log_evict::EvictionPolicy,
     health: &Arc<Mutex<cellar_logic::log_evict::FollowerHealth>>,
     tuning: &LaneTuning,
-    job: LaneJob,
+    batch: LaneBatch,
 ) {
     let started = mono_ms();
     health.lock().unwrap().append_started(&member.node, started);
-    let last = job.req.entries.last().map_or(0, |entry| entry.seq);
+    let last = batch.last_seq();
+    let req = &batch.first.req;
+    let send = || post_append_to(transport, policy, member, req, &batch.following);
     // The hedge: appends are idempotent per sequence — a duplicate of a
     // persisted range refuses with an end that covers it, which
     // `append_confirms` reads as the ack — so a round trip stuck in a
@@ -3433,9 +3530,9 @@ async fn http_append_job(
     // at most `hedge_ms` longer than the un-hedged path did.
     let hedge_ms = resolve_hedge_ms(tuning, policy, health);
     let resp = if hedge_ms == 0 {
-        post_append_to(transport, policy, member, &job.req).await
+        send().await
     } else {
-        let mut original = std::pin::pin!(post_append_to(transport, policy, member, &job.req));
+        let mut original = std::pin::pin!(send());
         let inside_deadline = crate::asyncrt::select_biased! {
             "the original response wins a tie with the hedge deadline so no duplicate is sent";
             resp = &mut original => Some(resp),
@@ -3449,24 +3546,23 @@ async fn http_append_job(
                 info!(
                     event = "log_append_hedge",
                     member = member.node,
-                    entries = job.req.entries.len(),
+                    entries = batch.entry_count(),
                     hedge_ms,
                     "append hedged after the deadline"
                 );
-                let mut hedged =
-                    std::pin::pin!(post_append_to(transport, policy, member, &job.req));
+                let mut hedged = std::pin::pin!(send());
                 let (winner, winner_is_original) = crate::asyncrt::select_biased! {
                     "the original attempt wins simultaneous replies so it retains the verdict";
                     resp = &mut original => (resp, true),
                     resp = &mut hedged => (resp, false),
                 };
-                if send_confirms(job.req.epoch, last, &winner) {
+                if send_confirms(req.epoch, last, &winner) {
                     winner
                 } else if winner_is_original {
                     // Give the duplicate the rest of its deadline, and
                     // take it only to upgrade a non-confirmation.
                     let late = hedged.await;
-                    if send_confirms(job.req.epoch, last, &late) {
+                    if send_confirms(req.epoch, last, &late) {
                         late
                     } else {
                         winner
@@ -3479,7 +3575,7 @@ async fn http_append_job(
             }
         }
     };
-    resolve_append(member, policy, health, tuning, job, started, 0, resp);
+    resolve_append(member, policy, health, tuning, batch, started, 0, resp);
 }
 
 /// One member's ordered append lane. A single worker serves the member's
@@ -3505,14 +3601,15 @@ pub async fn member_lane(
         .await;
         return;
     }
+    let mut carry = None;
     loop {
         let job = crate::asyncrt::select_biased! {
             "a stop signal that ties queued work prevents the lane from taking another job";
             _ = stop.stopped() => break,
-            job = jobs.recv() => job,
+            job = LaneBatch::receive(&mut jobs, &mut carry) => job,
         };
-        let Some(job) = job else { break };
-        let work = http_append_job(&member, &transport, &policy, &health, &tuning, job);
+        let Some(batch) = job else { break };
+        let work = http_append_job(&member, &transport, &policy, &health, &tuning, batch);
         tokio::pin!(work);
         crate::asyncrt::select_biased! {
             "a stop signal that ties one-shot completion ends the lane before more work";
@@ -4029,7 +4126,7 @@ async fn stream_lane(
                         .map(|job| job.req.clone())
                         .expect("checked job.is_some");
                     hedge_rx = Some(Box::pin(async move {
-                        post_append_to(&transport, &policy_owned, &member_owned, &req).await
+                        post_append_to(&transport, &policy_owned, &member_owned, &req, &[]).await
                     }));
                 }
             }
