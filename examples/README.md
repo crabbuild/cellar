@@ -97,6 +97,7 @@ command, which their README gives. Most accept every caller, to stay short, so r
 | [team-services](team-services/README.md) | Two applications in one executable, joined by a service binding | |
 | [multi-tenant](multi-tenant/README.md) | Checked identity, separate tenants and commands that are safe to retry | |
 | [embedded-node](embedded-node/README.md) | A node inside your own process | |
+| [native-unkernel](native-unkernel/README.md) | Run Linux commands in Wasmtime and store the results in cell SQLite | Pinned kernel image |
 
 ## Languages
 

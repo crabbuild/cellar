@@ -60,3 +60,8 @@ tokio = { workspace = true, features = ["full"] }
 
 [lints.clippy]
 disallowed_macros = "forbid"
+
+[[example]]
+name = "native-unkernel"
+path = "../../examples/native-unkernel/main.rs"
+required-features = ["unkernel-wasmtime"]

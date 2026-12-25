@@ -16,6 +16,9 @@ flowchart LR
     N --> W
 ```
 
+Try the [runnable Rust example](../../examples/native-unkernel/README.md) to
+execute Linux commands and retrieve their results from SQLite after a restart.
+
 ## Configure the host
 
 For an embedded Rust host, enable `cellar-container/unkernel-wasmtime` (Rust 1.98+).
