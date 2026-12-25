@@ -245,10 +245,14 @@ fn either_sync_failure_refuses_the_commit() {
                 name,
             })
         });
-        assert_eq!(
-            sync_pair(&mut files, BLOCK, &[1; PUBLICATION], || 0).is_ok(),
-            fail == "none"
-        );
+        let times = std::cell::RefCell::new([10, 14, 17, 23].into_iter());
+        let result = sync_pair(&mut files, BLOCK, &[1; PUBLICATION], || {
+            times.borrow_mut().next().unwrap()
+        });
+        assert_eq!(result.is_ok(), fail == "none");
+        if fail == "none" {
+            assert_eq!(result.unwrap(), (4, 6, 23));
+        }
         let order = ["first", "publish", "second"];
         let count = order
             .iter()

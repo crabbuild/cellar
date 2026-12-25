@@ -236,14 +236,19 @@ fn sync_pair(
     offset: usize,
     proof: &[u8; PUBLICATION],
     now: impl Fn() -> u64,
-) -> std::io::Result<(u64, u64)> {
+) -> std::io::Result<(u64, u64, u64)> {
     let first = now();
     a.sync_all()?;
     let synced = now();
     b.write_all_at_window((LIMIT + offset) as u64, proof)?;
     let second = now();
     b.sync_all()?;
-    Ok((synced.saturating_sub(first), now().saturating_sub(second)))
+    let done = now();
+    Ok((
+        synced.saturating_sub(first),
+        done.saturating_sub(second),
+        done,
+    ))
 }
 
 fn open_pair(fs: &dyn FileSystem, dir: &Path) -> anyhow::Result<[HostFile; 2]> {
@@ -407,8 +412,7 @@ impl FollowerStore {
         let written = mono_us();
         let offset = cursor.offset;
         cursor.advance(bytes.len(), chain, state.end);
-        let (a, b) = sync_pair(&mut files, offset, &cursor.publication(), mono_us)?;
-        let synced = mono_us();
+        let (a, b, synced) = sync_pair(&mut files, offset, &cursor.publication(), mono_us)?;
         self.latency.sync_a.record(a);
         self.latency.sync_b.record(b);
         self.latency.journal.record(synced.saturating_sub(started));

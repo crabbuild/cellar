@@ -3389,12 +3389,12 @@ impl LtxRepl {
         epoch: u64,
         ticket: u64,
     ) -> anyhow::Result<cellar_logic::ProofSource> {
+        let started_us = asyncrt::mono_us();
         let wait = ProofWait {
-            started_ms: asyncrt::mono_ms(),
+            started_ms: started_us / 1000,
             ticket,
             budget_ms: self.durability_timeout_ms,
         };
-        let started_us = asyncrt::mono_us();
         let registered = registered_durability(&self.registration);
         let latency = registered.as_ref().map(|t| t.manager.latency.clone());
         let protected = registered.filter(|t| t.manager.exposure.is_some());
@@ -5718,8 +5718,9 @@ async fn ship_loop(
             let depth = current
                 .as_ref()
                 .map_or(1, |shipper| shipper.pipeline().max(1));
-            let admitted = current.as_ref().is_none_or(|shipper| shipper.admit());
-            if inflight.len() >= depth || !admitted {
+            // A full pipeline already waits for ordered credit. Count only
+            // backpressure that actually prevents a new capture.
+            if inflight.len() >= depth || current.as_ref().is_some_and(|shipper| !shipper.admit()) {
                 let _ = lap_us(&mut lap);
                 let round = asyncrt::select_biased! {
                     "a stop signal that ties a completed ship round prevents another ledger update";
@@ -5806,7 +5807,6 @@ async fn ship_loop(
             continue;
         };
         let active = &targets.shipper;
-        let latency = targets.manager.latency.clone();
         let capture_epoch = active.epoch();
         if current_epoch != Some(capture_epoch) {
             // An ensemble swap orphans the old shipper's rounds: their
@@ -5836,6 +5836,7 @@ async fn ship_loop(
         if work.is_empty() {
             continue;
         }
+        let latency = &targets.manager.latency;
         let round_us = asyncrt::mono_us();
         // Capture fans out across cells: each chunk syncs and reads its
         // cells exactly as the serial walk did — per-cell contiguity and
@@ -6132,6 +6133,7 @@ async fn ship_loop(
             handle.submitted_txid.fetch_max(*position, Ordering::SeqCst);
             handle.submitted_seq.fetch_max(*tickets, Ordering::SeqCst);
         }
+        let latency = latency.clone();
         let submitted_us = asyncrt::mono_us();
         inflight.push_back(Box::pin(async move {
             ShipRound {

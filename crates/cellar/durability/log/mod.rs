@@ -3513,8 +3513,13 @@ async fn http_append_job(
     health: &Arc<Mutex<cellar_logic::log_evict::FollowerHealth>>,
     tuning: &LaneTuning,
     batch: LaneBatch,
+    http: Option<&(Arc<lane_batch::CaptureFlow>, usize)>,
 ) {
-    let started = mono_ms();
+    let start = mono_us();
+    if let Some((flow, index)) = http {
+        flow.dispatched(*index, &batch, start);
+    }
+    let started = start / 1000;
     health.lock().unwrap().append_started(&member.node, started);
     let last = batch.last_seq();
     let req = &batch.first.req;
@@ -3588,6 +3593,11 @@ async fn http_append_job(
         }
     };
     resolve_append(member, policy, health, tuning, batch, started, 0, resp);
+    if let Some((flow, _)) = http {
+        flow.metrics
+            .http_rtt
+            .record(mono_us().saturating_sub(start));
+    }
 }
 
 /// One member's ordered append lane. A single worker serves the member's
@@ -3654,21 +3664,20 @@ impl MemberLane {
                 job = LaneBatch::receive(&mut jobs, &mut carry) => job,
             };
             let Some(batch) = job else { break };
-            let start = mono_us();
-            if let Some((flow, index)) = &http {
-                flow.dispatched(*index, &batch, start);
-            }
-            let work = http_append_job(&member, &transport, &policy, &health, &tuning, batch);
+            let work = http_append_job(
+                &member,
+                &transport,
+                &policy,
+                &health,
+                &tuning,
+                batch,
+                http.as_ref(),
+            );
             tokio::pin!(work);
             crate::asyncrt::select_biased! {
                 "a stop signal that ties one-shot completion ends the lane before more work";
                 _ = stop.stopped() => break,
                 _ = &mut work => {},
-            }
-            if let Some((flow, _)) = &http {
-                flow.metrics
-                    .http_rtt
-                    .record(mono_us().saturating_sub(start));
             }
         }
     }
@@ -4375,6 +4384,8 @@ impl FleetShipper {
             .iter()
             .map(|entry| entry.bytes.len() as u64)
             .sum::<u64>();
+        // The round has one submission time, before fan-out to any lane.
+        let enqueued = mono_us();
         let receivers: Vec<tokio::sync::oneshot::Receiver<Option<(String, u64)>>> = self
             .lanes
             .iter()
@@ -4386,7 +4397,7 @@ impl FleetShipper {
                 let (resp, receive) = tokio::sync::oneshot::channel();
                 let _ = lane.send(LaneJob {
                     req: req.clone(),
-                    enqueued: mono_us(),
+                    enqueued,
                     bytes: req_bytes,
                     resp,
                 });

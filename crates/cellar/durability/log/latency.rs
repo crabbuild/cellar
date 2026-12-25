@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 // Zero, then inclusive bounds 1, 2, 4, ... 2^24 µs, then overflow.
 const BINS: usize = 27;
 
+// Keep independently updated histograms off each other's cache lines.
+#[repr(align(64))]
 #[derive(Default)]
 pub(crate) struct Histogram {
     bins: [AtomicU64; BINS],

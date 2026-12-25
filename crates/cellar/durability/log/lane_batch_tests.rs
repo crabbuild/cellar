@@ -211,7 +211,7 @@ async fn one_shot_lane_requires_the_whole_range_and_epoch_before_credit() -> any
 }
 
 #[test]
-fn busy_lane_defers_capture_until_the_slowest_peer_takes_the_pending_batch() {
+fn small_appends_can_coalesce_before_the_slowest_lane_throttles_capture() {
     let stats = Arc::new(super::super::latency::Sender::default());
     let flow = CaptureFlow::new(2, stats.clone(), true);
     assert!(flow.admit(0, 0));
@@ -222,10 +222,15 @@ fn busy_lane_defers_capture_until_the_slowest_peer_takes_the_pending_batch() {
     second.enqueued = 19;
     pending.following.push(second);
     flow.dispatched(0, &pending, 20);
-    assert!(!flow.admit(2, 2));
+    // A third capture is allowed while only the first two are in flight.
+    assert!(flow.admit(2, 2));
+    assert!(flow.admit(5, 2));
+    assert!(!flow.admit(3, 3));
     flow.dispatched(1, &pending, 20);
     assert!(flow.admit(2, 2));
-    assert!(!flow.admit(3, 3));
+    assert!(flow.admit(3, 3));
+    assert!(flow.admit(4, 3));
+    assert!(!flow.admit(5, 3));
     let snapshot = stats.snapshot();
     let http = &snapshot["http"];
     assert_eq!(http["capture_deferrals"], 2);
@@ -235,8 +240,8 @@ fn busy_lane_defers_capture_until_the_slowest_peer_takes_the_pending_batch() {
     assert_eq!(http["entries"], 4);
     // A replacement ensemble must not inherit either lane's prior position.
     let replacement = CaptureFlow::new(2, stats.clone(), true);
-    assert!(!replacement.admit(2, 2));
-    assert!(CaptureFlow::new(2, stats, false).admit(2, 2));
+    assert!(!replacement.admit(3, 3));
+    assert!(CaptureFlow::new(2, stats, false).admit(5, 3));
 }
 
 #[tokio::test]
@@ -249,7 +254,8 @@ async fn starting_a_batch_neither_confirms_jobs_nor_discards_the_carry() {
     let mut carry = None;
     let first = LaneBatch::receive(&mut rx, &mut carry).await.unwrap();
     flow.dispatched(0, &first, 1);
-    assert!(!flow.admit(3, 2));
+    assert!(flow.admit(3, 2));
+    assert!(!flow.admit(4, 3));
     assert!(matches!(
         proof.try_recv(),
         Err(oneshot::error::TryRecvError::Empty)
@@ -258,4 +264,31 @@ async fn starting_a_batch_neither_confirms_jobs_nor_discards_the_carry() {
     assert_eq!(next.last_seq(), 3);
     drop(first);
     assert!(proof.await.is_err());
+}
+
+#[tokio::test]
+async fn busy_lane_batches_three_singletons_without_granting_early_credit() {
+    let flow = CaptureFlow::new(1, Default::default(), true);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let first = LaneBatch::from(job(1).0);
+    flow.dispatched(0, &first, 0);
+    let mut replies = Vec::new();
+    for seq in 2..=4 {
+        assert!(flow.admit(seq - 1, seq - 1));
+        let (job, response) = job(seq);
+        tx.send(job).unwrap();
+        replies.push(response);
+    }
+    assert!(!flow.admit(4, 4));
+    let next = LaneBatch::receive(&mut rx, &mut None).await.unwrap();
+    assert_eq!(next.entry_count(), 3);
+    assert_eq!(next.last_seq(), 4);
+    flow.dispatched(0, &next, 10);
+    assert!(flow.admit(4, 4));
+    for mut response in replies {
+        assert!(matches!(
+            response.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+    }
 }

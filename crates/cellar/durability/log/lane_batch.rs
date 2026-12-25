@@ -98,8 +98,8 @@ impl LaneBatch {
     }
 }
 
-/// A busy HTTP lane can carry one pending capture behind the request on
-/// the wire. Keep later tickets dirty so the next capture sees them together.
+/// Allow a busy HTTP lane to combine small queued appends in its next POST.
+/// Leave subsequent tickets dirty once the lane has a batch to send.
 /// A fresh ensemble gets fresh positions. A stale read only changes grouping.
 pub(super) struct CaptureFlow {
     started: Vec<AtomicU64>,
@@ -134,11 +134,15 @@ impl CaptureFlow {
     }
 
     pub(super) fn admit(&self, submitted: u64, outstanding: u64) -> bool {
-        // Preserve overlap with the first append, even before it is polled.
-        // A full lane waits on the existing ordered completion, never a timer.
+        // One request can be on the wire while two further rounds queue
+        // for a single POST. If the backlog is just two singleton entries,
+        // also let the next small cut join. No timer on the idle path.
         if self.adaptive
-            && outstanding >= 2
-            && self.started.iter().any(|seq| seq.load(Relaxed) < submitted)
+            && outstanding >= 3
+            && self
+                .started
+                .iter()
+                .any(|seq| submitted.saturating_sub(seq.load(Relaxed)) >= 3)
         {
             self.metrics.deferred.fetch_add(1, Relaxed);
             return false;
