@@ -6,6 +6,15 @@ use cellar_logic::NodeLeaseRecord;
 use futures_util::StreamExt;
 use std::time::Duration;
 
+/// Detect short competing recoveries promptly, then keep the existing
+/// steady-state GET rate. Only the authoritative heartbeat decides expiry.
+pub(super) fn claim_polls() -> impl Iterator<Item = Duration> {
+    [25, 50, 100, 200]
+        .into_iter()
+        .chain(std::iter::repeat(250))
+        .map(Duration::from_millis)
+}
+
 #[derive(Debug)]
 pub(super) struct Witnesses {
     observed_ms: u64,
@@ -92,6 +101,15 @@ pub(super) async fn wait(error: &anyhow::Error, ownership: &BucketOwnership, bac
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn claim_observation_backs_off_to_four_reads_per_second() {
+        let delays: Vec<_> = super::claim_polls()
+            .take(7)
+            .map(|d| d.as_millis())
+            .collect();
+        assert_eq!(delays, [25, 50, 100, 200, 250, 250, 250]);
+    }
+
     use super::*;
     use crate::{asyncrt::ExecutionDomain, bucket::Bucket, ownership_store::NodeLeaseWire};
 
