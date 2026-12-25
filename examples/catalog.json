@@ -222,6 +222,13 @@
       "guide": "sandbox/README.md"
     },
     {
+      "name": "native-unkernel",
+      "binary": "native-unkernel",
+      "source": "native-unkernel/main.rs",
+      "status": "requires-unkernel",
+      "guide": "native-unkernel/README.md"
+    },
+    {
       "name": "embedded-node",
       "binary": "cellar-example-embedded",
       "source": "embedded-node/main.rs",

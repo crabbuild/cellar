@@ -13,7 +13,14 @@ description = "Container and sandbox provider adapters for Cellar applications"
 [lib]
 path = "lib.rs"
 
+[features]
+unkernel = ["tokio/process"]
+unkernel-wasmtime = ["dep:wasmtime", "dep:wasmparser", "dep:wasm-encoder"]
+
 [dependencies]
+wasmparser = { workspace = true, optional = true }
+wasm-encoder = { workspace = true, optional = true }
+wasmtime = { workspace = true, optional = true }
 rand.workspace = true
 chrono.workspace = true
 sha1.workspace = true
@@ -53,3 +60,13 @@ tokio = { workspace = true, features = ["full"] }
 
 [lints.clippy]
 disallowed_macros = "forbid"
+
+[[example]]
+name = "native-unkernel"
+path = "../../examples/native-unkernel/main.rs"
+required-features = ["unkernel-wasmtime"]
+
+[[example]]
+name = "unkernel-bench"
+path = "../../examples/native-unkernel/bench.rs"
+required-features = ["unkernel-wasmtime"]

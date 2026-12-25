@@ -2,7 +2,7 @@
 
 //! Authenticated child routing and exact Engine deletion through a running host.
 #![allow(clippy::disallowed_methods)]
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context as _, Result};
 use cellar::sdk::{containers::*, *};
 use cellar_container::{ChildExecutor, Native};
 use serde_json::{json, Value};
@@ -614,17 +614,16 @@ fn exercise_placement(placement: Placement) -> Result<()> {
                     let (now, peers) = observer
                         .run(async {
                             let mut peers = ownership.read_capacity_peers().await?;
-                            if separate_ingress {
-                                // The live lease can show zero slots while placement
-                                // still sees the rejected start sample. Observe both
-                                // without racing the tested nodes for refresh.
-                                let published = ownership.published_capacity_sample().await?;
-                                peers.retain(|peer| {
-                                    published
-                                        .as_ref()
-                                        .is_some_and(|(_, view)| view.contains(peer))
-                                });
-                            }
+                            // A joining peer's lease can advertise space before the
+                            // placement sample includes it. The reverse happens when
+                            // the last slot fills. Observe both without claiming a
+                            // refresh or retrying a start after submission.
+                            let published = ownership.published_capacity_sample().await?;
+                            peers.retain(|peer| {
+                                published
+                                    .as_ref()
+                                    .is_some_and(|(_, view)| view.contains(peer))
+                            });
                             Ok::<_, anyhow::Error>((cellar::ownership_store::now_ms(), peers))
                         })
                         .await??;
@@ -648,7 +647,8 @@ fn exercise_placement(placement: Placement) -> Result<()> {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
             })
-            .await?
+            .await
+            .with_context(|| format!("waiting for published Sandbox capacity of {available}"))?
         };
         let result = async {
             wait_slots(if separate_ingress { 2 } else { 1 }).await?;
@@ -810,7 +810,8 @@ fn exercise_placement(placement: Placement) -> Result<()> {
                 }
                 Ok::<_, anyhow::Error>(())
             })
-            .await??;
+            .await
+            .context("waiting for fleet sandbox parent retirement")??;
             if replace {
                 ensure!(
                     creates() == (1, 2) && left_peer.engine.execs.lock().unwrap().len() == 1,
@@ -824,7 +825,9 @@ fn exercise_placement(placement: Placement) -> Result<()> {
             let children = request(&client, address, "allocations").await?;
             for child in children.as_array().unwrap() {
                 let scope = child["execution_scope"].as_str().unwrap();
-                wait_erased(&nodes[0].0, scope).await?;
+                wait_erased(&nodes[0].0, scope)
+                    .await
+                    .with_context(|| format!("waiting for child erasure of {scope}"))?;
                 let prefix = format!("cells/{scope}/");
                 let observer = ExecutionDomain::new(tokio::runtime::Handle::current());
                 let keys = observer.run(bucket.list(&prefix)).await;
@@ -841,15 +844,25 @@ fn exercise_placement(placement: Placement) -> Result<()> {
         }
         .await;
         observer.shutdown().await;
-        for (node, _) in nodes {
-            let shutdown = node.shutdown(ShutdownMode::Preserve).await?;
-            ensure!(matches!(shutdown, NodeOutcome::Stopped(report)
+        // Drain all peers even on failure. A shutdown failure must not hide
+        // the placement or cleanup error that preceded it.
+        let mut failures = Vec::new();
+        for (node, address) in nodes {
+            let shutdown = node.shutdown(ShutdownMode::Preserve).await;
+            if !matches!(&shutdown, Ok(NodeOutcome::Stopped(report))
                 if report.cells_drained
                     && report.application_work_drained
-                    && !report.drain_timed_out));
+                    && !report.drain_timed_out)
+            {
+                failures.push(format!("{address}: {shutdown:?}"));
+            }
         }
         left_peer.stop().await?;
         right_peer.stop().await?;
+        ensure!(
+            failures.is_empty(),
+            "fleet result {result:#?}, shutdown failures {failures:?}"
+        );
         result
     })
 }

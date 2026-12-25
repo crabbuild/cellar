@@ -210,4 +210,7 @@ tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
 urlpattern = "=0.4.2"
+wasm-encoder = { version = "0.264", default-features = false, features = ["wasmparser"] }
+wasmparser = { version = "0.264", default-features = false }
+wasmtime = { version = "52.0.1", default-features = false, features = ["anyhow", "async", "cranelift", "parallel-compilation", "runtime", "std", "threads"] }
 webpki-roots = "1"

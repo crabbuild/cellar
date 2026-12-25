@@ -13,6 +13,8 @@ description = "Optional V8 and Node.js backends for Cellar JavaScript and TypeSc
 path = "lib.rs"
 [features]
 default = []
+# Exercise the Wasmtime provider via the dev-only adapter in the Workers fixture.
+test-unkernel-wasmtime = ["cellar-container/unkernel-wasmtime"]
 embed = ["dep:v8", "dep:cellar-guest", "dep:libc"]
 node = ["dep:cellar-guest", "dep:getrandom", "dep:libc", "dep:sha2"]
 [dependencies]
@@ -35,7 +37,7 @@ cellar-axum.workspace = true
 cellar-primitive-coverage.workspace = true
 object_store.workspace = true
 sha2.workspace = true
-cellar-container.workspace = true
+cellar-container = { workspace = true, features = ["unkernel"] }
 tar.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true

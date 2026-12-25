@@ -402,6 +402,14 @@ jobs:
         run: echo "PYO3_PYTHON=$(command -v python)" >> "$GITHUB_ENV"
       - name: Doctests
         run: cargo test --workspace --exclude cellar-javascript --exclude cellar-rpc-qualification --all-features --doc --locked
+      - name: Embedded Rust disposable Linux guests
+        run: |
+          python3 tools/qualification/unkernel/fetch.py
+          cargo test --locked -p cellar-container --features unkernel-wasmtime \
+            --test unkernel -- --include-ignored --test-threads=1
+          cargo build --locked -p cellar-container --features unkernel-wasmtime --example native-unkernel
+          python3 examples/native-unkernel/smoke.py target/debug/examples/native-unkernel \
+            tools/qualification/unkernel/unkernel.wasm
       - name: Qualify dense filesystem writes and cold recovery
         env:
           # Match the native campaign while retaining its correctness checks.

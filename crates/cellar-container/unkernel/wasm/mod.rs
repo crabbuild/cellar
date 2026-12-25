@@ -1,0 +1,230 @@
+// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+mod files;
+mod host;
+mod kernel;
+mod port;
+mod tty;
+mod vsock;
+
+use super::Config;
+use crate::{values::field, Operation, Validation};
+use anyhow::{Context as _, Result};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use cellar::asyncrt;
+pub use kernel::Image;
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, OnceLock},
+};
+use tokio::sync::{oneshot, watch, Semaphore};
+use tokio_util::sync::CancellationToken;
+use tty::{Env, Process};
+
+struct Interrupt {
+    image: Arc<Image>,
+    stop: CancellationToken,
+}
+
+impl Drop for Interrupt {
+    fn drop(&mut self) {
+        self.stop.cancel();
+        self.image.interrupt();
+    }
+}
+
+struct Handle {
+    session: u64,
+    process: Arc<Process>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        // Wake pending readers and waiters before giving the slot back.
+        self.process.release();
+    }
+}
+
+pub(super) struct Guest {
+    client: vsock::Client,
+    env: OnceLock<Env>,
+    main: OnceLock<Arc<Process>>,
+    started: Mutex<Option<oneshot::Sender<Arc<Process>>>>,
+    handles: Mutex<HashMap<String, Handle>>,
+    capacity: Arc<Semaphore>,
+    pending: Semaphore,
+}
+
+impl Guest {
+    pub fn boot(
+        config: &Config,
+        image: Arc<Image>,
+        stop: CancellationToken,
+        exit: watch::Sender<Option<i64>>,
+    ) -> Result<Self> {
+        let (client, bus) = vsock::Bus::new();
+        let (started, main) = oneshot::channel::<Arc<Process>>();
+        let lifetime = config.lifetime;
+        let mib = config.memory_mib;
+        // Own the interrupt before scheduling either task. Dropping an unpolled
+        // supervisor during domain shutdown must also stop a busy kernel.
+        let interrupt = Interrupt {
+            image: image.clone(),
+            stop: stop.clone(),
+        };
+        let token = stop.clone();
+        let mut worker = asyncrt::try_blocking(move || image.boot(mib, token, bus))?;
+        asyncrt::try_spawn(async move {
+            let wait = async { main.await?.wait().await };
+            let code = asyncrt::select_biased! {
+                "retirement and expiry take priority over guest traffic";
+                _ = stop.cancelled() => 137,
+                _ = asyncrt::sleep(lifetime) => 137,
+                code = wait => code.unwrap_or(-1),
+                _ = &mut worker => {
+                    stop.cancel();
+                    exit.send_replace(Some(-1));
+                    return;
+                },
+            };
+            drop(interrupt);
+            // Join before freeing the slot, even after an observed normal exit.
+            if worker.await.is_ok() {
+                exit.send_replace(Some(code));
+            }
+        })?
+        .detach();
+        Ok(Self {
+            client,
+            env: OnceLock::new(),
+            main: OnceLock::new(),
+            started: Mutex::new(Some(started)),
+            handles: Mutex::default(),
+            capacity: Arc::new(Semaphore::new(32)),
+            pending: Semaphore::new(64),
+        })
+    }
+
+    pub fn retire(&self, session: u64) {
+        self.handles
+            .lock()
+            .unwrap()
+            .retain(|_, h| h.session != session);
+    }
+
+    pub async fn call(
+        &self,
+        id: String,
+        op: Operation,
+        session: u64,
+        input: Value,
+        limit: usize,
+    ) -> Result<Value> {
+        use Operation::*;
+        let _admission = self.pending.try_acquire().context("guest busy")?;
+        let opts = &input["options"];
+        let number = |key: &str| input[key].as_u64().context("missing integer");
+        if op == Start {
+            let args = opts["entrypoint"]
+                .as_array()
+                .cloned()
+                .unwrap_or_else(|| vec![json!("sleep"), json!("infinity")]);
+            let env = tty::env(opts)?;
+            let main =
+                Arc::new(Process::spawn(&self.client, &env, &json!({"cmd":args}), true).await?);
+            self.env
+                .set(env)
+                .map_err(|_| anyhow::anyhow!("already started"))?;
+            self.main
+                .set(main.clone())
+                .map_err(|_| anyhow::anyhow!("already started"))?;
+            self.started
+                .lock()
+                .unwrap()
+                .take()
+                .context("already started")?
+                .send(main)
+                .map_err(|_| anyhow::anyhow!("kernel stopped"))?;
+            return Ok(Value::Null);
+        }
+        let env = self.env.get().context("guest not started")?;
+        match op {
+            Signal => {
+                self.main
+                    .get()
+                    .context("guest not started")?
+                    .signal(number("signal")?)
+                    .await?
+            }
+            ExecOutput => {
+                let (out, err, code) =
+                    tty::output(&self.client, env, opts, &[], number("max_bytes")? as usize)
+                        .await?;
+                return Ok(
+                    json!({"stdout":STANDARD.encode(out),"stderr":STANDARD.encode(err),"exit_code":code}),
+                );
+            }
+            ReadFile | WriteFile | ListFiles | StatFile => {
+                return files::execute(&self.client, op, &input, limit).await
+            }
+            WaitPort => {
+                port::wait(&self.client, number("port")? as u16, number("timeout_ms")?).await?
+            }
+            Fetch | FetchStream => {
+                return port::fetch(&self.client, number("port")? as u16, &input, limit).await
+            }
+            Exec => {
+                let permit = self
+                    .capacity
+                    .clone()
+                    .try_acquire_owned()
+                    .context(Validation)?;
+                let process = Arc::new(Process::spawn(&self.client, env, opts, false).await?);
+                self.handles.lock().unwrap().insert(
+                    id.clone(),
+                    Handle {
+                        session,
+                        process,
+                        _permit: permit,
+                    },
+                );
+                return Ok(Value::String(id));
+            }
+            _ => {
+                let key = field(&input, "id")?;
+                let process = self
+                    .handles
+                    .lock()
+                    .unwrap()
+                    .get(key)
+                    .filter(|h| h.session == session)
+                    .map(|h| h.process.clone())
+                    .context(Validation)?;
+                match op {
+                    ExecInfo => return Ok(json!({"pid":process.pid,"is_pty":process.tty})),
+                    ReadStdout | ReadStderr => {
+                        return Ok(Value::String(
+                            STANDARD.encode(process.read(op == ReadStderr, limit).await?),
+                        ))
+                    }
+                    WriteStdin => {
+                        process
+                            .write(&STANDARD.decode(field(&input, "data")?)?)
+                            .await?
+                    }
+                    CloseStdin => process.close().await?,
+                    WaitExec => return Ok(json!(process.wait().await?)),
+                    KillExec => process.signal(number("signal")?).await?,
+                    ResizeExec => process.resize(&input).await?,
+                    Release => {
+                        self.handles.lock().unwrap().remove(key);
+                    }
+                    _ => anyhow::bail!("invalid unkernel operation"),
+                }
+            }
+        }
+        Ok(Value::Null)
+    }
+}
