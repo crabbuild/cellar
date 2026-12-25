@@ -251,6 +251,16 @@ fn sync_pair(
     ))
 }
 
+// Submit the fills before waiting so the provider can overlap writeback.
+// Both original handles must still complete a full sync before publication.
+fn stage_fill(file: &mut HostFile, bytes: &[u8]) -> std::io::Result<()> {
+    file.write_all_at_window(0, bytes)?;
+    match file.start_writeback() {
+        Err(error) if error.kind() == std::io::ErrorKind::Unsupported => Ok(()),
+        result => result,
+    }
+}
+
 fn open_pair(fs: &dyn FileSystem, dir: &Path) -> anyhow::Result<[HostFile; 2]> {
     let open = |i: usize| -> anyhow::Result<_> {
         let mut file = fs.open_read_write(&dir.join(NAMES[i]))?;
@@ -315,17 +325,21 @@ impl FollowerStore {
         // barrier in a crash. Stabilize it before recycling old names.
         self.sync_leader_directory(leader, &dir)?;
         let initial = vec![UNUSED; SIZES[1]];
-        for (name, size) in NAMES.into_iter().zip(SIZES) {
-            let path = dir.join(name);
+        let prepare = |i: usize| -> anyhow::Result<HostFile> {
+            let path = dir.join(NAMES[i]);
             match fs.remove_file(&path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
             }
             let mut file = fs.create_read_write(&path)?;
-            file.write_all_at_window(0, &initial[..size])?;
-            file.sync_all()?;
-        }
+            stage_fill(&mut file, &initial[..SIZES[i]])?;
+            Ok(file)
+        };
+        let mut a = prepare(0)?;
+        let mut b = prepare(1)?;
+        a.sync_all()?;
+        b.sync_all()?;
         self.sync_directory(&dir)?;
         self.persist_timed(leader, state, None, true)?;
         Cursor::new(leader, &self.node, state)
