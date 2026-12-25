@@ -1189,6 +1189,7 @@ pub(super) use sql::warm_reader_reuse;
 
 pub(super) use sql::routed_queries;
 
+pub(super) use sql::late_submitted_mark;
 pub(super) use sql::pending_progress;
 pub(super) use sql::routed_commands;
 pub(super) use sql::rpc_checkpoint_pending_progress;

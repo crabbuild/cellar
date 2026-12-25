@@ -10,7 +10,7 @@ use crate::raft::cell_groups::{
 use crate::raft::execution::{CellPreparedCommand, CellSubmissionOutcome};
 use crate::raft::performance::{Operation, Timer};
 use crate::raft::storage::{LogError, SyncReceipt};
-use cellar_logic::consensus::OperationId;
+use cellar_logic::consensus::{LogPosition, OperationId};
 use futures_util::{future::BoxFuture, stream::FuturesUnordered, StreamExt as _};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -78,6 +78,20 @@ fn admits_during_root_settlement(command: &Command) -> bool {
     )
 }
 
+/// Requests that can share a Raft cycle: appends and acknowledgements from
+/// peers, submissions, and the authority check that precedes one.
+fn joins_cycle(command: &Command) -> bool {
+    use ::raft::prelude::MessageType::*;
+    match command {
+        Command::Step(message) => matches!(
+            message.get_msg_type(),
+            MsgAppend | MsgAppendResponse | MsgHeartbeat | MsgHeartbeatResponse
+        ),
+        Command::Submit(..) | Command::IndependentCell(_) => true,
+        _ => false,
+    }
+}
+
 // When Ready persistence stalls, a heartbeat already in the FIFO can
 // race the deferred election tick. Give one peer contact at the head of
 // the queue a turn first. Never skip the tick, overtake another request,
@@ -140,6 +154,8 @@ struct Group {
     root_waiters: Vec<(u64, Request)>,
     // One lazy subscription per group, shared by its accepted proposals.
     apply_progress: Option<tokio::sync::watch::Sender<ApplyProgress>>,
+    // Submitters waiting for their accepted entry to apply.
+    applied: Vec<(LogPosition, AppliedNotice)>,
     // One status per current peer, retaining node-wide hint item/byte admission.
     snapshot_hints: BTreeMap<u64, (bool, Permit)>,
     inbound: Arc<Budget>,
@@ -203,7 +219,11 @@ impl Group {
             .map_or(0, |position| position + 1);
     }
 
-    fn submit_queued(&mut self, prepared: CellPreparedCommand) -> Result<Response, RuntimeError> {
+    fn submit_queued(
+        &mut self,
+        prepared: CellPreparedCommand,
+        notice: Option<AppliedNotice>,
+    ) -> Result<Response, RuntimeError> {
         let result = self.owner.submit(prepared).map(Response::Submission);
         if !matches!(
             &result,
@@ -211,19 +231,20 @@ impl Group {
         ) {
             return result;
         }
+        self.await_applied(&result, notice);
         // Collect only the already admitted adjacent prefix, within the same
         // item/byte envelope as reads. Do not wait for arrivals or cross a read,
         // peer step or control request. Every producer still enters the owner
         // independently, retaining its identity, capacity and refusal checks.
         for _ in 1..GROUP_REQUEST_BATCH {
             if !self.deferred.front().is_some_and(|request| {
-                matches!(&request.command, Command::Submit(prepared, _)
+                matches!(&request.command, Command::Submit(prepared, ..)
                         if self.owner.can_batch_submission(prepared.bytes().len()))
             }) {
                 break;
             }
             let Request {
-                command: Command::Submit(prepared, retained),
+                command: Command::Submit(prepared, retained, notice),
                 reply,
                 _permit,
                 inbound,
@@ -237,6 +258,7 @@ impl Group {
                 &submitted,
                 Ok(Response::Submission(CellSubmissionOutcome::Accepted(_)))
             );
+            self.await_applied(&submitted, notice);
             drop(retained);
             drop(_permit);
             drop(inbound);
@@ -246,6 +268,42 @@ impl Group {
             }
         }
         result
+    }
+
+    /// Keep an accepted submission's notice until its entry applies.
+    fn await_applied(
+        &mut self,
+        submitted: &Result<Response, RuntimeError>,
+        notice: Option<AppliedNotice>,
+    ) {
+        if let (Ok(Response::Submission(CellSubmissionOutcome::Accepted(accepted))), Some(notice)) =
+            (submitted, notice)
+        {
+            self.applied.push((accepted.position, notice));
+        }
+    }
+
+    /// Answer each submitter whose entry applied, and drop each one this group
+    /// can no longer answer, so that it asks for itself.
+    fn answer_applied(&mut self) {
+        let parked = self.owner.park_fenced() || self.park_write.is_some();
+        let mut index = 0;
+        while index < self.applied.len() {
+            let (position, notice) = &self.applied[index];
+            let authority = if parked || notice.reply.is_closed() {
+                Err(RuntimeError::StaleCompletion)
+            } else {
+                self.owner.applied_authority(*position, &notice.cell)
+            };
+            if matches!(authority, Ok(None)) {
+                index += 1;
+                continue;
+            }
+            let (_, notice) = self.applied.swap_remove(index);
+            if let Ok(Some(authority)) = authority {
+                let _ = notice.reply.send(authority);
+            }
+        }
     }
 
     fn wake(&mut self, history: GroupHistory, order: &mut VecDeque<GroupHistory>) {
@@ -280,6 +338,7 @@ impl Group {
     fn fail(&mut self, error: RuntimeError) {
         self.owner.revoke_execution();
         self.apply_progress = None;
+        self.applied.clear();
         self.failed = Some(error.clone());
         self.pending = Some(Err(error.clone()));
         self.settled = None;
@@ -580,6 +639,9 @@ impl Worker {
                 _ => group.apply_progress = None,
             }
         }
+        if !group.applied.is_empty() {
+            group.answer_applied();
+        }
         let usage = group.usage();
         self.ready = self.ready - group.usage.0 + usage.0;
         self.apply = self.apply - group.usage.1 + usage.1;
@@ -665,6 +727,7 @@ impl Worker {
                 park_write: None,
                 root_waiters: Vec::new(),
                 apply_progress: None,
+                applied: Vec::new(),
                 snapshot_hints: BTreeMap::new(),
                 inbound: Budget::new(
                     (self.options.max_request_bytes / 4).max(self.options.max_message_bytes + 4096),
@@ -1301,198 +1364,227 @@ impl Worker {
                             }
                             Err(error) => group.fail(error),
                         }
-                    } else if group.can_admit_front() {
-                        let request = group.pop_deferred().expect("admissible deferred request");
-                        let Request {
-                            command,
-                            reply: answer,
-                            _permit,
-                            inbound,
-                            ..
-                        } = request;
-                        let mut answer = Some(answer);
-                        let new_read = matches!(command, Command::ReadIndex(_))
-                            || matches!(&command, Command::Read(request) if request.kind.linearizable())
-                            || matches!(&command, Command::Step(m) if m.get_msg_type()==::raft::prelude::MessageType::MsgReadIndex);
-                        let result = if new_read && self.reads >= self.options.max_pending_reads {
-                            Err(RuntimeError::Overloaded)
-                        } else {
-                            match command {
-                                Command::Read(request) => {
-                                    let coalescible = request.kind.cell_linearizable();
-                                    let now =
-                                        self.domain.mono_ms().map_err(|_| RuntimeError::Closed)?;
-                                    self.cell_reads.start(
-                                        history,
-                                        &mut group.owner,
-                                        *request,
-                                        answer.take().expect("read reply"),
-                                        now,
-                                    );
-                                    if coalescible {
-                                        if !collecting_reads {
-                                            group.collect_queued_reads();
-                                        }
-                                        // Preserve queue order and the existing
-                                        // 32-item group envelope. Adjacent reads
-                                        // can be collected in the same turn.
-                                        for _ in 1..GROUP_REQUEST_BATCH {
-                                            if !group.deferred.front().is_some_and(|request| {
-                                                matches!(&request.command, Command::Read(read) if read.kind.cell_linearizable())
-                                            }) {
-                                                break;
+                    } else {
+                        // Peer traffic, submissions and authority checks queued
+                        // before this group's next Raft cycle join it, so one
+                        // log write carries them instead of each waiting out a
+                        // write of its own.
+                        let mut admitted = 0;
+                        while admitted < GROUP_REQUEST_BATCH
+                            && group.can_admit_front()
+                            && (admitted == 0
+                                || group.owner.accepting()
+                                    && group
+                                        .deferred
+                                        .front()
+                                        .is_some_and(|request| joins_cycle(&request.command)))
+                        {
+                            admitted += 1;
+                            let request =
+                                group.pop_deferred().expect("admissible deferred request");
+                            let Request {
+                                command,
+                                reply: answer,
+                                _permit,
+                                inbound,
+                                ..
+                            } = request;
+                            let mut answer = Some(answer);
+                            let new_read = matches!(command, Command::ReadIndex(_))
+                                || matches!(&command, Command::Read(request) if request.kind.linearizable())
+                                || matches!(&command, Command::Step(m) if m.get_msg_type()==::raft::prelude::MessageType::MsgReadIndex);
+                            let result = if new_read && self.reads >= self.options.max_pending_reads
+                            {
+                                Err(RuntimeError::Overloaded)
+                            } else {
+                                match command {
+                                    Command::Read(request) => {
+                                        let coalescible = request.kind.cell_linearizable();
+                                        let now = self
+                                            .domain
+                                            .mono_ms()
+                                            .map_err(|_| RuntimeError::Closed)?;
+                                        self.cell_reads.start(
+                                            history,
+                                            &mut group.owner,
+                                            *request,
+                                            answer.take().expect("read reply"),
+                                            now,
+                                        );
+                                        if coalescible {
+                                            if !collecting_reads {
+                                                group.collect_queued_reads();
                                             }
-                                            let Request {
-                                                command: Command::Read(read),
-                                                reply,
-                                                ..
-                                            } = group.pop_deferred().expect("queued cohort read")
-                                            else {
-                                                unreachable!("checked cohort read");
-                                            };
-                                            self.cell_reads.start(
-                                                history,
-                                                &mut group.owner,
-                                                *read,
-                                                reply,
-                                                now,
-                                            );
+                                            // Preserve queue order and the existing
+                                            // 32-item group envelope. Adjacent reads
+                                            // can be collected in the same turn.
+                                            for _ in 1..GROUP_REQUEST_BATCH {
+                                                if !group.deferred.front().is_some_and(|request| {
+                                                    matches!(&request.command, Command::Read(read) if read.kind.cell_linearizable())
+                                                }) {
+                                                    break;
+                                                }
+                                                let Request {
+                                                    command: Command::Read(read),
+                                                    reply,
+                                                    ..
+                                                } = group
+                                                    .pop_deferred()
+                                                    .expect("queued cohort read")
+                                                else {
+                                                    unreachable!("checked cohort read");
+                                                };
+                                                self.cell_reads.start(
+                                                    history,
+                                                    &mut group.owner,
+                                                    *read,
+                                                    reply,
+                                                    now,
+                                                );
+                                            }
+                                        }
+                                        Ok(Response::Unit)
+                                    }
+                                    Command::Execution(cell) => group
+                                        .owner
+                                        .begin_private_startup_election(&cell)
+                                        .and_then(|_| group.owner.execution_authority(&cell))
+                                        .map(|authority| Response::Execution(Box::new(authority))),
+                                    Command::IndependentCell(cell) => group
+                                        .owner
+                                        .independent_cell_authority(&cell)
+                                        .map(|authority| Response::Execution(Box::new(authority))),
+                                    Command::NextEffect { now, after } => group
+                                        .owner
+                                        .next_effect(now, after.as_ref())
+                                        .map(|authority| {
+                                            Response::NextEffect(authority.map(Box::new))
+                                        }),
+                                    Command::Enrollment(cell) => group
+                                        .owner
+                                        .begin_private_startup_election(&cell)
+                                        .and_then(|_| group.owner.enrollment_authority(cell))
+                                        .map(|authority| Response::Enrollment(Box::new(authority))),
+                                    Command::EnrollmentState(cell) => group
+                                        .owner
+                                        .enrollment_state(cell)
+                                        .map(|state| Response::EnrollmentState(Box::new(state))),
+                                    Command::Reconciliation(cell) => group
+                                        .owner
+                                        .reconciliation_authority(&cell)
+                                        .map(|authority| {
+                                            Response::Reconciliation(Box::new(authority))
+                                        }),
+                                    Command::ActivateRecovery(permit) => {
+                                        group.owner.activate_recovery(*permit).map(|result| {
+                                            Response::RecoveryActivation(Box::new(result))
+                                        })
+                                    }
+                                    Command::ActivateTransfer(permit) => group
+                                        .owner
+                                        .activate_transfer(*permit)
+                                        .map(Response::TransferActivation),
+                                    Command::RetireSource(permit) => group
+                                        .owner
+                                        .retire_source(*permit)
+                                        .map(Response::SourceRetirement),
+                                    Command::PreparePark(request) => {
+                                        if self.cell_reads.busy(history)
+                                            || group.completion.is_some()
+                                        {
+                                            Err(RuntimeError::NotReady)
+                                        } else {
+                                            group
+                                                .owner
+                                                .prepare_park(request)
+                                                .map(Response::ParkPrepared)
                                         }
                                     }
-                                    Ok(Response::Unit)
-                                }
-                                Command::Execution(cell) => group
-                                    .owner
-                                    .begin_private_startup_election(&cell)
-                                    .and_then(|_| group.owner.execution_authority(&cell))
-                                    .map(|authority| Response::Execution(Box::new(authority))),
-                                Command::IndependentCell(cell) => group
-                                    .owner
-                                    .independent_cell_authority(&cell)
-                                    .map(|authority| Response::Execution(Box::new(authority))),
-                                Command::NextEffect { now, after } => group
-                                    .owner
-                                    .next_effect(now, after.as_ref())
-                                    .map(|authority| Response::NextEffect(authority.map(Box::new))),
-                                Command::Enrollment(cell) => group
-                                    .owner
-                                    .begin_private_startup_election(&cell)
-                                    .and_then(|_| group.owner.enrollment_authority(cell))
-                                    .map(|authority| Response::Enrollment(Box::new(authority))),
-                                Command::EnrollmentState(cell) => group
-                                    .owner
-                                    .enrollment_state(cell)
-                                    .map(|state| Response::EnrollmentState(Box::new(state))),
-                                Command::Reconciliation(cell) => group
-                                    .owner
-                                    .reconciliation_authority(&cell)
-                                    .map(|authority| Response::Reconciliation(Box::new(authority))),
-                                Command::ActivateRecovery(permit) => group
-                                    .owner
-                                    .activate_recovery(*permit)
-                                    .map(|result| Response::RecoveryActivation(Box::new(result))),
-                                Command::ActivateTransfer(permit) => group
-                                    .owner
-                                    .activate_transfer(*permit)
-                                    .map(Response::TransferActivation),
-                                Command::RetireSource(permit) => group
-                                    .owner
-                                    .retire_source(*permit)
-                                    .map(Response::SourceRetirement),
-                                Command::PreparePark(request) => {
-                                    if self.cell_reads.busy(history) || group.completion.is_some() {
-                                        Err(RuntimeError::NotReady)
-                                    } else {
-                                        group
-                                            .owner
-                                            .prepare_park(request)
-                                            .map(Response::ParkPrepared)
+                                    Command::FencePark {
+                                        generation,
+                                        term,
+                                        deadline,
+                                    } => group
+                                        .owner
+                                        .fence_managed_park(generation, term, deadline)
+                                        .map(|()| Response::Unit),
+                                    Command::SealSource(permit) => group
+                                        .owner
+                                        .seal_source(*permit)
+                                        .map(|result| Response::SourceSeal(Box::new(result))),
+                                    Command::Configure(change) => {
+                                        group.owner.configure(change).map(Response::Proposal)
                                     }
+                                    Command::TransferLeader(member) => {
+                                        group.owner.transfer_leader(member).map(|()| Response::Unit)
+                                    }
+                                    Command::TransferLeadership(transfer) => group
+                                        .owner
+                                        .transfer_leadership(transfer)
+                                        .map(|()| Response::Unit),
+                                    Command::TransferLeadershipBefore(transfer, deadline) => self
+                                        .domain
+                                        .mono_ms()
+                                        .map_err(|_| RuntimeError::Closed)
+                                        .and_then(|now| {
+                                            if now >= deadline {
+                                                return Err(RuntimeError::DeadlineExceeded);
+                                            }
+                                            group.owner.transfer_leadership(transfer)
+                                        })
+                                        .map(|()| Response::Unit),
+                                    Command::RestartLeadership(check) => self
+                                        .domain
+                                        .mono_ms()
+                                        .map_err(|_| RuntimeError::Closed)
+                                        .and_then(|now| {
+                                            crate::raft::restart_leadership::check_gate(
+                                                &self.log, now, &check,
+                                            )
+                                        })
+                                        .and_then(|()| group.owner.restart_leadership(*check))
+                                        .map(|()| Response::Unit),
+                                    Command::Campaign => {
+                                        group.owner.campaign().map(|()| Response::Unit)
+                                    }
+                                    Command::PublishCheckpoint(checkpoint) => group
+                                        .owner
+                                        .publish_checkpoint(checkpoint)
+                                        .map(|()| Response::Unit),
+                                    Command::Checkpoint(message, checkpoint) => group
+                                        .owner
+                                        .step_checkpoint(message, checkpoint)
+                                        .map(Response::Checkpoint),
+                                    Command::Step(message) => {
+                                        group.owner.step(message).map(|()| Response::Unit)
+                                    }
+                                    Command::Propose(data) => {
+                                        group.owner.propose(data).map(Response::Proposal)
+                                    }
+                                    Command::ProposeAtTerm(term, data) => group
+                                        .owner
+                                        .propose_at_term(term, data)
+                                        .map(Response::Proposal),
+                                    Command::Submit(prepared, _retained, notice) => {
+                                        group.submit_queued(prepared, notice)
+                                    }
+                                    Command::Unreachable(member) => group
+                                        .owner
+                                        .report_unreachable(member)
+                                        .map(|_| Response::Unit),
+                                    Command::ReadIndex(context) => {
+                                        group.owner.read_index(context).map(|()| Response::Unit)
+                                    }
+                                    _ => Err(RuntimeError::Protocol("ordinary queue".into())),
                                 }
-                                Command::FencePark {
-                                    generation,
-                                    term,
-                                    deadline,
-                                } => group
-                                    .owner
-                                    .fence_managed_park(generation, term, deadline)
-                                    .map(|()| Response::Unit),
-                                Command::SealSource(permit) => group
-                                    .owner
-                                    .seal_source(*permit)
-                                    .map(|result| Response::SourceSeal(Box::new(result))),
-                                Command::Configure(change) => {
-                                    group.owner.configure(change).map(Response::Proposal)
-                                }
-                                Command::TransferLeader(member) => {
-                                    group.owner.transfer_leader(member).map(|()| Response::Unit)
-                                }
-                                Command::TransferLeadership(transfer) => group
-                                    .owner
-                                    .transfer_leadership(transfer)
-                                    .map(|()| Response::Unit),
-                                Command::TransferLeadershipBefore(transfer, deadline) => self
-                                    .domain
-                                    .mono_ms()
-                                    .map_err(|_| RuntimeError::Closed)
-                                    .and_then(|now| {
-                                        if now >= deadline {
-                                            return Err(RuntimeError::DeadlineExceeded);
-                                        }
-                                        group.owner.transfer_leadership(transfer)
-                                    })
-                                    .map(|()| Response::Unit),
-                                Command::RestartLeadership(check) => self
-                                    .domain
-                                    .mono_ms()
-                                    .map_err(|_| RuntimeError::Closed)
-                                    .and_then(|now| {
-                                        crate::raft::restart_leadership::check_gate(
-                                            &self.log, now, &check,
-                                        )
-                                    })
-                                    .and_then(|()| group.owner.restart_leadership(*check))
-                                    .map(|()| Response::Unit),
-                                Command::Campaign => {
-                                    group.owner.campaign().map(|()| Response::Unit)
-                                }
-                                Command::PublishCheckpoint(checkpoint) => group
-                                    .owner
-                                    .publish_checkpoint(checkpoint)
-                                    .map(|()| Response::Unit),
-                                Command::Checkpoint(message, checkpoint) => group
-                                    .owner
-                                    .step_checkpoint(message, checkpoint)
-                                    .map(Response::Checkpoint),
-                                Command::Step(message) => {
-                                    group.owner.step(message).map(|()| Response::Unit)
-                                }
-                                Command::Propose(data) => {
-                                    group.owner.propose(data).map(Response::Proposal)
-                                }
-                                Command::ProposeAtTerm(term, data) => group
-                                    .owner
-                                    .propose_at_term(term, data)
-                                    .map(Response::Proposal),
-                                Command::Submit(prepared, _retained) => {
-                                    group.submit_queued(prepared)
-                                }
-                                Command::Unreachable(member) => group
-                                    .owner
-                                    .report_unreachable(member)
-                                    .map(|_| Response::Unit),
-                                Command::ReadIndex(context) => {
-                                    group.owner.read_index(context).map(|()| Response::Unit)
-                                }
-                                _ => Err(RuntimeError::Protocol("ordinary queue".into())),
+                            };
+                            drop(_permit);
+                            drop(inbound);
+                            if let Some(answer) = answer {
+                                let _ = answer.send(result);
                             }
-                        };
-                        drop(_permit);
-                        drop(inbound);
-                        if let Some(answer) = answer {
-                            let _ = answer.send(result);
+                            made = true;
                         }
-                        made = true;
                     }
                 }
                 if group.write.is_none()

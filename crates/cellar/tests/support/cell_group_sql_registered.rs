@@ -366,6 +366,27 @@ pub(super) async fn setup_with_warm_readers(
     .await
 }
 
+/// A rooted fixture whose SQL pools park up to `warm_writers` private writers
+/// per node, with room for one callback blocker.
+pub(super) async fn setup_with_warm_writers(
+    class: &RaftClass,
+    warm_writers: usize,
+) -> Result<(RuntimeCluster, GroupRoute, CellHistory, CellHistory)> {
+    setup_with_pools(true, class, |fixture, node| {
+        Ok(CellGroupSqlPool::start_with_warm_writers(
+            &fixture.cluster.voters[node].log,
+            CellSqlLimits {
+                queue_per_worker: 2,
+                max_pending_cells: 2,
+                group_pending_cells: 2,
+                ..apply::limits()
+            },
+            warm_writers,
+        )?)
+    })
+    .await
+}
+
 /// A fixture whose nodes each admit `operations` SQL operations at once.
 pub(super) async fn setup_with_sql_operations(
     rooted: bool,

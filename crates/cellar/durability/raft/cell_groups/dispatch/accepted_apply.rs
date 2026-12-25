@@ -2,7 +2,21 @@
 
 //! Suppress SQL probes that cannot yet observe a known accepted entry.
 use super::*;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
+
+/// Wait for the group's apply notice. `None` means the group can no longer send
+/// it, and ordinary reconciliation decides the outcome.
+pub(super) async fn notice(
+    mut notice: oneshot::Receiver<CellReconciliationAuthority>,
+    progress: &mut watch::Receiver<()>,
+) -> Result<Option<CellReconciliationAuthority>, CellDispatchError> {
+    loop {
+        crate::asyncrt::select! {
+            result = &mut notice => return Ok(result.ok()),
+            result = progress.changed() => result.map_err(|_| closed())?,
+        }
+    }
+}
 
 pub(super) async fn wait(
     runtime: &CellGroupRuntime,

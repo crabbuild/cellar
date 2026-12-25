@@ -1154,6 +1154,26 @@ impl CellGroupOwner {
         Ok(self.node.raft.state == StateRole::Leader)
     }
 
+    /// The authority to reconcile an accepted entry once it applied while its
+    /// term still leads here; `None` until then. An error means this owner can
+    /// no longer say so, and its submitter must ask again.
+    pub(super) fn applied_authority(
+        &self,
+        position: LogPosition,
+        cell: &CellHistory,
+    ) -> Result<Option<super::CellReconciliationAuthority>, RuntimeError> {
+        self.live()?;
+        if self.node.raft.term != position.term.get()
+            || self.node.raft.leader_id != self.node.raft.id
+        {
+            return Err(RuntimeError::StaleCompletion);
+        }
+        if self.current.marker().position().index < position.index {
+            return Ok(None);
+        }
+        self.reconciliation_authority(cell).map(Some)
+    }
+
     // Sampled only on the owner. This deliberately omits readiness and
     // durable state. A scheduling observation grants no execution authority.
     pub(super) fn apply_progress(&self) -> Result<super::runtime::ApplyProgress, RuntimeError> {
@@ -3504,11 +3524,16 @@ impl CellGroupOwner {
     }
 
     pub(super) fn idle(&self) -> bool {
+        self.accepting() && !self.node.has_ready()
+    }
+
+    /// Whether raft can take more input before its next cycle: nothing is in
+    /// flight, though a ready may be waiting to be taken.
+    pub(super) fn accepting(&self) -> bool {
         self.phase.is_none()
             && self.checkpoint.is_none()
             && self.waiting.is_none()
             && self.effects.is_empty()
-            && !self.node.has_ready()
     }
 
     fn settlement_stage(&self) -> Option<SettlementStage> {
