@@ -162,12 +162,13 @@ impl Image {
         mib: u32,
         stop: CancellationToken,
         bus: Bus,
-        disk: Option<super::Disk>,
+        boot: super::Boot,
     ) -> Result<()> {
         let memory = SharedMemory::new(&self.engine, MemoryType::shared(mib * 16, mib * 16)?)?;
         let mut host = Host::new(bus, stop.clone(), self.initrd.clone());
         host.disk = self.root.as_ref().map(|(_, disk)| disk.clone());
-        host.data = disk.map(|disk| super::disk::Data {
+        host.port = boot.network.map(|net| net.attach()).transpose()?;
+        host.data = boot.disk.map(|disk| super::disk::Data {
             disk,
             template: self.template.clone(),
         });
@@ -250,7 +251,12 @@ impl Image {
         let pre = linker.instantiate_pre(&self.kernel)?;
         let mut tasks = HashMap::new();
         let mut cx = Context::from_waker(Waker::noop());
-        let mut current = task(&pre, state.clone(), None);
+        let mut current = task(
+            &pre,
+            state.clone(),
+            None,
+            boot.restore.map(|saved| (memory, saved)),
+        );
         while !stop.is_cancelled() {
             if let Poll::Ready(result) = current.as_mut().poll(&mut cx) {
                 result?;
@@ -268,7 +274,7 @@ impl Image {
             ensure!(tasks.len() < 512, "guest task limit");
             current = if switch.new {
                 tasks.remove(&switch.next);
-                task(&pre, state.clone(), Some((switch.prev, switch.next)))
+                task(&pre, state.clone(), Some((switch.prev, switch.next)), None)
             } else {
                 tasks.remove(&switch.next).context("unknown Linux task")?
             };
@@ -297,6 +303,7 @@ fn task(
     pre: &wasmtime::InstancePre<Shared>,
     state: Shared,
     fork: Option<(i64, i64)>,
+    restore: Option<(SharedMemory, Arc<super::Checkpoint>)>,
 ) -> Pin<Box<dyn Future<Output = Result<()>> + '_>> {
     Box::pin(async move {
         let mut store = Store::new(pre.module().engine(), state.clone());
@@ -327,12 +334,20 @@ fn task(
                 .context("missing IRQ address")?
                 .get(&mut store);
             state.lock().unwrap().host.irq = irq.unwrap_i64() as usize;
-            for name in ["initialize", "_start"] {
-                linux
-                    .get_typed_func::<(), ()>(&mut store, name)?
-                    .call_async(&mut store, ())
-                    .await?;
-            }
+            linux
+                .get_typed_func::<(), ()>(&mut store, "initialize")?
+                .call_async(&mut store, ())
+                .await?;
+            let entry = if let Some((memory, saved)) = restore {
+                state.lock().unwrap().host.restore(&memory, &saved)?;
+                "kw_resume"
+            } else {
+                "_start"
+            };
+            linux
+                .get_typed_func::<(), ()>(&mut store, entry)?
+                .call_async(&mut store, ())
+                .await?;
         }
         Ok(())
     })

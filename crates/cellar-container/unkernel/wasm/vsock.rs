@@ -28,7 +28,10 @@ const CREDIT_REQUEST: u16 = 7;
 
 type Ack = oneshot::Sender<()>;
 
+pub(super) type Capture = oneshot::Sender<Result<super::Checkpoint>>;
+
 enum Request {
+    Checkpoint(Capture),
     Open(channel::UnboundedSender<Bytes>, Ack),
     Send(Bytes, Ack),
     Consumed(u32),
@@ -50,6 +53,14 @@ pub(super) struct Stream {
 }
 
 impl Client {
+    pub(super) async fn checkpoint(&self) -> Result<super::Checkpoint> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send((0, Request::Checkpoint(tx)))
+            .map_err(|_| anyhow::anyhow!("kernel stopped"))?;
+        rx.await.context("kernel stopped during checkpoint")?
+    }
+
     pub async fn connect(&self) -> Result<Stream> {
         // Only retry a refused vsock handshake before any OPEN payload.
         loop {
@@ -149,6 +160,7 @@ struct Socket {
 }
 
 pub(super) struct Bus {
+    capture: Option<Capture>,
     cid: u32,
     max: usize,
     rx: mpsc::Receiver<(u32, Request)>,
@@ -165,6 +177,7 @@ impl Bus {
                 next: Arc::new(AtomicU32::new(65536)),
             },
             Self {
+                capture: None,
                 cid: 0,
                 max: 0,
                 rx,
@@ -177,6 +190,18 @@ impl Bus {
     pub fn init(&mut self, cid: u32, max: usize) {
         self.cid = cid;
         self.max = max.saturating_sub(44).min(4096);
+    }
+
+    pub(super) fn take_checkpoint(&mut self) -> Option<(Capture, u32, usize)> {
+        if !self.packets.is_empty() {
+            return None;
+        }
+        self.capture.take().map(|tx| (tx, self.cid, self.max))
+    }
+
+    pub(super) fn restore(&mut self, state: &super::Checkpoint) {
+        self.cid = state.cid;
+        self.max = state.max;
     }
 
     pub fn active(&self) -> bool {
@@ -297,6 +322,10 @@ impl Bus {
             };
             wait = Duration::ZERO;
             match req {
+                Request::Checkpoint(reply) => {
+                    ensure!(self.capture.is_none(), "duplicate checkpoint");
+                    self.capture = Some(reply);
+                }
                 Request::Open(tx, ack) => {
                     ensure!(self.sockets.len() < 128, "guest connection limit");
                     self.sockets.insert(

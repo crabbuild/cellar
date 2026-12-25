@@ -7,6 +7,10 @@
 )]
 mod durable;
 mod job;
+#[cfg(feature = "unkernel-wasmtime")]
+mod network;
+#[cfg(feature = "unkernel-wasmtime")]
+pub use network::{EthernetPort, Network};
 #[cfg(feature = "unkernel")]
 mod node;
 mod process;
@@ -24,6 +28,8 @@ use cellar::{asyncrt, sdk::Context};
 pub use durable::JobState;
 pub use job::Job;
 use job::JobGuest;
+#[cfg(feature = "unkernel-wasmtime")]
+pub use job::Snapshot;
 use process::Run;
 use serde_json::{json, Value};
 #[cfg(feature = "unkernel-wasmtime")]
@@ -63,6 +69,8 @@ pub struct Config {
     runtime: Runtime,
     #[cfg(feature = "unkernel-wasmtime")]
     routes: BTreeMap<String, Endpoint>,
+    #[cfg(feature = "unkernel-wasmtime")]
+    networks: BTreeMap<String, Network>,
     memory_mib: u32,
     max_guests: usize,
     lifetime: Duration,
@@ -108,10 +116,30 @@ impl Config {
             runtime,
             #[cfg(feature = "unkernel-wasmtime")]
             routes: BTreeMap::new(),
+            #[cfg(feature = "unkernel-wasmtime")]
+            networks: BTreeMap::new(),
             memory_mib: 96,
             max_guests: 4,
             lifetime: Duration::from_secs(600),
         })
+    }
+
+    /// Allow individual jobs to opt into a named private Ethernet segment.
+    /// Jobs on the same segment can communicate across cells.
+    #[cfg(feature = "unkernel-wasmtime")]
+    pub fn allow_network(mut self, name: &str, network: Network) -> Result<Self> {
+        ensure!(
+            (1..=64).contains(&name.len())
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
+            Validation
+        );
+        ensure!(
+            self.networks.insert(name.into(), network).is_none(),
+            Validation
+        );
+        Ok(self)
     }
 
     /// Grant an exact HTTP(S) GET endpoint to Wasmtime jobs that explicitly
@@ -406,7 +434,10 @@ impl Session {
                     &self.host.config,
                     id,
                     #[cfg(feature = "unkernel-wasmtime")]
-                    self.job.as_ref().and_then(|j| j.disk.clone()),
+                    self.job
+                        .as_ref()
+                        .map(|j| j.boot.clone())
+                        .unwrap_or_default(),
                 )
                 .await?;
                 // Keep private jobs accounted for through cancellation and reaping,

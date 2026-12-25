@@ -54,6 +54,7 @@ printf 'orders=%d total_cents=%d\n' "$orders" "$total"
 struct JobLog {
     compute: Option<Unkernel>,
     receipt: Option<String>,
+    oci_args: Vec<String>,
 }
 
 fn job(name: &str, mut input: Vec<u8>) -> Result<Job> {
@@ -103,7 +104,12 @@ impl Cell for JobLog {
                     input.extend(chunk);
                 }
                 let compute = self.compute.as_ref().context("compute disabled")?;
-                Some((compute, job(name, input)?.max_output_bytes(4096)))
+                let command = if name == "oci" {
+                    Job::oci(self.oci_args.clone())
+                } else {
+                    job(name, input)?
+                };
+                Some((compute, command.max_output_bytes(4096)))
             } else {
                 ensure!(request.method == "GET", "unsupported request");
                 None
@@ -164,10 +170,11 @@ impl Cell for JobLog {
 }
 
 fn main() -> Result<()> {
-    const USAGE: &str = "usage: native-unkernel [logs|orders|alpine|debian|volume] (run | once KEY | status KEY | history) [DATA_DIR] [KERNEL]";
+    const USAGE: &str = "usage: native-unkernel [logs|orders|alpine|debian|volume|oci] (run | once KEY | status KEY | history) [DATA_DIR] [KERNEL] [ROOTFS SHA256 [ARG ...]]";
     let mut args = std::env::args_os().skip(1);
     let first = args.next().context(USAGE)?;
     let (name, action) = match first.to_str() {
+        Some("oci") => ("oci", args.next().context(USAGE)?),
         Some("volume") => ("volume", args.next().context(USAGE)?),
         Some("logs") => ("logs", args.next().context(USAGE)?),
         Some("orders") => ("orders", args.next().context(USAGE)?),
@@ -184,6 +191,7 @@ fn main() -> Result<()> {
     } else {
         None
     };
+    let mut oci_args = Vec::new();
     let mut body = Vec::new();
     let directory = args
         .next()
@@ -196,7 +204,7 @@ fn main() -> Result<()> {
                     .next()
                     .map(PathBuf::from)
                     .unwrap_or_else(|| "tools/qualification/unkernel/unkernel.wasm".into());
-                ensure!(args.next().is_none(), USAGE);
+                ensure!(name == "oci" || args.next().is_none(), USAGE);
                 if matches!(name, "logs" | "orders") {
                     std::io::stdin().lock().take(4097).read_to_end(&mut body)?;
                     ensure!(body.len() <= 4096, "input exceeds 4 KiB");
@@ -226,6 +234,25 @@ fn main() -> Result<()> {
                         .context("run python3 tools/qualification/unkernel/fetch.py --distros")?;
                     image = image.with_distro(distro, disk)?;
                 }
+                if name == "oci" {
+                    let root = args.next().context(USAGE)?;
+                    let digest = args
+                        .next()
+                        .and_then(|v| v.into_string().ok())
+                        .context(USAGE)?;
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "CLI reads the packaged root before starting the node"
+                    )]
+                    let disk = std::fs::read(root)?;
+                    image = image.with_rootfs(disk, &digest)?;
+                    for arg in args {
+                        oci_args.push(
+                            arg.into_string()
+                                .map_err(|_| anyhow::anyhow!("expected UTF-8 OCI arguments"))?,
+                        );
+                    }
+                }
                 let image = Arc::new(image);
                 let config = Config::wasmtime(CLASS, image, Ownership::LocalChecksAndExpiry)?
                     .limits(1, 96, Duration::from_secs(60))?;
@@ -244,6 +271,7 @@ fn main() -> Result<()> {
             Arc::new(JobLog {
                 compute: compute.clone(),
                 receipt: receipt.clone(),
+                oci_args: oci_args.clone(),
             })
         })
         .await?;

@@ -36,7 +36,7 @@ impl Run {
     pub async fn spawn(
         config: &Config,
         id: String,
-        #[cfg(feature = "unkernel-wasmtime")] disk: Option<super::wasm::Disk>,
+        #[cfg(feature = "unkernel-wasmtime")] boot: super::wasm::Boot,
     ) -> Result<Arc<Self>> {
         let (exit, observed) = watch::channel(None);
         let stop = CancellationToken::new();
@@ -49,7 +49,7 @@ impl Run {
             Runtime::Wasmtime(image) => Driver::Wasmtime(Box::new(super::wasm::Guest::boot(
                 config,
                 image.clone(),
-                disk,
+                boot,
                 stop.clone(),
                 exit,
             )?)),

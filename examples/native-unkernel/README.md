@@ -103,6 +103,38 @@ python3 tools/qualification/unkernel/fetch.py --distros
 ./target/debug/examples/native-unkernel debian run
 ```
 
+## Run a packaged OCI image
+
+Use [pack_oci.py](../../tools/qualification/unkernel/pack_oci.py) with a trusted
+local Linux ARM64 image. Packaging uses Docker to flatten the target without
+starting it. A separate local builder with `mke2fs` creates the read-only
+ext4 root. The default builder is `debian:bookworm-slim`. On x86 hosts use
+`--builder` to select a separate native builder tag.
+
+```sh
+tools=tools/qualification/unkernel
+job=./target/debug/examples/native-unkernel
+work=$(mktemp -d)
+digest=$(python3 "$tools/pack_oci.py" debian:bookworm-slim "$work/root.ext4")
+"$job" oci run "$work/data" "$tools/unkernel.wasm" "$work/root.ext4" "$digest" \
+  /bin/sh -ec 'cat /etc/os-release; uname -m'
+```
+
+Pin the resulting SHA-256 with your deployment. The Rust host verifies it with
+`Image::with_rootfs`. The [launcher](../../tools/qualification/unkernel/pack_oci.py)
+uses the image's working directory, environment and entrypoint. Extra arguments
+replace its default command. Treat the disk as sensitive if the image contains
+private configuration.
+
+The image must have a working `/bin/sh`, standard Linux tools and a root user.
+Non-root USER settings, other CPU architectures and existing launcher paths
+are rejected. Docker runtime settings such as published ports, mounts, resource
+limits and health checks do not transfer. Docker and Python are only needed
+when packaging or testing.
+
+To check the Debian example with the runtime's host `PATH` empty, run
+`python3 "$tools/smoke_oci.py" "$job" "$tools/unkernel.wasm"` in the same shell.
+
 ## How it works
 
 [The embedded host](host.rs) sends one in-process request to a named cell.

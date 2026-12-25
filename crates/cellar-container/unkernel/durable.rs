@@ -95,7 +95,8 @@ impl Unkernel {
             return Ok(old);
         }
         db.sync().await?;
-        let outcome = match Box::pin(self.execute_job(context, job)).await {
+        let outcome = match Box::pin(self.execute_job(context, job, super::job::Mode::Fresh)).await
+        {
             Ok(done) => {
                 let outcome = JobState::Completed(done.output);
                 db.transaction_sync(|tx| {

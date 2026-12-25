@@ -91,7 +91,7 @@ Cellar reserves the key in the cell's `unkernel_jobs` table and syncs before
 booting. This also commits earlier writes. Call outside a transaction.
 
 A repeated key returns the stored state. Changed arguments, files, output budget, backend,
-root image, volume name or HTTP grants fail the comparison. Use versioned keys for changes
+root image, volume name, network alias or HTTP grants fail the comparison. Use versioned keys for changes
 in application semantics. Preserve the table for as long as retries are possible.
 
 `Job::cancel_on` accepts an AbortSignal. Cancellation can stop further work
@@ -140,6 +140,30 @@ processes and other SQLite data alone. Use a new key to run a new job after
 restore. Call these operations outside a transaction. Their storage sync
 also commits earlier writes.
 
+## Live VM checkpoints
+
+The native backend can preserve guest RAM, running Linux processes and the
+disposable root overlay between jobs. Linux parks its tasks at a consistent
+point. Cellar retires the original guest before returning the checkpoint.
+
+```rust,no_run
+use cellar::sdk::{containers::ExecOutput, Context};
+use cellar_container::unkernel::{Job, Unkernel};
+
+async fn resume_work(compute: &Unkernel, context: &Context) -> anyhow::Result<ExecOutput> {
+    let setup = Job::new(["sh", "-ec", "echo prepared > /tmp/session"]);
+    let (result, snapshot) = compute.checkpoint(context, setup).await?;
+    anyhow::ensure!(result.exit_code == 0);
+    compute.resume(context, snapshot, Job::new(["cat", "/tmp/session"])).await
+}
+```
+
+The opaque snapshot consumes one guest RAM allocation. Resume consumes the
+snapshot. It requires the same provider, execution domain, cell and ownership
+epoch. Neither job may attach a writable volume, Ethernet or HTTP grants. Host
+connections and terminal handles do not survive. Use disk snapshots or SQLite
+for recovery across host restarts.
+
 ## Native images and HTTP
 
 Attach the verified Alpine or Debian [root disk](unkernel/wasm/block.rs) with
@@ -149,7 +173,9 @@ in host memory once per image. Writes use a disposable guest overlay.
 For a prepared unkernel root, use `Image::with_rootfs(bytes, sha256)` with a
 trusted lowercase digest pinned separately. The host checks the digest,
 EROFS or ext4 magic and `kwroot` label. Supply compatible userspace and init.
-The host does not pull registries, unpack OCI layers or interpret a Dockerfile.
+For a trusted local ARM64 OCI image, [package the root](../../examples/native-unkernel/README.md#run-a-packaged-oci-image)
+before deployment. `Job::oci` calls the packaged launcher. Jobs require no
+registry connection or Docker daemon.
 
 The host can grant fixed GET and POST endpoints to selected Wasmtime jobs.
 
@@ -183,17 +209,46 @@ Requests run sequentially, at most eight per job, with up to 256 KiB per respons
 and 1 MiB total. The helper emits the binary body. Redirects, non-2xx status
 and unknown routes fail the job. Keep `/tmp/.cellar-http` free for the helper.
 
+## Private Ethernet
+
+A named [Network](unkernel/network.rs) connects native jobs on one host.
+Grant a segment in the provider configuration and opt in per job. The guest
+can then configure `eth0` and use Linux networking, including TCP and UDP.
+
+```rust,no_run
+use cellar_container::unkernel::{Config, Job, Network};
+
+fn private_job(config: Config) -> anyhow::Result<(Config, Job)> {
+    let network = Network::default();
+    let config = config.allow_network("private", network)?;
+    let job = Job::new(["sh", "-ec",
+        "ip link set eth0 up; ip addr add 192.0.2.1/24 dev eth0; ip addr show eth0"])
+        .network("private");
+    Ok((config, job))
+}
+```
+
+Each segment is a trust boundary. All attached jobs can communicate across
+cells. Use distinct segments for isolation. The switch limits each segment
+to 64 ports and queues 128 frames per port, up to 2,048 bytes each. Excess
+traffic drops. The [integration test](tests/unkernel.rs) exchanges TCP data
+between two guests.
+
+There is no built-in gateway, DHCP, DNS or internet route. A host application
+can use `Network::attach` to connect a gateway through `EthernetPort`. Enforce
+egress policy there. Ethernet traffic does not go through the HTTP helper.
+
 ## Lifetime and limits
 
 | Concern | Behavior |
 | --- | --- |
 | State | Events of the same cell and ownership epoch on this host can share a guest. Keep durable progress in cell storage. |
 | Start | A second start replaces the guest. The default entrypoint sleeps until signalled. Custom commands and environment variables stay inside the guest. |
-| Isolation | No guest network device or host mounts. Only opt-in native volumes persist. Guest programs run as guest root by default. Use trusted workloads. |
+| Isolation | Ethernet is opt-in. No host mounts. Only opt-in native volumes persist. Guest programs run as guest root by default. Use trusted workloads. |
 | Ownership | An old owner cannot use a new epoch's guest. Already accepted work can finish. The old guest can remain until expiry or host shutdown. |
 | Resources | Configure guest count, RAM per guest and hard lifetime with `Config::limits`. Budget for runtime overhead separately. Wasmtime limits each guest to 512 Linux tasks. Guest RAM does not cap host CPU or memory. |
 | I/O | Commands, process pipes, terminals, files and guest loopback HTTP. HTTP replies are buffered up to the body limit, including through Workers ports. |
-| Controls | HUP, INT, KILL and TERM. No unrestricted internet, live VM snapshots, labels, raw sockets, WebSockets or Docker images. |
+| Controls | HUP, INT, KILL and TERM. No built-in internet routing, cross-host VM migration or direct OCI registry pulls. |
 | Failure | An interrupted effect can retire the entire guest. A lost response leaves the outcome unknown. Never retry a mutation on that basis. |
 | Placement | Direct cells only. This provider cannot fence a shared Raft leader or recover a named sandbox on a different host. |
 

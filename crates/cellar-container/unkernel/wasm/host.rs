@@ -13,9 +13,15 @@ use std::{
 use tokio_util::sync::CancellationToken;
 use wasmtime::{SharedMemory, Val};
 
-const ARGS: [&[u8]; 2] = [b"vmlinux\0", b"console=hvc0 rdinit=/init\0"];
+// Even with kwdata mounted, only /data should persist. Keep the root overlay in RAM.
+const ARGS: [&[u8]; 2] = [
+    b"vmlinux\0",
+    b"console=hvc0 rdinit=/init kw.root=initramfs\0",
+];
 
 pub(super) struct Host {
+    pub port: Option<super::super::EthernetPort>,
+    frame: Option<bytes::Bytes>,
     pub data: Option<super::disk::Data>,
     pub disk: Option<Arc<[u8]>>,
     pub irq: usize,
@@ -24,6 +30,8 @@ pub(super) struct Host {
     initrd: Arc<[u8]>,
     pos: usize,
     start: Instant,
+    offset: u64,
+    capture: Option<(super::vsock::Capture, u32, usize)>,
 }
 
 fn region(m: &SharedMemory, p: usize, len: usize) -> Result<&[AtomicU8]> {
@@ -72,9 +80,13 @@ impl Host {
             initrd,
             pos: 0,
             disk: None,
+            port: None,
+            frame: None,
             data: None,
             irq: 0,
             start: asyncrt::instant(),
+            offset: 0,
+            capture: None,
         }
     }
 
@@ -82,14 +94,46 @@ impl Host {
         if clock == 0 {
             (asyncrt::wall_ms().max(0) as u64) * 1_000_000
         } else {
-            self.start.elapsed().as_nanos() as u64
+            self.offset
+                .saturating_add(self.start.elapsed().as_nanos() as u64)
         }
+    }
+
+    pub(super) fn restore(&mut self, m: &SharedMemory, state: &super::Checkpoint) -> Result<()> {
+        ensure!(
+            m.data_size() == state.memory.len(),
+            "snapshot size mismatch"
+        );
+        put(m, 0, &state.memory)?;
+        put(m, self.irq, &0u32.to_le_bytes())?;
+        self.bus.restore(state);
+        self.offset = state.monotonic;
+        self.start = asyncrt::instant();
+        Ok(())
     }
 
     fn service(&mut self, m: &SharedMemory, wait: Duration) -> Result<()> {
         ensure!(!self.stop.is_cancelled(), "stopped");
-        if self.bus.pump(wait)? {
-            let bits = u32::from_le_bytes(get(m, self.irq)?) | (1 << 6);
+        let wait = if self.port.is_some() {
+            wait.min(Duration::from_millis(5))
+        } else {
+            wait
+        };
+        let mut pending = if self.bus.pump(wait)? { 1 << 6 } else { 0 };
+        if self.frame.is_none() {
+            self.frame = self.port.as_ref().and_then(|p| p.try_receive());
+        }
+        if self.frame.is_some() {
+            pending |= 1 << 2;
+        }
+        if self.capture.is_none() {
+            self.capture = self.bus.take_checkpoint();
+            if self.capture.is_some() {
+                pending |= 1 << 8;
+            }
+        }
+        if pending != 0 {
+            let bits = u32::from_le_bytes(get(m, self.irq)?) | pending;
             put(m, self.irq, &bits.to_le_bytes())?;
         }
         Ok(())
@@ -113,6 +157,58 @@ impl Host {
             | "kw_host_jit_free"
             | "wasm_driver_virtio_init"
             | "wasm_driver_vsock_keep" => {}
+            // The kernel has parked Linux tasks here. kw_resume recreates
+            // their continuations from guest RAM, without copying host stacks.
+            "wasm_snapshot_point" => {
+                let Some((reply, cid, max)) = self.capture.take() else {
+                    return Ok(-16);
+                };
+                let status = args[0].unwrap_i32();
+                let saved = (|| {
+                    ensure!(status == 0, "kernel refused checkpoint ({status})");
+                    ensure!(self.bus.len() == 0, "vsock packets pending");
+                    Ok(super::Checkpoint {
+                        monotonic: self.now(1),
+                        memory: read(m, 0, m.data_size())?,
+                        cid,
+                        max,
+                    })
+                })();
+                let ok = saved.is_ok();
+                let _ = reply.send(saved);
+                return Ok(if ok || status != 0 { 0 } else { -16 });
+            }
+            "wasm_driver_net_init" => {
+                let Some(port) = &self.port else {
+                    return Ok(-19);
+                };
+                put(m, p(0), &port.mac())?;
+            }
+            "wasm_driver_net_send" => {
+                let Some(port) = &self.port else {
+                    return Ok(-19);
+                };
+                let len = p(1);
+                if !(14..=super::super::network::MAX_FRAME).contains(&len) {
+                    return Ok(-22);
+                }
+                if port.send(&read(m, p(0), len)?).is_err() {
+                    return Ok(-22);
+                }
+                return Ok(len as i32);
+            }
+            "wasm_driver_net_rx_len" => {
+                return Ok(self.frame.as_ref().map_or(0, |f| f.len() as i32))
+            }
+            "wasm_driver_net_recv" => {
+                if let Some(frame) = self.frame.take() {
+                    if p(0) != 0 {
+                        put(m, p(0), &frame[..frame.len().min(p(1))])?;
+                    }
+                    self.frame = self.port.as_ref().and_then(|port| port.try_receive());
+                    return Ok(frame.len() as i32);
+                }
+            }
             "wasm_driver_console_size" => return Ok(80 | (24 << 16)),
             "wasm_driver_vsock_init" => self.bus.init(a(0) as u32, a(1)),
             "wasm_driver_vsock_send" => {

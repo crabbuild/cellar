@@ -83,9 +83,79 @@ impl Cell for Root {
                     );
                 }
                 #[cfg(feature = "unkernel-wasmtime")]
+                "ethernet" => {
+                    let denied = self
+                        .0
+                        .run(&context, Job::new(["true"]).network("unknown"))
+                        .await;
+                    ensure!(denied.unwrap_err().is::<Validation>());
+                    let offline = self
+                        .0
+                        .run(
+                            &context,
+                            Job::new(["test", "!", "-e", "/sys/class/net/eth0"]),
+                        )
+                        .await?;
+                    ensure!(offline.exit_code == 0);
+                    let listen = "ip link set eth0 up; ip addr add 192.0.2.1/24 dev eth0; \
+                        echo cellar | timeout 7 nc -l -p 7000";
+                    let connect = "ip link set eth0 up; ip addr add 192.0.2.2/24 dev eth0; \
+                        for i in 1 2 3 4 5; do echo guest | nc -w 1 192.0.2.1 7000 && exit 0; \
+                        sleep 0.2; done; exit 1";
+                    let server = Job::new(["sh", "-ec", listen]).network("private");
+                    let client = Job::new(["sh", "-ec", connect]).network("private");
+                    let (a, b) = futures_util::join!(
+                        self.0.run(&context, server),
+                        self.0.run(&context, client)
+                    );
+                    let (a, b) = (a?, b?);
+                    ensure!(
+                        a.exit_code == 0
+                            && b.exit_code == 0
+                            && a.stdout == b"guest\n"
+                            && b.stdout == b"cellar\n",
+                        "server={:?} client={:?}",
+                        String::from_utf8_lossy(&a.stderr),
+                        String::from_utf8_lossy(&b.stderr)
+                    );
+                }
+                #[cfg(feature = "unkernel-wasmtime")]
+                "live" => {
+                    for job in [
+                        Job::new(["true"]).network("private"),
+                        Job::new(["true"]).volume("disk"),
+                    ] {
+                        ensure!(
+                            matches!(self.0.checkpoint(&context,job).await,Err(e) if e.is::<Validation>())
+                        );
+                    }
+                    let setup = "sleep 1234 </dev/null >/dev/null 2>&1 & \
+                        echo $! > /tmp/livepid; cat /tmp/livepid";
+                    let (out, saved) = self
+                        .0
+                        .checkpoint(&context, Job::new(["sh", "-ec", setup]))
+                        .await?;
+                    ensure!(out.exit_code == 0 && !out.stdout.is_empty());
+                    let verify = "pid=$(cat /tmp/livepid); kill -0 $pid; \
+                        cat /proc/$pid/comm; cat /tmp/livepid";
+                    let check = self
+                        .0
+                        .resume(&context, saved, Job::new(["sh", "-ec", verify]))
+                        .await?;
+                    ensure!(
+                        check.exit_code == 0
+                            && check.stdout == [b"sleep\n".to_vec(), out.stdout].concat(),
+                        "{check:?}"
+                    );
+                }
+                #[cfg(feature = "unkernel-wasmtime")]
                 phase @ ("volume-seed" | "volume-reopen") => {
-                    let job = Job::new(["sh", "-ec", "echo one >> /data/file; cat /data/file"])
-                        .volume("workspace");
+                    let job = Job::new([
+                        "sh",
+                        "-ec",
+                        "touch /etc/disposable; echo one >> /data/file; cat /data/file",
+                    ])
+                    .volume("workspace");
                     let JobState::Completed(out) =
                         self.0.run_once(&context, "write-once", job.clone()).await?
                     else {
@@ -107,7 +177,7 @@ impl Cell for Root {
                             .0
                             .run(
                                 &context,
-                                Job::new(["sh", "-ec", "cat /data/file; echo two > /data/file"])
+                                Job::new(["sh", "-ec", "test ! -e /etc/disposable; cat /data/file; echo two > /data/file"])
                                     .volume("workspace"),
                             )
                             .await?;
@@ -700,6 +770,26 @@ async fn exercise_http(
     );
     ensure!(provider.active_guests() == 0);
     Ok(())
+}
+
+#[cfg(feature = "unkernel-wasmtime")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the pinned unkernel kernel"]
+async fn live_checkpoint_and_ethernet() -> Result<()> {
+    use cellar_container::unkernel::Image;
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tools/qualification/unkernel/unkernel.wasm");
+    let image = Arc::new(Image::compile(&std::fs::read(path)?)?);
+    let config = Config::wasmtime("Counter", image, Ownership::LocalChecksAndExpiry)?;
+    let config = config.allow_network("private", Default::default())?;
+    exercise(
+        &tempfile::tempdir()?,
+        config,
+        2,
+        120,
+        &[("live", 0), ("ethernet", 0)],
+    )
+    .await
 }
 
 #[cfg(feature = "unkernel-wasmtime")]
