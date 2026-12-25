@@ -188,6 +188,7 @@ async fn missing_copy_cannot_credit_a_probe_or_a_shorter_cold_tail() -> anyhow::
 }
 
 struct SyncFault {
+    hint_error: Option<io::ErrorKind>,
     fail_sync: bool,
     fail_write: bool,
     calls: Arc<std::sync::Mutex<Vec<&'static str>>>,
@@ -205,6 +206,11 @@ impl HostFileIo for SyncFault {
     }
 
     fn write_all_at(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        if offset == 0 {
+            self.calls.lock().unwrap().push("fill");
+            assert_eq!(bytes, &[UNUSED; BLOCK]);
+            return Ok(());
+        }
         self.calls.lock().unwrap().push("publish");
         assert_eq!(offset, (LIMIT + BLOCK) as u64);
         assert_eq!(bytes, &[1; PUBLICATION]);
@@ -213,6 +219,11 @@ impl HostFileIo for SyncFault {
         } else {
             Ok(())
         }
+    }
+
+    fn start_writeback(&mut self) -> io::Result<()> {
+        self.calls.lock().unwrap().push("submit");
+        self.hint_error.map_or(Ok(()), |kind| Err(kind.into()))
     }
 
     fn file_len(&mut self) -> io::Result<u64> {
@@ -234,6 +245,7 @@ fn either_sync_failure_refuses_the_commit() {
         let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut files = ["first", "second"].map(|name| {
             HostFile::from_io(SyncFault {
+                hint_error: None,
                 fail_sync: name == fail,
                 fail_write: fail == "publish",
                 calls: calls.clone(),
@@ -428,4 +440,58 @@ fn publication_survives_missing_headers_and_detects_stale_authority() -> anyhow:
         assert_eq!(end, if mask == 15 { 2 } else { 1 });
     }
     Ok(())
+}
+
+#[test]
+fn only_unsupported_writeback_can_be_ignored_during_setup() {
+    for hint_error in [
+        None,
+        Some(io::ErrorKind::Unsupported),
+        Some(io::ErrorKind::Other),
+    ] {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut file = HostFile::from_io(SyncFault {
+            hint_error,
+            fail_sync: false,
+            fail_write: false,
+            calls: calls.clone(),
+            name: "sync",
+        });
+        let result = stage_fill(&mut file, &[UNUSED; BLOCK]);
+        assert_eq!(result.is_ok(), hint_error != Some(io::ErrorKind::Other));
+        assert_eq!(*calls.lock().unwrap(), ["fill", "submit"]);
+    }
+}
+
+#[tokio::test]
+async fn active_cursor_rechecks_the_original_marker_before_writing() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let domain = test_domain(root.path())?;
+    let result = domain
+        .run(async {
+            let store = FollowerStore::new(root.path(), None, "node");
+            store.persist(LEADER, state(0))?;
+            for seq in 1..=3 {
+                assert!(store.append(request(seq, 8)).await.ok);
+            }
+            let dir = store.dir(LEADER);
+            let marker = dir.join("state.json");
+            let saved = DirectFileSystem.read(&marker)?;
+            let images = NAMES.map(|name| DirectFileSystem.read(&dir.join(name)).unwrap());
+            // A valid marker for a different checkpoint cannot authorize this chain.
+            let other = follower_state::encode_checkpoint(LEADER, "node", state(2), true)?;
+            DirectFileSystem.write(&marker, &other)?;
+            assert!(store.append(request(4, 8)).await.epoch.is_none());
+            for (name, before) in NAMES.into_iter().zip(images) {
+                assert_eq!(DirectFileSystem.read(&dir.join(name))?, before);
+            }
+            DirectFileSystem.write(&marker, &saved)?;
+            drop(store);
+            let cold = FollowerStore::new(root.path(), None, "node");
+            assert_eq!(cold.tail(&tail()).await?.range.end, 3);
+            anyhow::Ok(())
+        })
+        .await?;
+    domain.shutdown().await;
+    result
 }
