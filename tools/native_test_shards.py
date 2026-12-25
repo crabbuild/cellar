@@ -104,7 +104,7 @@ SHARDS = (
     --test=restore_inventory --test=routing_cache --test=rpc_control_allocation
     --test=rpc_response_ownership --test=sandbox_fleet --test=sdk_events --test=service --test=sql
     --test=startup_confirmation --test=stream_snapshot --test=stream_snapshot_cache --test=streaming
-    --test=streams --test=supervision --test=supervision_fleet --test=vercel --test=web
+    --test=streams --test=supervision --test=supervision_fleet --test=unkernel --test=vercel --test=web
     --test=websocket
     """,
     # Cell-group fixtures, fence to hibernate.
