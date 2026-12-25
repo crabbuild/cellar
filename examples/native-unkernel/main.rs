@@ -118,6 +118,10 @@ fn main() -> Result<()> {
                     .map(PathBuf::from)
                     .unwrap_or_else(|| "tools/qualification/unkernel/unkernel.wasm".into());
                 ensure!(args.next().is_none(), USAGE);
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "The CLI loads the operator's kernel before the Cellar node starts"
+                )]
                 let bytes = std::fs::read(&kernel).with_context(|| {
                     format!(
                         "read {} (run python3 tools/qualification/unkernel/fetch.py first)",
