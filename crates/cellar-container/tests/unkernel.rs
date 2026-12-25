@@ -6,7 +6,7 @@
 use anyhow::{ensure, Result};
 use cellar::sdk::*;
 use cellar_container::{
-    unkernel::{Config, Unkernel},
+    unkernel::{Config, Job, Unkernel},
     Adapter, Limits, Operation, Ownership, Validation,
 };
 use serde_json::{json, Value};
@@ -15,7 +15,7 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 #[path = "../../cellar-javascript/tests/support/native.rs"]
 mod native;
 
-struct App(Adapter);
+struct App(Arc<Unkernel>);
 
 impl Application for App {
     fn invoke(self: Arc<Self>, context: Context, event: Invocation) -> HandlerFuture<Output> {
@@ -49,7 +49,7 @@ impl Application for App {
     }
 }
 
-struct Root(Adapter);
+struct Root(Arc<Unkernel>);
 
 impl Cell for Root {
     fn invoke(self: Arc<Self>, context: Context, event: Invocation) -> HandlerFuture<Output> {
@@ -58,7 +58,7 @@ impl Cell for Root {
             let Invocation::Fetch(request) = event else {
                 return Ok(Output::Done);
             };
-            let session = self.0.session();
+            let session = Adapter::new(self.0.clone()).session();
             let limits = Limits {
                 max_body_bytes: 8192,
             };
@@ -68,6 +68,66 @@ impl Cell for Root {
             let start = async || call(Start, json!({"options":{}})).await;
             let file = "/tmp/data ' ?é";
             match request.url.rsplit('/').next().unwrap() {
+                "job" => {
+                    let job = Job::new([
+                        "sh",
+                        "-ec",
+                        r#"cat "$1"; cat "$2" >&2; exit 9"#,
+                        "test",
+                        "/tmp/a b",
+                        "/tmp/c",
+                    ])
+                    .file("/tmp/a b", [0, 255])
+                    .file("/tmp/c", [128, 42])
+                    .max_output_bytes(4);
+                    let result = self.0.run(&context, job).await?;
+                    ensure!(result.stdout == [0, 255] && result.stderr == [128, 42]);
+                    ensure!(result.exit_code == 9);
+                }
+                "job-errors" => {
+                    let bad = Job::new(["cat"]).file("../bad", []);
+                    ensure!(self
+                        .0
+                        .run(&context, bad)
+                        .await
+                        .unwrap_err()
+                        .is::<Validation>());
+                    let missing = Job::new(["true"]).file("/no-such-dir/data", b"x");
+                    ensure!(self.0.run(&context, missing).await.is_err());
+                    ensure!(self.0.active_guests() == 0);
+                    let large =
+                        Job::new(["sh", "-ec", "printf ab; printf cd >&2"]).max_output_bytes(3);
+                    ensure!(self.0.run(&context, large).await.is_err());
+                    ensure!(self.0.active_guests() == 0);
+                    let clean = Job::new(["sh", "-ec", "test ! -e '/tmp/a b' && test ! -e /tmp/c"]);
+                    ensure!(self.0.run(&context, clean).await?.exit_code == 0);
+                }
+                "job-cancel" => {
+                    let work = self.0.run(&context, Job::new(["sleep", "30"]));
+                    ensure!(cellar::asyncrt::timeout(Duration::from_secs(1), work)
+                        .await
+                        .is_err());
+                    cellar::asyncrt::timeout(Duration::from_secs(5), async {
+                        while self.0.active_guests() != 0 {
+                            cellar::asyncrt::sleep(Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await?;
+                }
+                "job-full" => {
+                    ensure!(session.running_snapshot(&context)?);
+                    let denied = self.0.run(&context, Job::new(["true"])).await;
+                    ensure!(denied.unwrap_err().is::<Validation>());
+                    ensure!(session.running_snapshot(&context)?);
+                }
+                "parallel" => {
+                    let job = |data: u8| Job::new(["cat", "/tmp/data"]).file("/tmp/data", [data]);
+                    let (a, b) = futures_util::join!(
+                        self.0.run(&context, job(1)),
+                        self.0.run(&context, job(2))
+                    );
+                    ensure!(a?.stdout == [1] && b?.stdout == [2]);
+                }
                 "start" => {
                     ensure!(!session.running_snapshot(&context)?);
                     for options in [
@@ -243,7 +303,11 @@ fn configuration_requires_explicit_ownership_and_host_paths() {
 }
 
 const LIFECYCLE: &[(&str, usize)] = &[
+    ("job", 0),
+    ("job-errors", 0),
+    ("job-cancel", 0),
     ("start", 1),
+    ("job-full", 1),
     ("full", 1),
     ("files", 0),
     ("replace", 0),
@@ -280,7 +344,13 @@ async fn embedded_wasmtime_without_node() -> Result<()> {
         config()?,
         2,
         120,
-        &[("start", 1), ("busy", 1), ("files", 0)],
+        &[
+            ("parallel", 0),
+            ("start", 1),
+            ("job", 1),
+            ("busy", 1),
+            ("files", 0),
+        ],
     )
     .await?;
     exercise(&directory, config()?, 1, 6, EXPIRY).await
@@ -329,7 +399,7 @@ async fn exercise(
     )?));
     let (node, address) = native::start_configured(
         directory.path(),
-        Arc::new(App(Adapter::new(provider.clone()))),
+        Arc::new(App(provider.clone())),
         |config, _, _| {
             config.runtime.handler_budget = Duration::from_secs(15);
             config.actor.core.operation_deadline_ms = Some(20_000);

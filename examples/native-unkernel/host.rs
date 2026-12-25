@@ -9,7 +9,7 @@ use cellar::{
     fleet::LoadedDeployment,
     sdk::*,
 };
-use http_body_util::{BodyExt, Empty};
+use http_body_util::{BodyExt, Full};
 use rand::RngCore;
 use serde_json::Value;
 use std::{path::PathBuf, sync::Arc, time::Duration};
@@ -120,11 +120,11 @@ impl Host {
         })
     }
 
-    pub async fn call(&self, name: &str, method: &str) -> Result<Value> {
+    pub async fn call(&self, name: &str, method: &str, body: Bytes) -> Result<Value> {
         let request = hyper::Request::builder()
             .method(method)
             .uri(format!("http://local/{name}"))
-            .body(Empty::<Bytes>::new())?;
+            .body(Full::new(body))?;
         let response = self.ingress.call(request).await;
         let status = response.status();
         let bytes = response.into_body().collect().await?.to_bytes();

@@ -28,25 +28,47 @@ the digest and compiles the image synchronously. Share it before serving request
 Native execution requires no Node.js, JavaScript SDK or Docker installation.
 
 This example uses `anyhow` and reads `unkernel.wasm` from the working directory.
-Keep the adapter in your application and open a session for each invocation.
+Keep the provider in your application and pass the cell context to each job.
 
 ```rust,no_run
+use cellar::sdk::{containers::ExecOutput, Context};
 use cellar_container::{
-    unkernel::{Config, Image, Unkernel},
-    Adapter, Ownership,
+    unkernel::{Config, Image, Job, Unkernel},
+    Ownership,
 };
 use std::sync::Arc;
 
-fn main() -> anyhow::Result<()> {
+fn provider() -> anyhow::Result<Unkernel> {
     let bytes = std::fs::read("unkernel.wasm")?;
     let image = Arc::new(Image::compile(&bytes)?);
-    let config = Config::wasmtime("Counter", image, Ownership::LocalChecksAndExpiry)?;
-    let provider = Arc::new(Unkernel::new(config));
-    let adapter = Adapter::new(provider);
-    let _session = adapter.session();
-    Ok(())
+    let config = Config::wasmtime("JobLog", image, Ownership::LocalChecksAndExpiry)?;
+    Ok(Unkernel::new(config))
+}
+
+async fn count_lines(
+    compute: &Unkernel,
+    context: &Context,
+    data: Vec<u8>,
+) -> anyhow::Result<ExecOutput> {
+    let job = Job::new(["wc", "-l", "/tmp/input"])
+        .file("/tmp/input", data)
+        .max_output_bytes(4096);
+    compute.run(context, job).await
 }
 ```
+
+[Each job](unkernel/job.rs) gets a private guest within the provider's capacity.
+A job leaves existing shells alone. Supply up to 32 distinct absolute file paths
+under existing directories and at most 1 MiB of input in total. Files use mode
+`0600`. Only use trusted commands. Pass request data through files.
+
+The result holds byte vectors `stdout` and `stderr` and an integer `exit_code`,
+including nonzero exits. The combined output limit defaults to 64 KiB and can
+reach 1 MiB. Overflow fails the job. The provider waits for teardown on success
+and failure. Dropping the future requests cancellation and the supervisor reaps
+the guest before releasing capacity. No job is retried.
+
+## Runtime options
 
 Each [Wasmtime guest](unkernel/wasm/kernel.rs) runs on a blocking task in the
 execution domain. Linux tasks share RAM only within one guest. The host implements
@@ -57,7 +79,7 @@ For the separate Node backend, enable `cellar-container/unkernel` and use
 24.20+ and the [installed package](../../tools/qualification/unkernel/package.json).
 Both features are opt-in. The selected backend never falls back to the other.
 
-In Rust, open an [adapter session](README.md#choose-a-provider) per event. For
+For a reusable shell, open an [adapter session](README.md#choose-a-provider) per event. For
 JavaScript or Python, pass the provider to `Source::container_provider`. Declare the
 class in the Workers facade's `containers` list for [Durable Objects](../cellar-javascript/tests/support/unkernel.mjs).
 No Dockerfile or engine configuration is needed.

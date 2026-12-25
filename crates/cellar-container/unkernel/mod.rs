@@ -5,6 +5,7 @@
     any(not(doctest), feature = "unkernel-wasmtime"),
     doc = include_str!("../unkernel.md")
 )]
+mod job;
 #[cfg(feature = "unkernel")]
 mod node;
 mod process;
@@ -17,6 +18,8 @@ use crate::{
 };
 use anyhow::{ensure, Context as _, Result};
 use cellar::{asyncrt, sdk::Context};
+pub use job::Job;
+use job::JobGuest;
 use process::Run;
 use serde_json::{json, Value};
 #[cfg(feature = "unkernel")]
@@ -130,6 +133,7 @@ struct Key {
     domain: usize,
     scope: String,
     epoch: u64,
+    job: Option<u64>,
 }
 
 struct Host {
@@ -140,20 +144,26 @@ struct Host {
 
 /// A process-local provider. Share one instance across invocations of the configured class.
 #[derive(Clone)]
-pub struct Unkernel(Arc<Host>);
+pub struct Unkernel {
+    host: Arc<Host>,
+    job: Option<Arc<JobGuest>>,
+}
 
 impl Unkernel {
     pub fn new(config: Config) -> Self {
-        Self(Arc::new(Host {
-            config,
-            slots: Mutex::default(),
-            next: AtomicU64::new(1),
-        }))
+        Self {
+            job: None,
+            host: Arc::new(Host {
+                config,
+                slots: Mutex::default(),
+                next: AtomicU64::new(1),
+            }),
+        }
     }
 
     /// Number of unreaped guests, including boots and shutdowns.
     pub fn active_guests(&self) -> usize {
-        self.0
+        self.host
             .slots
             .lock()
             .unwrap()
@@ -162,6 +172,8 @@ impl Unkernel {
             .count()
     }
 }
+
+const MAX_BYTES: usize = 1024 * 1024;
 
 impl Provider for Unkernel {
     fn name(&self) -> &str {
@@ -181,7 +193,7 @@ impl Provider for Unkernel {
     }
 
     fn max_body_bytes(&self) -> usize {
-        1024 * 1024
+        MAX_BYTES
     }
 
     fn synchronous_running(&self) -> bool {
@@ -228,14 +240,16 @@ impl Provider for Unkernel {
 
     fn open(&self) -> Box<dyn ProviderSession> {
         Box::new(Session {
-            host: self.0.clone(),
-            id: self.0.next.fetch_add(1, Ordering::Relaxed),
+            host: self.host.clone(),
+            job: self.job.clone(),
+            id: self.host.next.fetch_add(1, Ordering::Relaxed),
             handles: Mutex::default(),
         })
     }
 }
 
 struct Session {
+    job: Option<Arc<JobGuest>>,
     host: Arc<Host>,
     id: u64,
     handles: Mutex<Option<Weak<Run>>>,
@@ -263,6 +277,7 @@ impl Session {
             domain: Arc::as_ptr(&asyncrt::services()) as usize,
             scope: cell.scope.clone(),
             epoch: cell.epoch,
+            job: self.job.as_ref().map(|_| self.id),
         })
     }
 
@@ -323,8 +338,15 @@ impl Session {
                 context.container_provider_authority()?;
                 let id = self.host.next.fetch_add(1, Ordering::Relaxed).to_string();
                 let run = Run::spawn(&self.host.config, id).await?;
-                context.container_provider_authority()?;
+                // Keep private jobs accounted for through cancellation and reaping,
+                // even if authority is lost while the guest is starting.
+                if let Some(job) = &self.job {
+                    job.attach(run.clone())?;
+                }
                 *slot.run.lock().unwrap() = Some(run.clone());
+                context
+                    .container_provider_authority()
+                    .inspect_err(|_| run.cancel())?;
                 run.start(input).await?;
                 Ok(json!(run.id))
             }

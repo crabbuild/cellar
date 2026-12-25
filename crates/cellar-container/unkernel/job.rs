@@ -1,0 +1,177 @@
+// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+use super::{Run, Unkernel, MAX_BYTES};
+use crate::{values::field, Adapter, Limits, Operation, Validation};
+use anyhow::{ensure, Context as _, Result};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use cellar::sdk::{
+    containers::{ExecOutput, FilePath},
+    Context,
+};
+use serde_json::{json, Value};
+use std::{
+    collections::HashSet,
+    sync::{Arc, OnceLock},
+};
+
+/// A command and its input files for one fresh Linux guest.
+#[derive(Clone)]
+#[must_use]
+pub struct Job {
+    command: Vec<String>,
+    files: Vec<(String, Vec<u8>)>,
+    max_output_bytes: usize,
+}
+
+impl Job {
+    /// Pass an executable and its arguments directly. No implicit shell is used.
+    pub fn new(command: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        Self {
+            command: command.into_iter().map(Into::into).collect(),
+            files: Vec::new(),
+            max_output_bytes: 65536,
+        }
+    }
+
+    /// Write a binary file with mode 0600 under an existing guest directory.
+    /// Use distinct canonical absolute paths. Up to 32 files and 1 MiB total.
+    pub fn file(mut self, path: impl Into<String>, data: impl Into<Vec<u8>>) -> Self {
+        self.files.push((path.into(), data.into()));
+        self
+    }
+
+    /// Bound stdout and stderr together (default 64 KiB, maximum 1 MiB).
+    /// Exceeding the limit fails the job instead of returning truncated data.
+    pub fn max_output_bytes(mut self, bytes: usize) -> Self {
+        self.max_output_bytes = bytes;
+        self
+    }
+
+    fn prepare(&self) -> Result<Value> {
+        ensure!(self.files.len() <= 32, "too many job files");
+        let mut paths = HashSet::new();
+        let mut remaining = MAX_BYTES;
+        for (path, data) in &self.files {
+            FilePath::new(path)?;
+            ensure!(
+                path != "/" && paths.insert(path),
+                "invalid or duplicate job destination"
+            );
+            remaining = remaining
+                .checked_sub(data.len())
+                .context("job input exceeds 1 MiB")?;
+        }
+        let input = json!({"options":{"cmd": self.command}, "max_bytes": self.max_output_bytes});
+        crate::native::validate(Operation::ExecOutput.name(), &input, &LIMITS)?;
+        super::validate(Operation::ExecOutput, &input)?;
+        Ok(input)
+    }
+}
+
+const LIMITS: Limits = Limits {
+    max_body_bytes: MAX_BYTES,
+};
+
+// Only the private session can publish this run. Retirement targets that
+// exact run even when cancellation interrupts an output gate or guest boot.
+#[derive(Default)]
+pub(super) struct JobGuest(OnceLock<Arc<Run>>);
+
+impl JobGuest {
+    pub(super) fn attach(&self, run: Arc<Run>) -> Result<()> {
+        ensure!(self.0.set(run).is_ok(), "job already started");
+        Ok(())
+    }
+}
+
+impl Drop for JobGuest {
+    fn drop(&mut self) {
+        if let Some(run) = self.0.get() {
+            run.cancel();
+        }
+    }
+}
+
+impl Unkernel {
+    /// Run a job in a private guest and await its retirement, even on failure.
+    /// A nonzero command exit is a result. Dropping this future cancels the
+    /// guest and its supervisor retains capacity until the worker has exited.
+    /// Never infer that a failed command was not executed or replay it automatically.
+    pub async fn run(&self, context: &Context, job: Job) -> Result<ExecOutput> {
+        let command = job.prepare().context(Validation)?;
+        let guest = Arc::new(JobGuest::default());
+        let session = Adapter::new(Arc::new(Self {
+            host: self.host.clone(),
+            job: Some(guest.clone()),
+        }))
+        .session();
+        let call = async |op, input| session.execute(context, op, input, &LIMITS).await;
+        let result = async {
+            call(Operation::Start, json!({"options":{}})).await?;
+            for (path, data) in job.files {
+                call(
+                    Operation::WriteFile,
+                    json!({
+                        "path":path, "data":STANDARD.encode(data), "mode":0o600
+                    }),
+                )
+                .await
+                .context("write job input")?;
+            }
+            let out = call(Operation::ExecOutput, command).await?;
+            Ok::<_, anyhow::Error>(ExecOutput {
+                exit_code: out["exit_code"].as_i64().context("missing exit code")?,
+                stdout: STANDARD.decode(field(&out, "stdout")?)?,
+                stderr: STANDARD.decode(field(&out, "stderr")?)?,
+            })
+        }
+        .await;
+        // This is local resource cleanup, independent of event authority.
+        if let Some(run) = guest.0.get() {
+            let cleanup = run.stop().await;
+            if let Err(error) = cleanup {
+                return match result {
+                    Err(primary) => {
+                        Err(primary.context(format!("guest cleanup also failed: {error}")))
+                    }
+                    Ok(_) => Err(error.context("retire job guest")),
+                };
+            }
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preflight_checks_command_and_budgets() {
+        assert!(Job::new(Vec::<String>::new()).prepare().is_err());
+        assert!(Job::new(["echo", "a\0b"]).prepare().is_err());
+        assert!(Job::new(["echo", &"a".repeat(65536)]).prepare().is_err());
+        let job = Job::new(["cat", "/tmp/a"]).file("/tmp/a", vec![0; MAX_BYTES]);
+        assert!(job.clone().max_output_bytes(MAX_BYTES).prepare().is_ok());
+        assert!(job
+            .clone()
+            .max_output_bytes(MAX_BYTES + 1)
+            .prepare()
+            .is_err());
+        assert!(job.file("/tmp/b", [1]).prepare().is_err());
+    }
+
+    #[test]
+    fn files_must_be_distinct_canonical_guest_destinations() {
+        for path in ["/", "relative", "/tmp/../a", "/tmp//a", "/tmp/a"] {
+            let job = Job::new(["true"]).file("/tmp/a", []).file(path, []);
+            assert!(job.prepare().is_err(), "{path}");
+        }
+        let mut job = Job::new(["true"]);
+        for i in 0..32 {
+            job = job.file(format!("/tmp/{i}"), []);
+        }
+        assert!(job.prepare().is_ok());
+        assert!(job.file("/tmp/32", []).prepare().is_err());
+    }
+}

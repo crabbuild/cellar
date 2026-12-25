@@ -75,8 +75,12 @@ impl Run {
         Ok(())
     }
 
-    pub async fn stop(&self) -> Result<()> {
+    pub fn cancel(&self) {
         self.stop.cancel();
+    }
+
+    pub async fn stop(&self) -> Result<()> {
+        self.cancel();
         self.wait().await.map(|_| ())
     }
 

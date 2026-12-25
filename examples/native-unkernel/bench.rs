@@ -125,7 +125,7 @@ async fn wave(
     let start = Instant::now();
     let results = join_all(names.iter().map(|name| async {
         let called = Instant::now();
-        let result = host.call(name, method).await;
+        let result = host.call(name, method, Default::default()).await;
         (called.elapsed(), result)
     }))
     .await;
@@ -177,7 +177,13 @@ async fn measure(
         }
         ensure!(provider.active_guests() == names.len());
         let warmed = rss()?;
-        for result in join_all(names.iter().map(|name| host.call(name, "DELETE"))).await {
+        for result in join_all(
+            names
+                .iter()
+                .map(|name| host.call(name, "DELETE", Default::default())),
+        )
+        .await
+        {
             result?;
         }
         ensure!(provider.active_guests() == 0);

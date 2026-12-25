@@ -42,11 +42,36 @@ The default data directory is `examples/.cellar/native-unkernel`. To choose path
 use `run DATA_DIR KERNEL` and `history DATA_DIR`. Pass the same directory both times.
 The default kernel is `tools/qualification/unkernel/unkernel.wasm`.
 
+## Analyze logs and total orders
+
+Use the same binary to pass data to two independent cells. Each accepts up to
+4 KiB of UTF-8 text without NUL, with one record per line.
+
+```sh
+job=./target/debug/examples/native-unkernel
+printf 'INFO started\nWARN retry\nERROR timeout\nERROR rollback\n' | "$job" logs run
+printf '1299\n2500\n499\n' | "$job" orders run
+printf '1299\noops\n' | "$job" orders run
+"$job" logs history
+"$job" orders history
+```
+
+| Cell | Input | Saved result |
+| --- | --- | --- |
+| `JOBS/logs` | Lines starting with `WARN ` or `ERROR ` | `errors=2 warnings=1` |
+| `JOBS/orders` | Whole cents from 0 to 999999 without leading zeros | `orders=3 total_cents=4298` |
+| `JOBS/orders` | Invalid second amount | Exit 2 with `invalid cents on line 2` on stderr |
+
+The host can successfully record a failed command. Inspect the returned
+`exit_code` for the guest's status. Each history reads only its cell's rows.
+
 ## How it works
 
-[The embedded host](host.rs) sends one in-process request to the named cell
-`JOBS/demo`. [The cell](main.rs) creates a guest, runs a fixed shell script with
-`uname` and `wc`, adds three scores from a temporary file, then destroys the guest.
+[The embedded host](host.rs) sends one in-process request to a named cell.
+[The cell](main.rs) selects a fixed script. The default `JOBS/demo` script runs
+`uname` and `wc` and adds three scores. The other scripts read request data
+from `/tmp/input`. [Unkernel::run](../../crates/cellar-container/unkernel/job.rs)
+boots a fresh guest, stages the files, executes the command and retires the guest.
 
 The cell decodes the output as UTF-8 and inserts stdout, stderr and the exit
 code with a parameterized SQL statement. A nonzero command exit is also a result.
@@ -57,7 +82,7 @@ See the [provider limits](../../crates/cellar-container/unkernel.md#lifetime-and
 
 ## Check persistence
 
-The [smoke test](smoke.py) runs two jobs in a temporary directory and checks the
+The [smoke test](smoke.py) runs five jobs in a temporary directory and checks the
 exact records after each restart with no host executables on the child's `PATH`.
 
 ```sh
