@@ -48,9 +48,15 @@ Each cycle rotates the hot owner across all servers. Within a rotation,
 compare baseline, candidate and Cello over HTTP, then compare candidate and
 Cello using their defaults. Starting order rotates and reverses on alternate
 cycles. Use `--cycles 2` to balance both orders. Use `--suite serial` for
-only the three-way HTTP comparison with one outstanding write.
+only the three-way comparison with one outstanding write.
 
-- For a depth sweep, repeat with `--candidate-pipeline 2`, `4` and `8` in
+Use `--transport http` or `--transport stream` in separate output directories
+to run just the three-way comparison over HTTP or ordered streams. Both
+options work with either suite. Streams use pipeline depth four with the
+explicit window disabled. The runner checks Cellar's startup transport and
+sets Cello's environment. These checks cannot detect runtime fallback.
+
+- For an HTTP depth sweep, repeat with `--candidate-pipeline 2`, `4` and `8` in
   separate directories. Only the candidate receives the override. The runner
   checks each startup report. The default depth is four.
 - Raw node samples include `durability.replication_latency` when available.

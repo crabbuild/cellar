@@ -62,7 +62,7 @@ def monitor(lab, bucket, job):
     return samples
 
 
-def audit(lab, node, bucket, pipeline):
+def audit(lab, node, bucket, pipeline, transport):
     state = json.loads(lab.guest(node, f"bash node.sh inspect {bucket}"))
     data = lab.guest(node, f"du -sk {bucket}/peerlog/*")
     replicas = {
@@ -74,7 +74,8 @@ def audit(lab, node, bucket, pipeline):
         f"grep -Eic ' ERROR |panic|fenced|shortfall|degraded' {bucket}.log || test $? = 1",
     )
     timing = (state.get("durability") or {}).get("replication_latency")
-    if pipeline is not None:
+    selected = None
+    if pipeline is not None or transport is not None:
         # Verify what the guest actually selected, including old binaries
         # which silently ignore the benchmark setting.
         observed = lab.guest(
@@ -87,13 +88,19 @@ for line in open(sys.argv[1]):
     except ValueError:
         continue
     if isinstance(item, dict) and item.get("event") == "embedded_node_started":
-        print(item.get("log_pipeline"))
+        print(json.dumps([item.get("log_pipeline"), item.get("log_transport")]))
 """,
         )
-        if observed != str(pipeline):
+        depth, selected = json.loads(observed)
+        if pipeline is not None and depth != pipeline:
             raise ValueError("candidate pipeline was not applied")
+        if transport is not None and selected != transport:
+            raise ValueError("requested transport was not applied")
+        if transport == "stream" and depth not in (None, 4):
+            raise ValueError("matched streams require pipeline depth four")
     return {
         "pipeline": pipeline,
+        "transport": selected,
         "replication_latency": timing,
         "owned": state["owned_cells"],
         "pressured": state["node_load"]["pressured"],
@@ -106,6 +113,7 @@ def trial(lab, spec, args):
     bucket = "fleet-" + spec["id"]
     engine = spec["engine"]
     pipeline = args.candidate_pipeline if engine == "candidate" else None
+    transport = args.transport if engine != "cello" else None
     lab.s3(bucket, "PUT")
     if engine == "cello":
         lab.guest("n1", f"bash node.sh deploy {bucket}")
@@ -135,7 +143,7 @@ def trial(lab, spec, args):
         samples = monitor(lab, bucket, job)
         rows = [json.loads(line) for line in job.result().splitlines()]
         end = lab.members(bucket)
-        nodes = {n: audit(lab, n, bucket, pipeline) for n in SERVERS}
+        nodes = {n: audit(lab, n, bucket, pipeline, transport) for n in SERVERS}
         for node in SERVERS:
             lab.guest(node, f"bash node.sh stop {bucket}")
         return {
@@ -157,7 +165,12 @@ def main():
     parser.add_argument("--candidate-pipeline", type=int, choices=(2, 4, 8))
     parser.add_argument("--cycles", type=int, default=1)
     parser.add_argument("--suite", choices=["full", "serial"], default="full")
+    parser.add_argument(
+        "--transport", choices=["http", "stream"], help="only run this peer transport"
+    )
     args = parser.parse_args()
+    if args.transport == "stream" and args.candidate_pipeline not in (None, 4):
+        parser.error("matched streams require pipeline depth four")
     if not 1 <= args.seconds <= 300 or args.cycles < 1:
         parser.error("Use 1–300 seconds and at least one cycle")
     args.out.mkdir(parents=True)
@@ -166,7 +179,8 @@ def main():
         "cycles": args.cycles,
         "candidate_pipeline": args.candidate_pipeline,
         "suite": args.suite,
-        "plan": schedule(args.cycles, args.suite),
+        "transport": args.transport,
+        "plan": schedule(args.cycles, args.suite, args.transport),
         "host": platform.platform(),
         "cpus": os.cpu_count(),
         "python": platform.python_version(),
