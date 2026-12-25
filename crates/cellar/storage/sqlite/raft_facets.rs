@@ -281,7 +281,7 @@ pub(super) fn alarm_edit(db: &Connection) -> Result<Option<Option<i64>>> {
 }
 
 fn directory_exists(parent: &Connection) -> Result<bool> {
-    let mut statement = parent.prepare(
+    let mut statement = parent.prepare_cached(
         "SELECT name,type,sql FROM main.sqlite_schema WHERE name COLLATE NOCASE IN (?1,?2) LIMIT 3",
     )?;
     let mut rows = statement.query([TABLE, ALLOCATOR])?;
