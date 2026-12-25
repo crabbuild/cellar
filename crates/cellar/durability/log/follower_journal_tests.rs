@@ -125,6 +125,11 @@ async fn rollover_preserves_live_rows_and_seal_across_restart() -> anyhow::Resul
             }
             let dir = store.dir(LEADER);
             assert!(store.journals.lock().unwrap()[LEADER].checkpoint.end > 1);
+            assert_eq!(store.latency.sync_a.snapshot()["count"], 9);
+            assert_eq!(store.latency.sync_b.snapshot()["count"], 9);
+            assert_eq!(store.latency.journal.snapshot()["count"], 9);
+            assert_eq!(store.latency.setup.snapshot()["count"], 1);
+            assert_eq!(store.latency.rollover.snapshot()["count"], 1);
             let anchor = DirectFileSystem.read(&dir.join("state.json"))?;
             assert!(store.append(request(11, 8)).await.ok);
             assert_eq!(DirectFileSystem.read(&dir.join("state.json"))?, anchor);
@@ -241,7 +246,7 @@ fn either_sync_failure_refuses_the_commit() {
             })
         });
         assert_eq!(
-            sync_pair(&mut files, BLOCK, &[1; PUBLICATION]).is_ok(),
+            sync_pair(&mut files, BLOCK, &[1; PUBLICATION], || 0).is_ok(),
             fail == "none"
         );
         let order = ["first", "publish", "second"];

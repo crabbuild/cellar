@@ -62,7 +62,7 @@ def monitor(lab, bucket, job):
     return samples
 
 
-def audit(lab, node, bucket):
+def audit(lab, node, bucket, pipeline):
     state = json.loads(lab.guest(node, f"bash node.sh inspect {bucket}"))
     data = lab.guest(node, f"du -sk {bucket}/peerlog/*")
     replicas = {
@@ -73,7 +73,28 @@ def audit(lab, node, bucket):
         node,
         f"grep -Eic ' ERROR |panic|fenced|shortfall|degraded' {bucket}.log || test $? = 1",
     )
+    timing = (state.get("durability") or {}).get("replication_latency")
+    if pipeline is not None:
+        # Verify what the guest actually selected, including old binaries
+        # which silently ignore the benchmark setting.
+        observed = lab.guest(
+            node,
+            f"python3 - {bucket}.log",
+            input="""import json, sys
+for line in open(sys.argv[1]):
+    try:
+        item = json.loads(line)
+    except ValueError:
+        continue
+    if isinstance(item, dict) and item.get("event") == "embedded_node_started":
+        print(item.get("log_pipeline"))
+""",
+        )
+        if observed != str(pipeline):
+            raise ValueError("candidate pipeline was not applied")
     return {
+        "pipeline": pipeline,
+        "replication_latency": timing,
         "owned": state["owned_cells"],
         "pressured": state["node_load"]["pressured"],
         "replica_kib": replicas,
@@ -84,12 +105,15 @@ def audit(lab, node, bucket):
 def trial(lab, spec, args):
     bucket = "fleet-" + spec["id"]
     engine = spec["engine"]
+    pipeline = args.candidate_pipeline if engine == "candidate" else None
     lab.s3(bucket, "PUT")
     if engine == "cello":
         lab.guest("n1", f"bash node.sh deploy {bucket}")
 
     def start(node):
         script = f"bash node.sh {engine} {bucket} {node} {lab.ips[node]} {spec['mode']}"
+        if pipeline is not None:
+            script = f"env CELLAR_PERF_LOG_PIPELINE={pipeline} {script}"
         lab.guest(node, f"nohup {script} >{bucket}.log 2>&1 </dev/null &")
 
     with ThreadPoolExecutor(3) as pool:
@@ -111,7 +135,7 @@ def trial(lab, spec, args):
         samples = monitor(lab, bucket, job)
         rows = [json.loads(line) for line in job.result().splitlines()]
         end = lab.members(bucket)
-        nodes = {n: audit(lab, n, bucket) for n in SERVERS}
+        nodes = {n: audit(lab, n, bucket, pipeline) for n in SERVERS}
         for node in SERVERS:
             lab.guest(node, f"bash node.sh stop {bucket}")
         return {
@@ -130,6 +154,7 @@ def main():
         parser.add_argument("--" + name, required=True, type=Path)
     parser.add_argument("--archives", type=Path)
     parser.add_argument("--seconds", type=int, default=6)
+    parser.add_argument("--candidate-pipeline", type=int, choices=(2, 4, 8))
     parser.add_argument("--cycles", type=int, default=1)
     parser.add_argument("--suite", choices=["full", "serial"], default="full")
     args = parser.parse_args()
@@ -139,6 +164,7 @@ def main():
     meta = {
         "seconds": args.seconds,
         "cycles": args.cycles,
+        "candidate_pipeline": args.candidate_pipeline,
         "suite": args.suite,
         "plan": schedule(args.cycles, args.suite),
         "host": platform.platform(),

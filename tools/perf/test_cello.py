@@ -107,6 +107,20 @@ class FleetComparison(unittest.TestCase):
                 for position in zip(*groups[:3]):
                     self.assertCountEqual(position, engines)
 
+    def test_pipeline_sweep_only_changes_the_candidate(self):
+        self.meta["candidate_pipeline"] = 8
+        perf.validate(self.data, self.spec, self.meta)
+        candidate = self.plan[1]
+        data = trial(candidate)
+        with self.assertRaisesRegex(ValueError, "pipeline"):
+            perf.validate(data, candidate, self.meta)
+        for node in data["nodes"].values():
+            node["pipeline"] = 8
+        perf.validate(data, candidate, self.meta)
+        data["nodes"]["n3"]["pipeline"] = 4
+        with self.assertRaisesRegex(ValueError, "pipeline"):
+            perf.validate(data, candidate, self.meta)
+
     def test_rejects_bad_evidence(self):
         for message, path, value in [
             ("epoch", ("end", "n2", "epoch"), 2),

@@ -68,6 +68,14 @@ def validate(data, spec, meta):
             f"{node} did not activate",
         )
         state = data["nodes"][node]
+        expected_depth = (
+            meta.get("candidate_pipeline") if spec["engine"] == "candidate" else None
+        )
+        require(
+            expected_depth in (None, 2, 4, 8)
+            and state.get("pipeline") == expected_depth,
+            f"{node} pipeline mismatch",
+        )
         require(state["owned"] == 32 + int(i == spec["rotation"]), f"{node} ownership")
         require(
             state["pressured"] is False and state["errors"] == 0, f"{node} unhealthy"

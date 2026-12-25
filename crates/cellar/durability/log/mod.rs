@@ -65,6 +65,7 @@ mod follower_index;
 mod follower_journal;
 mod follower_state;
 mod lane_batch;
+pub(crate) mod latency;
 mod profile;
 mod work;
 pub(crate) use profile::Profile;
@@ -1580,6 +1581,7 @@ struct FollowerPersistTiming {
 /// persists the seal mark before it sends the response, so the mark survives a
 /// follower restart. Only this current session layout is discovered.
 pub struct FollowerStore {
+    latency: Arc<latency::Follower>,
     profile: Option<Arc<Profile>>,
     root: PathBuf,
     filesystem: Arc<dyn cellar_ltx::FileSystem>,
@@ -1638,6 +1640,7 @@ impl FollowerStore {
             bucket,
             node: node.to_string(),
             logs: Mutex::new(HashMap::new()),
+            latency: Arc::default(),
             journals: Mutex::new(HashMap::new()),
             guards: Mutex::new(HashMap::new()),
             tail_transfers: Arc::new(tokio::sync::Semaphore::new(2)),
@@ -2322,6 +2325,7 @@ impl FollowerStore {
         let guard_started = mono_us();
         let _held = guard.lock().await;
         let guard_us = mono_us().saturating_sub(guard_started);
+        self.latency.guard.record(guard_us);
         let _emit = HandleTiming {
             handled,
             guard_us,
@@ -3075,7 +3079,7 @@ pub struct Member {
 #[doc(hidden)]
 pub struct LaneJob {
     pub req: Arc<AppendReq>,
-    /// Submission time, for the lane-wait split in the rtt event.
+    /// Submission time in monotonic microseconds, for the lane-wait split.
     pub enqueued: u64,
     /// The request's entry bytes, released from the stream window when the
     /// member answers.
@@ -3224,6 +3228,8 @@ pub struct FleetShipper {
     /// can never reorder appends at a follower — contiguity holds by
     /// construction and the follower needs no reorder state.
     lanes: Vec<tokio::sync::mpsc::UnboundedSender<LaneJob>>,
+    /// HTTP dequeue positions for this ensemble only. Never proof of persistence.
+    capture: Option<Arc<lane_batch::CaptureFlow>>,
     /// Rounds the ship loop may keep in flight at once.
     pipeline: usize,
     seq: std::sync::atomic::AtomicU64,
@@ -3272,6 +3278,12 @@ impl crate::ltx_repl::Shipper for FleetShipper {
 
     fn admit(&self) -> bool {
         self.stream.as_ref().is_none_or(|stream| stream.admit())
+            && self.capture.as_ref().is_none_or(|flow| {
+                flow.admit(
+                    self.seq.load(Ordering::Relaxed),
+                    self.outstanding.load(Ordering::Relaxed),
+                )
+            })
     }
 }
 
@@ -3440,7 +3452,7 @@ fn resolve_append(
         member = member.node,
         entries = batch.entry_count(),
         rounds = batch.following.len() + 1,
-        lane_wait_ms = started.saturating_sub(batch.first.enqueued),
+        lane_wait_ms = started.saturating_sub(batch.first.enqueued / 1000),
         rtt_ms = done.saturating_sub(started),
         write_ms,
         "append round trip completed"
@@ -3591,30 +3603,73 @@ pub async fn member_lane(
     policy: Arc<cellar_logic::log_evict::EvictionPolicy>,
     health: Arc<Mutex<cellar_logic::log_evict::FollowerHealth>>,
     tuning: LaneTuning,
-    mut jobs: tokio::sync::mpsc::UnboundedReceiver<LaneJob>,
+    jobs: tokio::sync::mpsc::UnboundedReceiver<LaneJob>,
     stop: crate::ltx_repl::StopToken,
 ) {
-    if tuning.stream_transport {
-        stream_lane(
-            &member, &transport, &policy, &health, &tuning, &mut jobs, &stop,
-        )
-        .await;
-        return;
+    MemberLane {
+        member,
+        transport,
+        policy,
+        health,
+        tuning,
     }
-    let mut carry = None;
-    loop {
-        let job = crate::asyncrt::select_biased! {
-            "a stop signal that ties queued work prevents the lane from taking another job";
-            _ = stop.stopped() => break,
-            job = LaneBatch::receive(&mut jobs, &mut carry) => job,
-        };
-        let Some(batch) = job else { break };
-        let work = http_append_job(&member, &transport, &policy, &health, &tuning, batch);
-        tokio::pin!(work);
-        crate::asyncrt::select_biased! {
-            "a stop signal that ties one-shot completion ends the lane before more work";
-            _ = stop.stopped() => break,
-            _ = &mut work => {},
+    .run(jobs, stop, None)
+    .await
+}
+
+struct MemberLane {
+    member: Member,
+    transport: Arc<dyn LogTransport>,
+    policy: Arc<cellar_logic::log_evict::EvictionPolicy>,
+    health: Arc<Mutex<cellar_logic::log_evict::FollowerHealth>>,
+    tuning: LaneTuning,
+}
+
+impl MemberLane {
+    async fn run(
+        self,
+        mut jobs: tokio::sync::mpsc::UnboundedReceiver<LaneJob>,
+        stop: crate::ltx_repl::StopToken,
+        http: Option<(Arc<lane_batch::CaptureFlow>, usize)>,
+    ) {
+        let Self {
+            member,
+            transport,
+            policy,
+            health,
+            tuning,
+        } = self;
+        if tuning.stream_transport {
+            stream_lane(
+                &member, &transport, &policy, &health, &tuning, &mut jobs, &stop,
+            )
+            .await;
+            return;
+        }
+        let mut carry = None;
+        loop {
+            let job = crate::asyncrt::select_biased! {
+                "a stop signal that ties queued work prevents the lane from taking another job";
+                _ = stop.stopped() => break,
+                job = LaneBatch::receive(&mut jobs, &mut carry) => job,
+            };
+            let Some(batch) = job else { break };
+            let start = mono_us();
+            if let Some((flow, index)) = &http {
+                flow.dispatched(*index, &batch, start);
+            }
+            let work = http_append_job(&member, &transport, &policy, &health, &tuning, batch);
+            tokio::pin!(work);
+            crate::asyncrt::select_biased! {
+                "a stop signal that ties one-shot completion ends the lane before more work";
+                _ = stop.stopped() => break,
+                _ = &mut work => {},
+            }
+            if let Some((flow, _)) = &http {
+                flow.metrics
+                    .http_rtt
+                    .record(mono_us().saturating_sub(start));
+            }
         }
     }
 }
@@ -4331,7 +4386,7 @@ impl FleetShipper {
                 let (resp, receive) = tokio::sync::oneshot::channel();
                 let _ = lane.send(LaneJob {
                     req: req.clone(),
-                    enqueued: mono_ms(),
+                    enqueued: mono_us(),
                     bytes: req_bytes,
                     resp,
                 });
@@ -4419,6 +4474,7 @@ pub(crate) const EPOCH_GC_CELLS_PER_PASS: usize = 32;
 /// Everything node-log recovery needs from the node: the bucket, the signed
 /// peer client, address resolution, and the raw per-cell upload.
 pub struct NodeLogManager {
+    pub(crate) latency: Arc<latency::Sender>,
     transport_budget: Arc<Mutex<work::Transport>>,
     pub(crate) exposure: Option<Mutex<crate::ltx_repl::Exposure>>,
     followers: log_tier::FollowerPolicy,
@@ -4726,6 +4782,7 @@ impl DurabilityOwner {
                 self.follower_tasks.store.is_none(),
                 "follower background tasks were already started"
             );
+            let _ = stack.manager.latency.follower.set(follower.latency.clone());
             self.follower_tasks.store = Some(follower.clone());
             spawn_fragment_gc(
                 follower,
@@ -4945,7 +5002,7 @@ impl crate::ltx_repl::Shipper for NodeLogManager {
             .lock()
             .unwrap()
             .as_ref()
-            .is_none_or(|shipper| shipper.stream.as_ref().is_none_or(|stream| stream.admit()))
+            .is_none_or(|shipper| crate::ltx_repl::Shipper::admit(shipper.as_ref()))
     }
 }
 
@@ -5067,6 +5124,7 @@ impl NodeLogManager {
             session: session.to_string(),
             live_log,
             bucket,
+            latency: Arc::default(),
             transport_budget: Default::default(),
             exposure: ownership.profile().map(|profile| {
                 let policy = &profile.policy;
@@ -6622,23 +6680,33 @@ impl NodeLogManager {
         });
         let stream_transport = self.options.ordered_streams;
         let pipeline = self.options.rounds();
+        let capture = (!stream_transport).then(|| {
+            Arc::new(lane_batch::CaptureFlow::new(
+                members.len(),
+                self.latency.clone(),
+                stream.is_none(),
+            ))
+        });
         let mut lanes = Vec::with_capacity(members.len());
         for (index, member) in members.iter().enumerate() {
             let (send, receive) = tokio::sync::mpsc::unbounded_channel();
             self.child_tasks.spawn_owned(
                 "node_log_member_lane",
-                member_lane(
-                    member.clone(),
-                    self.transport.clone(),
-                    self.policy.clone(),
-                    self.health.clone(),
-                    LaneTuning {
+                MemberLane {
+                    member: member.clone(),
+                    transport: self.transport.clone(),
+                    policy: self.policy.clone(),
+                    health: self.health.clone(),
+                    tuning: LaneTuning {
                         hedge,
                         stream: stream.clone().map(|window| (window, index)),
                         stream_transport,
                     },
+                }
+                .run(
                     receive,
                     self.task_stop.clone(),
+                    capture.clone().map(|flow| (flow, index)),
                 ),
             );
             lanes.push(send);
@@ -6658,6 +6726,7 @@ impl NodeLogManager {
             epoch: record.epoch,
             members,
             lanes,
+            capture,
             pipeline,
             seq: std::sync::atomic::AtomicU64::new(0),
             degraded: Arc::new(std::sync::atomic::AtomicBool::new(false)),

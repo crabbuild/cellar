@@ -235,10 +235,15 @@ fn sync_pair(
     [a, b]: &mut [HostFile; 2],
     offset: usize,
     proof: &[u8; PUBLICATION],
-) -> std::io::Result<()> {
+    now: impl Fn() -> u64,
+) -> std::io::Result<(u64, u64)> {
+    let first = now();
     a.sync_all()?;
+    let synced = now();
     b.write_all_at_window((LIMIT + offset) as u64, proof)?;
-    b.sync_all()
+    let second = now();
+    b.sync_all()?;
+    Ok((synced.saturating_sub(first), now().saturating_sub(second)))
 }
 
 fn open_pair(fs: &dyn FileSystem, dir: &Path) -> anyhow::Result<[HostFile; 2]> {
@@ -373,7 +378,8 @@ impl FollowerStore {
     ) -> anyhow::Result<FollowerPersistTiming> {
         let started = mono_us();
         let mut active = self.journals.lock().unwrap().get(leader).copied();
-        if active.is_some_and(|cursor| cursor.offset + cost > LIMIT) {
+        let rollover = active.is_some_and(|cursor| cursor.offset + cost > LIMIT);
+        if rollover {
             self.checkpoint_journal(leader)?;
             active = None;
         }
@@ -401,8 +407,16 @@ impl FollowerStore {
         let written = mono_us();
         let offset = cursor.offset;
         cursor.advance(bytes.len(), chain, state.end);
-        sync_pair(&mut files, offset, &cursor.publication())?;
+        let (a, b) = sync_pair(&mut files, offset, &cursor.publication(), mono_us)?;
         let synced = mono_us();
+        self.latency.sync_a.record(a);
+        self.latency.sync_b.record(b);
+        self.latency.journal.record(synced.saturating_sub(started));
+        if rollover {
+            self.latency.rollover.record(ready.saturating_sub(started));
+        } else if active.is_none() {
+            self.latency.setup.record(ready.saturating_sub(started));
+        }
         self.journals
             .lock()
             .unwrap()

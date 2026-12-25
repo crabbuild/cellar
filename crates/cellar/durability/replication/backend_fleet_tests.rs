@@ -268,6 +268,8 @@ async fn reordered_replies_and_empty_rounds_cannot_cross_a_failed_head() -> anyh
     domain
         .run(async {
             let round = |completion| ShipRound {
+                completed_us: asyncrt::mono_us(),
+                latency: Default::default(),
                 completion,
                 credits: vec![],
                 permission: None,

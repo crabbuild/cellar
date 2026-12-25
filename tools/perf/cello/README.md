@@ -50,6 +50,16 @@ Cello using their defaults. Starting order rotates and reverses on alternate
 cycles. Use `--cycles 2` to balance both orders. Use `--suite serial` for
 only the three-way HTTP comparison with one outstanding write.
 
+For a depth sweep, repeat with `--candidate-pipeline 2`, `4` and `8` in
+separate output directories. Only the candidate receives the override.
+The runner checks each startup report and keeps the other engines fixed.
+The default depth is four. Raw node samples include
+`durability.replication_latency` when available. Counts span the entire trial
+including seed and warm-up. Each histogram uses disjoint microsecond bins
+with inclusive upper bounds in `upper_us` and a final null for overflow.
+HTTP queue samples count batches per peer. Ticket selections precede actor
+validation. Use the separate durability decisions for final gate outcomes.
+
 Each trial starts fresh processes, a new bucket and empty server directories.
 Seed 97 entities. Measure serial and 16-client writes to one entity, then
 24-client direct writes, routed writes and routed reads across the other

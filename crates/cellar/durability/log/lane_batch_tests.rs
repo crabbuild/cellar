@@ -209,3 +209,53 @@ async fn one_shot_lane_requires_the_whole_range_and_epoch_before_credit() -> any
     domain.shutdown().await;
     Ok(())
 }
+
+#[test]
+fn busy_lane_defers_capture_until_the_slowest_peer_takes_the_pending_batch() {
+    let stats = Arc::new(super::super::latency::Sender::default());
+    let flow = CaptureFlow::new(2, stats.clone(), true);
+    assert!(flow.admit(0, 0));
+    assert!(flow.admit(1, 1));
+    let mut pending = LaneBatch::from(job(1).0);
+    pending.first.enqueued = 12;
+    let mut second = job(2).0;
+    second.enqueued = 19;
+    pending.following.push(second);
+    flow.dispatched(0, &pending, 20);
+    assert!(!flow.admit(2, 2));
+    flow.dispatched(1, &pending, 20);
+    assert!(flow.admit(2, 2));
+    assert!(!flow.admit(3, 3));
+    let snapshot = stats.snapshot();
+    let http = &snapshot["http"];
+    assert_eq!(http["capture_deferrals"], 2);
+    assert_eq!(http["oldest_queue"]["bins"][4], 2);
+    assert_eq!(http["newest_queue"]["bins"][1], 2);
+    assert_eq!(http["rounds"], 4);
+    assert_eq!(http["entries"], 4);
+    // A replacement ensemble must not inherit either lane's prior position.
+    let replacement = CaptureFlow::new(2, stats.clone(), true);
+    assert!(!replacement.admit(2, 2));
+    assert!(CaptureFlow::new(2, stats, false).admit(2, 2));
+}
+
+#[tokio::test]
+async fn starting_a_batch_neither_confirms_jobs_nor_discards_the_carry() {
+    let flow = CaptureFlow::new(1, Default::default(), true);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (first, mut proof) = job(1);
+    tx.send(first).unwrap();
+    tx.send(job(3).0).unwrap();
+    let mut carry = None;
+    let first = LaneBatch::receive(&mut rx, &mut carry).await.unwrap();
+    flow.dispatched(0, &first, 1);
+    assert!(!flow.admit(3, 2));
+    assert!(matches!(
+        proof.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    let next = LaneBatch::receive(&mut rx, &mut carry).await.unwrap();
+    assert_eq!(next.last_seq(), 3);
+    drop(first);
+    assert!(proof.await.is_err());
+}

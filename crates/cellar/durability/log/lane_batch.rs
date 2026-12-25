@@ -3,6 +3,8 @@
 //! One HTTP append can carry several already queued rounds. Keep the original
 //! jobs alive through the reply, including their transport reservations.
 use super::{committed_entry_bytes, LaneJob, SERVE_BATCH_FRAMES, STREAM_FRAME_CAP};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 #[cfg(test)]
@@ -93,5 +95,54 @@ impl LaneBatch {
 
     pub fn jobs(self) -> impl Iterator<Item = LaneJob> {
         std::iter::once(self.first).chain(self.following)
+    }
+}
+
+/// A busy HTTP lane can carry one pending capture behind the request on
+/// the wire. Keep later tickets dirty so the next capture sees them together.
+/// A fresh ensemble gets fresh positions. A stale read only changes grouping.
+pub(super) struct CaptureFlow {
+    started: Vec<AtomicU64>,
+    adaptive: bool,
+    pub(super) metrics: Arc<super::latency::Sender>,
+}
+
+impl CaptureFlow {
+    pub(super) fn new(width: usize, metrics: Arc<super::latency::Sender>, adaptive: bool) -> Self {
+        Self {
+            started: (0..width).map(|_| AtomicU64::new(0)).collect(),
+            adaptive,
+            metrics,
+        }
+    }
+
+    pub(super) fn dispatched(&self, index: usize, batch: &LaneBatch, now: u64) {
+        self.started[index].store(batch.last_seq(), Relaxed);
+        let newest = batch.following.last().unwrap_or(&batch.first);
+        self.metrics
+            .oldest
+            .record(now.saturating_sub(batch.first.enqueued));
+        self.metrics
+            .newest
+            .record(now.saturating_sub(newest.enqueued));
+        self.metrics
+            .rounds
+            .fetch_add(1 + batch.following.len() as u64, Relaxed);
+        self.metrics
+            .entries
+            .fetch_add(batch.entry_count() as u64, Relaxed);
+    }
+
+    pub(super) fn admit(&self, submitted: u64, outstanding: u64) -> bool {
+        // Preserve overlap with the first append, even before it is polled.
+        // A full lane waits on the existing ordered completion, never a timer.
+        if self.adaptive
+            && outstanding >= 2
+            && self.started.iter().any(|seq| seq.load(Relaxed) < submitted)
+        {
+            self.metrics.deferred.fetch_add(1, Relaxed);
+            return false;
+        }
+        true
     }
 }
