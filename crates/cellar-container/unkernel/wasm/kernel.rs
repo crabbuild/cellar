@@ -30,7 +30,8 @@ pub struct Image {
     engine: Engine,
     kernel: Module,
     initrd: Arc<[u8]>,
-    pub(in crate::unkernel) distro: Option<(super::Distro, Arc<[u8]>)>,
+    template: Arc<super::disk::Template>,
+    root: Option<(String, Arc<[u8]>)>,
     initial: Vec<(usize, Vec<u8>)>,
 }
 
@@ -50,6 +51,7 @@ impl Image {
             .cranelift_opt_level(wasmtime::OptLevel::None);
         let engine = Engine::new(&config)?;
         let mut initrd = None;
+        let mut template = None;
         let mut initial = Vec::new();
         let mut module = wasm_encoder::Module::new();
         let mut exports = ExportSection::new();
@@ -59,6 +61,9 @@ impl Image {
         for item in wasmparser::Parser::new(0).parse_all(bytes) {
             match item? {
                 Payload::CustomSection(s) => {
+                    if s.name() == "unkernel.datadisk" {
+                        template = Some(Arc::new(super::disk::Template::parse(s.data())?));
+                    }
                     if s.name() == "unkernel.initrd" {
                         initrd = Some(Arc::from(s.data()));
                     }
@@ -117,7 +122,8 @@ impl Image {
             engine,
             kernel,
             initrd: initrd.context("missing unkernel initramfs")?,
-            distro: None,
+            root: None,
+            template: template.context("missing kwdata template")?,
             initial,
         })
     }
@@ -126,18 +132,45 @@ impl Image {
     /// Each boot gets a fresh writable overlay in its own guest RAM.
     pub fn with_distro(mut self, distro: super::Distro, bytes: Vec<u8>) -> Result<Self> {
         distro.verify(&bytes)?;
-        self.distro = Some((distro, bytes.into()));
+        let id = match distro {
+            super::Distro::Alpine => "alpine",
+            super::Distro::Debian => "debian",
+        };
+        self.root = Some((id.into(), bytes.into()));
         Ok(self)
+    }
+
+    /// Attach a trusted, prepared unkernel EROFS or ext4 kwroot disk.
+    /// Supply an independently pinned lowercase SHA-256. The disk must include
+    /// compatible userspace and init. This does not interpret container manifests.
+    pub fn with_rootfs(mut self, bytes: Vec<u8>, sha256: &str) -> Result<Self> {
+        super::block::verify_root(&bytes, sha256)?;
+        self.root = Some((format!("kwroot:{sha256}"), bytes.into()));
+        Ok(self)
+    }
+
+    pub(in crate::unkernel) fn root_id(&self) -> &str {
+        self.root.as_ref().map_or("base", |(id, _)| id.as_str())
     }
 
     pub(super) fn interrupt(&self) {
         self.engine.increment_epoch();
     }
 
-    pub(super) fn boot(&self, mib: u32, stop: CancellationToken, bus: Bus) -> Result<()> {
+    pub(super) fn boot(
+        &self,
+        mib: u32,
+        stop: CancellationToken,
+        bus: Bus,
+        disk: Option<super::Disk>,
+    ) -> Result<()> {
         let memory = SharedMemory::new(&self.engine, MemoryType::shared(mib * 16, mib * 16)?)?;
         let mut host = Host::new(bus, stop.clone(), self.initrd.clone());
-        host.disk = self.distro.as_ref().map(|(_, disk)| disk.clone());
+        host.disk = self.root.as_ref().map(|(_, disk)| disk.clone());
+        host.data = disk.map(|disk| super::disk::Data {
+            disk,
+            template: self.template.clone(),
+        });
         host.initialize(&memory, &self.initial)?;
         let state = Arc::new(Mutex::new(State {
             host,

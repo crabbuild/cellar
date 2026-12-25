@@ -1,6 +1,6 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Synchronous, read-only kwblk device 0 for the pinned unkernel release.
+//! Pinned kwblk interface for the optional EROFS root and writable data disk.
 use super::host::{get, put};
 use anyhow::{ensure, Result};
 use sha2::{Digest, Sha256};
@@ -33,56 +33,132 @@ impl Distro {
     }
 }
 
-pub(super) fn info(memory: &SharedMemory, addr: usize, disk: &[u8]) -> Result<i32> {
+// Match the pinned initramfs and upstream probeDistro. The operator supplies
+// the digest independently. Superblock checks alone cannot establish trust.
+pub(super) fn verify_root(bytes: &[u8], expected: &str) -> Result<()> {
+    ensure!(
+        bytes.len() >= 4096 && bytes.len().is_multiple_of(512),
+        "invalid root disk size"
+    );
+    ensure!(
+        hex::encode(Sha256::digest(bytes)) == expected,
+        "root disk checksum mismatch"
+    );
+    let label = if bytes[1024..1028] == 0xe0f5e1e2_u32.to_le_bytes() {
+        &bytes[1088..1104]
+    } else if bytes[1080..1082] == 0xef53_u16.to_le_bytes() {
+        &bytes[1144..1160]
+    } else {
+        anyhow::bail!("expected EROFS or ext4 root disk")
+    };
+    ensure!(
+        label.split(|&b| b == 0).next() == Some(b"kwroot".as_slice()),
+        "expected kwroot volume label"
+    );
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Device<'a> {
+    Root(&'a [u8]),
+    Data(&'a super::disk::Data),
+}
+
+impl Device<'_> {
+    fn size(self) -> u64 {
+        match self {
+            Self::Root(bytes) => bytes.len() as u64,
+            Self::Data(_) => super::disk::SIZE,
+        }
+    }
+}
+
+pub(super) fn info(memory: &SharedMemory, addr: usize, disk: Device<'_>) -> Result<i32> {
     let mut data = [0; 16];
-    data[..8].copy_from_slice(&(disk.len() as u64).to_le_bytes());
-    data[8..12].copy_from_slice(&1u32.to_le_bytes()); // read only
+    data[..8].copy_from_slice(&disk.size().to_le_bytes());
+    data[8..12].copy_from_slice(&u32::from(matches!(disk, Device::Root(_))).to_le_bytes());
     data[12..].copy_from_slice(&512u32.to_le_bytes());
     put(memory, addr, &data)?;
     Ok(0)
 }
 
-// kwblk uses sectors for offsets, bytes for lengths and 64-bit guest pointers.
-// All reads finish inline. No IRQ or asynchronous completion queue is needed.
-pub(super) fn submit(memory: &SharedMemory, addr: usize, disk: &[u8]) -> Result<i32> {
+// Requests complete inline. Validate every scatter segment before any writes.
+pub(super) fn submit(memory: &SharedMemory, addr: usize, disk: Device<'_>) -> Result<i32> {
     let header = get::<32>(memory, addr)?;
-    if u32::from_le_bytes(header[..4].try_into()?) != 0 {
-        return Ok(-19);
-    }
-    match u32::from_le_bytes(header[4..8].try_into()?) {
-        0 => (),
+    let write = match u32::from_le_bytes(header[4..8].try_into()?) {
+        0 => false,
+        1 if matches!(disk, Device::Data(_)) => true,
         2 => return Ok(0),
-        1 | 3 | 4 => return Ok(-30),
+        1 => return Ok(-30),
         _ => return Ok(-95),
-    }
+    };
     let sector = u64::from_le_bytes(header[8..16].try_into()?);
     let length = u64::from_le_bytes(header[16..24].try_into()?);
     let n = u32::from_le_bytes(header[24..28].try_into()?) as usize;
-    if sector > (disk.len() / 512) as u64 || n > 4096 {
+    if sector > disk.size() / 512 || n > 4096 || length > disk.size() - sector * 512 {
         return Ok(-5);
     }
-    let start = sector as usize * 512;
-    if length > (disk.len() - start) as u64 {
-        return Ok(-5);
-    }
-    let mut source = &disk[start..start + length as usize];
+    let mut remaining = length;
+    let mut segments = Vec::with_capacity(n);
     for i in 0..n {
         let seg = get::<16>(memory, addr + 32 + i * 16)?;
         let target = usize::try_from(u64::from_le_bytes(seg[..8].try_into()?))?;
-        let len = usize::try_from(u64::from_le_bytes(seg[8..].try_into()?))?;
-        if len > source.len() {
+        let len = u64::from_le_bytes(seg[8..].try_into()?);
+        if len > remaining
+            || target > memory.data_size()
+            || len > (memory.data_size() - target) as u64
+        {
             return Ok(-5);
         }
-        put(memory, target, &source[..len])?;
-        source = &source[len..];
+        remaining -= len;
+        segments.push((target, len as usize));
     }
-    Ok(if source.is_empty() { 0 } else { -5 })
+    if remaining != 0 {
+        return Ok(-5);
+    }
+    let mut offset = usize::try_from(sector * 512)?;
+    for (target, len) in segments {
+        match disk {
+            Device::Root(bytes) => put(memory, target, &bytes[offset..offset + len])?,
+            Device::Data(data) => {
+                for start in (0..len).step_by(4096) {
+                    let size = (len - start).min(4096);
+                    let mut bytes = if write {
+                        super::host::read(memory, target + start, size)?
+                    } else {
+                        vec![0; size]
+                    };
+                    data.transfer(offset + start, &mut bytes, write)?;
+                    if !write {
+                        put(memory, target + start, &bytes)?;
+                    }
+                }
+            }
+        }
+        offset += len;
+    }
+    Ok(0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use wasmtime::{Config, Engine, MemoryType};
+
+    #[test]
+    fn custom_roots_require_a_trusted_digest_and_kwroot_label() {
+        let mut disk = vec![0; 4096];
+        let digest = |data: &[u8]| hex::encode(Sha256::digest(data));
+        assert!(verify_root(&disk, &digest(&disk)).is_err());
+        disk[1080..1082].copy_from_slice(&0xef53_u16.to_le_bytes());
+        assert!(verify_root(&disk, &digest(&disk)).is_err());
+        disk[1144..1150].copy_from_slice(b"kwroot");
+        let expected = digest(&disk);
+        assert!(verify_root(&disk, &expected).is_ok());
+        disk[3000] = 1;
+        assert!(verify_root(&disk, &expected).is_err());
+        assert!(verify_root(&[], &expected).is_err());
+    }
 
     #[test]
     fn only_pinned_distro_bytes_are_admitted() {
@@ -95,7 +171,7 @@ mod tests {
         let engine = Engine::new(Config::new().wasm_threads(true).shared_memory(true))?;
         let m = SharedMemory::new(&engine, MemoryType::shared(1, 1)?)?;
         let disk: Vec<u8> = (0..1024).map(|i| (i / 2) as u8).collect();
-        info(&m, 128, &disk)?;
+        info(&m, 128, Device::Root(&disk))?;
         ensure!(
             u64::from_le_bytes(get(&m, 128)?) == 1024 && u32::from_le_bytes(get(&m, 136)?) == 1
         );
@@ -105,16 +181,16 @@ mod tests {
         {
             put(&m, i * 8, &word.to_le_bytes())?;
         }
-        ensure!(submit(&m, 0, &disk)? == 0);
+        ensure!(submit(&m, 0, Device::Root(&disk))? == 0);
         ensure!(get::<100>(&m, 1024)? == disk[512..612]);
         ensure!(get::<412>(&m, 2048)? == disk[612..]);
         put(&m, 40, &513u64.to_le_bytes())?;
-        ensure!(submit(&m, 0, &disk)? == -5);
+        ensure!(submit(&m, 0, Device::Root(&disk))? == -5);
         put(&m, 8, &u64::MAX.to_le_bytes())?;
-        ensure!(submit(&m, 0, &disk)? == -5);
+        ensure!(submit(&m, 0, Device::Root(&disk))? == -5);
         put(&m, 4, &1u32.to_le_bytes())?;
-        ensure!(submit(&m, 0, &disk)? == -30);
-        ensure!(submit(&m, usize::MAX, &disk).is_err());
+        ensure!(submit(&m, 0, Device::Root(&disk))? == -30);
+        ensure!(submit(&m, usize::MAX, Device::Root(&disk)).is_err());
         Ok(())
     }
 }

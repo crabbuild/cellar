@@ -16,6 +16,7 @@ use wasmtime::{SharedMemory, Val};
 const ARGS: [&[u8]; 2] = [b"vmlinux\0", b"console=hvc0 rdinit=/init\0"];
 
 pub(super) struct Host {
+    pub data: Option<super::disk::Data>,
     pub disk: Option<Arc<[u8]>>,
     pub irq: usize,
     pub stop: CancellationToken,
@@ -42,7 +43,7 @@ pub(super) fn get<const N: usize>(m: &SharedMemory, p: usize) -> Result<[u8; N]>
     Ok(std::array::from_fn(|i| src[i].load(Ordering::Relaxed)))
 }
 
-fn read(m: &SharedMemory, p: usize, len: usize) -> Result<Vec<u8>> {
+pub(super) fn read(m: &SharedMemory, p: usize, len: usize) -> Result<Vec<u8>> {
     Ok(region(m, p, len)?
         .iter()
         .map(|b| b.load(Ordering::Relaxed))
@@ -71,6 +72,7 @@ impl Host {
             initrd,
             pos: 0,
             disk: None,
+            data: None,
             irq: 0,
             start: asyncrt::instant(),
         }
@@ -91,6 +93,16 @@ impl Host {
             put(m, self.irq, &bits.to_le_bytes())?;
         }
         Ok(())
+    }
+
+    fn device(&self, id: u32) -> Option<super::block::Device<'_>> {
+        if let (0, Some(root)) = (id, self.disk.as_deref()) {
+            return Some(super::block::Device::Root(root));
+        }
+        if id == u32::from(self.disk.is_some()) {
+            return self.data.as_ref().map(super::block::Device::Data);
+        }
+        None
     }
 
     pub fn call(&mut self, op: &str, m: &SharedMemory, args: &[Val]) -> Result<i32> {
@@ -122,13 +134,13 @@ impl Host {
                 }
             }
             "wasm_driver_block_info" => {
-                return match self.disk.as_deref() {
-                    Some(disk) if a(0) == 0 => super::block::info(m, p(1), disk),
+                return match self.device(a(0) as u32) {
+                    Some(disk) => super::block::info(m, p(1), disk),
                     _ => Ok(-19),
                 }
             }
             "wasm_driver_block_submit" => {
-                return match self.disk.as_deref() {
+                return match self.device(u32::from_le_bytes(get(m, p(0))?)) {
                     Some(disk) => super::block::submit(m, p(0), disk),
                     None => Ok(-19),
                 }

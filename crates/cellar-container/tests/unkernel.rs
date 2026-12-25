@@ -25,7 +25,7 @@ impl Application for App {
             };
             let name = if matches!(
                 request.url.rsplit('/').next(),
-                Some("full" | "reuse" | "busy")
+                Some("full" | "reuse" | "busy" | "volume-other")
             ) {
                 "bob"
             } else {
@@ -81,6 +81,93 @@ impl Cell for Root {
                         out.stdout,
                         out.stderr
                     );
+                }
+                #[cfg(feature = "unkernel-wasmtime")]
+                phase @ ("volume-seed" | "volume-reopen") => {
+                    let job = Job::new(["sh", "-ec", "echo one >> /data/file; cat /data/file"])
+                        .volume("workspace");
+                    let JobState::Completed(out) =
+                        self.0.run_once(&context, "write-once", job.clone()).await?
+                    else {
+                        anyhow::bail!("volume receipt missing")
+                    };
+                    ensure!(out.exit_code == 0 && out.stdout == b"one\n");
+                    ensure!(self
+                        .0
+                        .run_once(&context, "write-once", job.volume("different"))
+                        .await
+                        .is_err());
+                    if phase == "volume-seed" {
+                        Unkernel::snapshot_volume(&context, "workspace", "before").await?;
+                        ensure!(Unkernel::snapshot_volume(&context, "workspace", "before")
+                            .await
+                            .is_err());
+                    } else {
+                        let out = self
+                            .0
+                            .run(
+                                &context,
+                                Job::new(["sh", "-ec", "cat /data/file; echo two > /data/file"])
+                                    .volume("workspace"),
+                            )
+                            .await?;
+                        ensure!(out.exit_code == 0 && out.stdout == b"one\n");
+                    }
+                }
+                #[cfg(feature = "unkernel-wasmtime")]
+                "volume-restore" => {
+                    let run = async |shell: &'static str| {
+                        self.0
+                            .run(&context, Job::new(["sh", "-ec", shell]).volume("workspace"))
+                            .await
+                    };
+                    ensure!(run("echo lost > /data/file; exit 7").await?.exit_code == 7);
+                    ensure!(run("cat /data/file").await?.stdout == b"two\n");
+                    Unkernel::restore_volume(&context, "workspace", "before").await?;
+                    ensure!(run("cat /data/file").await?.stdout == b"one\n");
+                    context.storage()?.sql(
+                        "UPDATE unkernel_volumes SET image='AAAA' WHERE snapshot='before'",
+                        &[],
+                    )?;
+                    ensure!(Unkernel::restore_volume(&context, "workspace", "before")
+                        .await
+                        .is_err());
+                    ensure!(run("cat /data/file").await?.stdout == b"one\n");
+                    Unkernel::delete_snapshot(&context, "workspace", "before").await?;
+                    ensure!(Unkernel::restore_volume(&context, "workspace", "before")
+                        .await
+                        .is_err());
+                }
+                #[cfg(feature = "unkernel-wasmtime")]
+                "volume-other" => {
+                    let out = self
+                        .0
+                        .run(
+                            &context,
+                            Job::new(["test", "!", "-e", "/data/file"]).volume("workspace"),
+                        )
+                        .await?;
+                    ensure!(out.exit_code == 0);
+                }
+                #[cfg(feature = "unkernel-wasmtime")]
+                "volume-race" => {
+                    let job = Job::new(["sh", "-ec", "echo win >> /data/file"]).volume("workspace");
+                    let (a, b) = futures_util::join!(
+                        self.0.run(&context, job.clone()),
+                        self.0.run(&context, job)
+                    );
+                    let ((Ok(out), Err(err)) | (Err(err), Ok(out))) = (a, b) else {
+                        anyhow::bail!("expected exactly one successful writer")
+                    };
+                    ensure!(out.exit_code == 0 && format!("{err:#}").contains("volume changed"));
+                    let out = self
+                        .0
+                        .run(
+                            &context,
+                            Job::new(["cat", "/data/file"]).volume("workspace"),
+                        )
+                        .await?;
+                    ensure!(out.stdout == b"one\nwin\n");
                 }
                 phase @ ("reserve" | "recover") => {
                     let job = || {
@@ -172,15 +259,26 @@ impl Cell for Root {
                     let cmd = Job::new([
                         "sh",
                         "-ec",
-                        "/tmp/.cellar-http/get first; /tmp/.cellar-http/get second",
+                        "/tmp/.cellar-http/get first; /tmp/.cellar-http/get second; /tmp/.cellar-http/post upload < /tmp/input",
                     ])
                     .allow_get("first")
-                    .allow_get("second");
+                    .allow_get("second").allow_post("upload").file("/tmp/input",[0,255,1]);
                     let out = self.0.run(&context, cmd).await?;
                     ensure!(
-                        out.exit_code == 0 && out.stdout == b"web\0tls\xff",
+                        out.exit_code == 0 && out.stdout == b"web\0tls\xffok",
                         "{out:?}"
                     );
+                    for job in [
+                        Job::new(["true"]).allow_get("upload"),
+                        Job::new(["true"]).allow_post("second"),
+                    ] {
+                        ensure!(self
+                            .0
+                            .run(&context, job)
+                            .await
+                            .unwrap_err()
+                            .is::<Validation>());
+                    }
                     let denied = self
                         .0
                         .run(&context, Job::new([get, "second"]).allow_get("first"))
@@ -191,6 +289,21 @@ impl Cell for Root {
                         .run(&context, Job::new(["true"]).allow_get("missing"))
                         .await;
                     ensure!(missing.unwrap_err().is::<Validation>());
+                    let oversize =
+                        Job::new(["sh", "-ec", "/tmp/.cellar-http/post upload < /tmp/large"])
+                            .allow_post("upload")
+                            .file("/tmp/large", vec![1; 65537]);
+                    let error = self.0.run(&context, oversize).await.unwrap_err();
+                    ensure!(format!("{error:#}").contains("exceeds 64 KiB"));
+                    let twice = Job::new([
+                        "sh",
+                        "-ec",
+                        "/tmp/.cellar-http/post upload < /tmp/in; /tmp/.cellar-http/post upload < /tmp/in",
+                    ])
+                    .allow_post("upload")
+                    .file("/tmp/in", [0, 255, 1]);
+                    let error = self.0.run(&context, twice).await.unwrap_err();
+                    ensure!(format!("{error:#}").contains("duplicate guest POST"));
                     let redirected = self
                         .0
                         .run(&context, Job::new([get, "redirect"]).allow_get("redirect"))
@@ -466,6 +579,20 @@ async fn embedded_wasmtime_without_node() -> Result<()> {
     ensure!(Config::wasmtime("Counter", image.clone(), Ownership::RequireProviderFence).is_err());
     let config = || Config::wasmtime("Counter", image.clone(), Ownership::LocalChecksAndExpiry);
     let directory = tempfile::tempdir()?;
+    exercise(&directory, config()?, 1, 120, &[("volume-seed", 0)]).await?;
+    exercise(
+        &directory,
+        config()?,
+        2,
+        120,
+        &[
+            ("volume-reopen", 0),
+            ("volume-restore", 0),
+            ("volume-other", 0),
+            ("volume-race", 0),
+        ],
+    )
+    .await?;
     exercise(&directory, config()?, 1, 120, &[("reserve", 0)]).await?;
     exercise(&directory, config()?, 1, 120, &[("recover", 0)]).await?;
     exercise(&directory, config()?, 1, 120, LIFECYCLE).await?;
@@ -584,6 +711,15 @@ async fn verified_linux_distributions() -> Result<()> {
     let kernel = std::fs::read(dir.join("unkernel.wasm"))?;
     for (distro, name) in [(Distro::Alpine, "alpine"), (Distro::Debian, "debian")] {
         let disk = std::fs::read(dir.join(format!("{name}.erofs")))?;
+        if name == "alpine" {
+            let custom = Image::compile(&kernel)?.with_rootfs(
+                disk.clone(),
+                "562fe5903b78ff621cb06ba89c16a07a62eb951fbbad3a2873975a09541c28bc",
+            )?;
+            let config =
+                Config::wasmtime("Counter", Arc::new(custom), Ownership::LocalChecksAndExpiry)?;
+            exercise(&tempfile::tempdir()?, config, 1, 120, &[(name, 0)]).await?;
+        }
         let image = Image::compile(&kernel)?.with_distro(distro, disk)?;
         let config = Config::wasmtime("Counter", Arc::new(image), Ownership::LocalChecksAndExpiry)?;
         exercise(
@@ -591,7 +727,12 @@ async fn verified_linux_distributions() -> Result<()> {
             config,
             1,
             120,
-            &[(name, 0), (name, 0)],
+            &[
+                (name, 0),
+                (name, 0),
+                ("volume-seed", 0),
+                ("volume-reopen", 0),
+            ],
         )
         .await?;
     }
@@ -615,7 +756,14 @@ async fn bounded_job_egress() -> Result<()> {
             ensure!(request.len() < 8192);
             request.push(socket.read_u8().await?);
         }
-        ensure!(request.starts_with(format!("GET /{path} HTTP/1.1\r\n").as_bytes()));
+        if path == "upload" {
+            ensure!(request.starts_with(b"POST /upload HTTP/1.1\r\n"));
+            let mut input = [0; 3];
+            socket.read_exact(&mut input).await?;
+            ensure!(input == [0, 255, 1]);
+        } else {
+            ensure!(request.starts_with(format!("GET /{path} HTTP/1.1\r\n").as_bytes()));
+        }
         let status = if path == "redirect" {
             "302 Found\r\nLocation: /forbidden"
         } else {
@@ -658,6 +806,7 @@ async fn bounded_job_egress() -> Result<()> {
     let config = Config::wasmtime("Counter", image, Ownership::LocalChecksAndExpiry)?
         .allow_get("first", &format!("http://{addr}/one"))?
         .allow_get("second", &format!("https://{addr}/two"))?
+        .allow_post("upload", &format!("http://{addr}/upload"))?
         .allow_get("redirect", &format!("http://{addr}/redirect"))?;
     let directory = tempfile::tempdir()?;
     let server = async {
@@ -668,6 +817,8 @@ async fn bounded_job_egress() -> Result<()> {
             b"tls\xff",
         )
         .await?;
+        serve(listener.accept().await?.0, "upload", b"ok").await?;
+        serve(listener.accept().await?.0, "upload", b"ok").await?;
         serve(listener.accept().await?.0, "redirect", b"").await
     };
     let client = exercise_http(

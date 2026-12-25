@@ -66,6 +66,13 @@ def check(binary, kernel, root):
         raise RuntimeError("missing durable result across restart")
     if invoke("logs", "status", key, "data") != {"state": "missing"}:
         raise RuntimeError("receipt crossed cell boundary")
+    for _ in range(2):
+        result = invoke("volume", "once", "seed", "data", kernel)
+        if result != dict(state="completed", exit_code=0, stdout="1\n", stderr=""):
+            raise RuntimeError(f"unexpected volume receipt: {result!r}")
+    result = invoke("volume", "run", "data", kernel)
+    if result != [dict(id=1, exit_code=0, stdout="2\n", stderr="")]:
+        raise RuntimeError(f"unexpected volume after restart: {result!r}")
     if invoke("history", "data") != rows:
         raise RuntimeError("other jobs changed the demo cell")
 

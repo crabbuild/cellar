@@ -11,6 +11,8 @@ mod job;
 mod node;
 mod process;
 #[cfg(feature = "unkernel-wasmtime")]
+mod volume;
+#[cfg(feature = "unkernel-wasmtime")]
 mod wasm;
 
 use crate::{
@@ -24,10 +26,12 @@ pub use job::Job;
 use job::JobGuest;
 use process::Run;
 use serde_json::{json, Value};
+#[cfg(feature = "unkernel-wasmtime")]
+use std::collections::BTreeMap;
 #[cfg(feature = "unkernel")]
 use std::path::PathBuf;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex, Weak,
@@ -44,11 +48,21 @@ enum Runtime {
     Wasmtime(Arc<Image>),
 }
 
+// Keep GET-only receipt digests stable. A POST grant is a distinct JSON object.
+#[cfg(feature = "unkernel-wasmtime")]
+#[derive(Clone, serde::Serialize)]
+#[serde(untagged)]
+enum Endpoint {
+    Get(String),
+    Post { url: String },
+}
+
 /// Host-only settings. Select a backend explicitly before serving requests.
 pub struct Config {
     class: String,
     runtime: Runtime,
-    routes: BTreeMap<String, String>,
+    #[cfg(feature = "unkernel-wasmtime")]
+    routes: BTreeMap<String, Endpoint>,
     memory_mib: u32,
     max_guests: usize,
     lifetime: Duration,
@@ -92,6 +106,7 @@ impl Config {
         Ok(Self {
             class,
             runtime,
+            #[cfg(feature = "unkernel-wasmtime")]
             routes: BTreeMap::new(),
             memory_mib: 96,
             max_guests: 4,
@@ -102,7 +117,23 @@ impl Config {
     /// Grant an exact HTTP(S) GET endpoint to Wasmtime jobs that explicitly
     /// request this alias. Configure only trusted destinations, never guest URLs.
     #[cfg(feature = "unkernel-wasmtime")]
-    pub fn allow_get(mut self, name: &str, endpoint: &str) -> Result<Self> {
+    pub fn allow_get(self, name: &str, endpoint: &str) -> Result<Self> {
+        self.grant(name, endpoint, Endpoint::Get)
+    }
+
+    /// Grant one binary POST per job to this exact host-controlled URL.
+    #[cfg(feature = "unkernel-wasmtime")]
+    pub fn allow_post(self, name: &str, endpoint: &str) -> Result<Self> {
+        self.grant(name, endpoint, |url| Endpoint::Post { url })
+    }
+
+    #[cfg(feature = "unkernel-wasmtime")]
+    fn grant(
+        mut self,
+        name: &str,
+        endpoint: &str,
+        route: impl FnOnce(String) -> Endpoint,
+    ) -> Result<Self> {
         let url = url::Url::parse(endpoint)?;
         ensure!(
             matches!(url.scheme(), "http" | "https")
@@ -111,18 +142,20 @@ impl Config {
                 && url.password().is_none()
                 && url.fragment().is_none()
                 && endpoint.len() <= 8192,
-            "invalid GET endpoint"
+            "invalid HTTP endpoint"
         );
         ensure!(
             (1..=64).contains(&name.len())
                 && name
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
-            "invalid GET alias"
+            "invalid HTTP alias"
         );
         ensure!(
-            self.routes.insert(name.to_owned(), url.into()).is_none(),
-            "duplicate GET alias"
+            self.routes
+                .insert(name.to_owned(), route(url.into()))
+                .is_none(),
+            "duplicate HTTP alias"
         );
         Ok(self)
     }
@@ -369,7 +402,13 @@ impl Session {
                 }
                 context.container_provider_authority()?;
                 let id = self.host.next.fetch_add(1, Ordering::Relaxed).to_string();
-                let run = Run::spawn(&self.host.config, id).await?;
+                let run = Run::spawn(
+                    &self.host.config,
+                    id,
+                    #[cfg(feature = "unkernel-wasmtime")]
+                    self.job.as_ref().and_then(|j| j.disk.clone()),
+                )
+                .await?;
                 // Keep private jobs accounted for through cancellation and reaping,
                 // even if authority is lost while the guest is starting.
                 if let Some(job) = &self.job {

@@ -404,7 +404,7 @@ jobs:
         run: cargo test --workspace --exclude cellar-javascript --exclude cellar-rpc-qualification --all-features --doc --locked
       - name: Embedded Rust disposable Linux guests
         run: |
-          python3 tools/qualification/unkernel/fetch.py
+          python3 tools/qualification/unkernel/fetch.py --distros
           cargo test --locked -p cellar-container --features unkernel-wasmtime \
             --test unkernel -- --include-ignored --test-threads=1
           cargo build --locked -p cellar-container --features unkernel-wasmtime --example native-unkernel

@@ -66,6 +66,12 @@ fn job(name: &str, mut input: Vec<u8>) -> Result<Job> {
                 r#". /etc/os-release; printf '%s\n' "$PRETTY_NAME""#,
             ]))
         }
+        "volume" => {
+            return Ok(
+                Job::new(["sh", "-ec", r#"echo run >> /data/runs; wc -l < /data/runs"#])
+                    .volume("workspace"),
+            )
+        }
         "orders" => ORDERS,
         "logs" => LOGS,
         _ => anyhow::bail!("unknown job"),
@@ -158,10 +164,11 @@ impl Cell for JobLog {
 }
 
 fn main() -> Result<()> {
-    const USAGE: &str = "usage: native-unkernel [logs|orders|alpine|debian] (run | once KEY | status KEY | history) [DATA_DIR] [KERNEL]";
+    const USAGE: &str = "usage: native-unkernel [logs|orders|alpine|debian|volume] (run | once KEY | status KEY | history) [DATA_DIR] [KERNEL]";
     let mut args = std::env::args_os().skip(1);
     let first = args.next().context(USAGE)?;
     let (name, action) = match first.to_str() {
+        Some("volume") => ("volume", args.next().context(USAGE)?),
         Some("logs") => ("logs", args.next().context(USAGE)?),
         Some("orders") => ("orders", args.next().context(USAGE)?),
         Some("alpine") => ("alpine", args.next().context(USAGE)?),

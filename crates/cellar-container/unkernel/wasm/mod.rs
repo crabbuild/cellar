@@ -1,6 +1,8 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 mod block;
+mod disk;
+pub(super) use disk::{Disk, MAX_IMAGE};
 mod files;
 mod host;
 mod http;
@@ -64,6 +66,7 @@ impl Guest {
     pub fn boot(
         config: &Config,
         image: Arc<Image>,
+        disk: Option<Disk>,
         stop: CancellationToken,
         exit: watch::Sender<Option<i64>>,
     ) -> Result<Self> {
@@ -78,7 +81,7 @@ impl Guest {
             stop: stop.clone(),
         };
         let token = stop.clone();
-        let mut worker = asyncrt::try_blocking(move || image.boot(mib, token, bus))?;
+        let mut worker = asyncrt::try_blocking(move || image.boot(mib, token, bus, disk))?;
         asyncrt::try_spawn(async move {
             let wait = async { main.await?.wait().await };
             let code = asyncrt::select_biased! {

@@ -91,14 +91,54 @@ Cellar reserves the key in the cell's `unkernel_jobs` table and syncs before
 booting. This also commits earlier writes. Call outside a transaction.
 
 A repeated key returns the stored state. Changed arguments, files, output budget, backend,
-distribution or granted URLs fail the comparison. Use versioned keys for changes
+root image, volume name or HTTP grants fail the comparison. Use versioned keys for changes
 in application semantics. Preserve the table for as long as retries are possible.
 
 `Job::cancel_on` accepts an AbortSignal. Cancellation can stop further work
-but cannot undo a GET. On restart, `Unkernel::job_state` reads the receipt
+but cannot undo HTTP effects. On restart, `Unkernel::job_state` reads the receipt
 without a kernel. A lost acknowledgement can leave an unresolved reservation.
 Check that the old worker has stopped and verify the outcome independently
 before calling `reconcile_job`. A reservation never authorizes another execution.
+
+## Persistent data in native jobs
+
+Use [Job::volume](unkernel/job.rs) to attach one cell-owned ext4 disk at
+`/data`. A new name starts from the kernel's empty template. Jobs without this
+option keep their original disposable filesystem.
+
+```rust,no_run
+use cellar::sdk::Context;
+use cellar_container::unkernel::{Job, JobState, Unkernel};
+
+async fn append(compute: &Unkernel, context: &Context) -> anyhow::Result<JobState> {
+    let job = Job::new(["sh", "-ec", "echo run >> /data/runs; wc -l < /data/runs"])
+        .volume("workspace");
+    compute.run_once(context, "batch-42", job).await
+}
+```
+
+On exit zero, Cellar syncs the guest, stops it and publishes the changed blocks
+in `unkernel_volumes`. A concurrent write or restore rejects a stale writer.
+A nonzero exit or interrupted command discards its private disk.
+
+Each disk
+allows 8 MiB of changed blocks including ext4 metadata, even if Linux reports
+more free space. Each snapshot stores another copy. Budget SQLite space for
+base64 encoding and transaction overhead.
+
+With `run_once`, the volume update and completion receipt share a transaction.
+A missing acknowledgement can still mean both committed. Check the receipt
+before taking further action. Reconciliation cannot supply a missing successful
+disk update. Remote effects such as POSTs remain separate.
+
+### Disk snapshots
+
+Use `Unkernel::snapshot_volume(context, "workspace", "v1").await?` to save the
+last committed [disk](unkernel/volume.rs). Use `restore_volume` or `delete_snapshot` with the same
+arguments. Names are 1–128 bytes without NUL. Restoring leaves receipts, RAM,
+processes and other SQLite data alone. Use a new key to run a new job after
+restore. Call these operations outside a transaction. Their storage sync
+also commits earlier writes.
 
 ## Native images and HTTP
 
@@ -106,23 +146,38 @@ Attach the verified Alpine or Debian [root disk](unkernel/wasm/block.rs) with
 `Image::with_distro` before sharing the kernel. The read-only EROFS bytes live
 in host memory once per image. Writes use a disposable guest overlay.
 
-The host can grant fixed GET endpoints to selected Wasmtime jobs.
+For a prepared unkernel root, use `Image::with_rootfs(bytes, sha256)` with a
+trusted lowercase digest pinned separately. The host checks the digest,
+EROFS or ext4 magic and `kwroot` label. Supply compatible userspace and init.
+The host does not pull registries, unpack OCI layers or interpret a Dockerfile.
+
+The host can grant fixed GET and POST endpoints to selected Wasmtime jobs.
 
 ```rust,no_run
 use cellar::sdk::{containers::ExecOutput, Context};
 use cellar_container::unkernel::{Config, Job, Unkernel};
 
 async fn report(context: &Context, config: Config) -> anyhow::Result<ExecOutput> {
-    let config = config.allow_get("report", "https://example.org/report")?;
+    let config = config
+        .allow_get("report", "https://example.org/report")?
+        .allow_post("archive", "https://example.org/archive")?;
     let compute = Unkernel::new(config);
-    let job = Job::new(["/tmp/.cellar-http/get", "report"]).allow_get("report");
+    let job = Job::new(["sh", "-ec",
+        "/tmp/.cellar-http/get report > /tmp/data; /tmp/.cellar-http/post archive < /tmp/data"])
+        .allow_get("report")
+        .allow_post("archive");
     compute.run(context, job).await
 }
 ```
 
 Only grant trusted, operator-configured URLs. The [helper](unkernel/wasm/http.rs)
 uses Cellar's host HTTP client and its DNS, TLS and destination policy. Use
-a restricted client without ambient credentials. The guest supplies only an alias.
+a restricted client without ambient credentials.
+
+The guest supplies an alias and,
+for POST, up to 64 KiB from stdin as `application/octet-stream`. Each POST
+alias permits one upload per job. Use application idempotency keys for remote
+mutations. Sending a request and committing the cell are separate operations.
 
 Requests run sequentially, at most eight per job, with up to 256 KiB per response
 and 1 MiB total. The helper emits the binary body. Redirects, non-2xx status
@@ -134,11 +189,11 @@ and unknown routes fail the job. Keep `/tmp/.cellar-http` free for the helper.
 | --- | --- |
 | State | Events of the same cell and ownership epoch on this host can share a guest. Keep durable progress in cell storage. |
 | Start | A second start replaces the guest. The default entrypoint sleeps until signalled. Custom commands and environment variables stay inside the guest. |
-| Isolation | No guest network device, host mounts or persistent disk. Guest programs run as guest root by default. Use trusted workloads. |
+| Isolation | No guest network device or host mounts. Only opt-in native volumes persist. Guest programs run as guest root by default. Use trusted workloads. |
 | Ownership | An old owner cannot use a new epoch's guest. Already accepted work can finish. The old guest can remain until expiry or host shutdown. |
 | Resources | Configure guest count, RAM per guest and hard lifetime with `Config::limits`. Budget for runtime overhead separately. Wasmtime limits each guest to 512 Linux tasks. Guest RAM does not cap host CPU or memory. |
 | I/O | Commands, process pipes, terminals, files and guest loopback HTTP. HTTP replies are buffered up to the body limit, including through Workers ports. |
-| Controls | HUP, INT, KILL and TERM. No unrestricted internet, snapshots, labels, raw sockets, WebSockets, attached volumes or Docker images. |
+| Controls | HUP, INT, KILL and TERM. No unrestricted internet, live VM snapshots, labels, raw sockets, WebSockets or Docker images. |
 | Failure | An interrupted effect can retire the entire guest. A lost response leaves the outcome unknown. Never retry a mutation on that basis. |
 | Placement | Direct cells only. This provider cannot fence a shared Raft leader or recover a named sandbox on a different host. |
 

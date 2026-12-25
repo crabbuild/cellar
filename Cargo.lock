@@ -438,6 +438,7 @@ dependencies = [
  "cellar-ltx",
  "cellar-main",
  "chrono",
+ "flate2",
  "futures-util",
  "hex",
  "http-body-util",

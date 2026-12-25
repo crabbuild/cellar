@@ -95,12 +95,24 @@ impl Unkernel {
             return Ok(old);
         }
         db.sync().await?;
-        let outcome = match self.run(context, job).await {
-            Ok(out) => JobState::Completed(out),
+        let outcome = match Box::pin(self.execute_job(context, job)).await {
+            Ok(done) => {
+                let outcome = JobState::Completed(done.output);
+                db.transaction_sync(|tx| {
+                    #[cfg(feature = "unkernel-wasmtime")]
+                    if let Some(volume) = done.volume {
+                        volume.publish(tx.storage())?;
+                    }
+                    save(tx.storage(), key, digest, &outcome)
+                })?;
+                db.sync().await?;
+                return Ok(outcome);
+            }
             Err(error) if error.is::<Cancelled>() => JobState::Cancelled,
             Err(error) => return Err(error.context("job outcome unresolved")),
         };
-        save(&db, key, digest, &outcome).await?;
+        save(&db, key, digest, &outcome)?;
+        db.sync().await?;
         Ok(outcome)
     }
 
@@ -116,16 +128,22 @@ impl Unkernel {
         output: ExecOutput,
     ) -> Result<()> {
         let digest = self.digest(context, job)?;
+        #[cfg(feature = "unkernel-wasmtime")]
+        ensure!(
+            job.volume.is_none() || output.exit_code != 0,
+            "a successful volume job requires an atomic disk and receipt commit"
+        );
         ensure!(
             output.stdout.len().saturating_add(output.stderr.len()) <= job.output_limit(),
             Validation
         );
         let db = open(context, key)?;
-        save(&db, key, digest, &JobState::Completed(output)).await
+        save(&db, key, digest, &JobState::Completed(output))?;
+        db.sync().await
     }
 }
 
-async fn save(db: &Storage, key: &str, digest: String, outcome: &JobState) -> Result<()> {
+fn save(db: &Storage, key: &str, digest: String, outcome: &JobState) -> Result<()> {
     let (status, code, stdout, stderr) = match outcome {
         JobState::Completed(out) => (
             "completed",
@@ -149,5 +167,5 @@ async fn save(db: &Storage, key: &str, digest: String, outcome: &JobState) -> Re
         ],
     )?;
     ensure!(saved.len() == 1, "lost job reservation");
-    db.sync().await
+    Ok(())
 }

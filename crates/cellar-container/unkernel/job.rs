@@ -24,7 +24,10 @@ pub struct Job {
     files: Vec<(String, Vec<u8>)>,
     max_output_bytes: usize,
     signal: Option<AbortSignal>,
-    gets: Vec<String>,
+    #[cfg(feature = "unkernel-wasmtime")]
+    pub(super) volume: Option<String>,
+    #[cfg(feature = "unkernel-wasmtime")]
+    grants: Vec<(String, &'static str)>,
 }
 
 impl Job {
@@ -35,7 +38,10 @@ impl Job {
             files: Vec::new(),
             max_output_bytes: 65536,
             signal: None,
-            gets: Vec::new(),
+            #[cfg(feature = "unkernel-wasmtime")]
+            volume: None,
+            #[cfg(feature = "unkernel-wasmtime")]
+            grants: Vec::new(),
         }
     }
 
@@ -57,7 +63,23 @@ impl Job {
     /// The guest can issue up to eight sequential requests in one job.
     #[cfg(feature = "unkernel-wasmtime")]
     pub fn allow_get(mut self, name: impl Into<String>) -> Self {
-        self.gets.push(name.into());
+        self.grants.push((name.into(), "GET"));
+        self
+    }
+
+    /// Grant /tmp/.cellar-http/post one upload from stdin (up to 64 KiB).
+    /// A missing acknowledgement does not prove the remote service did nothing.
+    #[cfg(feature = "unkernel-wasmtime")]
+    pub fn allow_post(mut self, name: impl Into<String>) -> Self {
+        self.grants.push((name.into(), "POST"));
+        self
+    }
+
+    /// Mount a named ext4 disk at /data. A successful zero exit publishes
+    /// changes after sync and teardown. Other outcomes discard the private copy.
+    #[cfg(feature = "unkernel-wasmtime")]
+    pub fn volume(mut self, name: impl Into<String>) -> Self {
+        self.volume = Some(name.into());
         self
     }
 
@@ -72,6 +94,10 @@ impl Job {
     }
 
     fn prepare(&self) -> Result<Value> {
+        #[cfg(feature = "unkernel-wasmtime")]
+        if let Some(name) = &self.volume {
+            super::volume::validate(name)?;
+        }
         ensure!(self.files.len() <= 32, "too many job files");
         let mut paths = HashSet::new();
         let mut remaining = MAX_BYTES;
@@ -99,29 +125,48 @@ const LIMITS: Limits = Limits {
 // Only the private session can publish this run. Retirement targets that
 // exact run even when cancellation interrupts an output gate or guest boot.
 #[derive(Default)]
-pub(super) struct JobGuest(OnceLock<Arc<Run>>);
+pub(super) struct JobGuest {
+    run: OnceLock<Arc<Run>>,
+    #[cfg(feature = "unkernel-wasmtime")]
+    pub(super) disk: Option<super::wasm::Disk>,
+}
+
+pub(super) struct Completion {
+    pub output: ExecOutput,
+    #[cfg(feature = "unkernel-wasmtime")]
+    pub volume: Option<super::volume::Volume>,
+}
 
 impl JobGuest {
     pub(super) fn attach(&self, run: Arc<Run>) -> Result<()> {
-        ensure!(self.0.set(run).is_ok(), "job already started");
+        ensure!(self.run.set(run).is_ok(), "job already started");
         Ok(())
     }
 }
 
 impl Drop for JobGuest {
     fn drop(&mut self) {
-        if let Some(run) = self.0.get() {
+        if let Some(run) = self.run.get() {
             run.cancel();
         }
     }
 }
 
 impl Unkernel {
-    fn routes(&self, job: &Job) -> Result<std::collections::BTreeMap<String, String>> {
+    #[cfg(feature = "unkernel-wasmtime")]
+    fn routes(&self, job: &Job) -> Result<std::collections::BTreeMap<String, super::Endpoint>> {
+        use super::Endpoint;
         let mut routes = std::collections::BTreeMap::new();
-        ensure!(job.gets.len() <= 8, Validation);
-        for name in &job.gets {
+        ensure!(job.grants.len() <= 8, Validation);
+        for (name, method) in &job.grants {
             let url = self.host.config.routes.get(name).context(Validation)?;
+            ensure!(
+                matches!(
+                    (*method, url),
+                    ("GET", Endpoint::Get(_)) | ("POST", Endpoint::Post { .. })
+                ),
+                Validation
+            );
             ensure!(
                 routes.insert(name.clone(), url.clone()).is_none(),
                 Validation
@@ -129,7 +174,8 @@ impl Unkernel {
         }
         #[cfg(all(feature = "unkernel", feature = "unkernel-wasmtime"))]
         ensure!(
-            routes.is_empty() || matches!(self.host.config.runtime, super::Runtime::Wasmtime(_)),
+            (routes.is_empty() && job.volume.is_none())
+                || matches!(self.host.config.runtime, super::Runtime::Wasmtime(_)),
             Validation
         );
         Ok(routes)
@@ -146,18 +192,23 @@ impl Unkernel {
         );
         let mut hash = Sha256::new();
         let command = job.prepare().context(Validation)?;
-        hash.update(serde_json::to_vec(&(command, self.routes(job)?))?);
+        #[cfg(feature = "unkernel-wasmtime")]
+        let routes = self.routes(job)?;
+        #[cfg(not(feature = "unkernel-wasmtime"))]
+        let routes = std::collections::BTreeMap::<String, String>::new();
+        hash.update(serde_json::to_vec(&(command, routes))?);
         let runtime = match &config.runtime {
             #[cfg(feature = "unkernel")]
             super::Runtime::Node { .. } => "node",
             #[cfg(feature = "unkernel-wasmtime")]
-            super::Runtime::Wasmtime(image) => match &image.distro {
-                None => "base",
-                Some((super::Distro::Alpine, _)) => "alpine",
-                Some((super::Distro::Debian, _)) => "debian",
-            },
+            super::Runtime::Wasmtime(image) => image.root_id(),
         };
         hash.update(runtime);
+        #[cfg(feature = "unkernel-wasmtime")]
+        if let Some(name) = &job.volume {
+            hash.update(b"\xffvolume");
+            hash.update(serde_json::to_vec(name)?);
+        }
         for (path, data) in &job.files {
             for bytes in [path.as_bytes(), data.as_slice()] {
                 hash.update((bytes.len() as u64).to_le_bytes());
@@ -172,25 +223,63 @@ impl Unkernel {
     /// guest and its supervisor retains capacity until the worker has exited.
     /// Never infer that a failed command was not executed or replay it automatically.
     pub async fn run(&self, context: &Context, job: Job) -> Result<ExecOutput> {
-        let command = job.prepare().context(Validation)?;
+        let completed = Box::pin(self.execute_job(context, job)).await?;
         #[cfg(feature = "unkernel-wasmtime")]
-        let routes = self.routes(&job)?;
-        let guest = Arc::new(JobGuest::default());
-        let session = Adapter::new(Arc::new(Self {
-            host: self.host.clone(),
-            job: Some(guest.clone()),
-        }))
-        .session();
-        let call = async |op, input| session.execute(context, op, input, &LIMITS).await;
-        let signal = job.signal;
+        if let Some(volume) = completed.volume {
+            let db = context.storage()?;
+            volume.publish(&db)?;
+            db.sync().await?;
+        }
+        Ok(completed.output)
+    }
+
+    pub(super) async fn execute_job(&self, context: &Context, mut job: Job) -> Result<Completion> {
+        ensure!(
+            context
+                .identity()
+                .is_some_and(|cell| cell.class == self.host.config.class),
+            Validation
+        );
+        let signal = job.signal.take();
         if signal.as_ref().is_some_and(AbortSignal::aborted) {
             return Err(Cancelled {
                 before_dispatch: true,
             }
             .into());
         }
+
+        let command = job.prepare().context(Validation)?;
+        #[cfg(feature = "unkernel-wasmtime")]
+        let routes = self.routes(&job)?;
+        #[cfg(feature = "unkernel-wasmtime")]
+        let volume = job
+            .volume
+            .as_deref()
+            .map(|name| super::volume::Volume::load(context, name))
+            .transpose()?;
+        let guest = Arc::new(JobGuest {
+            run: OnceLock::new(),
+            #[cfg(feature = "unkernel-wasmtime")]
+            disk: volume.as_ref().map(|v| v.disk.clone()),
+        });
+        let session = Adapter::new(Arc::new(Self {
+            host: self.host.clone(),
+            job: Some(guest.clone()),
+        }))
+        .session();
+        let call = async |op, input| session.execute(context, op, input, &LIMITS).await;
         let execute = async {
             call(Operation::Start, json!({"options":{}})).await?;
+            #[cfg(feature = "unkernel-wasmtime")]
+            if volume.is_some() {
+                let check = "grep -q ' /data ext4 ' /proc/mounts";
+                let mounted = call(
+                    Operation::ExecOutput,
+                    json!({"options":{"cmd":["sh","-ec",check]},"max_bytes":4096}),
+                )
+                .await?;
+                ensure!(mounted["exit_code"] == 0, "kwdata is not mounted at /data");
+            }
             for (path, data) in job.files {
                 call(
                     Operation::WriteFile,
@@ -207,7 +296,7 @@ impl Unkernel {
                 execute.await?
             } else {
                 guest
-                    .0
+                    .run
                     .get()
                     .context("missing job guest")?
                     .wasm()?
@@ -216,6 +305,15 @@ impl Unkernel {
             };
             #[cfg(not(feature = "unkernel-wasmtime"))]
             let out = execute.await?;
+            #[cfg(feature = "unkernel-wasmtime")]
+            if volume.is_some() && out["exit_code"] == 0 {
+                let flushed = call(
+                    Operation::ExecOutput,
+                    json!({"options":{"cmd":["sh","-ec","sync; umount /data"]},"max_bytes":4096}),
+                )
+                .await?;
+                ensure!(flushed["exit_code"] == 0, "kwdata sync or unmount failed");
+            }
             Ok::<_, anyhow::Error>(ExecOutput {
                 exit_code: out["exit_code"].as_i64().context("missing exit code")?,
                 stdout: STANDARD.decode(field(&out, "stdout")?)?,
@@ -232,7 +330,7 @@ impl Unkernel {
             execute.await
         };
         // This is local resource cleanup, independent of event authority.
-        if let Some(run) = guest.0.get() {
+        if let Some(run) = guest.run.get() {
             let cleanup = run.stop().await;
             if let Err(error) = cleanup {
                 return match result {
@@ -243,7 +341,12 @@ impl Unkernel {
                 };
             }
         }
-        result
+        let output = result?;
+        Ok(Completion {
+            #[cfg(feature = "unkernel-wasmtime")]
+            volume: volume.filter(|_| output.exit_code == 0),
+            output,
+        })
     }
 }
 

@@ -42,6 +42,19 @@ The default data directory is `examples/.cellar/native-unkernel`. To choose path
 use `run DATA_DIR KERNEL` and `history DATA_DIR`. Pass the same directory both times.
 The default kernel is `tools/qualification/unkernel/unkernel.wasm`.
 
+## Keep a file across fresh guests
+
+From a fresh data directory, these commands print line counts of 1, 1 and 2.
+The second call reads a receipt. The third boots a new guest and appends to
+the same cell's `/data/runs` on its [workspace volume](../../crates/cellar-container/unkernel.md#persistent-data-in-native-jobs).
+
+```sh
+job=./target/debug/examples/native-unkernel
+"$job" volume once seed
+"$job" volume once seed
+"$job" volume run
+```
+
 ## Analyze logs and total orders
 
 Use the same binary to pass data to two independent cells. Each accepts up to
@@ -94,7 +107,7 @@ python3 tools/qualification/unkernel/fetch.py --distros
 
 [The embedded host](host.rs) sends one in-process request to a named cell.
 [The cell](main.rs) selects a fixed script. The default `JOBS/demo` script runs
-`uname` and `wc` and adds three scores. The other scripts read request data
+`uname` and `wc` and adds three scores. The logs and orders scripts read request data
 from `/tmp/input`. [Unkernel::run](../../crates/cellar-container/unkernel/job.rs)
 boots a fresh guest, stages the files, executes the command and retires the guest.
 
