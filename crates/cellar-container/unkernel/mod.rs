@@ -1,6 +1,10 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-#![doc = include_str!("../unkernel.md")]
+// Show the guide for either backend. Its Rust example uses the Wasmtime API.
+#![cfg_attr(
+    any(not(doctest), feature = "unkernel-wasmtime"),
+    doc = include_str!("../unkernel.md")
+)]
 #[cfg(feature = "unkernel")]
 mod node;
 mod process;

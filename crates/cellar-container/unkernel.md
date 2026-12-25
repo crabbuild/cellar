@@ -24,18 +24,25 @@ packaging time. Supply its bytes from a file or `include_bytes!`. Cellar verifie
 the digest and compiles the image synchronously. Share it before serving requests.
 Native execution requires no Node.js, JavaScript SDK or Docker installation.
 
+This example uses `anyhow` and reads `unkernel.wasm` from the working directory.
+Keep the adapter in your application and open a session for each invocation.
+
 ```rust,no_run
-# #[cfg(feature = "unkernel-wasmtime")]
-# {
-use cellar_container::{unkernel::{Config, Image, Unkernel}, Adapter, Ownership};
+use cellar_container::{
+    unkernel::{Config, Image, Unkernel},
+    Adapter, Ownership,
+};
 use std::sync::Arc;
 
-let image = Arc::new(Image::compile(&std::fs::read("unkernel.wasm")?)?);
-let config = Config::wasmtime("Counter", image, Ownership::LocalChecksAndExpiry)?;
-let provider = Arc::new(Unkernel::new(config));
-let adapter = Adapter::new(provider);
-# }
-# Ok::<(), anyhow::Error>(())
+fn main() -> anyhow::Result<()> {
+    let bytes = std::fs::read("unkernel.wasm")?;
+    let image = Arc::new(Image::compile(&bytes)?);
+    let config = Config::wasmtime("Counter", image, Ownership::LocalChecksAndExpiry)?;
+    let provider = Arc::new(Unkernel::new(config));
+    let adapter = Adapter::new(provider);
+    let _session = adapter.session();
+    Ok(())
+}
 ```
 
 Each [Wasmtime guest](unkernel/wasm/kernel.rs) runs on a blocking task in the
