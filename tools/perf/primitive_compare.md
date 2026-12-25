@@ -18,8 +18,13 @@ Use it before and after a change, or to see what a stronger write guarantee cost
 
 ## Run it
 
-The default limits need a VM with five CPUs and 11 GiB. The
+The default limits need a VM with five CPUs and 13 GiB. The
 [Raft VM](raft.md#prepare-the-vm-and-the-image) is large enough.
+
+Node leases expire on the wall clock. If the VM's journal shows Colima's agent
+correcting a drift of several seconds again and again, the guest's own time
+service is fighting it and Fleet nodes fence themselves. Run
+`sudo timedatectl set-ntp false` in the VM before you measure.
 
 ```sh
 docker --context colima-cellar-multi-raft build -f tools/perf/primitive_compare.Dockerfile \
@@ -59,14 +64,16 @@ The guarantees differ, so a ratio between two modes is a price, not a score.
 
 | Option | Meaning |
 | --- | --- |
-| `--concurrency` | Clients in each window. Every client waits for its reply. |
+| `--concurrency` | Clients in each window, at most 64. Every client waits for its reply. |
 | `--node-cpus`, `--node-memory-gib` | Limits of one node |
+| `--store-memory-gib` | Memory of the store, 4 GiB by default. Below that, RustFS can run out within a Fleet case. |
+| `--store-requests` | Count the S3 requests that reach the store in each window. Needs one more CPU. |
 | `--cells`, `--cells-per-group` | Raft population and group width. `queue` needs an even number of cells. |
 | `--data-mounts` | Four empty directories on separate disks, for the three nodes and the store. One case only. |
 | `--raft-write-metrics`, `--lease-trace`, `--trace` | Extra evidence from Raft nodes |
 
 `--help` lists the engine settings that you can override for an experiment, such as
-`--sql-workers`. Change one at a time, and keep an unchanged run beside it.
+`--sql-workers` or `--root-seal-interval-ms`. Change one at a time, and keep an unchanged run beside it.
 
 ## Read the result
 
@@ -88,6 +95,7 @@ PY
 | `status` | `PASSED` only when every case passed |
 | `purpose` | `measurement` needs at least 30 seconds and two repetitions. Do not quote a `smoke` or `diagnostic` run. |
 | `windows` | Rates and latencies. Raw samples are in each case's `windows.json`. |
+| `store_requests.windows` | With `--store-requests`: each window's requests, per 1,000 operations and by method and store area. Each case's `store-requests.tsv` keeps the samples. |
 
 How the client treats a failed write decides whether a run counts:
 

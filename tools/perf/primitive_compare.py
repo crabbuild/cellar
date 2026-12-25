@@ -17,12 +17,13 @@ import time
 import urllib.error
 import urllib.request
 
-from primitive_load import (CONVERGENCE_SECONDS, MAX_PENDING_SAMPLES, convergence_round, history_violations,
+from primitive_load import (CONVERGENCE_SECONDS, MAX_CONCURRENCY, MAX_PENDING_SAMPLES, convergence_round, history_violations,
                             latency_summary, phases, value_for)
 from raft_metrics import phases as metric_phases
 from raft_run import ROOT, RUSTFS, input_digest, parse_manifest, require, source_manifest
 sys.path.insert(0, str(ROOT / 'tools/multi-raft'))
 from store_probe import probe, wait_store_ready
+import store_requests
 
 LABEL = 'io.cellar.primitive-comparison.run'
 GIB = 1024**3
@@ -489,28 +490,34 @@ def validate_rows(rows, family, args, entities, raft=False):
 
 
 class Limits:
-    """Container limits by slot: 0-2 are the nodes, 3 the store and 4 the load.
+    """Container limits by slot: 0-2 are the nodes, 3 the store, 4 the load and 5 the request counter.
 
-    Every slot owns a disjoint CPU set. Only the nodes' CPU and memory vary;
-    the store and load keep one CPU and 2 GiB.
+    Every slot owns a disjoint CPU set. The nodes' CPU and memory and the
+    store's memory vary; the store, load and counter keep one CPU each, the
+    load 2 GiB and the counter 256 MiB.
     """
 
-    def __init__(self, node_cpus=1, node_memory_gib=2):
+    def __init__(self, node_cpus=1, node_memory_gib=2, store_memory_gib=4):
         require(node_cpus in (1, 2) and node_memory_gib in (2, 3, 4), 'unsupported node limits')
+        require(store_memory_gib in range(2, 9), 'unsupported store memory')
         self.node_cpus, self.node_memory_gib = node_cpus, node_memory_gib
+        self.store_memory_gib = store_memory_gib
 
     def cpus(self, slot):
         return self.node_cpus if slot < 3 else 1
 
     def memory(self, slot):
-        return (self.node_memory_gib if slot < 3 else 2) * GIB
+        # RustFS holds metadata and page cache in its cgroup; 2 GiB ran out within one Fleet case.
+        if slot == 5:
+            return GIB // 4
+        return (self.node_memory_gib if slot < 3 else self.store_memory_gib if slot == 3 else 2) * GIB
 
     def cpuset(self, slot):
         first = slot * self.node_cpus if slot < 3 else 3 * self.node_cpus + slot - 3
         return ','.join(str(cpu) for cpu in range(first, first + self.cpus(slot)))
 
     def arguments(self, slot):
-        memory = f'{self.memory(slot) // GIB}g'
+        memory = f'{self.memory(slot) // 2**20}m'
         return ['--cpus', str(self.cpus(slot)), '--cpuset-cpus', self.cpuset(slot), '--memory', memory,
                 '--memory-swap', memory, '--pids-limit', '512', '--ulimit', 'nofile=65536:65536']
 
@@ -728,6 +735,27 @@ def record_load_evidence(case_dir, record):
     return rows
 
 
+def attach_store_requests(engine, record, rows, case_dir):
+    """Stop the request counter and add each window's store requests to its record."""
+    counter = record['store_request_counter']
+    # SIGINT makes tcpdump flush and report its kernel drop count.
+    engine.call('kill', '--signal', 'INT', counter)
+    engine.call('wait', counter)
+    logs = engine.call('logs', counter)
+    engine.call('rm', counter)
+    samples, dropped = store_requests.parse(logs, logs)
+    require(dropped == 0, 'store request counter dropped packets or did not report')
+    with (case_dir / 'store-requests.tsv').open('w') as out:
+        out.writelines(f'{at}\t{method}\t{area}\n' for at, method, area in samples)
+    # Shutdown rebuilds `windows`, so the counts stay here, in window order.
+    # Window stamps and tcpdump's share the VM kernel's wall clock.
+    record['store_requests'] = {'requests': len(samples), 'dropped': dropped, 'windows': [
+        {'phase': row['phase'], 'concurrency': row['concurrency'], 'repeat': row['repeat'],
+         **store_requests.window_counts(samples, row['started_unix_ms'], row['finished_unix_ms'],
+                                        row.get('successful_requests') or 0)}
+        for row in rows]}
+
+
 def serving_leaders(observations, family, layout, archive_background_interval_ms=None):
     """Ready grants serving leadership; healthy followers do not report ready."""
     total, count = layout['cells'], layout['groups']
@@ -811,6 +839,12 @@ def case(args, engine, report, family, mode, config, token):
         wait_store_ready(endpoint)
         bucket = 'pc-' + run_id + '-' + stem
         record['store_probe'] = probe(endpoint, bucket, engine.env['RUSTFS_ACCESS_KEY'], engine.env['RUSTFS_SECRET_KEY'])
+        if args.store_requests:
+            # Counts only what the cluster sends from here on; the probe above came first.
+            capture = engine.call('run', '-d', '--name', prefix + '-requests', '--label', owner,
+                                  '--network', 'container:' + store, '--cap-add', 'NET_RAW', '--cap-add', 'NET_ADMIN',
+                                  *engine.limits.arguments(5), store_requests.CAPTURE_IMAGE, *store_requests.COMMAND)
+            record['store_request_counter'] = capture
         common = ['-e', 'AWS_ACCESS_KEY_ID', '-e', 'AWS_SECRET_ACCESS_KEY', '-e', 'CELLAR_PERF_TOKEN',
                   '-e', f'CELLAR_PERF_PRIMITIVE={family}', '-e', f'CELLAR_PERF_DURABILITY={mode}', '-e', f'CELLAR_PERF_BUCKET={bucket}',
                   '-e', f'RAFT_NETWORK_PREFIX={network_prefix}', '-e', f'CELLAR_PERF_ENTITIES={entities}',
@@ -841,6 +875,8 @@ def case(args, engine, report, family, mode, config, token):
             common += ['-e', f'CELLAR_PERF_ARCHIVE_REUSE_BYTES={args.archive_reuse_bytes}']
         if args.archive_background_interval_ms is not None:
             common += ['-e', f'CELLAR_PERF_ARCHIVE_BACKGROUND_INTERVAL_MS={args.archive_background_interval_ms}']
+        if args.root_seal_interval_ms is not None:
+            common += ['-e', f'CELLAR_PERF_ROOT_SEAL_INTERVAL_MS={args.root_seal_interval_ms}']
         if mode.startswith('raft-'):
             init = engine.call('create', '--name', prefix + '-init', '--label', owner, '--network', network, *engine.limits.arguments(0),
                                *mounts[0], *common, '-e', 'RAFT_INITIALIZE=1', '-e', 'RAFT_NODE=1', args.image)
@@ -942,6 +978,8 @@ def case(args, engine, report, family, mode, config, token):
         rows = record_load_evidence(case_dir, record)
         record['correctness'] = correctness_summary(rows)
         record['elapsed_seconds'] = time.monotonic() - started
+        if args.store_requests:
+            attach_store_requests(engine, record, rows, case_dir)
         if bases:
             record['raft_end'] = [request(base + '/state', token) for base in bases]
         require(record['load_exit_code'] == 0 and not record['load_state']['state']['OOMKilled'], 'load process failed')
@@ -962,6 +1000,11 @@ def case(args, engine, report, family, mode, config, token):
         # Stop and retain the exact owned containers/volumes, including failures.
         # Never delete another experiment or treat a failed run as a zero rate.
         record['containers'] = []
+        if record.get('store_request_counter') and 'store_requests' not in record:
+            try:
+                engine.call('rm', '-f', record['store_request_counter'])
+            except Exception as error:
+                record.update(status='FAILED', cleanup_error=str(error))
         for container, cpu, image in reversed(owned):
             try:
                 state = engine.owned(container, run_id, cpu, image)
@@ -998,13 +1041,16 @@ def run(args):
     require(args.image.startswith('sha256:') and len(args.image) == 71, 'immutable image ID required')
     require(not args.output.exists(), 'provide a new output directory')
     require(1 <= args.seconds <= 120 and 1 <= args.warmup <= 30 and 1 <= args.repetitions <= 5, 'invalid timing')
-    require(args.concurrency and len(set(args.concurrency)) == len(args.concurrency) and all(1 <= c <= 32 for c in args.concurrency), 'invalid concurrency')
+    require(args.concurrency and len(set(args.concurrency)) == len(args.concurrency) and all(1 <= c <= MAX_CONCURRENCY for c in args.concurrency), 'invalid concurrency')
     require(not (args.lease_trace or args.version_clock_trace or args.trace) or all(mode.startswith('raft-') for mode in args.modes),
             'Raft tracing requires only Raft modes')
     require(all(target.replace('::', '').replace('_', '').isalnum() for target in args.trace), 'invalid trace target')
     require(args.max_callbacks is None or 1 <= args.max_callbacks <= 7, 'invalid Raft callback slots')
     require(args.sql_workers is None or 1 <= args.sql_workers <= 4, 'invalid Raft SQL workers')
     require(args.archive_reuse_bytes is None or 0 <= args.archive_reuse_bytes <= GIB, 'invalid archive reuse bank')
+    if args.root_seal_interval_ms is not None:
+        require(1 <= args.root_seal_interval_ms <= 60_000, 'root seal interval must be 1-60000 ms')
+        require(all(mode.startswith('raft-') for mode in args.modes), 'root seal interval requires only Raft modes')
     if args.archive_background_interval_ms is not None:
         require(10 <= args.archive_background_interval_ms <= 60_000, 'archive background interval must be 10-60000 ms')
         require(all(mode.startswith('raft-') for mode in args.modes), 'archive background interval requires only Raft modes')
@@ -1028,13 +1074,16 @@ def run(args):
     token, access, secret = secrets.token_hex(32), secrets.token_hex(10), secrets.token_hex(32)
     env = dict(os.environ, AWS_ACCESS_KEY_ID=access, AWS_SECRET_ACCESS_KEY=secret, RUSTFS_ACCESS_KEY=access,
                RUSTFS_SECRET_KEY=secret, CELLAR_PERF_TOKEN=token, CELLAR_PERF_PEER_KEY=base64.b64encode(bytes([19])*32).decode())
-    limits = Limits(args.node_cpus, args.node_memory_gib)
+    limits = Limits(args.node_cpus, args.node_memory_gib, args.store_memory_gib)
     engine = Engine(args.context, env, limits)
     inputs = source_manifest()
     actual = parse_manifest(engine.call('run', '--rm', '--network', 'none', '--entrypoint', 'cat', args.image, '/usr/local/bin/raft-source.sha256'))
     require(actual == inputs, 'image compiler inputs differ from current checkout')
     info = json.loads(engine.call('info','--format','{"id":{{json .ID}},"cpus":{{.NCPU}},"memory":{{.MemTotal}}}'))
-    require(info['cpus'] >= 3*limits.node_cpus + 2 and info['memory'] >= (3*limits.node_memory_gib + 5)*GIB,
+    # Nodes, store, load and the optional request counter, plus 1 GiB for the VM itself.
+    slots = range(6 if args.store_requests else 5)
+    require(info['cpus'] >= sum(map(limits.cpus, slots))
+            and info['memory'] >= sum(map(limits.memory, slots)) + GIB,
             'VM cannot fit the explicit node/store/client resource envelope')
     require(not engine.call('ps', '-q', '--filter', 'label='+LABEL), 'another owned comparison is running')
     config = args.output / 'config'
@@ -1054,8 +1103,10 @@ def run(args):
               'purpose':'diagnostic' if args.continue_after_failure else
                         'measurement' if args.seconds>=30 and args.repetitions>=2 else 'smoke',
               'profile':{'node_count':3,'voters_per_raft_group':3,'resources':{'node_cpu':limits.node_cpus,'node_memory_bytes':limits.memory(0),'store_cpu':1,
-                          'store_memory_bytes':2*GIB,'load_cpu':1,'load_memory_bytes':2*GIB,'extra_swap_bytes':0,
-                          'cpu_sets':{'nodes':[limits.cpuset(i) for i in range(3)],'store':limits.cpuset(3),'load':limits.cpuset(4)}},'populations':layouts,
+                          'store_memory_bytes':limits.memory(3),'load_cpu':1,'load_memory_bytes':2*GIB,'extra_swap_bytes':0,
+                          'cpu_sets':{'nodes':[limits.cpuset(i) for i in range(3)],'store':limits.cpuset(3),'load':limits.cpuset(4),
+                                      **({'store_request_counter':limits.cpuset(5)} if args.store_requests else {})}},
+                         'store_requests':args.store_requests,'populations':layouts,
                          'cells_per_group':args.cells_per_group,
                          'payload_bytes':256,'queue_batch_messages':8,'actor_operation_ms':5000,'actor_lease_ms':5000,
                          'lease_trace':args.lease_trace,'version_clock_trace':args.version_clock_trace,
@@ -1067,6 +1118,7 @@ def run(args):
                          'raft_sql_workers':args.sql_workers,
                          'raft_archive_reuse_bytes':args.archive_reuse_bytes,
                          'raft_archive_background_interval_ms':args.archive_background_interval_ms,
+                         'raft_root_seal_interval_ms':args.root_seal_interval_ms,
                          'continue_after_failure':args.continue_after_failure,
                          'seconds':args.seconds,'warmup_seconds':args.warmup,'repetitions':args.repetitions,'concurrency':args.concurrency},
               'compiler':engine.call('run','--rm','--network','none','--entrypoint','cat',args.image,'/usr/local/bin/raft-rustc.txt'),
@@ -1109,7 +1161,12 @@ if __name__ == '__main__':
     parser.add_argument('--node-cpus', type=int, choices=(1, 2), default=1, help='CPUs per node container (default 1)')
     parser.add_argument('--node-memory-gib', type=int, choices=(2, 3, 4), default=2,
                         help='memory per node container in GiB, with no swap (default 2)')
-    parser.add_argument('--concurrency',nargs='+',type=int,default=[1,4,16])
+    parser.add_argument('--store-memory-gib', type=int, choices=range(2, 9), default=4, metavar='{2-8}',
+                        help='memory of the RustFS container in GiB, with no swap (default 4)')
+    parser.add_argument('--concurrency',nargs='+',type=int,default=[1,4,16],
+                        help=f'clients in each window, 1-{MAX_CONCURRENCY} (default: 1 4 16)')
+    parser.add_argument('--store-requests', action='store_true',
+                        help='count the S3 requests that reach the store in each window, with a tcpdump sidecar')
     parser.add_argument('--data-mounts', nargs=4, metavar=('VOTER1', 'VOTER2', 'VOTER3', 'RUSTFS'),
                         help='four empty Docker-host directories on distinct block devices for a single case')
     parser.add_argument('--raft-write-metrics', action='store_true',
@@ -1128,6 +1185,9 @@ if __name__ == '__main__':
     parser.add_argument('--archive-background-interval-ms', type=int,
                         help='minimum interval between quiet archive turns for the same Raft group, 10-60000 ms '
                              '(default: the library default, 10000). A new S3 cohort can bypass one delay.')
+    parser.add_argument('--root-seal-interval-ms', type=int,
+                        help='store the files of applied Raft entries at most this often, 1-60000 ms '
+                             '(default: the library default)')
     parser.add_argument('--continue-after-failure', action='store_true',
                         help='diagnostic: keep running later windows after one fails; the case still fails')
     parser.add_argument('--entities', type=int, help=f'service identities per family (default {DEFAULT_ENTITIES}); Queue adds a dead-letter cell each')

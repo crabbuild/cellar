@@ -31,6 +31,8 @@ ALARM_DELAY_MS = 500
 # Pending-alarm samples retained per cell: the first, then each change of its
 # installed counters and a heartbeat at most this far apart. Counts stay exact.
 MAX_PENDING_SAMPLES = 32
+# Closed-loop clients in one window.
+MAX_CONCURRENCY = 64
 PENDING_HEARTBEAT_MS = 5000
 # Bound for every group on all three voters to quiesce after a window.
 CONVERGENCE_SECONDS = 60
@@ -1201,7 +1203,7 @@ def run(args):
             'Raft write metrics require three voter endpoints and write windows')
     require(1 <= args.entities <= MAX_ENTITIES, 'invalid service population')
     require(1 <= args.seconds <= 120 and 1 <= args.repetitions <= 5 and 1 <= args.warmup <= 30, 'invalid timing')
-    require(len(args.hosts) == 3 and all(1 <= c <= 32 for c in args.concurrency), 'invalid offered topology/concurrency')
+    require(len(args.hosts) == 3 and all(1 <= c <= MAX_CONCURRENCY for c in args.concurrency), 'invalid offered topology/concurrency')
     token = Path('/config/token').read_text().strip()
     client = Client(args.hosts, token)
     try:
