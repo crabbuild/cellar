@@ -6,7 +6,7 @@
 use anyhow::{ensure, Result};
 use cellar::sdk::*;
 use cellar_container::{
-    unkernel::{Config, Job, Unkernel},
+    unkernel::{Config, Job, JobState, Unkernel},
     Adapter, Limits, Operation, Ownership, Validation,
 };
 use serde_json::{json, Value};
@@ -68,6 +68,135 @@ impl Cell for Root {
             let start = async || call(Start, json!({"options":{}})).await;
             let file = "/tmp/data ' ?é";
             match request.url.rsplit('/').next().unwrap() {
+                name @ ("alpine" | "debian") => {
+                    let job = Job::new([
+                        "sh",
+                        "-ec",
+                        r#"test ! -e /etc/job-marker; touch /etc/job-marker; . /etc/os-release; printf %s "$ID""#,
+                    ]);
+                    let out = self.0.run(&context, job).await?;
+                    ensure!(
+                        out.exit_code == 0 && out.stdout == name.as_bytes(),
+                        "{name} boot failed: {:?} {:?}",
+                        out.stdout,
+                        out.stderr
+                    );
+                }
+                phase @ ("reserve" | "recover") => {
+                    let job = || {
+                        Job::new(["sh", "-ec", "cat /tmp/in; printf failed >&2; exit 7"])
+                            .file("/tmp/in", [0, 255])
+                    };
+                    if phase == "recover" {
+                        ensure!(matches!(
+                            Unkernel::job_state(&context, "orders")?,
+                            Some(JobState::Completed(_))
+                        ));
+                        // All capacity is occupied: the only way to succeed is a stored receipt.
+                        start().await?;
+                    }
+                    let JobState::Completed(out) =
+                        self.0.run_once(&context, "orders", job()).await?
+                    else {
+                        anyhow::bail!("expected a completed job")
+                    };
+                    ensure!(
+                        out.stdout == [0, 255] && out.stderr == b"failed" && out.exit_code == 7
+                    );
+                    ensure!(self
+                        .0
+                        .run_once(&context, "orders", job().file("/tmp/extra", []))
+                        .await
+                        .is_err());
+                    let wait = || Job::new(["sleep", "30"]);
+                    if phase == "reserve" {
+                        let cancel = web::AbortController::new();
+                        let work =
+                            self.0
+                                .run_once(&context, "aborted", wait().cancel_on(cancel.signal()));
+                        let abort = async {
+                            cellar::asyncrt::sleep(Duration::from_secs(1)).await;
+                            cancel.abort(None).unwrap();
+                        };
+                        let (status, ()) = futures_util::join!(work, abort);
+                        ensure!(matches!(status?, JobState::Cancelled));
+                        ensure!(self.0.active_guests() == 0);
+                        let interrupted = self.0.run_once(&context, "interrupted", wait());
+                        ensure!(
+                            cellar::asyncrt::timeout(Duration::from_secs(1), interrupted)
+                                .await
+                                .is_err()
+                        );
+                        cellar::asyncrt::timeout(Duration::from_secs(5), async {
+                            while self.0.active_guests() != 0 {
+                                cellar::asyncrt::sleep(Duration::from_millis(10)).await;
+                            }
+                        })
+                        .await?;
+                    } else {
+                        ensure!(matches!(
+                            self.0.run_once(&context, "aborted", wait()).await?,
+                            JobState::Cancelled
+                        ));
+                        ensure!(matches!(
+                            self.0.run_once(&context, "interrupted", wait()).await?,
+                            JobState::Unresolved
+                        ));
+                        let verified = || containers::ExecOutput {
+                            exit_code: 137,
+                            stdout: Vec::new(),
+                            stderr: Vec::new(),
+                        };
+                        ensure!(self
+                            .0
+                            .reconcile_job(&context, "interrupted", &job(), verified())
+                            .await
+                            .is_err());
+                        self.0
+                            .reconcile_job(&context, "interrupted", &wait(), verified())
+                            .await?;
+                        ensure!(self
+                            .0
+                            .reconcile_job(&context, "interrupted", &wait(), verified())
+                            .await
+                            .is_err());
+                        ensure!(
+                            matches!(self.0.run_once(&context,"interrupted",wait()).await?,JobState::Completed(out) if out.exit_code==137)
+                        );
+                        call(Destroy, json!({})).await?;
+                    }
+                }
+                #[cfg(feature = "unkernel-wasmtime")]
+                "http-job" => {
+                    let get = "/tmp/.cellar-http/get";
+                    let cmd = Job::new([
+                        "sh",
+                        "-ec",
+                        "/tmp/.cellar-http/get first; /tmp/.cellar-http/get second",
+                    ])
+                    .allow_get("first")
+                    .allow_get("second");
+                    let out = self.0.run(&context, cmd).await?;
+                    ensure!(
+                        out.exit_code == 0 && out.stdout == b"web\0tls\xff",
+                        "{out:?}"
+                    );
+                    let denied = self
+                        .0
+                        .run(&context, Job::new([get, "second"]).allow_get("first"))
+                        .await;
+                    ensure!(format!("{:#}", denied.unwrap_err()).contains("route denied"));
+                    let missing = self
+                        .0
+                        .run(&context, Job::new(["true"]).allow_get("missing"))
+                        .await;
+                    ensure!(missing.unwrap_err().is::<Validation>());
+                    let redirected = self
+                        .0
+                        .run(&context, Job::new([get, "redirect"]).allow_get("redirect"))
+                        .await;
+                    ensure!(format!("{:#}", redirected.unwrap_err()).contains("status 302"));
+                }
                 "job" => {
                     let job = Job::new([
                         "sh",
@@ -337,6 +466,8 @@ async fn embedded_wasmtime_without_node() -> Result<()> {
     ensure!(Config::wasmtime("Counter", image.clone(), Ownership::RequireProviderFence).is_err());
     let config = || Config::wasmtime("Counter", image.clone(), Ownership::LocalChecksAndExpiry);
     let directory = tempfile::tempdir()?;
+    exercise(&directory, config()?, 1, 120, &[("reserve", 0)]).await?;
+    exercise(&directory, config()?, 1, 120, &[("recover", 0)]).await?;
     exercise(&directory, config()?, 1, 120, LIFECYCLE).await?;
     exercise(&directory, config()?, 1, 120, &[("restored", 0)]).await?;
     exercise(
@@ -392,6 +523,17 @@ async fn exercise(
     lifetime: u64,
     steps: &[(&str, usize)],
 ) -> Result<()> {
+    exercise_http(directory, config, capacity, lifetime, steps, None).await
+}
+
+async fn exercise_http(
+    directory: &tempfile::TempDir,
+    config: Config,
+    capacity: usize,
+    lifetime: u64,
+    steps: &[(&str, usize)],
+    http: Option<HttpClientFactory>,
+) -> Result<()> {
     let provider = Arc::new(Unkernel::new(config.limits(
         capacity,
         96,
@@ -400,7 +542,8 @@ async fn exercise(
     let (node, address) = native::start_configured(
         directory.path(),
         Arc::new(App(provider.clone())),
-        |config, _, _| {
+        |config, services, _| {
+            services.http_client = http;
             config.runtime.handler_budget = Duration::from_secs(15);
             config.actor.core.operation_deadline_ms = Some(20_000);
         },
@@ -429,5 +572,115 @@ async fn exercise(
         matches!(outcome, NodeOutcome::Stopped(report) if report.cells_drained && report.application_work_drained && !report.drain_timed_out)
     );
     ensure!(provider.active_guests() == 0);
+    Ok(())
+}
+
+#[cfg(feature = "unkernel-wasmtime")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires python3 tools/qualification/unkernel/fetch.py --distros"]
+async fn verified_linux_distributions() -> Result<()> {
+    use cellar_container::unkernel::{Distro, Image};
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tools/qualification/unkernel");
+    let kernel = std::fs::read(dir.join("unkernel.wasm"))?;
+    for (distro, name) in [(Distro::Alpine, "alpine"), (Distro::Debian, "debian")] {
+        let disk = std::fs::read(dir.join(format!("{name}.erofs")))?;
+        let image = Image::compile(&kernel)?.with_distro(distro, disk)?;
+        let config = Config::wasmtime("Counter", Arc::new(image), Ownership::LocalChecksAndExpiry)?;
+        exercise(
+            &tempfile::tempdir()?,
+            config,
+            1,
+            120,
+            &[(name, 0), (name, 0)],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "unkernel-wasmtime")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires python3 tools/qualification/unkernel/fetch.py"]
+async fn bounded_job_egress() -> Result<()> {
+    use cellar_container::unkernel::Image;
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+    async fn serve(
+        mut socket: impl AsyncRead + AsyncWrite + Unpin,
+        path: &str,
+        body: &[u8],
+    ) -> Result<()> {
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            ensure!(request.len() < 8192);
+            request.push(socket.read_u8().await?);
+        }
+        ensure!(request.starts_with(format!("GET /{path} HTTP/1.1\r\n").as_bytes()));
+        let status = if path == "redirect" {
+            "302 Found\r\nLocation: /forbidden"
+        } else {
+            "200 OK"
+        };
+        socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await?;
+        socket.write_all(body).await?;
+        socket.shutdown().await?;
+        Ok(())
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let issued = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()])?;
+    let cert = reqwest::Certificate::from_der(issued.cert.der().as_ref())?;
+    let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])?
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![issued.cert.der().clone()],
+        rustls::pki_types::PrivatePkcs8KeyDer::from(issued.signing_key.serialize_der()).into(),
+    )?;
+    let accept = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+    let factory = HttpClientFactory::new(move || {
+        reqwest::Client::builder()
+            .no_proxy()
+            .add_root_certificate(cert.clone())
+    });
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tools/qualification/unkernel");
+    let image = Arc::new(Image::compile(&std::fs::read(dir.join("unkernel.wasm"))?)?);
+    let config = Config::wasmtime("Counter", image, Ownership::LocalChecksAndExpiry)?
+        .allow_get("first", &format!("http://{addr}/one"))?
+        .allow_get("second", &format!("https://{addr}/two"))?
+        .allow_get("redirect", &format!("http://{addr}/redirect"))?;
+    let directory = tempfile::tempdir()?;
+    let server = async {
+        serve(listener.accept().await?.0, "one", b"web\0").await?;
+        serve(
+            accept.accept(listener.accept().await?.0).await?,
+            "two",
+            b"tls\xff",
+        )
+        .await?;
+        serve(listener.accept().await?.0, "redirect", b"").await
+    };
+    let client = exercise_http(
+        &directory,
+        config,
+        1,
+        120,
+        &[("http-job", 0)],
+        Some(factory),
+    );
+    tokio::time::timeout(Duration::from_secs(40), async {
+        tokio::try_join!(server, client)
+    })
+    .await??;
     Ok(())
 }

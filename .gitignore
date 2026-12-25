@@ -60,3 +60,4 @@ console-audit.sqlite*
 
 !/examples/cloudflare-counter/package-lock.json
 .wrangler/
+/tools/qualification/unkernel/*.erofs

@@ -7,12 +7,12 @@ mod host;
 use anyhow::{ensure, Context as _, Result};
 use cellar::sdk::{http::Response, Cell, Context, HandlerFuture, Invocation, Output};
 use cellar_container::{
-    unkernel::{Config, Image, Job, Unkernel},
+    unkernel::{Config, Distro, Image, Job, JobState, Unkernel},
     Ownership,
 };
 use futures_util::StreamExt;
 use host::{Host, CLASS};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::{io::Read, path::PathBuf, sync::Arc, time::Duration};
 
 // Only this program supplies shell source. The guest file must be fresh on every run.
@@ -53,11 +53,19 @@ printf 'orders=%d total_cents=%d\n' "$orders" "$total"
 
 struct JobLog {
     compute: Option<Unkernel>,
+    receipt: Option<String>,
 }
 
 fn job(name: &str, mut input: Vec<u8>) -> Result<Job> {
     let script = match name {
         "demo" => return Ok(Job::new(["sh", "-ec", SCRIPT])),
+        "alpine" | "debian" => {
+            return Ok(Job::new([
+                "sh",
+                "-ec",
+                r#". /etc/os-release; printf '%s\n' "$PRETTY_NAME""#,
+            ]))
+        }
         "orders" => ORDERS,
         "logs" => LOGS,
         _ => anyhow::bail!("unknown job"),
@@ -79,6 +87,38 @@ impl Cell for JobLog {
             let Invocation::Fetch(request) = event else {
                 return Ok(Output::Done);
             };
+            let prepared = if request.method == "POST" {
+                let name = request.url.rsplit('/').next().context("missing job")?;
+                let mut body = context.take_body(request.body)?;
+                let mut input = Vec::new();
+                while let Some(chunk) = body.next().await {
+                    let chunk = chunk.map_err(anyhow::Error::msg)?;
+                    ensure!(chunk.len() <= 4096 - input.len(), "input exceeds 4 KiB");
+                    input.extend(chunk);
+                }
+                let compute = self.compute.as_ref().context("compute disabled")?;
+                Some((compute, job(name, input)?.max_output_bytes(4096)))
+            } else {
+                ensure!(request.method == "GET", "unsupported request");
+                None
+            };
+            if let Some(key) = &self.receipt {
+                let state = match prepared {
+                    Some((provider, cmd)) => Some(provider.run_once(&context, key, cmd).await?),
+                    None => Unkernel::job_state(&context, key)?,
+                };
+                let response = match state {
+                    Some(JobState::Completed(output)) => json!({"state":"completed",
+                        "exit_code":output.exit_code,"stdout":String::from_utf8(output.stdout)?,
+                        "stderr":String::from_utf8(output.stderr)?}),
+                    Some(JobState::Cancelled) => json!({"state":"cancelled"}),
+                    Some(JobState::Unresolved) => json!({"state":"unresolved"}),
+                    None => json!({"state":"missing"}),
+                };
+                return Ok(Output::Http(
+                    Response::from_json(&response)?.into_http(&context)?,
+                ));
+            }
             // This SQLite database belongs to the named cell, outside guest RAM.
             let storage = context.storage()?;
             storage.sql(
@@ -88,20 +128,9 @@ impl Cell for JobLog {
                 )",
                 &[],
             )?;
-            let (columns, rows, _) = match request.method.as_str() {
-                "POST" => {
-                    let name = request.url.rsplit('/').next().context("missing job")?;
-                    let mut body = context.take_body(request.body)?;
-                    let mut input = Vec::new();
-                    while let Some(chunk) = body.next().await {
-                        let chunk = chunk.map_err(anyhow::Error::msg)?;
-                        ensure!(chunk.len() <= 4096 - input.len(), "input exceeds 4 KiB");
-                        input.extend(chunk);
-                    }
-                    let compute = self.compute.as_ref().context("compute disabled")?;
-                    let output = compute
-                        .run(&context, job(name, input)?.max_output_bytes(4096))
-                        .await?;
+            let (columns, rows, _) = match prepared {
+                Some((provider, cmd)) => {
+                    let output = provider.run(&context, cmd).await?;
                     storage.sql(
                         "INSERT INTO runs (stdout, stderr, exit_code) VALUES (?, ?, ?)
                          RETURNING id, stdout, stderr, exit_code",
@@ -112,11 +141,10 @@ impl Cell for JobLog {
                         ],
                     )?
                 }
-                "GET" => storage.sql(
+                None => storage.sql(
                     "SELECT id, stdout, stderr, exit_code FROM runs ORDER BY id DESC LIMIT 10",
                     &[],
                 )?,
-                _ => anyhow::bail!("unsupported request"),
             };
             let records: Vec<Value> = rows
                 .into_iter()
@@ -130,14 +158,24 @@ impl Cell for JobLog {
 }
 
 fn main() -> Result<()> {
-    const USAGE: &str =
-        "usage: native-unkernel [logs|orders] (run [DATA_DIR] [KERNEL] | history [DATA_DIR])";
+    const USAGE: &str = "usage: native-unkernel [logs|orders|alpine|debian] (run | once KEY | status KEY | history) [DATA_DIR] [KERNEL]";
     let mut args = std::env::args_os().skip(1);
     let first = args.next().context(USAGE)?;
     let (name, action) = match first.to_str() {
         Some("logs") => ("logs", args.next().context(USAGE)?),
         Some("orders") => ("orders", args.next().context(USAGE)?),
+        Some("alpine") => ("alpine", args.next().context(USAGE)?),
+        Some("debian") => ("debian", args.next().context(USAGE)?),
         _ => ("demo", first),
+    };
+    let receipt = if matches!(action.to_str(), Some("once" | "status")) {
+        Some(
+            args.next()
+                .and_then(|arg| arg.into_string().ok())
+                .context(USAGE)?,
+        )
+    } else {
+        None
     };
     let mut body = Vec::new();
     let directory = args
@@ -146,13 +184,13 @@ fn main() -> Result<()> {
         .unwrap_or_else(|| "examples/.cellar/native-unkernel".into());
     let compute =
         match action.to_str() {
-            Some("run") => {
+            Some("run" | "once") => {
                 let kernel = args
                     .next()
                     .map(PathBuf::from)
                     .unwrap_or_else(|| "tools/qualification/unkernel/unkernel.wasm".into());
                 ensure!(args.next().is_none(), USAGE);
-                if name != "demo" {
+                if matches!(name, "logs" | "orders") {
                     std::io::stdin().lock().take(4097).read_to_end(&mut body)?;
                     ensure!(body.len() <= 4096, "input exceeds 4 KiB");
                 }
@@ -166,12 +204,27 @@ fn main() -> Result<()> {
                         kernel.display()
                     )
                 })?;
-                let image = Arc::new(Image::compile(&bytes)?);
+                let mut image = Image::compile(&bytes)?;
+                if matches!(name, "alpine" | "debian") {
+                    let distro = if name == "alpine" {
+                        Distro::Alpine
+                    } else {
+                        Distro::Debian
+                    };
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "CLI loads the operator's distro before starting the node"
+                    )]
+                    let disk = std::fs::read(kernel.with_file_name(format!("{name}.erofs")))
+                        .context("run python3 tools/qualification/unkernel/fetch.py --distros")?;
+                    image = image.with_distro(distro, disk)?;
+                }
+                let image = Arc::new(image);
                 let config = Config::wasmtime(CLASS, image, Ownership::LocalChecksAndExpiry)?
                     .limits(1, 96, Duration::from_secs(60))?;
                 Some(Unkernel::new(config))
             }
-            Some("history") if args.next().is_none() => None,
+            Some("history" | "status") if args.next().is_none() => None,
             _ => anyhow::bail!(USAGE),
         };
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -183,6 +236,7 @@ fn main() -> Result<()> {
         let host = Host::start(directory, 1, move || {
             Arc::new(JobLog {
                 compute: compute.clone(),
+                receipt: receipt.clone(),
             })
         })
         .await?;

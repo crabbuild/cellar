@@ -1,14 +1,16 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 use super::{Run, Unkernel, MAX_BYTES};
-use crate::{values::field, Adapter, Limits, Operation, Validation};
+use crate::{values::field, Adapter, Cancelled, Limits, Operation, Validation};
 use anyhow::{ensure, Context as _, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use cellar::sdk::web::AbortSignal;
 use cellar::sdk::{
     containers::{ExecOutput, FilePath},
     Context,
 };
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     sync::{Arc, OnceLock},
@@ -21,6 +23,8 @@ pub struct Job {
     command: Vec<String>,
     files: Vec<(String, Vec<u8>)>,
     max_output_bytes: usize,
+    signal: Option<AbortSignal>,
+    gets: Vec<String>,
 }
 
 impl Job {
@@ -30,6 +34,8 @@ impl Job {
             command: command.into_iter().map(Into::into).collect(),
             files: Vec::new(),
             max_output_bytes: 65536,
+            signal: None,
+            gets: Vec::new(),
         }
     }
 
@@ -45,6 +51,24 @@ impl Job {
     pub fn max_output_bytes(mut self, bytes: usize) -> Self {
         self.max_output_bytes = bytes;
         self
+    }
+
+    /// Make a host-configured GET alias available via /tmp/.cellar-http/get.
+    /// The guest can issue up to eight sequential requests in one job.
+    #[cfg(feature = "unkernel-wasmtime")]
+    pub fn allow_get(mut self, name: impl Into<String>) -> Self {
+        self.gets.push(name.into());
+        self
+    }
+
+    /// Stop the private guest when signalled. Cancellation cannot undo effects.
+    pub fn cancel_on(mut self, signal: AbortSignal) -> Self {
+        self.signal = Some(signal);
+        self
+    }
+
+    pub(super) fn output_limit(&self) -> usize {
+        self.max_output_bytes
     }
 
     fn prepare(&self) -> Result<Value> {
@@ -93,12 +117,64 @@ impl Drop for JobGuest {
 }
 
 impl Unkernel {
+    fn routes(&self, job: &Job) -> Result<std::collections::BTreeMap<String, String>> {
+        let mut routes = std::collections::BTreeMap::new();
+        ensure!(job.gets.len() <= 8, Validation);
+        for name in &job.gets {
+            let url = self.host.config.routes.get(name).context(Validation)?;
+            ensure!(
+                routes.insert(name.clone(), url.clone()).is_none(),
+                Validation
+            );
+        }
+        #[cfg(all(feature = "unkernel", feature = "unkernel-wasmtime"))]
+        ensure!(
+            routes.is_empty() || matches!(self.host.config.runtime, super::Runtime::Wasmtime(_)),
+            Validation
+        );
+        Ok(routes)
+    }
+
+    pub(super) fn digest(&self, context: &Context, job: &Job) -> Result<String> {
+        let config = &self.host.config;
+        context.container_provider_authority()?;
+        ensure!(
+            context
+                .identity()
+                .is_some_and(|cell| cell.class == config.class),
+            Validation
+        );
+        let mut hash = Sha256::new();
+        let command = job.prepare().context(Validation)?;
+        hash.update(serde_json::to_vec(&(command, self.routes(job)?))?);
+        let runtime = match &config.runtime {
+            #[cfg(feature = "unkernel")]
+            super::Runtime::Node { .. } => "node",
+            #[cfg(feature = "unkernel-wasmtime")]
+            super::Runtime::Wasmtime(image) => match &image.distro {
+                None => "base",
+                Some((super::Distro::Alpine, _)) => "alpine",
+                Some((super::Distro::Debian, _)) => "debian",
+            },
+        };
+        hash.update(runtime);
+        for (path, data) in &job.files {
+            for bytes in [path.as_bytes(), data.as_slice()] {
+                hash.update((bytes.len() as u64).to_le_bytes());
+                hash.update(bytes);
+            }
+        }
+        Ok(hex::encode(hash.finalize()))
+    }
+
     /// Run a job in a private guest and await its retirement, even on failure.
     /// A nonzero command exit is a result. Dropping this future cancels the
     /// guest and its supervisor retains capacity until the worker has exited.
     /// Never infer that a failed command was not executed or replay it automatically.
     pub async fn run(&self, context: &Context, job: Job) -> Result<ExecOutput> {
         let command = job.prepare().context(Validation)?;
+        #[cfg(feature = "unkernel-wasmtime")]
+        let routes = self.routes(&job)?;
         let guest = Arc::new(JobGuest::default());
         let session = Adapter::new(Arc::new(Self {
             host: self.host.clone(),
@@ -106,7 +182,14 @@ impl Unkernel {
         }))
         .session();
         let call = async |op, input| session.execute(context, op, input, &LIMITS).await;
-        let result = async {
+        let signal = job.signal;
+        if signal.as_ref().is_some_and(AbortSignal::aborted) {
+            return Err(Cancelled {
+                before_dispatch: true,
+            }
+            .into());
+        }
+        let execute = async {
             call(Operation::Start, json!({"options":{}})).await?;
             for (path, data) in job.files {
                 call(
@@ -118,14 +201,36 @@ impl Unkernel {
                 .await
                 .context("write job input")?;
             }
-            let out = call(Operation::ExecOutput, command).await?;
+            let execute = call(Operation::ExecOutput, command);
+            #[cfg(feature = "unkernel-wasmtime")]
+            let out = if routes.is_empty() {
+                execute.await?
+            } else {
+                guest
+                    .0
+                    .get()
+                    .context("missing job guest")?
+                    .wasm()?
+                    .with_http(context, &routes, execute)
+                    .await?
+            };
+            #[cfg(not(feature = "unkernel-wasmtime"))]
+            let out = execute.await?;
             Ok::<_, anyhow::Error>(ExecOutput {
                 exit_code: out["exit_code"].as_i64().context("missing exit code")?,
                 stdout: STANDARD.decode(field(&out, "stdout")?)?,
                 stderr: STANDARD.decode(field(&out, "stderr")?)?,
             })
-        }
-        .await;
+        };
+        let result = if let Some(signal) = signal {
+            cellar::asyncrt::select_biased! {
+                "preserve an available job acknowledgement before cancellation";
+                result = execute => result,
+                _ = signal.cancelled() => Err(Cancelled{before_dispatch:false}.into()),
+            }
+        } else {
+            execute.await
+        };
         // This is local resource cleanup, independent of event authority.
         if let Some(run) = guest.0.get() {
             let cleanup = run.stop().await;

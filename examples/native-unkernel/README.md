@@ -65,6 +65,31 @@ printf '1299\noops\n' | "$job" orders run
 The host can successfully record a failed command. Inspect the returned
 `exit_code` for the guest's status. Each history reads only its cell's rows.
 
+## Recover a result after restart
+
+Use `once` when repeated requests should return one result. The key belongs
+to the named cell. A new invocation can check it without opening the kernel.
+
+```sh
+job=./target/debug/examples/native-unkernel
+printf '10\n15\n' | "$job" orders once batch-42
+printf '10\n15\n' | "$job" orders once batch-42
+"$job" orders status batch-42
+```
+
+These commands use a separate receipt table. Changing the input while keeping
+the key fails. An unresolved result requires [reconciliation](../../crates/cellar-container/unkernel.md#durable-receipts).
+
+## Boot a distribution
+
+Fetch the optional root images beside the kernel and read their release names.
+
+```sh
+python3 tools/qualification/unkernel/fetch.py --distros
+./target/debug/examples/native-unkernel alpine run
+./target/debug/examples/native-unkernel debian run
+```
+
 ## How it works
 
 [The embedded host](host.rs) sends one in-process request to a named cell.
@@ -82,7 +107,7 @@ See the [provider limits](../../crates/cellar-container/unkernel.md#lifetime-and
 
 ## Check persistence
 
-The [smoke test](smoke.py) runs five jobs in a temporary directory and checks the
+The [smoke test](smoke.py) runs disposable and keyed jobs in a temporary directory and checks the
 exact records after each restart with no host executables on the child's `PATH`.
 
 ```sh

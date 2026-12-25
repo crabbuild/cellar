@@ -55,6 +55,17 @@ def check(binary, kernel, root):
         result = invoke(name, "history", "data")
         if result != expected:
             raise RuntimeError(f"unexpected {name} history: {result!r}")
+    key = "batch-42"
+    expected = dict(state="completed", exit_code=0, stdout="orders=2 total_cents=25\n", stderr="")
+    if invoke("orders", "status", key, "data") != {"state": "missing"}:
+        raise RuntimeError("unexpected receipt before execution")
+    for _ in range(2):
+        if invoke("orders", "once", key, "data", kernel, data=b"10\n15") != expected:
+            raise RuntimeError("unexpected durable result")
+    if invoke("orders", "status", key, "data") != expected:
+        raise RuntimeError("missing durable result across restart")
+    if invoke("logs", "status", key, "data") != {"state": "missing"}:
+        raise RuntimeError("receipt crossed cell boundary")
     if invoke("history", "data") != rows:
         raise RuntimeError("other jobs changed the demo cell")
 
@@ -62,4 +73,4 @@ def check(binary, kernel, root):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         check(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), Path(directory))
-    print("Five Linux jobs and separate SQLite histories passed.")
+    print("Linux jobs, durable receipts and separate SQLite histories passed.")

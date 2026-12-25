@@ -5,6 +5,7 @@
     any(not(doctest), feature = "unkernel-wasmtime"),
     doc = include_str!("../unkernel.md")
 )]
+mod durable;
 mod job;
 #[cfg(feature = "unkernel")]
 mod node;
@@ -18,6 +19,7 @@ use crate::{
 };
 use anyhow::{ensure, Context as _, Result};
 use cellar::{asyncrt, sdk::Context};
+pub use durable::JobState;
 pub use job::Job;
 use job::JobGuest;
 use process::Run;
@@ -25,7 +27,7 @@ use serde_json::{json, Value};
 #[cfg(feature = "unkernel")]
 use std::path::PathBuf;
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex, Weak,
@@ -33,7 +35,7 @@ use std::{
     time::Duration,
 };
 #[cfg(feature = "unkernel-wasmtime")]
-pub use wasm::Image;
+pub use wasm::{Distro, Image};
 
 enum Runtime {
     #[cfg(feature = "unkernel")]
@@ -46,6 +48,7 @@ enum Runtime {
 pub struct Config {
     class: String,
     runtime: Runtime,
+    routes: BTreeMap<String, String>,
     memory_mib: u32,
     max_guests: usize,
     lifetime: Duration,
@@ -89,10 +92,39 @@ impl Config {
         Ok(Self {
             class,
             runtime,
+            routes: BTreeMap::new(),
             memory_mib: 96,
             max_guests: 4,
             lifetime: Duration::from_secs(600),
         })
+    }
+
+    /// Grant an exact HTTP(S) GET endpoint to Wasmtime jobs that explicitly
+    /// request this alias. Configure only trusted destinations, never guest URLs.
+    #[cfg(feature = "unkernel-wasmtime")]
+    pub fn allow_get(mut self, name: &str, endpoint: &str) -> Result<Self> {
+        let url = url::Url::parse(endpoint)?;
+        ensure!(
+            matches!(url.scheme(), "http" | "https")
+                && url.has_host()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.fragment().is_none()
+                && endpoint.len() <= 8192,
+            "invalid GET endpoint"
+        );
+        ensure!(
+            (1..=64).contains(&name.len())
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+            "invalid GET alias"
+        );
+        ensure!(
+            self.routes.insert(name.to_owned(), url.into()).is_none(),
+            "duplicate GET alias"
+        );
+        Ok(self)
     }
 
     /// The memory setting sizes guest RAM only. Budget runtime overhead separately.

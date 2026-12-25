@@ -16,6 +16,7 @@ use wasmtime::{SharedMemory, Val};
 const ARGS: [&[u8]; 2] = [b"vmlinux\0", b"console=hvc0 rdinit=/init\0"];
 
 pub(super) struct Host {
+    pub disk: Option<Arc<[u8]>>,
     pub irq: usize,
     pub stop: CancellationToken,
     bus: Bus,
@@ -36,7 +37,7 @@ fn region(m: &SharedMemory, p: usize, len: usize) -> Result<&[AtomicU8]> {
     Ok(unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<AtomicU8>(), len) })
 }
 
-fn get<const N: usize>(m: &SharedMemory, p: usize) -> Result<[u8; N]> {
+pub(super) fn get<const N: usize>(m: &SharedMemory, p: usize) -> Result<[u8; N]> {
     let src = region(m, p, N)?;
     Ok(std::array::from_fn(|i| src[i].load(Ordering::Relaxed)))
 }
@@ -48,7 +49,7 @@ fn read(m: &SharedMemory, p: usize, len: usize) -> Result<Vec<u8>> {
         .collect())
 }
 
-fn put(m: &SharedMemory, p: usize, data: &[u8]) -> Result<()> {
+pub(super) fn put(m: &SharedMemory, p: usize, data: &[u8]) -> Result<()> {
     for (dst, b) in region(m, p, data.len())?.iter().zip(data) {
         dst.store(*b, Ordering::Relaxed);
     }
@@ -69,6 +70,7 @@ impl Host {
             stop,
             initrd,
             pos: 0,
+            disk: None,
             irq: 0,
             start: asyncrt::instant(),
         }
@@ -119,7 +121,19 @@ impl Host {
                     return Ok(pkt.len() as i32);
                 }
             }
-            "wasm_driver_block_info" => return Ok(-19),
+            "wasm_driver_block_info" => {
+                return match self.disk.as_deref() {
+                    Some(disk) if a(0) == 0 => super::block::info(m, p(1), disk),
+                    _ => Ok(-19),
+                }
+            }
+            "wasm_driver_block_submit" => {
+                return match self.disk.as_deref() {
+                    Some(disk) => super::block::submit(m, p(0), disk),
+                    None => Ok(-19),
+                }
+            }
+            "wasm_driver_block_reap" => return Ok(0),
             name if name.starts_with("wasm_driver_") && name.ends_with("_init") => return Ok(-19),
             "wasm_dump_stacktrace" => {
                 if p(1) > 0 {

@@ -1,7 +1,9 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
+mod block;
 mod files;
 mod host;
+mod http;
 mod kernel;
 mod port;
 mod tty;
@@ -11,6 +13,7 @@ use super::Config;
 use crate::{values::field, Operation, Validation};
 use anyhow::{Context as _, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+pub use block::Distro;
 use cellar::asyncrt;
 pub use kernel::Image;
 use serde_json::{json, Value};

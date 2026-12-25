@@ -59,6 +59,15 @@ impl Run {
         }))
     }
 
+    #[cfg(feature = "unkernel-wasmtime")]
+    pub(super) fn wasm(&self) -> Result<&super::wasm::Guest> {
+        match &self.driver {
+            Driver::Wasmtime(guest) => Ok(guest),
+            #[cfg(feature = "unkernel")]
+            Driver::Node(_) => anyhow::bail!("HTTP jobs require Wasmtime"),
+        }
+    }
+
     pub fn live(&self) -> bool {
         self.exit.has_changed().is_ok() && self.exit.borrow().is_none()
     }

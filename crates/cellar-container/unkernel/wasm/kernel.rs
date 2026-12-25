@@ -30,6 +30,7 @@ pub struct Image {
     engine: Engine,
     kernel: Module,
     initrd: Arc<[u8]>,
+    pub(in crate::unkernel) distro: Option<(super::Distro, Arc<[u8]>)>,
     initial: Vec<(usize, Vec<u8>)>,
 }
 
@@ -116,8 +117,17 @@ impl Image {
             engine,
             kernel,
             initrd: initrd.context("missing unkernel initramfs")?,
+            distro: None,
             initial,
         })
+    }
+
+    /// Attach a digest-checked read-only root before sharing this compiled image.
+    /// Each boot gets a fresh writable overlay in its own guest RAM.
+    pub fn with_distro(mut self, distro: super::Distro, bytes: Vec<u8>) -> Result<Self> {
+        distro.verify(&bytes)?;
+        self.distro = Some((distro, bytes.into()));
+        Ok(self)
     }
 
     pub(super) fn interrupt(&self) {
@@ -127,6 +137,7 @@ impl Image {
     pub(super) fn boot(&self, mib: u32, stop: CancellationToken, bus: Bus) -> Result<()> {
         let memory = SharedMemory::new(&self.engine, MemoryType::shared(mib * 16, mib * 16)?)?;
         let mut host = Host::new(bus, stop.clone(), self.initrd.clone());
+        host.disk = self.distro.as_ref().map(|(_, disk)| disk.clone());
         host.initialize(&memory, &self.initial)?;
         let state = Arc::new(Mutex::new(State {
             host,
