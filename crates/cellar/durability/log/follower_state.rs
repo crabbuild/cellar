@@ -81,7 +81,11 @@ pub(super) fn encode_checkpoint(
     Ok(bytes)
 }
 
-fn decode(bytes: &[u8], leader: &str, node: &str) -> anyhow::Result<(FollowerState, bool)> {
+pub(super) fn decode(
+    bytes: &[u8],
+    leader: &str,
+    node: &str,
+) -> anyhow::Result<(FollowerState, bool)> {
     anyhow::ensure!(
         bytes.len() <= MAX_BYTES,
         "follower state exceeds format bound"
@@ -102,13 +106,20 @@ fn decode(bytes: &[u8], leader: &str, node: &str) -> anyhow::Result<(FollowerSta
     Ok((record.state, record.journal))
 }
 
+pub(super) fn read(
+    filesystem: &dyn cellar_ltx::FileSystem,
+    path: &Path,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    super::follower_file::read(filesystem, path, MAX_BYTES, "follower state")
+}
+
 pub(super) fn load(
     filesystem: &dyn cellar_ltx::FileSystem,
     path: &Path,
     leader: &str,
     node: &str,
 ) -> anyhow::Result<Option<(FollowerState, bool)>> {
-    super::follower_file::read(filesystem, path, MAX_BYTES, "follower state")?
+    read(filesystem, path)?
         .map(|bytes| decode(&bytes, leader, node))
         .transpose()
 }

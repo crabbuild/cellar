@@ -78,8 +78,10 @@ fn check_retired(proofs: &[u8], checkpoint: FollowerState) -> anyhow::Result<()>
     Ok(())
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct Cursor {
+    // The exact checksummed, identity-bound bytes used to seed this chain.
+    marker: std::sync::Arc<[u8]>,
     checkpoint: FollowerState,
     end: u64,
     offset: usize,
@@ -93,8 +95,20 @@ impl Cursor {
             checkpoint,
             end: checkpoint.end,
             offset: 0,
-            chain: Sha256::digest(anchor).into(),
+            chain: Sha256::digest(&anchor).into(),
+            marker: anchor.into(),
         })
+    }
+
+    fn matches_marker(&self, bytes: &[u8], leader: &str, node: &str) -> anyhow::Result<bool> {
+        // The active cursor belongs to this leader and store. Compare the
+        // newly read bytes, never just a path, file length or cached state.
+        // A different JSON representation still gets full validation.
+        if bytes == self.marker.as_ref() {
+            return Ok(true);
+        }
+        let (state, journal) = follower_state::decode(bytes, leader, node)?;
+        Ok(journal && state == self.checkpoint)
     }
 
     fn tag(&self, body: &[u8]) -> [u8; TAG] {
@@ -394,8 +408,11 @@ impl FollowerStore {
         cost: usize,
     ) -> anyhow::Result<FollowerPersistTiming> {
         let started = mono_us();
-        let mut active = self.journals.lock().unwrap().get(leader).copied();
-        if active.is_some_and(|cursor| cursor.offset + cost > LIMIT) {
+        let mut active = self.journals.lock().unwrap().get(leader).cloned();
+        let rollover = active
+            .as_ref()
+            .is_some_and(|cursor| cursor.offset + cost > LIMIT);
+        if rollover {
             self.checkpoint_journal(leader)?;
             active = None;
         }
@@ -411,15 +428,11 @@ impl FollowerStore {
         );
         let (bytes, chain) = cursor.encode_record(state, entries, cost);
         let dir = self.dir(leader);
-        let marker = follower_state::load(
-            self.filesystem.as_ref(),
-            &dir.join("state.json"),
-            leader,
-            &self.node,
-        )?;
+        let marker = follower_state::read(self.filesystem.as_ref(), &dir.join("state.json"))?
+            .context("missing follower journal authority")?;
         ensure!(
-            matches!(marker, Some((saved, true)) if saved == cursor.checkpoint),
-            "missing or stale follower journal authority"
+            cursor.matches_marker(&marker, leader, &self.node)?,
+            "stale follower journal authority"
         );
         let mut files = open_pair(self.filesystem.as_ref(), &dir)?;
         for file in &mut files {
@@ -444,17 +457,19 @@ impl FollowerStore {
     }
 
     pub(super) fn checkpoint_journal(&self, leader: &str) -> anyhow::Result<()> {
-        let cursor = self.journals.lock().unwrap().get(leader).copied();
+        let cursor = self
+            .journals
+            .lock()
+            .unwrap()
+            .get_mut(leader)
+            .map(|current| {
+                // A failed publication can already have replaced state.json.
+                // Force a fresh checkpoint before any further append.
+                let original = current.clone();
+                current.offset = LIMIT;
+                original
+            });
         if let Some(cursor) = cursor {
-            // A failed publication can already have replaced state.json.
-            // Force a fresh checkpoint before any further append.
-            self.journals.lock().unwrap().insert(
-                leader.to_owned(),
-                Cursor {
-                    offset: LIMIT,
-                    ..cursor
-                },
-            );
             self.fold_journal(
                 leader,
                 cursor.checkpoint,
