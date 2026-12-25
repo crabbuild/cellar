@@ -78,17 +78,20 @@ fn admits_during_root_settlement(command: &Command) -> bool {
     )
 }
 
-/// Requests that can share a Raft cycle: appends and acknowledgements from
-/// peers, submissions, and the authority check that precedes one.
-fn joins_cycle(command: &Command) -> bool {
+/// The bytes a request may add to the next Ready, if it can share a Raft
+/// cycle: appends and acknowledgements from peers, submissions, and the
+/// authority check that precedes one.
+fn cycle_bytes(command: &Command) -> Option<usize> {
     use ::raft::prelude::MessageType::*;
     match command {
         Command::Step(message) => matches!(
             message.get_msg_type(),
             MsgAppend | MsgAppendResponse | MsgHeartbeat | MsgHeartbeatResponse
-        ),
-        Command::Submit(..) | Command::IndependentCell(_) => true,
-        _ => false,
+        )
+        .then(|| protobuf::Message::compute_size(message) as usize),
+        Command::Submit(prepared, ..) => Some(prepared.bytes().len()),
+        Command::IndependentCell(_) => Some(0),
+        _ => None,
     }
 }
 
@@ -239,7 +242,7 @@ impl Group {
         for _ in 1..GROUP_REQUEST_BATCH {
             if !self.deferred.front().is_some_and(|request| {
                 matches!(&request.command, Command::Submit(prepared, ..)
-                        if self.owner.can_batch_submission(prepared.bytes().len()))
+                        if self.owner.can_batch_input(prepared.bytes().len()))
             }) {
                 break;
             }
@@ -1368,16 +1371,16 @@ impl Worker {
                         // Peer traffic, submissions and authority checks queued
                         // before this group's next Raft cycle join it, so one
                         // log write carries them instead of each waiting out a
-                        // write of its own.
+                        // write of its own. The Ready they share stays within
+                        // the same allowance as adjacent submissions.
                         let mut admitted = 0;
                         while admitted < GROUP_REQUEST_BATCH
                             && group.can_admit_front()
                             && (admitted == 0
-                                || group.owner.accepting()
-                                    && group
-                                        .deferred
-                                        .front()
-                                        .is_some_and(|request| joins_cycle(&request.command)))
+                                || group.deferred.front().is_some_and(|request| {
+                                    cycle_bytes(&request.command)
+                                        .is_some_and(|bytes| group.owner.can_batch_input(bytes))
+                                }))
                         {
                             admitted += 1;
                             let request =

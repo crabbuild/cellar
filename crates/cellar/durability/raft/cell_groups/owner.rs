@@ -2706,11 +2706,11 @@ impl CellGroupOwner {
             .ok_or(RuntimeError::Overloaded)
     }
 
-    /// Conservative scheduling allowance, never proposal admission. A proposal
-    /// broadcasts at most one append/snapshot per current peer. Reserve their
-    /// maximum size, existing buffered work and committed-entry Ready overhead
-    /// before collecting another producer; otherwise flush the current Ready.
-    pub(super) fn can_batch_submission(&self, bytes: usize) -> bool {
+    /// Conservative scheduling allowance, never proposal admission. One more
+    /// input broadcasts at most one append/snapshot per current peer. Reserve
+    /// their maximum size, existing buffered work and committed-entry Ready
+    /// overhead before collecting it; otherwise flush the current Ready.
+    pub(super) fn can_batch_input(&self, bytes: usize) -> bool {
         if self.phase.is_some()
             || self.checkpoint.is_some()
             || self.waiting.is_some()
@@ -3524,16 +3524,11 @@ impl CellGroupOwner {
     }
 
     pub(super) fn idle(&self) -> bool {
-        self.accepting() && !self.node.has_ready()
-    }
-
-    /// Whether raft can take more input before its next cycle: nothing is in
-    /// flight, though a ready may be waiting to be taken.
-    pub(super) fn accepting(&self) -> bool {
         self.phase.is_none()
             && self.checkpoint.is_none()
             && self.waiting.is_none()
             && self.effects.is_empty()
+            && !self.node.has_ready()
     }
 
     fn settlement_stage(&self) -> Option<SettlementStage> {
