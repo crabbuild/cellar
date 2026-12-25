@@ -63,7 +63,7 @@ pub(crate) struct Sender {
     pub(super) http_rtt: Histogram,
     pub(super) rounds: AtomicU64,
     pub(super) entries: AtomicU64,
-    pub(super) deferred: AtomicU64,
+    pub(super) yields: AtomicU64,
     pub(super) follower: OnceLock<Arc<Follower>>,
 }
 
@@ -103,7 +103,7 @@ impl Sender {
                 "peer_rtt": self.http_rtt.snapshot(),
                 "rounds": self.rounds.load(Relaxed),
                 "entries": self.entries.load(Relaxed),
-                "capture_deferrals": self.deferred.load(Relaxed),
+                "capture_yields": self.yields.load(Relaxed),
             },
             "follower": self.follower.get().map(|s| s.snapshot())
         })

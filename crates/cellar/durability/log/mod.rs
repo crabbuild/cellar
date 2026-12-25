@@ -3278,12 +3278,12 @@ impl crate::ltx_repl::Shipper for FleetShipper {
 
     fn admit(&self) -> bool {
         self.stream.as_ref().is_none_or(|stream| stream.admit())
-            && self.capture.as_ref().is_none_or(|flow| {
-                flow.admit(
-                    self.seq.load(Ordering::Relaxed),
-                    self.outstanding.load(Ordering::Relaxed),
-                )
-            })
+    }
+
+    fn should_coalesce(&self) -> bool {
+        self.capture
+            .as_ref()
+            .is_some_and(|flow| flow.should_coalesce())
     }
 }
 
@@ -4384,6 +4384,9 @@ impl FleetShipper {
             .iter()
             .map(|entry| entry.bytes.len() as u64)
             .sum::<u64>();
+        if let Some(flow) = &self.capture {
+            flow.submitted(first);
+        }
         // The round has one submission time, before fan-out to any lane.
         let enqueued = mono_us();
         let receivers: Vec<tokio::sync::oneshot::Receiver<Option<(String, u64)>>> = self
@@ -5014,6 +5017,14 @@ impl crate::ltx_repl::Shipper for NodeLogManager {
             .unwrap()
             .as_ref()
             .is_none_or(|shipper| crate::ltx_repl::Shipper::admit(shipper.as_ref()))
+    }
+
+    fn should_coalesce(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|shipper| crate::ltx_repl::Shipper::should_coalesce(shipper.as_ref()))
     }
 }
 

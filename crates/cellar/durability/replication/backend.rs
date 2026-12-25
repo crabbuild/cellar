@@ -266,6 +266,13 @@ pub trait Shipper: Send + Sync + 'static {
         true
     }
 
+    /// Hint that another producer could join this capture. Only consulted
+    /// while awaiting work with spare capacity and at least three rounds in flight.
+    /// Unlike admission, this can only yield once, never wait for credit.
+    fn should_coalesce(&self) -> bool {
+        false
+    }
+
     /// A degraded shipper refuses instantly; the ship loop skips capture.
     fn active(&self) -> bool;
 
@@ -5622,6 +5629,15 @@ async fn bundle_loop(
     }
 }
 
+/// Yield before taking the permit. If stop or an ordered completion wins
+/// during that turn, the next scan still has its dirty notification.
+async fn capture_wake(dirty: &Notify, coalesce: bool) {
+    if coalesce {
+        tokio::task::yield_now().await;
+    }
+    dirty.notified().await;
+}
+
 /// The log tier's group-commit loop, `sync_loop`'s fleet twin: wake on a
 /// gate ticket, capture every dirty cell's new L0 segments in one blocking
 /// pass, ship them as one batch, and credit the tickets the capture covered.
@@ -5718,8 +5734,7 @@ async fn ship_loop(
             let depth = current
                 .as_ref()
                 .map_or(1, |shipper| shipper.pipeline().max(1));
-            // A full pipeline already waits for ordered credit. Count only
-            // backpressure that actually prevents a new capture.
+            // Only a full pipeline or a closed transport window requires credit.
             if inflight.len() >= depth || current.as_ref().is_some_and(|shipper| !shipper.admit()) {
                 let _ = lap_us(&mut lap);
                 let round = asyncrt::select_biased! {
@@ -5737,6 +5752,7 @@ async fn ship_loop(
                 continue;
             }
             let _ = lap_us(&mut lap);
+            let can_coalesce = inflight.len() >= 3;
             let event = asyncrt::select_biased! {
                 "a stop signal that ties active shipping work ends the ship loop first";
                 _ = stop.stopped() => break 'shipping,
@@ -5747,9 +5763,11 @@ async fn ship_loop(
                             futures_util::future::Either::Left(round)
                         },
                         _ = async {
+                            let coalesce = can_coalesce
+                                && current.as_ref().is_some_and(|s| s.should_coalesce());
                             asyncrt::select_biased! {
                                 "a dirty notification wins a tie with the fallback tick to retain wake order";
-                                _ = dirty_ship.notified() => {},
+                                _ = capture_wake(&dirty_ship, coalesce) => {},
                                 _ = asyncrt::sleep(Duration::from_millis(25)) => {},
                             }
                         } => futures_util::future::Either::Right(()),

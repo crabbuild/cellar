@@ -98,11 +98,11 @@ impl LaneBatch {
     }
 }
 
-/// Allow a busy HTTP lane to combine small queued appends in its next POST.
-/// Leave subsequent tickets dirty once the lane has a batch to send.
+/// A batching hint for unwindowed HTTP. These positions never gate capture.
 /// A fresh ensemble gets fresh positions. A stale read only changes grouping.
 pub(super) struct CaptureFlow {
     started: Vec<AtomicU64>,
+    previous_end: AtomicU64,
     adaptive: bool,
     pub(super) metrics: Arc<super::latency::Sender>,
 }
@@ -111,6 +111,7 @@ impl CaptureFlow {
     pub(super) fn new(width: usize, metrics: Arc<super::latency::Sender>, adaptive: bool) -> Self {
         Self {
             started: (0..width).map(|_| AtomicU64::new(0)).collect(),
+            previous_end: AtomicU64::new(0),
             adaptive,
             metrics,
         }
@@ -133,20 +134,27 @@ impl CaptureFlow {
             .fetch_add(batch.entry_count() as u64, Relaxed);
     }
 
-    pub(super) fn admit(&self, submitted: u64, outstanding: u64) -> bool {
-        // One request can be on the wire while two further rounds queue
-        // for a single POST. If the backlog is just two singleton entries,
-        // also let the next small cut join. No timer on the idle path.
-        if self.adaptive
-            && outstanding >= 3
-            && self
-                .started
-                .iter()
-                .any(|seq| submitted.saturating_sub(seq.load(Relaxed)) >= 3)
-        {
-            self.metrics.deferred.fetch_add(1, Relaxed);
+    pub(super) fn submitted(&self, first: u64) {
+        // The single submitter assigns consecutive, nonempty ranges. Remember
+        // the boundary between the two newest rounds, regardless of their size.
+        self.previous_end.store(first - 1, Relaxed);
+    }
+
+    pub(super) fn should_coalesce(&self) -> bool {
+        if !self.adaptive || self.started.is_empty() {
             return false;
         }
-        true
+        let previous_end = self.previous_end.load(Relaxed);
+        // Each lane has started at least one POST and still has work from
+        // BOTH of the latest rounds queued. One slow peer or one large cut
+        // must not hold up another peer that could start sending now.
+        let busy = self.started.iter().all(|seq| {
+            let started = seq.load(Relaxed);
+            started != 0 && started < previous_end
+        });
+        if busy {
+            self.metrics.yields.fetch_add(1, Relaxed);
+        }
+        busy
     }
 }
