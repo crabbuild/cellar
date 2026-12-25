@@ -20,6 +20,8 @@ use std::sync::Arc;
 mod cached;
 mod command;
 mod eager_sql;
+#[cfg(test)]
+pub(crate) use cached::watch_compilations;
 pub(crate) use cached::CachedSql;
 pub(crate) use command::bind_storage as bind_raft_command_storage;
 pub(crate) use command::binding_ordinal as next_raft_binding_ordinal;

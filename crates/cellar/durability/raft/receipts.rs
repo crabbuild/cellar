@@ -178,7 +178,7 @@ pub(super) fn invocation_summary(
                            AND rpc_due>X'0000000000000000' AND rpc_due<X'8000000000000000'
                            THEN rpc_due END AS due
                FROM __sys_raft_receipts
-               WHERE rpc_owner=1 AND rpc_due IS NOT NULL ORDER BY rpc_due LIMIT ?1)",
+               WHERE rpc_owner=1 AND rpc_due IS NOT NULL ORDER BY rpc_due LIMIT +?1)",
             [limit.saturating_add(1)],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
