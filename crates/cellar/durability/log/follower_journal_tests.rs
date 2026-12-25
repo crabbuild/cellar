@@ -504,3 +504,66 @@ async fn active_cursor_rechecks_the_original_marker_before_writing() -> anyhow::
     domain.shutdown().await;
     result
 }
+
+#[test]
+fn publication_requires_a_recoverable_image_even_after_a_torn_write() -> anyhow::Result<()> {
+    // A single barrier after publishing could expose an end before either
+    // image. Recovery cannot treat that as an uncommitted, empty suffix.
+    let begin = Cursor::new(LEADER, "node", state(1))?;
+    let mut next = begin;
+    let body = encode_committed_batch(state(2), &request(2, 16).entries);
+    let (record, tag) = next.record(&body);
+    next.advance(record.len(), tag, 2);
+    let stamp = next.publication();
+    let mut left = vec![UNUSED; LIMIT];
+    let mut right = vec![UNUSED; SIZES[1]];
+    for length in [1, END_RECORD, PUBLICATION] {
+        right[LIMIT..LIMIT + length].copy_from_slice(&stamp[..length]);
+        // Both records are missing. Any publication forbids rollback.
+        assert!(begin.recover([&left, &right], None).is_err());
+        // The actual first barrier makes A available even if B never lands.
+        left[..record.len()].copy_from_slice(&record);
+        let (saved, entries) = begin.recover([&left, &right], None)?;
+        assert_eq!(saved.end, 2);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].bytes, vec![2; 16]);
+        left[..record.len()].fill(UNUSED);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn contiguous_entries_share_both_barriers_and_survive_cold_recovery() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let domain = test_domain(root.path())?;
+    let result = domain
+        .run(async {
+            let fresh = || FollowerStore::new(root.path(), None, "node");
+            let store = fresh();
+            store.persist(LEADER, state(0))?;
+            assert!(store.append(request(1, 8)).await.ok);
+            let mut batch = request(2, 8);
+            for seq in 3..=5 {
+                batch.entries.extend(request(seq, 8).entries);
+            }
+            let reply = store.append(batch).await;
+            assert!(reply.ok);
+            assert_eq!(reply.end, 5);
+            assert_eq!(reply.epoch, Some(7));
+            assert_eq!(store.latency.sync_a.snapshot()["count"], 1);
+            assert_eq!(store.latency.sync_b.snapshot()["count"], 1);
+            drop(store);
+            let saved = fresh().tail(&tail()).await?;
+            assert!(saved.range.complete);
+            assert_eq!(saved.range.end, 5);
+            assert_eq!(saved.entries.len(), 5);
+            for (i, entry) in saved.entries.iter().enumerate() {
+                assert_eq!(entry.seq, i as u64 + 1);
+                assert_eq!(entry.bytes, vec![i as u8 + 1; 8]);
+            }
+            anyhow::Ok(())
+        })
+        .await?;
+    domain.shutdown().await;
+    result
+}
