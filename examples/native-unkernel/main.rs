@@ -57,8 +57,20 @@ struct JobLog {
     oci_args: Vec<String>,
 }
 
+fn limit(name: &str) -> usize {
+    if name == "pdf" {
+        1024 * 1024
+    } else {
+        4096
+    }
+}
+
 fn job(name: &str, mut input: Vec<u8>) -> Result<Job> {
     let script = match name {
+        "pdf" => {
+            ensure!(input.starts_with(b"%PDF-"), "expected a PDF on stdin");
+            return Ok(Job::oci(["/tmp/document.pdf", "-"]).file("/tmp/document.pdf", input));
+        }
         "demo" => return Ok(Job::new(["sh", "-ec", SCRIPT])),
         "alpine" | "debian" => {
             return Ok(Job::new([
@@ -100,7 +112,11 @@ impl Cell for JobLog {
                 let mut input = Vec::new();
                 while let Some(chunk) = body.next().await {
                     let chunk = chunk.map_err(anyhow::Error::msg)?;
-                    ensure!(chunk.len() <= 4096 - input.len(), "input exceeds 4 KiB");
+                    ensure!(
+                        chunk.len() <= limit(name) - input.len(),
+                        "input exceeds {} bytes",
+                        limit(name)
+                    );
                     input.extend(chunk);
                 }
                 let compute = self.compute.as_ref().context("compute disabled")?;
@@ -109,7 +125,7 @@ impl Cell for JobLog {
                 } else {
                     job(name, input)?
                 };
-                Some((compute, command.max_output_bytes(4096)))
+                Some((compute, command.max_output_bytes(limit(name))))
             } else {
                 ensure!(request.method == "GET", "unsupported request");
                 None
@@ -170,10 +186,11 @@ impl Cell for JobLog {
 }
 
 fn main() -> Result<()> {
-    const USAGE: &str = "usage: native-unkernel [logs|orders|alpine|debian|volume|oci] (run | once KEY | status KEY | history) [DATA_DIR] [KERNEL] [ROOTFS SHA256 [ARG ...]]";
+    const USAGE: &str = "usage: native-unkernel [logs|orders|alpine|debian|volume|oci|pdf] (run | once KEY | status KEY | history) [DATA_DIR] [KERNEL] [IMAGE_DIR | ROOTFS SHA256 [ARG ...]]";
     let mut args = std::env::args_os().skip(1);
     let first = args.next().context(USAGE)?;
     let (name, action) = match first.to_str() {
+        Some("pdf") => ("pdf", args.next().context(USAGE)?),
         Some("oci") => ("oci", args.next().context(USAGE)?),
         Some("volume") => ("volume", args.next().context(USAGE)?),
         Some("logs") => ("logs", args.next().context(USAGE)?),
@@ -204,10 +221,26 @@ fn main() -> Result<()> {
                     .next()
                     .map(PathBuf::from)
                     .unwrap_or_else(|| "tools/qualification/unkernel/unkernel.wasm".into());
+                let bundle = if name == "pdf" {
+                    Some(
+                        args.next()
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| ".cellar/images/pdf-worker".into()),
+                    )
+                } else {
+                    None
+                };
                 ensure!(name == "oci" || args.next().is_none(), USAGE);
-                if matches!(name, "logs" | "orders") {
-                    std::io::stdin().lock().take(4097).read_to_end(&mut body)?;
-                    ensure!(body.len() <= 4096, "input exceeds 4 KiB");
+                if matches!(name, "logs" | "orders" | "pdf") {
+                    let max = limit(name);
+                    std::io::stdin()
+                        .lock()
+                        .take(max as u64 + 1)
+                        .read_to_end(&mut body)?;
+                    ensure!(body.len() <= max, "input exceeds {max} bytes");
+                    if name == "pdf" {
+                        ensure!(body.starts_with(b"%PDF-"), "expected a PDF on stdin");
+                    }
                 }
                 #[expect(
                     clippy::disallowed_methods,
@@ -220,6 +253,10 @@ fn main() -> Result<()> {
                     )
                 })?;
                 let mut image = Image::compile(&bytes)?;
+                if let Some(bundle) = bundle {
+                    let (root, digest) = cellar::native_deploy::read_unkernel_root(&bundle)?;
+                    image = image.with_rootfs(root, &digest)?;
+                }
                 if matches!(name, "alpine" | "debian") {
                     let distro = if name == "alpine" {
                         Distro::Alpine

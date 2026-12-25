@@ -8,7 +8,7 @@ The example embeds Cellar in one Rust executable. It needs neither Node.js nor D
 ## Run it
 
 From the repository root, fetch the pinned image once and build with the checkout's
-Rust toolchain. Python is only needed for the download and the optional test.
+Rust toolchain. Python is used for downloads, image builds and smoke tests.
 
 ```sh
 python3 tools/qualification/unkernel/fetch.py
@@ -103,10 +103,45 @@ python3 tools/qualification/unkernel/fetch.py --distros
 ./target/debug/examples/native-unkernel debian run
 ```
 
+## Extract text from a PDF
+
+Build the example and fetch the kernel as in [Run it](#run-it). Use Python
+3.10+ and Docker with Linux ARM64 build support. The [Dockerfile](pdf/Dockerfile)
+installs Poppler. Pull the builder for the host platform first.
+
+```sh
+cargo build --locked -p cellar-main --bin cellar
+docker pull debian:bookworm-slim
+cli=./target/debug/cellar
+job=./target/debug/examples/native-unkernel
+"$cli" image build examples/native-unkernel/pdf --name pdf-worker --size-mib 192
+"$cli" image inspect pdf-worker --json
+"$job" pdf once invoice-1042 < examples/native-unkernel/pdf/invoice.pdf
+"$job" pdf status invoice-1042
+```
+
+The cell stages the [invoice](pdf/invoice.pdf) at `/tmp/document.pdf`.
+The guest runs `pdftotext`. Expect `state` of `completed`, `exit_code` of 0 and
+`stdout` containing “Invoice 1042” and “USD 44.00”. The result stays in
+cell SQLite. `status` reads it without loading the kernel or image.
+
+Use a new key for each different PDF or rebuilt disk. Use `pdf run` and
+`pdf history` for unkeyed runs. Supply trusted, text-based PDFs up to 1 MiB.
+Combined stdout and stderr are capped at 1 MiB. Scans need separate OCR.
+
+Build creates a new directory with `image.json` and `root.ext4`. To change
+locations, use `--output ./my-image`, inspect with `image inspect ./my-image`,
+then run `"$job" pdf once KEY DATA_DIR KERNEL ./my-image < input.pdf`.
+Only use trusted manifests. Pin the digest separately for deployments.
+
+The [end-to-end check](pdf/smoke.py) builds in a temporary directory, checks
+corruption detection and retries the job with an empty host `PATH`.
+Run `python3 examples/native-unkernel/pdf/smoke.py` after building both binaries.
+
 ## Run a packaged OCI image
 
-Use [pack_oci.py](../../tools/qualification/unkernel/pack_oci.py) with a trusted
-local Linux ARM64 image. Packaging uses Docker to flatten the target without
+Use `cellar image build --from LOCAL_IMAGE --name NAME` with a trusted local
+Linux ARM64 image. Packaging uses Docker to flatten the target without
 starting it. A separate local builder with `mke2fs` creates the read-only
 ext4 root. The default builder is `debian:bookworm-slim`. On x86 hosts use
 `--builder` to select a separate native builder tag.
@@ -115,13 +150,14 @@ ext4 root. The default builder is `debian:bookworm-slim`. On x86 hosts use
 tools=tools/qualification/unkernel
 job=./target/debug/examples/native-unkernel
 work=$(mktemp -d)
-digest=$(python3 "$tools/pack_oci.py" debian:bookworm-slim "$work/root.ext4")
-"$job" oci run "$work/data" "$tools/unkernel.wasm" "$work/root.ext4" "$digest" \
+./target/debug/cellar image build --from debian:bookworm-slim --name debian --output "$work/debian"
+digest=$(./target/debug/cellar image inspect "$work/debian" --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["sha256"])')
+"$job" oci run "$work/data" "$tools/unkernel.wasm" "$work/debian/root.ext4" "$digest" \
   /bin/sh -ec 'cat /etc/os-release; uname -m'
 ```
 
 Pin the resulting SHA-256 with your deployment. The Rust host verifies it with
-`Image::with_rootfs`. The [launcher](../../tools/qualification/unkernel/pack_oci.py)
+`Image::with_rootfs`. The [launcher](../../crates/cellar/cli/native_deploy/pack_oci.py)
 uses the image's working directory, environment and entrypoint. Extra arguments
 replace its default command. Treat the disk as sensitive if the image contains
 private configuration.

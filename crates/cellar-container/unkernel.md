@@ -173,8 +173,11 @@ in host memory once per image. Writes use a disposable guest overlay.
 For a prepared unkernel root, use `Image::with_rootfs(bytes, sha256)` with a
 trusted lowercase digest pinned separately. The host checks the digest,
 EROFS or ext4 magic and `kwroot` label. Supply compatible userspace and init.
-For a trusted local ARM64 OCI image, [package the root](../../examples/native-unkernel/README.md#run-a-packaged-oci-image)
-before deployment. `Job::oci` calls the packaged launcher. Jobs require no
+
+Use `cellar image build` with a trusted Dockerfile or local Linux ARM64 image.
+`cellar image inspect` checks the bundle offline. The [PDF example](../../examples/native-unkernel/README.md#extract-text-from-a-pdf)
+loads it with `cellar::native_deploy::read_unkernel_root` and `Image::with_rootfs`.
+`Job::oci` calls the packaged launcher. Jobs require no
 registry connection or Docker daemon.
 
 The host can grant fixed GET and POST endpoints to selected Wasmtime jobs.

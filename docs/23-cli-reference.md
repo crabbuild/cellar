@@ -63,6 +63,9 @@ never from a flag.
 | Command | What it does | Key flags |
 | --- | --- | --- |
 | `cellar build PROJECT.json` | Compiles the application and writes a package directory | `--output DIR`, `--target TRIPLE` |
+| `cellar image build PATH` | Builds a Linux ARM64 unkernel bundle from a Dockerfile or directory | `--name NAME`, `--output DIR`, `--size-mib N`, `--builder IMAGE`, `--json` |
+| `cellar image build --from LOCAL_IMAGE` | Packages an existing local Docker image | Same options as above |
+| `cellar image inspect NAME_OR_DIR` | Verifies the manifest, disk size, ext4 label and SHA-256 offline | `--json` |
 | `cellar candidate DIR` | Runs a private copy of a trusted package to list the code it registers | `--package-sha256 HEX` |
 | `cellar deploy DIR` | Uploads the package, then moves the fleet's deployment pointer | `--bucket`, `--endpoint`, `--region` |
 | `cellar install DIR` | Downloads one verified executable to a new path | `--bucket`, `--output FILE`, `--target`, `--python-root`, `--node-root` |
@@ -75,6 +78,9 @@ cellar install counter-package --bucket "$BUCKET" --region "$REGION" \
   --output ./counter-v1
 ```
 
+- `image build` requires Docker, Python 3.10+ and a local builder with `mke2fs`.
+  It creates `.cellar/images/NAME` by default. Inspect a relative path with
+  `./DIR`. See the [PDF example](../examples/native-unkernel/README.md#extract-text-from-a-pdf).
 - `deploy` and `install` require `--bucket`. They do not read `CELLAR_BUCKET`.
 - `install` never overwrites a file, and never starts or replaces a process.
 - `candidate` runs the application's own startup code with your permissions, so use
