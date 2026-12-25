@@ -12,9 +12,9 @@
 //! before the pair can be discarded or reused.
 
 use super::{
-    committed_entry_bytes, decode_committed_batch, encode_committed_batch, follower_file,
-    follower_state, mono_us, Entry, FollowerPersistTiming, FollowerState, FollowerStore,
-    STAGED_BATCH,
+    append_committed_batch, committed_entry_bytes, decode_committed_batch, encode_committed_batch,
+    follower_file, follower_state, mono_us, Entry, FollowerPersistTiming, FollowerState,
+    FollowerStore, COMMITTED_BATCH_OVERHEAD, STAGED_BATCH,
 };
 use anyhow::{ensure, Context};
 use cellar_ltx::{FileSystem, HostFile};
@@ -105,14 +105,22 @@ impl Cursor {
         hash.finalize().into()
     }
 
-    fn record(&self, body: &[u8]) -> (Vec<u8>, [u8; TAG]) {
-        let tag = self.tag(body);
-        let mut bytes = Vec::with_capacity(HEADER + body.len() + TRAILER);
+    fn encode_record(
+        &self,
+        state: FollowerState,
+        entries: &[Entry],
+        cost: usize,
+    ) -> (Vec<u8>, [u8; TAG]) {
+        // Reuse the validated rollover size for the entire record. Both
+        // journal mirrors can write this same allocation.
+        let mut bytes = Vec::with_capacity(cost);
         bytes.extend_from_slice(MAGIC);
-        bytes.extend_from_slice(&(body.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(body);
+        bytes.extend_from_slice(&((cost - HEADER - TRAILER) as u32).to_le_bytes());
+        append_committed_batch(&mut bytes, state, entries);
+        let tag = self.tag(&bytes[HEADER..]);
         bytes.extend_from_slice(&tag);
         bytes.push(COMPLETE);
+        debug_assert_eq!(bytes.len(), cost);
         (bytes, tag)
     }
 
@@ -355,7 +363,7 @@ impl FollowerStore {
             return Ok(None);
         }
         let cost = committed_entry_bytes(entries).context("unrepresentable journal batch")?
-            + 72
+            + COMMITTED_BATCH_OVERHEAD
             + HEADER
             + TRAILER;
         if entries.is_empty() || previous.end == 0 || cost > LIMIT / 4 {
@@ -401,14 +409,19 @@ impl FollowerStore {
                 && previous.fragment_epoch == cursor.checkpoint.fragment_epoch,
             "stale follower journal"
         );
-        let body = encode_committed_batch(state, entries);
-        let (bytes, chain) = cursor.record(&body);
+        let (bytes, chain) = cursor.encode_record(state, entries, cost);
+        let dir = self.dir(leader);
+        let marker = follower_state::load(
+            self.filesystem.as_ref(),
+            &dir.join("state.json"),
+            leader,
+            &self.node,
+        )?;
         ensure!(
-            matches!(follower_state::load(self.filesystem.as_ref(),&self.dir(leader).join("state.json"),leader,&self.node)?,
-            Some((saved,true)) if saved==cursor.checkpoint),
+            matches!(marker, Some((saved, true)) if saved == cursor.checkpoint),
             "missing or stale follower journal authority"
         );
-        let mut files = open_pair(self.filesystem.as_ref(), &self.dir(leader))?;
+        let mut files = open_pair(self.filesystem.as_ref(), &dir)?;
         for file in &mut files {
             file.write_all_at_window(cursor.offset as u64, &bytes)?;
         }

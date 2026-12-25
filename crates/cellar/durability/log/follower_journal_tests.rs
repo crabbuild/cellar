@@ -48,6 +48,49 @@ fn tail() -> TailReq {
     }
 }
 
+// Keep the original two-buffer framing as an independent fixture for
+// recovery tests and a byte-for-byte reference for the journal writer.
+impl Cursor {
+    fn record(&self, body: &[u8]) -> (Vec<u8>, [u8; TAG]) {
+        let tag = self.tag(body);
+        let mut bytes = Vec::with_capacity(HEADER + body.len() + TRAILER);
+        bytes.extend_from_slice(MAGIC);
+        bytes.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(body);
+        bytes.extend_from_slice(&tag);
+        bytes.push(COMPLETE);
+        (bytes, tag)
+    }
+}
+
+#[test]
+fn direct_encoding_matches_standalone_batches_across_blocks() -> anyhow::Result<()> {
+    let mut cursor = Cursor::new(LEADER, "node", state(1))?;
+    for (start, sizes) in [
+        (2, &[0][..]),
+        (3, &[1, BLOCK, BLOCK + 1][..]),
+        (6, &[64 * 1024][..]),
+    ] {
+        let entries: Vec<_> = sizes
+            .iter()
+            .enumerate()
+            .flat_map(|(i, &size)| request(start + i as u64, size).entries)
+            .collect();
+        let end = entries.last().unwrap().seq;
+        let body = encode_committed_batch(state(end), &entries);
+        let cost =
+            HEADER + COMMITTED_BATCH_OVERHEAD + committed_entry_bytes(&entries).unwrap() + TRAILER;
+        let (record, tag) = cursor.encode_record(state(end), &entries, cost);
+        assert_eq!(record.len(), cost);
+        let expected = cursor.record(&body);
+        assert_eq!(record, expected.0);
+        assert_eq!(tag, expected.1);
+        assert_eq!(cursor.verified(&record), Some(body.as_slice()));
+        cursor.advance(cost, tag, end);
+    }
+    Ok(())
+}
+
 #[test]
 fn interrupted_mirrors_preserve_the_previous_commit() -> anyhow::Result<()> {
     let begin = Cursor::new(LEADER, "node", state(1))?;
