@@ -64,3 +64,36 @@ exact records after each restart with no host executables on the child's `PATH`.
 python3 examples/native-unkernel/smoke.py target/debug/examples/native-unkernel \
   tools/qualification/unkernel/unkernel.wasm
 ```
+
+## Benchmark Linux startup
+
+The [benchmark](bench.rs) runs on Linux and macOS. Supply the number of cells
+(1–8), the number of rounds, warm requests per cell per round and optionally
+the kernel path. Run each cell count in a separate process.
+
+```sh
+cargo build --locked --profile lab -p cellar-container --features unkernel-wasmtime --example unkernel-bench
+for cells in 1 2 4 8; do
+  ./target/lab/examples/unkernel-bench "$cells" 20 10
+done
+```
+
+Each round boots one fresh 96 MiB guest per named cell, checks that `uname -s`
+returns `Linux`, then repeats that command in separate invocations. All cells
+run concurrently in each batch. Every guest is destroyed before the next round.
+The probe omits the example's SQL insert.
+
+| JSON field | What it measures |
+| --- | --- |
+| `compile_us` | One-time image validation and Wasmtime compilation |
+| `first_batch_from_main_us` | From Rust main through loading, compilation, host startup and the first batch of verified results |
+| `boot_us` | Provider start through guest entrypoint launch with an already compiled image |
+| `cold.request_us` | A fresh boot and first command including Cellar dispatch |
+| `warm.request_us` | A command on a running guest including dispatch |
+| `batch_us` | Time for all cells in one batch to respond |
+| `rss_bytes` | Whole-process resident memory around each round, including shared runtime overhead |
+
+Latencies use nearest-rank percentiles in microseconds. Throughput counts completed
+commands over timed batches. Compare the first batch with subsequent requests to
+decide where to compile the image. Resident memory samples can change with OS
+pressure and allocator reuse. They do not measure peak memory or a guest RAM limit.

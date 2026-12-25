@@ -1,8 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! One in-process request through the production embedded node.
+//! In-process requests through the production embedded node.
 
-use super::{JobLog, CLASS};
 use anyhow::{ensure, Result};
 use bytes::Bytes;
 use cellar::{
@@ -10,128 +9,149 @@ use cellar::{
     fleet::LoadedDeployment,
     sdk::*,
 };
-use cellar_container::Adapter;
 use http_body_util::{BodyExt, Empty};
 use rand::RngCore;
 use serde_json::Value;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 const NAME: &str = "native-unkernel";
+pub const CLASS: &str = "JobLog";
 
-pub async fn invoke(directory: PathBuf, adapter: Option<Adapter>) -> Result<Value> {
-    let method = if adapter.is_some() { "POST" } else { "GET" };
-    let request = hyper::Request::builder()
-        .method(method)
-        .uri("http://local/runs")
-        .body(Empty::<Bytes>::new())?;
-    let applications = CompiledApplications::default().register(NAME, "v1", move || {
-        let adapter = adapter.clone();
-        let app = Registry::new(|context, event| {
-            Box::pin(async move {
-                let Invocation::Fetch(request) = event else {
-                    return Ok(Output::Done);
-                };
-                let cell = context.namespace("JOBS")?.get_by_name("demo");
-                Ok(Output::Http(cell.fetch(&context, request).await?))
+pub struct Host {
+    node: Node,
+    ingress: IngressHandle,
+    _listener: tokio::net::TcpListener,
+}
+
+impl Host {
+    pub async fn start(
+        directory: PathBuf,
+        capacity: usize,
+        create: impl Fn() -> Arc<dyn Cell> + Send + Sync + 'static,
+    ) -> Result<Self> {
+        let create = Arc::new(create);
+        let applications = CompiledApplications::default().register(NAME, "v1", move || {
+            let create = create.clone();
+            let app = Registry::new(|context, event| {
+                Box::pin(async move {
+                    let Invocation::Fetch(request) = event else {
+                        return Ok(Output::Done);
+                    };
+                    let name = request.url.rsplit('/').next().unwrap_or_default();
+                    ensure!(!name.is_empty(), "missing cell name");
+                    let cell = context.namespace("JOBS")?.get_by_name(name);
+                    Ok(Output::Http(cell.fetch(&context, request).await?))
+                })
             })
-        })
-        .cell(CLASS, move |_, _| {
-            Ok(Arc::new(JobLog {
-                adapter: adapter.clone(),
-            }))
+            .cell(CLASS, move |_, _| Ok(create()))?;
+            Ok(Arc::new(app))
         })?;
-        Ok(Arc::new(app))
-    })?;
 
-    // Reserve a loopback address for the host identity. Only this process
-    // submits requests, through the ingress handle below.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let public_address = listener.local_addr()?;
-    let internal_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let internal_address = internal_listener.local_addr()?;
-    let signer = Arc::new(PeerProbeSigner::generate());
-    let actor = ActorOptions {
-        core: ActorPolicy {
-            max_resident: 64,
-            max_cached_routes: 256,
-            max_activations: 16,
-            max_evictions: 4,
-            max_releases: 4,
-            max_outbound_websockets: 16,
-            ownership_on_evict: OwnershipOnEvict::Sticky,
-            require_node_lease: true,
-            peer_protocol: cellar::peer_auth::PROTOCOL_VERSION,
-            operation_deadline_ms: Some(30_000),
-            owner_log_recovery_backoff_ms: 50,
-            owner_log_recovery_attempts: 3,
-            alarm_resident_ms: 100,
-            idle_evict_ms: None,
-            pressure: Default::default(),
-        },
-        lease_ttl_ms: 10_000,
-        placement_weight: 1,
-        generation: signer.public_key_hex(),
-        resume_generation: None,
-    };
-    let mut config = NodeConfig::new(
-        ActorIdentity {
-            node: NAME.into(),
-            region: "local".into(),
-            advertise: internal_address.to_string(),
-        },
-        actor,
-        directory,
-    );
-    config.maintenance.rebalance = false;
-    config.runtime.handler_budget = Duration::from_secs(20);
-    config.expose_errors = true;
-    let mut key = [0; 32];
-    rand::rngs::OsRng.try_fill_bytes(&mut key)?;
-    let executor = tokio::runtime::Handle::current();
-    let (node, ingress) = Node::start_external(
-        config,
-        ExternalNodeServices {
-            wall_clock: None,
-            http_client: None,
-            host_executor: executor.clone(),
-            core_executor: executor,
-            public_address,
-            ingress_capacity: 1,
-            internal_listener,
-            peer_http: reqwest::Client::new(),
-            peer_auth: Arc::new(PeerAuth::new(key, NAME)?),
-            probe_signer: signer,
-            fleet: None,
-            containers: None,
-            metrics: None,
-        },
-        graph(),
-        applications,
-    )
-    .await?;
-    let response = ingress.call(request).await;
-    let status = response.status();
-    let body = response.into_body().collect().await;
-    ingress.close_admission();
-    let outcome = node.shutdown(ShutdownMode::Preserve).await?;
-    let NodeOutcome::Stopped(report) = outcome else {
-        anyhow::bail!("node failed: {outcome:?}");
-    };
-    ensure!(
-        report.ingress_drained
-            && report.application_work_drained
-            && report.cells_drained
-            && report.pending_dispatches == 0
-            && !report.drain_timed_out,
-        "incomplete shutdown: {report:?}"
-    );
-    let bytes = body?.to_bytes();
-    ensure!(
-        status.is_success(),
-        "cell returned {status}: {}",
-        String::from_utf8_lossy(&bytes)
-    );
-    Ok(serde_json::from_slice(&bytes)?)
+        // Reserve a loopback address for the host identity. Only this process
+        // submits requests, through the ingress handle below.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let public_address = listener.local_addr()?;
+        let internal_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let internal_address = internal_listener.local_addr()?;
+        let signer = Arc::new(PeerProbeSigner::generate());
+        let actor = ActorOptions {
+            core: ActorPolicy {
+                max_resident: 64,
+                max_cached_routes: 256,
+                max_activations: 16,
+                max_evictions: 4,
+                max_releases: 4,
+                max_outbound_websockets: 16,
+                ownership_on_evict: OwnershipOnEvict::Sticky,
+                require_node_lease: true,
+                peer_protocol: cellar::peer_auth::PROTOCOL_VERSION,
+                operation_deadline_ms: Some(30_000),
+                owner_log_recovery_backoff_ms: 50,
+                owner_log_recovery_attempts: 3,
+                alarm_resident_ms: 100,
+                idle_evict_ms: None,
+                pressure: Default::default(),
+            },
+            lease_ttl_ms: 10_000,
+            placement_weight: 1,
+            generation: signer.public_key_hex(),
+            resume_generation: None,
+        };
+        let mut config = NodeConfig::new(
+            ActorIdentity {
+                node: NAME.into(),
+                region: "local".into(),
+                advertise: internal_address.to_string(),
+            },
+            actor,
+            directory,
+        );
+        config.maintenance.rebalance = false;
+        config.runtime.handler_budget = Duration::from_secs(20);
+        config.expose_errors = true;
+        let mut key = [0; 32];
+        rand::rngs::OsRng.try_fill_bytes(&mut key)?;
+        let executor = tokio::runtime::Handle::current();
+        let (node, ingress) = Node::start_external(
+            config,
+            ExternalNodeServices {
+                wall_clock: None,
+                http_client: None,
+                host_executor: executor.clone(),
+                core_executor: executor,
+                public_address,
+                ingress_capacity: capacity,
+                internal_listener,
+                peer_http: reqwest::Client::new(),
+                peer_auth: Arc::new(PeerAuth::new(key, NAME)?),
+                probe_signer: signer,
+                fleet: None,
+                containers: None,
+                metrics: None,
+            },
+            graph(),
+            applications,
+        )
+        .await?;
+        Ok(Self {
+            node,
+            ingress,
+            _listener: listener,
+        })
+    }
+
+    pub async fn call(&self, name: &str, method: &str) -> Result<Value> {
+        let request = hyper::Request::builder()
+            .method(method)
+            .uri(format!("http://local/{name}"))
+            .body(Empty::<Bytes>::new())?;
+        let response = self.ingress.call(request).await;
+        let status = response.status();
+        let bytes = response.into_body().collect().await?.to_bytes();
+        ensure!(
+            status.is_success(),
+            "cell returned {status}: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    pub async fn shutdown(self) -> Result<()> {
+        self.ingress.close_admission();
+        let outcome = self.node.shutdown(ShutdownMode::Preserve).await?;
+        let NodeOutcome::Stopped(report) = outcome else {
+            anyhow::bail!("node failed: {outcome:?}");
+        };
+        ensure!(
+            report.ingress_drained
+                && report.application_work_drained
+                && report.cells_drained
+                && report.pending_dispatches == 0
+                && !report.drain_timed_out,
+            "incomplete shutdown: {report:?}"
+        );
+        Ok(())
+    }
 }
 
 fn graph() -> DeploymentGraph {

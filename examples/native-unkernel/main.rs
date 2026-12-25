@@ -11,10 +11,9 @@ use cellar_container::{
     unkernel::{Config, Image, Unkernel},
     Adapter, Limits, Operation, Ownership,
 };
+use host::{Host, CLASS};
 use serde_json::{json, Value};
 use std::{path::PathBuf, sync::Arc, time::Duration};
-
-const CLASS: &str = "JobLog";
 
 // Only this program supplies shell source. The guest file must be fresh on every run.
 const SCRIPT: &str = r#"test ! -e /tmp/scores
@@ -140,7 +139,18 @@ fn main() -> Result<()> {
         .worker_threads(4)
         .enable_all()
         .build()?;
-    let records = runtime.block_on(host::invoke(directory, adapter))?;
+    let records = runtime.block_on(async {
+        let method = if adapter.is_some() { "POST" } else { "GET" };
+        let host = Host::start(directory, 1, move || {
+            Arc::new(JobLog {
+                adapter: adapter.clone(),
+            })
+        })
+        .await?;
+        let result = host.call("demo", method).await;
+        host.shutdown().await?;
+        result
+    })?;
     cellar::cli_output::Output::new(cellar::cli_output::Format::Text)
         .line(format_args!("{}", serde_json::to_string_pretty(&records)?))?;
     Ok(())

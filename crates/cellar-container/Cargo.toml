@@ -65,3 +65,8 @@ disallowed_macros = "forbid"
 name = "native-unkernel"
 path = "../../examples/native-unkernel/main.rs"
 required-features = ["unkernel-wasmtime"]
+
+[[example]]
+name = "unkernel-bench"
+path = "../../examples/native-unkernel/bench.rs"
+required-features = ["unkernel-wasmtime"]
