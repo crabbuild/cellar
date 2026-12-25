@@ -50,15 +50,17 @@ Cello using their defaults. Starting order rotates and reverses on alternate
 cycles. Use `--cycles 2` to balance both orders. Use `--suite serial` for
 only the three-way HTTP comparison with one outstanding write.
 
-For a depth sweep, repeat with `--candidate-pipeline 2`, `4` and `8` in
-separate output directories. Only the candidate receives the override.
-The runner checks each startup report and keeps the other engines fixed.
-The default depth is four. Raw node samples include
-`durability.replication_latency` when available. Counts span the entire trial
-including seed and warm-up. Each histogram uses disjoint microsecond bins
-with inclusive upper bounds in `upper_us` and a final null for overflow.
-HTTP queue samples count batches per peer. Ticket selections precede actor
-validation. Use the separate durability decisions for final gate outcomes.
+- For a depth sweep, repeat with `--candidate-pipeline 2`, `4` and `8` in
+  separate directories. Only the candidate receives the override. The runner
+  checks each startup report. The default depth is four.
+- Raw node samples include `durability.replication_latency` when available.
+  Counts include seed and warm-up. Histograms use disjoint microsecond bins
+  with inclusive bounds in `upper_us` and a final null for overflow. HTTP
+  queue samples count batches per peer. Ticket selections precede actor
+  validation. Use durability decisions for final gate outcomes.
+- `round_samples` retains up to 16 applied rounds, sampling one in 64.
+  Response time ends when the sender observes completion. A concurrent
+  scrape can skip a sample. The histogram counts still advance.
 
 Each trial starts fresh processes, a new bucket and empty server directories.
 Seed 97 entities. Measure serial and 16-client writes to one entity, then

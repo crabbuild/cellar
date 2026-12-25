@@ -5837,7 +5837,6 @@ async fn ship_loop(
             continue;
         }
         let round_us = asyncrt::mono_us();
-        let round = round_us / 1000;
         // Capture fans out across cells: each chunk syncs and reads its
         // cells exactly as the serial walk did — per-cell contiguity and
         // the completeness check are per cell, so cross-cell order is
@@ -6047,9 +6046,8 @@ async fn ship_loop(
             read_bytes_total += chunk_read_bytes;
             probe_us_max = probe_us_max.max(chunk_probe_us);
         }
-        latency
-            .capture
-            .record(asyncrt::mono_us().saturating_sub(round_us));
+        let captured_us = asyncrt::mono_us().saturating_sub(round_us);
+        latency.capture.record(captured_us);
         latency.capture_queue.record(pool_wait_us_max);
         latency.read.record(read_us_total);
         if credits.is_empty() {
@@ -6060,7 +6058,6 @@ async fn ship_loop(
         }
         ledger.advance(|cells| ship_batch_covered(cells));
         let covered_seq = ledger.covered_seq();
-        let captured_ms = asyncrt::mono_ms().saturating_sub(round);
         capture_us += lap_us(&mut lap);
         let entry_count = entries.len();
         let byte_count = entries.iter().map(|entry| entry.bytes.len()).sum::<usize>();
@@ -6135,7 +6132,7 @@ async fn ship_loop(
             handle.submitted_txid.fetch_max(*position, Ordering::SeqCst);
             handle.submitted_seq.fetch_max(*tickets, Ordering::SeqCst);
         }
-        let submitted = asyncrt::mono_ms();
+        let submitted_us = asyncrt::mono_us();
         inflight.push_back(Box::pin(async move {
             ShipRound {
                 permission,
@@ -6152,11 +6149,11 @@ async fn ship_loop(
                 covered_seq,
                 entries: entry_count,
                 bytes: byte_count,
-                capture_ms: captured_ms,
+                capture_us: captured_us,
                 sync_ms: sync_us_total / 1000,
                 lock_ms: lock_us_total / 1000,
                 gap_ms: since_last,
-                submitted,
+                submitted_us,
                 read_us: read_us_total,
                 pool_wait_us: pool_wait_us_max,
                 sync_timing: timing_total,
@@ -6192,14 +6189,14 @@ struct ShipRound {
     covered_seq: u64,
     entries: usize,
     bytes: usize,
-    capture_ms: u64,
+    capture_us: u64,
     /// Worker-summed per-cell db.sync time inside the capture.
     sync_ms: u64,
     /// Worker-summed replica-lock wait inside the capture.
     lock_ms: u64,
     /// Time since the previous round's submission — the cadence.
     gap_ms: u64,
-    submitted: u64,
+    submitted_us: u64,
     /// The closed-book capture interior, worker-summed per round:
     /// frame reads, the worst chunk's blocking-pool queue delay, and the
     /// per-phase split of every db.sync (the log-lazy-local-sync
@@ -6273,11 +6270,11 @@ fn apply_round(
         entries = round.entries,
         cells = round.credits.len(),
         bytes = round.bytes,
-        capture_ms = round.capture_ms,
+        capture_ms = round.capture_us / 1000,
         sync_ms = round.sync_ms,
         lock_ms = round.lock_ms,
         gap_ms = round.gap_ms,
-        ship_ms = asyncrt::mono_ms().saturating_sub(round.submitted),
+        ship_ms = applying.saturating_sub(round.submitted_us) / 1000,
         read_us = round.read_us,
         pool_wait_us = round.pool_wait_us,
         prep_us = round.sync_timing.prepare_us,
@@ -6352,8 +6349,15 @@ fn apply_round(
     }
     round
         .latency
-        .apply
-        .record(asyncrt::mono_us().saturating_sub(applying));
+        .applied(crate::node_log::latency::RoundSample {
+            entries: round.entries,
+            capture_us: round.capture_us,
+            pool_wait_us: round.pool_wait_us,
+            read_us: round.read_us,
+            response_us: round.completed_us.saturating_sub(round.submitted_us),
+            ordered_wait_us: applying.saturating_sub(round.completed_us),
+            apply_us: asyncrt::mono_us().saturating_sub(applying),
+        });
     true
 }
 

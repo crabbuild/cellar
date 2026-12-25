@@ -4,7 +4,7 @@
 //! allocation on observation, and no counters consulted for admission.
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 // Zero, then inclusive bounds 1, 2, 4, ... 2^24 µs, then overflow.
 const BINS: usize = 27;
@@ -30,8 +30,23 @@ impl Histogram {
     }
 }
 
+/// A sparse sample of successfully applied rounds, including ordered empty
+/// rounds. The response interval ends when the completion future is polled.
+#[derive(Clone, Copy, serde::Serialize)]
+pub(crate) struct RoundSample {
+    pub(crate) entries: usize,
+    pub(crate) capture_us: u64,
+    pub(crate) pool_wait_us: u64,
+    pub(crate) read_us: u64,
+    pub(crate) response_us: u64,
+    pub(crate) ordered_wait_us: u64,
+    pub(crate) apply_us: u64,
+}
+
 #[derive(Default)]
 pub(crate) struct Sender {
+    applied: AtomicU64,
+    samples: Mutex<[Option<RoundSample>; 16]>,
     pub(crate) capture_queue: Histogram,
     pub(crate) capture: Histogram,
     pub(crate) read: Histogram,
@@ -51,12 +66,26 @@ pub(crate) struct Sender {
 }
 
 impl Sender {
+    pub(crate) fn applied(&self, sample: RoundSample) {
+        self.apply.record(sample.apply_us);
+        let index = self.applied.fetch_add(1, Relaxed);
+        if index.is_multiple_of(64) {
+            // Never block a sender on a concurrent diagnostic scrape.
+            if let Ok(mut samples) = self.samples.try_lock() {
+                let slot = (index / 64) as usize % samples.len();
+                samples[slot] = Some(sample);
+            }
+        }
+    }
+
     pub(crate) fn snapshot(&self) -> Value {
+        let samples = self.samples.try_lock().ok().map(|s| *s);
         let mut bounds = vec![Some(0)];
         bounds.extend((0..BINS - 2).map(|i| Some(1_u64 << i)));
         bounds.push(None);
         json!({
             "upper_us": bounds,
+            "round_samples": samples.map(|s| s.into_iter().flatten().collect::<Vec<_>>()),
             "capture_queue": self.capture_queue.snapshot(),
             "capture": self.capture.snapshot(),
             "read_l0": self.read.snapshot(),
@@ -105,6 +134,32 @@ impl Follower {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn samples_wrap_and_skip_a_busy_reader_without_losing_counts() {
+        let metrics = Sender::default();
+        let sample = |apply_us| RoundSample {
+            entries: 1,
+            capture_us: 2,
+            pool_wait_us: 1,
+            read_us: 0,
+            response_us: 4,
+            ordered_wait_us: 0,
+            apply_us,
+        };
+        for us in 0..1088 {
+            metrics.applied(sample(us));
+        }
+        let guard = metrics.samples.lock().unwrap();
+        metrics.applied(sample(1088));
+        drop(guard);
+        let snapshot = metrics.snapshot();
+        let rounds = snapshot["round_samples"].as_array().unwrap();
+        assert_eq!(rounds.len(), 16);
+        assert_eq!(rounds[0]["apply_us"], 1024);
+        assert_eq!(rounds[1]["apply_us"], 64);
+        assert_eq!(snapshot["apply"]["count"], 1089);
+    }
 
     #[test]
     fn bins_have_inclusive_edges_and_an_unbounded_last_bucket() {
