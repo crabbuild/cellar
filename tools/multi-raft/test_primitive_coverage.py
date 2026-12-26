@@ -921,11 +921,13 @@ class CoverageTests(unittest.TestCase):
                     "id": ident, "role": role, "source_revision": cls.revision, "feature": feature,
                     "artifact": cls.put(f"bin/{ident}", data),
                 }
-        for feature, name in coverage.CELL_QUEUE_APPS.items():
+        for feature, sources in coverage.CELL_QUEUE_APPS.items():
             ident = f"{feature}-cell-queue"
-            data = name.encode()
-            cls.inputs.append({"path": f"examples/primitive-guest-storage/{name}", "sha256": coverage.sha(data)})
-            package = coverage.pack_storage({name: data}, [name], feature)
+            # Use the same synthetic SDK bytes as the Node storage package.
+            files = {name: path.encode() for name, path in sources.items()}
+            cls.inputs.extend({"path": path, "sha256": coverage.sha(files[name])}
+                              for name, path in sources.items() if path not in coverage.NODE_STORAGE_FILES.values())
+            package = coverage.pack_storage(files, list(sources), feature)
             cls.binaries[ident] = {"application": {
                 "id": ident, "role": "application", "source_revision": cls.revision, "feature": feature,
                 "artifact": cls.put(f"bin/{ident}", package),

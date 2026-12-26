@@ -989,13 +989,15 @@ class PlanningTests(unittest.TestCase):
                     {**plan, "deployment": {**deployment, "backend": "cell-group-raft"}}))
 
     def test_cell_queue_guest_package_matches_exact_handler(self):
-        for feature, name in coverage.CELL_QUEUE_APPS.items():
-            path = f"examples/primitive-guest-storage/{name}"
-            source = (coverage.ROOT / path).read_bytes()
-            package = coverage.pack_storage({name: source}, [name], feature)
-            coverage.verify_cell_queue_app(package, {path: coverage.sha(source)}, feature)
-            with self.assertRaisesRegex(coverage.CoverageError, "handler differs"):
-                coverage.verify_cell_queue_app(package, {path: coverage.sha(source + b" ")}, feature)
+        for feature, sources in coverage.CELL_QUEUE_APPS.items():
+            files = {name: (coverage.ROOT / path).read_bytes() for name, path in sources.items()}
+            manifest = {path: coverage.sha(files[name]) for name, path in sources.items()}
+            package = coverage.pack_storage(files, list(sources), feature)
+            coverage.verify_cell_queue_app(package, manifest, feature)
+            for name, path in sources.items():
+                modified = {**manifest, path: coverage.sha(files[name] + b" ")}
+                with self.assertRaisesRegex(coverage.CoverageError, "handler differs"):
+                    coverage.verify_cell_queue_app(package, modified, feature)
 
     def test_queue_managed_leader_has_a_standby_and_operator_access(self):
         managed = runner.plan(self.inventory, ["queue"], ["leader"], ["managed"])

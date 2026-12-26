@@ -1016,9 +1016,9 @@ def main():
             if ordinary and feature in coverage.CELL_QUEUE_APPS:
                 # The host compiles this exact source into its executable. Archive the
                 # language handler independently for review and release verification.
-                name = coverage.CELL_QUEUE_APPS[feature]
-                source = ROOT / "examples" / "primitive-guest-storage" / name
-                package = coverage.pack_storage({name: source.read_bytes()}, [name], feature)
+                sources = coverage.CELL_QUEUE_APPS[feature]
+                files = {name: (ROOT / path).read_bytes() for name, path in sources.items()}
+                package = coverage.pack_storage(files, list(sources), feature)
                 coverage.verify_cell_queue_app(package, manifest, feature)
                 staged = stage_guest_package(report, revision, package, feature=feature,
                                              runtime="cell-queue", binary_dir=binary_dir)

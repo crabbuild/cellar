@@ -41,8 +41,10 @@ async fn placement(d: &Deployment, step: &str) -> Result<(usize, u64)> {
     let mut leader = None;
     for (i, slot) in VOTERS.into_iter().enumerate() {
         let view = control(d, slot, step, &Value::Null).await?;
+        // Membership proofs are available on all voters. Write readiness
+        // belongs exclusively to the selected leader for this term.
         ensure!(
-            view["member"] == i + 1 && view["ready"] == true,
+            view["member"] == i + 1 && view["ready"] == (view["leader"] == i + 1),
             "unexpected placement: {view}"
         );
         let current = (

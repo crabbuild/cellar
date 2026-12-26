@@ -8,7 +8,11 @@ use cellar_javascript::{EventKind, NodeOptions, NodeRuntime, Options, Source};
 
 fn main() -> Result<()> {
     let package = tempfile::tempdir()?;
-    let entry = package.path().join("queue.mjs");
+    let entry = package.path().join("cell_queue.mjs");
+    std::fs::write(
+        package.path().join("sdk.mjs"),
+        include_str!("../../packages/cellar-sdk/index.js"),
+    )?;
     std::fs::write(&entry, include_str!("cell_queue.mjs"))?;
     NodeRuntime::run(
         Options::default(),

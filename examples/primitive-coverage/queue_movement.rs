@@ -163,7 +163,7 @@ impl Controller {
                     vec![child(config, MERGED)?],
                 )
             };
-            let request = RaftFleetTransitionAdmissionRequest {
+            let mut request = RaftFleetTransitionAdmissionRequest {
                 catalog_id: basis.catalog_id,
                 namespace_id: namespace.clone(),
                 operation_id: id(op),
@@ -174,15 +174,44 @@ impl Controller {
                 partition,
                 children,
             };
-            let admission = control
-                .admit_transition(
-                    PRINCIPAL,
-                    &namespace,
-                    &request.operation_id,
-                    &request,
-                    TIMEOUT,
-                )
-                .await?;
+            // Standby admission and retained boots can advance the fleet
+            // revision. Reconcile the exact operation before refreshing a
+            // stale revision. A changed directory never authorizes replanning.
+            let mut refreshed = false;
+            let admission = loop {
+                let result = control
+                    .admit_transition(
+                        PRINCIPAL,
+                        &namespace,
+                        &request.operation_id,
+                        &request,
+                        TIMEOUT,
+                    )
+                    .await;
+                match result {
+                    Ok(admission) => break admission,
+                    Err(error) if !refreshed && error.code == RaftFleetFailureCode::Conflict => {
+                        refreshed = true
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+                match control
+                    .transition_status(&namespace, &request.operation_id, TIMEOUT)
+                    .await
+                {
+                    Ok(_) => continue,
+                    Err(error) if error.code == RaftFleetFailureCode::NotFound => {
+                        let basis = control.transition_basis(&namespace, TIMEOUT).await?;
+                        ensure!(
+                            basis.directory_digest == request.expected_directory_digest
+                                && basis.catalog_id == request.catalog_id,
+                            "placement changed during admission"
+                        );
+                        request.expected_fleet_revision = basis.fleet_revision;
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            };
             ensure!(admission.phase == TransitionPhase::Planned);
             let cut = control.status(TIMEOUT).await?;
             return Ok(serde_json::to_value(RaftFleetTransitionExecutionRequest {

@@ -203,15 +203,19 @@ GUEST_QUEUES = {
 }
 GUEST_QUEUE_PUBLISHED = (("original", "ack"), ("dead", "retry"), ("filler", "ack"), ("pair-first", "batch"),
                          ("pair-second", "batch"))
-CELL_QUEUE_APPS = {"javascript": "cell_queue.mjs", "python": "cell_queue.py"}
+CELL_QUEUE_APPS = {
+    "javascript": {"cell_queue.mjs": "examples/primitive-guest-storage/cell_queue.mjs",
+                   "sdk.mjs": "packages/cellar-sdk/index.js"},
+    "python": {"cell_queue.py": "examples/primitive-guest-storage/cell_queue.py"},
+}
 
 
 def verify_cell_queue_app(data, source_inputs, feature):
-    name = CELL_QUEUE_APPS[feature]
-    files = unpack_storage(data, [name], feature)
-    path = f"examples/primitive-guest-storage/{name}"
-    require(sha(files[name]) == source_inputs.get(path),
-            f"CellQueue {feature} handler differs from committed source")
+    sources = CELL_QUEUE_APPS[feature]
+    files = unpack_storage(data, list(sources), feature)
+    for name, path in sources.items():
+        require(sha(files[name]) == source_inputs.get(path),
+                f"CellQueue {feature} handler differs from committed source at {path}")
 
 
 NODE_STORAGE_FILES = {
