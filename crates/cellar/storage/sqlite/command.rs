@@ -1168,6 +1168,9 @@ impl CommandDatabase {
         super::event_schema::check_version(&connection, "__sys_event_catalog_schema")?;
         capacity::initialize(&connection)?;
         connection.authorizer(Some(authorize_command))?;
+        // One command runs more framework statements than the default 16 slots,
+        // and a cycle larger than the cache would never hit it.
+        connection.set_prepared_statement_cache_capacity(64);
         Ok(Self {
             connection: Some(connection),
         })

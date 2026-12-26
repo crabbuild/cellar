@@ -22,6 +22,7 @@ use crate::storage::CommandInputs;
 use cellar_logic::cell_group::CellVersion;
 use cellar_logic::consensus::{CommandFailure, CommandId, Durability, Term};
 use cellar_ltx::generation::ImageId;
+use tokio::sync::oneshot;
 
 #[derive(Clone)]
 pub struct CellCommandRequest {
@@ -175,6 +176,8 @@ struct Origin {
     preview: ImageId,
     prepared: Option<CellSqlPrepared>,
     submitted: bool,
+    // The group's apply notice for an accepted submission, if it sent one.
+    applied: Option<oneshot::Receiver<CellReconciliationAuthority>>,
     // Only a positive worker observation can populate this per-invocation
     // hint. It retains no image pin or authority and never resolves a command.
     pending_view: Option<(Term, CellVersion)>,
@@ -844,6 +847,7 @@ impl CellCommandInvocation {
             preview,
             prepared: None,
             submitted: false,
+            applied: None,
             pending_view: None,
             prior_ambiguity,
         });
@@ -1056,15 +1060,18 @@ impl CellCommandInvocation {
         origin.submitted = true;
         origin
             .sql
-            .mark_submitted(self.cell.clone(), origin.proposal)
+            .post_submitted(self.cell.clone(), origin.proposal)
             .await
             .map_err(CellDispatchError::execution)?;
-        match prepared
-            .submit(&origin.runtime)
+        let (submission, applied) = prepared
+            .submit_observed(&origin.runtime, self.cell.clone())
             .await
-            .map_err(CellDispatchError::runtime)?
-        {
-            CellSqlSubmission::Accepted(accepted) => Ok(CellCommandSubmission::Accepted(accepted)),
+            .map_err(CellDispatchError::runtime)?;
+        match submission {
+            CellSqlSubmission::Accepted(accepted) => {
+                origin.applied = Some(applied);
+                Ok(CellCommandSubmission::Accepted(accepted))
+            }
             CellSqlSubmission::Rejected(proof) => self.reject(proof).await,
         }
     }
@@ -1110,13 +1117,18 @@ impl CellCommandInvocation {
             .sleep_until(deadline)
             .map_err(|_| self.error(closed()))?;
         let result = crate::asyncrt::select! {
-            result = self.settle_at() => result,
+            result = self.settle_at(None) => result,
             _ = timer => Err(CellDispatchError::runtime(RuntimeError::DeadlineExceeded)),
         };
         self.checked(result, deadline)
     }
 
-    async fn settle_at(&mut self) -> Result<CellCommandSettlement, CellDispatchError> {
+    /// `applied` is the authority from the group's apply notice, when it sent
+    /// one; otherwise this asks the group.
+    async fn settle_at(
+        &mut self,
+        applied: Option<CellReconciliationAuthority>,
+    ) -> Result<CellCommandSettlement, CellDispatchError> {
         if self.output.is_some() {
             return self
                 .finish_output()
@@ -1130,11 +1142,14 @@ impl CellCommandInvocation {
         if !origin.submitted {
             return Err(CellDispatchError::Invalid("command not submitted"));
         }
-        let authority = origin
-            .runtime
-            .reconciliation_authority(origin.route.history, self.cell.clone())
-            .await
-            .map_err(CellDispatchError::runtime)?;
+        let authority = match applied {
+            Some(authority) => authority,
+            None => origin
+                .runtime
+                .reconciliation_authority(origin.route.history, self.cell.clone())
+                .await
+                .map_err(CellDispatchError::runtime)?,
+        };
         if authority.route() != &origin.route {
             return Err(CellDispatchError::Invalid("origin route binding"));
         }

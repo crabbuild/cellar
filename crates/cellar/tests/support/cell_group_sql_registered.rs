@@ -2,6 +2,7 @@
 
 //! Registered callbacks, logical identity and receipts through real shared Raft.
 use super::*;
+use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub(crate) async fn disposable_directory() -> Result<()> {
@@ -363,6 +364,68 @@ pub(super) async fn setup_with_warm_readers(
             warm_readers,
         )?)
     })
+    .await
+}
+
+/// A rooted fixture whose SQL pools park up to `warm_writers` private writers
+/// per node, with room for one callback blocker. Its first cell runs on a
+/// different SQL worker than the group's apply, so blocking that cell's worker
+/// leaves apply running.
+pub(super) async fn setup_with_warm_writers(
+    class: &RaftClass,
+    warm_writers: usize,
+) -> Result<(RuntimeCluster, GroupRoute, CellHistory, CellHistory)> {
+    const WORKERS: u64 = 2;
+    let worker =
+        |hash: [u8; 32]| -> Result<u64> { Ok(u64::from_le_bytes(hash[..8].try_into()?) % WORKERS) };
+    let filesystem: Arc<dyn cellar_ltx::FileSystem> = Arc::new(DirectFileSystem);
+    let cluster = birth(
+        true,
+        class,
+        tempfile::tempdir()?,
+        filesystem.clone(),
+        RaftRuntimeOptions::default(),
+    )
+    .await?;
+    let route = cluster.birth.route().clone();
+    let mut group = Sha256::new();
+    for id in [
+        route.history.cluster.bytes(),
+        route.history.namespace.bytes(),
+        route.history.group.bytes(),
+        route.history.incarnation.bytes(),
+    ] {
+        group.update(id);
+    }
+    let apply_worker = worker(group.finalize().into())?;
+    let mut blocked = None;
+    for n in 0..64 {
+        let name = format!("warm-{n}");
+        if worker(cell_image_history_digest(&history(&route, &name)?))? != apply_worker {
+            blocked = Some(name);
+            break;
+        }
+    }
+    let blocked = blocked.context("a cell away from the apply worker")?;
+    setup_cluster_with_pools(
+        true,
+        cluster,
+        filesystem,
+        [blocked.as_str(), "registered-b"],
+        |fixture, node| {
+            Ok(CellGroupSqlPool::start_with_warm_writers(
+                &fixture.cluster.voters[node].log,
+                CellSqlLimits {
+                    workers: WORKERS as usize,
+                    queue_per_worker: 2,
+                    max_pending_cells: 2,
+                    group_pending_cells: 2,
+                    ..apply::limits()
+                },
+                warm_writers,
+            )?)
+        },
+    )
     .await
 }
 

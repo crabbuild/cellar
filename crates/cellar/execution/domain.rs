@@ -927,18 +927,32 @@ pub fn wall_ms() -> i64 {
         .as_millis() as i64
 }
 
+// Copy the time origin while the installed owner is borrowed. A clock
+// reading never needs to retain the domain or modify its shared Arc count.
+fn monotonic_origin() -> Instant {
+    CURRENT_DOMAIN.with(|slot| {
+        let current = slot.borrow();
+        current
+            .as_ref()
+            .or_else(|| PROCESS_DOMAIN.get())
+            .expect("enter an ExecutionDomain or call set_host_handle before domain access")
+            .owner
+            .started_at
+    })
+}
+
 pub fn mono_ms() -> u64 {
-    current_domain().owner.started_at.elapsed().as_millis() as u64
+    monotonic_origin().elapsed().as_millis() as u64
 }
 
 /// Return monotonic process time in microseconds for timing instrumentation.
 pub fn mono_us() -> u64 {
-    current_domain().owner.started_at.elapsed().as_micros() as u64
+    monotonic_origin().elapsed().as_micros() as u64
 }
 
 /// The domain's monotonic instant for existing host job timing fields.
 pub fn instant() -> Instant {
-    let started_at = current_domain().owner.started_at;
+    let started_at = monotonic_origin();
     started_at + started_at.elapsed()
 }
 

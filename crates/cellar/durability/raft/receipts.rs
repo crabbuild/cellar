@@ -6,6 +6,7 @@ use super::execution::{
     storage, CommandRequest, ExecutionError, ExecutionLimits, RpcReceiptState, StoredReceipt,
 };
 use super::source_receipt_bank;
+use crate::storage::CachedSql;
 use cellar_logic::consensus::{ClientId, CommandFailure, CommandId, Durability};
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -108,7 +109,7 @@ fn read_receipt_metadata(
             binding_reservation: None,
         }));
     }
-    let row = connection.query_row(
+    let row = connection.cached_row(
         "SELECT operation,contract_digest,request_digest,minimum_durability,retry_until,rpc_owner,rpc_step,rpc_due,
                 CASE WHEN typeof(result)='blob' THEN length(result) ELSE -1 END,binding_reservation
          FROM __sys_raft_receipts WHERE client_id=?1 AND sequence=?2",
@@ -154,7 +155,7 @@ fn read_receipt_metadata(
 }
 
 fn has_table(connection: &Connection, name: &str) -> rusqlite::Result<bool> {
-    connection.query_row(
+    connection.cached_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
         [name],
         |row| row.get(0),
@@ -171,13 +172,13 @@ pub(super) fn invocation_summary(
     // The schema requires a due key for both unfinished and tentative rows.
     // Only the former count as active owners.
     let (count, due, invalid): (u64, Option<[u8; 8]>, u64) = connection
-        .query_row(
+        .cached_row(
             "SELECT count(*),min(due),count(*)-count(due)
          FROM (SELECT CASE WHEN typeof(rpc_due)='blob' AND length(rpc_due)=8
                            AND rpc_due>X'0000000000000000' AND rpc_due<X'8000000000000000'
                            THEN rpc_due END AS due
                FROM __sys_raft_receipts
-               WHERE rpc_owner=1 AND rpc_due IS NOT NULL ORDER BY rpc_due LIMIT ?1)",
+               WHERE rpc_owner=1 AND rpc_due IS NOT NULL ORDER BY rpc_due LIMIT +?1)",
             [limit.saturating_add(1)],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
@@ -478,7 +479,7 @@ fn client_floor(
     id: ClientId,
 ) -> Result<Option<ClientFloor>, ExecutionError> {
     let row: Option<(Vec<u8>, Vec<u8>, i64)> = connection
-        .query_row(
+        .cached_row(
             "SELECT last_sequence,expired_through,owner_reserved FROM __sys_raft_clients WHERE client_id=?1",
             [id.bytes().as_slice()],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -507,7 +508,7 @@ pub(super) fn validate_client_floor(
     let valid = match owner_reserved {
         0 => expired <= last && (last != 0 || has_tentative_binding(connection, id, 1)?),
         1 if last == 0 && expired == 0 => !connection
-            .query_row(
+            .cached_row(
                 "SELECT EXISTS(SELECT 1 FROM __sys_raft_receipts WHERE client_id=?1
                   UNION ALL SELECT 1 FROM __sys_raft_recovery_receipts
                   WHERE client_id=?1 AND body!=zeroblob(73))",
@@ -532,7 +533,7 @@ fn has_tentative_binding(
         return Ok(false);
     }
     connection
-        .query_row(
+        .cached_row(
             "SELECT EXISTS(SELECT 1 FROM __sys_raft_receipts
              WHERE client_id=?1 AND sequence=?2 AND rpc_owner=4)",
             params![id.bytes().as_slice(), sequence.to_be_bytes().as_slice()],
@@ -565,7 +566,7 @@ pub(super) fn occupied_with_bindings(
     binding_slots: usize,
 ) -> Result<usize, ExecutionError> {
     let invocation_slots: usize = connection
-        .query_row(
+        .cached_row(
             "SELECT (SELECT count(*) FROM __sys_raft_receipts) +
                     (SELECT count(*) FROM __sys_raft_receipts WHERE rpc_owner IN (1,4)) +
                     (SELECT count(*) FROM __sys_raft_recovery_receipts WHERE body!=zeroblob(73))",
@@ -580,7 +581,7 @@ pub(super) fn occupied_with_bindings(
 
 fn client_count(connection: &Connection) -> Result<usize, ExecutionError> {
     connection
-        .query_row("SELECT count(*) FROM __sys_raft_clients", [], |row| {
+        .cached_row("SELECT count(*) FROM __sys_raft_clients", [], |row| {
             row.get(0)
         })
         .map_err(storage)
@@ -845,7 +846,7 @@ fn inspect_identity_state(
         // Bound the result allocation before fetching it. Exclusive ownership
         // prevents another writer changing the row between these observations.
         let length: Option<i64> = connection
-            .query_row(
+            .cached_row(
                 "SELECT length(result) FROM __sys_raft_receipts WHERE client_id=?1 AND sequence=?2",
                 params![
                     request.id.client.bytes().as_slice(),
@@ -864,7 +865,7 @@ fn inspect_identity_state(
             return Err(corrupt());
         }
         reserve_result(length.ok_or_else(corrupt)? as usize)?;
-        let row=connection.query_row(
+        let row=connection.cached_row(
             "SELECT operation,contract_digest,request_digest,result,minimum_durability,retry_until,rpc_step,rpc_owner,rpc_due
              FROM __sys_raft_receipts WHERE client_id=?1 AND sequence=?2",
             params![request.id.client.bytes().as_slice(),sequence.to_be_bytes().as_slice()],|r|
@@ -995,7 +996,7 @@ pub(super) fn record_rpc_step(
             "RPC checkpoint deadline changed"
         );
     }
-    let changed = connection.execute(
+    let changed = connection.cached_execute(
         "UPDATE __sys_raft_receipts SET rpc_step=?3,rpc_owner=1,rpc_due=?4 WHERE client_id=?1 AND sequence=?2",
         params![
             request.id.client.bytes().as_slice(),
@@ -1020,7 +1021,7 @@ pub(super) fn complete_rpc(
         return record(connection, request, result);
     }
     rpc_receipt(connection, request, limits, step)?;
-    let changed = connection.execute(
+    let changed = connection.cached_execute(
         "UPDATE __sys_raft_receipts SET result=?3,rpc_step=NULL,rpc_owner=0,rpc_due=NULL,binding_reservation=NULL
          WHERE client_id=?1 AND sequence=?2 AND rpc_owner=1",
         params![
@@ -1120,7 +1121,7 @@ fn record_row(
         VALUES(?1,?2,?3) ON CONFLICT(client_id) DO UPDATE SET
         last_sequence=excluded.last_sequence,owner_reserved=0"
     };
-    connection.execute(
+    connection.cached_execute(
         client,
         params![
             id.as_slice(),
@@ -1147,7 +1148,7 @@ fn insert_receipt(
         None => (0, None, None),
         Some((claim, due)) => (4, Some(claim.as_slice()), Some(due.to_be_bytes())),
     };
-    connection.execute("INSERT INTO __sys_raft_receipts
+    connection.cached_execute("INSERT INTO __sys_raft_receipts
         (client_id,sequence,operation,contract_digest,request_digest,result,minimum_durability,retry_until,rpc_step,rpc_owner,binding_reservation,rpc_due,binding_recovery_pin)
         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",params![id.as_slice(),sequence.as_slice(),&request.operation,
         request.contract_digest.as_slice(),request.request_digest.as_slice(),result,

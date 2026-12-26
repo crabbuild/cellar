@@ -40,7 +40,7 @@ pub(crate) fn read(
         }
         // Only constant internal identifiers reach this function. Limit the scan
         // before aggregation; corrupt/unbounded effect state cannot monopolize a worker.
-        let sql = format!("SELECT COUNT(*), MIN(value), COALESCE(SUM(invalid),0) FROM (SELECT {column} AS value, CASE WHEN typeof({column})='integer' AND {column}>=0 THEN 0 ELSE 1 END AS invalid FROM {table} LIMIT ?1)");
+        let sql = format!("SELECT COUNT(*), MIN(value), COALESCE(SUM(invalid),0) FROM (SELECT {column} AS value, CASE WHEN typeof({column})='integer' AND {column}>=0 THEN 0 ELSE 1 END AS invalid FROM {table} LIMIT +?1)");
         let (count, earliest, invalid): (u64, Option<u64>, u64) = connection
             .prepare_cached(&sql)
             .and_then(|mut statement| {

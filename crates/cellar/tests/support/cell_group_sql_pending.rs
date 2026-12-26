@@ -179,6 +179,96 @@ pub(crate) async fn pending_progress(rooted: bool) -> Result<()> {
     Ok(())
 }
 
+/// The submitted mark is queued rather than awaited, so a busy SQL worker can
+/// reach it after the entry applied. The producer still counts as submitted,
+/// and its writer stays warm for the cell's next command.
+pub(crate) async fn late_submitted_mark() -> Result<()> {
+    let class = Arc::new(RaftClass::new("Counter", 1, [224; 32])?.command(
+        "Add",
+        [225; 32],
+        |context, _| {
+            context.sql().execute("UPDATE value SET n=n+1", [])?;
+            Ok(b"late-mark".to_vec())
+        },
+    )?);
+    let (mut fixture, route, a, _b) =
+        Box::pin(registered::setup_with_warm_writers(&class, 4)).await?;
+    let pool = fixture.appliers[&(0, route.history)].0.clone();
+    let runtime = fixture.runtimes[0].clone();
+    let dispatcher = CellGroupDispatcher::new(
+        &fixture.cluster.domain,
+        fixture.cluster.directory.clone(),
+        class.clone(),
+        VersionKeys::new(
+            VersionSigningKey::new([226; 32], u64::MAX)?,
+            vec![],
+            Duration::from_secs(30),
+        )?,
+        CellDispatchLimits {
+            max_cached_routes: 32,
+            route_cache_bytes: 256 * 1024,
+            max_invocations: 3,
+            retained_bytes: 1024 * 1024,
+            max_input_bytes: 1024,
+        },
+    )?;
+    for sequence in 1..=2 {
+        let now = fixture
+            .cluster
+            .domain
+            .run(async { cellar::asyncrt::wall_ms() as u64 })
+            .await?;
+        let mut invocation = dispatcher
+            .command(
+                a.clone(),
+                CellCommandRequest {
+                    id: CommandId::new(ClientId::new([227; 16])?, sequence)?,
+                    contract: class.contract("Add").context("Add")?,
+                    input: vec![],
+                    durability: Durability::Quorum,
+                    retry_until_ms: now + 60_000,
+                },
+                CellRoutingLimits {
+                    timeout: Duration::from_secs(15),
+                    max_attempts: 4,
+                },
+                None,
+            )
+            .await?;
+        invocation.begin().await?;
+        anyhow::ensure!(matches!(
+            invocation
+                .prepare(&runtime, &pool, fixture.cell_options(&a).await?)
+                .await?,
+            CellCommandPreparation::Prepared
+        ));
+        // Hold the cell's SQL worker across the first write's whole apply.
+        let held = match sequence {
+            1 => Some(callback_gate::Gate::enter(&fixture, route.history, &a).await?),
+            _ => None,
+        };
+        let accepted = command_dispatch::accepted(&mut invocation).await?;
+        fixture.drive(Some(accepted.position.index)).await?;
+        if let Some(gate) = held {
+            gate.release().await?;
+        }
+        command_dispatch::committed(&mut invocation).await?;
+    }
+    let reused = calls(
+        &fixture.cluster.voters[0].log.performance_snapshot(),
+        "sql_workspace_reuse",
+    )?;
+    drop(dispatcher);
+    drop(pool);
+    drop(runtime);
+    fixture.close().await?;
+    anyhow::ensure!(
+        reused == 1,
+        "the second write opened a cold writer: {reused}"
+    );
+    Ok(())
+}
+
 struct ReleaseWork(Option<std::sync::mpsc::SyncSender<()>>);
 
 impl Drop for ReleaseWork {

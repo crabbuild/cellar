@@ -676,7 +676,7 @@ mod callback_gate;
 
 #[path = "cell_group_sql_pending.rs"]
 mod pending;
-pub(crate) use pending::{pending_progress, stale_pending_progress};
+pub(crate) use pending::{late_submitted_mark, pending_progress, stale_pending_progress};
 #[path = "cell_group_sql_rpc_pending.rs"]
 mod rpc_pending;
 pub(crate) use rpc_pending::rpc_checkpoint_pending_progress;

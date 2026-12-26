@@ -3,6 +3,7 @@
 //! Committed, generation-fenced ordinary callbacks. The manifest projects the
 //! earliest deadline; only a command against the selected image claims work.
 
+use crate::storage::CachedSql;
 use anyhow::{ensure, Result};
 use cellar_logic::consensus::{CommandFailure, Durability};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -90,7 +91,7 @@ fn exists(db: &Connection) -> Result<bool> {
 }
 
 fn table_exists(db: &Connection, table: &str) -> Result<bool> {
-    Ok(db.query_row(
+    Ok(db.cached_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
         [table],
         |r| r.get(0),
@@ -205,7 +206,7 @@ pub(crate) fn remove_facet_alarms(db: &Connection, path: &[u8]) -> Result<()> {
 
 pub(crate) fn verify_facet_alarms(db: &Connection) -> Result<()> {
     if table_exists(db, FACET_ALARMS)? {
-        let invalid: bool = db.query_row(
+        let invalid: bool = db.cached_row(
             "SELECT EXISTS(SELECT 1 FROM __sys_raft_facet_alarms a
             LEFT JOIN __sys_raft_facet_databases f ON a.facet=f.generation
             WHERE f.generation IS NULL OR a.reason!=('facet-alarm:' || a.facet))",

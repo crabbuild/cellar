@@ -277,16 +277,39 @@ impl CellSqlPrepared {
         &self,
         runtime: &crate::raft::cell_groups::CellGroupRuntime,
     ) -> Result<CellSqlSubmission, RuntimeError> {
-        match runtime
+        let outcome = runtime
             .submit_retained(self.prepared.clone(), Some(self._bytes.clone()))
-            .await?
-        {
-            CellSubmissionOutcome::Accepted(accepted) => Ok(CellSqlSubmission::Accepted(accepted)),
+            .await?;
+        Ok(self.submission(outcome))
+    }
+
+    /// Submit, and also receive the reconciliation authority when the accepted
+    /// entry applies.
+    pub(crate) async fn submit_observed(
+        &self,
+        runtime: &crate::raft::cell_groups::CellGroupRuntime,
+        cell: CellHistory,
+    ) -> Result<
+        (
+            CellSqlSubmission,
+            oneshot::Receiver<CellReconciliationAuthority>,
+        ),
+        RuntimeError,
+    > {
+        let (outcome, applied) = runtime
+            .submit_observed(self.prepared.clone(), Some(self._bytes.clone()), cell)
+            .await?;
+        Ok((self.submission(outcome), applied))
+    }
+
+    fn submission(&self, outcome: CellSubmissionOutcome) -> CellSqlSubmission {
+        match outcome {
+            CellSubmissionOutcome::Accepted(accepted) => CellSqlSubmission::Accepted(accepted),
             CellSubmissionOutcome::Rejected(proof) => {
-                Ok(CellSqlSubmission::Rejected(CellSqlRejection {
+                CellSqlSubmission::Rejected(CellSqlRejection {
                     proof,
                     _bytes: self._bytes.clone(),
-                }))
+                })
             }
         }
     }
@@ -858,44 +881,54 @@ impl CellGroupSqlPool {
         Ok(())
     }
 
+    /// Admit and queue progress work. The returned receiver only delivers the
+    /// answer; dropping it leaves the queued work and its custody in place.
+    async fn send_progress(
+        &self,
+        cell: CellHistory,
+        action: worker::Action,
+    ) -> Result<oneshot::Receiver<SqlReply>, ExecutionError> {
+        self.admit()?;
+        let worker = self.cell_worker(&cell)?;
+        worker.domain.mono_ms().map_err(|_| unavailable())?;
+        let queued = worker
+            .performance
+            .timer(crate::raft::performance::Operation::SqlQueue);
+        let (lane, queue) = match worker
+            .completion_slots
+            .acquire_queued(|| {
+                worker
+                    .slots
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|error| match error {
+                        tokio::sync::TryAcquireError::Closed => unavailable(),
+                        tokio::sync::TryAcquireError::NoPermits => overloaded(),
+                    })
+            })
+            .await
+        {
+            Ok(slot) => slot,
+            Err(error) => {
+                queued.finish(false);
+                return Err(error);
+            }
+        };
+        self.enqueue(
+            worker,
+            cell,
+            action,
+            WorkerReservation::Progress {
+                _lane: lane,
+                _queue: queue,
+            },
+            queued,
+        )
+    }
+
     async fn call(&self, cell: CellHistory, action: worker::Action) -> SqlReply {
         let wait = if action.progress_priority() {
-            self.admit()?;
-            let worker = self.cell_worker(&cell)?;
-            worker.domain.mono_ms().map_err(|_| unavailable())?;
-            let queued = worker
-                .performance
-                .timer(crate::raft::performance::Operation::SqlQueue);
-            let (lane, queue) = match worker
-                .completion_slots
-                .acquire_queued(|| {
-                    worker
-                        .slots
-                        .clone()
-                        .try_acquire_owned()
-                        .map_err(|error| match error {
-                            tokio::sync::TryAcquireError::Closed => unavailable(),
-                            tokio::sync::TryAcquireError::NoPermits => overloaded(),
-                        })
-                })
-                .await
-            {
-                Ok(slot) => slot,
-                Err(error) => {
-                    queued.finish(false);
-                    return Err(error);
-                }
-            };
-            self.enqueue(
-                worker,
-                cell,
-                action,
-                WorkerReservation::Progress {
-                    _lane: lane,
-                    _queue: queue,
-                },
-                queued,
-            )?
+            self.send_progress(cell, action).await?
         } else {
             // Ordinary queued work (immutable reads) waits for a bounded worker
             // queue slot instead of refusing a transiently full queue. Callers
@@ -1526,6 +1559,19 @@ impl CellGroupSqlPool {
             CellSqlOutcome::Submitted => Ok(()),
             _ => Err(ExecutionError::Invalid("cell SQL submit response")),
         }
+    }
+
+    /// Queue the submitted mark without waiting for it. The worker never passes
+    /// earlier work for the same cell, so every later request for this cell
+    /// finds the mark. Only the queued preparation's owner may call this.
+    pub(crate) async fn post_submitted(
+        &self,
+        cell: CellHistory,
+        proposal: ProposalId,
+    ) -> Result<(), ExecutionError> {
+        self.send_progress(cell, worker::Action::HandOff(proposal))
+            .await
+            .map(drop)
     }
 
     /// Close the private writer only for this exact, irreversibly sealed
