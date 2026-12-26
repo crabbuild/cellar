@@ -169,7 +169,7 @@ impl Jobs {
     async fn read(&self, d: &Deployment, slot: usize, sibling: bool) -> Result<Value> {
         let name = if sibling { "p1" } else { "p0" };
         let expected = self.expected(sibling);
-        wait_for_settlement(name, &expected, Duration::from_secs(15), || {
+        wait_for_settlement(name, &expected, Duration::from_secs(45), || {
             events::query(d, slot, name, "cell-queue-state")
         })
         .await

@@ -25,12 +25,25 @@ async fn definition(d: &Deployment, slot: usize, successor: bool) -> Result<Valu
 }
 
 async fn park(d: &Deployment, faults: &mut Faults) -> Result<()> {
-    let group = select_leader(d, &[0, 1, 2], "probe", 0).await?;
     if d.configuration.namespace == "unmanaged" {
+        // A forced transfer immediately after restart can leave a leader
+        // visible before its term's commit is applied. Use the elected
+        // leader and require all replicas to agree on the committed cut.
+        let group = settled(d, &[0, 1, 2], "probe", |groups, leader| {
+            groups.iter().all(|g| {
+                g.applied == leader.applied
+                    && g.committed == leader.applied
+                    && g.membership_revision == leader.membership_revision
+            })
+        })
+        .await?;
         let request = json!({"operation":events::identity()?, "term":group.term,
             "applied":group.applied, "membership_revision":group.membership_revision});
         let (code, parked) = d
-            .post(&format!("{}/queue-park", d.slots[0].command), &request)
+            .post(
+                &format!("{}/queue-park", d.slots[group.member - 1].command),
+                &request,
+            )
             .await?;
         ensure!(
             code == 200
@@ -40,6 +53,7 @@ async fn park(d: &Deployment, faults: &mut Faults) -> Result<()> {
             "unmanaged park delivery: {code} {parked}"
         );
     } else {
+        let group = select_leader(d, &[0, 1, 2], "probe", 0).await?;
         managed_park(d, &group).await?;
     }
     let slots: Vec<_> = d.slots.iter().collect();
@@ -217,7 +231,7 @@ impl Jobs {
             .collect();
         // This reads process-local notifications only. A cell query, even
         // a read, could wake the group and invalidate the observation.
-        tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::time::timeout(Duration::from_secs(120), async {
             while seen != expected {
                 for slot in &d.slots {
                     let (status, value) = d

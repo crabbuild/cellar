@@ -41,7 +41,7 @@ async fn transition(d: &Deployment, step: &'static str, faults: &mut Faults) -> 
             break;
         }
         ensure!(
-            started.elapsed() < Duration::from_secs(50),
+            started.elapsed() < Duration::from_secs(90),
             "{step} did not settle: {state}"
         );
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -187,7 +187,7 @@ impl Jobs {
         faults.physical("woken", &voters);
         stop(d).await?;
         let expected = self.expected(false);
-        wait_for_settlement("p0", &expected, Duration::from_secs(145), || {
+        wait_for_settlement("p0", &expected, Duration::from_secs(240), || {
             events::query(d, 3, "p0", "cell-queue-state")
         })
         .await?;

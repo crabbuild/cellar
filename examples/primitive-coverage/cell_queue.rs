@@ -115,11 +115,14 @@ fn submit(ctx: &CommandContext<'_>, payload: &[u8]) -> Result<Vec<u8>> {
         let at = cellar::asyncrt::wall_ms()
             + match cut {
                 "clock" => 8_000,
-                "redeploy" | "idle" => 30_000,
-                "movement" => 120_000,
+                "redeploy" => 30_000,
+                // The idle cut includes a leader kill, re-election and a
+                // retained restart before all three voters can park.
+                "idle" => 90_000,
+                "movement" => 210_000,
                 // Three namespace restores and a retained boot must finish
                 // before the cold-state observation on every voter.
-                "disaster" => 240_000,
+                "disaster" => 360_000,
                 _ => 0,
             };
         let job = tx

@@ -33,7 +33,7 @@ pub(super) struct Group {
     ready: bool,
     pub(super) applied: u64,
     pub(super) membership_revision: u64,
-    committed: u64,
+    pub(super) committed: u64,
     cells: u64,
 }
 

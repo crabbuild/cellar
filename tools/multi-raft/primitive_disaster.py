@@ -180,7 +180,18 @@ class Recovery:
         owner = self.owner.replacement.target
         for voter in targets:
             owner.start_container(voter)
-            owner.wait(voter, 80, ready=False, restart_exits=False)
+            # Exit 75 is the fixture's typed unconfirmed catalog result.
+            # Never replace a disk, silently retry a fence, or continue to
+            # another boot after an unknown exit. restart_voter enforces
+            # the same per-slot budget as initial fleet startup.
+            while True:
+                status = owner.probe(voter, 80, ready=False)
+                if status != "exited":
+                    require(status != "timeout", f"Replacement slot {voter['slot']} did not open its ingress")
+                    break
+                code = owner.lab.docker("inspect", "--format", "{{.State.ExitCode}}", voter["container"])
+                require(code == "75", f"Replacement slot {voter['slot']} failed startup ({code})")
+                owner.restart_voter(voter)
             record = owner.identity(voter, voter["voter_sha256"])
             require(record["id"] == voter["plan"]["id"], "Changed managed target")
 

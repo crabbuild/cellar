@@ -36,10 +36,10 @@ impl Call {
     /// `fields` beside the path and operation.
     pub fn new(path: Path, operation: &'static str, fields: Value) -> Result<Self> {
         let identity = format!("{}:1", identity()?);
-        // Queue movement and disaster cuts deliberately defer delivery for
-        // two minutes. Keep the original identity live through reconciliation.
+        // Keep the original receipt live through deferred delivery,
+        // recovery of three namespaces and same-ID reconciliation.
         let window = if operation == SUBMIT {
-            300_000
+            540_000
         } else {
             120_000
         };

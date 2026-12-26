@@ -261,15 +261,30 @@ impl Controller {
             "resume" | "status" => {
                 let request: RaftFleetTransitionExecutionRequest = serde_json::from_value(body)?;
                 ensure!(config.slot == 0 && request.namespace_id == namespace);
-                let state = control
+                let state = match control
                     .transition_status(&namespace, &request.operation_id, TIMEOUT)
-                    .await?;
+                    .await
+                {
+                    Ok(state) => state,
+                    // Re-observe the original plan without resubmitting the
+                    // authorization. All other refusals remain terminal.
+                    Err(error)
+                        if action == "status"
+                            && matches!(
+                                error.code,
+                                RaftFleetFailureCode::Unavailable | RaftFleetFailureCode::Busy
+                            ) =>
+                    {
+                        return Ok(json!({"settled":false, "failure":error.code}))
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                ensure!(
+                    state.plan_digest == request.plan_digest,
+                    "transition plan changed"
+                );
                 if action == "resume" {
-                    ensure!(
-                        state.phase == Some(TransitionPhase::Planned)
-                            && state.fleet_slot_held
-                            && state.plan_digest == request.plan_digest
-                    );
+                    ensure!(state.phase == Some(TransitionPhase::Planned) && state.fleet_slot_held);
                     control
                         .authorize_transition_execution(PRINCIPAL, &request, TIMEOUT)
                         .await?;

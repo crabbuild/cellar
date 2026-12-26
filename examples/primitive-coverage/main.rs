@@ -30,7 +30,7 @@ mod storage_retry;
 mod streams;
 
 use anyhow::{Context as _, Result};
-use cellar::raft::hosting::HostRaft;
+use cellar::raft::hosting::{CatalogError, FleetCatalogError, HostRaft};
 use cellar::sdk::{
     containers::{ContainerAdapter, ContainerOutboundProtocol},
     ExecutionDomain, Host,
@@ -39,13 +39,14 @@ use cellar_primitive_coverage::{configuration, managed, queue, replacement, unma
 use configuration::{Config, Mode, Target, SCRIPT, VERSION};
 use std::{
     path::PathBuf,
+    process::ExitCode,
     sync::{Arc, Mutex},
 };
 
 #[global_allocator]
 static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-fn main() -> Result<()> {
+fn main() -> Result<ExitCode> {
     let mut arguments = std::env::args_os().skip(1);
     let action = arguments.next();
     if let Some(command @ ("queue-seed" | "queue-publish")) =
@@ -59,7 +60,7 @@ fn main() -> Result<()> {
             .worker_threads(2)
             .enable_all()
             .build()?;
-        return runtime.block_on(async {
+        runtime.block_on(async {
             let domain = ExecutionDomain::new(runtime.handle().clone());
             let result = domain
                 .run(Box::pin(
@@ -74,16 +75,42 @@ fn main() -> Result<()> {
                 .await;
             domain.shutdown().await;
             result?
-        });
+        })?;
+        return Ok(ExitCode::SUCCESS);
     }
     if action.is_some_and(|argument| argument == "provision") {
         let directory = arguments
             .next()
             .context("provision needs a private directory")?;
         anyhow::ensure!(arguments.next().is_none(), "provision takes one directory");
-        return provision(PathBuf::from(directory));
+        provision(PathBuf::from(directory))?;
+        return Ok(ExitCode::SUCCESS);
     }
-    serve()
+    let config = Config::from_env()?;
+    let replacement = config.mode == Mode::Managed && config.restored();
+    match serve(config) {
+        Ok(()) => Ok(ExitCode::SUCCESS),
+        Err(error) if replacement && unconfirmed_catalog(&error) => {
+            // The launcher may restart only the same retained container
+            // during bootstrap. Fencing and corruption stay terminal.
+            eprintln!("managed recovery catalog unconfirmed: {error:#}");
+            Ok(ExitCode::from(75))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn unconfirmed_catalog(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<FleetCatalogError>(),
+        Some(FleetCatalogError::Unconfirmed)
+    ) || match error.downcast_ref::<CatalogError>() {
+        Some(CatalogError::Unconfirmed) => true,
+        Some(CatalogError::FleetAuthority(inner)) => {
+            matches!(**inner, FleetCatalogError::Unconfirmed)
+        }
+        _ => false,
+    }
 }
 
 /// Create the deployment's namespaces once, before any voter starts.
@@ -146,8 +173,8 @@ fn provision(directory: PathBuf) -> Result<()> {
     })
 }
 
-fn serve() -> Result<()> {
-    let config = Arc::new(Config::from_env()?);
+fn serve(config: Config) -> Result<()> {
+    let config = Arc::new(config);
     let token: Arc<str> = config.token()?.into();
     let observed =
         (config.target == Target::Queue).then(|| Arc::new(queue::Observations::default()));

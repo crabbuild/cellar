@@ -218,19 +218,10 @@ impl Controller<'_> {
                     .await?
             }
             "quorum" => {
-                // The leader becomes visible before its first current-term
-                // commit. Poll membership until the leader can prove this cut.
-                match member
+                member
                     .group(child()?)?
                     .record_unmanaged_child_quorum(&plan, TIMEOUT)
-                    .await
-                {
-                    Ok(_) => {}
-                    Err(CellGroupControllerError::Runtime(
-                        RuntimeError::NotReady | RuntimeError::NotLeader,
-                    )) => return Ok(json!({"ok":false})),
-                    Err(error) => return Err(error.into()),
-                }
+                    .await?;
             }
             "publish" => {
                 let holds = dir.sealed_source_holds(&plan).await?;
@@ -425,6 +416,23 @@ pub async fn run(
     if planning {
         domain.run(Box::pin(cx.plan(pivot, schema))).await?
     } else {
-        domain.run(Box::pin(cx.step(action, body))).await?
+        let result = domain.run(Box::pin(cx.step(action, body))).await?;
+        // Discovery can precede a current-term commit or race an election.
+        // Only the leader steps can be reconciled this way. Each retry
+        // reopens and verifies the same journal, digest and target index.
+        if matches!(action, "seal" | "quorum" | "activate" | "retire")
+            && matches!(
+                result
+                    .as_ref()
+                    .err()
+                    .and_then(|e| e.downcast_ref::<CellGroupControllerError>()),
+                Some(CellGroupControllerError::Runtime(
+                    RuntimeError::NotReady | RuntimeError::NotLeader
+                ))
+            )
+        {
+            return Ok(json!({"ok": false}));
+        }
+        result
     }
 }

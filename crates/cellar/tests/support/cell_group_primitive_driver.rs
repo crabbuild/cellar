@@ -364,9 +364,14 @@ impl Deployment {
                 .header("x-creation-id", hex::encode([creation; 16]))
                 .header("x-command-timeout-ms", timeout.as_millis().to_string())
                 .send()
-                .await?;
-            if response.status() == 200 {
-                return Ok(());
+                .await;
+            match response {
+                Ok(reply) if reply.status() == 200 => return Ok(()),
+                Ok(_) => (),
+                // No connection was established. Keep the same creation ID
+                // and bounded attempt count while the next peer comes up.
+                Err(error) if error.is_connect() && attempt < 29 => (),
+                Err(error) => return Err(error.into()),
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }

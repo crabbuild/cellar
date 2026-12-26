@@ -1772,7 +1772,7 @@ class QueueDisasterTests(unittest.TestCase):
         for v in voters:
             v.update(voter_sha256="a" * 64, plan={"id": v["container"]})
             expected.extend([mock.call.start_container(v),
-                             mock.call.wait(v, 80, ready=False, restart_exits=False),
+                             mock.call.probe(v, 80, ready=False),
                              mock.call.identity(v, v["voter_sha256"])])
         target.identity.side_effect = [v["plan"] for v in voters]
         self.driver.boot_managed_targets(voters)
@@ -1783,6 +1783,25 @@ class QueueDisasterTests(unittest.TestCase):
         with self.assertRaisesRegex(lab.RunnerError, "Changed managed target"):
             self.driver.boot_managed_targets(voters)
         target.start_container.assert_called_once_with(voters[0])
+
+    def test_managed_boot_retries_only_unconfirmed_catalog_on_the_retained_voter(self):
+        target = MagicMock()
+        self.driver.owner.replacement = SimpleNamespace(target=target)
+        voter = self.voters[3]
+        voter.update(voter_sha256="a" * 64, plan={"id": voter["container"]})
+        target.probe.side_effect = ["exited", "503"]
+        target.lab.docker.return_value = "75"
+        target.identity.return_value = voter["plan"]
+        self.driver.boot_managed_targets([voter])
+        target.restart_voter.assert_called_once_with(voter)
+        target.identity.assert_called_once_with(voter, voter["voter_sha256"])
+        target.reset_mock()
+        target.probe.side_effect = ["exited"]
+        target.lab.docker.return_value = "1"
+        with self.assertRaisesRegex(lab.RunnerError, "failed startup"):
+            self.driver.boot_managed_targets([voter])
+        target.restart_voter.assert_not_called()
+        target.identity.assert_not_called()
 
     def test_managed_challenge_must_cover_every_writer(self):
         self.driver.managed = True
