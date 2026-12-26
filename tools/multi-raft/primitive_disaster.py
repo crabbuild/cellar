@@ -163,6 +163,17 @@ class Recovery:
             time.sleep(.2)
         raise RuntimeError(f"Recovery {action} did not settle")
 
+    def activate(self, body):
+        # A leader can change between discovery and activation. Reuse the
+        # fenced selection, plan and seed digests across all attempts.
+        for _ in range(60):
+            leader = self.stable(3, "leader", body)["leader"]
+            if leader in (11, 12, 13):
+                if self.stable(leader - 8, "activate", body)["ok"] is True:
+                    return
+            time.sleep(.25)
+        raise RuntimeError("Fresh recovery activation did not settle")
+
     def boot_managed_targets(self, targets):
         # Each boot publishes a new fleet revision. Observe and verify that
         # boot before the next voter snapshots its startup authorization.
@@ -203,13 +214,7 @@ class Recovery:
             body.update(self.stable(3, "publish", body))
             for slot in range(3, 6):
                 require(self.stable(slot, "attach", body)["ok"] is True, "Failed attachment")
-            for _ in range(60):
-                leader = self.stable(3, "leader", body)["leader"]
-                if leader in (11, 12, 13):
-                    break
-                time.sleep(.25)
-            require(leader in (11, 12, 13), "Missing fresh quorum")
-            self.advance(leader - 8, "activate", body)
+            self.activate(body)
             body.update(self.advance(3, "settle", body))
             self.advance(3, "retire", body)
         # Boot from the retained seeds after promotion. Serial startup also

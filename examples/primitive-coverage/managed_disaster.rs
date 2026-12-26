@@ -6,8 +6,9 @@ use crate::configuration::{Config, Mode};
 use anyhow::{ensure, Context as _, Result};
 use cellar::fleet::management::*;
 use cellar::raft::hosting::{
-    CellGroupPermanentFenceAuthority, CellGroupRecoveryPool, FleetRecoveryAttachRequest,
-    RaftCellsOperator, RaftNamespaceRegistration, RouteEpoch,
+    CellGroupControllerError, CellGroupPermanentFenceAuthority, CellGroupRecoveryPool,
+    FleetRecoveryAttachRequest, RaftCellsOperator, RaftNamespaceRegistration, RouteEpoch,
+    RuntimeError,
 };
 use cellar::sdk::{consensus::*, ExecutionDomain};
 use serde_json::{json, Value};
@@ -15,6 +16,7 @@ use std::{sync::Arc, time::Duration};
 
 #[path = "../../crates/cellar/tests/support/cell_group_archive_verifier.rs"]
 mod verifier;
+
 const BUDGET: Duration = Duration::from_secs(12);
 const PRINCIPAL: &str = "primitive-recovery";
 
@@ -274,12 +276,21 @@ pub async fn execute(
             Ok(json!({"leader":status.leader}))
         }
         "activate" => {
-            let result = local
+            // An announced leader may still lack its first current-term
+            // commit. Only these typed election races, or a pending proposal,
+            // permit the driver to reconcile the same activation request.
+            let applied = match local
                 .group(history)?
                 .activate_managed_recovery(request, BUDGET)
                 .await
-                .context("activate managed recovery")?;
-            Ok(json!({"ok":result.is_some()}))
+            {
+                Ok(receipt) => receipt.is_some(),
+                Err(CellGroupControllerError::Runtime(
+                    RuntimeError::NotReady | RuntimeError::NotLeader,
+                )) => false,
+                Err(error) => return Err(error).context("activate managed recovery"),
+            };
+            Ok(json!({"ok":applied}))
         }
         "settle" => {
             let settled = ctrl

@@ -32,6 +32,7 @@ pub struct Deployment {
     pub targets: [String; 3],
     pub public: [u8; 32],
 }
+
 #[derive(Deserialize, Serialize)]
 pub struct Intent {
     schema: [u8; 32],

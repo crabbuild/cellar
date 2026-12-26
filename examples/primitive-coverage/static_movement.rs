@@ -370,14 +370,14 @@ pub async fn run(
     }
     if action == "park" {
         let group = op.group(history(151)?)?;
-        let proof = group.quorum_membership(TIMEOUT).await?;
+        // Membership proofs retain a group read permit. Release it before
+        // asking the owner to establish the no-outstanding-read park cut.
+        let (applied, revision) = {
+            let proof = group.quorum_membership(TIMEOUT).await?;
+            (proof.status().applied, proof.membership().revision())
+        };
         let parked = group
-            .park_unmanaged(
-                ProposalId::new([155; 16])?,
-                proof.status().applied,
-                proof.membership().revision(),
-                TIMEOUT,
-            )
+            .park_unmanaged(ProposalId::new([155; 16])?, applied, revision, TIMEOUT)
             .await?;
         return Ok(json!({"parked":parked.index.get()}));
     }

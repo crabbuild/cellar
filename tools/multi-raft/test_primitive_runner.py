@@ -1752,6 +1752,18 @@ class QueueDisasterTests(unittest.TestCase):
         self.driver.owner.lab.docker.assert_not_called()
         self.driver.launcher.certificate_payload.assert_not_called()
 
+    def test_managed_activation_follows_the_new_leader_with_the_same_selection(self):
+        body = {"selection": "fenced", "plan": "plan", "seeds": "seeds"}
+        replies = [{"leader": None}, {"leader": 11}, {"ok": False}, {"leader": 13}, {"ok": True}]
+        with patch.object(self.driver, "stable", side_effect=replies) as stable, patch.object(disaster.time, "sleep"):
+            self.driver.activate(body)
+        discover = mock.call(3, "leader", body)
+        self.assertEqual(stable.call_args_list, [discover, discover, mock.call(3, "activate", body),
+                                                 discover, mock.call(5, "activate", body)])
+        with patch.object(self.driver, "stable", side_effect=[{"leader": 11}, lab.RunnerError("fenced")]):
+            with self.assertRaisesRegex(lab.RunnerError, "fenced"):
+                self.driver.activate(body)
+
     def test_managed_boot_observes_each_identity_before_starting_the_next_voter(self):
         target = MagicMock()
         self.driver.owner.replacement = SimpleNamespace(target=target)
