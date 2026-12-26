@@ -6,6 +6,9 @@ use cellar::bucket::Bucket;
 use cellar_container::unkernel::{Image, Workspace, WorkspaceFenced};
 use std::{path::Path, sync::Mutex};
 
+#[path = "workspace_transfer.rs"]
+mod transfer;
+
 #[derive(Clone)]
 struct Fixture {
     provider: Unkernel,
@@ -64,6 +67,9 @@ impl Cell for Fixture {
             };
             let keep = |ws| *self.held.lock().unwrap() = Some(ws);
             match request.url.rsplit('/').next().unwrap() {
+                step if step.starts_with("handoff-") => {
+                    transfer::invoke(&context, self.as_ref(), step).await?;
+                }
                 phase @ ("smp" | "smp-recover") => {
                     let script =
                         "cat /sys/devices/system/cpu/online; grep -c ^processor /proc/cpuinfo";
