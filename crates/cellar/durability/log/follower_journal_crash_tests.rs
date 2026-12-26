@@ -15,11 +15,15 @@ use std::sync::{Arc, Mutex, MutexGuard};
 const ROOT: &str = "/data";
 const LEADER: &str = "leader/11111111111111111111111111111111/generation";
 const SECTOR: usize = 512;
-/// Small and large appends that fill the journal twice, after a first batch.
-const PAYLOADS: [usize; 14] = [
-    16, 250_000, 600, 250_000, 250_000, 200_000, // the next one rolls over
-    250_000, 16, 250_000, 250_000, 250_000, 16, // and so does this one
-    250_000, 16,
+/// Appends that fill both journal files, after a first batch. Upkeep has a few
+/// small ones to overlap each time.
+const PAYLOADS: [usize; 27] = [
+    16, 250_000, 600, 250_000, 16, 10_000, // more than half of the first file
+    16, 250_000, 16, 250_000, 16, // which is now full to the last block
+    16, 250_000, 16, 250_000, 16, 16, 16, // more than half of the second one
+    250_000, 16, 250_000, // too little is left there for the next one
+    250_000, 16, 16, // the first file has its second turn
+    300_000, 16, 16, // too large for a journal, which starts again after it
 ];
 
 type Files = BTreeMap<String, Vec<u8>>;
@@ -38,6 +42,9 @@ enum Step {
     Remove(String),
     SyncDirectory,
     Acknowledge(u64),
+    /// The disk refused a change. A sync that fails loses the writes to its
+    /// file for good, as on Linux, although reads and later syncs work.
+    Refuse(Option<usize>),
 }
 
 /// The follower's files, and what it asked of its disk. They stay in memory,
@@ -48,9 +55,28 @@ struct Log {
     files: Vec<Vec<u8>>,
     names: BTreeMap<PathBuf, usize>,
     directories: BTreeSet<PathBuf>,
+    /// How many more changes work before one fails.
+    good: Option<usize>,
 }
 
 impl Log {
+    /// Fail one change of the disk, and none after it.
+    fn change(&mut self) -> io::Result<()> {
+        self.attempt(None)
+    }
+
+    fn attempt(&mut self, synced: Option<usize>) -> io::Result<()> {
+        self.good = match self.good {
+            Some(0) => {
+                self.good = None;
+                self.steps.push(Step::Refuse(synced));
+                return Err(io::Error::other("injected failure"));
+            }
+            good => good.map(|good| good - 1),
+        };
+        Ok(())
+    }
+
     fn create(&mut self, path: &Path, bytes: Vec<u8>) -> usize {
         let file = self.files.len();
         self.files.push(bytes);
@@ -85,6 +111,15 @@ impl Recorder {
         })
     }
 
+    /// The files that a restarted process finds without a crash of the disk.
+    fn shown(&self) -> Files {
+        let log = self.log();
+        let files = log.names.iter();
+        files
+            .map(|(path, file)| (name(path), log.files[*file].clone()))
+            .collect()
+    }
+
     /// A node that opens this disk for the first time.
     fn store(&self) -> FollowerStore {
         let mut store = FollowerStore::new(Path::new(ROOT), None, "node");
@@ -103,6 +138,7 @@ impl FileSystem for Recorder {
         if log.names.contains_key(path) {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
+        log.change()?;
         Ok(self.handle(log.create(path, Vec::new())))
     }
 
@@ -163,6 +199,7 @@ impl FileSystem for Recorder {
 
     fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
         let mut log = self.log();
+        log.change()?;
         let file = log.create(path, bytes.to_vec());
         log.steps.push(Step::Write(file, 0, bytes.into()));
         Ok(())
@@ -170,6 +207,7 @@ impl FileSystem for Recorder {
 
     fn sync_all(&self, path: &Path) -> io::Result<()> {
         let mut log = self.log();
+        log.change()?;
         let step = if log.directories.contains(path) {
             Step::SyncDirectory
         } else {
@@ -181,6 +219,7 @@ impl FileSystem for Recorder {
 
     fn sync_staged(&self, paths: &[&Path]) -> io::Result<()> {
         let mut log = self.log();
+        log.change()?;
         let files = paths.iter().map(|path| log.file(path));
         let staged = Step::Stage(files.collect::<io::Result<_>>()?);
         log.steps.push(staged);
@@ -189,6 +228,7 @@ impl FileSystem for Recorder {
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         let mut log = self.log();
+        log.change()?;
         let file = log.file(from)?;
         log.names.remove(from);
         log.names.insert(to.to_owned(), file);
@@ -199,6 +239,7 @@ impl FileSystem for Recorder {
     fn remove_file(&self, path: &Path) -> io::Result<()> {
         let mut log = self.log();
         log.file(path)?;
+        log.change()?;
         log.names.remove(path);
         log.steps.push(Step::Remove(name(path)));
         Ok(())
@@ -232,10 +273,13 @@ impl HostFileIo for RecordedFile {
 
     fn write_all_at_window(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
         let mut log = self.recorder.log();
+        // A failed write can still have changed some of the file.
+        let result = log.change();
+        let bytes = &bytes[..bytes.len() >> u32::from(result.is_err())];
         let write = Step::Write(self.file, offset as usize, bytes.into());
         log.steps.push(write);
         put(&mut log.files[self.file], offset as usize, bytes);
-        Ok(())
+        result
     }
 
     fn read_exact_at(&mut self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
@@ -248,12 +292,14 @@ impl HostFileIo for RecordedFile {
 
     fn sync_overwrite(&mut self) -> io::Result<()> {
         let mut log = self.recorder.log();
+        log.attempt(Some(self.file))?;
         log.steps.push(Step::SyncOverwrite(self.file));
         Ok(())
     }
 
     fn sync_all(&mut self) -> io::Result<()> {
         let mut log = self.recorder.log();
+        log.attempt(Some(self.file))?;
         log.steps.push(Step::SyncAll(self.file));
         Ok(())
     }
@@ -274,8 +320,10 @@ struct Contents {
 
 fn put(bytes: &mut Vec<u8>, offset: usize, data: &[u8]) {
     // A sector that never landed inside a longer file reads as zeros.
-    bytes.resize(bytes.len().max(offset + data.len()), 0);
-    bytes[offset..offset + data.len()].copy_from_slice(data);
+    bytes.resize(bytes.len().max(offset), 0);
+    let (inside, beyond) = data.split_at(data.len().min(bytes.len() - offset));
+    bytes[offset..offset + inside.len()].copy_from_slice(inside);
+    bytes.extend_from_slice(beyond);
 }
 
 impl Contents {
@@ -348,11 +396,23 @@ impl Disk {
         }
     }
 
+    /// The disk after these steps, and the last append that they acknowledge.
+    fn after(steps: &[Step]) -> (Self, u64) {
+        let (mut disk, mut acknowledged) = (Self::default(), 0);
+        for step in steps {
+            disk.apply(step);
+            if let Step::Acknowledge(seq) = step {
+                acknowledged = *seq;
+            }
+        }
+        (disk, acknowledged)
+    }
+
     fn apply(&mut self, step: &Step) {
         match step {
             Step::Create(name, file) => {
-                assert_eq!(*file, self.files.len());
-                self.files.push(Contents::default());
+                let known = self.files.len().max(file + 1);
+                self.files.resize_with(known, Contents::default);
                 self.changes.push(vec![(name.clone(), Some(*file))]);
             }
             Step::Write(file, offset, data) => {
@@ -391,7 +451,8 @@ impl Disk {
                     self.changes.clear();
                 }
             }
-            Step::Acknowledge(_) => {}
+            Step::Refuse(Some(file)) => self.files[*file].pending.clear(),
+            Step::Refuse(None) | Step::Acknowledge(_) => {}
         }
     }
 
@@ -473,21 +534,76 @@ fn request(seq: u64) -> AppendReq {
     }
 }
 
-async fn record_appends() -> anyhow::Result<Vec<Step>> {
+/// What a follower asks of its disk. Upkeep has its own steps, because it can
+/// overlap the appends in its window: those after the one that made it due, and
+/// before the next one that takes the upkeep lock or uses the blank file.
+#[derive(Clone, Default)]
+struct Recording {
+    appends: Vec<Step>,
+    upkeep: Vec<(std::ops::Range<usize>, Step)>,
+}
+
+impl Recording {
+    /// One of the orders in which the disk can see all steps.
+    fn merged(&self, seed: usize) -> Vec<Step> {
+        let mut steps = Vec::new();
+        let mut upkeep = self.upkeep.iter().peekable();
+        for (at, step) in self.appends.iter().enumerate() {
+            while let Some((_, job)) = upkeep.next_if(|(window, _)| {
+                let picked = mix(seed + steps.len()).is_multiple_of(3);
+                window.start <= at && (window.end <= at || picked)
+            }) {
+                steps.push(job.clone());
+            }
+            steps.push(step.clone());
+        }
+        steps.extend(upkeep.map(|(_, job)| job.clone()));
+        steps
+    }
+}
+
+async fn record_appends() -> anyhow::Result<Recording> {
     let recorder = Recorder::default();
     let store = recorder.store();
     let begin = FollowerState {
         fragment_epoch: 7,
         ..Default::default()
     };
+    let taken = || std::mem::take(&mut recorder.log().steps);
+    let file = || {
+        let journals = store.journals.lock().unwrap();
+        journals
+            .get(LEADER)
+            .map(|journal| journal.cursor.start.file)
+    };
     store.persist(LEADER, begin)?;
+    let mut recording = Recording::default();
     for seq in 1..=PAYLOADS.len() as u64 {
+        let fits = store.journal_fits(LEADER, &request(seq).entries);
+        let before = file();
+        recording.appends.extend(taken());
+        let begun = recording.appends.len();
         let reply = store.append(request(seq)).await;
         ensure!(append_confirms(7, seq, &reply), "append {seq}");
-        recorder.log().steps.push(Step::Acknowledge(seq));
+        if !fits || file() != before {
+            for (window, _) in &mut recording.upkeep {
+                window.end = window.end.min(begun);
+            }
+        }
+        recording.appends.extend(taken());
+        // Upkeep can start before the reply arrives.
+        let due = recording.appends.len();
+        recording.appends.push(Step::Acknowledge(seq));
+        if seq % 5 == 3 {
+            store.publish_end(LEADER)?;
+        }
+        store.keep_up(LEADER);
+        let upkeep = taken().into_iter();
+        recording
+            .upkeep
+            .extend(upkeep.map(|step| (due..usize::MAX, step)));
     }
-    let steps = std::mem::take(&mut recorder.log().steps);
-    Ok(steps)
+    Ok(recording)
 }
 
 /// A cold follower with these files.
@@ -556,14 +672,20 @@ async fn survive(
         if point % every != first {
             continue;
         }
-        let settled = matches!(step, Step::Acknowledge(_));
+        // Between two appends, only upkeep can still have a change of names.
+        let settled = matches!(step, Step::Acknowledge(_)) && disk.changes.is_empty();
         for ordered in [true, false] {
             for files in disk.crashes(ordered, most) {
                 let mut digest = Sha256::new();
                 for (name, bytes) in &files {
                     digest.update(name.as_bytes());
                     digest.update((bytes.len() as u64).to_le_bytes());
-                    digest.update(bytes);
+                    // Most blocks are blank. Their places are enough.
+                    let blocks = bytes.chunks(BLOCK).enumerate();
+                    for (place, block) in blocks.filter(|(_, block)| !unused(block)) {
+                        digest.update((place as u64).to_le_bytes());
+                        digest.update(block);
+                    }
                 }
                 let digest: [u8; 32] = digest.finalize().into();
                 if !seen.insert((acknowledged, settled || ordered, digest)) {
@@ -603,26 +725,41 @@ async fn in_domain<T>(
 }
 
 fn is_fill(step: &Step) -> bool {
-    matches!(step, Step::Write(_, _, data) if data.len() >= LIMIT)
+    matches!(step, Step::Write(_, 0, data) if data.len() == SIZE)
 }
 
 #[tokio::test]
-async fn appends_share_two_data_syncs_and_rollover_reuses_both_files() -> anyhow::Result<()> {
-    let steps = in_domain(record_appends()).await?;
-    let count = |wanted: fn(&Step) -> bool| steps.iter().filter(|step| wanted(step)).count();
-    // One journal is created, and two rollovers refill its files in place.
-    assert_eq!(count(is_fill), 6);
-    let created = |step: &&Step| matches!(step, Step::Create(name, _) if NAMES.contains(&&**name));
-    assert_eq!(steps.iter().filter(created).count(), 2);
-    // The first append is a batch. Each later one takes both mirrors.
-    let overwrites = count(|step| matches!(step, Step::SyncOverwrite(_)));
-    assert_eq!(overwrites, 2 * (PAYLOADS.len() - 1));
+async fn an_append_takes_one_sync_even_when_it_turns_to_the_other_file() -> anyhow::Result<()> {
+    let Recording { appends, upkeep } = in_domain(record_appends()).await?;
+    let mut inline = Vec::new();
+    for steps in appends.split_inclusive(|step| matches!(step, Step::Acknowledge(_))) {
+        // Both copies of the record and the end before it, then one sync.
+        let [Step::Write(a, ..), Step::Write(b, ..), Step::Write(c, ..), Step::SyncOverwrite(d), Step::Acknowledge(_)] =
+            steps
+        else {
+            let Some(Step::Acknowledge(seq)) = steps.last() else {
+                continue;
+            };
+            inline.push(*seq);
+            continue;
+        };
+        assert!([a, b, c].iter().all(|file| *file == d));
+    }
+    // Two appends go to a batch, and the next one starts a journal.
+    assert_eq!(inline, [1, 2, 25, 26]);
+    let created = |step: &Step| matches!(step, Step::Create(name, _) if NAMES.contains(&&**name));
+    assert_eq!(appends.iter().filter(|step| is_fill(step)).count(), 2);
+    assert_eq!(appends.iter().filter(|step| created(step)).count(), 2);
+    // Upkeep makes the second file, and then reuses the first one in place.
+    assert_eq!(upkeep.iter().filter(|(_, step)| is_fill(step)).count(), 2);
+    assert_eq!(upkeep.iter().filter(|(_, step)| created(step)).count(), 1);
     Ok(())
 }
 
+/// Each shard crashes at its own points, and upkeep overlaps in another order.
 async fn no_crash_loses_an_acknowledged_append(shard: usize) -> anyhow::Result<()> {
     in_domain(async {
-        let steps = record_appends().await?;
+        let steps = record_appends().await?.merged(shard * 1000);
         let certified = survive(Disk::default(), 0, &steps, (shard, 4), 10).await?;
         assert!(certified > 100, "{certified}");
         Ok(())
@@ -655,7 +792,7 @@ async fn no_crash_loses_an_acknowledged_append_3() -> anyhow::Result<()> {
 #[tokio::test]
 async fn a_second_crash_loses_nothing_either() -> anyhow::Result<()> {
     in_domain(async {
-        let steps = record_appends().await?;
+        let steps = record_appends().await?.merged(5000);
         let mut disk = Disk::default();
         let mut acknowledged = 0;
         let mut certified = 0;
@@ -681,7 +818,105 @@ async fn a_second_crash_loses_nothing_either() -> anyhow::Result<()> {
     .await
 }
 
+/// Append up to `last`, while the disk refuses the change after `good` others,
+/// counted from the append `from`. The leader repeats a refused append.
+async fn append_beside_a_failure(
+    (from, good): (u64, usize),
+    last: u64,
+    upkeep: bool,
+) -> anyhow::Result<(Recorder, FollowerStore, u32)> {
+    let recorder = Recorder::default();
+    let store = recorder.store();
+    let begin = FollowerState {
+        fragment_epoch: 7,
+        ..Default::default()
+    };
+    store.persist(LEADER, begin)?;
+    let mut refused = 0;
+    for seq in 1..=last {
+        if seq == from {
+            recorder.log().good = Some(good);
+        }
+        let mut reply = store.append(request(seq)).await;
+        if !append_confirms(7, seq, &reply) {
+            ensure!(recorder.log().good.is_none(), "refused {seq} for no reason");
+            refused += 1;
+            reply = store.append(request(seq)).await;
+        }
+        ensure!(
+            append_confirms(7, seq, &reply),
+            "stuck at {seq} after {good} good changes"
+        );
+        recorder.log().steps.push(Step::Acknowledge(seq));
+        if !upkeep {
+            continue;
+        }
+        if seq % 5 == 3 && store.publish_end(LEADER).is_err() {
+            store.require_checkpoint(LEADER);
+        }
+        store.keep_up(LEADER);
+    }
+    Ok((recorder, store, refused))
+}
+
+/// Fail one change of the disk per run. A single failure can neither lose nor
+/// block anything.
+#[tokio::test]
+async fn one_failed_disk_request_loses_and_blocks_nothing() -> anyhow::Result<()> {
+    in_domain(async {
+        let end = PAYLOADS.len() as u64;
+        let mut refusals = 0;
+        for good in (0..).step_by(5) {
+            let (recorder, _, refused) = append_beside_a_failure((1, good), end, true).await?;
+            refusals += refused;
+            let found = recover(&recorder.shown()).await?;
+            let found = found.context("refused after a failed request")?;
+            ensure!(found.range.end == end, "lost after {good} good changes");
+            let entries = found.entries.iter().map(|entry| entry.seq);
+            ensure!(entries.eq(found.range.base + 1..=end));
+            if recorder.log().good.is_some() {
+                // This run had fewer changes than that.
+                break;
+            }
+        }
+        assert!(refusals > 10, "{refusals}");
+        Ok(())
+    })
+    .await
+}
+
+/// A failed request can leave a file or a name that looks right but is not
+/// durable. Crash after the next attempt, which must not rely on it. No upkeep
+/// runs, so these appends start a journal, make its second file, reuse the
+/// first one, and leave the journal for a batch.
+#[tokio::test]
+async fn a_crash_after_a_failed_disk_request_loses_nothing() -> anyhow::Result<()> {
+    in_domain(async {
+        let mut certified = 0;
+        for from in [2, 12, 22, 25] {
+            for good in 0.. {
+                let run = append_beside_a_failure((from, good), from + 1, false);
+                let steps = std::mem::take(&mut run.await?.0.log().steps);
+                let failed = steps
+                    .iter()
+                    .position(|step| matches!(step, Step::Refuse(_)));
+                let Some(failed) = failed else {
+                    break;
+                };
+                let (disk, acknowledged) = Disk::after(&steps[..failed]);
+                certified += survive(disk, acknowledged, &steps[failed..], (good % 5, 5), 4)
+                    .await
+                    .with_context(|| format!("append {from}, after {good} good changes"))?;
+            }
+        }
+        assert!(certified > 100, "{certified}");
+        Ok(())
+    })
+    .await
+}
+
 /// The reply to a seal promises that the log keeps its rows and takes no more.
+/// The leader's successor repeats a seal that failed.
 #[tokio::test]
 async fn no_crash_undoes_a_seal() -> anyhow::Result<()> {
     in_domain(async {
@@ -690,43 +925,47 @@ async fn no_crash_undoes_a_seal() -> anyhow::Result<()> {
             epoch: 7,
         };
         let mut certified = 0;
-        // Before the first rollover, and after the second one.
-        for last in [4, 14] {
-            let recorder = Recorder::default();
-            let store = recorder.store();
-            let begin = FollowerState {
-                fragment_epoch: 7,
-                ..Default::default()
-            };
-            store.persist(LEADER, begin)?;
-            for seq in 1..=last {
-                let reply = store.append(request(seq)).await;
-                ensure!(append_confirms(7, seq, &reply), "append {seq}");
-            }
-            let begun = recorder.log().steps.len();
-            let reply = store.seal(&seal).await?;
-            ensure!((reply.fragment_epoch, reply.end) == (7, last));
-            let steps = std::mem::take(&mut recorder.log().steps);
-            let mut disk = Disk::default();
-            for (point, step) in (1..).zip(&steps) {
-                disk.apply(step);
-                if point <= begun {
-                    continue;
+        // The rows are in the first file, then in both, then in both again.
+        for last in [4, 14, 24] {
+            for good in 0.. {
+                let none = (u64::MAX, 0);
+                let (recorder, store, _) = append_beside_a_failure(none, last, false).await?;
+                let begun = recorder.log().steps.len();
+                recorder.log().good = Some(good);
+                let mut reply = store.seal(&seal).await;
+                if reply.is_err() {
+                    reply = store.seal(&seal).await;
                 }
-                for files in disk.crashes(true, 40) {
-                    let (_, store, tail) = restarted(&files)?;
-                    let found = store.tail(&tail).await?;
-                    let entries = found.entries.iter().map(|entry| entry.seq);
-                    let kept = found.range.complete && entries.eq(found.range.base + 1..=last);
-                    ensure!(kept, "lost at {point}: {step:?}");
-                    let next = store.append(request(last + 1)).await;
-                    let taken = append_confirms(7, last + 1, &next);
-                    ensure!(point < steps.len() || !taken, "reopened after {last}");
-                    certified += 1;
+                let context = || format!("{last} appends, {good} good changes");
+                let reply = reply.with_context(context)?;
+                ensure!((reply.fragment_epoch, reply.end) == (7, last));
+                let steps = std::mem::take(&mut recorder.log().steps);
+                let (mut disk, _) = Disk::after(&steps[..begun]);
+                for (point, step) in (begun + 1..).zip(&steps[begun..]) {
+                    disk.apply(step);
+                    let replied = point == steps.len();
+                    if !replied && point % 5 != good % 5 {
+                        continue;
+                    }
+                    for files in disk.crashes(true, 6) {
+                        let (_, store, tail) = restarted(&files)?;
+                        let found = store.tail(&tail).await?;
+                        let entries = found.entries.iter().map(|entry| entry.seq);
+                        let kept = found.range.complete && entries.eq(found.range.base + 1..=last);
+                        ensure!(kept, "lost at {point}: {}", context());
+                        let next = store.append(request(last + 1)).await;
+                        let taken = append_confirms(7, last + 1, &next);
+                        ensure!(!(replied && taken), "reopened: {}", context());
+                        certified += 1;
+                    }
+                }
+                if recorder.log().good.is_some() {
+                    // This seal had fewer changes than that.
+                    break;
                 }
             }
         }
-        assert!(certified > 20, "{certified}");
+        assert!(certified > 100, "{certified}");
         Ok(())
     })
     .await
@@ -735,45 +974,96 @@ async fn no_crash_undoes_a_seal() -> anyhow::Result<()> {
 /// Each barrier is needed, and the model tells when one is missing.
 #[tokio::test]
 async fn crashes_reveal_every_missing_or_misplaced_barrier() -> anyhow::Result<()> {
+    fn skip(step: &mut Step) {
+        *step = Step::Stage(Vec::new());
+    }
+
+    fn skip_file_syncs(steps: &mut [Step]) {
+        let syncs = steps.iter_mut();
+        syncs
+            .filter(|step| matches!(step, Step::SyncAll(_)))
+            .for_each(skip);
+    }
     in_domain(async {
-        let steps = record_appends().await?;
-        let without = |unwanted: &dyn Fn(usize, &Step) -> bool| {
-            let kept = steps.iter().enumerate();
-            let kept = kept.filter(|(index, step)| !unwanted(*index, step));
-            kept.map(|(_, step)| step.clone()).collect::<Vec<_>>()
+        let mut recording = record_appends().await?;
+        // As late as it can, so that nothing hides what an append relies on.
+        for (window, _) in &mut recording.upkeep {
+            window.start = window.end;
+        }
+        let place = |wanted: &dyn Fn(&Step) -> bool, after: usize| {
+            let later = recording.upkeep.iter().enumerate().skip(after);
+            let mut found = later.filter(|(_, (_, step))| wanted(step));
+            found.next().map(|(index, _)| index).context("no such step")
         };
-        let overwrite = |step: &Step| matches!(step, Step::SyncOverwrite(_));
-        // A's barrier comes right before the end that B publishes.
-        let first = |index: usize, step: &Step| {
-            overwrite(step) && matches!(steps[index + 1], Step::Write(..))
-        };
-        let second = |index: usize, step: &Step| {
-            overwrite(step) && matches!(steps[index + 1], Step::Acknowledge(_))
-        };
-        // Both refills are synced right before the journal becomes active.
-        let refill = |_: usize, step: &Step| matches!(step, Step::SyncAll(_));
-        // Reuse the old files before their checkpoint is durable.
-        let mut early = steps.clone();
-        let end = early.iter().rposition(is_fill).unwrap() + 1;
-        let start = early[..end]
-            .iter()
-            .rposition(|step| !is_fill(step))
-            .unwrap()
-            + 1;
-        let checkpoint = early[..start]
-            .iter()
-            .rposition(|step| *step == Step::SyncDirectory)
-            .unwrap();
-        early[checkpoint..end].rotate_right(end - start);
-        for (broken, steps) in [
-            ("no first barrier", without(&first)),
-            ("no second barrier", without(&second)),
-            ("refill not synced", without(&refill)),
-            ("refilled before the checkpoint", early),
-        ] {
-            let error = survive(Disk::default(), 0, &steps, (0, 1), 6).await.err();
-            let error = error.with_context(|| format!("missed: {broken}"))?;
-            eprintln!("{broken}: {error:#}");
+        let is_directory = |step: &Step| *step == Step::SyncDirectory;
+        let second = place(&is_fill, 0)?;
+        let named = place(&is_directory, second)?;
+        let refill = place(&is_fill, second + 1)?;
+        let retired = place(&is_directory, named + 1)?;
+        ensure!(named < retired && retired < refill, "unexpected upkeep");
+        let is_mark = |step: &Step| matches!(step, Step::Write(_, READY, _));
+        let mark = place(&is_mark, second)?;
+        ensure!(named < mark && mark < retired, "unexpected upkeep");
+
+        type Break<'a> = &'a dyn Fn(&mut Recording);
+        let breaks: [(&str, Break); 8] = [
+            ("no sync before the reply", &|broken| {
+                let syncs = broken.appends.iter_mut();
+                syncs
+                    .filter(|step| matches!(step, Step::SyncOverwrite(_)))
+                    .for_each(skip);
+            }),
+            ("the first file not synced", &|broken| {
+                skip_file_syncs(&mut broken.appends);
+            }),
+            ("a blank file not synced", &|broken| {
+                skip(&mut broken.upkeep[second + 1].1);
+                skip(&mut broken.upkeep[refill + 1].1);
+            }),
+            ("the name of the second file not synced", &|broken| {
+                skip(&mut broken.upkeep[named].1);
+            }),
+            ("the mark of the second file not synced", &|broken| {
+                // An end that upkeep publishes later would sync the mark too.
+                let later = broken.upkeep[mark..retired].iter_mut();
+                later
+                    .map(|(_, step)| step)
+                    .filter(|step| matches!(step, Step::SyncOverwrite(_)))
+                    .for_each(skip);
+            }),
+            ("no mark of the second file", &|broken| {
+                skip(&mut broken.upkeep[mark].1);
+            }),
+            ("blanked before the batch is durable", &|broken| {
+                broken.upkeep[retired..=refill].rotate_right(1);
+            }),
+            // The next record has to carry the end of this one.
+            ("a record's own end in its sync", &|broken| {
+                let ends = broken.appends.iter().enumerate();
+                let ends = ends.filter(
+                    |(_, step)| matches!(step, Step::Write(_, _, end) if end.len() == PUBLICATION),
+                );
+                let ends = ends.map(|(index, _)| index).collect::<Vec<_>>();
+                for pair in ends.windows(2) {
+                    broken.appends[pair[0]] = broken.appends[pair[1]].clone();
+                }
+            }),
+        ];
+        let intact = recording.merged(0);
+        for (what, change) in breaks {
+            let mut broken = recording.clone();
+            change(&mut broken);
+            let steps = broken.merged(0);
+            // Other tests crash in the part that this one does not change.
+            let pairs = steps.iter().zip(&intact);
+            let same = pairs
+                .take_while(|(broken, intact)| broken == intact)
+                .count();
+            let (disk, acknowledged) = Disk::after(&steps[..same]);
+            let error = survive(disk, acknowledged, &steps[same..], (0, 1), 6);
+            let error = error.await.err();
+            let error = error.with_context(|| format!("missed: {what}"))?;
+            eprintln!("{what}: {error:#}");
         }
         Ok(())
     })

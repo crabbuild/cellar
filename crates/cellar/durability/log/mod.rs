@@ -64,6 +64,7 @@ mod follower_file;
 mod follower_index;
 mod follower_journal;
 mod follower_state;
+mod follower_upkeep;
 mod lane_batch;
 pub(crate) mod latency;
 mod profile;
@@ -1600,12 +1601,19 @@ pub struct FollowerStore {
     /// batch or a gap between valid batches. Keep that evidence beside the
     /// recovered state, so an empty recovered range cannot certify completeness.
     logs: Mutex<HashMap<String, LoadedFollowerState>>,
-    journals: Mutex<HashMap<String, follower_journal::Cursor>>,
+    journals: Mutex<BTreeMap<String, follower_journal::Journal>>,
     /// Per-leader mutual exclusion over the whole read-modify-write of a
     /// fragment. Without it, an append that loaded state before a seal
     /// persists writes the stale `sealed_to` back afterwards — the seal
     /// mark is atomic in the model and must be atomic here.
     guards: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Per-leader exclusion of background journal upkeep. It comes after the
+    /// guard, see `settle`. An append that finds room in the open journal
+    /// holds only the guard, so it never waits for upkeep.
+    upkeep_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    upkeep_due: tokio::sync::Notify,
+    /// From then on, every append publishes its own end.
+    upkeep_stopped: std::sync::atomic::AtomicBool,
     tail_transfers: Arc<tokio::sync::Semaphore>,
     /// Leaders whose directory chain this process has already fsynced to
     /// the data root. Ancestor directory entries only change when the
@@ -1650,8 +1658,11 @@ impl FollowerStore {
             node: node.to_string(),
             logs: Mutex::new(HashMap::new()),
             latency: Arc::default(),
-            journals: Mutex::new(HashMap::new()),
+            journals: Mutex::new(BTreeMap::new()),
             guards: Mutex::new(HashMap::new()),
+            upkeep_locks: Mutex::new(HashMap::new()),
+            upkeep_due: tokio::sync::Notify::new(),
+            upkeep_stopped: std::sync::atomic::AtomicBool::new(false),
             tail_transfers: Arc::new(tokio::sync::Semaphore::new(2)),
             synced_namespaces: Mutex::new(std::collections::BTreeSet::new()),
             #[cfg(cellar_internal_tests)]
@@ -2004,8 +2015,8 @@ impl FollowerStore {
         )
         .with_context(|| format!("invalid follower state for {leader}"))?;
         let seed = match seed {
-            Some((checkpoint, true)) => {
-                let recovered = self.recover_journal(leader, checkpoint, filesystem)?;
+            Some((checkpoint, Some(start))) => {
+                let recovered = self.recover_journal(leader, checkpoint, start, filesystem)?;
                 Some(recovered)
             }
             inactive => {
@@ -2132,7 +2143,7 @@ impl FollowerStore {
     #[doc(hidden)]
     pub fn persist(&self, leader: &str, state: FollowerState) -> anyhow::Result<()> {
         self.checkpoint_journal(leader)?;
-        self.persist_timed(leader, state, None, false)?;
+        self.persist_timed(leader, state, None, None)?;
         self.cache_state(leader, state);
         Ok(())
     }
@@ -2148,7 +2159,7 @@ impl FollowerStore {
         leader: &str,
         state: FollowerState,
         batch: Option<&Path>,
-        journal: bool,
+        journal: Option<follower_state::JournalStart>,
     ) -> anyhow::Result<FollowerPersistTiming> {
         validate_log_leader(leader)?;
         let dir = self.dir(leader);
@@ -2353,6 +2364,12 @@ impl FollowerStore {
                 return refusals(frames.len(), FollowerState::default());
             }
         }
+        // Recovery, adoption and an immutable batch replace files that upkeep
+        // can be working on. An append to an open journal does not.
+        let mut settled = None;
+        if !self.journal_open(&leader, epoch) {
+            settled = Some(self.settle(&leader).await);
+        }
         let mut state = match self.load(&leader) {
             Ok(state) => state,
             Err(error) => {
@@ -2500,10 +2517,20 @@ impl FollowerStore {
             new_state.base = truncated.base;
         }
 
+        let settled = match settled {
+            None if !self.journal_fits(&leader, &accepted) => {
+                let waiting = mono_us();
+                let settled = self.settle(&leader).await;
+                let waited_us = mono_us().saturating_sub(waiting);
+                self.latency.upkeep_wait.record(waited_us);
+                Some(settled)
+            }
+            settled => settled,
+        };
         // Materialize any outstanding journal before returning to immutable
         // batches. Both paths run under the same fragment guard and permits.
         let journal = crate::asyncrt::blocking_region(|| {
-            self.journal_commit(&leader, state, new_state, &accepted)
+            self.journal_commit(&leader, state, new_state, &accepted, settled.is_some())
         });
         match journal {
             Err(error) => {
@@ -2511,6 +2538,10 @@ impl FollowerStore {
                 return refusals(frame_count, state);
             }
             Ok(Some(elapsed)) => {
+                if let Err(error) = self.publish_late_end(&leader, settled).await {
+                    warn!(leader, %error, "follower journal end stays unpublished");
+                    return refusals(frame_count, state);
+                }
                 info!(
                     event = "log_append_serve",
                     leader,
@@ -2528,6 +2559,7 @@ impl FollowerStore {
             }
             Ok(None) => {}
         }
+        debug_assert!(settled.is_some(), "upkeep beside an immutable batch");
         let mut commit_ok = true;
         let mut batch_path = None;
         if !accepted.is_empty() {
@@ -2577,8 +2609,7 @@ impl FollowerStore {
             // task until the full barrier finishes. Other leaders and lease
             // renewals can progress while this worker waits for the disk.
             crate::asyncrt::blocking_region(|| {
-                let persisted =
-                    self.persist_timed(&leader, new_state, batch_path.as_deref(), false);
+                let persisted = self.persist_timed(&leader, new_state, batch_path.as_deref(), None);
                 if persisted.is_ok() && (!accepted.is_empty() || new_state.base > state.base) {
                     // Reclaim only after the independent base/end is durable.
                     // Best-effort deletion may retain already-covered files.
@@ -2641,6 +2672,7 @@ impl FollowerStore {
     pub async fn seal(&self, req: &SealReq) -> anyhow::Result<SealResp> {
         let guard = self.guard(&req.leader);
         let _held = guard.lock().await;
+        let _settled = self.settle(&req.leader).await;
         let state = self.load(&req.leader)?;
         let mut log = log_tier::FollowerLog {
             fragment_epoch: state.fragment_epoch,
@@ -2707,6 +2739,7 @@ impl FollowerStore {
             let record = folded.record;
             let guard = self.guard(&leader);
             let _held = guard.lock().await;
+            let _settled = self.settle(&leader).await;
             let Ok(state) = self.load(&leader) else {
                 continue;
             };
@@ -2768,6 +2801,7 @@ impl FollowerStore {
     pub async fn tail(&self, req: &TailReq) -> anyhow::Result<TailResp> {
         let guard = self.guard(&req.leader);
         let _held = guard.lock().await;
+        let _settled = self.settle(&req.leader).await;
         self.read_tail(req)
     }
 
@@ -4738,7 +4772,7 @@ impl DurabilityOwner {
 
     /// Creates an owner for a follower store without a runtime durability stack.
     ///
-    /// The owner starts and retains the follower fragment collector.
+    /// The owner starts and retains the follower's background tasks.
     ///
     /// # Panics
     ///
@@ -4746,7 +4780,7 @@ impl DurabilityOwner {
     pub fn new_follower(follower: Arc<FollowerStore>) -> Self {
         let follower_stop = crate::ltx_repl::StopToken::new();
         let follower_tasks = crate::ltx_repl::TaskGroup::new(follower_stop.clone());
-        spawn_fragment_gc(follower.clone(), follower_stop.clone(), &follower_tasks);
+        spawn_follower_tasks(&follower, &follower_stop, &follower_tasks);
         Self {
             stack: None,
             follower_tasks: FollowerTaskOwner {
@@ -4759,7 +4793,7 @@ impl DurabilityOwner {
 
     /// Starts the background tasks for a runtime durability stack.
     ///
-    /// The optional follower store adds the follower fragment collector.
+    /// The optional follower store adds the follower's own background tasks.
     ///
     /// # Panics
     ///
@@ -4791,12 +4825,12 @@ impl DurabilityOwner {
                 "follower background tasks were already started"
             );
             let _ = stack.manager.latency.follower.set(follower.latency.clone());
-            self.follower_tasks.store = Some(follower.clone());
-            spawn_fragment_gc(
-                follower,
-                self.follower_tasks.follower_stop.clone(),
+            spawn_follower_tasks(
+                &follower,
+                &self.follower_tasks.follower_stop,
                 &self.follower_tasks.follower_tasks,
             );
+            self.follower_tasks.store = Some(follower);
         }
     }
 
@@ -7919,6 +7953,15 @@ fn spawn_maintenance(
             }
         }
     });
+}
+
+fn spawn_follower_tasks(
+    store: &Arc<FollowerStore>,
+    stop: &crate::ltx_repl::StopToken,
+    tasks: &crate::ltx_repl::TaskGroup,
+) {
+    spawn_fragment_gc(store.clone(), stop.clone(), tasks);
+    follower_upkeep::spawn(store.clone(), stop.clone(), tasks);
 }
 
 /// The follower-side fragment GC: a fragment whose epoch the record has
