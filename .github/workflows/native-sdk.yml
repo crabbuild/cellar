@@ -137,6 +137,13 @@ jobs:
           python3 tools/qualification/unkernel/workspace_transfer.py export "$test_bin" \
             --output "$RUNNER_TEMP/fixture/workspace"
           tar -C "$RUNNER_TEMP/fixture" -cf "$RUNNER_TEMP/cell.tar" cell state fixture.json workspace
+      - name: Exercise sandbox pipes, files and restart with the native kernel
+        shell: bash
+        run: |
+          set -euo pipefail
+          target/debug/examples/workspace-test --ignored --exact workspaces::sandbox::sandbox_sdk_end_to_end |
+            tee "$RUNNER_TEMP/sandbox-test.log"
+          grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/sandbox-test.log"
       # Keep the native executable separate. Only the cell and encrypted
       # guest state cross architectures, never a native module cache.
       - uses: actions/upload-artifact@v6

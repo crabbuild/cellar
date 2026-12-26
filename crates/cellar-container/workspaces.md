@@ -43,6 +43,47 @@ async fn branch(compute: &Unkernel, context: &Context) -> anyhow::Result<()> {
 }
 ```
 
+For an event-scoped [sandbox](unkernel/workspace/sandbox.rs), use
+`sandbox(context, name)` to create or reclaim a workspace in one transaction.
+Reopening supersedes old handles. Use `into_workspace()` for warm reuse across
+events. File reads, metadata and listings leave the generation unchanged.
+A successful file write publishes a new generation.
+
+```rust,no_run
+use cellar::sdk::Context;
+use cellar_container::unkernel::{Job, OutputChunk, Unkernel};
+use std::time::Duration;
+
+async fn report(compute: &Unkernel, ctx: &Context) -> anyhow::Result<Vec<u8>> {
+    let mut sandbox = compute.sandbox(ctx, "report").await?;
+    sandbox.write_file("/tmp/name", b"Cellar").await?;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let job = Job::new(["sh", "-ec", "cat name; cat > note"])
+        .cwd("/tmp")
+        .stdin(b"saved")
+        .timeout(Duration::from_secs(5))
+        .stream_to(tx);
+    let drain = async {
+        while let Some(chunk) = rx.recv().await {
+            if let OutputChunk::Stdout(bytes) = chunk {
+                println!("{}", String::from_utf8_lossy(&bytes));
+            }
+        }
+    };
+    let (result, ()) = futures_util::future::join(sandbox.run(job), drain).await;
+    anyhow::ensure!(result?.exit_code == 0);
+    sandbox.read_file("/tmp/note", 4096).await
+}
+```
+
+The native [command options](unkernel/command.rs) also work with disposable
+and prepared jobs. Use `env` and `user` to set the guest environment and user.
+Stdin and input files share 1 MiB. Streamed frames keep the combined output
+budget and replace buffered output. Drain concurrently. Each pipe keeps its
+own ordering. Already delivered bytes can outlive a failed command. Wait for
+the final result before assuming a commit. Use buffered output with `run_once`.
+Command deadlines include pipe backpressure and exclude setup and persistence.
+
 ## Commit and ownership
 
 A zero exit publishes a compressed, encrypted VM checkpoint and advances the

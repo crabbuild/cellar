@@ -113,14 +113,11 @@ impl Workspace {
         }))
     }
 
-    pub(super) async fn execute(
+    pub(super) async fn session(
         &self,
         context: &Context,
-        db: &Storage,
-        guest: Arc<JobGuest>,
-        job: Job,
-    ) -> Result<(ExecOutput, Option<(String, Vec<u8>)>)> {
-        let authority = context.container_provider_authority()?;
+        guest: &Arc<JobGuest>,
+    ) -> Result<crate::Session> {
         let provider = Unkernel {
             host: self.provider.host.clone(),
             job: Some(guest.clone()),
@@ -131,6 +128,18 @@ impl Workspace {
                 .execute(context, Operation::Start, json!({"options":{}}), &LIMITS)
                 .await?;
         }
+        Ok(session)
+    }
+
+    pub(super) async fn execute(
+        &self,
+        context: &Context,
+        db: &Storage,
+        guest: Arc<JobGuest>,
+        job: Job,
+    ) -> Result<(ExecOutput, Option<(String, Vec<u8>)>)> {
+        let authority = context.container_provider_authority()?;
+        let session = self.session(context, &guest).await?;
         let command = job.prepare()?;
         for (path, data) in job.files {
             session
@@ -143,9 +152,7 @@ impl Workspace {
                 .await?;
         }
         self.head.check(db)?;
-        let value = session
-            .execute(context, Operation::ExecOutput, command, &LIMITS)
-            .await?;
+        let value = job.io.execute(&session, context, command).await?;
         let output = ExecOutput {
             exit_code: value["exit_code"].as_i64().context("missing exit code")?,
             stdout: STANDARD.decode(field(&value, "stdout")?)?,

@@ -2,7 +2,7 @@
 
 //! The cell's SQLite head is authoritative. A fork references the same sealed
 //! artifact until either head changes. No VM or async work inside transactions.
-use super::WorkspaceFenced;
+use super::{Claim, WorkspaceFenced};
 use anyhow::{ensure, Context as _, Result};
 use cellar::{
     asyncrt,
@@ -28,7 +28,7 @@ pub(super) struct Head {
 }
 
 impl Head {
-    pub fn claim(db: &Storage, name: &str, epoch: u64, create: bool) -> Result<Self> {
+    pub fn claim(db: &Storage, name: &str, epoch: u64, claim: Claim) -> Result<Self> {
         let lease = id()?;
         // Fixed-width text preserves ordering over the entire unsigned range.
         let epoch = format!("{epoch:016x}");
@@ -51,19 +51,25 @@ impl Head {
                 name TEXT PRIMARY KEY, artifact TEXT NOT NULL)",
                 &[],
             )?;
-            let (_, rows, _) = if create {
-                db.sql(
-                    "INSERT INTO unkernel_workspaces VALUES(?,?,?,0,'')
-                    RETURNING generation,artifact",
-                    &[name.into(), epoch.clone().into(), lease.clone().into()],
-                )?
-            } else {
-                db.sql(
-                    "UPDATE unkernel_workspaces SET epoch=?1,lease=?2
-                    WHERE name=?3 AND epoch<=?1 RETURNING generation,artifact",
-                    &[epoch.clone().into(), lease.clone().into(), name.into()],
-                )?
+            let sql = match claim {
+                Claim::Create => {
+                    "INSERT INTO unkernel_workspaces VALUES(?1,?2,?3,0,'')
+                    RETURNING generation,artifact"
+                }
+                Claim::Recover => {
+                    "UPDATE unkernel_workspaces SET epoch=?2,lease=?3
+                    WHERE name=?1 AND epoch<=?2 RETURNING generation,artifact"
+                }
+                Claim::Open => {
+                    "INSERT INTO unkernel_workspaces VALUES(?1,?2,?3,0,'')
+                    ON CONFLICT(name) DO UPDATE SET epoch=?2,lease=?3
+                    WHERE epoch<=?2 RETURNING generation,artifact"
+                }
             };
+            let (_, rows, _) = db.sql(
+                sql,
+                &[name.into(), epoch.clone().into(), lease.clone().into()],
+            )?;
             let row = rows.first().context(WorkspaceFenced)?;
             let generation = row[0].as_i64().context("invalid workspace generation")?;
             let artifact = row[1].as_str().context("invalid workspace artifact")?;

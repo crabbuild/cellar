@@ -51,8 +51,10 @@ impl Cell for Project {
                     json!(trial.generation())
                 }
                 Some(name @ ("project" | "trial")) => {
-                    let mut workspace = compute.workspace(&context, name).await?;
-                    json!(text(workspace.run(&context, read).await?)?)
+                    let mut sandbox = compute.sandbox(&context, name).await?;
+                    ensure!(sandbox.generation() > 0, "missing saved project");
+                    let data = sandbox.read_file("/tmp/report", 4096).await?;
+                    json!(String::from_utf8(data)?)
                 }
                 Some("template") => {
                     let template = compute.load_template(&context, "draft").await?;
