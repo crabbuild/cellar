@@ -237,9 +237,6 @@ fn sync_pair(
     proof: &[u8; PUBLICATION],
     now: impl Fn() -> u64,
 ) -> std::io::Result<(u64, u64, u64)> {
-    // B already contains the data, but no publication yet. Submit that
-    // writeback while A is syncing. The hint cannot replace either barrier.
-    submit_writeback(b)?;
     let first = now();
     a.sync_all()?;
     let synced = now();
@@ -258,10 +255,6 @@ fn sync_pair(
 // Both original handles must still complete a full sync before publication.
 fn stage_fill(file: &mut HostFile, bytes: &[u8]) -> std::io::Result<()> {
     file.write_all_at_window(0, bytes)?;
-    submit_writeback(file)
-}
-
-fn submit_writeback(file: &mut HostFile) -> std::io::Result<()> {
     match file.start_writeback() {
         Err(error) if error.kind() == std::io::ErrorKind::Unsupported => Ok(()),
         result => result,

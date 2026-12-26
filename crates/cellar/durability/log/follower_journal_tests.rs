@@ -344,22 +344,11 @@ impl HostFileIo for SyncFault {
 
 #[test]
 fn either_sync_failure_refuses_the_commit() {
-    for fail in [
-        "submit",
-        "first",
-        "publish",
-        "second",
-        "unsupported",
-        "none",
-    ] {
+    for fail in ["first", "publish", "second", "none"] {
         let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut files = ["first", "second"].map(|name| {
             HostFile::from_io(SyncFault {
-                hint_error: match fail {
-                    "submit" => Some(io::ErrorKind::Other),
-                    "unsupported" => Some(io::ErrorKind::Unsupported),
-                    _ => None,
-                },
+                hint_error: None,
                 fail_sync: name == fail,
                 fail_write: fail == "publish",
                 calls: calls.clone(),
@@ -370,16 +359,15 @@ fn either_sync_failure_refuses_the_commit() {
         let result = sync_pair(&mut files, BLOCK, &[1; PUBLICATION], || {
             times.borrow_mut().next().unwrap()
         });
-        let success = matches!(fail, "none" | "unsupported");
-        assert_eq!(result.is_ok(), success);
-        if success {
+        assert_eq!(result.is_ok(), fail == "none");
+        if fail == "none" {
             assert_eq!(result.unwrap(), (4, 6, 23));
         }
-        let order = ["submit", "first", "publish", "second"];
+        let order = ["first", "publish", "second"];
         let count = order
             .iter()
             .position(|&step| step == fail)
-            .map_or(order.len(), |n| n + 1);
+            .map_or(3, |n| n + 1);
         assert_eq!(*calls.lock().unwrap(), &order[..count]);
     }
 }
