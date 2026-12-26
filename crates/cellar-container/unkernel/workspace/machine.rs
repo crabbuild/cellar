@@ -77,6 +77,24 @@ impl Workspace {
         Ok(())
     }
 
+    pub(super) async fn session(
+        &self,
+        context: &Context,
+        guest: &Arc<JobGuest>,
+    ) -> Result<crate::Session> {
+        let provider = Unkernel {
+            host: self.provider.host.clone(),
+            job: Some(guest.clone()),
+        };
+        let session = Adapter::new(Arc::new(provider)).session();
+        if guest.run.get().is_none() {
+            session
+                .execute(context, Operation::Start, json!({"options":{}}), &LIMITS)
+                .await?;
+        }
+        Ok(session)
+    }
+
     pub(super) async fn acquire(
         &mut self,
         context: &Context,
@@ -111,24 +129,6 @@ impl Workspace {
             slot: Default::default(),
             run: Default::default(),
         }))
-    }
-
-    pub(super) async fn session(
-        &self,
-        context: &Context,
-        guest: &Arc<JobGuest>,
-    ) -> Result<crate::Session> {
-        let provider = Unkernel {
-            host: self.provider.host.clone(),
-            job: Some(guest.clone()),
-        };
-        let session = Adapter::new(Arc::new(provider)).session();
-        if guest.run.get().is_none() {
-            session
-                .execute(context, Operation::Start, json!({"options":{}}), &LIMITS)
-                .await?;
-        }
-        Ok(session)
     }
 
     pub(super) async fn execute(
