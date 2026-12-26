@@ -3,8 +3,7 @@
 //! One HTTP append can carry several already queued rounds. Keep the original
 //! jobs alive through the reply, including their transport reservations.
 use super::{committed_entry_bytes, LaneJob, SERVE_BATCH_FRAMES, STREAM_FRAME_CAP};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 #[cfg(test)]
@@ -98,63 +97,13 @@ impl LaneBatch {
     }
 }
 
-/// A batching hint for unwindowed HTTP. These positions never gate capture.
-/// A fresh ensemble gets fresh positions. A stale read only changes grouping.
-pub(super) struct CaptureFlow {
-    started: Vec<AtomicU64>,
-    previous_end: AtomicU64,
-    adaptive: bool,
-    pub(super) metrics: Arc<super::latency::Sender>,
-}
-
-impl CaptureFlow {
-    pub(super) fn new(width: usize, metrics: Arc<super::latency::Sender>, adaptive: bool) -> Self {
-        Self {
-            started: (0..width).map(|_| AtomicU64::new(0)).collect(),
-            previous_end: AtomicU64::new(0),
-            adaptive,
-            metrics,
-        }
-    }
-
-    pub(super) fn dispatched(&self, index: usize, batch: &LaneBatch, now: u64) {
-        self.started[index].store(batch.last_seq(), Relaxed);
+impl super::latency::Sender {
+    pub(super) fn dispatched(&self, batch: &LaneBatch, now: u64) {
         let newest = batch.following.last().unwrap_or(&batch.first);
-        self.metrics
-            .oldest
-            .record(now.saturating_sub(batch.first.enqueued));
-        self.metrics
-            .newest
-            .record(now.saturating_sub(newest.enqueued));
-        self.metrics
-            .rounds
+        self.oldest.record(now.saturating_sub(batch.first.enqueued));
+        self.newest.record(now.saturating_sub(newest.enqueued));
+        self.rounds
             .fetch_add(1 + batch.following.len() as u64, Relaxed);
-        self.metrics
-            .entries
-            .fetch_add(batch.entry_count() as u64, Relaxed);
-    }
-
-    pub(super) fn submitted(&self, first: u64) {
-        // The single submitter assigns consecutive, nonempty ranges. Remember
-        // the boundary between the two newest rounds, regardless of their size.
-        self.previous_end.store(first - 1, Relaxed);
-    }
-
-    pub(super) fn should_coalesce(&self) -> bool {
-        if !self.adaptive || self.started.is_empty() {
-            return false;
-        }
-        let previous_end = self.previous_end.load(Relaxed);
-        // Each lane has started at least one POST and still has work from
-        // BOTH of the latest rounds queued. One slow peer or one large cut
-        // must not hold up another peer that could start sending now.
-        let busy = self.started.iter().all(|seq| {
-            let started = seq.load(Relaxed);
-            started != 0 && started < previous_end
-        });
-        if busy {
-            self.metrics.yields.fetch_add(1, Relaxed);
-        }
-        busy
+        self.entries.fetch_add(batch.entry_count() as u64, Relaxed);
     }
 }

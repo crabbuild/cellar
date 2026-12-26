@@ -404,21 +404,3 @@ async fn preserving_scan_checks_all_chunks_and_refuses_an_incomplete_inventory(
     domain.shutdown().await;
     result
 }
-
-#[tokio::test]
-async fn busy_capture_can_use_the_last_slot_without_a_follower_reply() {
-    let dirty = Notify::new();
-    dirty.notify_one();
-    {
-        let mut wake = std::pin::pin!(capture_wake(&dirty, true));
-        assert!(futures_util::poll!(&mut wake).is_pending());
-        // Simulate an ordered completion winning the select during the yield.
-    }
-    let mut wake = std::pin::pin!(capture_wake(&dirty, false));
-    assert!(futures_util::poll!(&mut wake).is_ready());
-
-    dirty.notify_one();
-    let mut wake = std::pin::pin!(capture_wake(&dirty, true));
-    assert!(futures_util::poll!(&mut wake).is_pending());
-    assert!(futures_util::poll!(&mut wake).is_ready());
-}

@@ -211,95 +211,18 @@ async fn one_shot_lane_requires_the_whole_range_and_epoch_before_credit() -> any
 }
 
 #[test]
-fn coalesce_only_when_every_started_lane_has_two_queued_rounds() {
-    let stats = Arc::new(super::super::latency::Sender::default());
-    let flow = CaptureFlow::new(2, stats.clone(), true);
-    assert!(!flow.should_coalesce());
-    flow.submitted(1);
-    flow.submitted(2);
-    assert!(!flow.should_coalesce());
+fn dispatch_observes_both_ends_of_a_batch() {
+    let stats = super::super::latency::Sender::default();
     let mut pending = LaneBatch::from(job(1).0);
     pending.first.enqueued = 12;
     let mut second = job(2).0;
     second.enqueued = 19;
     pending.following.push(second);
-    flow.dispatched(0, &pending, 20);
-    flow.submitted(3);
-    // Round 3 contains sequences 3 through 99. One large cut is one
-    // queued round. An unstarted lane is not evidence of steady backlog.
-    assert!(!flow.should_coalesce());
-    flow.dispatched(1, &pending, 20);
-    assert!(!flow.should_coalesce());
-    flow.submitted(100);
-    assert!(flow.should_coalesce());
-    flow.dispatched(0, &LaneBatch::from(job(99).0), 21);
-    assert!(!flow.should_coalesce());
-    flow.submitted(101);
-    assert!(flow.should_coalesce());
+    stats.dispatched(&pending, 20);
     let snapshot = stats.snapshot();
     let http = &snapshot["http"];
-    assert_eq!(http["capture_yields"], 2);
-    assert_eq!(http["oldest_queue"]["bins"][4], 2);
-    assert_eq!(http["newest_queue"]["bins"][1], 2);
-    assert_eq!(http["rounds"], 5);
-    assert_eq!(http["entries"], 5);
-    // A replacement ensemble must not inherit either lane's prior position.
-    let replacement = CaptureFlow::new(2, stats.clone(), true);
-    replacement.submitted(101);
-    replacement.dispatched(0, &pending, 20);
-    assert!(!replacement.should_coalesce());
-    let windowed = CaptureFlow::new(1, stats, false);
-    windowed.dispatched(0, &pending, 20);
-    windowed.submitted(101);
-    assert!(!windowed.should_coalesce());
-}
-
-#[tokio::test]
-async fn starting_a_batch_neither_confirms_jobs_nor_discards_the_carry() {
-    let flow = CaptureFlow::new(1, Default::default(), true);
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let (first, mut proof) = job(1);
-    tx.send(first).unwrap();
-    tx.send(job(3).0).unwrap();
-    let mut carry = None;
-    let first = LaneBatch::receive(&mut rx, &mut carry).await.unwrap();
-    flow.dispatched(0, &first, 1);
-    flow.submitted(3);
-    assert!(flow.should_coalesce());
-    assert!(matches!(
-        proof.try_recv(),
-        Err(oneshot::error::TryRecvError::Empty)
-    ));
-    let next = LaneBatch::receive(&mut rx, &mut carry).await.unwrap();
-    assert_eq!(next.last_seq(), 3);
-    drop(first);
-    assert!(proof.await.is_err());
-}
-
-#[tokio::test]
-async fn busy_lane_batches_three_singletons_without_granting_early_credit() {
-    let flow = CaptureFlow::new(1, Default::default(), true);
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let first = LaneBatch::from(job(1).0);
-    flow.dispatched(0, &first, 0);
-    let mut replies = Vec::new();
-    for seq in 2..=4 {
-        flow.submitted(seq);
-        assert_eq!(flow.should_coalesce(), seq >= 3);
-        let (job, response) = job(seq);
-        tx.send(job).unwrap();
-        replies.push(response);
-    }
-    assert!(flow.should_coalesce());
-    let next = LaneBatch::receive(&mut rx, &mut None).await.unwrap();
-    assert_eq!(next.entry_count(), 3);
-    assert_eq!(next.last_seq(), 4);
-    flow.dispatched(0, &next, 10);
-    assert!(!flow.should_coalesce());
-    for mut response in replies {
-        assert!(matches!(
-            response.try_recv(),
-            Err(oneshot::error::TryRecvError::Empty)
-        ));
-    }
+    assert_eq!(http["oldest_queue"]["bins"][4], 1);
+    assert_eq!(http["newest_queue"]["bins"][1], 1);
+    assert_eq!(http["rounds"], 2);
+    assert_eq!(http["entries"], 2);
 }

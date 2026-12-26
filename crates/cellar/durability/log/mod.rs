@@ -3237,8 +3237,6 @@ pub struct FleetShipper {
     /// can never reorder appends at a follower — contiguity holds by
     /// construction and the follower needs no reorder state.
     lanes: Vec<tokio::sync::mpsc::UnboundedSender<LaneJob>>,
-    /// HTTP dequeue positions for this ensemble only. Never proof of persistence.
-    capture: Option<Arc<lane_batch::CaptureFlow>>,
     /// Rounds the ship loop may keep in flight at once.
     pipeline: usize,
     seq: std::sync::atomic::AtomicU64,
@@ -3287,12 +3285,6 @@ impl crate::ltx_repl::Shipper for FleetShipper {
 
     fn admit(&self) -> bool {
         self.stream.as_ref().is_none_or(|stream| stream.admit())
-    }
-
-    fn should_coalesce(&self) -> bool {
-        self.capture
-            .as_ref()
-            .is_some_and(|flow| flow.should_coalesce())
     }
 }
 
@@ -3522,11 +3514,11 @@ async fn http_append_job(
     health: &Arc<Mutex<cellar_logic::log_evict::FollowerHealth>>,
     tuning: &LaneTuning,
     batch: LaneBatch,
-    http: Option<&(Arc<lane_batch::CaptureFlow>, usize)>,
+    http: Option<&latency::Sender>,
 ) {
     let start = mono_us();
-    if let Some((flow, index)) = http {
-        flow.dispatched(*index, &batch, start);
+    if let Some(metrics) = http {
+        metrics.dispatched(&batch, start);
     }
     let started = start / 1000;
     health.lock().unwrap().append_started(&member.node, started);
@@ -3602,10 +3594,8 @@ async fn http_append_job(
         }
     };
     resolve_append(member, policy, health, tuning, batch, started, 0, resp);
-    if let Some((flow, _)) = http {
-        flow.metrics
-            .http_rtt
-            .record(mono_us().saturating_sub(start));
+    if let Some(metrics) = http {
+        metrics.http_rtt.record(mono_us().saturating_sub(start));
     }
 }
 
@@ -3649,7 +3639,7 @@ impl MemberLane {
         self,
         mut jobs: tokio::sync::mpsc::UnboundedReceiver<LaneJob>,
         stop: crate::ltx_repl::StopToken,
-        http: Option<(Arc<lane_batch::CaptureFlow>, usize)>,
+        http: Option<Arc<latency::Sender>>,
     ) {
         let Self {
             member,
@@ -3680,7 +3670,7 @@ impl MemberLane {
                 &health,
                 &tuning,
                 batch,
-                http.as_ref(),
+                http.as_deref(),
             );
             tokio::pin!(work);
             crate::asyncrt::select_biased! {
@@ -4393,9 +4383,6 @@ impl FleetShipper {
             .iter()
             .map(|entry| entry.bytes.len() as u64)
             .sum::<u64>();
-        if let Some(flow) = &self.capture {
-            flow.submitted(first);
-        }
         // The round has one submission time, before fan-out to any lane.
         let enqueued = mono_us();
         let receivers: Vec<tokio::sync::oneshot::Receiver<Option<(String, u64)>>> = self
@@ -5025,15 +5012,7 @@ impl crate::ltx_repl::Shipper for NodeLogManager {
             .lock()
             .unwrap()
             .as_ref()
-            .is_none_or(|shipper| crate::ltx_repl::Shipper::admit(shipper.as_ref()))
-    }
-
-    fn should_coalesce(&self) -> bool {
-        self.inner
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|shipper| crate::ltx_repl::Shipper::should_coalesce(shipper.as_ref()))
+            .is_none_or(|shipper| shipper.stream.as_ref().is_none_or(|stream| stream.admit()))
     }
 }
 
@@ -6740,13 +6719,6 @@ impl NodeLogManager {
         });
         let stream_transport = self.options.ordered_streams;
         let pipeline = self.options.rounds();
-        let capture = (!stream_transport).then(|| {
-            Arc::new(lane_batch::CaptureFlow::new(
-                members.len(),
-                self.latency.clone(),
-                stream.is_none(),
-            ))
-        });
         let mut lanes = Vec::with_capacity(members.len());
         for (index, member) in members.iter().enumerate() {
             let (send, receive) = tokio::sync::mpsc::unbounded_channel();
@@ -6766,7 +6738,7 @@ impl NodeLogManager {
                 .run(
                     receive,
                     self.task_stop.clone(),
-                    capture.clone().map(|flow| (flow, index)),
+                    (!stream_transport).then(|| self.latency.clone()),
                 ),
             );
             lanes.push(send);
@@ -6786,7 +6758,6 @@ impl NodeLogManager {
             epoch: record.epoch,
             members,
             lanes,
-            capture,
             pipeline,
             seq: std::sync::atomic::AtomicU64::new(0),
             degraded: Arc::new(std::sync::atomic::AtomicBool::new(false)),
