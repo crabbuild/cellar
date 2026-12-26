@@ -302,6 +302,28 @@ async fn restore_cell<T: Send + 'static>(
     verified
 }
 
+/// Sync the one-shot identity before publishing any part of a fresh
+/// archive binding. A previous attempt cannot be replaced after ambiguity.
+pub(super) async fn persist_binding(
+    domain: &ExecutionDomain,
+    path: PathBuf,
+    bytes: &[u8],
+) -> Result<()> {
+    let bytes = bytes.to_owned();
+    domain
+        .blocking(move || -> Result<()> {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            std::fs::File::open(path.parent().context("binding intent parent")?)?.sync_all()?;
+            Ok(())
+        })?
+        .await?
+}
+
 /// A Raft commit can lead its RustFS publication. Release a proven
 /// predecessor before allocating a new hold. Never replace an ambiguous
 /// allocation or treat an unrelated error as publication lag.

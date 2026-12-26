@@ -129,6 +129,7 @@ pub async fn plan(
         spec.creation = ProposalId::new([200 + h.group.bytes()[0]; 16])?;
         for (member, target) in spec.voters.iter_mut().zip(&setup.targets) {
             member.node = NodeId::new(id(target)?)?;
+            member.member = MemberId::new(10 + member.member.get())?;
         }
         let replacement = dir.prepare_group_birth(spec)?;
         let view = domain.run(dir.observe()).await??;
@@ -268,7 +269,7 @@ pub async fn restore(
                     .await?;
                 let seeded =
                     Box::pin(dir.seed_group_recovery(domain, prepared, log, &authority)).await?;
-                ensure!(seeded.group().identity().member.get() == config.slot as u64 + 1);
+                ensure!(seeded.group().identity().member.get() == config.slot as u64 + 11);
             } else {
                 domain
                     .run(dir.publish_group_recovery(&request, &authority))
@@ -276,10 +277,16 @@ pub async fn restore(
                 let birth = domain
                     .run(dir.materialize_selected_group(request.replacement().route()))
                     .await??;
-                dir.prepare_group_archive_binding(domain, &archives, &birth)
-                    .await?
-                    .commit(domain)
+                let binding = dir
+                    .prepare_group_archive_binding(domain, &archives, &birth)
                     .await?;
+                archive::persist_binding(
+                    domain,
+                    path.join(format!("{}-replacement.intent", ns.name())),
+                    binding.encode(),
+                )
+                .await?;
+                binding.commit(domain).await?;
                 ensure!(matches!(
                     domain
                         .run(dir.materialize_group_birth(request.source()))

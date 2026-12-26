@@ -262,6 +262,22 @@ impl Controller<'_> {
                 .await?;
                 dir.publish_transfer(self.domain, &self.archives, &plan)
                     .await?;
+                // A transfer archive proves the imported genesis. Each
+                // selected child also needs its own ongoing publisher.
+                let root = self.config.token.parent().context("controller directory")?;
+                for &n in &self.children {
+                    let birth = dir.materialize_selected_history(history(n)?).await?;
+                    let binding = dir
+                        .prepare_group_archive_binding(self.domain, &self.archives, &birth)
+                        .await?;
+                    archive::persist_binding(
+                        self.domain,
+                        root.join(format!("child-{n}.intent")),
+                        binding.encode(),
+                    )
+                    .await?;
+                    binding.commit(self.domain).await?;
+                }
             }
             "activate" => {
                 let activation = member
