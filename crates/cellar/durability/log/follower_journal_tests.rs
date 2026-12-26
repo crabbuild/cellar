@@ -329,6 +329,41 @@ async fn rollover_refuses_a_substituted_marker_before_refilling() -> anyhow::Res
 }
 
 #[tokio::test]
+async fn retry_republishes_the_exact_inactive_checkpoint_before_reuse() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let domain = test_domain(root.path())?;
+    let result = domain
+        .run(async {
+            let store = FollowerStore::new(root.path(), None, "node");
+            store.persist(LEADER, state(0))?;
+            for seq in 1..=3 {
+                assert!(store.append(request(seq, 64)).await.ok);
+            }
+            let dir = store.dir(LEADER);
+            let obstacle = dir.join("state.json.tmp");
+            DirectFileSystem.create_dir_all(&obstacle)?;
+            assert!(store.checkpoint_journal(LEADER).is_err());
+            DirectFileSystem.remove_dir_all(&obstacle)?;
+            // Simulate the visible marker after a rename with an uncertain
+            // directory sync. A marker alone cannot substitute for the rows.
+            let marker = follower_state::encode_checkpoint(LEADER, "node", state(3), false)?;
+            DirectFileSystem.write(&dir.join("state.json"), &marker)?;
+            assert!(store.append(request(4, 64)).await.ok);
+            assert_eq!(store.journals.lock().unwrap()[LEADER].checkpoint.end, 3);
+            drop(store);
+            let cold = FollowerStore::new(root.path(), None, "node");
+            let saved = cold.tail(&tail()).await?;
+            assert!(saved.range.complete);
+            assert_eq!(saved.entries.len(), 4);
+            assert_eq!(saved.range.end, 4);
+            anyhow::Ok(())
+        })
+        .await?;
+    domain.shutdown().await;
+    result
+}
+
+#[tokio::test]
 async fn interrupted_refill_recovers_from_the_inactive_checkpoint() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let domain = test_domain(root.path())?;
