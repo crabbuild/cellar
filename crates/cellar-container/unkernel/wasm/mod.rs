@@ -156,6 +156,7 @@ impl Guest {
         } else {
             "/bin/busybox"
         };
+
         // Mix independent host randomness before staging job data. Keep the
         // seed off the process command line. This cannot reset user-space PRNGs.
         const SEED: &str = r#"echo "$1" > /proc/sys/kernel/hostname; exec "$0" cat > /dev/urandom"#;
