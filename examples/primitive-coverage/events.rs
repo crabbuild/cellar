@@ -171,6 +171,14 @@ pub fn stream_cell() -> Result<CellId> {
 }
 
 /// The named probe that stateless handlers and command ingress both address.
+pub fn probe_for(config: &Config, name: &str) -> Result<CellHistory> {
+    let mut origin = probe(name)?;
+    if config.restored() {
+        origin.incarnation = config.history(Namespace::Probe)?.incarnation;
+    }
+    Ok(origin)
+}
+
 pub fn probe(name: &str) -> Result<CellHistory> {
     ensure!(matches!(name, "p0" | "p1"), "unknown probe cell");
     let scope = CellNamespace::new(PROBE, format!("cells:v1:{}:{SCRIPT}:{PROBE}", SCRIPT.len()));
@@ -207,6 +215,7 @@ fn label(bytes: &[u8]) -> Result<&str> {
 /// install at bind; until then a delivery is refused as unavailable and the
 /// outbox retries the same signed request.
 pub struct Effects {
+    primary: CellHistory,
     pub callback: Arc<crate::queue_callback::Gate>,
     pub queue_successor: bool,
     durability: Durability,
@@ -223,6 +232,7 @@ pub struct Effects {
 impl Effects {
     pub fn new(config: &Config) -> Result<Arc<Self>> {
         Ok(Arc::new(Self {
+            primary: probe_for(config, "p0")?,
             callback: Arc::default(),
             queue_successor: config.queue_successor,
             durability: config.durability()?,
@@ -253,7 +263,7 @@ impl Effects {
     /// Route the lane to this voter's handle for the receiving probe.
     pub fn install(&self, cells: &RaftCells) -> Result<()> {
         let sink = RaftNativeEffectSink::new(
-            vec![cells.cell(probe("p0")?)?],
+            vec![cells.cell(self.primary.clone())?],
             Duration::from_secs(5),
             60_000,
         )?;
@@ -354,7 +364,7 @@ impl Effects {
             .map_err(|_| anyhow::anyhow!("effect cells poisoned"))?
             .as_ref()
             .context("Raft cells are starting")?
-            .cell(probe("p0")?)?;
+            .cell(self.primary.clone())?;
         let receipt = cell
             .command(&cell.contract(operation)?, key.as_bytes().to_vec(), options)
             .await

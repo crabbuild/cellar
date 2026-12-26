@@ -37,12 +37,14 @@ pub(super) enum Action {
     RedeployQueue,
     StoreDown,
     StoreUp,
+    Recover,
 }
 
 impl Action {
     fn fields(self) -> (&'static str, Option<i64>) {
         match self {
             Self::StoreDown => ("store-down", None),
+            Self::Recover => ("recover", None),
             Self::StoreUp => ("store-up", None),
             Self::Kill => ("kill", None),
             Self::Stop => ("stop", None),
@@ -69,7 +71,7 @@ impl Action {
 
     fn timeout(self) -> Duration {
         match self {
-            Self::RedeploySuccessor | Self::RedeployQueue => REDEPLOY_TIMEOUT,
+            Self::RedeploySuccessor | Self::RedeployQueue | Self::Recover => REDEPLOY_TIMEOUT,
             _ => ACTION_TIMEOUT,
         }
     }

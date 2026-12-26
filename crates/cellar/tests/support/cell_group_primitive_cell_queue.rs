@@ -213,7 +213,7 @@ impl Jobs {
         if d.configuration.occupancy == 2 {
             self.read(d, (slot + 2) % 3, true).await?;
         }
-        if matches!(cut, "redeploy" | "idle" | "movement") {
+        if matches!(cut, "redeploy" | "idle" | "movement" | "disaster") {
             return Ok(());
         }
         if matches!(cut, "retry" | "archive") {
@@ -323,6 +323,8 @@ fn retry_ledger_names_every_operation_and_lifecycle_keeps_the_command() {
 
 #[path = "cell_group_queue_archive.rs"]
 mod archive;
+#[path = "cell_group_queue_disaster.rs"]
+mod disaster;
 #[path = "cell_group_queue_lifecycle.rs"]
 mod lifecycle;
 #[path = "cell_group_queue_movement.rs"]

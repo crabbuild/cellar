@@ -164,6 +164,8 @@ pub struct Config {
     pub queue_archive: bool,
     #[serde(default)]
     pub queue_movement: bool,
+    #[serde(default)]
+    pub queue_disaster: Option<crate::queue_disaster::Deployment>,
     /// Private file holding the application bearer token.
     pub token: PathBuf,
     /// Private file holding the 32-byte version-signing key, hex encoded.
@@ -250,6 +252,18 @@ impl Config {
 
     pub fn holds_port_maintenance(&self) -> bool {
         self.container_port_supervision && self.slot == 0
+    }
+
+    pub fn restored(&self) -> bool {
+        self.queue_disaster.as_ref().is_some_and(|d| d.replacement)
+    }
+
+    pub fn history(&self, n: Namespace) -> Result<GroupHistory> {
+        if self.restored() {
+            crate::queue_disaster::fresh(n)
+        } else {
+            n.group()
+        }
     }
 
     pub fn is_standby(&self) -> bool {

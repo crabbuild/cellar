@@ -277,6 +277,7 @@ fn inventory_paths(entry: &str) -> Result<Vec<Path>> {
 }
 
 /// One voter slot of the deployment, as the runner's plan names it.
+#[derive(Clone)]
 pub struct Slot {
     pub index: usize,
     pub process: String,
@@ -324,6 +325,20 @@ pub struct ObservedGroup {
 }
 
 impl Deployment {
+    pub(super) fn restored(&self) -> Result<Self> {
+        ensure!(self.slots.len() == 6 && self.operator.is_none());
+        Ok(Deployment {
+            slots: self.slots[3..].to_vec(),
+            token: self.token.clone(),
+            client: self.client.clone(),
+            configuration: self.configuration.clone(),
+            execution: self.execution.clone(),
+            operator: None,
+            standby: None,
+            admin: None,
+        })
+    }
+
     pub async fn enroll_probes(&self, timeout: Duration) -> Result<()> {
         let cells = self.configuration.occupancy;
         ensure!((1..=2).contains(&cells), "occupancy {cells} is not served");
@@ -368,7 +383,18 @@ impl Deployment {
         let mut slots: Vec<_> = plan.slots.iter().map(Slot::from).collect();
         slots.sort_by_key(|slot| slot.index);
         ensure!(
-            slots.len() == (if leader { 4 } else { 3 })
+            slots.len()
+                == (if execution
+                    .cells()
+                    .first()
+                    .is_some_and(|c| c.context().scenario == "disaster")
+                {
+                    6
+                } else if leader {
+                    4
+                } else {
+                    3
+                })
                 && slots.iter().enumerate().all(|(n, slot)| slot.index == n)
                 && plan
                     .slots
@@ -810,6 +836,7 @@ pub(super) async fn run_execution(
                     | "shutdown"
                     | "redeploy"
                     | "movement"
+                    | "disaster"
                     | "due-work"
                     | "archive"
             ) && entries.len() == 1
@@ -877,7 +904,14 @@ pub(super) async fn run_execution(
         .await?
     } else if matches!(
         scenario.as_str(),
-        "callback" | "nested" | "shutdown" | "redeploy" | "due-work" | "archive" | "movement"
+        "callback"
+            | "nested"
+            | "shutdown"
+            | "redeploy"
+            | "due-work"
+            | "archive"
+            | "movement"
+            | "disaster"
     ) {
         for driver in &mut drivers {
             driver

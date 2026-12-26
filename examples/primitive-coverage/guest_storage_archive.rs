@@ -302,7 +302,7 @@ async fn restore_cell<T: Send + 'static>(
     verified
 }
 
-async fn acquire_hold(
+pub(super) async fn acquire_hold(
     domain: &ExecutionDomain,
     registry: &CellGroupArchiveRegistry,
     path: &Path,
@@ -399,7 +399,7 @@ async fn remove_intent(domain: &ExecutionDomain, journal: PathBuf) -> Result<()>
         .await?
 }
 
-fn read_services() -> ReadServices {
+pub(super) fn read_services() -> ReadServices {
     ReadServices {
         now_unix_millis: Arc::new(cellar::asyncrt::wall_ms),
         fill_random: Arc::new(|bytes| {
@@ -408,14 +408,14 @@ fn read_services() -> ReadServices {
     }
 }
 
-fn cache_limits() -> CacheLimits {
+pub(super) fn cache_limits() -> CacheLimits {
     CacheLimits {
         max_cached_bytes: EXTENT_BYTES,
         max_cached_extents: 1,
     }
 }
 
-async fn receiver(
+pub(super) async fn receiver(
     domain: &ExecutionDomain,
     base: &Path,
     route: GroupRoute,
