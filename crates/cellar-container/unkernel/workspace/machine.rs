@@ -77,6 +77,24 @@ impl Workspace {
         Ok(())
     }
 
+    pub(super) async fn session(
+        &self,
+        context: &Context,
+        guest: &Arc<JobGuest>,
+    ) -> Result<crate::Session> {
+        let provider = Unkernel {
+            host: self.provider.host.clone(),
+            job: Some(guest.clone()),
+        };
+        let session = Adapter::new(Arc::new(provider)).session();
+        if guest.run.get().is_none() {
+            session
+                .execute(context, Operation::Start, json!({"options":{}}), &LIMITS)
+                .await?;
+        }
+        Ok(session)
+    }
+
     pub(super) async fn acquire(
         &mut self,
         context: &Context,
@@ -113,6 +131,43 @@ impl Workspace {
         }))
     }
 
+    async fn dispatch(
+        &self,
+        context: &Context,
+        db: &Storage,
+        guest: Arc<JobGuest>,
+        job: Job,
+        linked: bool,
+    ) -> Result<(crate::Session, ExecOutput)> {
+        let authority = context.container_provider_authority()?;
+        let session = self.session(context, &guest).await?;
+        let command = job.prepare()?;
+        if linked {
+            gateway::ready(&session, context, self.head.generation != 0, job.gateway).await?;
+        }
+        for (path, data) in job.files {
+            session
+                .execute(
+                    context,
+                    Operation::WriteFile,
+                    json!({"path":path,"data":STANDARD.encode(data),"mode":0o600}),
+                    &LIMITS,
+                )
+                .await?;
+        }
+        self.head.check(db)?;
+        let value = session
+            .execute(context, Operation::ExecOutput, command, &LIMITS)
+            .await?;
+        let output = ExecOutput {
+            exit_code: value["exit_code"].as_i64().context("missing exit code")?,
+            stdout: STANDARD.decode(field(&value, "stdout")?)?,
+            stderr: STANDARD.decode(field(&value, "stderr")?)?,
+        };
+        authority.check(context)?;
+        Ok((session, output))
+    }
+
     pub(super) async fn execute(
         &self,
         context: &Context,
@@ -122,48 +177,13 @@ impl Workspace {
         driver: Option<gateway::Driver<'_>>,
     ) -> Result<(ExecOutput, Option<(String, Vec<u8>)>)> {
         let authority = context.container_provider_authority()?;
-        let provider = Unkernel {
-            host: self.provider.host.clone(),
-            job: Some(guest.clone()),
-        };
-        let session = Adapter::new(Arc::new(provider)).session();
-        let linked = driver.is_some();
         let online = job.gateway;
-        let run = async {
-            if guest.run.get().is_none() {
-                session
-                    .execute(context, Operation::Start, json!({"options":{}}), &LIMITS)
-                    .await?;
-            }
-            if linked {
-                gateway::ready(&session, context, self.head.generation != 0, online).await?;
-            }
-            let command = job.prepare()?;
-            for (path, data) in job.files {
-                session
-                    .execute(
-                        context,
-                        Operation::WriteFile,
-                        json!({"path":path,"data":STANDARD.encode(data),"mode":0o600}),
-                        &LIMITS,
-                    )
-                    .await?;
-            }
-            self.head.check(db)?;
-            session
-                .execute(context, Operation::ExecOutput, command, &LIMITS)
-                .await
-        };
-        let value = match driver {
+        let run = self.dispatch(context, db, guest.clone(), job, driver.is_some());
+        let (session, output) = match driver {
             Some(driver) => {
                 Box::pin(driver.run_checked(context, run, || self.head.check(db))).await?
             }
             None => run.await?,
-        };
-        let output = ExecOutput {
-            exit_code: value["exit_code"].as_i64().context("missing exit code")?,
-            stdout: STANDARD.decode(field(&value, "stdout")?)?,
-            stderr: STANDARD.decode(field(&value, "stderr")?)?,
         };
         if output.exit_code != 0 {
             return Ok((output, None));

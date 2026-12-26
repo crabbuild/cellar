@@ -190,9 +190,14 @@ impl Workspace {
         authority.check(context)?;
         self.head.artifact = artifact;
         self.head.generation += 1;
+        if online {
+            Self::stop(&guest).await?;
+            self.storage(context)?;
+            return Ok(output);
+        }
         self.head.check(&db)?;
         let idle = self.provider.host.config.workspace_idle;
-        if online || idle.is_zero() {
+        if idle.is_zero() {
             Self::stop(&guest).await?;
             authority.check(context)?;
         } else {
