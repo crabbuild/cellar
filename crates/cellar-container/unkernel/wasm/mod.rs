@@ -85,6 +85,11 @@ pub(super) struct Guest {
     pending: Semaphore,
 }
 
+// With a broken distro image the initramfs may fall back to a base shell.
+// Verify the expected root before accepting a command on either boot path.
+const ROOT_CHECK: &str =
+    "test ! -L /run/kw-lower && /run/kw-lower/bin/busybox grep -q '^dev=/dev/wda$' /run/kw-base";
+
 impl Guest {
     pub fn boot(
         config: &Config,
@@ -151,12 +156,21 @@ impl Guest {
         } else {
             "/bin/busybox"
         };
+
         // Mix independent host randomness before staging job data. Keep the
         // seed off the process command line. This cannot reset user-space PRNGs.
-        let script = r#"echo "$1" > /proc/sys/kernel/hostname; exec "$0" cat > /dev/urandom"#;
+        const SEED: &str = r#"echo "$1" > /proc/sys/kernel/hostname; exec "$0" cat > /dev/urandom"#;
+        // Use one guest shell for the root check and identity setup. The
+        // explicit exit covers both sides of the check's AND list under sh -e.
+        let script = if self.verify_root {
+            format!("{ROOT_CHECK} || exit 90\n{SEED}")
+        } else {
+            SEED.to_owned()
+        };
         let opts = json!({"cmd":[shell,"sh","-ec",script,shell,name]});
         let (_, _, status) =
             tty::output(&self.client, &Env::new(), &opts, &random[16..], 4096).await?;
+        anyhow::ensure!(status != 90, "configured root failed to boot");
         anyhow::ensure!(status == 0, "failed to initialize cloned guest");
         Ok(())
     }
@@ -185,11 +199,8 @@ impl Guest {
         let opts = &input["options"];
         let number = |key: &str| input[key].as_u64().context("missing integer");
         if op == Start {
-            if self.verify_root {
-                // The initramfs otherwise falls back to a base shell if the
-                // supplied image cannot be mounted or has no working init.
-                let check = "test ! -L /run/kw-lower && /run/kw-lower/bin/busybox grep -q '^dev=/dev/wda$' /run/kw-base";
-                let opts = json!({"cmd":["/run/kw-lower/bin/busybox","sh","-ec",check]});
+            if self.verify_root && !self.prepared {
+                let opts = json!({"cmd":["/run/kw-lower/bin/busybox","sh","-ec",ROOT_CHECK]});
                 let (_, _, status) =
                     tty::output(&self.client, &Env::new(), &opts, &[], 4096).await?;
                 anyhow::ensure!(status == 0, "configured root failed to boot");

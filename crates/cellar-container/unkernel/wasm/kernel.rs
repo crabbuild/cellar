@@ -32,7 +32,9 @@ pub struct Image {
     kernel: Module,
     initrd: Arc<[u8]>,
     template: Arc<super::disk::Template>,
-    root: Option<(String, Arc<[u8]>)>,
+    // Bytes adopts the verified Vec's allocation. Converting a large root
+    // to Arc<[u8]> would briefly require a second copy of the entire disk.
+    root: Option<(String, bytes::Bytes)>,
     initial: Vec<(usize, Vec<u8>)>,
     cache_hit: bool,
 }

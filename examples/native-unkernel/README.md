@@ -312,24 +312,34 @@ returns `Linux`, then repeats that command in separate invocations. All cells
 run concurrently in each batch. Every guest is destroyed before the next round.
 The probe omits the example's SQL insert.
 
-Set `CELLAR_UNKERNEL_TEMPLATES`
-to add one preparation per cell followed by one disposable restore per round.
+Set `CELLAR_UNKERNEL_TEMPLATES` to add one preparation per cell followed by
+one disposable restore per round. To measure the same commands on the
+[PDF image](#extract-text-from-a-pdf), set
+`CELLAR_UNKERNEL_IMAGE=.cellar/images/pdf-worker`. The probe runs `uname`
+inside the verified root. It does not invoke the image entrypoint.
 
 | JSON field | What it measures |
 | --- | --- |
 | `cache_hit` | Whether Wasmtime reused compiled code from the private cache |
 | `compile_us` | Image validation and Wasmtime compilation or cache load |
+| `root` | Optional shared root digest, size, load and verification time, and RSS after loading |
 | `host_start_us` | Embedded host startup after runtime and provider creation |
 | `first_batch_from_main_us` | From Rust main through loading, compilation, host startup and the first batch of verified results |
 | `boot_us` | Provider start through guest entrypoint launch with an already compiled image |
 | `cold.request_us` | A fresh boot and first command including Cellar dispatch |
 | `warm.request_us` | A command on a running guest including dispatch |
 | `prepared.setup.request_us` | Boot, run `true`, capture the template and retire the guest |
+| `prepared.startup_us` | Provider start through restore, root validation and fresh guest identity, before staging inputs |
 | `prepared.disposable.request_us` | Dispatch, restore, initialize identity, run `uname -s` and retire the guest |
 | `prepared.retained_bytes` | Saved guest memory per cell, excluding metadata |
-| `prepared.rss_bytes` | Process RSS before preparation, with templates and after disposable runs |
+| `prepared.rss_bytes` | Process RSS before preparation, with templates, after runs and after invalidation |
 | `batch_us` | Time for all cells in one batch to respond |
 | `rss_bytes` | Whole-process resident memory around each round, including shared runtime overhead |
+
+The startup measurement excludes the application command and teardown. Every
+timed run must still return the expected Linux output. RSS samples include
+runtime overhead. Invalidating a template releases its saved bytes, but the
+allocator can retain memory in the process.
 
 Latencies use nearest-rank percentiles in microseconds. Throughput counts completed
 commands over timed batches. Compare the first batch with subsequent requests to

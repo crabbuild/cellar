@@ -35,6 +35,26 @@ fn pages(
     })
 }
 
+// Some allocated pages (notably zero-initialized kernel data) are entirely
+// zero. Encode them as holes as well. Keep adjacent nonzero pages together
+// and bound the temporary copy to one chunk, even without a free map.
+fn retain_pages(runs: &mut Vec<(usize, Vec<u8>)>, offset: usize, bytes: &[u8]) {
+    let mut start = None;
+    for (i, page) in bytes.chunks(PAGE).enumerate() {
+        let at = i * PAGE;
+        if page == &ZERO[..page.len()] {
+            if let Some(begin) = start.take() {
+                runs.push((offset + begin, bytes[begin..at].to_vec()));
+            }
+        } else {
+            start.get_or_insert(at);
+        }
+    }
+    if let Some(begin) = start {
+        runs.push((offset + begin, bytes[begin..].to_vec()));
+    }
+}
+
 impl Memory {
     pub(super) fn capture(memory: &SharedMemory, map: usize, bits: usize) -> Result<Self> {
         let size = memory.data_size();
@@ -45,8 +65,14 @@ impl Memory {
             host::read(memory, map, bits.div_ceil(8))?
         };
         let mut runs = Vec::new();
+        let mut buffer = vec![0; ZERO.len()];
         for range in pages(size, &free, bits) {
-            runs.push((range.start, host::read(memory, range.start, range.len())?));
+            let end = range.end;
+            for at in range.step_by(ZERO.len()) {
+                let bytes = &mut buffer[..(end - at).min(ZERO.len())];
+                host::read_into(memory, at, bytes)?;
+                retain_pages(&mut runs, at, bytes);
+            }
         }
         Ok(Self { size, runs })
     }
@@ -84,8 +110,10 @@ impl Memory {
         ensure!(memory.data_size() == self.size, "snapshot size mismatch");
         // Fresh shared memory is zero-filled outside the kernel's static image.
         self.visit(|at, bytes, hole| {
-            if !hole || at < initialized {
+            if !hole {
                 host::put(memory, at, bytes)?;
+            } else if at < initialized {
+                host::put(memory, at, &bytes[..bytes.len().min(initialized - at)])?;
             }
             Ok(())
         })
@@ -101,9 +129,7 @@ impl Memory {
         for at in (0..size).step_by(ZERO.len()) {
             let bytes = &mut buffer[..(size - at).min(ZERO.len())];
             reader.read_exact(bytes)?;
-            if bytes.iter().any(|&b| b != 0) {
-                runs.push((at, bytes.to_vec()));
-            }
+            retain_pages(&mut runs, at, bytes);
         }
         Ok(Self { size, runs })
     }
@@ -124,6 +150,35 @@ mod tests {
     }
 
     #[test]
+    fn sparse_restore_clears_initialized_holes_and_preserves_page_boundaries() -> Result<()> {
+        let mut config = wasmtime::Config::new();
+        config.shared_memory(true).wasm_threads(true);
+        let engine = wasmtime::Engine::new(&config)?;
+        let memory = || SharedMemory::new(&engine, wasmtime::MemoryType::shared(2, 2)?);
+        let source = memory()?;
+        let size = source.data_size();
+        let mut expected = vec![0; size];
+        // Entirely zero pages can occur even when Linux has no free map.
+        for at in [0, PAGE - 1, ZERO.len() - 1, ZERO.len(), size - 1] {
+            expected[at] = 17;
+        }
+        host::put(&source, 0, &expected)?;
+        let saved = Memory::capture(&source, 0, 0)?;
+        assert_eq!(saved.retained(), 4 * PAGE);
+        let mut wire = Vec::new();
+        saved.encode(&mut wire)?;
+        assert_eq!(wire, expected);
+        let decoded = Memory::decode(&mut &wire[..], size)?;
+        assert_eq!(decoded, saved);
+        let restored = memory()?;
+        let initialized = 2 * PAGE + 13;
+        host::put(&restored, 0, &vec![23; initialized])?;
+        decoded.restore(&restored, initialized)?;
+        assert_eq!(host::read(&restored, 0, size)?, expected);
+        Ok(())
+    }
+
+    #[test]
     fn portable_holes_preserve_offsets_and_exact_length() -> Result<()> {
         let size = 4 * ZERO.len() + 7;
         let state = Memory {
@@ -136,7 +191,7 @@ mod tests {
         assert_eq!(wire[PAGE], 12);
         assert_eq!(&wire[size - 3..], &[0, 8, 0]);
         let decoded = Memory::decode(&mut &wire[..], size)?;
-        assert_eq!(decoded.retained(), ZERO.len() + 7);
+        assert_eq!(decoded.retained(), PAGE + 7);
         let mut copy = Vec::new();
         decoded.encode(&mut copy)?;
         assert_eq!(wire, copy);

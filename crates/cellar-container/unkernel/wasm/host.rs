@@ -23,7 +23,7 @@ pub(super) struct Host {
     pub port: Option<super::super::EthernetPort>,
     frame: Option<bytes::Bytes>,
     pub data: Option<super::disk::Data>,
-    pub disk: Option<Arc<[u8]>>,
+    pub disk: Option<bytes::Bytes>,
     pub irq: usize,
     pub stop: CancellationToken,
     bus: Bus,
@@ -56,6 +56,14 @@ pub(super) fn read(m: &SharedMemory, p: usize, len: usize) -> Result<Vec<u8>> {
         .iter()
         .map(|b| b.load(Ordering::Relaxed))
         .collect())
+}
+
+pub(super) fn read_into(m: &SharedMemory, p: usize, bytes: &mut [u8]) -> Result<()> {
+    let source = region(m, p, bytes.len())?;
+    for (dst, src) in bytes.iter_mut().zip(source) {
+        *dst = src.load(Ordering::Relaxed);
+    }
+    Ok(())
 }
 
 pub(super) fn put(m: &SharedMemory, p: usize, data: &[u8]) -> Result<()> {
