@@ -237,6 +237,9 @@ fn sync_pair(
     proof: &[u8; PUBLICATION],
     now: impl Fn() -> u64,
 ) -> std::io::Result<(u64, u64, u64)> {
+    // B already contains the data, but no publication yet. Submit that
+    // writeback while A is syncing. The hint cannot replace either barrier.
+    submit_writeback(b)?;
     let first = now();
     a.sync_all()?;
     let synced = now();
@@ -255,6 +258,10 @@ fn sync_pair(
 // Both original handles must still complete a full sync before publication.
 fn stage_fill(file: &mut HostFile, bytes: &[u8]) -> std::io::Result<()> {
     file.write_all_at_window(0, bytes)?;
+    submit_writeback(file)
+}
+
+fn submit_writeback(file: &mut HostFile) -> std::io::Result<()> {
     match file.start_writeback() {
         Err(error) if error.kind() == std::io::ErrorKind::Unsupported => Ok(()),
         result => result,
@@ -318,29 +325,47 @@ impl FollowerStore {
         Ok(())
     }
 
-    fn start_journal(&self, leader: &str, state: FollowerState) -> anyhow::Result<Cursor> {
-        let dir = self.dir(leader);
-        let fs = self.filesystem.as_ref();
+    fn create_pair(&self, leader: &str, dir: &Path) -> anyhow::Result<[HostFile; 2]> {
         // A visible prior checkpoint may have lost its final directory
         // barrier in a crash. Stabilize it before recycling old names.
-        self.sync_leader_directory(leader, &dir)?;
-        let initial = vec![UNUSED; SIZES[1]];
-        let prepare = |i: usize| -> anyhow::Result<HostFile> {
-            let path = dir.join(NAMES[i]);
-            match fs.remove_file(&path) {
+        self.sync_leader_directory(leader, dir)?;
+        let create = |name: &str| -> std::io::Result<HostFile> {
+            let path = dir.join(name);
+            match self.filesystem.remove_file(&path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
+                Err(e) => return Err(e),
             }
-            let mut file = fs.create_read_write(&path)?;
-            stage_fill(&mut file, &initial[..SIZES[i]])?;
-            Ok(file)
+            self.filesystem.create_read_write(&path)
         };
-        let mut a = prepare(0)?;
-        let mut b = prepare(1)?;
+        Ok([create(NAMES[0])?, create(NAMES[1])?])
+    }
+
+    fn start_journal(
+        &self,
+        leader: &str,
+        state: FollowerState,
+        rollover: Option<Cursor>,
+    ) -> anyhow::Result<Cursor> {
+        let dir = self.dir(leader);
+        let [mut a, mut b] = if let Some(cursor) = rollover {
+            // Do not touch either old image until its rows, inactive state
+            // and directory entry are durable. The names stay linked, so a
+            // crash during refill only exposes spent files beside that state.
+            let saved = self.checkpoint_active(leader, cursor)?;
+            ensure!(saved == state, "unexpected follower rollover checkpoint");
+            open_pair(self.filesystem.as_ref(), &dir)?
+        } else {
+            self.create_pair(leader, &dir)?
+        };
+        let initial = vec![UNUSED; SIZES[1]];
+        stage_fill(&mut a, &initial[..SIZES[0]])?;
+        stage_fill(&mut b, &initial)?;
         a.sync_all()?;
         b.sync_all()?;
-        self.sync_directory(&dir)?;
+        if rollover.is_none() {
+            self.sync_directory(&dir)?;
+        }
         self.persist_timed(leader, state, None, true)?;
         Cursor::new(leader, &self.node, state)
     }
@@ -396,15 +421,11 @@ impl FollowerStore {
         cost: usize,
     ) -> anyhow::Result<FollowerPersistTiming> {
         let started = mono_us();
-        let mut active = self.journals.lock().unwrap().get(leader).copied();
-        let rollover = active.is_some_and(|cursor| cursor.offset + cost > LIMIT);
-        if rollover {
-            self.checkpoint_journal(leader)?;
-            active = None;
-        }
+        let active = self.journals.lock().unwrap().get(leader).copied();
+        let rollover = active.is_some_and(|old| old.offset + cost > LIMIT);
         let mut cursor = match active {
-            Some(cursor) => cursor,
-            None => self.start_journal(leader, previous)?,
+            Some(cursor) if !rollover => cursor,
+            _ => self.start_journal(leader, previous, active)?,
         };
         let ready = mono_us();
         ensure!(
@@ -448,30 +469,56 @@ impl FollowerStore {
         })
     }
 
+    fn checkpoint_active(&self, leader: &str, cursor: Cursor) -> anyhow::Result<FollowerState> {
+        // A failed publication can already have replaced state.json.
+        // Force a fresh checkpoint before any further append. Once the
+        // checkpoint succeeds, no retry may use the old cursor, even if
+        // refilling one of the files subsequently fails.
+        self.journals.lock().unwrap().insert(
+            leader.to_owned(),
+            Cursor {
+                offset: LIMIT,
+                ..cursor
+            },
+        );
+        let saved = self.fold_journal(
+            leader,
+            cursor.checkpoint,
+            Some(cursor),
+            self.filesystem.as_ref(),
+        )?;
+        self.journals.lock().unwrap().remove(leader);
+        Ok(saved)
+    }
+
     pub(super) fn checkpoint_journal(&self, leader: &str) -> anyhow::Result<()> {
         let cursor = self.journals.lock().unwrap().get(leader).copied();
         if let Some(cursor) = cursor {
-            // A failed publication can already have replaced state.json.
-            // Force a fresh checkpoint before any further append.
-            self.journals.lock().unwrap().insert(
-                leader.to_owned(),
-                Cursor {
-                    offset: LIMIT,
-                    ..cursor
-                },
-            );
-            self.fold_journal(
-                leader,
-                cursor.checkpoint,
-                Some(cursor),
-                self.filesystem.as_ref(),
-            )?;
-            self.journals.lock().unwrap().remove(leader);
+            self.checkpoint_active(leader, cursor)?;
+            self.discard_pair(leader);
         }
         Ok(())
     }
 
-    pub(super) fn fold_journal(
+    fn discard_pair(&self, leader: &str) {
+        let dir = self.dir(leader);
+        for name in NAMES {
+            let _ = self.filesystem.remove_file(&dir.join(name));
+        }
+    }
+
+    pub(super) fn recover_journal(
+        &self,
+        leader: &str,
+        checkpoint: FollowerState,
+        fs: &dyn FileSystem,
+    ) -> anyhow::Result<FollowerState> {
+        let state = self.fold_journal(leader, checkpoint, None, fs)?;
+        self.discard_pair(leader);
+        Ok(state)
+    }
+
+    fn fold_journal(
         &self,
         leader: &str,
         checkpoint: FollowerState,
@@ -498,9 +545,6 @@ impl FollowerStore {
             None
         };
         self.persist_timed(leader, state, path.as_deref(), false)?;
-        for name in NAMES {
-            let _ = self.filesystem.remove_file(&dir.join(name));
-        }
         let _ = self.remove_entries_below(leader, state.base);
         Ok(state)
     }

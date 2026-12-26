@@ -1996,7 +1996,7 @@ impl FollowerStore {
         .with_context(|| format!("invalid follower state for {leader}"))?;
         let seed = match seed {
             Some((checkpoint, true)) => {
-                let recovered = self.fold_journal(leader, checkpoint, None, filesystem)?;
+                let recovered = self.recover_journal(leader, checkpoint, filesystem)?;
                 Some(recovered)
             }
             inactive => {

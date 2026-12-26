@@ -162,6 +162,103 @@ async fn rollover_preserves_live_rows_and_seal_across_restart() -> anyhow::Resul
 }
 
 #[tokio::test]
+async fn rollover_reuses_the_pair_only_after_a_durable_checkpoint() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let domain = test_domain(root.path())?;
+    let result = domain
+        .run(async {
+            let fresh = || FollowerStore::new(root.path(), None, "node");
+            let store = fresh();
+            store.persist(LEADER, state(0))?;
+            for seq in 1..=6 {
+                assert!(store.append(request(seq, 180_000)).await.ok);
+            }
+            let dir = store.dir(LEADER);
+            let mut pinned = open_pair(&DirectFileSystem, &dir)?;
+            let old = store.journals.lock().unwrap()[LEADER];
+            assert_eq!(old.checkpoint.end, 1);
+            let before = NAMES.map(|name| DirectFileSystem.read(&dir.join(name)).unwrap());
+            // Fail publication of the inactive checkpoint on the first
+            // append that would wrap. Nothing may be refilled yet.
+            let obstacle = dir.join("state.json.tmp");
+            DirectFileSystem.create_dir_all(&obstacle)?;
+            assert!(store.append(request(7, 180_000)).await.epoch.is_none());
+            for (name, image) in NAMES.into_iter().zip(before) {
+                assert_eq!(DirectFileSystem.read(&dir.join(name))?, image);
+            }
+            DirectFileSystem.remove_dir_all(&obstacle)?;
+            assert!(store.append(request(7, 180_000)).await.ok);
+            let next = store.journals.lock().unwrap()[LEADER];
+            assert_eq!(next.checkpoint.end, 6);
+            // Descriptors opened before rollover must see the new generation,
+            // including a clean suffix in both images and the publication area.
+            for file in &mut pinned {
+                let bytes = file.read_exact_at(0, LIMIT)?;
+                let start = Cursor::new(LEADER, "node", next.checkpoint)?;
+                assert!(start.verified(&bytes).is_some());
+                assert!(unused(&bytes[next.offset..]));
+            }
+            let proofs = pinned[1].read_exact_at(LIMIT as u64, LIMIT)?;
+            assert_eq!(&proofs[..PUBLICATION], &next.publication());
+            assert!(unused(&proofs[PUBLICATION..]));
+            drop(store);
+            let saved = fresh().tail(&tail()).await?;
+            assert!(saved.range.complete);
+            assert_eq!(saved.range.end, 7);
+            assert_eq!(saved.entries.len(), 7);
+            for entry in saved.entries {
+                assert_eq!(entry.bytes, vec![entry.seq as u8; 180_000]);
+            }
+            anyhow::Ok(())
+        })
+        .await?;
+    domain.shutdown().await;
+    result
+}
+
+#[tokio::test]
+async fn interrupted_refill_recovers_from_the_inactive_checkpoint() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let domain = test_domain(root.path())?;
+    let result = domain
+        .run(async {
+            let fresh = || FollowerStore::new(root.path(), None, "node");
+            let store = fresh();
+            store.persist(LEADER, state(0))?;
+            for seq in 1..=3 {
+                assert!(store.append(request(seq, 64)).await.ok);
+            }
+            let dir = store.dir(LEADER);
+            let cursor = store.journals.lock().unwrap()[LEADER];
+            assert_eq!(store.checkpoint_active(LEADER, cursor)?, state(3));
+            assert!(!store.journals.lock().unwrap().contains_key(LEADER));
+            drop(store);
+            let [mut a, mut b] = open_pair(&DirectFileSystem, &dir)?;
+            // A reached disk. B has torn data and a partial old publication.
+            // The second old stamp remains intact.
+            a.write_all_at_window(0, &vec![UNUSED; LIMIT])?;
+            a.sync_all()?;
+            b.write_all_at(0, &[UNUSED; HEADER / 2])?;
+            b.write_all_at(LIMIT as u64, &[UNUSED; PUBLICATION / 2])?;
+            b.sync_all()?;
+            let cold = fresh();
+            let saved = cold.tail(&tail()).await?;
+            assert!(saved.range.complete);
+            assert_eq!(saved.range.end, 3);
+            assert_eq!(saved.entries.len(), 3);
+            for entry in saved.entries {
+                assert_eq!(entry.bytes, vec![entry.seq as u8; 64]);
+            }
+            assert!(cold.append(request(4, 64)).await.ok);
+            assert_eq!(fresh().tail(&tail()).await?.range.end, 4);
+            anyhow::Ok(())
+        })
+        .await?;
+    domain.shutdown().await;
+    result
+}
+
+#[tokio::test]
 async fn missing_copy_cannot_credit_a_probe_or_a_shorter_cold_tail() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let domain = test_domain(root.path())?;
@@ -246,11 +343,22 @@ impl HostFileIo for SyncFault {
 
 #[test]
 fn either_sync_failure_refuses_the_commit() {
-    for fail in ["first", "publish", "second", "none"] {
+    for fail in [
+        "submit",
+        "first",
+        "publish",
+        "second",
+        "unsupported",
+        "none",
+    ] {
         let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut files = ["first", "second"].map(|name| {
             HostFile::from_io(SyncFault {
-                hint_error: None,
+                hint_error: match fail {
+                    "submit" => Some(io::ErrorKind::Other),
+                    "unsupported" => Some(io::ErrorKind::Unsupported),
+                    _ => None,
+                },
                 fail_sync: name == fail,
                 fail_write: fail == "publish",
                 calls: calls.clone(),
@@ -261,11 +369,12 @@ fn either_sync_failure_refuses_the_commit() {
         let result = sync_pair(&mut files, BLOCK, &[1; PUBLICATION], || {
             times.borrow_mut().next().unwrap()
         });
-        assert_eq!(result.is_ok(), fail == "none");
-        if fail == "none" {
+        let success = matches!(fail, "none" | "unsupported");
+        assert_eq!(result.is_ok(), success);
+        if success {
             assert_eq!(result.unwrap(), (4, 6, 23));
         }
-        let order = ["first", "publish", "second"];
+        let order = ["submit", "first", "publish", "second"];
         let count = order
             .iter()
             .position(|&step| step == fail)
