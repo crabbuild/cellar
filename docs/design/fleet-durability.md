@@ -48,10 +48,9 @@ body chunks, RPC replies, WebSocket messages and outbound calls.
 
 ### The follower journal
 
-Under a durable root, a follower confirms small appends from a
-[journal](../../crates/cellar/durability/log/follower_journal.rs). Two files
-take turns, and [upkeep](../../crates/cellar/durability/log/follower_upkeep.rs)
-runs beside the appends.
+Under a durable root, followers confirm small appends from two alternating
+[journal files](../../crates/cellar/durability/log/follower_journal.rs).
+[Upkeep](../../crates/cellar/durability/log/follower_upkeep.rs) runs alongside appends.
 
 ```mermaid
 flowchart LR
@@ -61,8 +60,10 @@ flowchart LR
     C -.-> F["After a full file:<br/>move its rows to a batch,<br/>blank it for its next turn"]
 ```
 
-A hash chain links all records, also from one file to the other. It tells an
-interrupted append from damage:
+Upkeep reads the spent file, blanks changed blocks in up to eight ranges
+and syncs the file and directory before marking it ready.
+
+A hash chain across both files distinguishes interrupted appends from damage.
 
 | What recovery finds | What it does |
 | --- | --- |
@@ -77,8 +78,7 @@ or the node stops, upkeep does so. If upkeep fails, the next append first moves
 all rows to a batch. On Linux, appends use a data sync, because they only
 overwrite durable blocks. Other systems use a full sync.
 
-Keep the entire session directory together during recovery. The protected
-profile stores every append as an immutable batch instead.
+Keep the session directory intact. The protected profile uses immutable batches.
 
 ## Use it
 

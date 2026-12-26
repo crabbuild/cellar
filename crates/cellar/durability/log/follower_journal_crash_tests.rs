@@ -725,7 +725,7 @@ async fn in_domain<T>(
 }
 
 fn is_fill(step: &Step) -> bool {
-    matches!(step, Step::Write(_, 0, data) if data.len() == SIZE)
+    matches!(step, Step::Write(_, 0, data) if !data.is_empty() && unused(data))
 }
 
 #[tokio::test]
@@ -748,9 +748,12 @@ async fn an_append_takes_one_sync_even_when_it_turns_to_the_other_file() -> anyh
     // Two appends go to a batch, and the next one starts a journal.
     assert_eq!(inline, [1, 2, 25, 26]);
     let created = |step: &Step| matches!(step, Step::Create(name, _) if NAMES.contains(&&**name));
-    assert_eq!(appends.iter().filter(|step| is_fill(step)).count(), 2);
+    let full =
+        |step: &Step| matches!(step, Step::Write(_, 0, data) if data.len() == SIZE && unused(data));
+    assert_eq!(appends.iter().filter(|step| full(step)).count(), 2);
     assert_eq!(appends.iter().filter(|step| created(step)).count(), 2);
     // Upkeep makes the second file, and then reuses the first one in place.
+    assert_eq!(upkeep.iter().filter(|(_, step)| full(step)).count(), 1);
     assert_eq!(upkeep.iter().filter(|(_, step)| is_fill(step)).count(), 2);
     assert_eq!(upkeep.iter().filter(|(_, step)| created(step)).count(), 1);
     Ok(())
@@ -999,6 +1002,12 @@ async fn crashes_reveal_every_missing_or_misplaced_barrier() -> anyhow::Result<(
         let second = place(&is_fill, 0)?;
         let named = place(&is_directory, second)?;
         let refill = place(&is_fill, second + 1)?;
+        // A refill can span several disjoint writes before its one full sync.
+        let sync = |step: &Step| matches!(step, Step::SyncAll(_));
+        let second_sync = place(&sync, second + 1)?;
+        let refill_sync = place(&sync, refill + 1)?;
+        ensure!(second_sync == second + 1 && second_sync < named);
+        ensure!((2..=MAX_REFILL_WRITES).contains(&(refill_sync - refill)));
         let retired = place(&is_directory, named + 1)?;
         ensure!(named < retired && retired < refill, "unexpected upkeep");
         let is_mark = |step: &Step| matches!(step, Step::Write(_, READY, _));
@@ -1017,8 +1026,8 @@ async fn crashes_reveal_every_missing_or_misplaced_barrier() -> anyhow::Result<(
                 skip_file_syncs(&mut broken.appends);
             }),
             ("a blank file not synced", &|broken| {
-                skip(&mut broken.upkeep[second + 1].1);
-                skip(&mut broken.upkeep[refill + 1].1);
+                skip(&mut broken.upkeep[second_sync].1);
+                skip(&mut broken.upkeep[refill_sync].1);
             }),
             ("the name of the second file not synced", &|broken| {
                 skip(&mut broken.upkeep[named].1);
@@ -1035,7 +1044,8 @@ async fn crashes_reveal_every_missing_or_misplaced_barrier() -> anyhow::Result<(
                 skip(&mut broken.upkeep[mark].1);
             }),
             ("blanked before the batch is durable", &|broken| {
-                broken.upkeep[retired..=refill].rotate_right(1);
+                // Move the whole refill, including both record copies.
+                broken.upkeep[retired..refill_sync].rotate_right(refill_sync - refill);
             }),
             // The next record has to carry the end of this one.
             ("a record's own end in its sync", &|broken| {

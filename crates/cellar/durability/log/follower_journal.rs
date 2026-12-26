@@ -24,8 +24,9 @@ use super::{
 use anyhow::{ensure, Context};
 use cellar_ltx::{FileSystem, HostFile};
 use sha2::{Digest, Sha256};
+use std::ops::Range;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 #[cfg(test)]
 #[path = "follower_journal_crash_tests.rs"]
@@ -66,11 +67,42 @@ const COMPLETE: u8 = 0xa5;
 // A zero-filled hole is evidence of loss, never the unwritten suffix.
 const UNUSED: u8 = 0xf5;
 const BLANK: [u8; BLOCK] = [UNUSED; BLOCK];
+const MAX_REFILL_WRITES: usize = 8;
+static INITIAL: LazyLock<Vec<u8>> = LazyLock::new(|| vec![UNUSED; SIZE]);
 
 // Most of a file is blank or equal, so whole blocks settle most comparisons.
 fn unused(bytes: &[u8]) -> bool {
     let mut blocks = bytes.chunks(BLOCK);
     blocks.all(|block| *block == BLANK[..block.len()])
+}
+
+// Keep the largest clean gaps. Once the write budget is full, bridging the
+// smallest gap costs the fewest extra bytes and cannot hide a dirty block.
+fn refill_ranges(image: &[u8]) -> Vec<Range<usize>> {
+    let mut ranges: Vec<Range<usize>> = Vec::with_capacity(MAX_REFILL_WRITES + 1);
+    for (index, block) in image.chunks_exact(BLOCK).enumerate() {
+        if block == BLANK {
+            continue;
+        }
+        let start = index * BLOCK;
+        if let Some(last) = ranges.last_mut().filter(|last| last.end == start) {
+            last.end += BLOCK;
+            continue;
+        }
+        ranges.push(start..start + BLOCK);
+        if ranges.len() > MAX_REFILL_WRITES {
+            let gap = |i: usize| ranges[i].start - ranges[i - 1].end;
+            let mut closest = 1;
+            for i in 2..ranges.len() {
+                if gap(i) < gap(closest) {
+                    closest = i;
+                }
+            }
+            let right = ranges.remove(closest);
+            ranges[closest - 1].end = right.end;
+        }
+    }
+    ranges
 }
 
 /// Two copies agree unless they hold different data in the same place.
@@ -452,13 +484,26 @@ impl FollowerStore {
     pub(super) fn blank_journal(&self, leader: &str, file: usize) -> anyhow::Result<()> {
         let dir = self.dir(leader);
         let mut file = match self.open_journal(leader, file) {
-            Ok(file) => file,
+            Ok(mut file) => {
+                // Retirement and reuse may be separate upkeep jobs. Inspect the
+                // handle we will reset, including any torn writes from a retry.
+                let image = file.read_exact_at(0, SIZE)?;
+                ensure!(
+                    image.len() == SIZE && file.file_len()? == SIZE as u64,
+                    "follower journal size changed"
+                );
+                for range in refill_ranges(&image) {
+                    file.write_all_at_window(range.start as u64, &INITIAL[range])?;
+                }
+                file
+            }
             Err(_) => {
                 self.remove_journal(&dir, NAMES[file])?;
-                self.filesystem.create_read_write(&dir.join(NAMES[file]))?
+                let mut file = self.filesystem.create_read_write(&dir.join(NAMES[file]))?;
+                file.write_all_at_window(0, &INITIAL)?;
+                file
             }
         };
-        file.write_all_at_window(0, &BLANK.repeat(SIZE / BLOCK))?;
         file.sync_all()?;
         // Always, because a failed attempt can have left a name behind that is
         // not durable yet.

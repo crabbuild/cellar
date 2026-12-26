@@ -107,6 +107,52 @@ impl Image {
     }
 }
 
+#[test]
+fn refill_resets_torn_bytes_without_overwriting_clean_gaps() {
+    let mut image = Image::new().0;
+    assert!(refill_ranges(&image).is_empty());
+    image[0] = 0;
+    image[2 * BLOCK - 1] = 0;
+    image[LIMIT] = 0;
+    image[READY] = 0;
+    image[SIZE - 1] = 0;
+    let ranges = refill_ranges(&image);
+    assert_eq!(
+        ranges,
+        [
+            0..2 * BLOCK,
+            LIMIT..LIMIT + BLOCK,
+            READY..READY + BLOCK,
+            SIZE - BLOCK..SIZE
+        ]
+    );
+    for range in ranges {
+        image[range].fill(UNUSED);
+    }
+    assert!(unused(&image));
+}
+
+#[test]
+fn fragmented_refill_keeps_the_largest_clean_gaps() {
+    let mut image = Image::new().0;
+    // A later, larger gap must displace an earlier gap, even if the
+    // first two dirty blocks belong to different records.
+    let slots = [0, 7, 9, 18, 24, 27, 39, 44, 48, 64];
+    for slot in slots {
+        image[LIMIT + slot * BLOCK] = 0;
+    }
+    let ranges = refill_ranges(&image);
+    assert_eq!(ranges.len(), 8);
+    assert_eq!(
+        ranges.iter().map(Range::len).sum::<usize>(),
+        (slots.len() + 3) * BLOCK
+    );
+    for range in ranges {
+        image[range].fill(UNUSED);
+    }
+    assert!(unused(&image));
+}
+
 fn append_offset(store: &FollowerStore) -> usize {
     store.journals.lock().unwrap()[LEADER].cursor.offset
 }
