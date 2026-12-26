@@ -510,6 +510,7 @@ where
         };
         let recovery_mode = cfg.recovery_mode;
         let read_block_size = cfg.recovery_read_block_size.0;
+        let format_version = cfg.format_version;
         let mut builder = FilePipeLogBuilder::new(cfg, file_system.clone(), Vec::new());
         builder.scan()?;
         let factory = crate::filter::RhaiFilterMachineFactory::from_script(script);
@@ -522,6 +523,8 @@ where
                     mode: recovery_mode,
                     concurrency: 1,
                     read_block_size,
+                    preallocated_file_size: None,
+                    format_version,
                 },
                 &factory,
             )?);
@@ -534,6 +537,8 @@ where
                     mode: recovery_mode,
                     concurrency: 1,
                     read_block_size,
+                    preallocated_file_size: None,
+                    format_version,
                 },
                 &factory,
             )?;

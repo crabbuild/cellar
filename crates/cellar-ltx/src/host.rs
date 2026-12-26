@@ -132,6 +132,13 @@ pub trait HostFileIo: Send {
 
     fn sync_all(&mut self) -> io::Result<()>;
 
+    /// Persist the file's data and the metadata needed to read it back, such as
+    /// its length, without its timestamps. An implementation may use
+    /// `fdatasync`; the default is [`Self::sync_all`].
+    fn sync_data(&mut self) -> io::Result<()> {
+        self.sync_all()
+    }
+
     /// The file's current length, from the open handle (an `fstat`, not a
     /// path walk).
     fn file_len(&mut self) -> io::Result<u64>;
@@ -255,6 +262,12 @@ impl HostFile {
 
     pub fn sync_all(&mut self) -> io::Result<()> {
         let result = self.inner.sync_all();
+        self.record_activity(result)
+    }
+
+    /// See [`HostFileIo::sync_data`].
+    pub fn sync_data(&mut self) -> io::Result<()> {
+        let result = self.inner.sync_data();
         self.record_activity(result)
     }
 
@@ -592,6 +605,10 @@ impl HostFileIo for DirectFile {
 
     fn sync_all(&mut self) -> io::Result<()> {
         self.file.sync_all()
+    }
+
+    fn sync_data(&mut self) -> io::Result<()> {
+        self.file.sync_data()
     }
 
     fn file_len(&mut self) -> io::Result<u64> {

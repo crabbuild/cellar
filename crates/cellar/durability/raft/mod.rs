@@ -57,6 +57,7 @@ pub(crate) mod rooted;
 pub(crate) mod runtime;
 pub(crate) mod snapshot;
 mod source_receipt_bank;
+mod spare_files;
 pub(crate) mod storage;
 #[cfg(test)]
 #[path = "../../tests/support/raft_storage_fault.rs"]
