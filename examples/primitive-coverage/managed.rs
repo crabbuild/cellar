@@ -143,7 +143,19 @@ pub async fn provision_namespaces(
                         &FleetNodeSpec {
                             node: NodeId::new(id(&voter.node)?)?,
                             disk: DiskLineage::new(id(&voter.disk)?)?,
-                            physical_host: physical_host()?,
+                            physical_host: match &config.queue_disaster {
+                                Some(setup) => {
+                                    let hosts = setup
+                                        .hosts
+                                        .as_ref()
+                                        .context("missing recovery engine identities")?;
+                                    ensure!(hosts[0] != hosts[1], "recovery engine reused");
+                                    IncarnationId::new(id(
+                                        &hosts[usize::from(index >= INITIAL_VOTERS as u8)]
+                                    )?)?
+                                }
+                                None => physical_host()?,
+                            },
                             label: voter.label.clone(),
                             server_name: "localhost".into(),
                             capability_digest: capability,

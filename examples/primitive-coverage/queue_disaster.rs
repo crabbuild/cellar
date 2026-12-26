@@ -26,6 +26,8 @@ use std::path::Path;
 pub struct Deployment {
     pub replacement: bool,
     #[serde(default)]
+    pub hosts: Option<[String; 2]>,
+    #[serde(default)]
     pub additional: Vec<crate::configuration::Voter>,
     pub targets: [String; 3],
     pub public: [u8; 32],
@@ -150,12 +152,12 @@ pub async fn plan(
     Ok(plans)
 }
 
-fn destination(
+// The inventory has an exclusive writer lock. All namespace seeds on
+// this node retain clones of one store until the replica log closes.
+fn inventories(
     root: &Path,
-    route: cellar::raft::verification::cell_groups::GroupRoute,
     layout: RaftImageStorage,
-) -> Result<(CellGroupArchiveStore, ScratchPool)> {
-    let bounds = limits(Target::Events);
+) -> Result<(CellGroupApplyImages, ScratchPool)> {
     let filesystem = cellar::asyncrt::fs();
     let scratch = ScratchPool::new(ScratchLimits {
         max_bytes: 32 * 1024 * 1024,
@@ -183,6 +185,16 @@ fn destination(
             cache: archive::cache_limits(),
         },
     };
+    Ok((images, scratch))
+}
+
+fn destination(
+    root: &Path,
+    route: cellar::raft::verification::cell_groups::GroupRoute,
+    images: CellGroupApplyImages,
+) -> Result<CellGroupArchiveStore> {
+    let bounds = limits(Target::Events);
+    let filesystem = cellar::asyncrt::fs();
     let h = route.history;
     let pages = root
         .join("groups")
@@ -205,7 +217,7 @@ fn destination(
         bounds.entries,
         bounds.max_effect_rows,
     )?;
-    Ok((store, scratch))
+    Ok(store)
 }
 
 pub async fn restore(
@@ -238,6 +250,18 @@ pub async fn restore(
         )
     };
     let result = async {
+        let layout = config.image_storage()?;
+        let root = path.join("raft-cells");
+        let stores = if publish {
+            None
+        } else {
+            let path = root.clone();
+            Some(
+                domain
+                    .blocking(move || inventories(&path, layout))?
+                    .await??,
+            )
+        };
         for (&ns, plan) in namespaces.iter().zip(plans) {
             let dir = directory(config, domain, ns, plan.schema).await?;
             let request = dir.decode_group_recovery(&hex::decode(plan.request)?)?;
@@ -250,7 +274,6 @@ pub async fn restore(
                 .with_certificate(plan.certificate)?;
             let archives = CellGroupArchivePool::new(Default::default())?;
             if let Some(log) = &log {
-                let layout = config.image_storage()?;
                 let (receiver, _scratch, _private) =
                     archive::receiver(domain, path, request.source().route().clone(), layout)
                         .await?;
@@ -259,10 +282,11 @@ pub async fn restore(
                     domain, &archives, &tails, &request, receiver, &authority,
                 ))
                 .await?;
-                let root = path.join("raft-cells");
+                let (images, scratch) = stores.clone().context("missing node inventory")?;
+                let root = root.clone();
                 let route = request.replacement().route().clone();
-                let (store, scratch) = domain
-                    .blocking(move || destination(&root, route, layout))?
+                let store = domain
+                    .blocking(move || destination(&root, route, images))?
                     .await??;
                 let prepared = CellGroupRecoveryPool::new(Default::default())?
                     .prepare(domain, proof, store, scratch, path.into())

@@ -890,6 +890,7 @@ def main():
     docker = parser.add_argument_group("Docker platform")
     docker.add_argument("--image", help="the primitive coverage image's immutable ID (sha256:...)")
     docker.add_argument("--colima-profile", help="the dedicated cellar-multi-raft Colima profile")
+    docker.add_argument("--replacement-profile", help="dedicated second Colima engine for managed disaster")
     docker.add_argument("--colima-home", type=Path, help="the Colima home that holds the profile")
     args = parser.parse_args()
     try:
@@ -999,6 +1000,8 @@ def main():
             require(not dirty, "The Docker platform runs only a committed, clean source")
             event_append_reply = outbox_reply_build(executions)
             lab = Colima(args.colima_profile, args.colima_home)
+            if args.replacement_profile:
+                lab.replacement = Colima(args.replacement_profile, args.colima_home)
             guest = allocate_guest_run(lab)
             voter_slots = max(execution_slots(planned)[0] for planned in executions)
             manifest = source_manifest(revision=revision)

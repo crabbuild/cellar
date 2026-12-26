@@ -9,7 +9,7 @@ use crate::{
 use anyhow::{ensure, Context as _, Result};
 use cellar::{
     raft::{
-        hosting::{Catalog, RaftCellsOperator, RouteEpoch},
+        hosting::{Catalog, CellGroupControllerError, RaftCellsOperator, RouteEpoch, RuntimeError},
         verification::cell_groups::*,
     },
     sdk::{consensus::*, ExecutionDomain},
@@ -218,10 +218,19 @@ impl Controller<'_> {
                     .await?
             }
             "quorum" => {
-                member
+                // The leader becomes visible before its first current-term
+                // commit. Poll membership until the leader can prove this cut.
+                match member
                     .group(child()?)?
                     .record_unmanaged_child_quorum(&plan, TIMEOUT)
-                    .await?;
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(CellGroupControllerError::Runtime(
+                        RuntimeError::NotReady | RuntimeError::NotLeader,
+                    )) => return Ok(json!({"ok":false})),
+                    Err(error) => return Err(error.into()),
+                }
             }
             "publish" => {
                 let holds = dir.sealed_source_holds(&plan).await?;

@@ -1,7 +1,6 @@
 # Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 """Closed inventory for one primitive deployment's cold restore."""
-import hashlib
 import json
 from pathlib import Path
 import secrets
@@ -12,7 +11,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "perf"))
 from group_fence import Launcher, PURPOSE, fence_and_delete
 from managed_group_fence import ManagedLauncher
-from primitive_lab import Operator, redact, require
+from primitive_lab import redact, require
 from raft_disaster import LABEL, command
 
 
@@ -40,6 +39,10 @@ class Recovery:
             "public": self.public, "replacement": bool(start), "targets": [v["node"] for v in roster[3:]]})
 
         if self.managed:
+            remote = self.owner.replacement
+            config["queue_disaster"]["hosts"] = remote.hosts
+            if start:
+                config["store"] = dict(config["store"], endpoint=f"http://{remote.store_host}:{self.owner.store_port}")
             if slot == 3:
                 config["admin"] = {"listen": self.owner.address(3, "admin"), "state": voters[3]["disk"] + "/operator"}
             if slot < 3:
@@ -62,11 +65,13 @@ class Recovery:
         slot = voter["slot"]
         name = f"cprim-{owner.ident}-slot-{slot}"
         identity = {key: voter["identity"][key] for key in ("node", "disk")}
-        identity["physical_host"] = hashlib.sha256(b"cellar-primitive-coverage/shared-host").hexdigest()[:32]
+        if self.managed:
+            identity["physical_host"] = owner.replacement.hosts[int(slot >= 3)]
         if slot >= 3:
             require(self.managed, "Unplanned recovery launch")
+            arguments[1:1] = owner.replacement.publish(slot)
             return self.launcher.launch(1, name, voter["disk"],
-                lambda: owner.lab.docker(*arguments, environment=environment), identity=identity)
+                lambda: owner.replacement.target.lab.docker(*arguments, environment=environment), identity=identity)
         # Report attempt ordinals can recur in another campaign. Never
         # reuse a retained disk or treat it as part of this fence set.
         volume = f"{name}-data-{secrets.token_hex(12)}"
@@ -138,7 +143,7 @@ class Recovery:
         return {"process": process}
 
     def stable(self, slot, action, body):
-        owner = self.owner
+        owner = self.owner.replacement.target if slot >= 3 else self.owner
         address = owner.address(slot, "ingress")
         code, out, _ = owner.lab.guest(
             f'printf "authorization: Bearer %s\\n" {shlex.quote(owner.secrets["token"])} | '
@@ -170,21 +175,21 @@ class Recovery:
             inventory = self.launcher.bind(digest, challenge)
             require(len(inventory) == 3 and {v for v, _ in inventory} == erased,
                     "Challenge does not cover every original writer")
-            erasure = self.launcher.fence(digest, owner.lab.docker)
+            erasure = self.launcher.fence(digest, self.owner.lab.docker)
             (owner.private / f"erasure-{index}.json").write_text(json.dumps(erasure))
             if index == 0:
                 for v in old:
                     del owner.containers[f"slot-{v['slot']}"]
                     v["container"] = None
+                owner = self.owner.replacement.target
                 for v in targets:
                     owner.start_container(v)
-                operator = Operator(owner.execute, owner.put, f"http://{owner.address(3, 'admin')}",
-                                    owner.secrets["token"])
+                operator = self.owner.replacement.operator()
                 for v in targets:
                     owner.wait(v, 80, ready=False, restart_exits=False)
                     record = owner.identity(v, v["voter_sha256"])
                     require(record["id"] == v["plan"]["id"], "Changed managed target")
-                    operator.admit(v["slot"], v["identity"]["node"], owner.capacity)
+                    operator.admit(v["slot"], v["identity"]["node"], self.owner.replacement.capacity)
             body = {"index": index, "selection": proof["selection"]}
             body.update(self.stable(3, "fence", {**body, "certificate": self.certificate(digest)}))
             commitments = {self.stable(slot, "seed", body)["commitment"] for slot in range(3, 6)}

@@ -238,9 +238,13 @@ class Docker:
                         "secret": secrets.token_hex(32), "version_key": secrets.token_hex(32)}
         self.labels = ["--label", f"{LABEL}={ident}"]
         self.recovery = None
+        self.replacement = None
         if deployment.get("queue_disaster"):
             from primitive_disaster import Recovery
             self.recovery = Recovery(self)
+            if self.mode == "managed":
+                from primitive_recovery_host import Replacement
+                self.replacement = Replacement(self, getattr(self.lab, "replacement", None))
 
     def secret_values(self):
         return list(self.secrets.values())
@@ -276,6 +280,8 @@ class Docker:
         self.networks.append(self.storage_network)
 
     def storage_endpoint(self):
+        if getattr(self, "remote_store", None):
+            return self.remote_store
         return f"http://{self.storage_prefix}.2:9000"
 
     def attachments(self, suffix):
@@ -284,6 +290,7 @@ class Docker:
 
     def start_rustfs(self):
         port, = free_ports(1)
+        self.store_port = port
         name = f"cprim-{self.ident}-rustfs"
         self.containers["rustfs"] = self.lab.docker(
             "run", "--detach", "--name", name, *self.labels, "--label", f"{ROLE}=rustfs",
@@ -345,6 +352,8 @@ class Docker:
         self.lab.run(f"mkdir -p {' '.join(shlex.quote(voter['disk'] + '/node') for voter in voters)} "
                      f"{shlex.quote(self.root + '/cli')} && chmod 700 {shlex.quote(self.root)}/*")
         self.voters = voters
+        if self.replacement:
+            self.replacement.stage(files, voters)
 
     def provision(self):
         """Declare the namespaces with the voter's `provision` mode, from the guest."""
@@ -697,11 +706,13 @@ done''', timeout=20)
             voter["role"] = "voter"
         for voter in standby:
             voter["role"] = "standby"
-        for voter in self.voters:
+        target = self.replacement.target if self.replacement else self
+        for voter in initial:
             self.create(voter)
         for voter in standby:
+            target.create(voter)
             voter["voter_sha256"] = voter_sha256
-            voter["process"] = self.observe_standby(voter, voter_sha256)
+            voter["process"] = target.observe_standby(voter, voter_sha256)
         started = time.monotonic()
         events = self.deployment.get("target") == "events"
         # Managed boots serialize fleet catalog updates. A fixed roster
@@ -746,6 +757,12 @@ done''', timeout=20)
                 "peer": self.address(slot, "internal")}})
         if self.mode == "managed":
             records[0]["endpoints"]["admin"] = f"http://{self.address(0, 'admin')}"
+        if self.replacement:
+            for record in records[3:]:
+                i = record["slot"]
+                ingress = self.replacement.endpoint(i, "ingress")
+                record["endpoints"].update(public=self.replacement.endpoint(i, "public"),
+                                           command=ingress, observation=ingress + "/observe")
         return processes, records, {"container": self.containers["rustfs"], **store}
 
     def control_error(self, error):
@@ -1093,6 +1110,10 @@ cat offset-ms
         beside the exits, and the execution's journal is closed last.
         """
         results, failures = {}, []
+        if self.replacement:
+            results.update(self.replacement.stop())
+            failures.extend(results.pop("teardown", []))
+            self.voters = self.voters[:INITIAL_VOTERS]
 
         def attempt(step, *args, **options):
             try:
@@ -1144,6 +1165,8 @@ cat offset-ms
                 with self.journal_path.open("a", encoding="utf-8") as journal:
                     for event in self.clock_events:
                         journal.write(json.dumps(event) + "\n")
+        if self.replacement:
+            self.replacement.join_journals()
         if failures:
             results["teardown"] = failures
         return results
