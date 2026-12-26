@@ -9,7 +9,7 @@ use std::io::{Read, Write};
 use wasmtime::SharedMemory;
 
 const PAGE: usize = 4096;
-const ZERO: [u8; 65536] = [0; 65536];
+static ZERO: [u8; 65536] = [0; 65536];
 
 #[derive(Debug, PartialEq)]
 pub(in crate::unkernel) struct Memory {
