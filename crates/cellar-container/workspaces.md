@@ -57,7 +57,7 @@ database. A disconnected VM may still compute locally until stopped.
 
 Shared Ethernet, helper grants and writable volumes are excluded. Keep
 background processes quiescent between commands. Recovery restores the last
-committed command boundary. Uncommitted background activity can disappear.
+committed command boundary.
 
 Set a [gateway policy](unkernel.md#policy-controlled-internet-gateway) for
 the cell **before creating the base**. Linux enumerates devices at first boot.
@@ -85,7 +85,9 @@ The example requires an explicit TCP pin for `mirror.test` on port 80.
 Only boot DHCP is serviced for an offline base. Each online command starts
 from committed state with a fresh switch, lease and current cell policy.
 The host closes its sockets and takes the guest link down before capture.
-Online workspace commands retire the VM. Remote effects can survive failure.
+Online workspace commands retire the VM.
+
+Remote effects can survive failure.
 Do not keep guest network clients, cached DNS results or credentials in
 templates. See the [restart and revocation test](tests/support/gateway_resume.rs).
 
