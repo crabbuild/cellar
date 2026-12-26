@@ -6,7 +6,7 @@ use super::{
     native_cell::{CellRpcActivation, CellRpcFactory, CellRpcMethod, NativeCellFactory},
     CommandId, Durability,
 };
-use crate::application::HandlerFuture;
+use crate::application::{cell_queue, HandlerFuture};
 use crate::raft::version::CellVersionObservation;
 use crate::storage::{CommandInputs, CommandTransaction, ImmutableQuery, QueryFrame};
 use cellar_logic::{
@@ -539,6 +539,7 @@ pub struct RaftClass {
     outbox: Option<Arc<super::RaftOutbox>>,
     cell_factory: Option<Arc<CellRpcFactory>>,
     filesystem: Option<crate::application::filesystem::Policy>,
+    cell_queues: Arc<cell_queue::Policies>,
     event_log: Option<crate::application::event_log::Policy>,
     cell_storage: Option<crate::application::cell_storage::Capabilities>,
     providers: Arc<crate::application::container_bindings::ProviderDeclarations>,
@@ -679,6 +680,7 @@ impl RaftClass {
             outbox: None,
             cell_factory: None,
             filesystem: None,
+            cell_queues: Arc::default(),
             event_log: None,
             cell_storage: None,
             providers: Arc::default(),
@@ -739,6 +741,24 @@ impl RaftClass {
         Ok(self)
     }
 
+    /// Register a named queue. Automatic delivery needs an ordinary Cell factory.
+    pub fn cell_queue(
+        mut self,
+        name: impl Into<String>,
+        policy: cell_queue::Policy,
+    ) -> Result<Self, RegistrationError> {
+        if self.cell_factory.is_some() {
+            return Err(RegistrationError::Invalid("cell queue registration"));
+        }
+        cell_queue::register(Arc::make_mut(&mut self.cell_queues), name.into(), policy)
+            .map_err(|_| RegistrationError::Invalid("cell queue policy or name"))?;
+        if policy.automatic && !self.has_native_callbacks() {
+            self.install_native_callbacks();
+        }
+        self.bind_command_manifest();
+        Ok(self)
+    }
+
     /// Enable a transactional event log for this class. The policy and log
     /// format participate in namespace compatibility.
     pub fn event_log(
@@ -776,7 +796,10 @@ impl RaftClass {
     }
 
     fn has_local_storage_policy(&self) -> bool {
-        self.filesystem.is_some() || self.event_log.is_some() || self.cell_storage.is_some()
+        !self.cell_queues.is_empty()
+            || self.filesystem.is_some()
+            || self.event_log.is_some()
+            || self.cell_storage.is_some()
     }
 
     fn configure_local_storage(
@@ -790,6 +813,18 @@ impl RaftClass {
             *storage.resources().filesystem_policy.lock().unwrap() = Some(
                 crate::application::filesystem::RaftPolicy::new(policy, identity),
             );
+        }
+        if !self.cell_queues.is_empty() {
+            storage
+                .resources()
+                .cell_queues
+                .get_or_init(|| self.cell_queues.clone());
+            if !read_only && self.has_native_callbacks() {
+                storage
+                    .resources()
+                    .durable_callbacks
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
         }
         if let Some(policy) = self.event_log {
             storage.resources().event_log_policy.get_or_init(|| policy);
@@ -1715,6 +1750,7 @@ impl RaftClass {
             outbox: self.outbox.clone(),
             cell_factory: self.cell_factory.clone(),
             filesystem: self.filesystem,
+            cell_queues: self.cell_queues.clone(),
             event_log: self.event_log,
             cell_storage: self.cell_storage,
             providers: self.providers.clone(),
@@ -2829,6 +2865,16 @@ impl RaftClass {
             hash.update(b"filesystem-1");
             hash.update(policy.creation_mask.to_be_bytes());
             hash.update([u8::from(policy.read_only)]);
+        }
+        for (name, policy) in self.cell_queues.iter() {
+            hash.update(b"cell-queue-1");
+            hash.update((name.len() as u64).to_be_bytes());
+            hash.update(name.as_bytes());
+            hash.update(policy.max_messages.to_be_bytes());
+            hash.update(policy.max_message_bytes.to_be_bytes());
+            hash.update(policy.max_attempts.to_be_bytes());
+            hash.update(policy.visibility_timeout_ms.to_be_bytes());
+            hash.update([u8::from(policy.automatic)]);
         }
         if let Some(policy) = self.event_log {
             hash.update(b"cell-event-log-1");

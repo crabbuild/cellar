@@ -33,7 +33,7 @@ stateDiagram-v2
     Electing --> Serving: a majority accepts a new term
 ```
 
-1. The fleet catalog reserves its only disruption slot, so no node leaves meanwhile.
+1. For managed groups the fleet catalog reserves its only disruption slot, so no node leaves meanwhile.
 2. The leader commits a park entry and stops taking work.
 3. Every voter, not only a majority, syncs its agreement to disk.
 4. The leader turns the agreements into a certificate and sends it to each voter.
@@ -52,7 +52,12 @@ the others.
 
 ## Use it
 
-The group must belong to a [fleet catalog](fleet-operations.md). Write one request file
+For an unmanaged three-voter group, call `RaftGroupHandle::park_unmanaged` on
+the leader with a proposal ID, the observed applied position, membership revision
+and timeout. The leader verifies the selected route and quorum before parking.
+A timeout leaves the outcome unknown. Due work can wake either kind of group.
+
+For the CLI, the group must belong to a [fleet catalog](fleet-operations.md). Write one request file
 and keep it, because every later command needs the same values:
 
 ```json

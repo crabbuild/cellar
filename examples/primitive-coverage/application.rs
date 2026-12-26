@@ -220,6 +220,8 @@ fn probe(
 
 /// A probe cell runs the same operations as the stateless handlers.
 struct Probe {
+    queue_successor: bool,
+    callback: Option<Arc<crate::queue_callback::Gate>>,
     target: Target,
     supervised_ports: bool,
     binding_capacity: Option<Arc<binding_capacity::Cut>>,
@@ -230,6 +232,11 @@ impl Cell for Probe {
     fn invoke(self: Arc<Self>, context: Context, invocation: Invocation) -> HandlerFuture<Output> {
         Box::pin(async move {
             let (method, input) = match invocation {
+                Invocation::CellQueue(job) if self.target == Target::Events => {
+                    let gate = self.callback.as_ref().context("missing queue gate")?;
+                    return crate::cell_queue::deliver(&context, job, self.queue_successor, gate)
+                        .await;
+                }
                 Invocation::CellRpc {
                     method,
                     args: RpcData::Json(input),
@@ -241,6 +248,11 @@ impl Cell for Probe {
                 }
                 _ => anyhow::bail!("probe cells accept JSON cell RPC only"),
             };
+            if method == crate::queue_callback::HOLD {
+                let gate = self.callback.clone().context("events fixture required")?;
+                let value = gate.invoke(&context, &input).await?;
+                return Ok(Output::Rpc(RpcData::Json(value.to_string())));
+            }
             if let Some(peer) = self
                 .case12_peer
                 .filter(|_| matches!(method.as_str(), case12::AUXILIARY | case12::CODECS))
@@ -403,6 +415,8 @@ pub fn application(
     if let Some(effects) = &effects {
         native = events::declare(native, effects.occupancy())?;
     }
+    let queue_successor = effects.as_ref().is_some_and(|e| e.queue_successor);
+    let callback = effects.as_ref().map(|effects| effects.callback.clone());
     let native = native.raft_cell(
         probe(
             target,
@@ -413,6 +427,8 @@ pub fn application(
         )?,
         move |_, _| {
             Ok(Arc::new(Probe {
+                queue_successor,
+                callback: callback.clone(),
                 target,
                 supervised_ports,
                 binding_capacity: binding_capacity.clone(),

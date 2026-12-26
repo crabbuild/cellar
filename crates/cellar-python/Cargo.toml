@@ -97,6 +97,11 @@ name = "python-offered-load"
 path = "../../tools/python/offered_load.rs"
 
 [[example]]
+name = "cellar-primitive-python-cell-queue"
+path = "../../examples/primitive-guest-storage/python_cell_queue.rs"
+required-features = ["embed"]
+
+[[example]]
 name = "cellar-primitive-python-storage"
 path = "../../examples/primitive-guest-storage/python_voter.rs"
 required-features = ["embed"]

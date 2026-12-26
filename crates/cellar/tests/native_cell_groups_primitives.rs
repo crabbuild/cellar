@@ -36,6 +36,8 @@ mod primitive_binding_capacity;
 mod primitive_case12;
 #[path = "support/cell_group_primitive_catalog.rs"]
 mod primitive_catalog;
+#[path = "support/cell_group_primitive_cell_queue.rs"]
+mod primitive_cell_queue;
 #[path = "support/cell_group_primitive_docker_lab.rs"]
 mod primitive_docker_lab;
 #[path = "support/cell_group_primitive_driver.rs"]
@@ -535,7 +537,10 @@ async fn primitives_queue_leases_ack_retry_and_dead_letter() -> Result<()> {
     };
     primitive_driver::run_execution(
         case,
-        vec![Box::new(primitive_queue::Queue::default())],
+        vec![
+            Box::new(primitive_queue::Queue::default()),
+            Box::new(primitive_cell_queue::Jobs::default()),
+        ],
         execution,
     )
     .await
@@ -558,6 +563,16 @@ async fn primitives_event_stream_outbox_inbox_replay() -> Result<()> {
     .await
 }
 
+/// Deployment bounds for the root CellQueue. Other entries still require their own driver.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn primitives_capability_inventory_and_deployment_bounds() -> Result<()> {
+    primitive_driver::run_case(
+        "primitives_capability_inventory_and_deployment_bounds",
+        vec![Box::new(primitive_cell_queue::Jobs::bounds())],
+    )
+    .await
+}
+
 /// CG-17 case 30 exercises public KV and Queue timers in the runner.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn primitives_clock_discontinuities_and_timer_generations() -> Result<()> {
@@ -566,6 +581,7 @@ async fn primitives_clock_discontinuities_and_timer_generations() -> Result<()> 
         vec![
             Box::new(primitive_kv::KvBinding::default()),
             Box::new(primitive_queue::Queue::default()),
+            Box::new(primitive_cell_queue::Jobs::default()),
         ],
     )
     .await
@@ -594,6 +610,7 @@ async fn primitives_leader_loss_quorum_refusal_and_restart() -> Result<()> {
             Box::new(primitive_kv_operator::KvOperator::default()),
             Box::new(primitive_kv_identity::KvIdentity::default()),
             Box::new(primitive_queue::Queue::default()),
+            Box::new(primitive_cell_queue::Jobs::default()),
         ],
         execution,
     )
@@ -607,6 +624,41 @@ mod campaign;
 #[ignore = "requires every coverage cell at the same source"]
 fn primitives_complete_coverage_evidence() -> Result<()> {
     campaign::verify("primitives_complete_coverage_evidence")
+}
+
+/// Each lifecycle case takes an exact plan. Without one only the inventory
+/// contract is checked, just as for the existing retry and clock drivers.
+macro_rules! cell_queue_cases {
+    ($($case:ident,)+) => {
+        $(
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn $case() -> Result<()> {
+                primitive_driver::run_case(
+                    stringify!($case),
+                    vec![Box::new(primitive_cell_queue::Jobs::default())],
+                ).await
+            }
+        )+
+    };
+}
+
+cell_queue_cases! {
+    primitives_archive_outage_reclaim_and_recovery,
+    primitives_due_work_recovery_without_requests,
+    primitives_schema_definition_and_deployment_changes,
+    primitives_async_callbacks_commit_and_retry,
+    primitives_async_nested_transactions_and_output_gates,
+    primitives_cancellation_capacity_and_joined_shutdown,
+}
+
+#[tokio::test]
+async fn primitives_fleet_bucket_regression_and_no_fallback() -> Result<()> {
+    primitive_cell_queue::ordinary("primitives_fleet_bucket_regression_and_no_fallback").await
+}
+
+#[tokio::test]
+async fn primitives_feature_modes_and_cutover() -> Result<()> {
+    primitive_cell_queue::ordinary("primitives_feature_modes_and_cutover").await
 }
 
 /// Formal CG-17 cases with no delivered driver for any of their cells. Each
@@ -626,10 +678,6 @@ macro_rules! blocked_cases {
 }
 
 blocked_cases! {
-    primitives_capability_inventory_and_deployment_bounds =>
-        "blocked: no deployment-bounds driver",
-    primitives_async_callbacks_commit_and_retry =>
-        "blocked: no async callback driver",
     primitives_workflow_steps_waits_retries_and_cancel =>
         "blocked: no Workflow driver",
     primitives_alarms_cron_occurrence_identity =>
@@ -646,32 +694,18 @@ blocked_cases! {
         "blocked: no public ingress driver for the CLI and admin paths",
     primitives_split_merge_placement_and_wakeup =>
         "blocked: no movement fault driver",
-    primitives_archive_outage_reclaim_and_recovery =>
-        "blocked: no archive outage fault driver",
     primitives_zero_quorum_fresh_incarnation =>
         "blocked: no zero-quorum disaster driver",
-    primitives_cancellation_capacity_and_joined_shutdown =>
-        "blocked: no shutdown fault driver",
-    primitives_feature_modes_and_cutover =>
-        "blocked: no feature-mode or compatibility slot plan",
     primitives_activation_storage_backend_bridge =>
         "blocked: no SQL effect bridge driver",
-    primitives_async_nested_transactions_and_output_gates =>
-        "blocked: no nested transaction driver",
     primitives_external_execution_fence_and_reconciliation =>
         "blocked: no external fence driver",
-    primitives_due_work_recovery_without_requests =>
-        "blocked: no due-work driver",
     primitives_payload_reference_publication_and_gc =>
         "blocked: no Blob payload driver",
     primitives_filesystem_descriptors_transactions_and_gc =>
         "blocked: no filesystem driver",
     primitives_receipt_retention_pruning_and_recreation =>
         "blocked: no receipt horizon driver",
-    primitives_schema_definition_and_deployment_changes =>
-        "blocked: no schema change driver",
-    primitives_fleet_bucket_regression_and_no_fallback =>
-        "blocked: no Fleet or bucket compatibility slot plan",
 }
 
 /// Every formal CG-17 case in tasks.json is a named entry point of this
@@ -1005,6 +1039,8 @@ mod binding_profile;
 mod binding_reads;
 #[path = "support/cell_group_binding_recovery.rs"]
 mod binding_recovery;
+#[path = "support/cell_group_cell_queue.rs"]
+mod cell_group_cell_queue;
 #[path = "support/cell_group_live_binding_recovery.rs"]
 mod live_binding_recovery;
 

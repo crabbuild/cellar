@@ -109,7 +109,7 @@ fn callback_claim_uses_its_bounded_execution_lease() -> Result<()> {
 
 #[test]
 fn queue_wakes_coalesce_only_before_claim_and_preserve_new_obligations() -> Result<()> {
-    for reason in ["queue", "filesystem"] {
+    for reason in ["queue", "cell-queue", "filesystem"] {
         let db = Connection::open_in_memory()?;
         arm_maintenance(&db, reason, 10)?;
         let original = due(&db, 10)?.unwrap();

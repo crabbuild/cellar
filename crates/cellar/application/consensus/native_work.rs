@@ -99,7 +99,7 @@ fn table_exists(db: &Connection, table: &str) -> Result<bool> {
 
 fn install(db: &Connection) -> Result<()> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS __sys_raft_native_work (
-        reason TEXT PRIMARY KEY CHECK(reason IN ('alarm','queue','filesystem','outbox','stream-maintenance','resource-reconciliation','sandbox-cleanup','websocket-lease')),
+        reason TEXT PRIMARY KEY CHECK(reason IN ('alarm','queue','cell-queue','filesystem','outbox','stream-maintenance','resource-reconciliation','sandbox-cleanup','websocket-lease')),
         generation BLOB NOT NULL CHECK(typeof(generation)='blob' AND length(generation)=16),
         due INTEGER NOT NULL CHECK(typeof(due)='integer' AND due>=0),
         scheduled_ms INTEGER NOT NULL CHECK(typeof(scheduled_ms)='integer' AND scheduled_ms>=0),
@@ -118,6 +118,7 @@ fn validate(reason: &str) -> Result<()> {
             reason,
             "alarm"
                 | "queue"
+                | "cell-queue"
                 | "filesystem"
                 | "outbox"
                 | "stream-maintenance"

@@ -41,7 +41,7 @@ DOCUMENTED_REFUSALS = {"cellar::sdk::sql::Database::dump": "SQL_ERROR"}
 FAMILIES = {"storage-sql-kv", "queue", "event-stream", "workflow", "alarms-cron",
             "filesystem", "payload", "http-rpc", "websocket", "container", "other"}
 STATEFUL_FAMILIES = FAMILIES - {"http-rpc", "websocket", "other"}
-CLOCK_ENTRIES = {"kv-binding", "queue", "workflow", "alarms-cron"}
+CLOCK_ENTRIES = {"cell-queue", "kv-binding", "queue", "workflow", "alarms-cron"}
 CLOCK_DIRECTIONS = {"clock-forward", "clock-backward"}
 KV_TTL_READBACKS = {"kv-ttl-absent", "kv-ttl-survived"}
 KV_OPERATOR_VALUE_BYTES = 1024 * 1024 + 1
@@ -71,7 +71,7 @@ SCOPED_SCENARIOS = {
     "bounds": (
         "primitives_capability_inventory_and_deployment_bounds",
         ("bounds-refused", "fallback-absent", "bounds-admitted", "provenance-refused"),
-        {"alarms-cron", "auxiliary", "blob", "cell-event-log", "cell-kv-sql", "cell-storage",
+        {"alarms-cron", "auxiliary", "blob", "cell-event-log", "cell-kv-sql", "cell-queue", "cell-storage",
          "cell-workflow", "codecs", "container", "event-catalog", "event-stream", "filesystem", "http-rpc",
          "kv-binding", "kv-operator-revisions", "kv-stateless-identity", "named-cell-bindings",
          "outbox-inbox", "public-ingress", "queue", "raft-sql-effects", "sql-binding", "websocket",
@@ -81,7 +81,7 @@ SCOPED_SCENARIOS = {
         "primitives_async_callbacks_commit_and_retry",
         ("callback-held", "await-unlocked", "callback-reentered", "callback-cancelled",
          "commit-reply-lost", "leader-killed", "same-id-reconciled"),
-        {"alarms-cron", "blob", "cell-event-log", "cell-kv-sql", "cell-storage", "cell-workflow",
+        {"alarms-cron", "blob", "cell-event-log", "cell-kv-sql", "cell-queue", "cell-storage", "cell-workflow",
          "container", "event-stream", "filesystem", "kv-binding", "kv-stateless-identity",
          "named-cell-bindings", "outbox-inbox", "queue", "raft-sql-effects", "sql-binding", "workflow"},
     ),
@@ -96,7 +96,7 @@ SCOPED_SCENARIOS = {
         ("transaction-held", "leader-killed", "continuation-released", "stale-settlement-refused",
          "output-gated", "commit-reply-lost", "submitted-ambiguous", "rejection-proven",
          "same-id-reconciled"),
-        {"cell-event-log", "cell-kv-sql", "cell-storage", "cell-workflow", "filesystem",
+        {"cell-event-log", "cell-kv-sql", "cell-queue", "cell-storage", "cell-workflow", "filesystem",
          "raft-sql-effects", "sql-binding"},
     ),
     "fence": (
@@ -109,7 +109,7 @@ SCOPED_SCENARIOS = {
         "primitives_due_work_recovery_without_requests",
         ("work-due", "leader-killed", "parked", "woken", "work-resumed", "generation-isolated",
          "undeployed"),
-        {"alarms-cron", "container", "event-stream", "filesystem", "outbox-inbox", "queue", "workflow"},
+        {"alarms-cron", "cell-queue", "container", "event-stream", "filesystem", "outbox-inbox", "queue", "workflow"},
     ),
     "horizon": (
         "primitives_receipt_retention_pruning_and_recreation",
@@ -122,7 +122,7 @@ SCOPED_SCENARIOS = {
         "primitives_schema_definition_and_deployment_changes",
         ("obligations-pending", "schema-changed", "change-refused", "mixed-refused",
          "stale-executor-refused", "undeployed", "redeployed", "obligations-resumed"),
-        {"alarms-cron", "blob", "cell-event-log", "cell-kv-sql", "cell-storage", "cell-workflow",
+        {"alarms-cron", "blob", "cell-event-log", "cell-kv-sql", "cell-queue", "cell-storage", "cell-workflow",
          "container", "event-stream", "filesystem", "named-cell-bindings", "outbox-inbox", "queue",
          "raft-sql-effects", "sql-binding", "workflow"},
     ),
@@ -203,6 +203,17 @@ GUEST_QUEUES = {
 }
 GUEST_QUEUE_PUBLISHED = (("original", "ack"), ("dead", "retry"), ("filler", "ack"), ("pair-first", "batch"),
                          ("pair-second", "batch"))
+CELL_QUEUE_APPS = {"javascript": "cell_queue.mjs", "python": "cell_queue.py"}
+
+
+def verify_cell_queue_app(data, source_inputs, feature):
+    name = CELL_QUEUE_APPS[feature]
+    files = unpack_storage(data, [name], feature)
+    path = f"examples/primitive-guest-storage/{name}"
+    require(sha(files[name]) == source_inputs.get(path),
+            f"CellQueue {feature} handler differs from committed source")
+
+
 NODE_STORAGE_FILES = {
     "app.mjs": "examples/primitive-guest-storage/app.mjs",
     "package.json": "examples/primitive-guest-storage/package.json",
@@ -1714,7 +1725,8 @@ ACTIVITY_REFUSALS = {"cellar::sdk::storage::SqlCursorRefusal": "CountLimit",
                      "cellar::sdk::event_log::Error": "CursorExpired",
                      "cellar::sdk::cell_storage::Error": "ReadOnly",
                      "cellar::sdk::TransactionStorage::fs": "CapabilityMissing"}
-EVENT_REPLAYS = {"outbox-inbox": "cellar::sdk::CommandContext::emit",
+EVENT_REPLAYS = {"cell-queue": "cellar::sdk::cell_queue::CellQueue::enqueue_at",
+                 "outbox-inbox": "cellar::sdk::CommandContext::emit",
                  "cell-event-log": "cellar::sdk::event_log::EventLog::append",
                  "cell-kv-sql": "cellar::sdk::cell_storage::Kv::put_json",
                  "cell-storage": "cellar::sdk::Storage::put_many_json",
@@ -1744,6 +1756,29 @@ def check_event_retry(ledger, observations, entry, scenario, config):
             "Replay identity lacks its original committed command")
     if entry["id"] in ACTIVITY_ENTRIES:
         check_log_window(ledger["records"], entry, events[0]["subjects"][0], config)
+    elif entry["id"] == "cell-queue":
+        check_cell_queue_replay(ledger["records"], entry, events[0]["subjects"][0], config)
+
+
+def check_cell_queue_replay(records, entry, command, config):
+    """Bind the replayed command to its ack, exhausted retry, redrive and drained successor."""
+    path = config["path"]
+    require(path in {"sdk", "native", "axum"} and matches(command, re.compile(r"[0-9a-f]{32}:1")),
+            "Invalid cell queue command or path")
+    completed = [command, [1, 2, 1, 1], command]
+    state = [completed, [0, 0, 0], completed if config["occupancy"] == 2 else None]
+    receipt = sha(json.dumps([command, path], separators=(",", ":")).encode())
+    digest = sha(json.dumps(state, separators=(",", ":")).encode())
+    writes = {"enqueue", "enqueue_at", "enqueue_json", "ack", "pop", "retry", "redrive",
+              "dead_letter", "discard_dead_letter"}
+    require(len(records) == len(entry["symbols"]) and {row["symbol"] for row in records} == set(entry["symbols"]),
+            "Incomplete cell queue reconciliation")
+    for row in records:
+        symbol = row["symbol"]
+        kind = "committed" if symbol.rsplit("::", 1)[-1] in writes else "observed"
+        expected = {"outcome": kind, "result_sha256": receipt, "state_sha256": digest, "error_code": None}
+        require(row["identity"] == f"{command}/{symbol}" and row["observed"] == expected
+                and row["proof"] == config["minimum"], "Wrong cell queue delivery sequence, proof or receipt")
 
 
 def check_log_window(records, entry, command, config):
@@ -1928,6 +1963,11 @@ def verify_report(root, report_item, contract_bytes, cases, revision, source_inp
         verify_storage = storage_verifiers.get(entry["id"])
         if guest_sql or guest_named or guest_queue:
             verify_storage = verify_javascript_storage if config["feature"] == "javascript" else verify_python_storage
+        if entry["id"] == "cell-queue" and scenario == "compatibility" and config["feature"] in CELL_QUEUE_APPS:
+            package = selected["application"]["artifact"]
+            require(config["backend"] in ("fleet", "bucket") and package["sha256"] != selected["voter"]["artifact"]["sha256"],
+                    "Expected an ordinary CellQueue adapter and its separate handler")
+            verify_cell_queue_app(artifacts.bytes(package), inputs, config["feature"])
         if verify_storage:
             application = selected["application"]
             require(application["artifact"]["sha256"] != selected["voter"]["artifact"]["sha256"],
@@ -1946,7 +1986,7 @@ def verify_report(root, report_item, contract_bytes, cases, revision, source_inp
         check_observations(observations, config, selected, revision, case, faults,
                            guest_archive=guest_archive_retry_profile(entry["id"], scenario, config),
                            guest_sql_child=guest_sql, guest_named_child=guest_named, guest_queue=guest_queue)
-        check_journal(read_journal(artifacts.bytes(run["journal"])), observations)
+        check_journal(read_journal(artifacts.bytes(run["journal"])), observations, cell_queue=entry["id"] == "cell-queue")
         check_ledger(ledger, entry, scenario, config, revision, case, artifacts)
         check_case_ledger(ledger, observations, scenario)
         check_sql_kv_reply_recovery(ledger, observations, entry, scenario, config)
@@ -2051,7 +2091,7 @@ def retained_start_after_kill(entries, killed_at, cursor, subject):
     return None
 
 
-def check_journal(entries, observation):
+def check_journal(entries, observation, *, cell_queue=False):
     """Refuse physical faults the Docker daemon did not record, or recorded out of order."""
     voters = {process["id"] for process in observation["processes"]}
     executions = {attrs[EXECUTION_LABEL] for kind, action, subject, attrs, _ in entries
@@ -2088,6 +2128,14 @@ def check_journal(entries, observation):
             end = journal_match(entries, cursor, (("container", "start", SLOT_ROLE_LABEL, {"standby"}),), standby)
             require(end is not None, "Docker journal lacks voter-replaced standby start after the preceding fault")
             cursor = end
+            continue
+        if cell_queue and kind in ("undeployed", "redeployed"):
+            require(len(event["subjects"]) == len(voters) == 3 and set(event["subjects"]) == voters,
+                    f"{kind} must cover all original voters")
+            step = ("die", "exitCode", {"0"}) if kind == "undeployed" else ("start", None, None)
+            ends = [journal_match(entries, cursor, (("container", *step),), subject) for subject in voters]
+            require(all(ends), f"Docker journal lacks {kind} for all voters after the preceding fault")
+            cursor = max(ends)
             continue
         if kind not in JOURNAL_RULES:
             continue
@@ -2172,7 +2220,7 @@ def check_run(root, context_path, output_path, repository=ROOT, journal_path=Non
     require(observations["platform"] == context["platform"], "Observations name another platform than the runner's")
     require(observations["processes"] == context["processes"], "Observations differ from the runner's processes")
     if journal_path is not None:
-        check_journal(read_journal(Path(journal_path).read_bytes()), observations)
+        check_journal(read_journal(Path(journal_path).read_bytes()), observations, cell_queue=entry["id"] == "cell-queue")
     check_ledger(ledger, entry, scenario, config, revision, case, Artifacts(root))
     check_case_ledger(ledger, observations, scenario)
     check_sql_kv_reply_recovery(ledger, observations, entry, scenario, config)

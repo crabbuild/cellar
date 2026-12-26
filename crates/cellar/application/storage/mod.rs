@@ -56,6 +56,7 @@ pub(crate) struct Resources {
     pub(crate) facet_owner: std::sync::OnceLock<super::facets::SharedOwner>,
     pub(crate) filesystem: super::filesystem::Registry,
     pub(crate) filesystem_policy: Mutex<Option<super::filesystem::RaftPolicy>>,
+    pub(crate) cell_queues: std::sync::OnceLock<Arc<super::cell_queue::Policies>>,
     pub(crate) event_log_policy: std::sync::OnceLock<super::event_log::Policy>,
     pub(crate) cell_storage: std::sync::OnceLock<super::cell_storage::Capabilities>,
     pub(crate) event_source: std::sync::OnceLock<Arc<EventSourceConfiguration>>,

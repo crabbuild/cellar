@@ -214,7 +214,7 @@ impl RaftGroupHandle {
 
             let route = observed.root().route();
             group
-                .require_unmanaged_repair_route(route, deadline)
+                .require_unmanaged_selected_route(route, deadline)
                 .await?;
             let (physical, standby) = core
                 .transport
@@ -360,7 +360,7 @@ impl RaftGroupHandle {
         }
     }
 
-    pub(super) async fn require_unmanaged_repair_route(
+    pub(super) async fn require_unmanaged_selected_route(
         &self,
         route: &GroupRoute,
         deadline: u64,

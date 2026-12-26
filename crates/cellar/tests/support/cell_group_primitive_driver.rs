@@ -203,6 +203,16 @@ pub trait FamilyDriver: Send {
         Box::pin(async { Ok(()) })
     }
 
+    fn lifecycle<'a>(
+        &'a mut self,
+        _scenario: &'a str,
+        _plan: &'a evidence::Plan,
+        _deployment: &'a Deployment,
+        _faults: &'a mut Faults,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { anyhow::bail!("no lifecycle driver for this entry") })
+    }
+
     fn clock<'a>(
         &'a mut self,
         _plan: &'a evidence::Plan,
@@ -790,7 +800,19 @@ pub(super) async fn run_execution(
     );
     let scenario = execution.cells()[0].context().scenario.clone();
     ensure!(
-        matches!(scenario.as_str(), "retry" | "leader" | "clock")
+        (matches!(scenario.as_str(), "retry" | "leader" | "clock")
+            || (matches!(
+                scenario.as_str(),
+                "bounds"
+                    | "compatibility"
+                    | "callback"
+                    | "nested"
+                    | "shutdown"
+                    | "redeploy"
+                    | "due-work"
+                    | "archive"
+            ) && entries.len() == 1
+                && entries.contains("cell-queue")))
             && execution
                 .cells()
                 .iter()
@@ -821,6 +843,7 @@ pub(super) async fn run_execution(
     let namespaces: &[&str] = if entries.contains("queue") {
         &["probe", "queue", "dlq"]
     } else if entries.contains("outbox-inbox")
+        || entries.contains("cell-queue")
         || entries.contains("cell-kv-sql")
         || entries.contains("cell-storage")
         || entries.contains("cell-event-log")
@@ -850,6 +873,16 @@ pub(super) async fn run_execution(
             &mut faults,
         )
         .await?
+    } else if matches!(
+        scenario.as_str(),
+        "callback" | "nested" | "shutdown" | "redeploy" | "due-work" | "archive"
+    ) {
+        for driver in &mut drivers {
+            driver
+                .lifecycle(&scenario, execution.plan(), &deployment, &mut faults)
+                .await?;
+        }
+        Vec::new()
     } else if scenario == "clock" {
         for driver in &mut drivers {
             driver

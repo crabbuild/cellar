@@ -94,10 +94,11 @@ PROBE_COMPLETION = {
 # container identity before the test starts its daemon.
 SLOTS = {"retry": (3, 3), "leader": (4, 3), "movement": (4, 3), "archive": (4, 3),
          "disaster": (6, 3), "shutdown": (3, 3), "clock": (3, 3)}
-EVENT_DEPLOYMENT_ENTRIES = {"outbox-inbox", "event-stream", "event-catalog", "cell-event-log", "cell-kv-sql", "cell-storage"}
+QUEUE_LIFECYCLE = {"callback", "nested", "shutdown", "redeploy", "due-work", "archive"}
+EVENT_DEPLOYMENT_ENTRIES = {"outbox-inbox", "event-stream", "event-catalog", "cell-event-log", "cell-kv-sql", "cell-storage", "cell-queue"}
 RETRY_ENTRIES = {"sql-binding", "kv-binding", "kv-operator-revisions", "kv-stateless-identity", "queue",
                  *EVENT_DEPLOYMENT_ENTRIES}
-MANAGED_LEADER_ENTRIES = {"sql-binding", "kv-binding", "kv-operator-revisions", "kv-stateless-identity", "queue"}
+MANAGED_LEADER_ENTRIES = {"cell-queue", "sql-binding", "kv-binding", "kv-operator-revisions", "kv-stateless-identity", "queue"}
 # The deployment axes every cell of an execution shares, plus the batched
 # entry, minimum and occupancy of the default batching.
 SHARED = ("backend", "feature", "image", "namespace", "minimum", "occupancy", "provider")
@@ -212,6 +213,8 @@ def voter_deployment(planned):
         deployment["target"] = "queue"
     if planned["entry"] in EVENT_DEPLOYMENT_ENTRIES:
         deployment["target"] = "events"
+    if (planned["entry"], planned["scenario"], deployment.get("namespace")) == ("cell-queue", "leader", "unmanaged"):
+        deployment["static_repair"] = True
     if planned["scenario"] == "clock":
         deployment["clock_control"] = True
     if planned.get("case") == CASE12_RETRY_PROBE:
@@ -231,7 +234,12 @@ def voter_deployment(planned):
             deployment["binding_capacity_forwarded"] = True
     queue_retry = (planned["entry"], planned["scenario"]) == ("queue", "retry")
     # The EventStream driver redeploys every voter onto a declared successor.
-    if queue_retry or planned["entry"] == "event-stream":
+    queue_lifecycle = planned["entry"] == "cell-queue" and planned["scenario"] in QUEUE_LIFECYCLE
+    if queue_lifecycle and planned["scenario"] == "redeploy":
+        deployment["queue_redeploy"] = True
+    if queue_lifecycle and planned["scenario"] == "archive":
+        deployment["queue_archive"] = True
+    if queue_retry or planned["entry"] == "event-stream" or queue_lifecycle:
         deployment["physical_controls"] = True
     # The Queue drivers read leases and dead letters, and the catalog driver
     # reads EventStream catalogs, through the signed operator.
@@ -394,7 +402,20 @@ def binding_capacity_probe(execution, option="binding-capacity"):
     return {**execution, "case": BINDING_CAPACITY_OPTIONS[option], "diagnostic": True}
 
 
+def queue_compatibility(planned):
+    return planned.get("entry") == "cell-queue" and planned["scenario"] == "compatibility" and (
+        planned["deployment"]["feature"] in ("native", "native-no-default", "mixed")
+        or (planned["deployment"]["feature"] in coverage.CELL_QUEUE_APPS
+            and planned["deployment"]["backend"] in ("fleet", "bucket")))
+
+
 def execution_slots(planned):
+    if queue_compatibility(planned):
+        backend = planned["deployment"]["backend"]
+        require(backend in ("fleet", "bucket", "cell-group-raft"), "Unexpected queue backend")
+        return (3, 3) if backend == "cell-group-raft" else (1, 1)
+    if planned.get("entry") == "cell-queue" and planned["scenario"] in QUEUE_LIFECYCLE | {"bounds"}:
+        return 3, 3
     require(planned["scenario"] in SLOTS, f"No slot plan for {planned['scenario']}")
     slots, initial = SLOTS[planned["scenario"]]
     if planned.get("diagnostic") and planned["case"] in (SQL_MINORITY_PROBE, *BINDING_CAPACITY_OPTIONS.values()):
@@ -402,7 +423,9 @@ def execution_slots(planned):
     managed_leader = (planned["scenario"] == "leader"
                       and planned["deployment"]["namespace"] == "managed"
                       and (planned["entry"] in MANAGED_LEADER_ENTRIES or planned.get("guest_storage_leader")))
-    require(slots == initial or managed_leader or (planned.get("diagnostic") and planned["case"] == SQL_REPLACEMENT_PROBE),
+    static_leader = (planned.get("entry") == "cell-queue" and planned["scenario"] == "leader"
+                     and planned["deployment"]["namespace"] == "unmanaged")
+    require(slots == initial or managed_leader or static_leader or (planned.get("diagnostic") and planned["case"] == SQL_REPLACEMENT_PROBE),
             f"The {planned['scenario']} scenario still needs a fault driver for its standby slots")
     return slots, initial
 
@@ -587,14 +610,16 @@ def check_cells(report, directory, contexts, platform):
 
 def run_execution(platform, report, planned, binaries, revision, dirty, timeout, *, binary_dir=None):
     """Deploy one planned execution on `platform`, run its exact case and check every cell."""
-    require(planned["deployment"]["backend"] == "cell-group-raft", "Compatibility cells need their own slot plans")
+    compatibility = queue_compatibility(planned) and platform.name == "docker"
+    require(compatibility or planned["deployment"]["backend"] == "cell-group-raft",
+            "Compatibility cells need their own slot plans")
     slots, _ = execution_slots(planned)
     diagnostic = planned.get("diagnostic", False)
     entry, scenario = planned["entry"], planned["scenario"]
     retry = scenario == "retry" and entry in RETRY_ENTRIES
     guest_leader = planned.get("guest_storage_leader")
     leader = scenario == "leader" and slots == 4 and (entry in MANAGED_LEADER_ENTRIES or guest_leader)
-    clock = scenario == "clock" and entry in {"kv-binding", "queue"} and platform.name == "docker"
+    clock = scenario == "clock" and entry in {"kv-binding", "queue", "cell-queue"} and platform.name == "docker"
     guest_retry = planned.get("guest_storage_retry")
     sql_retry = planned.get("guest_sql_retry")
     named_retry = planned.get("guest_named_retry")
@@ -615,7 +640,10 @@ def run_execution(platform, report, planned, binaries, revision, dirty, timeout,
     if queue_retry:
         require(platform.name == "docker", f"The {queue_retry} Queue retry driver requires Docker")
         guest_queue_retry(planned, queue_retry)
-    require(diagnostic or retry or leader or clock or guest_retry or sql_retry or named_retry or queue_retry,
+    cell_queue_bounds = (entry, scenario) == ("cell-queue", "bounds")
+    lifecycle = entry == "cell-queue" and scenario in QUEUE_LIFECYCLE and platform.name == "docker"
+    require(diagnostic or retry or leader or clock or cell_queue_bounds or lifecycle or compatibility
+            or guest_retry or sql_retry or named_retry or queue_retry,
             f"No deployed driver for {planned['name']}")
     ident = platform.ident
     attempt = {"execution": ident, "name": planned["name"], "platform": platform.name, "case": planned["case"],
@@ -681,6 +709,8 @@ def run_execution(platform, report, planned, binaries, revision, dirty, timeout,
         else:
             attempt["checks"] = check_cells(report, directory, contexts, platform.name)
             attempt["passed"] = all(check["passed"] for check in attempt["checks"].values())
+            if compatibility and attempt["voter_exits"] != {slot: 0 for slot in range(slots)}:
+                attempt.update(passed=False, error="The compatibility fixture did not exit cleanly")
             for runtime, driver in ((guest_retry, "storage"), (sql_retry, "SQL"), (named_retry, "named"),
                                     (queue_retry, "Queue")):
                 if runtime and attempt["voter_exits"] != {slot: 0 for slot in range(slots)}:
@@ -721,7 +751,7 @@ def report_binaries(report, feature, revision, binary_dir):
     binaries = {role: {"id": f"{prefix}-{role}", "role": role, "source_revision": revision,
                        "feature": feature, "artifact": artifact(report, directory / role)}
                 for role in ("voter", "cli", "test")}
-    if feature == "native":
+    if feature in ("native", "native-no-default", "mixed"):
         application = {**binaries["voter"], "id": f"{prefix}-application", "role": "application"}
     else:
         staged = coverage.read_json((directory / "application.json").read_bytes())
@@ -942,6 +972,13 @@ def main():
                 require(args.platform == "docker", "The SQL leader probes require the Docker platform")
                 executions = [sql_probe(executions[0], replace=args.probe == "sql-managed-replacement")]
         feature = GUEST_FEATURES[runtime] if runtime is not None else "native"
+        ordinary = any(item["deployment"]["backend"] in ("fleet", "bucket") for item in executions)
+        compatibility = all(queue_compatibility(item) for item in executions)
+        if ordinary or compatibility:
+            require(compatibility and args.platform == "docker" and runtime is None and
+                    all((item["deployment"]["backend"] != "cell-group-raft") == ordinary for item in executions),
+                    "Run ordinary CellQueue deployments separately with one feature image")
+            feature = executions[0]["deployment"]["feature"]
         runtime = runtime or "Node"
         unsupported = sorted({execution["deployment"]["feature"] for execution in executions} - {feature})
         require(not unsupported, "Application package still needed for feature modes: " + ", ".join(unsupported))
@@ -957,23 +994,44 @@ def main():
             guest = allocate_guest_run(lab)
             voter_slots = max(execution_slots(planned)[0] for planned in executions)
             manifest = source_manifest(revision=revision)
-            digests = preflight(lab, args.image, revision, manifest, voter_slots=voter_slots, feature=feature,
+            build_feature = "native" if compatibility else feature
+            selection = {"ordinary": True} if ordinary else {}
+            if compatibility:
+                queue_feature = lab.docker("image", "inspect", "--format",
+                                           '{{index .Config.Labels "io.cellar.primitive.queue-feature"}}', args.image)
+                require(queue_feature == feature, "CellQueue feature differs from the selected image")
+            digests = preflight(lab, args.image, revision, manifest, voter_slots=max(3, voter_slots),
+                                feature=build_feature, **selection,
                                 runtime=runtime, guest_storage_retry=compiled_guest,
                                 sql_child_reply=sql_child_reply or args.guest_sql_retry is not None
-                                or args.guest_named_retry is not None, event_append_reply=event_append_reply)
-            binary_dir /= args.image.removeprefix("sha256:")
+                                or args.guest_named_retry is not None, event_append_reply=event_append_reply or feature == "mixed")
+            binary_dir /= digests["voter"] if ordinary else args.image.removeprefix("sha256:")
             package_files, application = None, None
-            if feature != "native":
+            if ordinary and feature in coverage.CELL_QUEUE_APPS:
+                # The host compiles this exact source into its executable. Archive the
+                # language handler independently for review and release verification.
+                name = coverage.CELL_QUEUE_APPS[feature]
+                source = ROOT / "examples" / "primitive-guest-storage" / name
+                package = coverage.pack_storage({name: source.read_bytes()}, [name], feature)
+                coverage.verify_cell_queue_app(package, manifest, feature)
+                staged = stage_guest_package(report, revision, package, feature=feature,
+                                             runtime="cell-queue", binary_dir=binary_dir)
+                application = staged["artifact"]["sha256"]
+            elif build_feature != "native":
                 artifact, package_files = stage_verified_guest(lab, args.image, report, revision, manifest, runtime,
                                                                binary_dir=binary_dir)
                 application = artifact["sha256"]
             binaries = stage_image(lab, args.image, report, f"{guest}/report", digests,
-                                   feature=feature, application=application, runtime=runtime,
+                                   feature=build_feature, application=application, runtime=runtime, **selection,
                                    guest_storage_retry=compiled_guest, binary_dir=binary_dir)
+            if ordinary and feature in coverage.CELL_QUEUE_APPS:
+                require(application != binaries["voter"], "Expected a separate CellQueue handler")
+                binaries["application"] = application
             binaries = {role: binaries[role] for role in sorted(ROLES)}
 
             def platform(planned, ident):
                 deployment = voter_deployment(planned)
+                deployment["feature"] = build_feature
                 return Docker(lab, args.image, guest, private / ident, planned["deployment"]["namespace"],
                               deployment, ident, args.voter_log, package_files=package_files, runtime=runtime,
                               binary_dir=binary_dir)

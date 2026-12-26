@@ -128,6 +128,16 @@ pub async fn prepare_namespaces(
     let mut peers = (0..config.voters.len())
         .map(|index| config.peer(index))
         .collect::<Result<Vec<_>>>()?;
+    let replacing = config.voters.len() == 4;
+    // The replacement fixture opts into the node directory. Every retained
+    // boot must fence the previous process while keeping node and disk IDs.
+    if replacing && native.data_dir.join("raft").exists() {
+        let generation = cellar::machine::random_process_generation();
+        let bytes = generation
+            .get(..32)
+            .ok_or_else(|| anyhow::anyhow!("invalid process generation"))?;
+        peers[config.slot].process = ProcessGeneration::new(crate::configuration::id(bytes)?)?;
+    }
     peers[config.slot].label = native.node;
     let local = peers[config.slot].clone();
     let listeners = NodeRaftListeners {
@@ -144,6 +154,11 @@ pub async fn prepare_namespaces(
         crate::configuration::log_mode(&native.data_dir),
     );
     log.max_groups = shared.controller.max_groups;
+    if config.queue_archive {
+        // Make physical segment rotation observable on a three-job workload.
+        log.target_file_bytes = 4096;
+        log.purge_threshold_bytes = 8192;
+    }
     let mut host = RaftHostOptions {
         max_groups: shared.controller.max_groups,
         max_input_bytes: shared.dispatch.max_input_bytes,
@@ -152,6 +167,28 @@ pub async fn prepare_namespaces(
     };
     if config.image_storage()? == RaftImageStorage::Extents {
         host.extents = Some(Default::default());
+    }
+    if replacing {
+        use cellar::raft::hosting::{RaftNodeDirectoryOptions, RaftNodeProfile};
+        let capacity = u32::try_from(host.max_groups)?;
+        let bytes = host.images.max_bytes;
+        host.node_profile = Some(RaftNodeProfile {
+            pool: "primitive-coverage".into(),
+            region: "local".into(),
+            zone: format!("slot-{}", config.slot),
+            group_capacity: capacity,
+            leader_capacity: capacity,
+            bytes_per_group: bytes,
+            draining: false,
+            byte_capacity: bytes
+                .checked_mul(u64::from(capacity))
+                .ok_or_else(|| anyhow::anyhow!("placement capacity overflow"))?,
+        });
+        host.node_directory = Some(RaftNodeDirectoryOptions {
+            poll_ms: 100,
+            timeout_ms: 5000,
+            batch_nodes: 4,
+        });
     }
     let cluster = crate::configuration::cluster()?;
     let remote: Vec<_> = peers
@@ -173,7 +210,7 @@ pub async fn prepare_namespaces(
         )?);
         groups.push(RaftGroupAssignment {
             history: selected.group()?,
-            placement: if config.is_standby() {
+            placement: if config.is_standby() && !native.data_dir.join("raft").exists() {
                 RaftGroupPlacement::QueryRouter
             } else {
                 RaftGroupPlacement::Replica

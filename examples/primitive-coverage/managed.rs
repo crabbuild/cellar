@@ -203,6 +203,11 @@ pub async fn prepare_namespaces(
         crate::configuration::log_mode(&native.data_dir),
     );
     log.max_groups = shared.controller.max_groups;
+    if config.queue_archive {
+        // Make physical segment rotation observable on a three-job workload.
+        log.target_file_bytes = 4096;
+        log.purge_threshold_bytes = 8192;
+    }
     let mut host = RaftHostOptions {
         max_groups: shared.controller.max_groups,
         max_input_bytes: shared.dispatch.max_input_bytes,

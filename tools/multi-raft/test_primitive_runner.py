@@ -535,7 +535,7 @@ class PlanningTests(unittest.TestCase):
         executions = runner.plan(self.inventory)
         cells = sum(len(execution["cells"]) for execution in executions)
         self.assertEqual(cells, sum(1 for _ in coverage.cells(self.inventory)))
-        self.assertEqual((len(executions), cells), (5984, 12464))
+        self.assertEqual((len(executions), cells), (6188, 13052))
         for execution in executions:
             scenario = execution["scenario"]
             if scenario in coverage.SCOPED_SCENARIOS:
@@ -919,7 +919,8 @@ class PlanningTests(unittest.TestCase):
     def test_activity_and_case5_retry_deploy_the_events_target(self):
         for entry, redeploys, operator in (("outbox-inbox", False, False), ("event-stream", True, False),
                                            ("event-catalog", False, True), ("cell-event-log", False, False),
-                                           ("cell-kv-sql", False, False), ("cell-storage", False, False)):
+                                           ("cell-kv-sql", False, False), ("cell-storage", False, False),
+                                           ("cell-queue", False, False)):
             self.assertIn(entry, runner.RETRY_ENTRIES)
             executions = runner.plan(self.inventory, [entry], ["retry"])
             self.assertEqual(len(executions), 16)
@@ -954,6 +955,43 @@ class PlanningTests(unittest.TestCase):
         unmanaged = runner.plan(self.inventory, ["kv-stateless-identity"], ["leader"], ["unmanaged"])
         with self.assertRaisesRegex(runner.RunnerError, "still needs a fault driver"):
             runner.execution_slots(unmanaged[0])
+
+    def test_cell_queue_uses_owning_cell_with_independent_public_callers(self):
+        executions = runner.plan(self.inventory, ["cell-queue"])
+        self.assertEqual((len(executions), sum(len(e["cells"]) for e in executions)), (204, 588))
+        for execution in executions:
+            if execution["scenario"] not in {"leader", "retry", "clock", "bounds"} | runner.QUEUE_LIFECYCLE:
+                continue
+            config = runner.voter_deployment(execution)
+            self.assertEqual(config["target"], "events")
+            self.assertFalse(config.get("operator_credentials", False))
+            self.assertEqual({c["configuration"]["path"] for c in execution["cells"]}, {"sdk", "native", "axum"})
+            self.assertEqual(config.get("static_repair", False),
+                             execution["scenario"] == "leader" and config["namespace"] == "unmanaged")
+            self.assertEqual(config.get("physical_controls", False), execution["scenario"] in runner.QUEUE_LIFECYCLE)
+            self.assertEqual(runner.execution_slots(execution),
+                             (4 if execution["scenario"] == "leader" else 3, 3))
+
+    def test_cell_queue_compatibility_separates_native_and_guest_builds(self):
+        plans = runner.plan(self.inventory, ["cell-queue"], ["compatibility"])
+        self.assertEqual(len(plans), 12)
+        for plan in plans:
+            deployment = plan["deployment"]
+            slots = 3 if deployment["backend"] == "cell-group-raft" else 1
+            self.assertEqual(runner.execution_slots(plan), (slots, slots))
+            if deployment["feature"] in {"python", "javascript"}:
+                self.assertEqual(slots, 1)
+                self.assertFalse(runner.queue_compatibility(
+                    {**plan, "deployment": {**deployment, "backend": "cell-group-raft"}}))
+
+    def test_cell_queue_guest_package_matches_exact_handler(self):
+        for feature, name in coverage.CELL_QUEUE_APPS.items():
+            path = f"examples/primitive-guest-storage/{name}"
+            source = (coverage.ROOT / path).read_bytes()
+            package = coverage.pack_storage({name: source}, [name], feature)
+            coverage.verify_cell_queue_app(package, {path: coverage.sha(source)}, feature)
+            with self.assertRaisesRegex(coverage.CoverageError, "handler differs"):
+                coverage.verify_cell_queue_app(package, {path: coverage.sha(source + b" ")}, feature)
 
     def test_queue_managed_leader_has_a_standby_and_operator_access(self):
         managed = runner.plan(self.inventory, ["queue"], ["leader"], ["managed"])
@@ -1211,10 +1249,10 @@ class PlanningTests(unittest.TestCase):
                              ("sql-binding-retry-mmq1-1", "sql-binding-retry-mmq1-2"))
 
 
-    def test_clock_case_plans_all_four_timer_families_and_their_public_paths(self):
+    def test_clock_case_plans_all_five_timer_families_and_their_public_paths(self):
         executions = runner.plan(runner.load_inventory(), scenarios=["clock"])
-        self.assertEqual(len(executions), 64)
-        self.assertEqual({e["entry"] for e in executions}, {"alarms-cron", "kv-binding", "queue", "workflow"})
+        self.assertEqual(len(executions), 80)
+        self.assertEqual({e["entry"] for e in executions}, {"alarms-cron", "kv-binding", "queue", "cell-queue", "workflow"})
         for execution in executions:
             self.assertEqual(execution["case"], "primitives_clock_discontinuities_and_timer_generations")
             self.assertEqual({c["configuration"]["path"] for c in execution["cells"]}, {"sdk", "native", "axum"})
@@ -1498,6 +1536,43 @@ class FaultControlTests(unittest.TestCase):
                     self.assertEqual([call.args[0] for call in request.call_args_list],
                                      ["http://127.0.0.1:9000/observe", "http://127.0.0.1:8000/.well-known/cellar/health"])
 
+    def test_events_standby_grants_each_boot_before_activation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            platform = lab.Development(Path(directory) / "private", {}, None, "managed", {"target": "events"})
+            platform.voters = [{"slot": slot, "ingress": 9000 + slot} for slot in range(3)]
+            voter = {"slot": 3, "ingress": 9003, "public": 8003, "started_ns": 1,
+                     "process": SimpleNamespace(poll=lambda: None)}
+            grants = [(200, {"granted": True})] * 3
+            with patch.object(lab, "request", side_effect=[
+                    (None, None), (503, None), *grants, (200, {}), (200, {"ok": True}),
+                    (503, None), (200, {"granted": False})]) as send:
+                self.assertFalse(platform.poll_voter(voter, True, False))
+                self.assertFalse(platform.poll_voter(voter, True, False))
+                self.assertTrue(platform.poll_voter(voter, True, False))
+                self.assertEqual([c.args[0] for c in send.call_args_list[2:5]],
+                                 [f"http://127.0.0.1:{port}/fixture/standby-origin" for port in range(9000, 9003)])
+                voter["started_ns"] = 2
+                with self.assertRaisesRegex(lab.RunnerError, "refused the standby"):
+                    platform.poll_voter(voter, False, False)
+
+    def test_docker_events_standby_still_requires_public_readiness_after_grants(self):
+        with tempfile.TemporaryDirectory() as directory:
+            guest = MagicMock()
+            guest.run.return_value = '{"granted":true}'
+            platform = docker.Docker(guest, "sha256:" + "1" * 64, "/guest", Path(directory) / "p", "managed",
+                                     {"target": "events"}, "cell-queue-leader-mmq1-1")
+            platform.prefix = "10.231.7"
+            voter = {"slot": 3}
+            with patch.object(platform, "wait") as wait:
+                platform.wait_standby(voter, True)
+                self.assertEqual([call.kwargs["ready"] for call in wait.call_args_list], [False, True])
+                self.assertEqual(guest.run.call_count, 3)
+                for slot, call in enumerate(guest.run.call_args_list):
+                    self.assertIn(platform.address(slot, "ingress") + "/fixture/standby-origin", call.args[0])
+                guest.run.return_value = '{"granted":false}'
+                with self.assertRaisesRegex(lab.RunnerError, "refused the standby"):
+                    platform.wait_standby(voter, False)
+
     def test_events_recheck_the_whole_cohort_and_stop_at_the_original_deadline(self):
         with tempfile.TemporaryDirectory() as directory:
             platform = lab.Development(Path(directory) / "private", {}, None, "unmanaged", {"target": "events"})
@@ -1680,6 +1755,74 @@ class DockerContractTests(unittest.TestCase):
             docker.preflight(*options)
         with self.assertRaisesRegex(lab.RunnerError, "native voter image"):
             docker.preflight(*options, event_append_reply=True, voter_only=True)
+
+    def test_events_docker_recovers_exited_peers_before_waiting_for_quorum(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            guest = MagicMock()
+            platform = docker.Docker(guest, "image", "/guest", Path(temporary) / "private",
+                                     "managed", {"target": "events"}, "events")
+            platform.prefix = "10.231.12"
+            platform.containers["rustfs"] = "storage"
+            platform.voters = [{"slot": slot, "container": str(slot), "identity": {"node": str(slot)}}
+                               for slot in range(3)]
+            checked = []
+
+            def probe(script, timeout):
+                if "/health" not in script:
+                    return "503"
+                slot = next(i for i in range(3) if platform.address(i, "public") in script)
+                checked.append(slot)
+                # All three initially exited. A lone retained voter will never form a quorum.
+                if slot not in platform.restarts:
+                    return "exited"
+                if len(platform.restarts) < 3:
+                    raise AssertionError("waited for quorum before restarting the other voters")
+                return "200"
+
+            guest.run.side_effect = probe
+            with patch.multiple(platform, journal=MagicMock(), network=MagicMock(),
+                                start_rustfs=MagicMock(return_value={}), configure=MagicMock(),
+                                provision=MagicMock(), identity=lambda voter, _: {"id": voter["container"]}), \
+                    patch.object(platform, "create"), patch.object(docker, "Operator"):
+                platform.deploy(3, self.CONTAINER, "events")
+            self.assertEqual(checked, [0, 1, 2, 0, 1, 2])
+            self.assertEqual(platform.restarts, {0: 1, 1: 1, 2: 1})
+            self.assertEqual(guest.docker.call_args_list, [mock.call("start", str(i)) for i in range(3)] * 2)
+
+    def test_events_docker_unready_survivor_cannot_strand_repeated_peer_boots(self):
+        # Two voters refused activation. The third entered shutdown but
+        # stayed alive. Neither peer can inspect that host on the next boot.
+        for survivor in ("timeout", "200"):
+            with self.subTest(survivor=survivor), tempfile.TemporaryDirectory() as temporary:
+                guest = MagicMock()
+                platform = docker.Docker(guest, "image", "/guest", Path(temporary) / "private",
+                                         "managed", {"target": "events"}, "events")
+                platform.prefix = "10.231.12"
+                voters = [{"slot": i, "container": str(i)} for i in range(3)]
+                guest.run.side_effect = [survivor, "exited", "exited"] * 2 + ["200"] * 3
+                with patch.object(docker.time, "sleep"):
+                    platform.wait_events(voters, float("inf"))
+                peers = [mock.call("start", "1"), mock.call("start", "2")]
+                recovery = [mock.call("stop", "--time", "60", "0", timeout=75),
+                            mock.call("start", "0")] if survivor == "timeout" else []
+                self.assertEqual(guest.docker.call_args_list, peers + recovery + peers)
+                self.assertEqual(platform.restarts.get(0, 0), int(survivor == "timeout"))
+
+    def test_events_docker_readiness_does_not_reset_restart_or_time_limits(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            guest = MagicMock()
+            platform = docker.Docker(guest, "image", "/guest", Path(temporary) / "private",
+                                     "managed", {"target": "events"}, "events")
+            platform.prefix = "10.231.12"
+            voter = {"slot": 1, "container": self.CONTAINER}
+            platform.restarts[1] = lab.RESTARTS
+            guest.run.return_value = "exited"
+            with self.assertRaisesRegex(lab.RunnerError, "exited during startup"):
+                platform.wait_events([voter], float("inf"))
+            guest.docker.assert_not_called()
+            guest.run.return_value = "timeout"
+            with self.assertRaisesRegex(lab.RunnerError, "did not become ready"):
+                platform.wait_events([voter], 0)
 
     def test_events_docker_readiness_requires_command_and_public_ingress(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1966,6 +2109,54 @@ curl() {{
         self.assertEqual(waits, [(slot, (120,), {"ready": True, "restart_exits": False}) for slot in range(3)])
         self.assertEqual(result["process"], containers[0])
         self.assertEqual(result["redeploy"]["selection"], "successor")
+
+    def test_queue_store_cut_requires_fixture_and_owned_store(self):
+        voter, store = self.CONTAINER, "b" * 64
+        labels = {docker.LABEL: "owned", docker.ROLE: "voter", docker.SLOT: "0"}
+        tags = {docker.LABEL: "other", docker.ROLE: "rustfs"}
+        actions = []
+
+        class Lab:
+            state = "running"
+
+            def docker(self, *args, timeout):
+                if args[-1] == voter:
+                    return f"{voter} running {json.dumps(labels)}"
+                if args[0] == "inspect":
+                    if args[1] == "--type":
+                        return f"{store} {self.state} {json.dumps(tags)}"
+                    return self.state
+                actions.append((args[0], args[-1]))
+                self.state = "running" if args[0] == "start" else "exited"
+
+        with tempfile.TemporaryDirectory() as directory:
+            platform = docker.Docker(Lab(), "unused", "/guest", Path(directory) / "private",
+                                     "managed", {"target": "events"}, "owned")
+            platform.voters = [{"slot": 0, "container": voter, "plan": {"id": voter}}]
+            platform.containers["rustfs"] = store
+            with self.assertRaisesRegex(lab.RunnerError, "Wrong successor"):
+                platform.control_voter("redeploy", 0, voter, selection="queue-successor")
+            with self.assertRaisesRegex(lab.RunnerError, "No active archive"):
+                platform.control_voter("store-down", 0, voter)
+            platform.deployment["queue_archive"] = True
+            with self.assertRaisesRegex(lab.RunnerError, "another execution"):
+                platform.control_voter("store-down", 0, voter)
+            self.assertEqual(actions, [])
+            tags[docker.LABEL] = "owned"
+            for cut in ("store-down", "store-up"):
+                self.assertEqual(platform.control_voter(cut, 0, voter)["store"], store)
+            self.assertEqual(actions, [("stop", store), ("start", store)])
+
+    def test_queue_redeploy_journal_needs_clean_stop_before_restart(self):
+        voters = ["a", "b", "c"]
+        observation = {"processes": [{"id": v} for v in voters], "events": [
+            {"kind": kind, "subjects": voters} for kind in ("undeployed", "redeployed")]}
+        stops = [("container", "die", v, {"exitCode": "0"}, 1) for v in voters]
+        starts = [("container", "start", v, {}, 2) for v in voters]
+        coverage.check_journal(stops + starts, observation, cell_queue=True)
+        for broken in (stops[1:] + starts, starts + stops, stops + starts[:-1]):
+            with self.assertRaisesRegex(ValueError, "journal lacks"):
+                coverage.check_journal(broken, observation, cell_queue=True)
 
     def test_control_checks_the_plan_container_and_network_before_acting(self):
         commands = []

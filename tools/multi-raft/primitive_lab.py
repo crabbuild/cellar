@@ -313,6 +313,17 @@ class Development:
             self.start(voter)
             return False
         status, _ = request(f"http://127.0.0.1:{voter['ingress']}/observe", self.secrets["token"])
+        if (status is not None and voter["slot"] == INITIAL_VOTERS
+                and self.deployment.get("target") == "events"
+                and voter.get("granted_boot") != voter["started_ns"]):
+            # Resource activation sends catalog commands before public readiness.
+            # Each original verifies the new host boot before granting its origin.
+            for peer in self.voters[:INITIAL_VOTERS]:
+                url = f"http://127.0.0.1:{peer['ingress']}/fixture/standby-origin"
+                code, proof = request(url, self.secrets["token"], {})
+                require(code == 200 and proof == {"granted": True},
+                        f"Voter {peer['slot']} refused the standby boot origin ({code})")
+            voter["granted_boot"] = voter["started_ns"]
         if not ready:
             return status is not None
         if status != 200 or self.deployment.get("target") != "events":

@@ -8,6 +8,7 @@
 ARG NODE_IMAGE=node:24.13.1-bookworm-slim@sha256:a81a03dd965b4052269a57fac857004022b522a4bf06e7a739e25e18bce45af2
 ARG PYTHON_IMAGE=python:3.14.5-slim-bookworm@sha256:a9bee15510a364124aa24692899d269835683b883de42f7ebec8c293cf679ccb
 ARG QUALIFICATION_SQL_REPLY_LOSS=0
+ARG QUEUE_FEATURE=native
 FROM rust:1.98.1-bookworm AS sources
 ARG BUILD_JOBS=1
 WORKDIR /src
@@ -24,13 +25,14 @@ RUN find Cargo.toml Cargo.lock crates vendor examples tools packages/cellar-sdk 
     LC_ALL=C sort -z | xargs -0 sha256sum > /primitive-source.sha256
 
 FROM sources AS build
+ARG QUEUE_FEATURE
 ARG QUALIFICATION_SQL_REPLY_LOSS
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 # A reply-loss build compiles the native voter's outbox append cut in. One
 # cargo build links both binaries, so the CLI then carries the unarmed probe.
 RUN --mount=type=cache,id=cellar-primitive-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=cellar-primitive-target,target=/src/target,sharing=locked \
-    find Cargo.toml Cargo.lock crates docs examples tools vendor -type f -exec touch {} + && \
+    find Cargo.toml Cargo.lock crates examples tools vendor -type f -exec touch {} + && \
     export CARGO_INCREMENTAL=0 CARGO_TERM_COLOR=never \
       CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_OPT_LEVEL=1 \
       CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_TEST_OPT_LEVEL=1 && \
@@ -39,12 +41,20 @@ RUN --mount=type=cache,id=cellar-primitive-registry,target=/usr/local/cargo/regi
       1) features=(--features cellar-primitive-coverage/qualification-sql-reply-loss) ;; \
       *) echo 'QUALIFICATION_SQL_REPLY_LOSS must be 0 or 1' >&2; exit 1 ;; \
     esac && \
-    cargo build -j "${BUILD_JOBS}" --locked -p cellar-main -p cellar-primitive-coverage \
+    case "${QUEUE_FEATURE}" in \
+      native) defaults=() ;; \
+      native-no-default) defaults=(--no-default-features) ;; \
+      mixed) test "${QUALIFICATION_SQL_REPLY_LOSS}" = 1 || exit 1; defaults=(--all-features) ;; \
+      *) exit 1 ;; \
+    esac && \
+    cargo build -j "${BUILD_JOBS}" --locked "${defaults[@]}" -p cellar-main -p cellar-primitive-coverage \
         --bin cellar --bin cellar-primitive-coverage "${features[@]}" && \
-    cargo test -j "${BUILD_JOBS}" --locked -p cellar-main --test native_cell_groups_primitives --no-run \
+    cargo test -j "${BUILD_JOBS}" --locked "${defaults[@]}" -p cellar-main --test native_cell_groups_primitives --test native_node --no-run \
         2>&1 | tee /tmp/build.log && \
     test_executable=$(sed -n 's/^ *Executable tests\/native_cell_groups_primitives.rs (\(.*\))$/\1/p' /tmp/build.log) && \
-    test -x "$test_executable" && mkdir /out && \
+    node_executable=$(sed -n 's/^ *Executable tests\/native_node.rs (\(.*\))$/\1/p' /tmp/build.log) && \
+    test -x "$test_executable" && test -x "$node_executable" && mkdir /out && \
+    cp "$node_executable" /out/native_node && \
     cp target/debug/cellar target/debug/cellar-primitive-coverage /out/ && \
     cp "$test_executable" /out/native_cell_groups_primitives && \
     cp /primitive-source.sha256 /out/
@@ -66,7 +76,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends python3 && rm -
 COPY --from=node-runtime /usr/local/bin/node /opt/cellar/primitive-node/bin/node
 RUN --mount=type=cache,id=cellar-primitive-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=cellar-primitive-target,target=/src/target,sharing=locked \
-    find Cargo.toml Cargo.lock crates docs examples tools vendor -type f -exec touch {} + && \
+    find Cargo.toml Cargo.lock crates examples tools vendor -type f -exec touch {} + && \
     export CARGO_INCREMENTAL=0 CARGO_TERM_COLOR=never CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_OPT_LEVEL=1 && \
     mkdir /out && \
     python3 -B tools/multi-raft/primitive_node_inventory.py /opt/cellar/primitive-node > /out/node-inventory.json && \
@@ -106,7 +116,7 @@ COPY --from=v8-bundle /src/examples/primitive-guest-storage/app.bundle.js \
     /src/examples/primitive-guest-storage/app.bundle.js.json /v8-source.sha256 /out/v8-package/
 RUN --mount=type=cache,id=cellar-primitive-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=cellar-primitive-target,target=/src/target,sharing=locked \
-    find Cargo.toml Cargo.lock crates docs examples tools vendor -type f -exec touch {} + && \
+    find Cargo.toml Cargo.lock crates examples tools vendor -type f -exec touch {} + && \
     export CARGO_INCREMENTAL=0 CARGO_TERM_COLOR=never CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_OPT_LEVEL=1 && \
     bundle_sha256=$(sha256sum /out/v8-package/app.bundle.js | cut -d ' ' -f 1) && \
     CELLAR_PRIMITIVE_V8_BUNDLE_SHA256="$bundle_sha256" cargo build -j "${BUILD_JOBS}" --locked \
@@ -150,7 +160,7 @@ COPY --from=guest-qualification /guest-qualification-features /guest-qualificati
 WORKDIR /src
 RUN --mount=type=cache,id=cellar-primitive-registry,target=/opt/cellar-build/cargo/registry \
     --mount=type=cache,id=cellar-primitive-target,target=/src/target,sharing=locked \
-    find Cargo.toml Cargo.lock crates docs examples tools vendor -type f -exec touch {} + && \
+    find Cargo.toml Cargo.lock crates examples tools vendor -type f -exec touch {} + && \
     export CARGO_INCREMENTAL=0 CARGO_TERM_COLOR=never CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_OPT_LEVEL=1 && \
     mkdir -p /out/python-package && \
     guest_features="embed$(cat /guest-qualification-features)" && \
@@ -182,10 +192,44 @@ RUN mkdir -p /opt/cellar/primitive-python/app
 WORKDIR /data
 ENTRYPOINT ["/opt/cellar/primitive-python/bin/cellar-primitive-python-storage"]
 
+# Ordinary Fleet/Bucket compatibility uses the same node fixture on each
+# backend. Only the SDK request handler and its runtime change.
+FROM build AS cell-queue-adapters
+COPY --from=python-runtime /usr/local/ /usr/local/
+RUN --mount=type=cache,id=cellar-primitive-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=cellar-primitive-target,target=/src/target,sharing=locked \
+    ldconfig && \
+    export PYO3_PYTHON=/usr/local/bin/python3.14 CARGO_INCREMENTAL=0 CARGO_TERM_COLOR=never \
+      CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_OPT_LEVEL=1 && \
+    cargo build -j "${BUILD_JOBS}" --locked -p cellar-javascript -p cellar-python \
+      --features cellar-javascript/node,cellar-python/embed \
+      --example cellar-primitive-node-cell-queue --example cellar-primitive-python-cell-queue && \
+    cp target/debug/examples/cellar-primitive-{node,python}-cell-queue /out/
+
+FROM node-runtime AS cell-queue-javascript
+ARG SOURCE_REVISION=unspecified
+LABEL org.opencontainers.image.revision=${SOURCE_REVISION}
+LABEL io.cellar.primitive.qualification-sql-reply-loss=0
+LABEL io.cellar.primitive.queue-feature=javascript
+COPY --from=build /out/cellar /out/native_cell_groups_primitives /out/primitive-source.sha256 /usr/local/bin/
+COPY --from=cell-queue-adapters /out/cellar-primitive-node-cell-queue /usr/local/bin/native_node
+WORKDIR /data
+ENTRYPOINT ["/usr/local/bin/native_node"]
+
+FROM python-runtime AS cell-queue-python
+ARG SOURCE_REVISION=unspecified
+LABEL org.opencontainers.image.revision=${SOURCE_REVISION}
+LABEL io.cellar.primitive.qualification-sql-reply-loss=0
+LABEL io.cellar.primitive.queue-feature=python
+COPY --from=build /out/cellar /out/native_cell_groups_primitives /out/primitive-source.sha256 /usr/local/bin/
+COPY --from=cell-queue-adapters /out/cellar-primitive-python-cell-queue /usr/local/bin/native_node
+WORKDIR /data
+ENTRYPOINT ["/usr/local/bin/native_node"]
+
 FROM sources AS port-build
 RUN --mount=type=cache,id=cellar-primitive-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=cellar-primitive-target,target=/src/target,sharing=locked \
-    find Cargo.toml Cargo.lock crates docs examples tools vendor -type f -exec touch {} + && \
+    find Cargo.toml Cargo.lock crates examples tools vendor -type f -exec touch {} + && \
     export CARGO_INCREMENTAL=0 CARGO_TERM_COLOR=never CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_OPT_LEVEL=1 && \
     cargo build -j "${BUILD_JOBS}" --locked -p cellar-primitive-coverage --features port-controller \
         --bin cellar-primitive-coverage --bin cellar-primitive-port-controller && \
@@ -230,6 +274,8 @@ LABEL org.opencontainers.image.revision=${SOURCE_REVISION}
 RUN apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*
 
 FROM native-runtime
+ARG QUEUE_FEATURE
+LABEL io.cellar.primitive.queue-feature=${QUEUE_FEATURE}
 ARG SOURCE_REVISION=unspecified
 ARG QUALIFICATION_SQL_REPLY_LOSS
 LABEL org.opencontainers.image.revision=${SOURCE_REVISION}

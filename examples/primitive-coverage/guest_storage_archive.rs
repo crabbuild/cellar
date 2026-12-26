@@ -138,6 +138,35 @@ pub(super) async fn observe(
     .await
 }
 
+/// Replay a held quorum publication into a private SQLite image. The ledger
+/// and the internal queue must agree at the exact same recovered manifest.
+pub async fn restore_queue(
+    domain: &ExecutionDomain,
+    config: &Config,
+    service: &RaftCells,
+    cell: &CellId,
+) -> Result<serde_json::Value> {
+    ensure!(config.queue_archive);
+    let path = config
+        .token
+        .parent()
+        .context("private voter disk")?
+        .join("queue-replay");
+    let target = ArchiveCell {
+        namespace: Namespace::Probe,
+        path: &path,
+        cell,
+        selection: Publication::QuorumCut,
+    };
+    restore_cell(domain, config, service, target, |cut,_,image,db| {
+        let remaining:i64 = db.query_row("SELECT COUNT(*) FROM __sys_cell_queue",[],|row|row.get(0))?;
+        let mut query = db.prepare("SELECT path,command,attempts FROM queue_audit ORDER BY path")?;
+        let results = query.query_map([],|row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(serde_json::json!({"index":cut.position().index.get(),"image":image,"remaining":remaining,"rows":results}))
+    }).await
+}
+
 struct ArchiveCell<'a> {
     namespace: Namespace,
     path: &'a Path,

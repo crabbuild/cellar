@@ -157,6 +157,11 @@ pub struct Config {
     /// The deployment the runner selected for the events target's resources.
     #[serde(default)]
     pub selection: Selection,
+    /// An independently selected CellQueue worker with the same durable contract.
+    #[serde(default)]
+    pub queue_successor: bool,
+    #[serde(default)]
+    pub queue_archive: bool,
     /// Private file holding the application bearer token.
     pub token: PathBuf,
     /// Private file holding the 32-byte version-signing key, hex encoded.
@@ -191,7 +196,7 @@ impl Config {
         let slots = config.voters.len();
         ensure!(
             config.slot < slots && ((INITIAL_VOTERS..=INITIAL_VOTERS + 1).contains(&slots)),
-            "expected three voters and at most one managed standby"
+            "expected three voters and at most one standby"
         );
         ensure!(
             !config.container_port_supervision || config.container_controller.is_some(),

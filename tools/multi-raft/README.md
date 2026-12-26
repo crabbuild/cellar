@@ -172,6 +172,31 @@ To develop a case without Docker, use `--platform development`. The
 [application guide](../../examples/primitive-coverage/README.md#run-it-without-docker)
 shows the command.
 
+For CellQueue, run `python3 tools/multi-raft/cell_queue_rustfs.py` with
+`rustfs` on your path to test Fleet and Bucket separately from Raft. Each
+[restart test](../../crates/cellar/tests/support/node_cell_queue.rs) uses a
+fresh store and the ten-second Fleet node lease.
+
+Fleet checks cold cell readiness with a read-only RPC before submitting the
+enqueue once. After restart, both tests require automatic redelivery without a business request
+and verify that the new owner and any witness renew their leases past the
+first observed expiry.
+
+List the Fleet and Bucket compatibility runs separately from Raft.
+
+```sh
+python3 tools/multi-raft/primitive_runner.py plan --entry cell-queue --namespace ordinary
+```
+
+Select one feature per Docker run with `--only` and the planned execution
+names. The image's `QUEUE_FEATURE` build argument must match `native`,
+`native-no-default` or `mixed`. Mixed also requires `QUALIFICATION_SQL_REPLY_LOSS=1`.
+
+During Docker events activation, the runner checks all voters together and
+restarts exited peers on retained disks within the original limits. If both peers have restarted, one exits again
+and nobody is ready, the runner also restarts the unready original voter.
+All three must pass command and public readiness before the test starts.
+
 ## Lose every voter disk
 
 **These drills delete voter containers and disks for good.** They touch only what they

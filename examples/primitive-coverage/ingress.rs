@@ -41,6 +41,8 @@ pub struct Ingress {
     durability: Durability,
     slot: usize,
     standby: bool,
+    config: Config,
+    domain: Arc<ExecutionDomain>,
     namespaces: &'static [Namespace],
     deployment: Value,
     started_at: Instant,
@@ -67,7 +69,7 @@ pub(crate) fn bearer_matches(headers: &HeaderMap, token: &str) -> bool {
 impl Ingress {
     pub fn new(
         config: &Config,
-        domain: &ExecutionDomain,
+        domain: &Arc<ExecutionDomain>,
         token: Arc<str>,
         queue: Option<Arc<crate::queue::Observations>>,
         binding_capacity: Option<Arc<binding_capacity::Cut>>,
@@ -102,6 +104,8 @@ impl Ingress {
             durability: config.durability()?,
             slot: config.slot,
             standby: config.is_standby(),
+            config: config.clone(),
+            domain: domain.clone(),
             namespaces: config.target.namespaces(),
             started_at: Instant::now(),
             queue,
@@ -470,6 +474,167 @@ async fn event_append_fault(State(ingress): State<Arc<Ingress>>, headers: Header
     }
 }
 
+async fn static_repair(
+    State(ingress): State<Arc<Ingress>>,
+    headers: HeaderMap,
+    Path((name, action)): Path<(String, String)>,
+    Json(request): Json<crate::static_repair::Request>,
+) -> Reply {
+    let service = match ingress.service(&headers) {
+        Ok(service) => service,
+        Err(reply) => return reply,
+    };
+    let config = &ingress.config;
+    let Some(namespace) = ingress.namespaces.iter().find(|n| n.name() == name) else {
+        return failure(StatusCode::NOT_FOUND, "unknown namespace", false);
+    };
+    match crate::static_repair::run(config, &service, *namespace, &action, request).await {
+        Ok(value) => (StatusCode::OK, Json(value)),
+        Err(error) => failure(StatusCode::CONFLICT, &format!("{error:#}"), true),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ParkRequest {
+    operation: String,
+    term: u64,
+    applied: u64,
+    membership_revision: u64,
+}
+
+async fn queue_park(
+    State(ingress): State<Arc<Ingress>>,
+    headers: HeaderMap,
+    Json(request): Json<ParkRequest>,
+) -> Reply {
+    let service = match ingress.service(&headers) {
+        Ok(service) => service,
+        Err(reply) => return reply,
+    };
+    let result = async {
+        anyhow::ensure!(ingress.config.mode == Mode::Unmanaged);
+        let group = RaftCellsOperator::new(&service).group(Namespace::Probe.group()?)?;
+        let position = group
+            .park_unmanaged(
+                ProposalId::new(crate::configuration::id(&request.operation)?)?,
+                LogPosition {
+                    term: Term::new(request.term),
+                    index: LogIndex::new(request.applied),
+                },
+                LogIndex::new(request.membership_revision),
+                TIMEOUT,
+            )
+            .await?;
+        Ok::<_, anyhow::Error>(
+            json!({"generation":position.index.get(), "term":position.term.get()}),
+        )
+    }
+    .await;
+    match result {
+        Ok(value) => (StatusCode::OK, Json(value)),
+        Err(error) => failure(StatusCode::CONFLICT, &format!("{error:#}"), true),
+    }
+}
+
+async fn queue_archive(
+    State(ingress): State<Arc<Ingress>>,
+    headers: HeaderMap,
+    Path(action): Path<String>,
+) -> Reply {
+    let service = match ingress.service(&headers) {
+        Ok(service) => service,
+        Err(reply) => return reply,
+    };
+    let config = &ingress.config;
+    let result = async {
+        anyhow::ensure!(config.queue_archive);
+        if action == "restore" {
+            return cellar_primitive_coverage::restore_queue(
+                &ingress.domain,
+                config,
+                &service,
+                &ingress.probe("p0")?.cell,
+            )
+            .await;
+        }
+        anyhow::ensure!(action == "status");
+        let group = RaftCellsOperator::new(&service).group(Namespace::Probe.group()?)?;
+        let applied = group.observe(TIMEOUT).await?.status.applied.index.get();
+        let published = group
+            .archive_status()?
+            .and_then(|s| s.published)
+            .map(|m| m.position().index.get());
+        let usage = RaftCellsOperator::new(&service)
+            .resource_usage()
+            .host
+            .controller
+            .archive_settlement;
+        anyhow::ensure!(usage.bytes <= usage.max_bytes && usage.items <= usage.max_items);
+        let directory = config
+            .token
+            .parent()
+            .context("voter directory")?
+            .join("node/raft/log");
+        let files = ingress
+            .domain
+            .blocking(move || -> anyhow::Result<Vec<String>> {
+                let mut files = Vec::new();
+                for entry in std::fs::read_dir(directory)? {
+                    let item = entry?;
+                    let name = item.file_name().to_string_lossy().into_owned();
+                    if name.ends_with(".raftlog") || name.ends_with(".rewrite") {
+                        files.push(name);
+                    }
+                }
+                anyhow::ensure!(!files.is_empty());
+                Ok(files)
+            })?
+            .await??;
+        Ok(
+            json!({"files":files,"applied":applied,"published":published,"settlement":{
+                "max_bytes":usage.max_bytes,"max_items":usage.max_items,
+                "bytes":usage.bytes,"items":usage.items
+            }}),
+        )
+    }
+    .await;
+    match result {
+        Ok(value) => (StatusCode::OK, Json(value)),
+        Err(error) => failure(StatusCode::CONFLICT, &format!("{error:#}"), false),
+    }
+}
+
+async fn queue_deployment(State(ingress): State<Arc<Ingress>>, headers: HeaderMap) -> Reply {
+    if let Err(reply) = ingress.authorized(&headers) {
+        return reply;
+    }
+    let Some(effects) = &ingress.effects else {
+        return failure(StatusCode::NOT_FOUND, "events target required", false);
+    };
+    match crate::cell_queue::deployment(&ingress.config, &ingress.domain, effects).await {
+        Ok(value) => (StatusCode::OK, Json(value)),
+        Err(error) => failure(StatusCode::CONFLICT, &format!("{error:#}"), false),
+    }
+}
+
+async fn queue_callback(
+    State(ingress): State<Arc<Ingress>>,
+    headers: HeaderMap,
+    Path(action): Path<String>,
+) -> Reply {
+    if let Err(reply) = ingress.authorized(&headers) {
+        return reply;
+    }
+    let Some(effects) = &ingress.effects else {
+        return failure(StatusCode::NOT_FOUND, "events target required", false);
+    };
+    match effects.callback.control(&action) {
+        Ok(stage) => (StatusCode::OK, Json(stage)),
+        Err(error) => failure(StatusCode::CONFLICT, &error.to_string(), false),
+    }
+}
+
 async fn observe_effects(State(ingress): State<Arc<Ingress>>, headers: HeaderMap) -> Reply {
     if let Err(reply) = ingress.authorized(&headers) {
         return reply;
@@ -483,6 +648,14 @@ async fn observe_effects(State(ingress): State<Arc<Ingress>>, headers: HeaderMap
         Some(Err(error)) => failure(StatusCode::SERVICE_UNAVAILABLE, &error.to_string(), false),
         None => failure(StatusCode::NOT_FOUND, "events target required", false),
     }
+}
+
+async fn cell_queue_state(
+    State(ingress): State<Arc<Ingress>>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Reply {
+    probe_query(ingress, name, headers, crate::cell_queue::STATE).await
 }
 
 async fn log_state(
@@ -1001,6 +1174,15 @@ pub fn router(ingress: Arc<Ingress>) -> Router {
         router = router
             .route("/sdk/{cell}/effects-state", get(effects_state))
             .route("/sdk/{cell}/log-state", get(log_state))
+            .route("/sdk/{cell}/cell-queue-state", get(cell_queue_state))
+            .route(
+                "/fixture/static-repair/{namespace}/{action}",
+                post(static_repair),
+            )
+            .route("/queue-park", post(queue_park))
+            .route("/queue-archive/{action}", post(queue_archive))
+            .route("/queue-deployment", get(queue_deployment))
+            .route("/queue-callback/{action}", post(queue_callback))
             .route("/observe-effects", get(observe_effects));
     }
     #[cfg(feature = "qualification-sql-reply-loss")]

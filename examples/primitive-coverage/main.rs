@@ -14,14 +14,17 @@
 mod application;
 mod binding_capacity;
 mod case12;
+mod cell_queue;
 mod container_outbound;
 mod container_port;
 mod event_log;
 mod events;
 mod ingress;
 mod kv;
+mod queue_callback;
 mod replacement_diagnostic;
 mod sql;
+mod static_repair;
 mod storage_retry;
 mod streams;
 
