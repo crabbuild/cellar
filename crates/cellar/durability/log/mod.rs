@@ -5960,7 +5960,7 @@ impl NodeLogManager {
                     .upload_spilled(gathered, Some((dead, &mut beat, loaded)))
                     .await?;
                 self.beat_claim(dead, &mut beat).await?;
-                loaded.flush(&self.bucket).await;
+                loaded.finish_window(&self.bucket, window_count).await;
                 self.beat_claim(dead, &mut beat).await?;
                 upload_ms += mono_ms().saturating_sub(upload_started);
             }
