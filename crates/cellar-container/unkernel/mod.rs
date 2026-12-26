@@ -5,6 +5,10 @@
     any(not(doctest), feature = "unkernel-wasmtime"),
     doc = include_str!("../unkernel.md")
 )]
+#[cfg(feature = "unkernel-wasmtime")]
+mod command;
+#[cfg(feature = "unkernel-wasmtime")]
+pub use command::{CommandTimeout, OutputChunk};
 mod durable;
 #[cfg(feature = "unkernel-wasmtime")]
 mod gateway;
@@ -31,7 +35,7 @@ mod wasm;
 #[cfg(feature = "unkernel-wasmtime")]
 mod workspace;
 #[cfg(feature = "unkernel-wasmtime")]
-pub use workspace::{Workspace, WorkspaceFenced};
+pub use workspace::{Sandbox, Workspace, WorkspaceFenced};
 
 use crate::{
     Environment, Fencing, Limits, Operation, Ownership, Provider, ProviderFuture, ProviderSession,

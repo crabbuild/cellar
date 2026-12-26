@@ -3,6 +3,8 @@
 //! A durable head in the owning cell and an optional, disposable warm VM.
 //! Successful commands commit before returning. No timer holds a Context.
 mod machine;
+mod sandbox;
+pub use sandbox::Sandbox;
 mod store;
 mod templates;
 
@@ -53,27 +55,34 @@ impl Config {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Claim {
+    Create,
+    Recover,
+    Open,
+}
+
 impl Unkernel {
     /// Create an empty workspace, refusing any existing name. Requires a
     /// checkpoint key. The first successful command publishes generation one.
     pub async fn create_workspace(&self, context: &Context, name: &str) -> Result<Workspace> {
-        self.claim(context, name, true).await
+        self.claim(context, name, Claim::Create).await
     }
 
     /// Claim an existing workspace, superseding previous handles. Recovery
     /// authenticates the committed checkpoint lazily before starting Linux.
     pub async fn workspace(&self, context: &Context, name: &str) -> Result<Workspace> {
-        self.claim(context, name, false).await
+        self.claim(context, name, Claim::Recover).await
     }
 
-    async fn claim(&self, context: &Context, name: &str, create: bool) -> Result<Workspace> {
+    async fn claim(&self, context: &Context, name: &str, claim: Claim) -> Result<Workspace> {
         super::volume::validate(name)?;
         let authority = context.container_provider_authority()?;
         Codec::workspace(&self.host.config, context, "")?;
         let identity = context.identity().context(Validation)?.clone();
         let db = context.storage()?;
         authority.before_effect(context).await?;
-        let head = Head::claim(&db, name, identity.epoch, create)?;
+        let head = Head::claim(&db, name, identity.epoch, claim)?;
         // Cancel already admitted local workers without retaining their event.
         // The durable claim still fences publication from a concurrent worker.
         let previous = self.retire_workspace(&identity, name);
@@ -179,10 +188,15 @@ impl Workspace {
         self.head.artifact = artifact;
         self.head.generation += 1;
         self.head.check(&db)?;
+        self.retain(context, guest).await?;
+        Ok(output)
+    }
+
+    async fn retain(&mut self, context: &Context, guest: Arc<JobGuest>) -> Result<()> {
         let idle = self.provider.host.config.workspace_idle;
         if idle.is_zero() {
             Self::stop(&guest).await?;
-            authority.check(context)?;
+            self.storage(context)?;
         } else {
             guest
                 .run
@@ -192,7 +206,7 @@ impl Workspace {
                 .park(idle);
             self.warm = Some(guest);
         }
-        Ok(output)
+        Ok(())
     }
 
     /// Fork the last committed VM state into a new name in this cell.

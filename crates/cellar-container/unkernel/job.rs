@@ -25,6 +25,8 @@ pub struct Job {
     max_output_bytes: usize,
     pub(super) signal: Option<AbortSignal>,
     #[cfg(feature = "unkernel-wasmtime")]
+    pub(super) io: Box<super::command::CommandIo>,
+    #[cfg(feature = "unkernel-wasmtime")]
     pub(super) volume: Option<String>,
     #[cfg(feature = "unkernel-wasmtime")]
     network: Option<String>,
@@ -42,6 +44,8 @@ impl Job {
             files: Vec::new(),
             max_output_bytes: 65536,
             signal: None,
+            #[cfg(feature = "unkernel-wasmtime")]
+            io: Default::default(),
             #[cfg(feature = "unkernel-wasmtime")]
             volume: None,
             #[cfg(feature = "unkernel-wasmtime")]
@@ -195,6 +199,12 @@ impl Job {
         } else {
             input
         };
+        #[cfg(feature = "unkernel-wasmtime")]
+        let input = {
+            let mut input = input;
+            self.io.configure(&mut input, remaining)?;
+            input
+        };
         crate::native::validate(Operation::ExecOutput.name(), &input, &LIMITS)?;
         super::validate(Operation::ExecOutput, &input)?;
         Ok(input)
@@ -310,7 +320,10 @@ impl Unkernel {
         }
         #[cfg(all(feature = "unkernel", feature = "unkernel-wasmtime"))]
         ensure!(
-            (routes.is_empty() && job.volume.is_none() && job.network.is_none())
+            (routes.is_empty()
+                && job.volume.is_none()
+                && job.network.is_none()
+                && job.io.is_default())
                 || matches!(self.host.config.runtime, super::Runtime::Wasmtime(_)),
             Validation
         );
@@ -346,6 +359,8 @@ impl Unkernel {
             }
         };
         hash.update(runtime);
+        #[cfg(feature = "unkernel-wasmtime")]
+        job.io.receipt(&mut hash)?;
         #[cfg(feature = "unkernel-wasmtime")]
         if let Some(name) = &job.volume {
             hash.update(b"\xffvolume");
@@ -508,7 +523,7 @@ impl Unkernel {
             job: Some(guest.clone()),
         }))
         .session();
-        let call = async |op, input| session.execute(context, op, input, &LIMITS).await;
+        let call = |op, input| Box::pin(session.execute(context, op, input, &LIMITS));
         #[cfg(feature = "unkernel-wasmtime")]
         let mut startup = None;
         let execute = async {
@@ -554,6 +569,9 @@ impl Unkernel {
                 .await
                 .context("write job input")?;
             }
+            #[cfg(feature = "unkernel-wasmtime")]
+            let execute = job.io.execute(&session, context, command);
+            #[cfg(not(feature = "unkernel-wasmtime"))]
             let execute = call(Operation::ExecOutput, command);
             #[cfg(feature = "unkernel-wasmtime")]
             let out = if routes.is_empty() {
