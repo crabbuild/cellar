@@ -23,7 +23,7 @@ pub(super) struct Host {
     pub port: Option<super::super::EthernetPort>,
     frame: Option<bytes::Bytes>,
     pub data: Option<super::disk::Data>,
-    pub disk: Option<Arc<[u8]>>,
+    pub disk: Option<bytes::Bytes>,
     pub irq: usize,
     pub stop: CancellationToken,
     bus: Bus,
