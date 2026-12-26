@@ -2,6 +2,7 @@
 
 """Closed inventory for one primitive deployment's cold restore."""
 import json
+import hashlib
 from pathlib import Path
 import shlex
 import sys
@@ -9,6 +10,8 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "perf"))
 from group_fence import Launcher, PURPOSE, fence_and_delete
+from managed_group_fence import ManagedLauncher
+from primitive_lab import Operator
 from raft_disaster import LABEL, command
 from primitive_lab import require, redact
 
@@ -16,7 +19,8 @@ from primitive_lab import require, redact
 class Recovery:
     def __init__(self, owner):
         self.owner = owner
-        self.launcher = Launcher(owner.private, owner.ident)
+        self.managed = owner.mode == "managed"
+        self.launcher = (ManagedLauncher if self.managed else Launcher)(owner.private, owner.ident)
         self.key = owner.private / "controller.pem"
         command(["openssl", "genpkey", "-algorithm", "ED25519", "-out", str(self.key)])
         self.key.chmod(0o600)
@@ -32,10 +36,34 @@ class Recovery:
         config.update(slot=slot-start, voters=roster[start:start+3], queue_disaster={
             "public": self.public, "replacement": bool(start), "targets": [v["node"] for v in roster[3:]]})
 
+        if self.managed:
+            if slot == 3:
+                config["admin"] = {"listen": self.owner.address(3, "admin"), "state": voters[3]["disk"] + "/operator"}
+            if slot < 3:
+                config["queue_disaster"]["additional"] = roster[3:]
+
+    def declare(self):
+        path = self.owner.voters[0]["disk"] + "/inventory.json"
+        inventory = json.loads(self.owner.lab.run("cat " + shlex.quote(path)))
+        require(len(inventory["namespaces"]) == 3, "Incomplete history declarations")
+        for generation, key in enumerate(("source", "target")):
+            for i, row in enumerate(inventory["namespaces"]):
+                args = generation, inventory["catalog"], row["namespace"], [row[key]]
+                if i == 0:
+                    self.launcher.declare(*args)
+                else:
+                    self.launcher.assign_histories(*args, lambda: None)
+
     def create(self, voter, arguments, environment):
         owner = self.owner
         slot = voter["slot"]
         name = f"cprim-{owner.ident}-slot-{slot}"
+        identity = {key: voter["identity"][key] for key in ("node", "disk")}
+        identity["physical_host"] = hashlib.sha256(b"cellar-primitive-coverage/shared-host").hexdigest()[:32]
+        if slot >= 3:
+            require(self.managed, "Unplanned recovery launch")
+            return self.launcher.launch(1, name, voter["disk"],
+                lambda: owner.lab.docker(*arguments, environment=environment), identity=identity)
         volume = name + "-data"
         docker = owner.lab.docker
         label = f"{LABEL}={owner.ident}"
@@ -46,11 +74,13 @@ class Recovery:
         docker("run", "--rm", "--network", "none", "--entrypoint", "chown", "--user", "0",
                "--mount", f"type=volume,src={volume},dst=/volume", owner.image, owner.user, "/volume")
         arguments[1:1] = ["--label", label, "--mount", f"type=volume,src={volume},dst={voter['disk']}/node"]
-        return self.launcher.launch(0, name, volume, lambda: docker(*arguments, environment=environment))
+        return self.launcher.launch(0, name, volume, lambda: docker(*arguments, environment=environment),
+                                    **({"identity": identity} if self.managed else {}))
 
     def certificate(self, digest):
         owner = self.owner
-        payload = self.launcher.certificate_payload(digest, {0: 3}, owner.lab.docker)
+        payload = (self.launcher.certificate_payload(digest, owner.lab.docker) if self.managed else
+                   self.launcher.certificate_payload(digest, {0: 3}, owner.lab.docker))
         message, signature = owner.private / "message", owner.private / "signature"
         message.write_bytes(PURPOSE + payload)
         command(["openssl", "pkeyutl", "-sign", "-inkey", str(self.key), "-rawin", "-in", str(message),
@@ -76,6 +106,8 @@ class Recovery:
         owner = self.owner
         old, targets = owner.voters[:3], owner.voters[3:]
         require(len(targets) == 3 and process == old[0]["container"], "Invalid cold restore")
+        if self.managed:
+            return self.restore_managed(old, targets, process)
         plans = json.loads(owner.lab.run("cat " + shlex.quote(old[0]["disk"] + "/loss.json")))
         require(len(plans) == 3 and len({p["digest"] for p in plans}) == 3, "Missing recovery cuts")
         inventory = self.launcher.revoke(0)
@@ -98,4 +130,74 @@ class Recovery:
         for voter in targets:
             record = owner.identity(voter, voter["voter_sha256"])
             require(record["id"] == voter["plan"]["id"], "Recovery changed target identity")
+        return {"process": process}
+
+    def stable(self, slot, action, body):
+        owner = self.owner
+        address = owner.address(slot, "ingress")
+        code, out, err = owner.lab.guest(
+            f'TOKEN={owner.secrets["token"]}\n'
+            'curl --noproxy "*" -sS --max-time 70 -H "authorization: Bearer $TOKEN" '
+            f'-H "Content-Type: application/json" --data-binary @- http://{address}/queue-stable/{action}',
+            json.dumps(body).encode(), timeout=90)
+        require(code == 0, f"Recovery {action} transport failed")
+        response = json.loads(out)
+        require("failure" not in response, f"Recovery {action} on {slot} failed: {response.get('failure')}")
+        return response
+
+    def advance(self, slot, action, body):
+        for _ in range(40):
+            result = self.stable(slot, action, body)
+            if result.get("ok") is True:
+                return result
+            time.sleep(.2)
+        raise RuntimeError(f"Recovery {action} did not settle")
+
+    def restore_managed(self, old, targets, process):
+        owner = self.owner
+        erased = {v["container"] for v in old}
+        for index in range(3):
+            proof = self.stable(3 if index else 0, "challenge", {"index": index})
+            challenge = json.dumps(proof["challenge"], separators=(",", ":")).encode()
+            digest = proof["selection"]["fence_digest"]
+            inventory = self.launcher.bind(digest, challenge)
+            require(len(inventory) == 3 and {v for v, _ in inventory} == erased,
+                    "Challenge does not cover every original writer")
+            erasure = self.launcher.fence(digest, owner.lab.docker)
+            (owner.private / f"erasure-{index}.json").write_text(json.dumps(erasure))
+            if index == 0:
+                for v in old:
+                    del owner.containers[f"slot-{v['slot']}"]
+                    v["container"] = None
+                for v in targets:
+                    owner.start_container(v)
+                operator = Operator(owner.execute, owner.put, f"http://{owner.address(3, 'admin')}",
+                                    owner.secrets["token"])
+                for v in targets:
+                    owner.wait(v, 80, ready=False, restart_exits=False)
+                    record = owner.identity(v, v["voter_sha256"])
+                    require(record["id"] == v["plan"]["id"], "Changed managed target")
+                    operator.admit(v["slot"], v["identity"]["node"], owner.capacity)
+            body = {"index": index, "selection": proof["selection"]}
+            body.update(self.stable(3, "fence", {**body, "certificate": self.certificate(digest)}))
+            commitments = {self.stable(slot, "seed", body)["commitment"] for slot in range(3, 6)}
+            require(len(commitments) == 1, "Seeded cuts differ")
+            body.update(self.stable(3, "publish", body))
+            for slot in range(3, 6):
+                require(self.stable(slot, "attach", body)["ok"] is True, "Failed attachment")
+            for _ in range(60):
+                leader = self.stable(3, "leader", body)["leader"]
+                if leader in (11, 12, 13):
+                    break
+                time.sleep(.25)
+            require(leader in (11, 12, 13), "Missing fresh quorum")
+            self.advance(leader - 8, "activate", body)
+            body.update(self.advance(3, "settle", body))
+            self.advance(3, "retire", body)
+        for v in targets:
+            owner.lab.docker("stop", "--time", "15", v["container"])
+            owner.lab.push(v["disk"], {"released": (b"1", 0o600)})
+        for v in targets:
+            owner.start_container(v)
+        owner.wait_events(targets, time.monotonic()+120)
         return {"process": process}

@@ -11,7 +11,7 @@ impl Jobs {
         lab: &mut Lab,
         faults: &mut Faults,
     ) -> Result<()> {
-        ensure!(d.configuration.namespace == "unmanaged" && d.slots.len() == 6);
+        ensure!(d.slots.len() == 6);
         let pending = self.pending(d, faults, "disaster").await?;
         let (code, token) = d
             .post(
@@ -21,7 +21,7 @@ impl Jobs {
             .await?;
         ensure!(
             code == 200 && token["token"].is_string(),
-            "failed to select archived queue: {code}"
+            "failed to select archived queue: {code} {token}"
         );
         lab.action(Action::Recover, 0).await?;
         let old = [&d.slots[0], &d.slots[1], &d.slots[2]];

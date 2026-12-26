@@ -129,7 +129,12 @@ pub async fn provision_namespaces(
                 );
             }
             let capability = RaftManagedHostOptions::capability_digest(&registered)?;
-            for (index, voter) in (0u8..).zip(&config.voters) {
+            let additional = config
+                .queue_disaster
+                .as_ref()
+                .map(|d| d.additional.as_slice())
+                .unwrap_or_default();
+            for (index, voter) in (0u8..).zip(config.voters.iter().chain(additional)) {
                 let snapshot = fleet.read(TIMEOUT).await?;
                 fleet
                     .register_node(
@@ -147,6 +152,18 @@ pub async fn provision_namespaces(
                         STARTUP,
                     )
                     .await?;
+            }
+            if config.queue_disaster.is_some() {
+                let inventory =
+                    crate::managed_disaster::describe(config, &domain, &registered).await?;
+                let file = config
+                    .token
+                    .parent()
+                    .context("deployment")?
+                    .join("inventory.json");
+                domain
+                    .blocking(move || std::fs::write(file, inventory.to_string()))?
+                    .await??;
             }
             Ok::<_, anyhow::Error>(())
         })
@@ -410,7 +427,7 @@ pub async fn operator(
 pub async fn start(config: &Config, domain: &ExecutionDomain, service: &RaftCells) -> Result<()> {
     // The standby roots a host boot without starting an initial replica.
     // Joining either group requires its own fleet membership authorization.
-    if !config.is_standby() {
+    if !config.is_standby() && !config.restored() {
         start_first_groups(config, service).await?;
     }
     // Origin grants are host policy, independent of group membership. The

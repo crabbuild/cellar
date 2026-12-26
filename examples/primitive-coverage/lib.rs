@@ -21,3 +21,5 @@ pub mod queue;
 pub mod queue_disaster;
 pub mod replacement;
 pub mod unmanaged;
+
+pub mod managed_disaster;

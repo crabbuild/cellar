@@ -443,7 +443,7 @@ class Docker:
         arguments += ["--data-dir", f"{disk}/node", "--listen", self.address(slot, "public"),
                       "--internal-listen", self.address(slot, "internal"), "--bucket", f"s3://{self.bucket}/run/node",
                       "--endpoint", self.storage_endpoint(), "--region", "us-east-1"]
-        if self.recovery and slot < INITIAL_VOTERS:
+        if self.recovery and (slot < INITIAL_VOTERS or self.mode == "managed"):
             voter["container"] = self.recovery.create(voter, arguments, environment)
         else:
             voter["container"] = self.lab.docker(*arguments, environment=environment)
@@ -484,7 +484,7 @@ done'''
 
     def start_container(self, voter):
         container = voter["container"]
-        if self.recovery and voter["slot"] < INITIAL_VOTERS:
+        if self.recovery and (voter["slot"] < INITIAL_VOTERS or self.mode == "managed"):
             self.recovery.launcher.restart(container, lambda: self.lab.docker("start", container))
         else:
             self.lab.docker("start", container)
@@ -622,7 +622,7 @@ done'''
         flag = shlex.quote(f"{voter['disk']}/start-voter")
         ready = shlex.quote(f"{voter['disk']}/start-voter.measuring")
         self.lab.run(f"test ! -e {flag} && test ! -e {ready}")
-        self.lab.docker("start", container)
+        self.start_container(voter)
         try:
             self.lab.run(f'''deadline=$(( $(date +%s) + 10 ))
 while [ ! -f {ready} ]; do
@@ -690,6 +690,8 @@ done''', timeout=20)
         store = self.start_rustfs()
         self.configure(slots, store)
         self.provision()
+        if self.recovery and self.mode == "managed":
+            self.recovery.declare()
         initial = self.voters[:initial_voters]
         standby = self.voters[initial_voters:]
         for voter in initial:

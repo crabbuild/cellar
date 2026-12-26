@@ -25,6 +25,8 @@ use std::path::Path;
 #[derive(Debug, Clone, Deserialize)]
 pub struct Deployment {
     pub replacement: bool,
+    #[serde(default)]
+    pub additional: Vec<crate::configuration::Voter>,
     pub targets: [String; 3],
     pub public: [u8; 32],
 }

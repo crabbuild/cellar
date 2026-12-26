@@ -420,7 +420,6 @@ def execution_slots(planned):
         return (3, 3) if backend == "cell-group-raft" else (1, 1)
     if planned.get("entry") == "cell-queue" and planned["scenario"] in QUEUE_LIFECYCLE | {"bounds"}:
         if planned["scenario"] == "disaster":
-            require(planned["deployment"]["namespace"] == "unmanaged", "Managed disaster requires fleet fencing")
             return 6, 3
         if planned["scenario"] == "movement":
             require(planned["deployment"]["namespace"] == "managed",

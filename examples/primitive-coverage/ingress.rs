@@ -505,6 +505,34 @@ struct ParkRequest {
     membership_revision: u64,
 }
 
+async fn queue_stable(
+    State(ingress): State<Arc<Ingress>>,
+    headers: HeaderMap,
+    Path(action): Path<String>,
+    Json(body): Json<Value>,
+) -> Reply {
+    if let Err(reply) = ingress.authorized(&headers) {
+        return reply;
+    }
+    let Some(service) = ingress.startup.lock().ok().and_then(|cells| cells.clone()) else {
+        return failure(StatusCode::SERVICE_UNAVAILABLE, "not started", false);
+    };
+    let controller = ingress.movement.lock().await;
+    let result = Box::pin(cellar_primitive_coverage::managed_disaster::execute(
+        &ingress.config,
+        &ingress.domain,
+        &service,
+        &controller.declarations,
+        &action,
+        body,
+    ))
+    .await;
+    match result {
+        Ok(reply) => (StatusCode::OK, Json(reply)),
+        Err(error) => failure(StatusCode::CONFLICT, &format!("{error:#}"), true),
+    }
+}
+
 async fn queue_disaster(
     State(ingress): State<Arc<Ingress>>,
     headers: HeaderMap,
@@ -525,6 +553,7 @@ async fn queue_disaster(
         let history=config.history(Namespace::Probe)?;
         anyhow::ensure!(observation.witness.group==history && observation.version.history==fresh);
         if !config.restored(){
+            if config.mode==Mode::Managed{return Ok::<_,anyhow::Error>(json!({"token":observation.version_token.as_str()}));}
             let plans=Box::pin(cellar_primitive_coverage::queue_disaster::plan(config,domain,&service)).await?;
             let path=config.token.parent().context("missing private path")?.join("loss.json");
             let bytes=serde_json::to_vec(&plans)?;
@@ -1247,6 +1276,7 @@ pub fn router(ingress: Arc<Ingress>) -> Router {
                 "/fixture/static-repair/{namespace}/{action}",
                 post(static_repair),
             )
+            .route("/queue-stable/{action}", post(queue_stable))
             .route("/queue-disaster", post(queue_disaster))
             .route("/queue-park", post(queue_park))
             .route("/queue-transition/{action}", post(queue_transition))
