@@ -379,7 +379,7 @@ fn either_sync_failure_refuses_the_commit() {
         let count = order
             .iter()
             .position(|&step| step == fail)
-            .map_or(3, |n| n + 1);
+            .map_or(order.len(), |n| n + 1);
         assert_eq!(*calls.lock().unwrap(), &order[..count]);
     }
 }
