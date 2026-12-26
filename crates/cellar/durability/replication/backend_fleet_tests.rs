@@ -2,6 +2,26 @@
 use super::*;
 
 #[test]
+fn inline_fleet_capture_reserves_exact_bytes_and_never_bridges_a_gap() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let db = cellar_ltx::Db::open(directory.path().join("test.sqlite"))?;
+    let cut = || {
+        Some(cellar_ltx::db::CapturedLtx {
+            txid: TXID(42),
+            bytes: vec![1, 2, 3].into_boxed_slice(),
+        })
+    };
+    assert_eq!(
+        fleet_cut(&db, TXID(42), cut(), |size| size == 3)?,
+        Some(vec![1, 2, 3])
+    );
+    assert_eq!(fleet_cut(&db, TXID(42), cut(), |_| false)?, None);
+    assert!(fleet_cut(&db, TXID(41), cut(), |_| true).is_err());
+    assert!(fleet_cut(&db, TXID(42), None, |_| true).is_err());
+    Ok(())
+}
+
+#[test]
 fn capture_saturation_skips_oversized_rows_and_rotates_hot_cells() {
     let mut budget = CaptureBudget::default();
     assert!(matches!(

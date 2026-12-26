@@ -5429,6 +5429,20 @@ async fn maintenance_loop(cells: Arc<Mutex<BTreeMap<(String, u64), CellHandle>>>
     }
 }
 
+/// Reuse only the exact next L0. On a backlog the first mismatch drops
+/// the inline tip and the entire missing prefix comes from staged files.
+fn fleet_cut(
+    db: &cellar_ltx::Db,
+    txid: TXID,
+    inline: Option<cellar_ltx::db::CapturedLtx>,
+    reserve: impl FnOnce(u64) -> bool,
+) -> cellar_ltx::Result<Option<Vec<u8>>> {
+    if let Some(cut) = inline.filter(|cut| cut.txid == txid) {
+        return Ok(reserve(cut.bytes.len() as u64).then(|| cut.bytes.into_vec()));
+    }
+    db.read_l0_if(txid, reserve)
+}
+
 /// A round has one shared allowance across every blocking capture worker.
 /// Include the encoded bundle footer, framing and cell identity. The ship
 /// pipeline and bundle uploader own independent rounds.
@@ -5909,7 +5923,9 @@ async fn ship_loop(
                     let Some(db) = managed_db_mut(&mut replica) else {
                         continue;
                     };
-                    let synced = db.capture();
+                    // Keep at most one small encoder buffer per active worker.
+                    // The shared round budget still gates every admitted row.
+                    let synced = db.capture_with_inline_cut(64 << 10);
                     sync_us += asyncrt::mono_us().saturating_sub(sync_started);
                     let cell_timing = db.last_sync_timing();
                     timing.prepare_us += cell_timing.prepare_us;
@@ -5935,10 +5951,9 @@ async fn ship_loop(
                     }
                     read_kinds[cell_timing.wal_read_kind.min(3) as usize] += 1;
                     read_bytes += cell_timing.wal_read_bytes;
-                    if synced.is_err() {
+                    let Ok((pos, mut inline)) = synced else {
                         continue;
-                    }
-                    let Ok(pos) = db.pos() else { continue };
+                    };
                     let from = handle
                         .submitted_txid
                         .load(Ordering::SeqCst)
@@ -5948,7 +5963,7 @@ async fn ship_loop(
                     let first_entry = entries.len();
                     let read_started = asyncrt::mono_us();
                     for txid in from..=pos.txid.0 {
-                        match db.read_l0_if(TXID(txid), |size| {
+                        match fleet_cut(db, TXID(txid), inline.take(), |size| {
                             let mut budget = budget.lock().unwrap();
                             match budget.reserve(cell.len(), size) {
                                 CaptureResult::Reserved => true,

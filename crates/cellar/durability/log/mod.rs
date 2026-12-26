@@ -584,7 +584,7 @@ impl BundleIndex {
 /// taken over. The claimant beats every `RECOVERY_HEARTBEAT`, so a live
 /// claimant is never mistaken for a dead one by a slow bucket round trip.
 pub(crate) const RECOVERY_CLAIM_TTL: std::time::Duration = std::time::Duration::from_secs(30);
-const RECOVERY_CLAIM_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+
 const RECOVERY_HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(5);
 /// How long a boot waits behind another node's live claim before it says
 /// so again in the log.
@@ -5647,6 +5647,15 @@ impl NodeLogManager {
     }
 
     pub(crate) async fn recover_as(&self, dead: &str, mode: RecoverMode) -> anyhow::Result<()> {
+        self.recover_observed(dead, mode, None).await
+    }
+
+    async fn recover_observed(
+        &self,
+        dead: &str,
+        mode: RecoverMode,
+        mut observed: Option<FoldedRead>,
+    ) -> anyhow::Result<()> {
         validate_log_leader(dead)?;
         let recovery_lock = {
             let mut locks = self.recovery_locks.lock().unwrap();
@@ -5664,7 +5673,14 @@ impl NodeLogManager {
         // for a boot or a cold route, has nothing to add; waiting here held
         // the maintenance ticker for the length of the recovery.
         let _single_flight = match mode {
-            RecoverMode::Boot => recovery_lock.lock().await,
+            RecoverMode::Boot => match recovery_lock.try_lock() {
+                Ok(guard) => guard,
+                Err(_) => {
+                    // A local recovery may finish before we acquire the guard.
+                    observed = None;
+                    recovery_lock.lock().await
+                }
+            },
             RecoverMode::Sweep => match recovery_lock.try_lock() {
                 Ok(guard) => guard,
                 Err(_) => {
@@ -5673,7 +5689,7 @@ impl NodeLogManager {
                 }
             },
         };
-        self.recover_serial(dead, mode).await
+        self.recover_serial(dead, mode, observed).await
     }
 
     /// Refresh the claim's heartbeat once `RECOVERY_HEARTBEAT` has passed.
@@ -5705,11 +5721,23 @@ impl NodeLogManager {
         Ok(())
     }
 
-    async fn recover_serial(&self, dead: &str, mode: RecoverMode) -> anyhow::Result<()> {
+    async fn recover_serial(
+        &self,
+        dead: &str,
+        mode: RecoverMode,
+        mut observed: Option<FoldedRead>,
+    ) -> anyhow::Result<()> {
         let stale_after_ms = RECOVERY_CLAIM_TTL.as_millis() as u64;
         for _attempt in 0..5 {
             let claim_started = mono_ms();
-            let Some(folded) = read_record(&self.bucket, dead).await? else {
+            // Only Open has an obligatory compare-and-swap before any
+            // gather. Use the verified takeover read for this first CAS.
+            // A failed CAS always re-reads, even for the same generation.
+            let current = match observed.take().filter(|r| r.record.state == LogState::Open) {
+                Some(open) => Some(open),
+                None => read_record(&self.bucket, dead).await?,
+            };
+            let Some(folded) = current else {
                 return Ok(());
             };
             let FoldedRead {
@@ -5772,8 +5800,8 @@ impl NodeLogManager {
                     }
                     let waited_from = mono_ms();
                     let mut reported = waited_from;
-                    loop {
-                        crate::asyncrt::sleep(RECOVERY_CLAIM_POLL).await;
+                    for delay in startup_retry::claim_polls() {
+                        crate::asyncrt::sleep(delay).await;
                         let Some(current) = read_record(&self.bucket, dead).await? else {
                             return Ok(());
                         };
@@ -6120,9 +6148,10 @@ impl NodeLogManager {
         match log_tier::takeover_gate(folded.as_ref().map(|folded| &folded.record)) {
             log_tier::TakeoverGate::BucketComplete => {}
             log_tier::TakeoverGate::RecoverFirst => {
-                self.recover_as(
+                self.recover_observed(
                     &session.expect("a record implies a session"),
                     RecoverMode::Boot,
+                    folded,
                 )
                 .await?
             }

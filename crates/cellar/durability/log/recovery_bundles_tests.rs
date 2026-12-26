@@ -634,3 +634,49 @@ async fn recovery_upload_keeps_small_cell_histories_together_and_restores_every_
     domain.shutdown().await;
     outcome?
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_takeover_observation_cannot_fence_a_renewed_lease() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
+    let outcome = domain
+        .run(async {
+            let mut fixture = fixture(directory.path()).await?;
+            let manager = &fixture.manager;
+            let outcome = async {
+                let dead = &fixture.dead;
+                let stale = read_record(&manager.bucket, dead)
+                    .await?
+                    .context("initial lease")?;
+                let mut live = stale.wire.clone();
+                live.expires_ms = crate::ownership_store::now_ms() + 60_000;
+                let token = super::super::write_dead_record(
+                    &manager.bucket,
+                    dead,
+                    &live,
+                    &stale.record,
+                    stale.may_have_fleet_acks,
+                    &stale.token,
+                )
+                .await?
+                .context("renew lease")?;
+                let error = manager
+                    .recover_observed(dead, RecoverMode::Boot, Some(stale))
+                    .await
+                    .unwrap_err();
+                assert!(error.to_string().contains("live again"), "{error:#}");
+                let current = read_record(&manager.bucket, dead)
+                    .await?
+                    .context("renewed lease")?;
+                assert_eq!(current.token, token);
+                assert_eq!(current.record.state, LogState::Open);
+                anyhow::Ok(())
+            }
+            .await;
+            fixture.owner.shutdown_local().await;
+            outcome
+        })
+        .await;
+    domain.shutdown().await;
+    outcome?
+}
