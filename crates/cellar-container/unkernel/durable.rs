@@ -102,7 +102,7 @@ impl Unkernel {
                 db.transaction_sync(|tx| {
                     #[cfg(feature = "unkernel-wasmtime")]
                     if let Some(volume) = done.volume {
-                        volume.publish(tx.storage())?;
+                        volume.publish(tx)?;
                     }
                     save(tx.storage(), key, digest, &outcome)
                 })?;

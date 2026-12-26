@@ -7,8 +7,10 @@ use super::{
 };
 use crate::Validation;
 use anyhow::{ensure, Context as _, Result};
-use base64::{engine::general_purpose::STANDARD, Engine as _};
-use cellar::sdk::{Context, Storage};
+use cellar::sdk::{storage::SqlValue, Context, Storage, TransactionStorage};
+
+// Leave room for row metadata under the default SQLite value and cursor limits.
+const CHUNK: usize = 1024 * 1024;
 
 pub(super) fn validate(name: &str) -> Result<()> {
     ensure!(
@@ -25,18 +27,85 @@ fn open(context: &Context, name: &str) -> Result<Storage> {
     db.sql(
         "CREATE TABLE IF NOT EXISTS unkernel_volumes (
         name TEXT NOT NULL, snapshot TEXT NOT NULL, generation INTEGER NOT NULL,
-        image TEXT NOT NULL, PRIMARY KEY(name,snapshot))",
+        part INTEGER NOT NULL, image BLOB NOT NULL, PRIMARY KEY(name,snapshot,part))",
         &[],
     )?;
     Ok(db)
 }
 
-fn decode(data: &str) -> Result<Disk> {
-    ensure!(
-        data.len() <= MAX_IMAGE.div_ceil(3) * 4,
-        "invalid volume record"
-    );
-    Disk::restore(&STANDARD.decode(data)?)
+fn read(db: &Storage, name: &str, snapshot: &str) -> Result<Option<(i64, Vec<u8>)>> {
+    let mut cursor = db.sql_cursor(
+        "SELECT generation,part,image FROM unkernel_volumes
+         WHERE name=? AND snapshot=? ORDER BY part",
+        &[name.into(), snapshot.into()],
+    )?;
+    let mut bytes = Vec::new();
+    let mut generation = None;
+    while let Some(row) = cursor.next_raw()? {
+        let [SqlValue::Integer(version), SqlValue::Integer(part), SqlValue::Blob(data)] =
+            row.as_slice()
+        else {
+            anyhow::bail!("invalid volume record")
+        };
+        ensure!(
+            *version > 0 && *generation.get_or_insert(*version) == *version,
+            "invalid volume generation"
+        );
+        ensure!(
+            bytes.len().is_multiple_of(CHUNK)
+                && *part == (bytes.len() / CHUNK) as i64
+                && (1..=CHUNK).contains(&data.len())
+                && data.len() <= MAX_IMAGE - bytes.len(),
+            "invalid volume chunk"
+        );
+        bytes.extend_from_slice(data);
+    }
+    Ok(generation.map(|version| (version, bytes)))
+}
+
+// A failed generation check or chunk insert rolls the deletion back. Restoring
+// a snapshot always advances the current generation, never the snapshot's.
+fn replace(tx: &TransactionStorage, name: &str, expected: Option<i64>, bytes: &[u8]) -> Result<()> {
+    let db = tx.storage();
+    let (_, rows, _) = db.sql(
+        "DELETE FROM unkernel_volumes WHERE name=? AND snapshot='' RETURNING generation",
+        &[name.into()],
+    )?;
+    let previous = match rows.first() {
+        Some(row) => {
+            let version = row[0].as_i64().context("invalid volume generation")?;
+            ensure!(
+                version > 0 && rows.iter().all(|r| r[0].as_i64() == Some(version)),
+                "invalid volume generation"
+            );
+            version
+        }
+        None => 0,
+    };
+    match expected {
+        Some(version) => ensure!(version == previous, "volume changed during execution"),
+        None => ensure!(previous > 0, "missing current volume"),
+    }
+    let generation = previous
+        .checked_add(1)
+        .context("volume generation exhausted")?;
+    for (part, chunk) in bytes.chunks(CHUNK).enumerate() {
+        let mut insert = db.sql_cursor(
+            "INSERT INTO unkernel_volumes (name,snapshot,generation,part,image)
+             VALUES (?,'',?,?,?)",
+            &[
+                name.into(),
+                generation.into(),
+                (part as i64).into(),
+                chunk.to_vec().into(),
+            ],
+        )?;
+        ensure!(
+            insert.next_raw()?.is_none() && insert.rows_written() == 1,
+            "volume chunk was not written"
+        );
+    }
+    Ok(())
 }
 
 pub(super) struct Volume {
@@ -48,17 +117,9 @@ pub(super) struct Volume {
 impl Volume {
     pub(super) fn load(context: &Context, name: &str) -> Result<Self> {
         let db = open(context, name)?;
-        let (_, rows, _) = db.sql(
-            "SELECT generation,image FROM unkernel_volumes WHERE name=? AND snapshot=''",
-            &[name.into()],
-        )?;
-        let (generation, disk) = if let Some(row) = rows.first() {
-            let generation = row[0].as_i64().context("invalid volume generation")?;
-            let data = row[1].as_str().context("missing volume data")?;
-            ensure!(generation > 0, "invalid volume generation");
-            (generation, decode(data)?)
-        } else {
-            (0, Disk::default())
+        let (generation, disk) = match read(&db, name, "")? {
+            Some((generation, bytes)) => (generation, Disk::restore(&bytes)?),
+            None => (0, Disk::default()),
         };
         Ok(Self {
             name: name.into(),
@@ -67,23 +128,8 @@ impl Volume {
         })
     }
 
-    pub(super) fn publish(self, db: &Storage) -> Result<()> {
-        let bytes = STANDARD.encode(self.disk.finish());
-        let (_, rows, _) = if self.generation == 0 {
-            db.sql(
-                "INSERT INTO unkernel_volumes (name,snapshot,generation,image)
-                 VALUES (?,'',1,?) ON CONFLICT DO NOTHING RETURNING generation",
-                &[self.name.into(), bytes.into()],
-            )?
-        } else {
-            db.sql(
-                "UPDATE unkernel_volumes SET generation=generation+1,image=?
-                WHERE name=? AND snapshot='' AND generation=? RETURNING generation",
-                &[bytes.into(), self.name.into(), self.generation.into()],
-            )?
-        };
-        ensure!(rows.len() == 1, "volume changed during execution");
-        Ok(())
+    pub(super) fn publish(self, tx: &TransactionStorage) -> Result<()> {
+        replace(tx, &self.name, Some(self.generation), &self.disk.finish())
     }
 }
 
@@ -94,11 +140,11 @@ impl Unkernel {
         let db = open(context, name)?;
         let (_, rows, _) = db.sql(
             "INSERT INTO unkernel_volumes
-            SELECT name,?,generation,image FROM unkernel_volumes WHERE name=? AND snapshot=''
-            ON CONFLICT DO NOTHING RETURNING generation",
+            SELECT name,?,generation,part,image FROM unkernel_volumes WHERE name=? AND snapshot=''
+            RETURNING part",
             &[snapshot.into(), name.into()],
         )?;
-        ensure!(rows.len() == 1, "missing volume or duplicate snapshot");
+        ensure!(!rows.is_empty(), "missing volume");
         db.sync().await
     }
 
@@ -108,24 +154,10 @@ impl Unkernel {
         validate(snapshot)?;
         let db = open(context, name)?;
         db.transaction_sync(|tx| {
-            let (_, rows, _) = tx.storage().sql(
-                "SELECT image FROM unkernel_volumes WHERE name=? AND snapshot=?",
-                &[name.into(), snapshot.into()],
-            )?;
-            let image = rows
-                .first()
-                .and_then(|row| row.first())
-                .and_then(|v| v.as_str())
-                .context("missing volume snapshot")?;
-            // Validate before replacing the last usable disk.
-            decode(image)?;
-            let (_, rows, _) = tx.storage().sql(
-                "UPDATE unkernel_volumes SET generation=generation+1,image=?
-                WHERE name=? AND snapshot='' RETURNING generation",
-                &[image.into(), name.into()],
-            )?;
-            ensure!(rows.len() == 1, "missing current volume");
-            Ok(())
+            let (_, bytes) =
+                read(tx.storage(), name, snapshot)?.context("missing volume snapshot")?;
+            Disk::restore(&bytes)?;
+            replace(tx, name, None, &bytes)
         })?;
         db.sync().await
     }
@@ -138,7 +170,7 @@ impl Unkernel {
             "DELETE FROM unkernel_volumes WHERE name=? AND snapshot=? RETURNING generation",
             &[name.into(), snapshot.into()],
         )?;
-        ensure!(rows.len() == 1, "missing volume snapshot");
+        ensure!(!rows.is_empty(), "missing volume snapshot");
         db.sync().await
     }
 }

@@ -149,6 +149,10 @@ impl Cell for Root {
                     );
                 }
                 #[cfg(feature = "unkernel-wasmtime")]
+                phase @ ("large-seed" | "large-rollback" | "large-reopen" | "large-restore") => {
+                    large_volume(&self.0, &context, phase).await?;
+                }
+                #[cfg(feature = "unkernel-wasmtime")]
                 phase @ ("volume-seed" | "volume-reopen") => {
                     let job = Job::new([
                         "sh",
@@ -628,6 +632,117 @@ const LIFECYCLE: &[(&str, usize)] = &[
     ("start", 1),
 ];
 const EXPIRY: &[(&str, usize)] = &[("expiry", 0), ("reuse", 0)];
+
+#[cfg(feature = "unkernel-wasmtime")]
+async fn large_volume(provider: &Unkernel, context: &Context, phase: &str) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let job = |script: &'static str| Job::new(["sh", "-ec", script]).volume("large");
+    let expected = format!("{:x}  /data/large\n", Sha256::digest(vec![b'x'; 2 << 20]));
+    let db = context.storage()?;
+    match phase {
+        "large-rollback" => {
+            // Fail the second INSERT after the old disk has been removed.
+            db.sql(
+                "CREATE UNIQUE INDEX fail_chunk ON unkernel_volumes(name,generation)
+                 WHERE name='large' AND snapshot='' AND generation=2",
+                &[],
+            )?;
+            let change = job("echo changed >> /data/large");
+            let error = provider
+                .run_once(context, "failed-write", change)
+                .await
+                .unwrap_err();
+            ensure!(format!("{error:#}").contains("UNIQUE"), "{error:#}");
+            db.sql("DROP INDEX fail_chunk", &[])?;
+            ensure!(matches!(
+                Unkernel::job_state(context, "failed-write")?,
+                Some(JobState::Unresolved)
+            ));
+        }
+        "large-restore" => {
+            Unkernel::restore_volume(context, "large", "saved").await?;
+            let (_, removed, _) = db.sql(
+                "DELETE FROM unkernel_volumes WHERE name='large' AND snapshot='saved'
+                 AND part=1 RETURNING part",
+                &[],
+            )?;
+            ensure!(removed.len() == 1);
+            ensure!(Unkernel::restore_volume(context, "large", "saved")
+                .await
+                .is_err());
+            let out = provider.run(context, job("sha256sum /data/large")).await?;
+            ensure!(
+                out.exit_code == 0 && out.stdout == expected.as_bytes(),
+                "{out:?}"
+            );
+            Unkernel::delete_snapshot(context, "large", "saved").await?;
+        }
+        _ => {
+            let write = job(
+                r"dd if=/dev/zero bs=4096 count=512 2>/dev/null | tr '\000' x > /data/large
+sha256sum /data/large",
+            );
+            let JobState::Completed(out) = provider.run_once(context, "large-write", write).await?
+            else {
+                anyhow::bail!("large volume receipt missing")
+            };
+            ensure!(
+                out.exit_code == 0 && out.stdout == expected.as_bytes(),
+                "{out:?}"
+            );
+            let (_, rows, _) = db.sql(
+                "SELECT min(generation),max(generation),max(length(image)),sum(length(image))
+                 FROM unkernel_volumes WHERE name='large' AND snapshot=''",
+                &[],
+            )?;
+            ensure!(
+                rows[0][0] == 1
+                    && rows[0][1] == 1
+                    && rows[0][2] == 1_048_576
+                    && rows[0][3].as_u64().is_some_and(|len| len > 2 << 20),
+                "wrong disk chunks after {phase}: {rows:?}"
+            );
+            if phase == "large-seed" {
+                Unkernel::snapshot_volume(context, "large", "saved").await?;
+            } else {
+                let out = provider
+                    .run(
+                        context,
+                        job("sha256sum /data/large; echo small > /data/large"),
+                    )
+                    .await?;
+                ensure!(
+                    out.exit_code == 0 && out.stdout == expected.as_bytes(),
+                    "{out:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "unkernel-wasmtime")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires python3 tools/qualification/unkernel/fetch.py"]
+async fn multi_chunk_volume_survives_restart_and_restore() -> Result<()> {
+    use cellar_container::unkernel::Image;
+    let kernel = std::fs::read(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tools/qualification/unkernel/unkernel.wasm"),
+    )?;
+    let image = Arc::new(Image::compile(&kernel)?);
+    let directory = tempfile::tempdir()?;
+    for phase in [
+        "large-seed",
+        "large-rollback",
+        "large-reopen",
+        "large-restore",
+    ] {
+        let config = Config::wasmtime("Counter", image.clone(), Ownership::LocalChecksAndExpiry)?;
+        exercise(&directory, config, 1, 120, &[(phase, 0)]).await?;
+    }
+    Ok(())
+}
 
 #[cfg(feature = "unkernel-wasmtime")]
 #[test]

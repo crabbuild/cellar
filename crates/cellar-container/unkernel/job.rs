@@ -276,7 +276,7 @@ impl Unkernel {
         #[cfg(feature = "unkernel-wasmtime")]
         if let Some(volume) = completed.volume {
             let db = context.storage()?;
-            volume.publish(&db)?;
+            db.transaction_sync(|tx| volume.publish(tx))?;
             db.sync().await?;
         }
         Ok(completed.output)
