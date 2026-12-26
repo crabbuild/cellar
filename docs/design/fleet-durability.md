@@ -56,16 +56,15 @@ On Linux, direct file I/O uses data sync for these fixed-size
 overwrites. Initialization, rollover and checkpoint publication retain full
 syncs. Other providers default to full sync for overwrites too.
 
-Recovery can use either valid copy. Before publication, a torn append leaves
-the previous prefix recoverable. Any publication without a valid copy blocks
-recovery. Rollover durably checkpoints the retained rows and end before
-refilling both files in place. The next marker can be staged while the fills
-write back. Only after both files sync can the marker replace the inactive
-checkpoint. A directory sync completes activation.
+Either valid copy supports recovery. Torn appends before publication preserve
+the previous prefix. Publication without a valid copy blocks recovery.
 
-Keep the entire session directory
-together during recovery. A missing required file blocks certification.
-The protected profile continues to account for individual immutable batches.
+Rollover durably checkpoints retained rows and end before refilling both files.
+The next marker may stage during writeback. Both files must sync before
+rename. Directory sync completes activation.
+
+Keep the session directory intact. Missing required files block certification.
+The protected profile accounts for individual immutable batches.
 
 ## Use it
 
