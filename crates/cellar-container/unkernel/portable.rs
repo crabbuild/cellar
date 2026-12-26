@@ -68,7 +68,7 @@ impl Codec {
         encoder.write_all(&state.monotonic.to_le_bytes())?;
         encoder.write_all(&state.cid.to_le_bytes())?;
         encoder.write_all(&u32::try_from(state.max)?.to_le_bytes())?;
-        encoder.write_all(&state.memory)?;
+        state.memory.encode(&mut encoder)?;
         let mut artifact = encoder.finish()?;
         let tag = Aes256Gcm::new(&self.key.into())
             .encrypt_in_place_detached(&nonce.into(), &self.binding, &mut artifact[HEADER..])
@@ -106,8 +106,7 @@ impl Codec {
         let cid = u32::from_le_bytes(meta[8..12].try_into()?);
         let max = u32::from_le_bytes(meta[12..].try_into()?) as usize;
         ensure!((1..=4096).contains(&max), "invalid checkpoint vsock");
-        let mut memory = vec![0; self.size];
-        decoder.read_exact(&mut memory)?;
+        let memory = super::wasm::Memory::decode(&mut decoder, self.size)?;
         ensure!(
             decoder.read(&mut [0])? == 0 && decoder.total_in() == payload.len() as u64,
             "invalid checkpoint length"
@@ -207,7 +206,7 @@ mod tests {
             size: 4096,
         };
         let snapshot = Checkpoint {
-            memory: vec![4; 4096],
+            memory: crate::unkernel::wasm::Memory::decode(&mut &[4; 4096][..], 4096)?,
             monotonic: 128,
             cid: 3,
             max: 2048,

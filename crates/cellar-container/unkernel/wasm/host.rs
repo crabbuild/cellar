@@ -99,12 +99,13 @@ impl Host {
         }
     }
 
-    pub(super) fn restore(&mut self, m: &SharedMemory, state: &super::Checkpoint) -> Result<()> {
-        ensure!(
-            m.data_size() == state.memory.len(),
-            "snapshot size mismatch"
-        );
-        put(m, 0, &state.memory)?;
+    pub(super) fn restore(
+        &mut self,
+        m: &SharedMemory,
+        state: &super::Checkpoint,
+        initialized: usize,
+    ) -> Result<()> {
+        state.memory.restore(m, initialized)?;
         put(m, self.irq, &0u32.to_le_bytes())?;
         self.bus.restore(state);
         self.offset = state.monotonic;
@@ -172,7 +173,7 @@ impl Host {
                     ensure!(self.bus.len() == 0, "vsock packets pending");
                     Ok(super::Checkpoint {
                         monotonic: self.now(1),
-                        memory: read(m, 0, m.data_size())?,
+                        memory: super::Memory::capture(m, p(2), p(3))?,
                         cid,
                         max,
                     })

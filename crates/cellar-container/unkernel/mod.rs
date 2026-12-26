@@ -21,6 +21,10 @@ mod node;
 mod portable;
 mod process;
 #[cfg(feature = "unkernel-wasmtime")]
+mod template;
+#[cfg(feature = "unkernel-wasmtime")]
+pub use template::Template;
+#[cfg(feature = "unkernel-wasmtime")]
 mod volume;
 #[cfg(feature = "unkernel-wasmtime")]
 mod wasm;

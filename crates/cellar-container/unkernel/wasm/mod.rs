@@ -7,6 +7,8 @@ mod egress;
 mod files;
 mod host;
 mod kernel;
+mod memory;
+pub(super) use memory::Memory;
 mod port;
 mod tty;
 mod vsock;
@@ -33,16 +35,18 @@ pub(super) struct Boot {
     pub disk: Option<Disk>,
     pub network: Option<super::Network>,
     pub restore: Option<Arc<Checkpoint>>,
+    pub prepared: bool,
 }
 
 pub(super) struct Checkpoint {
-    pub(super) memory: Vec<u8>,
+    pub(super) memory: Memory,
     pub(super) monotonic: u64,
     pub(super) cid: u32,
     pub(super) max: usize,
 }
 
 struct Interrupt {
+    client: vsock::Client,
     image: Arc<Image>,
     stop: CancellationToken,
 }
@@ -50,6 +54,8 @@ struct Interrupt {
 impl Drop for Interrupt {
     fn drop(&mut self) {
         self.stop.cancel();
+        // Epoch interruption only reaches executing Wasm. Wake host I/O too.
+        self.client.stop();
         self.image.interrupt();
     }
 }
@@ -70,6 +76,7 @@ impl Drop for Handle {
 pub(super) struct Guest {
     client: vsock::Client,
     verify_root: bool,
+    prepared: bool,
     env: OnceLock<Env>,
     main: OnceLock<Arc<Process>>,
     started: Mutex<Option<oneshot::Sender<Arc<Process>>>>,
@@ -93,9 +100,11 @@ impl Guest {
         // Own the interrupt before scheduling either task. Dropping an unpolled
         // supervisor during domain shutdown must also stop a busy kernel.
         let interrupt = Interrupt {
+            client: client.clone(),
             image: image.clone(),
             stop: stop.clone(),
         };
+        let prepared = boot.prepared;
         let verify_root = image.root_id() != "base";
         let token = stop.clone();
         let mut worker = asyncrt::try_blocking(move || image.boot(mib, token, bus, boot))?;
@@ -122,6 +131,7 @@ impl Guest {
         Ok(Self {
             client,
             verify_root,
+            prepared,
             env: OnceLock::new(),
             main: OnceLock::new(),
             started: Mutex::new(Some(started)),
@@ -129,6 +139,26 @@ impl Guest {
             capacity: Arc::new(Semaphore::new(32)),
             pending: Semaphore::new(64),
         })
+    }
+
+    async fn initialize_clone(&self) -> Result<()> {
+        use rand::RngCore;
+        let mut random = [0u8; 48];
+        asyncrt::rng("unkernel.template").try_fill_bytes(&mut random)?;
+        let name = format!("cellar-{}", hex::encode(&random[..16]));
+        let shell = if self.verify_root {
+            "/run/kw-lower/bin/busybox"
+        } else {
+            "/bin/busybox"
+        };
+        // Mix independent host randomness before staging job data. Keep the
+        // seed off the process command line. This cannot reset user-space PRNGs.
+        let script = r#"echo "$1" > /proc/sys/kernel/hostname; exec "$0" cat > /dev/urandom"#;
+        let opts = json!({"cmd":[shell,"sh","-ec",script,shell,name]});
+        let (_, _, status) =
+            tty::output(&self.client, &Env::new(), &opts, &random[16..], 4096).await?;
+        anyhow::ensure!(status == 0, "failed to initialize cloned guest");
+        Ok(())
     }
 
     pub(super) async fn checkpoint(&self) -> Result<Checkpoint> {
@@ -163,6 +193,17 @@ impl Guest {
                 let (_, _, status) =
                     tty::output(&self.client, &Env::new(), &opts, &[], 4096).await?;
                 anyhow::ensure!(status == 0, "configured root failed to boot");
+            }
+            if self.prepared {
+                // Only run_prepared uses this private one-command guest. Its
+                // lifetime is bounded by the job, shutdown and the hard expiry.
+                // Keep the supervisor's entrypoint channel pending instead of
+                // launching another sleep process in the restored Linux VM.
+                self.initialize_clone().await?;
+                self.env
+                    .set(tty::env(opts)?)
+                    .map_err(|_| anyhow::anyhow!("already started"))?;
+                return Ok(Value::Null);
             }
             let args = opts["entrypoint"]
                 .as_array()

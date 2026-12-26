@@ -31,6 +31,7 @@ type Ack = oneshot::Sender<()>;
 pub(super) type Capture = oneshot::Sender<Result<super::Checkpoint>>;
 
 enum Request {
+    Stop,
     Checkpoint(Capture),
     Open(channel::UnboundedSender<Bytes>, Ack),
     Send(Bytes, Ack),
@@ -53,6 +54,12 @@ pub(super) struct Stream {
 }
 
 impl Client {
+    /// Wake a kernel blocked in recv_timeout. A disconnected worker has
+    /// already stopped and needs no notification.
+    pub(super) fn stop(&self) {
+        let _ = self.tx.send((0, Request::Stop));
+    }
+
     pub(super) async fn checkpoint(&self) -> Result<super::Checkpoint> {
         let (tx, rx) = oneshot::channel();
         self.tx
@@ -331,6 +338,7 @@ impl Bus {
             };
             wait = Duration::ZERO;
             match req {
+                Request::Stop => anyhow::bail!("stopped"),
                 Request::Checkpoint(reply) => {
                     ensure!(self.capture.is_none(), "duplicate checkpoint");
                     self.capture = Some(reply);

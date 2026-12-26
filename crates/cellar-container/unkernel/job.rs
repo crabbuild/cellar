@@ -247,6 +247,8 @@ pub(super) enum Mode {
     Capture,
     #[cfg(feature = "unkernel-wasmtime")]
     Restore(Snapshot),
+    #[cfg(feature = "unkernel-wasmtime")]
+    Prepared(Arc<Snapshot>),
 }
 
 pub(super) struct Completion {
@@ -417,7 +419,13 @@ impl Unkernel {
             );
         }
         #[cfg(feature = "unkernel-wasmtime")]
-        let restore = if let Mode::Restore(snapshot) = mode {
+        let restored = match &mode {
+            Mode::Prepared(snapshot) => Some(snapshot.as_ref()),
+            Mode::Restore(snapshot) => Some(snapshot),
+            Mode::Fresh | Mode::Capture => None,
+        };
+        #[cfg(feature = "unkernel-wasmtime")]
+        let restore = if let Some(snapshot) = restored {
             let current = Arc::downgrade(&cellar::asyncrt::services());
             let domain: std::sync::Weak<dyn Send + Sync> = current;
             ensure!(
@@ -426,7 +434,7 @@ impl Unkernel {
                     && context.identity() == Some(&snapshot.identity),
                 Validation
             );
-            Some(snapshot.saved)
+            Some(snapshot.saved.clone())
         } else {
             None
         };
@@ -469,6 +477,7 @@ impl Unkernel {
             boot: super::wasm::Boot {
                 disk: volume.as_ref().map(|v| v.disk.clone()),
                 restore,
+                prepared: matches!(mode, Mode::Prepared(_)),
                 network: job
                     .network
                     .as_ref()

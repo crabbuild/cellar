@@ -146,6 +146,18 @@ Use a new key for each different PDF or rebuilt disk. Use `pdf run` and
 `pdf history` for unkeyed runs. Supply trusted, text-based PDFs up to 1 MiB.
 Combined stdout and stderr are capped at 1 MiB. Scans need separate OCR.
 
+For a batch of up to ten PDFs, warm Poppler once and run each document
+in an independent guest restored from that cell's template. Each completed
+job gets its own SQLite row. An interrupted batch can leave earlier rows
+committed and rerunning it appends new rows.
+
+```sh
+invoice=examples/native-unkernel/pdf/invoice.pdf
+"$job" pdf batch ./batch-data tools/qualification/unkernel/unkernel.wasm \
+  .cellar/images/pdf-worker "$invoice" "$invoice"
+"$job" pdf history ./batch-data
+```
+
 Build creates a new directory with `image.json` and `root.ext4`. To change
 locations, use `--output ./my-image`, inspect with `image inspect ./my-image`,
 then run `"$job" pdf once KEY DATA_DIR KERNEL ./my-image < input.pdf`.
@@ -289,6 +301,7 @@ unset CELLAR_UNKERNEL_CACHE
 ./target/lab/examples/unkernel-bench 1 2 2
 export CELLAR_UNKERNEL_CACHE="$(mktemp -d)"
 ./target/lab/examples/unkernel-bench 1 2 2
+export CELLAR_UNKERNEL_TEMPLATES=1
 for cells in 1 2 4 8; do
   ./target/lab/examples/unkernel-bench "$cells" 20 10
 done
@@ -299,6 +312,9 @@ returns `Linux`, then repeats that command in separate invocations. All cells
 run concurrently in each batch. Every guest is destroyed before the next round.
 The probe omits the example's SQL insert.
 
+Set `CELLAR_UNKERNEL_TEMPLATES`
+to add one preparation per cell followed by one disposable restore per round.
+
 | JSON field | What it measures |
 | --- | --- |
 | `cache_hit` | Whether Wasmtime reused compiled code from the private cache |
@@ -308,6 +324,10 @@ The probe omits the example's SQL insert.
 | `boot_us` | Provider start through guest entrypoint launch with an already compiled image |
 | `cold.request_us` | A fresh boot and first command including Cellar dispatch |
 | `warm.request_us` | A command on a running guest including dispatch |
+| `prepared.setup.request_us` | Boot, run `true`, capture the template and retire the guest |
+| `prepared.disposable.request_us` | Dispatch, restore, initialize identity, run `uname -s` and retire the guest |
+| `prepared.retained_bytes` | Saved guest memory per cell, excluding metadata |
+| `prepared.rss_bytes` | Process RSS before preparation, with templates and after disposable runs |
 | `batch_us` | Time for all cells in one batch to respond |
 | `rss_bytes` | Whole-process resident memory around each round, including shared runtime overhead |
 
