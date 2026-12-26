@@ -3,6 +3,7 @@
 //! One HTTP append can carry several already queued rounds. Keep the original
 //! jobs alive through the reply, including their transport reservations.
 use super::{committed_entry_bytes, LaneJob, SERVE_BATCH_FRAMES, STREAM_FRAME_CAP};
+use std::sync::atomic::Ordering::Relaxed;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 #[cfg(test)]
@@ -93,5 +94,16 @@ impl LaneBatch {
 
     pub fn jobs(self) -> impl Iterator<Item = LaneJob> {
         std::iter::once(self.first).chain(self.following)
+    }
+}
+
+impl super::latency::Sender {
+    pub(super) fn dispatched(&self, batch: &LaneBatch, now: u64) {
+        let newest = batch.following.last().unwrap_or(&batch.first);
+        self.oldest.record(now.saturating_sub(batch.first.enqueued));
+        self.newest.record(now.saturating_sub(newest.enqueued));
+        self.rounds
+            .fetch_add(1 + batch.following.len() as u64, Relaxed);
+        self.entries.fetch_add(batch.entry_count() as u64, Relaxed);
     }
 }

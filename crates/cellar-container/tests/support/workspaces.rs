@@ -102,6 +102,7 @@ impl Cell for Fixture {
                         .run(&context, shell("true").network("shared"))
                         .await
                         .is_err());
+                    ensure!(ws.run(&context, shell("true").gateway()).await.is_err());
                     let output = ws
                         .run(
                             &context,

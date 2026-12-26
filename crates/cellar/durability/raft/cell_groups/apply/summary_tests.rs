@@ -142,3 +142,17 @@ fn native_callbacks_project_independent_deadlines_and_refuse_invalid_rows() {
         .unwrap();
     assert!(read(&db, 2).is_err());
 }
+
+#[test]
+fn warm_effect_scans_compile_nothing() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE __sys_raft_alarms(due); INSERT INTO __sys_raft_alarms VALUES(20)",
+    )
+    .unwrap();
+    let compiled = crate::storage::watch_compilations(&db);
+    let first = read(&db, 2).unwrap();
+    let warm = compiled.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(read(&db, 2).unwrap(), first);
+    assert_eq!(compiled.load(std::sync::atomic::Ordering::Relaxed), warm);
+}

@@ -34,9 +34,13 @@ export CELLAR_PERF_NODE="$node" CELLAR_PERF_DATA_DIR="$HOME/$bucket"
 export CELLAR_PERF_DURABILITY=fleet CELLAR_PERF_THREADS=2 CELLAR_PERF_REBALANCE=false
 export CELLO_NODE="$node" CELLO_WATCH="$HOME/$bucket" CELLO_DURABILITY=fleet
 export CELLO_TOKIO_THREADS=2 CELLO_REBALANCE_INTERVAL_MS=0 CELLO_MAX_RESIDENT_CELLS=256
-if [[ "$transport" == http ]]; then
-  export CELLAR_PERF_LOG_TRANSPORT=http CELLO_LOG_TRANSPORT=http CELLO_LOG_PIPELINE=4 CELLO_LOG_WINDOW=0
-fi
+case "$transport" in
+  http|stream)
+    export CELLAR_PERF_LOG_TRANSPORT="$transport" CELLO_LOG_TRANSPORT="$transport"
+    export CELLO_LOG_PIPELINE=4 CELLO_LOG_WINDOW=0 ;;
+  default) ;;
+  *) echo "invalid comparison transport" >&2; exit 2 ;;
+esac
 echo $$ > "$bucket.pid"
 case "$action" in
   baseline|candidate) cp "$action" cellar; engine=cellar ;;

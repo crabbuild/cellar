@@ -23,6 +23,27 @@ fn history() -> Result<CellHistory> {
 }
 
 #[test]
+fn install_defines_only_what_is_missing() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    let definitions = |db: &Connection| -> Result<i64> {
+        Ok(db.query_row("PRAGMA schema_version", [], |row| row.get(0))?)
+    };
+    install(&db)?;
+    let installed = definitions(&db)?;
+    install(&db)?;
+    assert_eq!(definitions(&db)?, installed);
+    db.execute_batch("DROP INDEX __sys_raft_binding_due")?;
+    install(&db)?;
+    let restored: i64 = db.query_row(
+        "SELECT count(*) FROM sqlite_schema WHERE name='__sys_raft_binding_due'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(restored, 1);
+    Ok(())
+}
+
+#[test]
 fn releases_a_tentative_destination_at_the_page_ceiling() -> Result<()> {
     let db = Connection::open_in_memory()?;
     db.pragma_update(None, "page_size", 512)?;

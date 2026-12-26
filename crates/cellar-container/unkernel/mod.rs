@@ -6,6 +6,10 @@
     doc = include_str!("../unkernel.md")
 )]
 mod durable;
+#[cfg(feature = "unkernel-wasmtime")]
+mod gateway;
+#[cfg(feature = "unkernel-wasmtime")]
+pub use gateway::{Gateway, NetworkStats};
 mod job;
 #[cfg(feature = "unkernel-wasmtime")]
 mod network;
@@ -83,6 +87,8 @@ pub struct Config {
     #[cfg(feature = "unkernel-wasmtime")]
     networks: BTreeMap<String, Network>,
     #[cfg(feature = "unkernel-wasmtime")]
+    gateways: BTreeMap<String, gateway::Grant>,
+    #[cfg(feature = "unkernel-wasmtime")]
     checkpoint_key: Option<[u8; 32]>,
     #[cfg(feature = "unkernel-wasmtime")]
     workspace_idle: Duration,
@@ -140,6 +146,8 @@ impl Config {
             routes: BTreeMap::new(),
             #[cfg(feature = "unkernel-wasmtime")]
             networks: BTreeMap::new(),
+            #[cfg(feature = "unkernel-wasmtime")]
+            gateways: BTreeMap::new(),
             #[cfg(feature = "unkernel-wasmtime")]
             checkpoint_key: None,
             #[cfg(feature = "unkernel-wasmtime")]

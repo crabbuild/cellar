@@ -1,0 +1,286 @@
+// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+use super::super::{Config, Runtime, Unkernel};
+use crate::Validation;
+use anyhow::{ensure, Context as _, Result};
+use cellar::{asyncrt, sdk::Context};
+use serde::Serialize;
+use std::{
+    collections::BTreeMap,
+    net::{Ipv4Addr, SocketAddrV4},
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub(super) enum Protocol {
+    Tcp,
+    Udp,
+}
+
+/// Host-owned IPv4 destination pins. Each name has a private address on the
+/// guest link. Only explicit transport/port pairs have routes to host sockets.
+#[derive(Clone)]
+pub struct Gateway {
+    hosts: BTreeMap<String, BTreeMap<(Protocol, u16), SocketAddrV4>>,
+    max_flows: usize,
+    job_bytes: usize,
+    bytes_per_second: usize,
+}
+
+impl Default for Gateway {
+    fn default() -> Self {
+        Self {
+            hosts: BTreeMap::new(),
+            max_flows: 16,
+            job_bytes: 16 * 1024 * 1024,
+            bytes_per_second: 4 * 1024 * 1024,
+        }
+    }
+}
+
+impl Gateway {
+    /// Permit TCP to this exact IPv4 endpoint via the supplied guest DNS name.
+    pub fn allow_tcp(self, name: &str, address: SocketAddrV4) -> Result<Self> {
+        self.allow(name, address, Protocol::Tcp)
+    }
+
+    /// Permit UDP to this exact IPv4 endpoint via the supplied guest DNS name.
+    pub fn allow_udp(self, name: &str, address: SocketAddrV4) -> Result<Self> {
+        self.allow(name, address, Protocol::Udp)
+    }
+
+    fn allow(mut self, name: &str, address: SocketAddrV4, protocol: Protocol) -> Result<Self> {
+        let name = cellar_egress::Host::parse(name)?;
+        let ip = address.ip();
+        ensure!(
+            address.port() != 0 && !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast(),
+            Validation
+        );
+        let pins = self.hosts.entry(name.as_str().into()).or_default();
+        ensure!(
+            pins.len() < 32 && pins.insert((protocol, address.port()), address).is_none(),
+            Validation
+        );
+        ensure!(self.hosts.len() <= 64, Validation);
+        Ok(self)
+    }
+
+    /// Bound concurrent flows per cell, total payload per job and combined
+    /// payload per cell per one-second window. Limits include both directions.
+    pub fn limits(
+        mut self,
+        max_flows: usize,
+        job_bytes: usize,
+        bytes_per_second: usize,
+    ) -> Result<Self> {
+        ensure!(
+            (1..=64).contains(&max_flows) && job_bytes > 0 && bytes_per_second > 0,
+            Validation
+        );
+        self.max_flows = max_flows;
+        self.job_bytes = job_bytes;
+        self.bytes_per_second = bytes_per_second;
+        Ok(self)
+    }
+
+    pub(super) fn resolve(&self, name: &str) -> Option<Ipv4Addr> {
+        let index = self.hosts.keys().position(|key| key == name)?;
+        Some(Ipv4Addr::new(198, 18, 0, index as u8 + 1))
+    }
+
+    pub(super) fn target(
+        &self,
+        protocol: Protocol,
+        endpoint: SocketAddrV4,
+    ) -> Option<SocketAddrV4> {
+        let [198, 18, 0, id] = endpoint.ip().octets() else {
+            return None;
+        };
+        let pins = self.hosts.values().nth(usize::from(id.checked_sub(1)?))?;
+        pins.get(&(protocol, endpoint.port())).copied()
+    }
+
+    pub(in crate::unkernel) fn fingerprint(&self) -> Result<Vec<u8>> {
+        // Tuple keys are not JSON object keys. Serialize the ordered pairs.
+        let entries: Vec<_> = self
+            .hosts
+            .iter()
+            .map(|(name, pins)| (name, pins.iter().collect::<Vec<_>>()))
+            .collect();
+        Ok(serde_json::to_vec(&(
+            entries,
+            self.max_flows,
+            self.job_bytes,
+            self.bytes_per_second,
+        ))?)
+    }
+}
+
+/// Provider-local, cumulative counters for one cell scope. Bytes count host
+/// socket payload, excluding Ethernet, protocol headers and local DHCP/DNS.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct NetworkStats {
+    pub leases: u64,
+    pub dns_queries: u64,
+    pub denied: u64,
+    pub limited: u64,
+    pub active_flows: usize,
+    pub tcp_connections: u64,
+    pub udp_flows: u64,
+    pub bytes_sent: u64,
+    pub bytes_received: u64,
+}
+
+#[derive(Default)]
+struct Meter {
+    stats: NetworkStats,
+    window: Option<Instant>,
+    bytes: usize,
+}
+
+pub(in crate::unkernel) struct Grant {
+    pub(in crate::unkernel) policy: Gateway,
+    meter: Mutex<Meter>,
+}
+
+impl Config {
+    /// Authorize only this canonical cell scope. Use the scope of the cell ID
+    /// from its namespace. Jobs must also opt in with Job::gateway().
+    pub fn allow_gateway(mut self, scope: &str, policy: Gateway) -> Result<Self> {
+        ensure!(
+            matches!(self.runtime, Runtime::Wasmtime(_))
+                && scope
+                    .split_once(':')
+                    .is_some_and(|(class, id)| class == self.class && !id.is_empty())
+                && !policy.hosts.is_empty(),
+            Validation
+        );
+        let grant = Grant {
+            policy,
+            meter: Mutex::default(),
+        };
+        ensure!(
+            self.gateways.insert(scope.into(), grant).is_none(),
+            Validation
+        );
+        Ok(self)
+    }
+}
+
+impl Unkernel {
+    pub(in crate::unkernel) fn gateway_grant(&self, context: &Context) -> Result<&Grant> {
+        context.container_provider_authority()?.check(context)?;
+        let identity = context.identity().context(Validation)?;
+        ensure!(identity.class == self.host.config.class, Validation);
+        self.host
+            .config
+            .gateways
+            .get(&identity.scope)
+            .context(Validation)
+    }
+
+    /// Read the calling cell's gateway accounting, including completed jobs.
+    pub fn network_stats(&self, context: &Context) -> Result<NetworkStats> {
+        Ok(self.gateway_grant(context)?.meter.lock().unwrap().stats)
+    }
+}
+
+pub(super) struct Slot<'a>(&'a Grant);
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        self.0.meter.lock().unwrap().stats.active_flows -= 1;
+    }
+}
+
+impl Grant {
+    pub(super) fn count(&self, update: impl FnOnce(&mut NetworkStats)) {
+        update(&mut self.meter.lock().unwrap().stats);
+    }
+
+    pub(super) fn slot(&self) -> Option<Slot<'_>> {
+        let mut meter = self.meter.lock().unwrap();
+        if meter.stats.active_flows >= self.policy.max_flows {
+            meter.stats.limited += 1;
+            return None;
+        }
+        meter.stats.active_flows += 1;
+        Some(Slot(self))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Payload {
+    TcpRead,
+    TcpWrite,
+    UdpRead,
+    UdpWrite,
+}
+
+pub(super) struct Budget<'a> {
+    pub grant: &'a Grant,
+    remaining: usize,
+}
+
+impl<'a> Budget<'a> {
+    pub fn new(grant: &'a Grant) -> Self {
+        Self {
+            grant,
+            remaining: grant.policy.job_bytes,
+        }
+    }
+
+    // The caller supplies a nonblocking operation only. Checking and charging
+    // under the same short lock prevents concurrent jobs spending the same bytes.
+    pub fn transfer(
+        &mut self,
+        kind: Payload,
+        bytes: usize,
+        op: impl FnOnce(usize) -> std::io::Result<usize>,
+    ) -> Result<std::io::Result<usize>> {
+        let now = asyncrt::instant();
+        let mut meter = self.grant.meter.lock().unwrap();
+        if meter
+            .window
+            .is_none_or(|start| now.saturating_duration_since(start) >= Duration::from_secs(1))
+        {
+            meter.window = Some(now);
+            meter.bytes = 0;
+        }
+        let available = self
+            .remaining
+            .min(self.grant.policy.bytes_per_second - meter.bytes)
+            .min(bytes);
+        let allowance = match kind {
+            // Preserve a clean EOF at exactly the byte limit. Probe at most
+            // one byte, and never forward an excess byte to the guest.
+            Payload::TcpRead => available.max(1).min(bytes),
+            Payload::TcpWrite if available > 0 => available,
+            _ if available == bytes => available,
+            _ => {
+                meter.stats.limited += 1;
+                anyhow::bail!("gateway payload limit exceeded");
+            }
+        };
+        let result = op(allowance);
+        if let Ok(n) = result {
+            if n > available {
+                meter.stats.limited += 1;
+                anyhow::bail!("gateway payload limit exceeded");
+            }
+            self.remaining -= n;
+            meter.bytes += n;
+            if matches!(kind, Payload::TcpWrite | Payload::UdpWrite) {
+                meter.stats.bytes_sent += n as u64;
+            } else {
+                meter.stats.bytes_received += n as u64;
+            }
+        }
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+#[path = "policy_tests.rs"]
+mod tests;

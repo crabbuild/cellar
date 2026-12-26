@@ -134,6 +134,14 @@ pub(super) fn run_observed(
         "invalid node limits"
     );
     let transport = setting("CELLAR_PERF_LOG_TRANSPORT", String::from("http"))?;
+    let pipeline_depth = setting(
+        "CELLAR_PERF_LOG_PIPELINE",
+        LogOptions::default().pipeline_depth,
+    )?;
+    ensure!(
+        (1..=32).contains(&pipeline_depth),
+        "invalid log pipeline depth"
+    );
     let ordered_streams = match transport.as_str() {
         "http" => false,
         "stream" => true,
@@ -217,6 +225,7 @@ pub(super) fn run_observed(
             )),
             log: LogOptions {
                 ordered_streams,
+                pipeline_depth,
                 ..LogOptions::default()
             },
             fleet_durability,
@@ -292,7 +301,7 @@ pub(super) fn run_observed(
             "event": "embedded_node_started", "executors": "caller_owned",
             "max_resident": resident, "max_cached_routes": cached_routes,
             "max_requests": requests,
-            "lease_ttl_ms": lease_ms, "log_transport": transport,
+            "lease_ttl_ms": lease_ms, "log_transport": transport, "log_pipeline": pipeline_depth,
             "operation_deadline_ms": operation_ms,
             "lease_generation": node.info().lease_generation,
             "log_level": log_level.to_string(),

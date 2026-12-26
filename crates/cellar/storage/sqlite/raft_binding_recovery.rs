@@ -2,7 +2,7 @@
 
 //! Recovery operates on committed identities, never by replaying a native frame.
 
-use super::{as_framework_sql, raft_bindings::IntentWire};
+use super::{as_framework_sql, raft_bindings::IntentWire, CachedSql};
 use crate::application::consensus::{
     command_request_digest, CellHistory, CommandFailure, Durability, GroupHistory,
 };
@@ -225,7 +225,7 @@ pub(crate) fn durability(value: u8) -> Result<Durability> {
 }
 
 fn present(connection: &Connection) -> Result<bool> {
-    Ok(connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='__sys_raft_binding_intents')", [], |row| row.get(0))?)
+    Ok(connection.cached_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='__sys_raft_binding_intents')", [], |row| row.get(0))?)
 }
 
 /// Each unresolved intent reserves its remaining source transitions. A claim
@@ -235,7 +235,7 @@ pub(crate) fn reserved_slots(connection: &Connection) -> Result<usize> {
         if !present(connection)? {
             return Ok(0);
         }
-        Ok(connection.query_row(
+        Ok(connection.cached_row(
             "SELECT coalesce(sum(CASE phase WHEN 4 THEN 2 WHEN 5 THEN 1 ELSE 3 END),0)
              FROM __sys_raft_binding_intents WHERE phase!=3",
             [],

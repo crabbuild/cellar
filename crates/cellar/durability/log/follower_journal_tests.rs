@@ -48,10 +48,83 @@ fn tail() -> TailReq {
     }
 }
 
+// Keep the original two-buffer framing as an independent fixture for
+// recovery tests and a byte-for-byte reference for the journal writer.
+impl Cursor {
+    fn record(&self, body: &[u8]) -> (Vec<u8>, [u8; TAG]) {
+        let tag = self.tag(body);
+        let mut bytes = Vec::with_capacity(HEADER + body.len() + TRAILER);
+        bytes.extend_from_slice(MAGIC);
+        bytes.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(body);
+        bytes.extend_from_slice(&tag);
+        bytes.push(COMPLETE);
+        (bytes, tag)
+    }
+}
+
+#[test]
+fn marker_match_requires_the_exact_journal_checkpoint() -> anyhow::Result<()> {
+    let mut cursor = Cursor::new(LEADER, "node", state(1))?;
+    let marker = follower_state::encode_checkpoint(LEADER, "node", state(1), true)?;
+    cursor.advance(BLOCK, [1; TAG], 2);
+    assert!(cursor.matches_marker(&marker, LEADER, "node")?);
+    let mut spaced = marker.clone();
+    spaced.push(b' ');
+    assert!(cursor.matches_marker(&spaced, LEADER, "node")?);
+    for (checkpoint, journal) in [(state(2), true), (state(1), false)] {
+        let changed = follower_state::encode_checkpoint(LEADER, "node", checkpoint, journal)?;
+        assert!(!cursor.matches_marker(&changed, LEADER, "node")?);
+    }
+    let other = follower_state::encode_checkpoint(LEADER, "other", state(1), true)?;
+    assert!(cursor.matches_marker(&other, LEADER, "node").is_err());
+    let mut corrupt = marker;
+    // Still valid JSON of the same length, with a damaged checksum.
+    let last_digit = corrupt.len() - 3;
+    corrupt[last_digit] = if corrupt[last_digit] == b'0' {
+        b'1'
+    } else {
+        b'0'
+    };
+    assert!(cursor.matches_marker(&corrupt, LEADER, "node").is_err());
+    Ok(())
+}
+
+#[test]
+fn direct_encoding_matches_standalone_batches_across_blocks() -> anyhow::Result<()> {
+    let mut cursor = Cursor::new(LEADER, "node", state(1))?;
+    for (start, sizes) in [
+        (2, &[0][..]),
+        (3, &[1, BLOCK, BLOCK + 1][..]),
+        (6, &[64 * 1024][..]),
+    ] {
+        let entries: Vec<_> = sizes
+            .iter()
+            .enumerate()
+            .flat_map(|(i, &size)| request(start + i as u64, size).entries)
+            .collect();
+        let end = entries.last().unwrap().seq;
+        let body = encode_committed_batch(state(end), &entries);
+        let cost =
+            HEADER + COMMITTED_BATCH_OVERHEAD + committed_entry_bytes(&entries).unwrap() + TRAILER;
+        let (record, tag) = cursor.encode_record(state(end), &entries, cost);
+        assert_eq!(record.len(), cost);
+        let expected = cursor.record(&body);
+        assert_eq!(record, expected.0);
+        assert_eq!(tag, expected.1);
+        assert_eq!(
+            cursor.verified(&record),
+            Some((body.as_slice(), cursor.tag(&body)))
+        );
+        cursor.advance(cost, tag, end);
+    }
+    Ok(())
+}
+
 #[test]
 fn interrupted_mirrors_preserve_the_previous_commit() -> anyhow::Result<()> {
     let begin = Cursor::new(LEADER, "node", state(1))?;
-    let mut next = begin;
+    let mut next = begin.clone();
     let body = encode_committed_batch(state(2), &request(2, 16).entries);
     let (first, _) = next.record(&body);
     next.advance(first.len(), next.tag(&body), 2);
@@ -73,14 +146,14 @@ fn interrupted_mirrors_preserve_the_previous_commit() -> anyhow::Result<()> {
     ] {
         image[next.offset..next.offset + n].copy_from_slice(&second[..n]);
         right[next.offset..next.offset + n].copy_from_slice(&second[..n]);
-        let (saved, entries) = begin.recover([&image, &right], None)?;
+        let (saved, entries) = begin.clone().recover([&image, &right], None)?;
         assert_eq!(saved.end, if n == second.len() { 3 } else { 2 });
         assert_eq!(entries[0].bytes, vec![2; 16]);
     }
     image[HEADER + 2] ^= 1;
-    assert_eq!(begin.recover([&image, &right], None)?.0.end, 3);
+    assert_eq!(begin.clone().recover([&image, &right], None)?.0.end, 3);
     right[HEADER + 2] ^= 1;
-    assert!(begin.recover([&image, &right], None).is_err());
+    assert!(begin.clone().recover([&image, &right], None).is_err());
     image[..BLOCK].fill(UNUSED);
     right[..BLOCK].fill(UNUSED);
     assert!(begin.recover([&image, &right], None).is_err());
@@ -93,11 +166,14 @@ fn wrong_session_conflict_and_known_short_suffix_are_rejected() -> anyhow::Resul
     let mut a = vec![UNUSED; LIMIT];
     let mut b = vec![UNUSED; SIZES[1]];
     let body = encode_committed_batch(state(2), &request(2, 16).entries);
-    let mut expected = cursor;
+    let mut expected = cursor.clone();
     expected.advance(HEADER + body.len() + TRAILER, expected.tag(&body), 2);
-    assert!(cursor.recover([&a, &b], Some(expected)).is_err());
+    assert!(cursor.clone().recover([&a, &b], Some(expected)).is_err());
     let holes = vec![0u8; SIZES[1]];
-    assert!(cursor.recover([&holes[..LIMIT], &holes], None).is_err());
+    assert!(cursor
+        .clone()
+        .recover([&holes[..LIMIT], &holes], None)
+        .is_err());
     let (record, _) = cursor.record(&body);
     a[..record.len()].copy_from_slice(&record);
     assert!(Cursor::new(LEADER, "another", state(1))?
@@ -125,6 +201,11 @@ async fn rollover_preserves_live_rows_and_seal_across_restart() -> anyhow::Resul
             }
             let dir = store.dir(LEADER);
             assert!(store.journals.lock().unwrap()[LEADER].checkpoint.end > 1);
+            assert_eq!(store.latency.sync_a.snapshot()["count"], 9);
+            assert_eq!(store.latency.sync_b.snapshot()["count"], 9);
+            assert_eq!(store.latency.journal.snapshot()["count"], 9);
+            assert_eq!(store.latency.setup.snapshot()["count"], 1);
+            assert_eq!(store.latency.rollover.snapshot()["count"], 1);
             let anchor = DirectFileSystem.read(&dir.join("state.json"))?;
             assert!(store.append(request(11, 8)).await.ok);
             assert_eq!(DirectFileSystem.read(&dir.join("state.json"))?, anchor);
@@ -149,6 +230,174 @@ async fn rollover_preserves_live_rows_and_seal_across_restart() -> anyhow::Resul
                 .await?;
             assert_eq!(sealed.end, 12);
             assert!(!fresh().append(request(13, 8)).await.ok);
+            anyhow::Ok(())
+        })
+        .await?;
+    domain.shutdown().await;
+    result
+}
+
+#[tokio::test]
+async fn rollover_reuses_the_pair_only_after_a_durable_checkpoint() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let domain = test_domain(root.path())?;
+    let result = domain
+        .run(async {
+            let fresh = || FollowerStore::new(root.path(), None, "node");
+            let store = fresh();
+            store.persist(LEADER, state(0))?;
+            for seq in 1..=6 {
+                assert!(store.append(request(seq, 180_000)).await.ok);
+            }
+            let dir = store.dir(LEADER);
+            let mut pinned = open_pair(&DirectFileSystem, &dir)?;
+            let old = store.journals.lock().unwrap()[LEADER].clone();
+            assert_eq!(old.checkpoint.end, 1);
+            let before = NAMES.map(|name| DirectFileSystem.read(&dir.join(name)).unwrap());
+            // Fail publication of the inactive checkpoint on the first
+            // append that would wrap. Nothing may be refilled yet.
+            let obstacle = dir.join("state.json.tmp");
+            DirectFileSystem.create_dir_all(&obstacle)?;
+            assert!(store.append(request(7, 180_000)).await.epoch.is_none());
+            for (name, image) in NAMES.into_iter().zip(before) {
+                assert_eq!(DirectFileSystem.read(&dir.join(name))?, image);
+            }
+            DirectFileSystem.remove_dir_all(&obstacle)?;
+            assert!(store.append(request(7, 180_000)).await.ok);
+            let next = store.journals.lock().unwrap()[LEADER].clone();
+            assert_eq!(next.checkpoint.end, 6);
+            // Descriptors opened before rollover must see the new generation,
+            // including a clean suffix in both images and the publication area.
+            for file in &mut pinned {
+                let bytes = file.read_exact_at(0, LIMIT)?;
+                let start = Cursor::new(LEADER, "node", next.checkpoint)?;
+                assert!(start.verified(&bytes).is_some());
+                assert!(unused(&bytes[next.offset..]));
+            }
+            let proofs = pinned[1].read_exact_at(LIMIT as u64, LIMIT)?;
+            assert_eq!(&proofs[..PUBLICATION], &next.publication());
+            assert!(unused(&proofs[PUBLICATION..]));
+            drop(store);
+            let saved = fresh().tail(&tail()).await?;
+            assert!(saved.range.complete);
+            assert_eq!(saved.range.end, 7);
+            assert_eq!(saved.entries.len(), 7);
+            for entry in saved.entries {
+                assert_eq!(entry.bytes, vec![entry.seq as u8; 180_000]);
+            }
+            anyhow::Ok(())
+        })
+        .await?;
+    domain.shutdown().await;
+    result
+}
+
+#[tokio::test]
+async fn rollover_refuses_a_substituted_marker_before_refilling() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let domain = test_domain(root.path())?;
+    let result = domain
+        .run(async {
+            let store = FollowerStore::new(root.path(), None, "node");
+            store.persist(LEADER, state(0))?;
+            for seq in 1..=6 {
+                assert!(store.append(request(seq, 180_000)).await.ok);
+            }
+            let dir = store.dir(LEADER);
+            let path = dir.join("state.json");
+            let marker = DirectFileSystem.read(&path)?;
+            let images = NAMES.map(|name| DirectFileSystem.read(&dir.join(name)).unwrap());
+            for (end, active) in [(2, true), (5, false)] {
+                let other = follower_state::encode_checkpoint(LEADER, "node", state(end), active)?;
+                DirectFileSystem.write(&path, &other)?;
+                assert!(store.append(request(7, 180_000)).await.epoch.is_none());
+                assert_eq!(DirectFileSystem.read(&path)?, other);
+                for (name, image) in NAMES.into_iter().zip(&images) {
+                    assert_eq!(&DirectFileSystem.read(&dir.join(name))?, image);
+                }
+            }
+            DirectFileSystem.write(&path, &marker)?;
+            assert!(store.append(request(7, 180_000)).await.ok);
+            drop(store);
+            let cold = FollowerStore::new(root.path(), None, "node");
+            assert_eq!(cold.tail(&tail()).await?.range.end, 7);
+            anyhow::Ok(())
+        })
+        .await?;
+    domain.shutdown().await;
+    result
+}
+
+#[tokio::test]
+async fn retry_republishes_the_exact_inactive_checkpoint_before_reuse() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let domain = test_domain(root.path())?;
+    let result = domain
+        .run(async {
+            let store = FollowerStore::new(root.path(), None, "node");
+            store.persist(LEADER, state(0))?;
+            for seq in 1..=3 {
+                assert!(store.append(request(seq, 64)).await.ok);
+            }
+            let dir = store.dir(LEADER);
+            let obstacle = dir.join("state.json.tmp");
+            DirectFileSystem.create_dir_all(&obstacle)?;
+            assert!(store.checkpoint_journal(LEADER).is_err());
+            DirectFileSystem.remove_dir_all(&obstacle)?;
+            // Simulate the visible marker after a rename with an uncertain
+            // directory sync. A marker alone cannot substitute for the rows.
+            let marker = follower_state::encode_checkpoint(LEADER, "node", state(3), false)?;
+            DirectFileSystem.write(&dir.join("state.json"), &marker)?;
+            assert!(store.append(request(4, 64)).await.ok);
+            assert_eq!(store.journals.lock().unwrap()[LEADER].checkpoint.end, 3);
+            drop(store);
+            let cold = FollowerStore::new(root.path(), None, "node");
+            let saved = cold.tail(&tail()).await?;
+            assert!(saved.range.complete);
+            assert_eq!(saved.entries.len(), 4);
+            assert_eq!(saved.range.end, 4);
+            anyhow::Ok(())
+        })
+        .await?;
+    domain.shutdown().await;
+    result
+}
+
+#[tokio::test]
+async fn interrupted_refill_recovers_from_the_inactive_checkpoint() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let domain = test_domain(root.path())?;
+    let result = domain
+        .run(async {
+            let fresh = || FollowerStore::new(root.path(), None, "node");
+            let store = fresh();
+            store.persist(LEADER, state(0))?;
+            for seq in 1..=3 {
+                assert!(store.append(request(seq, 64)).await.ok);
+            }
+            let dir = store.dir(LEADER);
+            let (saved, _) = store.checkpoint_active(LEADER)?.unwrap();
+            assert!(saved == state(3));
+            assert!(!store.journals.lock().unwrap().contains_key(LEADER));
+            drop(store);
+            let [mut a, mut b] = open_pair(&DirectFileSystem, &dir)?;
+            // A reached disk. B has torn data and a partial old publication.
+            // The second old stamp remains intact.
+            a.write_all_at_window(0, &vec![UNUSED; LIMIT])?;
+            a.sync_all()?;
+            b.write_all_at(0, &[UNUSED; HEADER / 2])?;
+            b.write_all_at(LIMIT as u64, &[UNUSED; PUBLICATION / 2])?;
+            b.sync_all()?;
+            let cold = fresh();
+            let saved = cold.tail(&tail()).await?;
+            assert!(saved.range.complete);
+            assert_eq!(saved.range.end, 3);
+            assert_eq!(saved.entries.len(), 3);
+            for entry in saved.entries {
+                assert_eq!(entry.bytes, vec![entry.seq as u8; 64]);
+            }
+            assert!(cold.append(request(4, 64)).await.ok);
+            assert_eq!(fresh().tail(&tail()).await?.range.end, 4);
             anyhow::Ok(())
         })
         .await?;
@@ -252,10 +501,14 @@ fn either_sync_failure_refuses_the_commit() {
                 name,
             })
         });
-        assert_eq!(
-            sync_pair(&mut files, BLOCK, &[1; PUBLICATION]).is_ok(),
-            fail == "none"
-        );
+        let times = std::cell::RefCell::new([10, 14, 17, 23].into_iter());
+        let result = sync_pair(&mut files, BLOCK, &[1; PUBLICATION], || {
+            times.borrow_mut().next().unwrap()
+        });
+        assert_eq!(result.is_ok(), fail == "none");
+        if fail == "none" {
+            assert_eq!(result.unwrap(), (4, 6, 23));
+        }
         let order = ["first", "publish", "second"];
         let count = order
             .iter()
@@ -414,12 +667,12 @@ fn publication_survives_missing_headers_and_detects_stale_authority() -> anyhow:
         state(2),
         &request(2, 3 * BLOCK).entries,
     ));
-    let mut next = begin;
+    let mut next = begin.clone();
     next.advance(record.len(), chain, 2);
     let mut a = vec![UNUSED; LIMIT];
     let mut b = vec![UNUSED; SIZES[1]];
     b[LIMIT..LIMIT + PUBLICATION].copy_from_slice(&next.publication());
-    assert!(begin.recover([&a, &b], None).is_err());
+    assert!(begin.clone().recover([&a, &b], None).is_err());
     assert!(check_retired(&b[LIMIT..], state(1)).is_err());
     check_retired(&b[LIMIT..], state(2))?;
     // Every sector subset before publication can preserve only the
@@ -436,7 +689,7 @@ fn publication_survives_missing_headers_and_detects_stale_authority() -> anyhow:
             }
         }
         b[..LIMIT].copy_from_slice(&a);
-        let end = begin.recover([&a, &b], None)?.0.end;
+        let end = begin.clone().recover([&a, &b], None)?.0.end;
         assert_eq!(end, if mask == 15 { 2 } else { 1 });
     }
     Ok(())
@@ -489,6 +742,114 @@ async fn active_cursor_rechecks_the_original_marker_before_writing() -> anyhow::
             drop(store);
             let cold = FollowerStore::new(root.path(), None, "node");
             assert_eq!(cold.tail(&tail()).await?.range.end, 3);
+            anyhow::Ok(())
+        })
+        .await?;
+    domain.shutdown().await;
+    result
+}
+
+#[test]
+fn publication_requires_a_recoverable_image_even_after_a_torn_write() -> anyhow::Result<()> {
+    // A single barrier after publishing could expose an end before either
+    // image. Recovery cannot treat that as an uncommitted, empty suffix.
+    let begin = Cursor::new(LEADER, "node", state(1))?;
+    let mut next = begin.clone();
+    let body = encode_committed_batch(state(2), &request(2, 16).entries);
+    let (record, tag) = next.record(&body);
+    next.advance(record.len(), tag, 2);
+    let stamp = next.publication();
+    let mut left = vec![UNUSED; LIMIT];
+    let mut right = vec![UNUSED; SIZES[1]];
+    for length in [1, END_RECORD, PUBLICATION] {
+        right[LIMIT..LIMIT + length].copy_from_slice(&stamp[..length]);
+        // Both records are missing. Any publication forbids rollback.
+        assert!(begin.clone().recover([&left, &right], None).is_err());
+        // The actual first barrier makes A available even if B never lands.
+        left[..record.len()].copy_from_slice(&record);
+        let (saved, entries) = begin.clone().recover([&left, &right], None)?;
+        assert_eq!(saved.end, 2);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].bytes, vec![2; 16]);
+        left[..record.len()].fill(UNUSED);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn contiguous_entries_share_both_barriers_and_survive_cold_recovery() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let domain = test_domain(root.path())?;
+    let result = domain
+        .run(async {
+            let fresh = || FollowerStore::new(root.path(), None, "node");
+            let store = fresh();
+            store.persist(LEADER, state(0))?;
+            assert!(store.append(request(1, 8)).await.ok);
+            let mut batch = request(2, 8);
+            for seq in 3..=5 {
+                batch.entries.extend(request(seq, 8).entries);
+            }
+            let reply = store.append(batch).await;
+            assert!(reply.ok);
+            assert_eq!(reply.end, 5);
+            assert_eq!(reply.epoch, Some(7));
+            assert_eq!(store.latency.sync_a.snapshot()["count"], 1);
+            assert_eq!(store.latency.sync_b.snapshot()["count"], 1);
+            let metrics = super::super::latency::Sender::default();
+            assert!(metrics.follower.set(store.latency.clone()).is_ok());
+            let snapshot = metrics.snapshot();
+            assert_eq!(snapshot["follower"]["committed_entries"], 4);
+            assert_eq!(snapshot["follower"]["singleton_commits"], 0);
+            drop(store);
+            let saved = fresh().tail(&tail()).await?;
+            assert!(saved.range.complete);
+            assert_eq!(saved.range.end, 5);
+            assert_eq!(saved.entries.len(), 5);
+            for (i, entry) in saved.entries.iter().enumerate() {
+                assert_eq!(entry.seq, i as u64 + 1);
+                assert_eq!(entry.bytes, vec![i as u8 + 1; 8]);
+            }
+            anyhow::Ok(())
+        })
+        .await?;
+    domain.shutdown().await;
+    result
+}
+
+#[tokio::test]
+async fn only_an_unchanged_warm_probe_can_reuse_the_fold_barrier() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let domain = test_domain(root.path())?;
+    let result = domain
+        .run(async {
+            let fresh = || FollowerStore::new(root.path(), None, "node");
+            let store = fresh();
+            store.persist(LEADER, state(0))?;
+            for seq in 1..=2 {
+                assert!(store.append(request(seq, 8)).await.ok);
+            }
+            assert!(store
+                .journal_commit(LEADER, state(2), state(2), &[])?
+                .is_some());
+            assert!(store
+                .journal_commit(LEADER, state(2), state(2), &[])?
+                .is_none());
+            assert_eq!(fresh().tail(&tail()).await?.range.end, 2);
+            assert!(store.append(request(3, 8)).await.ok);
+            let mut changed = state(3);
+            changed.base = 1;
+            assert!(store
+                .journal_commit(LEADER, state(3), changed, &[])?
+                .is_none());
+            let mut probe = request(4, 8);
+            probe.entries.clear();
+            probe.truncate_to = 1;
+            assert!(store.append(probe).await.ok);
+            drop(store);
+            let saved = fresh().tail(&tail()).await?;
+            assert_eq!(saved.range.end, 3);
+            assert_eq!(saved.range.base, 1);
             anyhow::Ok(())
         })
         .await?;

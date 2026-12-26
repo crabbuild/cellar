@@ -1154,6 +1154,26 @@ impl CellGroupOwner {
         Ok(self.node.raft.state == StateRole::Leader)
     }
 
+    /// The authority to reconcile an accepted entry once it applied while its
+    /// term still leads here; `None` until then. An error means this owner can
+    /// no longer say so, and its submitter must ask again.
+    pub(super) fn applied_authority(
+        &self,
+        position: LogPosition,
+        cell: &CellHistory,
+    ) -> Result<Option<super::CellReconciliationAuthority>, RuntimeError> {
+        self.live()?;
+        if self.node.raft.term != position.term.get()
+            || self.node.raft.leader_id != self.node.raft.id
+        {
+            return Err(RuntimeError::StaleCompletion);
+        }
+        if self.current.marker().position().index < position.index {
+            return Ok(None);
+        }
+        self.reconciliation_authority(cell).map(Some)
+    }
+
     // Sampled only on the owner. This deliberately omits readiness and
     // durable state. A scheduling observation grants no execution authority.
     pub(super) fn apply_progress(&self) -> Result<super::runtime::ApplyProgress, RuntimeError> {
@@ -2686,11 +2706,11 @@ impl CellGroupOwner {
             .ok_or(RuntimeError::Overloaded)
     }
 
-    /// Conservative scheduling allowance, never proposal admission. A proposal
-    /// broadcasts at most one append/snapshot per current peer. Reserve their
-    /// maximum size, existing buffered work and committed-entry Ready overhead
-    /// before collecting another producer; otherwise flush the current Ready.
-    pub(super) fn can_batch_submission(&self, bytes: usize) -> bool {
+    /// Conservative scheduling allowance, never proposal admission. One more
+    /// input broadcasts at most one append/snapshot per current peer. Reserve
+    /// their maximum size, existing buffered work and committed-entry Ready
+    /// overhead before collecting it; otherwise flush the current Ready.
+    pub(super) fn can_batch_input(&self, bytes: usize) -> bool {
         if self.phase.is_some()
             || self.checkpoint.is_some()
             || self.waiting.is_some()

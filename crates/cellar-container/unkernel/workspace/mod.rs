@@ -34,6 +34,7 @@ impl std::error::Error for WorkspaceFenced {}
 
 /// One exclusive claim on a named Linux workspace. Retain the handle on the
 /// owning cell for warm reuse. Dropping it releases the VM, keeping SQLite.
+#[doc = include_str!("../../workspaces.md")]
 pub struct Workspace {
     provider: Unkernel,
     identity: CellIdentity,

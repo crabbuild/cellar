@@ -195,60 +195,11 @@ allocating per-CPU storage at boot.
 
 ## Durable Linux workspaces
 
-Configure the same secret random `Config::checkpoint_key`, pinned kernel,
-root image, CPU count and guest memory size on every eligible host. Keep one
-[workspace handle](unkernel/workspace/mod.rs) on the owning cell. Pass
-the current event context on each call. Use `create_workspace` once and
-`workspace` to recover after activation or ownership transfer.
-
-```rust,no_run
-use cellar::sdk::Context;
-use cellar_container::unkernel::{Job, Unkernel};
-
-async fn branch(compute: &Unkernel, context: &Context) -> anyhow::Result<()> {
-    let mut main = compute.create_workspace(context, "main").await?;
-    let setup = Job::new(["sh", "-ec", "echo ready > /tmp/state"]);
-    anyhow::ensure!(main.run(context, setup).await?.exit_code == 0);
-    main.save_template(context, "ready").await?;
-    let mut trial = main.fork(context, "trial").await?;
-    let edit = Job::new(["sh", "-ec", "echo changed > /tmp/state"]);
-    anyhow::ensure!(trial.run(context, edit).await?.exit_code == 0);
-    main.hibernate(context).await?;
-    let mut recovered = compute.workspace(context, "main").await?;
-    let read = Job::new(["cat", "/tmp/state"]);
-    anyhow::ensure!(recovered.run(context, read.clone()).await?.stdout == b"ready\n");
-    let template = compute.load_template(context, "ready").await?;
-    anyhow::ensure!(compute.run_prepared(context, &template, read).await?.exit_code == 0);
-    trial.delete(context).await?;
-    compute.delete_template(context, "ready").await?;
-    Ok(())
-}
-```
-
-A zero exit publishes a compressed, encrypted VM checkpoint and advances the
-generation in a single SQLite transaction. Cellar waits for storage sync.
-A nonzero exit discards the guest. A lost acknowledgement can follow a commit.
-Reopen and inspect the generation before considering a retry. Call outside
-storage transactions. Sync also covers earlier writes.
-
-Each open replaces the previous claim. Publication checks the cell, epoch,
-claim and generation. The fleet must fence writes to the authoritative cell
-database. A disconnected VM may still compute locally until stopped. External
-network grants, Ethernet and writable volumes are excluded. Keep background
-processes quiescent between commands. Recovery restores the last committed
-command boundary. Uncommitted background activity can disappear.
-
-### Hibernation and retention
-
-Idle guests retire after 30 seconds by default, on slot pressure or at the
-guest lifetime limit. Set `Config::workspace_idle_timeout` to zero for
-immediate retirement.
-
-Forks and durable templates share the committed artifact.
-A new successful command writes a full replacement. Budget SQLite and replica
-capacity for each retained generation. Deleting the last reference releases
-its chunks. Loaded templates remain valid until invalidated or dropped.
-Cloning duplicates process state and secrets. Use trusted workloads.
+Use a [workspace](workspaces.md) to commit successful commands to cell
+SQLite, fork a saved VM or restore it after a change of owner. A fresh claim
+fences stale handles. The fleet protects durable writes. A disconnected guest
+can continue computing until stopped. Workspaces exclude network access
+and writable volumes.
 
 ## Live VM checkpoints
 
@@ -384,9 +335,60 @@ to 64 ports and queues 128 frames per port, up to 2,048 bytes each. Excess
 traffic drops. The [integration test](tests/unkernel.rs) exchanges TCP data
 between two guests.
 
-There is no built-in gateway, DHCP, DNS or internet route. A host application
-can use `Network::attach` to connect a gateway through `EthernetPort`. Enforce
-egress policy there. Ethernet traffic does not go through the egress helpers.
+Private segments have no default internet route. A host attaching a custom
+`EthernetPort` must enforce its own policy.
+
+## Policy-controlled internet gateway
+
+Use a [Gateway](unkernel/gateway/mod.rs) to give one named cell access to
+specific services. Configure the provider with the canonical scope returned
+by `namespace.id_from_name("worker").scope()`. The host selects the IPs.
+The job opts in without supplying a destination policy.
+
+```rust,no_run
+use cellar::sdk::Context;
+use cellar_container::unkernel::{Config, Gateway, Job, Unkernel};
+use std::net::{Ipv4Addr, SocketAddrV4};
+
+fn configure(config: Config, scope: &str, server: Ipv4Addr) -> anyhow::Result<Config> {
+    let policy = Gateway::default()
+        .allow_tcp("reports.example", SocketAddrV4::new(server, 443))?
+        .allow_udp("metrics.example", SocketAddrV4::new(server, 8125))?
+        .limits(8, 4 * 1024 * 1024, 1024 * 1024)?;
+    config.allow_gateway(scope, policy)
+}
+
+async fn fetch(compute: &Unkernel, context: &Context) -> anyhow::Result<Vec<u8>> {
+    let job = Job::new(["wget", "-qO-", "https://reports.example/today"]).gateway();
+    let output = compute.run(context, job).await?;
+    anyhow::ensure!(output.exit_code == 0);
+    let usage = compute.network_stats(context)?;
+    anyhow::ensure!(usage.bytes_received > 0);
+    Ok(output.stdout)
+}
+```
+
+Every job gets a private IPv4 link. DHCP sets the address, router and DNS.
+The local DNS server answers approved names with synthetic IPv4 addresses.
+It never forwards queries. Each connection must match a name's synthetic
+address, transport and port.
+
+Any protocol can use an approved socket. Choose
+trusted services, avoid open proxies and use a guest TLS client that verifies
+certificates. The gateway does not inspect URLs or terminate TLS.
+
+| Limit | Default |
+| --- | --- |
+| Concurrent TCP and UDP flows per cell | 16 |
+| Combined payload per job | 16 MiB |
+| Combined payload per cell per one-second window | 4 MiB |
+| UDP payload | 1,472 bytes, no IP fragmentation |
+
+Excess flows are refused. Exceeding a payload budget fails the job. Counters
+are cumulative per cell in one provider process and exclude local DNS, DHCP
+and protocol headers. Cancellation closes sockets. A remote write can survive
+failure. Durable receipts include the configured pins and limits. Shared
+Ethernet, helper grants and checkpoints cannot be combined with this gateway.
 
 ## Lifetime and limits
 

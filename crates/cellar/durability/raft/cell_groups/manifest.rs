@@ -415,8 +415,7 @@ impl ManifestTree {
     }
 
     fn save(&self, store: &mut ManifestPageStore, page: Page) -> Result<PageRef, ManifestError> {
-        let bytes = encode(&page, &self.route, self.limits)?;
-        let reference = page.reference(&bytes, self.limits)?;
+        let (bytes, reference) = encode(&page, &self.route, self.limits)?;
         store.put(reference.digest, &bytes)?;
         Ok(reference)
     }

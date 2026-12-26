@@ -35,7 +35,11 @@ impl Application for App {
             ) {
                 "bob"
             } else {
-                "alice"
+                match request.url.rsplit('/').next() {
+                    Some("gateway-other") => "other",
+                    Some(path) if path.starts_with("gateway-limits-") => "limited",
+                    _ => "alice",
+                }
             };
             let response = context
                 .namespace("COUNTERS")?
@@ -81,6 +85,21 @@ impl Cell for Root {
             let start = async || call(Start, json!({"options":{}})).await;
             let file = "/tmp/data ' ?é";
             match request.url.rsplit('/').next().unwrap() {
+                #[cfg(feature = "unkernel-wasmtime")]
+                "gateway-other" => {
+                    let denied = self.0.run(&context, Job::new(["true"]).gateway()).await;
+                    ensure!(denied.unwrap_err().is::<Validation>());
+                    ensure!(self.0.network_stats(&context).is_err());
+                }
+                #[cfg(feature = "unkernel-wasmtime")]
+                phase if phase.starts_with("gateway-limits-") => {
+                    let port = phase.rsplit('-').next().unwrap().parse::<u16>()?;
+                    Box::pin(gateway_limits(&self.0, &context, port)).await?;
+                }
+                #[cfg(feature = "unkernel-wasmtime")]
+                phase if phase.starts_with("gateway-") => {
+                    Box::pin(gateway_job(&self.0, &context, phase)).await?;
+                }
                 name @ ("alpine" | "debian") => {
                     let job = Job::new([
                         "sh",
@@ -1223,3 +1242,202 @@ mod store_outage;
 #[cfg(feature = "unkernel-wasmtime")]
 #[path = "support/workspaces.rs"]
 mod workspaces;
+
+#[cfg(feature = "unkernel-wasmtime")]
+async fn gateway_job(provider: &Unkernel, context: &Context, phase: &str) -> Result<()> {
+    let mut parts = phase.split('-').skip(1);
+    let tcp = parts.next().unwrap().parse::<u16>()?;
+    let udp = parts.next().unwrap().parse::<u16>()?;
+    let denied = parts.next().unwrap().parse::<u16>()?;
+    let gateway = || Job::new(["true"]).gateway();
+    for job in [gateway().network("private"), gateway().allow_tcp("remote")] {
+        ensure!(provider
+            .run(context, job)
+            .await
+            .unwrap_err()
+            .is::<Validation>());
+    }
+    let capture = provider.checkpoint(context, gateway()).await;
+    ensure!(matches!(capture, Err(e) if e.is::<Validation>()));
+    let script = format!(
+        r#"set -ex
+        ip route | grep 'default via 10.77.0.1'
+        grep 'nameserver 10.77.0.1' /etc/resolv.conf
+        if nslookup absent.test; then exit 21; fi
+        if nc -w 1 web.test {denied} </dev/null; then exit 22; fi
+        count=$(wget -T 3 -qO- http://web.test:{tcp}/ | wc -c)
+        test "$count" = 70000
+        reply=$(printf 'question' | nc -u -w 1 echo.test {udp})
+        test "$reply" = answer
+        echo success
+    "#
+    );
+    let job = || Job::new(["sh", "-c", &script]).gateway();
+    let first = provider.run_once(context, "gateway-run", job()).await?;
+    let JobState::Completed(out) = first else {
+        anyhow::bail!("gateway job failed")
+    };
+    ensure!(
+        out.exit_code == 0 && out.stdout.ends_with(b"success\n"),
+        "exit {} stdout={} stderr={} stats={:?}",
+        out.exit_code,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+        provider.network_stats(context)?
+    );
+    let stats = provider.network_stats(context)?;
+    ensure!(
+        stats.leases >= 1
+            && stats.dns_queries >= 3
+            && stats.denied >= 2
+            && stats.tcp_connections == 1
+            && stats.udp_flows == 1
+            && stats.active_flows == 0
+            && stats.bytes_sent > 8
+            && stats.bytes_received > 70006,
+        "{stats:?}"
+    );
+    ensure!(matches!(
+        provider.run_once(context, "gateway-run", job()).await?,
+        JobState::Completed(_)
+    ));
+    ensure!(provider.network_stats(context)? == stats);
+    ensure!(provider
+        .run_once(context, "gateway-run", Job::new(["sh", "-c", &script]))
+        .await
+        .is_err());
+    Ok(())
+}
+
+#[cfg(feature = "unkernel-wasmtime")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the pinned unkernel kernel"]
+async fn gateway_dhcp_dns_tcp_udp_and_cell_policy() -> Result<()> {
+    use cellar_container::unkernel::{Gateway, Image};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, UdpSocket},
+    };
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tools/qualification/unkernel/unkernel.wasm");
+    let image = Arc::new(Image::compile(&std::fs::read(path)?)?);
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let blocked = TcpListener::bind("127.0.0.1:0").await?;
+    let datagrams = UdpSocket::bind("127.0.0.1:0").await?;
+    let tcp = listener.local_addr()?.port();
+    let udp = datagrams.local_addr()?.port();
+    let denied = blocked.local_addr()?.port();
+    let ns = cellar::native::cell_id::Namespace::new(
+        "Counter",
+        format!(
+            "cells:v1:{}:{}:Counter",
+            native::SCRIPT.len(),
+            native::SCRIPT
+        ),
+    );
+    let scope = ns.id_from_name("alice").scope();
+    let policy = Gateway::default()
+        .allow_tcp("web.test", format!("127.0.0.1:{tcp}").parse()?)?
+        .allow_udp("echo.test", format!("127.0.0.1:{udp}").parse()?)?;
+    let sink = UdpSocket::bind("127.0.0.1:0").await?;
+    let port = sink.local_addr()?.port();
+    let limited = Gateway::default()
+        .allow_udp("first.test", format!("127.0.0.1:{port}").parse()?)?
+        .allow_udp("second.test", format!("127.0.0.1:{port}").parse()?)?
+        .limits(1, 8, 16)?;
+    let config = Config::wasmtime("Counter", image, Ownership::LocalChecksAndExpiry)?
+        .allow_network("private", Default::default())?
+        .allow_gateway(&ns.id_from_name("limited").scope(), limited)?
+        .allow_gateway(&scope, policy)?;
+    let serve = async {
+        let (mut socket, _) = listener.accept().await?;
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            ensure!(request.len() < 4096);
+            request.push(socket.read_u8().await?);
+        }
+        ensure!(request.starts_with(b"GET / HTTP/1."));
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 70000\r\nConnection: close\r\n\r\n")
+            .await?;
+        socket.write_all(&vec![b'x'; 70000]).await?;
+        socket.shutdown().await?;
+        let mut buf = [0; 256];
+        let (n, addr) = datagrams.recv_from(&mut buf).await?;
+        ensure!(&buf[..n] == b"question");
+        datagrams.send_to(b"answer", addr).await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let directory = tempfile::tempdir()?;
+    let step = format!("gateway-{tcp}-{udp}-{denied}");
+    let limits = format!("gateway-limits-{port}");
+    let steps = [
+        ("gateway-other", 0),
+        (step.as_str(), 0),
+        (limits.as_str(), 0),
+    ];
+    tokio::time::timeout(Duration::from_secs(40), async {
+        tokio::try_join!(serve, exercise(&directory, config, 1, 60, &steps))
+    })
+    .await??;
+    let mut data = [0; 32];
+    let n = tokio::time::timeout(Duration::from_secs(1), sink.recv(&mut data)).await??;
+    ensure!(&data[..n] == b"ok");
+    ensure!(
+        tokio::time::timeout(Duration::from_millis(50), sink.recv(&mut data))
+            .await
+            .is_err()
+    );
+    ensure!(
+        tokio::time::timeout(Duration::from_millis(50), blocked.accept())
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[cfg(feature = "unkernel-wasmtime")]
+async fn gateway_limits(provider: &Unkernel, context: &Context, port: u16) -> Result<()> {
+    ensure!(provider.network_stats(context)? == Default::default());
+    let oversize = format!("printf too-large | nc -u -w 2 first.test {port}");
+    let result = provider
+        .run(context, Job::new(["sh", "-ec", &oversize]).gateway())
+        .await;
+    ensure!(result
+        .unwrap_err()
+        .to_string()
+        .contains("gateway payload limit"));
+    let stats = provider.network_stats(context)?;
+    ensure!(
+        stats.limited == 1 && stats.active_flows == 0 && stats.bytes_sent == 0,
+        "{stats:?}"
+    );
+    let cancel = web::AbortController::new();
+    let script = format!(
+        "printf ok | nc -u -w 2 first.test {port} & \
+         printf ok | nc -u -w 2 second.test {port} & sleep 30"
+    );
+    let job = Job::new(["sh", "-ec", &script])
+        .gateway()
+        .cancel_on(cancel.signal());
+    let stop = async {
+        loop {
+            let stats = provider.network_stats(context)?;
+            if stats.limited > 1 {
+                ensure!(
+                    stats.active_flows == 1 && stats.bytes_sent == 2,
+                    "{stats:?}"
+                );
+                cancel.abort(None).unwrap();
+                break;
+            }
+            cellar::asyncrt::sleep(Duration::from_millis(10)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let (out, aborted) = futures_util::join!(provider.run(context, job), stop);
+    aborted?;
+    ensure!(out.unwrap_err().is::<cellar_container::Cancelled>());
+    ensure!(provider.network_stats(context)?.active_flows == 0);
+    Ok(())
+}

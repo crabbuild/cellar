@@ -60,7 +60,24 @@ job=./target/debug/examples/native-unkernel
 
 Only the demonstration keeps its key beside its temporary data directory.
 Provision the key separately on trusted production hosts. See the
-[workspace contract](../../crates/cellar-container/unkernel.md#durable-linux-workspaces).
+[workspace contract](../../crates/cellar-container/workspaces.md).
+
+## Fetch a public page from Linux
+
+The [gateway example](gateway.rs) issues a plain HTTP request for the public
+example page. Run it on a host with outbound TCP port 80 access. Resolve the
+server on the host and pass one IPv4 pin to the program.
+
+```sh
+ip=$(python3 -c 'import socket; print(socket.gethostbyname("example.com"))')
+cargo run --locked -p cellar-container --features unkernel-wasmtime \
+  --example unkernel-gateway -- "$ip"
+```
+
+Only the `reader` cell has a [gateway policy](../../crates/cellar-container/unkernel.md#policy-controlled-internet-gateway).
+The guest gets DHCP and local DNS. It can reach the selected address on TCP
+port 80. Expect a JSON report with a nonempty response, one lease and zero
+active flows after teardown. Use verified TLS for sensitive traffic.
 
 ## Keep a file across fresh guests
 

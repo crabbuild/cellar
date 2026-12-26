@@ -2,6 +2,7 @@
 
 //! Observations of real adapter barriers. These are not acknowledgement counts
 //! or authority: the serial core still validates position, epoch and ownership.
+use crate::node_log::latency::Histogram;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Default)]
@@ -12,6 +13,9 @@ pub(super) struct OutputProofs {
     errors: AtomicU64,
     elapsed_us: AtomicU64,
     max_us: AtomicU64,
+    bucket_time: Histogram,
+    fleet_time: Histogram,
+    error_time: Histogram,
 }
 
 impl OutputProofs {
@@ -20,14 +24,23 @@ impl OutputProofs {
     }
 
     pub fn finish(&self, source: Option<cellar_logic::ProofSource>, elapsed_us: u64) {
-        match source {
-            Some(cellar_logic::ProofSource::Bucket) => &self.bucket,
-            Some(cellar_logic::ProofSource::Fleet) => &self.fleet,
-            None => &self.errors,
-        }
-        .fetch_add(1, Ordering::Relaxed);
+        let (counter, elapsed) = match source {
+            Some(cellar_logic::ProofSource::Bucket) => (&self.bucket, &self.bucket_time),
+            Some(cellar_logic::ProofSource::Fleet) => (&self.fleet, &self.fleet_time),
+            None => (&self.errors, &self.error_time),
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        elapsed.record(elapsed_us);
         self.elapsed_us.fetch_add(elapsed_us, Ordering::Relaxed);
         self.max_us.fetch_max(elapsed_us, Ordering::Relaxed);
+    }
+
+    pub(super) fn latency(&self) -> serde_json::Value {
+        serde_json::json!({
+            "fleet": self.fleet_time.snapshot(),
+            "bucket": self.bucket_time.snapshot(),
+            "error": self.error_time.snapshot()
+        })
     }
 
     pub fn snapshot(&self) -> serde_json::Value {
@@ -65,6 +78,10 @@ mod tests {
         stats.finish(Some(cellar_logic::ProofSource::Fleet), 7);
         stats.finish(Some(cellar_logic::ProofSource::Bucket), 19);
         stats.finish(None, 3);
+        let sample = stats.latency();
+        assert_eq!(sample["fleet"]["bins"][4], 1);
+        assert_eq!(sample["bucket"]["bins"][6], 1);
+        assert_eq!(sample["error"]["bins"][3], 1);
         assert_eq!(
             stats.snapshot(),
             serde_json::json!({"started":4,"fleet":1,
