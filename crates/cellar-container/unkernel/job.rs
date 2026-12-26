@@ -238,6 +238,8 @@ pub(super) enum Mode {
 
 pub(super) struct Completion {
     #[cfg(feature = "unkernel-wasmtime")]
+    pub(super) startup: Option<std::time::Duration>,
+    #[cfg(feature = "unkernel-wasmtime")]
     snapshot: Option<Snapshot>,
     pub output: ExecOutput,
     #[cfg(feature = "unkernel-wasmtime")]
@@ -459,8 +461,16 @@ impl Unkernel {
         }))
         .session();
         let call = async |op, input| session.execute(context, op, input, &LIMITS).await;
+        #[cfg(feature = "unkernel-wasmtime")]
+        let mut startup = None;
         let execute = async {
+            #[cfg(feature = "unkernel-wasmtime")]
+            let started = guest.boot.prepared.then(cellar::asyncrt::instant);
             call(Operation::Start, json!({"options":{}})).await?;
+            #[cfg(feature = "unkernel-wasmtime")]
+            if let Some(started) = started {
+                startup = Some(started.elapsed());
+            }
             #[cfg(feature = "unkernel-wasmtime")]
             if job.network.is_some() {
                 let cmd = ["sh", "-ec", "test -e /sys/class/net/eth0"];
@@ -558,6 +568,8 @@ impl Unkernel {
         }
         let output = result?;
         Ok(Completion {
+            #[cfg(feature = "unkernel-wasmtime")]
+            startup,
             #[cfg(feature = "unkernel-wasmtime")]
             snapshot,
             #[cfg(feature = "unkernel-wasmtime")]

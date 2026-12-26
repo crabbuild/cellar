@@ -58,6 +58,14 @@ pub(super) fn read(m: &SharedMemory, p: usize, len: usize) -> Result<Vec<u8>> {
         .collect())
 }
 
+pub(super) fn read_into(m: &SharedMemory, p: usize, bytes: &mut [u8]) -> Result<()> {
+    let source = region(m, p, bytes.len())?;
+    for (dst, src) in bytes.iter_mut().zip(source) {
+        *dst = src.load(Ordering::Relaxed);
+    }
+    Ok(())
+}
+
 pub(super) fn put(m: &SharedMemory, p: usize, data: &[u8]) -> Result<()> {
     for (dst, b) in region(m, p, data.len())?.iter().zip(data) {
         dst.store(*b, Ordering::Relaxed);
