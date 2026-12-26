@@ -5,9 +5,19 @@
     any(not(doctest), feature = "unkernel-wasmtime"),
     doc = include_str!("../unkernel.md")
 )]
+mod durable;
+mod job;
+#[cfg(feature = "unkernel-wasmtime")]
+mod network;
+#[cfg(feature = "unkernel-wasmtime")]
+pub use network::{EthernetPort, Network};
 #[cfg(feature = "unkernel")]
 mod node;
+#[cfg(feature = "unkernel-wasmtime")]
+mod portable;
 mod process;
+#[cfg(feature = "unkernel-wasmtime")]
+mod volume;
 #[cfg(feature = "unkernel-wasmtime")]
 mod wasm;
 
@@ -17,8 +27,15 @@ use crate::{
 };
 use anyhow::{ensure, Context as _, Result};
 use cellar::{asyncrt, sdk::Context};
+pub use durable::JobState;
+pub use job::Job;
+use job::JobGuest;
+#[cfg(feature = "unkernel-wasmtime")]
+pub use job::Snapshot;
 use process::Run;
 use serde_json::{json, Value};
+#[cfg(feature = "unkernel-wasmtime")]
+use std::collections::BTreeMap;
 #[cfg(feature = "unkernel")]
 use std::path::PathBuf;
 use std::{
@@ -30,7 +47,7 @@ use std::{
     time::Duration,
 };
 #[cfg(feature = "unkernel-wasmtime")]
-pub use wasm::Image;
+pub use wasm::{Distro, Image};
 
 enum Runtime {
     #[cfg(feature = "unkernel")]
@@ -39,10 +56,26 @@ enum Runtime {
     Wasmtime(Arc<Image>),
 }
 
+// Keep GET-only receipt digests stable. A POST grant is a distinct JSON object.
+#[cfg(feature = "unkernel-wasmtime")]
+#[derive(Clone, serde::Serialize)]
+#[serde(untagged)]
+enum Endpoint {
+    Get(String),
+    Post { url: String },
+    Tcp { address: std::net::SocketAddr },
+}
+
 /// Host-only settings. Select a backend explicitly before serving requests.
 pub struct Config {
     class: String,
     runtime: Runtime,
+    #[cfg(feature = "unkernel-wasmtime")]
+    routes: BTreeMap<String, Endpoint>,
+    #[cfg(feature = "unkernel-wasmtime")]
+    networks: BTreeMap<String, Network>,
+    #[cfg(feature = "unkernel-wasmtime")]
+    checkpoint_key: Option<[u8; 32]>,
     memory_mib: u32,
     max_guests: usize,
     lifetime: Duration,
@@ -86,10 +119,94 @@ impl Config {
         Ok(Self {
             class,
             runtime,
+            #[cfg(feature = "unkernel-wasmtime")]
+            routes: BTreeMap::new(),
+            #[cfg(feature = "unkernel-wasmtime")]
+            networks: BTreeMap::new(),
+            #[cfg(feature = "unkernel-wasmtime")]
+            checkpoint_key: None,
             memory_mib: 96,
             max_guests: 4,
             lifetime: Duration::from_secs(600),
         })
+    }
+
+    /// Allow individual jobs to opt into a named private Ethernet segment.
+    /// Jobs on the same segment can communicate across cells.
+    #[cfg(feature = "unkernel-wasmtime")]
+    pub fn allow_network(mut self, name: &str, network: Network) -> Result<Self> {
+        ensure!(
+            (1..=64).contains(&name.len())
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
+            Validation
+        );
+        ensure!(
+            self.networks.insert(name.into(), network).is_none(),
+            Validation
+        );
+        Ok(self)
+    }
+
+    /// Permit a single request/response over TCP to a host-pinned IP and port.
+    /// Jobs must separately request this grant. No DNS resolution or forwarding.
+    #[cfg(feature = "unkernel-wasmtime")]
+    pub fn allow_tcp(self, name: &str, address: std::net::SocketAddr) -> Result<Self> {
+        ensure!(
+            address.port() != 0 && !address.ip().is_unspecified() && !address.ip().is_multicast(),
+            "invalid TCP destination"
+        );
+        self.add_route(name, Endpoint::Tcp { address })
+    }
+
+    /// Grant an exact HTTP(S) GET endpoint to Wasmtime jobs that explicitly
+    /// request this alias. Configure only trusted destinations, never guest URLs.
+    #[cfg(feature = "unkernel-wasmtime")]
+    pub fn allow_get(self, name: &str, endpoint: &str) -> Result<Self> {
+        self.grant(name, endpoint, Endpoint::Get)
+    }
+
+    /// Grant one binary POST per job to this exact host-controlled URL.
+    #[cfg(feature = "unkernel-wasmtime")]
+    pub fn allow_post(self, name: &str, endpoint: &str) -> Result<Self> {
+        self.grant(name, endpoint, |url| Endpoint::Post { url })
+    }
+
+    #[cfg(feature = "unkernel-wasmtime")]
+    fn grant(
+        self,
+        name: &str,
+        endpoint: &str,
+        route: impl FnOnce(String) -> Endpoint,
+    ) -> Result<Self> {
+        let url = url::Url::parse(endpoint)?;
+        ensure!(
+            matches!(url.scheme(), "http" | "https")
+                && url.has_host()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.fragment().is_none()
+                && endpoint.len() <= 8192,
+            "invalid HTTP endpoint"
+        );
+        self.add_route(name, route(url.into()))
+    }
+
+    #[cfg(feature = "unkernel-wasmtime")]
+    fn add_route(mut self, name: &str, endpoint: Endpoint) -> Result<Self> {
+        ensure!(
+            (1..=64).contains(&name.len())
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+            "invalid egress alias"
+        );
+        ensure!(
+            self.routes.insert(name.to_owned(), endpoint).is_none(),
+            "duplicate egress alias"
+        );
+        Ok(self)
     }
 
     /// The memory setting sizes guest RAM only. Budget runtime overhead separately.
@@ -130,6 +247,7 @@ struct Key {
     domain: usize,
     scope: String,
     epoch: u64,
+    job: Option<u64>,
 }
 
 struct Host {
@@ -140,20 +258,26 @@ struct Host {
 
 /// A process-local provider. Share one instance across invocations of the configured class.
 #[derive(Clone)]
-pub struct Unkernel(Arc<Host>);
+pub struct Unkernel {
+    host: Arc<Host>,
+    job: Option<Arc<JobGuest>>,
+}
 
 impl Unkernel {
     pub fn new(config: Config) -> Self {
-        Self(Arc::new(Host {
-            config,
-            slots: Mutex::default(),
-            next: AtomicU64::new(1),
-        }))
+        Self {
+            job: None,
+            host: Arc::new(Host {
+                config,
+                slots: Mutex::default(),
+                next: AtomicU64::new(1),
+            }),
+        }
     }
 
     /// Number of unreaped guests, including boots and shutdowns.
     pub fn active_guests(&self) -> usize {
-        self.0
+        self.host
             .slots
             .lock()
             .unwrap()
@@ -162,6 +286,8 @@ impl Unkernel {
             .count()
     }
 }
+
+const MAX_BYTES: usize = 1024 * 1024;
 
 impl Provider for Unkernel {
     fn name(&self) -> &str {
@@ -181,7 +307,7 @@ impl Provider for Unkernel {
     }
 
     fn max_body_bytes(&self) -> usize {
-        1024 * 1024
+        MAX_BYTES
     }
 
     fn synchronous_running(&self) -> bool {
@@ -228,14 +354,16 @@ impl Provider for Unkernel {
 
     fn open(&self) -> Box<dyn ProviderSession> {
         Box::new(Session {
-            host: self.0.clone(),
-            id: self.0.next.fetch_add(1, Ordering::Relaxed),
+            host: self.host.clone(),
+            job: self.job.clone(),
+            id: self.host.next.fetch_add(1, Ordering::Relaxed),
             handles: Mutex::default(),
         })
     }
 }
 
 struct Session {
+    job: Option<Arc<JobGuest>>,
     host: Arc<Host>,
     id: u64,
     handles: Mutex<Option<Weak<Run>>>,
@@ -263,6 +391,7 @@ impl Session {
             domain: Arc::as_ptr(&asyncrt::services()) as usize,
             scope: cell.scope.clone(),
             epoch: cell.epoch,
+            job: self.job.as_ref().map(|_| self.id),
         })
     }
 
@@ -322,9 +451,25 @@ impl Session {
                 }
                 context.container_provider_authority()?;
                 let id = self.host.next.fetch_add(1, Ordering::Relaxed).to_string();
-                let run = Run::spawn(&self.host.config, id).await?;
-                context.container_provider_authority()?;
+                let run = Run::spawn(
+                    &self.host.config,
+                    id,
+                    #[cfg(feature = "unkernel-wasmtime")]
+                    self.job
+                        .as_ref()
+                        .map(|j| j.boot.clone())
+                        .unwrap_or_default(),
+                )
+                .await?;
+                // Keep private jobs accounted for through cancellation and reaping,
+                // even if authority is lost while the guest is starting.
+                if let Some(job) = &self.job {
+                    job.attach(run.clone())?;
+                }
                 *slot.run.lock().unwrap() = Some(run.clone());
+                context
+                    .container_provider_authority()
+                    .inspect_err(|_| run.cancel())?;
                 run.start(input).await?;
                 Ok(json!(run.id))
             }

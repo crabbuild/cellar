@@ -111,7 +111,7 @@ jobs:
       - name: Disposable Linux guests through Rust cells and Durable Objects
         if: matrix.profile == 'node-only'
         run: |
-          python3 tools/qualification/unkernel/fetch.py
+          python3 tools/qualification/unkernel/fetch.py --distros
           npm ci --prefix tools/qualification/unkernel --ignore-scripts
           cargo test --locked -p cellar-container -p cellar-javascript \
             --features cellar-container/unkernel,cellar-javascript/node,cellar-javascript/test-unkernel-wasmtime \
