@@ -374,7 +374,19 @@ fn task(
                 .call_async(&mut store, ())
                 .await?;
             let entry = if let Some((memory, saved)) = restore {
-                state.lock().unwrap().host.restore(&memory, &saved)?;
+                let initialized = match linux
+                    .get_global(&mut store, "_end")
+                    .map(|g| g.get(&mut store))
+                {
+                    Some(Val::I64(end)) => end as usize,
+                    Some(Val::I32(end)) => end as usize,
+                    _ => memory.data_size(),
+                };
+                state
+                    .lock()
+                    .unwrap()
+                    .host
+                    .restore(&memory, &saved, initialized)?;
                 "kw_resume"
             } else {
                 "_start"

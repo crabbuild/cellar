@@ -72,7 +72,15 @@ def check(cli, binary, kernel, builder, scratch):
         if invoke(*once, bundle, data=pdf) != receipt:
             raise RuntimeError("retry changed the receipt")
         invoke(*once, data=pdf + b"\n", error=b"different inputs")
+        invoice = HERE / "invoice.pdf"
+        batch = invoke(binary, "pdf", "batch", "batch-data", kernel, bundle, invoice, invoice)
+        if len(batch) != 2 or batch[0]["id"] == batch[1]["id"] or any(
+            row["exit_code"] != 0 or row["stdout"] != receipt["stdout"] for row in batch
+        ):
+            raise RuntimeError(f"prepared PDF extraction failed: {batch}")
         bundle.rename(work / "offline")
+        if invoke(binary, "pdf", "history", "batch-data") != batch[::-1]:
+            raise RuntimeError("prepared PDF results missing after restart")
         if invoke(binary, "pdf", "status", "invoice-1042", "data") != receipt:
             raise RuntimeError("receipt missing after restart without kernel or disk")
 

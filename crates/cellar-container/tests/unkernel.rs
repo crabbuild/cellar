@@ -15,7 +15,13 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 #[path = "../../cellar-javascript/tests/support/native.rs"]
 mod native;
 
-struct App(Arc<Unkernel>);
+#[cfg(feature = "unkernel-wasmtime")]
+type Templates = Arc<std::sync::Mutex<Option<cellar_container::unkernel::Template>>>;
+
+struct App(
+    Arc<Unkernel>,
+    #[cfg(feature = "unkernel-wasmtime")] Templates,
+);
 
 impl Application for App {
     fn invoke(self: Arc<Self>, context: Context, event: Invocation) -> HandlerFuture<Output> {
@@ -25,7 +31,7 @@ impl Application for App {
             };
             let name = if matches!(
                 request.url.rsplit('/').next(),
-                Some("full" | "reuse" | "busy" | "volume-other")
+                Some("full" | "reuse" | "busy" | "volume-other" | "template-other")
             ) {
                 "bob"
             } else {
@@ -45,11 +51,18 @@ impl Application for App {
     }
 
     fn create_cell(&self, _: Context, _: &CellIdentity) -> Result<Arc<dyn Cell>> {
-        Ok(Arc::new(Root(self.0.clone())))
+        Ok(Arc::new(Root(
+            self.0.clone(),
+            #[cfg(feature = "unkernel-wasmtime")]
+            self.1.clone(),
+        )))
     }
 }
 
-struct Root(Arc<Unkernel>);
+struct Root(
+    Arc<Unkernel>,
+    #[cfg(feature = "unkernel-wasmtime")] Templates,
+);
 
 impl Cell for Root {
     fn invoke(self: Arc<Self>, context: Context, event: Invocation) -> HandlerFuture<Output> {
@@ -118,6 +131,82 @@ impl Cell for Root {
                         String::from_utf8_lossy(&a.stderr),
                         String::from_utf8_lossy(&b.stderr)
                     );
+                }
+                #[cfg(feature = "unkernel-wasmtime")]
+                "template-setup" => {
+                    let failed = self
+                        .0
+                        .prepare(&context, Job::new(["sh", "-c", "exit 7"]))
+                        .await;
+                    ensure!(matches!(failed, Err(error) if error.to_string().contains("status 7")));
+                    let setup = Job::new(["sh", "-ec", "echo pristine >/tmp/marker"]);
+                    let template = self.0.prepare(&context, setup).await?;
+                    ensure!(
+                        (1..96 * 1024 * 1024).contains(&template.retained_bytes()),
+                        "template did not skip free pages"
+                    );
+                    *self.1.lock().unwrap() = Some(template);
+                }
+                #[cfg(feature = "unkernel-wasmtime")]
+                phase @ ("template-other" | "template-run") => {
+                    let template = self.1.lock().unwrap().clone().unwrap();
+                    let run = |job| self.0.run_prepared(&context, &template, job);
+                    if phase == "template-other" {
+                        ensure!(run(Job::new(["true"]))
+                            .await
+                            .unwrap_err()
+                            .is::<Validation>());
+                    } else {
+                        for job in [
+                            Job::new(["true"]).network("private"),
+                            Job::new(["true"]).volume("disk"),
+                            Job::new(["true"]).allow_get("remote"),
+                        ] {
+                            ensure!(run(job).await.unwrap_err().is::<Validation>());
+                        }
+                        let script = r#"test "$(cat /tmp/marker)" = pristine
+                            echo changed >/tmp/marker
+                            hostname; cat /proc/sys/kernel/random/uuid; cat /tmp/input"#;
+                        let job =
+                            |input: u8| Job::new(["sh", "-ec", script]).file("/tmp/input", [input]);
+                        let (left, right) = futures_util::join!(run(job(b'a')), run(job(b'b')));
+                        let mut names = std::collections::HashSet::new();
+                        let mut uuids = std::collections::HashSet::new();
+                        for (out, expected) in
+                            [(left?, "a"), (right?, "b"), (run(job(b'c')).await?, "c")]
+                        {
+                            ensure!(
+                                out.exit_code == 0,
+                                "clone failed: {:?}",
+                                String::from_utf8_lossy(&out.stderr)
+                            );
+                            let mut lines = std::str::from_utf8(&out.stdout)?.lines();
+                            let name = lines.next().unwrap();
+                            let uuid = lines.next().unwrap();
+                            ensure!(
+                                name.starts_with("cellar-") && names.insert(name.to_owned()),
+                                "duplicate hostname"
+                            );
+                            ensure!(
+                                uuid.len() == 36 && uuids.insert(uuid.to_owned()),
+                                "duplicate guest random state"
+                            );
+                            ensure!(lines.next() == Some(expected) && lines.next().is_none());
+                        }
+                        let cancel = web::AbortController::new();
+                        let work = run(Job::new(["sleep", "60"]).cancel_on(cancel.signal()));
+                        let abort = async {
+                            cellar::asyncrt::sleep(Duration::from_secs(1)).await;
+                            cancel.abort(None).unwrap();
+                        };
+                        let (status, ()) = futures_util::join!(work, abort);
+                        ensure!(status.unwrap_err().is::<cellar_container::Cancelled>());
+                        ensure!(self.0.active_guests() == 0);
+                        ensure!(run(Job::new(["false"])).await?.exit_code != 0);
+                        template.clone().invalidate();
+                        ensure!(template.retained_bytes() == 0);
+                        ensure!(run(Job::new(["true"])).await.is_err());
+                    }
                 }
                 #[cfg(feature = "unkernel-wasmtime")]
                 "live" => {
@@ -893,7 +982,11 @@ async fn exercise_http(
     )?));
     let (node, address) = native::start_configured(
         directory.path(),
-        Arc::new(App(provider.clone())),
+        Arc::new(App(
+            provider.clone(),
+            #[cfg(feature = "unkernel-wasmtime")]
+            Default::default(),
+        )),
         |config, services, _| {
             services.http_client = http;
             config.runtime.handler_budget = Duration::from_secs(15);
@@ -925,6 +1018,29 @@ async fn exercise_http(
     );
     ensure!(provider.active_guests() == 0);
     Ok(())
+}
+
+#[cfg(feature = "unkernel-wasmtime")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the pinned unkernel kernel"]
+async fn prepared_guests_are_disposable_and_cell_bound() -> Result<()> {
+    use cellar_container::unkernel::Image;
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tools/qualification/unkernel/unkernel.wasm");
+    let image = Arc::new(Image::compile(&std::fs::read(path)?)?);
+    let config = Config::wasmtime("Counter", image, Ownership::LocalChecksAndExpiry)?;
+    exercise(
+        &tempfile::tempdir()?,
+        config,
+        2,
+        120,
+        &[
+            ("template-setup", 0),
+            ("template-other", 0),
+            ("template-run", 0),
+        ],
+    )
+    .await
 }
 
 #[cfg(feature = "unkernel-wasmtime")]

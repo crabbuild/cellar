@@ -8,7 +8,7 @@ mod host;
 use anyhow::{ensure, Context as _, Result};
 use cellar::sdk::{http::Response, Cell, Context, HandlerFuture, Invocation, Output};
 use cellar_container::{
-    unkernel::{Config, Distro, Image, Job, JobState, Unkernel},
+    unkernel::{Config, Distro, Image, Job, JobState, Template, Unkernel},
     Ownership,
 };
 use futures_util::StreamExt;
@@ -56,6 +56,7 @@ struct JobLog {
     compute: Option<Unkernel>,
     receipt: Option<String>,
     oci_args: Vec<String>,
+    pdf_template: Option<std::sync::OnceLock<Template>>,
 }
 
 fn limit(name: &str) -> usize {
@@ -159,7 +160,18 @@ impl Cell for JobLog {
             )?;
             let (columns, rows, _) = match prepared {
                 Some((provider, cmd)) => {
-                    let output = provider.run(&context, cmd).await?;
+                    let output = if let Some(slot) = &self.pdf_template {
+                        // Only the CLI sends these requests, one document at a time.
+                        // Warm Poppler without putting a document in the snapshot.
+                        if slot.get().is_none() {
+                            let ready = provider.prepare(&context, Job::oci(["-v"])).await?;
+                            ensure!(slot.set(ready).is_ok(), "duplicate PDF setup");
+                        }
+                        let template = slot.get().context("missing PDF template")?;
+                        provider.run_prepared(&context, template, cmd).await?
+                    } else {
+                        provider.run(&context, cmd).await?
+                    };
                     storage.sql(
                         "INSERT INTO runs (stdout, stderr, exit_code) VALUES (?, ?, ?)
                          RETURNING id, stdout, stderr, exit_code",
@@ -215,7 +227,7 @@ fn prepare(kernel: PathBuf) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    const USAGE: &str = "usage: native-unkernel [logs|orders|alpine|debian|volume|oci|pdf] (run | once KEY | status KEY | history) [DATA_DIR] [KERNEL] [IMAGE_DIR | ROOTFS SHA256 [ARG ...]]\n       native-unkernel checkpoint (save|resume) DATA_DIR FILE KEY_FILE [KERNEL]\n       native-unkernel prepare [KERNEL]";
+    const USAGE: &str = "usage: native-unkernel [logs|orders|alpine|debian|volume|oci|pdf] (run | once KEY | status KEY | history) [DATA_DIR] [KERNEL] [IMAGE_DIR | ROOTFS SHA256 [ARG ...]]\n       native-unkernel pdf batch DATA_DIR KERNEL IMAGE_DIR PDF...\n       native-unkernel checkpoint (save|resume) DATA_DIR FILE KEY_FILE [KERNEL]\n       native-unkernel prepare [KERNEL]";
     let mut args = std::env::args_os().skip(1);
     let first = args.next().context(USAGE)?;
     let (name, action) = match first.to_str() {
@@ -245,6 +257,9 @@ fn main() -> Result<()> {
     } else {
         None
     };
+    let batch = action == "batch";
+    ensure!(!batch || name == "pdf", USAGE);
+    let mut documents = Vec::new();
     let mut oci_args = Vec::new();
     let mut body = Vec::new();
     let directory = args
@@ -253,7 +268,7 @@ fn main() -> Result<()> {
         .unwrap_or_else(|| "examples/.cellar/native-unkernel".into());
     let compute =
         match action.to_str() {
-            Some("run" | "once") => {
+            Some("run" | "once" | "batch") => {
                 let kernel = args
                     .next()
                     .map(PathBuf::from)
@@ -267,8 +282,26 @@ fn main() -> Result<()> {
                 } else {
                     None
                 };
+                if batch {
+                    for path in args.by_ref() {
+                        ensure!(documents.len() < 10, "at most ten documents per batch");
+                        let mut pdf = Vec::new();
+                        let max = limit(name);
+                        #[expect(
+                            clippy::disallowed_methods,
+                            reason = "bounded CLI input before starting the node"
+                        )]
+                        std::fs::File::open(&path)?
+                            .take(max as u64 + 1)
+                            .read_to_end(&mut pdf)?;
+                        ensure!(pdf.len() <= max, "input exceeds {max} bytes");
+                        ensure!(pdf.starts_with(b"%PDF-"), "expected a PDF file");
+                        documents.push(pdf);
+                    }
+                    ensure!(!documents.is_empty(), USAGE);
+                }
                 ensure!(name == "oci" || args.next().is_none(), USAGE);
-                if matches!(name, "logs" | "orders" | "pdf") {
+                if !batch && matches!(name, "logs" | "orders" | "pdf") {
                     let max = limit(name);
                     std::io::stdin()
                         .lock()
@@ -346,10 +379,24 @@ fn main() -> Result<()> {
                 compute: compute.clone(),
                 receipt: receipt.clone(),
                 oci_args: oci_args.clone(),
+                pdf_template: batch.then(Default::default),
             })
         })
         .await?;
-        let result = host.call(name, method, body.into()).await;
+        let result = async {
+            if !batch {
+                return host.call(name, method, body.into()).await;
+            }
+            let mut records = Vec::new();
+            for pdf in documents {
+                let response = host.call(name, method, pdf.into()).await?;
+                let rows = response.as_array().context("expected PDF results")?;
+                ensure!(rows.len() == 1, "expected one result per document");
+                records.push(rows[0].clone());
+            }
+            Ok(Value::Array(records))
+        }
+        .await;
         host.shutdown().await?;
         result
     })?;

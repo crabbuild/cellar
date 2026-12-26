@@ -2,7 +2,8 @@
 
 # Disposable Linux guests with unkernel
 
-Give a root cell a temporary Linux shell and filesystem without a Docker socket.
+The Cellar Native Linux Runtime gives a root cell a temporary Linux shell and
+filesystem using upstream unkernel and Wasmtime. No Docker socket is needed.
 
 Status: **Experimental** · [Provider](unkernel/mod.rs) · [Rust test](tests/unkernel.rs) · [Durable Object test](../cellar-javascript/tests/unkernel.rs)
 
@@ -145,6 +146,40 @@ processes and other SQLite data alone. Use a new key to run a new job after
 restore. Call these operations outside a transaction. Their storage sync
 also commits earlier writes.
 
+## Prepared Linux templates
+
+Prepare trusted dependencies once per active cell. Each restored job starts
+with the same files and its own writable overlay. Only the immutable state is
+shared. The [PDF batch example](../../examples/native-unkernel/README.md#extract-text-from-a-pdf)
+keeps the template in the cell and stages each document after restore.
+
+```rust,no_run
+use cellar::sdk::Context;
+use cellar_container::unkernel::{Job, Unkernel};
+
+async fn run_batch(compute: &Unkernel, context: &Context) -> anyhow::Result<()> {
+    let setup = Job::new(["sh", "-ec", "echo ready > /tmp/state"]);
+    let template = compute.prepare(context, setup).await?;
+    for _ in 0..2 {
+        let job = Job::new(["sh", "-ec", "cat /tmp/state && rm /tmp/state"]);
+        let output = compute.run_prepared(context, &template, job).await?;
+        anyhow::ensure!(output.exit_code == 0 && output.stdout == b"ready\n");
+    }
+    template.invalidate();
+    Ok(())
+}
+```
+
+Keep templates within one provider, execution domain, cell and ownership epoch.
+Setup must exit zero. Each job takes a guest slot until teardown. Saved RAM
+is separate from that limit. Budget it with `Template::retained_bytes`.
+Invalidating any handle prevents new runs. Existing runs can finish.
+
+Each clone gets a new hostname and fresh host input to the Linux random pool.
+Processes, files and application RNG state can be duplicated. Keep secrets,
+sessions and stateful services out of setup. Volumes, Ethernet and egress
+grants are unavailable. Use a one-use checkpoint for a live session.
+
 ## Live VM checkpoints
 
 The native backend can preserve guest RAM, running Linux processes and the
@@ -163,8 +198,8 @@ async fn resume_work(compute: &Unkernel, context: &Context) -> anyhow::Result<Ex
 }
 ```
 
-The opaque snapshot consumes one guest RAM allocation. Resume consumes the
-snapshot. It requires the same provider, execution domain, cell and ownership
+Cellar restores only live pages into private RAM. Resume consumes the
+snapshot and requires the same provider, execution domain, cell and ownership
 epoch. Both checkpoint modes disallow writable volumes, Ethernet and egress
 grants. Host connections and terminal handles do not survive.
 
