@@ -376,13 +376,6 @@ impl FollowerStore {
     ) -> anyhow::Result<Cursor> {
         let dir = self.dir(leader);
         let [mut a, mut b] = if rollover {
-            // Do not touch either old image until its rows, inactive state
-            // and directory entry are durable. The names stay linked, so a
-            // crash during refill only exposes spent files beside that state.
-            let (saved, _) = self
-                .checkpoint_active(leader)?
-                .context("missing follower rollover cursor")?;
-            ensure!(saved == state, "unexpected follower rollover checkpoint");
             open_pair(self.filesystem.as_ref(), &dir)?
         } else {
             self.create_pair(leader, &dir)?
@@ -449,7 +442,7 @@ impl FollowerStore {
             self.journals.lock().unwrap().remove(leader);
             self.logs.lock().unwrap().remove(leader);
         }
-        result.map(Some)
+        result
     }
 
     fn write_journal(
@@ -459,15 +452,31 @@ impl FollowerStore {
         state: FollowerState,
         entries: &[Entry],
         cost: usize,
-    ) -> anyhow::Result<FollowerPersistTiming> {
+    ) -> anyhow::Result<Option<FollowerPersistTiming>> {
         let started = mono_us();
         let active = self.journals.lock().unwrap().get(leader).cloned();
         let setup = active.is_none();
         let rollover = active
             .as_ref()
             .is_some_and(|cursor| cursor.checkpoint_pending || cursor.offset + cost > LIMIT);
+        if rollover {
+            // Neither refill nor discard may touch the old pair before the
+            // retained rows, inactive marker and directory entry are durable.
+            let (saved, _) = self
+                .checkpoint_active(leader)?
+                .context("missing follower rollover cursor")?;
+            ensure!(saved == previous, "unexpected follower rollover checkpoint");
+        }
         let mut cursor = match active {
             Some(cursor) if !rollover => cursor,
+            // Filling both files synchronously writes 3 MiB. Multi-block
+            // records may use free space but cannot start a new generation.
+            _ if cost > BLOCK => {
+                if rollover {
+                    self.discard_pair(leader);
+                }
+                return Ok(None);
+            }
             _ => self.start_journal(leader, previous, rollover)?,
         };
         let ready = mono_us();
@@ -506,12 +515,12 @@ impl FollowerStore {
             .unwrap()
             .insert(leader.to_owned(), cursor);
         self.cache_state(leader, state);
-        Ok(FollowerPersistTiming {
+        Ok(Some(FollowerPersistTiming {
             write_us: written.saturating_sub(ready),
             fsync_us: synced.saturating_sub(written),
             directory_us: ready.saturating_sub(started),
             rename_us: 0,
-        })
+        }))
     }
 
     fn checkpoint_active(
