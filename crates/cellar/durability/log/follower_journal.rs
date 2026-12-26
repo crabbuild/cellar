@@ -22,6 +22,9 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 
 #[cfg(test)]
+#[path = "follower_journal_crash_tests.rs"]
+mod crash_tests;
+#[cfg(test)]
 #[path = "follower_journal_tests.rs"]
 mod tests;
 
