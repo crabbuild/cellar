@@ -52,6 +52,15 @@ on the same disk. After syncing the first copy, the follower publishes the end
 and chain in an extra 1 MiB region of the second file and syncs it before
 confirmation.
 
+Starting or refilling both files writes 3 MiB synchronously. After the
+initial immutable batch, the encoded record size determines the path.
+
+| Record size | Follower action |
+| --- | --- |
+| Up to 4 KiB | Append, starting or refilling the journal as needed |
+| Over 4 KiB through 256 KiB | Use remaining space if available, otherwise checkpoint any active journal and write an immutable batch |
+| Over 256 KiB | Checkpoint any active journal and write an immutable batch |
+
 On Linux, direct file I/O uses data sync for these fixed-size
 overwrites. Initialization, rollover and checkpoint publication retain full
 syncs. Other providers default to full sync for overwrites too.

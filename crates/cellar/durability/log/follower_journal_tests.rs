@@ -185,6 +185,68 @@ fn wrong_session_conflict_and_known_short_suffix_are_rejected() -> anyhow::Resul
     Ok(())
 }
 
+// The first append is immutable. Records 2 through 6 exactly fill a
+// generation, then record 7 is small enough to start the next one.
+fn rollover_size(seq: u64) -> usize {
+    let overhead = HEADER
+        + COMMITTED_BATCH_OVERHEAD
+        + committed_entry_bytes(&request(seq, 0).entries).unwrap()
+        + TRAILER;
+    let size = match seq {
+        2 | 7 | 11 => BLOCK,
+        6 => LIMIT / 4 - BLOCK,
+        _ => LIMIT / 4,
+    };
+    size - overhead
+}
+
+#[tokio::test]
+async fn multi_block_appends_checkpoint_without_refilling_or_restarting() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let domain = test_domain(root.path())?;
+    let result = domain
+        .run(async {
+            let fresh = || FollowerStore::new(root.path(), None, "node");
+            let store = fresh();
+            store.persist(LEADER, state(0))?;
+            for seq in 1..=6 {
+                assert!(store.append(request(seq, rollover_size(seq))).await.ok);
+            }
+            let dir = store.dir(LEADER);
+            let obstacle = dir.join("state.json.tmp");
+            let large = rollover_size(7) + 1;
+            DirectFileSystem.create_dir_all(&obstacle)?;
+            assert!(store.append(request(7, large)).await.epoch.is_none());
+            DirectFileSystem.remove_dir_all(&obstacle)?;
+            assert!(store.append(request(7, large)).await.ok);
+            assert!(store.append(request(8, large)).await.ok);
+            assert_eq!(store.latency.setup.snapshot()["count"], 1);
+            assert_eq!(store.latency.journal.snapshot()["count"], 5);
+            assert_eq!(store.latency.rollover.snapshot()["count"], 0);
+            for name in NAMES {
+                assert!(matches!(DirectFileSystem.metadata(&dir.join(name)),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound));
+            }
+            drop(store);
+            let saved = fresh().tail(&tail()).await?;
+            assert!(saved.range.complete);
+            assert_eq!(saved.range.end, 8);
+            assert_eq!(saved.entries.len(), 8);
+            for entry in saved.entries {
+                let size = if entry.seq < 7 {
+                    rollover_size(entry.seq)
+                } else {
+                    large
+                };
+                assert_eq!(entry.bytes, vec![entry.seq as u8; size]);
+            }
+            anyhow::Ok(())
+        })
+        .await?;
+    domain.shutdown().await;
+    result
+}
+
 #[tokio::test]
 async fn rollover_preserves_live_rows_and_seal_across_restart() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
@@ -195,7 +257,7 @@ async fn rollover_preserves_live_rows_and_seal_across_restart() -> anyhow::Resul
             let store = fresh();
             store.persist(LEADER, state(0))?;
             for n in 1..=10 {
-                let mut req = request(n, 180_000);
+                let mut req = request(n, rollover_size(n));
                 req.truncate_to = n.saturating_sub(5);
                 assert!(store.append(req).await.ok);
             }
@@ -207,7 +269,7 @@ async fn rollover_preserves_live_rows_and_seal_across_restart() -> anyhow::Resul
             assert_eq!(store.latency.setup.snapshot()["count"], 1);
             assert_eq!(store.latency.rollover.snapshot()["count"], 1);
             let anchor = DirectFileSystem.read(&dir.join("state.json"))?;
-            assert!(store.append(request(11, 8)).await.ok);
+            assert!(store.append(request(11, rollover_size(11))).await.ok);
             assert_eq!(DirectFileSystem.read(&dir.join("state.json"))?, anchor);
             drop(store);
             let cold = fresh();
@@ -216,10 +278,7 @@ async fn rollover_preserves_live_rows_and_seal_across_restart() -> anyhow::Resul
             assert_eq!((saved.range.base, saved.range.end), (5, 11));
             assert_eq!(saved.entries.len(), 6);
             for e in saved.entries {
-                assert_eq!(
-                    e.bytes,
-                    vec![e.seq as u8; if e.seq == 11 { 8 } else { 180_000 }]
-                );
+                assert_eq!(e.bytes, vec![e.seq as u8; rollover_size(e.seq)]);
             }
             assert!(cold.append(request(12, 8)).await.ok);
             let sealed = cold
@@ -247,7 +306,7 @@ async fn rollover_reuses_the_pair_only_after_a_durable_checkpoint() -> anyhow::R
             let store = fresh();
             store.persist(LEADER, state(0))?;
             for seq in 1..=6 {
-                assert!(store.append(request(seq, 180_000)).await.ok);
+                assert!(store.append(request(seq, rollover_size(seq))).await.ok);
             }
             let dir = store.dir(LEADER);
             let mut pinned = open_pair(&DirectFileSystem, &dir)?;
@@ -258,12 +317,16 @@ async fn rollover_reuses_the_pair_only_after_a_durable_checkpoint() -> anyhow::R
             // append that would wrap. Nothing may be refilled yet.
             let obstacle = dir.join("state.json.tmp");
             DirectFileSystem.create_dir_all(&obstacle)?;
-            assert!(store.append(request(7, 180_000)).await.epoch.is_none());
+            assert!(store
+                .append(request(7, rollover_size(7)))
+                .await
+                .epoch
+                .is_none());
             for (name, image) in NAMES.into_iter().zip(before) {
                 assert_eq!(DirectFileSystem.read(&dir.join(name))?, image);
             }
             DirectFileSystem.remove_dir_all(&obstacle)?;
-            assert!(store.append(request(7, 180_000)).await.ok);
+            assert!(store.append(request(7, rollover_size(7))).await.ok);
             let next = store.journals.lock().unwrap()[LEADER].clone();
             assert_eq!(next.checkpoint.end, 6);
             // Descriptors opened before rollover must see the new generation,
@@ -283,7 +346,7 @@ async fn rollover_reuses_the_pair_only_after_a_durable_checkpoint() -> anyhow::R
             assert_eq!(saved.range.end, 7);
             assert_eq!(saved.entries.len(), 7);
             for entry in saved.entries {
-                assert_eq!(entry.bytes, vec![entry.seq as u8; 180_000]);
+                assert_eq!(entry.bytes, vec![entry.seq as u8; rollover_size(entry.seq)]);
             }
             anyhow::Ok(())
         })
@@ -301,7 +364,7 @@ async fn rollover_refuses_a_substituted_marker_before_refilling() -> anyhow::Res
             let store = FollowerStore::new(root.path(), None, "node");
             store.persist(LEADER, state(0))?;
             for seq in 1..=6 {
-                assert!(store.append(request(seq, 180_000)).await.ok);
+                assert!(store.append(request(seq, rollover_size(seq))).await.ok);
             }
             let dir = store.dir(LEADER);
             let path = dir.join("state.json");
@@ -310,14 +373,18 @@ async fn rollover_refuses_a_substituted_marker_before_refilling() -> anyhow::Res
             for (end, active) in [(2, true), (5, false)] {
                 let other = follower_state::encode_checkpoint(LEADER, "node", state(end), active)?;
                 DirectFileSystem.write(&path, &other)?;
-                assert!(store.append(request(7, 180_000)).await.epoch.is_none());
+                assert!(store
+                    .append(request(7, rollover_size(7)))
+                    .await
+                    .epoch
+                    .is_none());
                 assert_eq!(DirectFileSystem.read(&path)?, other);
                 for (name, image) in NAMES.into_iter().zip(&images) {
                     assert_eq!(&DirectFileSystem.read(&dir.join(name))?, image);
                 }
             }
             DirectFileSystem.write(&path, &marker)?;
-            assert!(store.append(request(7, 180_000)).await.ok);
+            assert!(store.append(request(7, rollover_size(7))).await.ok);
             drop(store);
             let cold = FollowerStore::new(root.path(), None, "node");
             assert_eq!(cold.tail(&tail()).await?.range.end, 7);
