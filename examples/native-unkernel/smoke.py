@@ -10,13 +10,16 @@ import tempfile
 
 
 def check(binary, kernel, root):
+    env = {**os.environ, "PATH": str(root)}
+    env.pop("CELLAR_UNKERNEL_CACHE", None)
+
     def invoke(*args, data=b""):
-        # Only the run command gets a kernel path. The default path doesn't
+        # Only guest operations and preparation get a kernel. The default path doesn't
         # exist in this working directory and PATH has no host executables.
         result = subprocess.run(
             [binary, *args],
             cwd=root,
-            env={**os.environ, "PATH": str(root)},
+            env=env,
             input=data,
             check=True,
             stdout=subprocess.PIPE,
@@ -26,6 +29,12 @@ def check(binary, kernel, root):
 
     rows = []
     for run_id in (1, 2):
+        if run_id == 2:
+            env["CELLAR_UNKERNEL_CACHE"] = str(root.resolve() / "cache")
+            for hit in (False, True):
+                result = invoke("prepare", kernel)
+                if result != {"prepared": True, "already_cached": hit}:
+                    raise RuntimeError(f"unexpected preparation result: {result!r}")
         expected = {
             "id": run_id,
             "stdout": "Linux\ntotal=55\n",

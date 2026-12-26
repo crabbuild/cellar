@@ -73,7 +73,11 @@ impl Image {
                 "expected absolute Wasmtime cache directory"
             );
             let mut settings = wasmtime::CacheConfig::new();
-            settings.with_directory(path);
+            // The first compression runs on the launch path. Leave heavier
+            // recompression to Wasmtime's background cache worker.
+            settings
+                .with_directory(path)
+                .with_baseline_compression_level(1);
             Some(wasmtime::Cache::new(settings)?)
         } else {
             None

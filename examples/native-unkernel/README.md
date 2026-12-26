@@ -210,7 +210,8 @@ python3 examples/native-unkernel/smoke.py target/debug/examples/native-unkernel 
 ## Resume a Linux process
 
 The [checkpoint example](checkpoint.rs) saves a running Linux process and
-its PID file. A second invocation verifies both in the restored guest.
+its PID file. Resume reads a random marker from the live process environment.
+Both invocations should print the same PID and marker.
 Keep the raw key private. Move the authoritative cell storage together with
 the encrypted artifact after the first host shuts down.
 
@@ -228,6 +229,36 @@ also exercises corruption, a wrong key, missing storage and replay.
 Read the [checkpoint limits](../../crates/cellar-container/unkernel.md#live-vm-checkpoints)
 before moving state.
 
+To transfer between machines, stop the source, move the cell directory and
+checkpoint, then run the destination's native binary with the same key and
+kernel. Supply the key separately. Keep one authoritative cell database.
+A clone or rollback can restore a spent ticket. Leave compiled caches on
+their original hosts.
+
+The [SDK workflow](../../.github/workflows/native-sdk.yml) has a
+`checkpoint-transfer` mode that checks both directions between x86-64 and
+ARM64 Linux runners. It requires different boot IDs and checks the PID,
+process marker and replay refusal. The fixture uses a public test key
+for synthetic data only.
+
+## Prepare a cold launch
+
+Compile the pinned kernel once on each deployment host before accepting jobs.
+Use the same executable and private cache directory for preparation and launch.
+Trust the cache like executable code. Never let guests or tenants write to it.
+
+```sh
+job=./target/debug/examples/native-unkernel
+export CELLAR_UNKERNEL_CACHE="$(mktemp -d)"
+"$job" prepare
+"$job" run
+```
+
+`prepare` verifies that a fresh engine can read a newly written entry.
+It creates no cell or guest. An eviction, compiler change or incompatible
+CPU can require another compilation. Linux RAM and writable files remain
+private to each boot.
+
 ## Benchmark Linux startup
 
 The [benchmark](bench.rs) runs on Linux and macOS. Supply the number of cells
@@ -236,8 +267,11 @@ the kernel path. Run each cell count in a separate process.
 
 ```sh
 cargo build --locked --profile lab -p cellar-container --features unkernel-wasmtime --example unkernel-bench
-# Optional private directory for compiled Wasmtime code across processes
+# Compare uncached, first cache fill and cache hits in separate processes.
+unset CELLAR_UNKERNEL_CACHE
+./target/lab/examples/unkernel-bench 1 2 2
 export CELLAR_UNKERNEL_CACHE="$(mktemp -d)"
+./target/lab/examples/unkernel-bench 1 2 2
 for cells in 1 2 4 8; do
   ./target/lab/examples/unkernel-bench "$cells" 20 10
 done
@@ -252,6 +286,7 @@ The probe omits the example's SQL insert.
 | --- | --- |
 | `cache_hit` | Whether Wasmtime reused compiled code from the private cache |
 | `compile_us` | Image validation and Wasmtime compilation or cache load |
+| `host_start_us` | Embedded host startup after runtime and provider creation |
 | `first_batch_from_main_us` | From Rust main through loading, compilation, host startup and the first batch of verified results |
 | `boot_us` | Provider start through guest entrypoint launch with an already compiled image |
 | `cold.request_us` | A fresh boot and first command including Cellar dispatch |

@@ -242,17 +242,20 @@ fn main() -> Result<()> {
         .worker_threads(4)
         .enable_all()
         .build()?;
-    let results = runtime.block_on(async {
+    let host_start = Instant::now();
+    let (host_us, results) = runtime.block_on(async {
         let host = Host::start(directory.path().into(), cells, move || {
             Arc::new(Probe(adapter.clone()))
         })
         .await?;
+        let host_us = micros(host_start.elapsed());
         let result = measure(&host, &provider, &names, rounds, repeats, entry).await;
         host.shutdown().await?;
-        result
+        result.map(|report| (host_us, report))
     })?;
     let report = json!({
         "cells":cells, "rounds":rounds, "warm_per_round":repeats,
+        "host_start_us":host_us,
         "cache_hit":cache_hit, "guest_mib":MEMORY_MIB, "load_us":load_us, "compile_us": compile_us,
         "baseline_rss_bytes":baseline, "compiled_rss_bytes":compiled, "results":results,
     });

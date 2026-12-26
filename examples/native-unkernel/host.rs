@@ -102,7 +102,13 @@ impl Host {
                 public_address,
                 ingress_capacity: capacity,
                 internal_listener,
-                peer_http: reqwest::Client::new(),
+                // Only a local HTTP peer exists in this example. Avoid proxy
+                // discovery and OS trust-store loading on every cold launch.
+                // This client is separate from application HTTP egress.
+                peer_http: reqwest::Client::builder()
+                    .no_proxy()
+                    .tls_built_in_root_certs(false)
+                    .build()?,
                 peer_auth: Arc::new(PeerAuth::new(key, NAME)?),
                 probe_signer: signer,
                 fleet: None,
