@@ -431,6 +431,17 @@ impl FollowerStore {
     }
 
     pub(super) fn checkpoint_journal(&self, leader: &str) -> anyhow::Result<()> {
+        self.checkpoint_or_seal(leader, None)
+    }
+
+    /// The caller holds the fragment guard. Publish the seal with the
+    /// verified journal batch, so the sealed checkpoint names durable data
+    /// without first publishing an intermediate unsealed checkpoint.
+    pub(super) fn checkpoint_or_seal(
+        &self,
+        leader: &str,
+        seal: Option<FollowerState>,
+    ) -> anyhow::Result<()> {
         let cursor = self.journals.lock().unwrap().get(leader).copied();
         if let Some(cursor) = cursor {
             // A failed publication can already have replaced state.json.
@@ -446,9 +457,12 @@ impl FollowerStore {
                 leader,
                 cursor.checkpoint,
                 Some(cursor),
+                seal,
                 self.filesystem.as_ref(),
             )?;
             self.journals.lock().unwrap().remove(leader);
+        } else if let Some(state) = seal {
+            self.persist_timed(leader, state, None, false)?;
         }
         Ok(())
     }
@@ -458,6 +472,7 @@ impl FollowerStore {
         leader: &str,
         checkpoint: FollowerState,
         expected: Option<Cursor>,
+        seal: Option<FollowerState>,
         fs: &dyn FileSystem,
     ) -> anyhow::Result<FollowerState> {
         let dir = self.dir(leader);
@@ -467,7 +482,14 @@ impl FollowerStore {
             Ok(image)
         };
         let cursor = Cursor::new(leader, &self.node, checkpoint)?;
-        let (state, mut entries) = cursor.recover([&read(0)?, &read(1)?], expected)?;
+        let (mut state, mut entries) = cursor.recover([&read(0)?, &read(1)?], expected)?;
+        if let Some(sealed) = seal {
+            state.sealed_to = state.sealed_to.max(sealed.sealed_to);
+            ensure!(
+                state == sealed,
+                "follower seal does not match the verified journal"
+            );
+        }
         entries.retain(|entry| entry.seq > state.base);
         let path = if let Some(first) = entries.first() {
             let path = dir.join(format!("{}-{}.batch", first.seq, state.end));

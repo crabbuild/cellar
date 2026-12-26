@@ -1993,7 +1993,7 @@ impl FollowerStore {
         .with_context(|| format!("invalid follower state for {leader}"))?;
         let seed = match seed {
             Some((checkpoint, true)) => {
-                let recovered = self.fold_journal(leader, checkpoint, None, filesystem)?;
+                let recovered = self.fold_journal(leader, checkpoint, None, None, filesystem)?;
                 Some(recovered)
             }
             inactive => {
@@ -2636,13 +2636,12 @@ impl FollowerStore {
             sealed_to: state.sealed_to,
         };
         let end = log.seal(req.epoch);
-        self.persist(
-            &req.leader,
-            FollowerState {
-                sealed_to: log.sealed_to,
-                ..state
-            },
-        )?;
+        let sealed = FollowerState {
+            sealed_to: log.sealed_to,
+            ..state
+        };
+        self.checkpoint_or_seal(&req.leader, Some(sealed))?;
+        self.cache_state(&req.leader, sealed);
         // Verify each committed payload once while retaining only bounded
         // metadata. The held guard freezes the range against append/adoption/GC;
         // certifying it does not require materializing a TailResp payload.
