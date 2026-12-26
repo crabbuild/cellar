@@ -61,16 +61,19 @@ fn main() -> Result<()> {
             .build()?;
         return runtime.block_on(async {
             let domain = ExecutionDomain::new(runtime.handle().clone());
-            let result = Box::pin(cellar_primitive_coverage::queue_disaster::restore(
-                &config,
-                &domain,
-                &path.join("node"),
-                plans,
-                command == "queue-publish",
-            ))
-            .await;
+            let result = domain
+                .run(Box::pin(
+                    cellar_primitive_coverage::queue_disaster::restore(
+                        &config,
+                        &domain,
+                        &path.join("node"),
+                        plans,
+                        command == "queue-publish",
+                    ),
+                ))
+                .await;
             domain.shutdown().await;
-            result
+            result?
         });
     }
     if action.is_some_and(|argument| argument == "provision") {
