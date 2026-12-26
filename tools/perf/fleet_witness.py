@@ -410,12 +410,23 @@ def read_batch(raw):
     return epoch, rows
 
 
+BLOCK = 4096
 JOURNAL_LIMIT = 1 << 20
-JOURNAL_FILES = {"state.json": 4096, "redo-a.log": JOURNAL_LIMIT, "redo-b.log": 2 * JOURNAL_LIMIT}
+# The first copy of the records, the ends, the mark for the other file, the second copy.
+JOURNAL_PARTS = (JOURNAL_LIMIT, JOURNAL_LIMIT + BLOCK, BLOCK, JOURNAL_LIMIT)
+JOURNAL_NAMES = ("redo-a.log", "redo-b.log")
+JOURNAL_FILES = {"state.json": 4096} | dict.fromkeys(JOURNAL_NAMES, sum(JOURNAL_PARTS))
+
+
+def blank(size):
+    return bytes([0xf5]) * size
 
 
 def read_journal(root, leader, node, epoch, checkpoint):
-    """Check a quiescent held-upload cut. Both copies and every end must agree."""
+    """Check a quiescent held-upload cut. Both copies and every end must agree.
+
+    Only the end of the last record can still be missing, until a pause publishes it.
+    """
     def bounded(name):
         path = root / name
         require(path.is_file() and path.stat().st_size <= JOURNAL_FILES[name], "missing or oversized journal file")
@@ -431,39 +442,47 @@ def read_journal(root, leader, node, epoch, checkpoint):
     for identity in (leader.encode(), node.encode()):
         digest.update(struct.pack("<I", len(identity)) + identity)
     digest.update(struct.pack("<4Q", epoch, 0, checkpoint, 0))
-    if record.get("journal"):
-        digest.update(b"ordered-mirrored-journal-1")
+    start = record.get("journal")
+    if start:
+        chain = bytes(start["chain"])
+        digest.update(b"chained-journal-1" + bytes([start["file"]]) + chain)
     require(digest.hexdigest() == record["checksum"], "invalid follower checkpoint checksum")
-    if not record.get("journal"):
-        require(not any((root / name).exists() for name in ("redo-a.log", "redo-b.log")),
-                "unexpected journal at inactive cut")
+    if not start:
+        require(not any((root / name).exists() for name in JOURNAL_NAMES), "unexpected journal at inactive cut")
         return []
 
-    a, b = bounded("redo-a.log"), bounded("redo-b.log")
-    require(len(a) == JOURNAL_LIMIT and len(b) == 2 * JOURNAL_LIMIT and a == b[:JOURNAL_LIMIT],
-            "inconsistent journal copies")
-    proofs = b[JOURNAL_LIMIT:]
-    chain = hashlib.sha256(anchor).digest()
-    offset, rows = 0, []
-    while offset < JOURNAL_LIMIT and a[offset] != 0xf5:
-        magic, size = struct.unpack_from("<4sI", a, offset)
-        end = offset + 8 + size
-        require(magic == b"CLJ1" and size + 41 <= JOURNAL_LIMIT // 4 and end + 33 <= len(a),
-                "invalid journal framing")
-        body = a[offset + 8:end]
-        chain = hashlib.sha256(chain + struct.pack("<Q", offset) + body).digest()
-        require(a[end:end + 33] == chain + bytes([0xa5]), "invalid journal chain")
-        term, batch = read_batch(body)
-        require(term == epoch and batch[0]["seq"] == checkpoint + len(rows) + 1, "journal gap")
-        rows.extend(batch)
-        stamp = struct.pack("<QQ", rows[-1]["seq"], epoch) + chain
-        stamp += hashlib.sha256(stamp).digest()
-        following = (end + 33 + 4095) // 4096 * 4096
-        require(proofs[offset:following] == stamp.ljust(following - offset, bytes([0xf5])),
-                "invalid journal publication")
-        offset = following
-    require(a[offset:] == proofs[offset:] == bytes([0xf5]) * (JOURNAL_LIMIT - offset),
-            "unaccounted journal suffix")
+    rows = []
+    for name in (JOURNAL_NAMES[start["file"]], JOURNAL_NAMES[1 - start["file"]]):
+        image = io.BytesIO(bounded(name))
+        first, ends, mark, second = map(image.read, JOURNAL_PARTS)
+        require(len(second) == JOURNAL_LIMIT and first == second, "inconsistent journal copies")
+        ready = hashlib.sha256(b"next-file-ready-1" + chain).digest().ljust(BLOCK, blank(1))
+        offset = 0
+        while True:
+            stamp = struct.pack("<QQ", checkpoint + len(rows), epoch) + chain
+            stamp = (stamp + hashlib.sha256(stamp).digest()).ljust(BLOCK, blank(1))
+            if offset == JOURNAL_LIMIT or first[offset] == 0xf5:
+                break
+            magic, size = struct.unpack_from("<4sI", first, offset)
+            end = offset + 8 + size
+            require(magic == b"CLJ1" and size + 41 <= JOURNAL_LIMIT // 4 and end + 33 <= len(first),
+                    "invalid journal framing")
+            body = first[offset + 8:end]
+            chain = hashlib.sha256(chain + struct.pack("<Q", offset) + body).digest()
+            require(first[end:end + 33] == chain + bytes([0xa5]), "invalid journal chain")
+            term, batch = read_batch(body)
+            require(term == epoch and batch[0]["seq"] == checkpoint + len(rows) + 1, "journal gap")
+            rows.extend(batch)
+            following = (end + 33 + BLOCK - 1) // BLOCK * BLOCK
+            require(ends[offset:following] == stamp.ljust(following - offset, blank(1)),
+                    "invalid journal publication")
+            offset = following
+        require(first[offset:] == blank(JOURNAL_LIMIT - offset)
+                and ends[offset:offset + BLOCK] in (blank(BLOCK), stamp)
+                and ends[offset + BLOCK:] == blank(JOURNAL_LIMIT - offset), "unaccounted journal suffix")
+        require(mark in (blank(BLOCK), ready), "invalid journal mark")
+        if mark != ready:
+            break
     return rows
 
 
