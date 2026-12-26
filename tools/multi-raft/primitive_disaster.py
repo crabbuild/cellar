@@ -163,6 +163,16 @@ class Recovery:
             time.sleep(.2)
         raise RuntimeError(f"Recovery {action} did not settle")
 
+    def boot_managed_targets(self, targets):
+        # Each boot publishes a new fleet revision. Observe and verify that
+        # boot before the next voter snapshots its startup authorization.
+        owner = self.owner.replacement.target
+        for voter in targets:
+            owner.start_container(voter)
+            owner.wait(voter, 80, ready=False, restart_exits=False)
+            record = owner.identity(voter, voter["voter_sha256"])
+            require(record["id"] == voter["plan"]["id"], "Changed managed target")
+
     def restore_managed(self, old, targets, process):
         owner = self.owner
         erased = {v["container"] for v in old}
@@ -182,13 +192,9 @@ class Recovery:
                     del owner.containers[f"slot-{v['slot']}"]
                     v["container"] = None
                 owner = self.owner.replacement.target
-                for v in targets:
-                    owner.start_container(v)
+                self.boot_managed_targets(targets)
                 operator = self.owner.replacement.operator()
                 for v in targets:
-                    owner.wait(v, 80, ready=False, restart_exits=False)
-                    record = owner.identity(v, v["voter_sha256"])
-                    require(record["id"] == v["plan"]["id"], "Changed managed target")
                     operator.admit(v["slot"], v["identity"]["node"], self.owner.replacement.capacity)
             body = {"index": index, "selection": proof["selection"]}
             body.update(self.stable(3, "fence", {**body, "certificate": self.certificate(digest)}))
@@ -206,10 +212,12 @@ class Recovery:
             self.advance(leader - 8, "activate", body)
             body.update(self.advance(3, "settle", body))
             self.advance(3, "retire", body)
+        # Boot from the retained seeds after promotion. Serial startup also
+        # prevents concurrent boot publications from racing the catalog.
         for v in targets:
             owner.lab.docker("stop", "--time", "15", v["container"])
-            owner.lab.push(v["disk"], {"released": (b"1", 0o600)})
+        self.boot_managed_targets(targets)
         for v in targets:
-            owner.start_container(v)
+            owner.lab.push(v["disk"], {"released": (b"1", 0o600)})
         owner.wait_events(targets, time.monotonic() + 120)
         return {"process": process}

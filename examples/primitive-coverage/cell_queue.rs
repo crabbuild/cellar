@@ -116,7 +116,10 @@ fn submit(ctx: &CommandContext<'_>, payload: &[u8]) -> Result<Vec<u8>> {
             + match cut {
                 "clock" => 8_000,
                 "redeploy" | "idle" => 30_000,
-                "movement" | "disaster" => 120_000,
+                "movement" => 120_000,
+                // Three namespace restores and a retained boot must finish
+                // before the cold-state observation on every voter.
+                "disaster" => 240_000,
                 _ => 0,
             };
         let job = tx

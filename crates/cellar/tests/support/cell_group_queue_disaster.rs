@@ -70,7 +70,7 @@ impl Jobs {
             "changed cold queue {after}"
         );
         let expected = self.expected(false);
-        wait_for_settlement("p0", &expected, Duration::from_secs(145), || {
+        wait_for_settlement("p0", &expected, Duration::from_secs(265), || {
             events::query(&restored, 1, "p0", "cell-queue-state")
         })
         .await?;

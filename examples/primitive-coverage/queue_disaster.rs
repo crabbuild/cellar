@@ -78,11 +78,56 @@ async fn directory(
     schema: [u8; 32],
 ) -> Result<RangeDirectory> {
     let catalog = Catalog::new(config.store()?, config.catalog())?;
-    let decl = config.namespace(ns.id()?, schema)?;
+    let mut decl = config.namespace(ns.id()?, schema)?;
+    if config.mode == Mode::Managed {
+        decl = config.fleet(domain)?.bind_namespace(decl)?;
+    }
     Ok(RangeDirectory::new(
         domain.run(catalog.existing_namespace(decl)).await??,
         limits(config.target).directory,
     )?)
+}
+
+/// A successful quorum command may precede publication. Retain the exact
+/// quiescent cut, including its command receipts, before erasing the voters.
+pub(super) async fn confirmed_archive(
+    config: &Config,
+    domain: &ExecutionDomain,
+    cells: &RaftCells,
+    ns: Namespace,
+) -> Result<(RangeDirectory, CellGroupBirth, CellGroupArchiveHold)> {
+    let h = ns.group()?;
+    let observed = RaftCellsOperator::new(cells)
+        .group(h)?
+        .quorum_membership(TIMEOUT)
+        .await?;
+    let cut = observed.root().clone();
+    let schema = cut.route().schema_digest;
+    drop(observed);
+    let dir = directory(config, domain, ns, schema).await?;
+    let source = domain.run(dir.materialize_selected_history(h)).await??;
+    ensure!(source.route() == cut.route());
+    let pool = CellGroupArchivePool::new(
+        limits(config.target)
+            .archive
+            .context("missing archive limits")?
+            .io,
+    )?;
+    let registry = dir.open_group_archive(domain, &pool, &source).await?;
+    let root = config
+        .token
+        .parent()
+        .context("voter path")?
+        .join("recovery")
+        .join(ns.name());
+    let hold =
+        archive::wait_for_hold(domain, &registry, &root, |hold| hold.marker() == &cut).await?;
+    ensure!(
+        hold.marker() == &cut,
+        "archive does not match quorum cut for {}",
+        ns.name()
+    );
+    Ok((dir, source, hold))
 }
 
 pub async fn plan(
@@ -95,36 +140,8 @@ pub async fn plan(
     let mut plans = Vec::new();
     for &ns in config.target.namespaces() {
         let h = ns.group()?;
-        let observed = RaftCellsOperator::new(cells)
-            .group(h)?
-            .quorum_membership(TIMEOUT)
-            .await?;
-        let cut = observed.root().clone();
-        let schema = cut.route().schema_digest;
-        drop(observed);
-        let dir = directory(config, domain, ns, schema).await?;
-        let source = domain.run(dir.materialize_selected_history(h)).await??;
-        ensure!(source.route() == cut.route());
-        let pool = CellGroupArchivePool::new(
-            limits(config.target)
-                .archive
-                .context("missing archive limits")?
-                .io,
-        )?;
-        let registry = dir.open_group_archive(domain, &pool, &source).await?;
-        let root = config
-            .token
-            .parent()
-            .context("voter path")?
-            .join("recovery")
-            .join(ns.name());
-        let hold =
-            archive::wait_for_hold(domain, &registry, &root, |hold| hold.marker() == &cut).await?;
-        ensure!(
-            hold.marker() == &cut,
-            "archive does not match quorum cut for {}",
-            ns.name()
-        );
+        let (dir, source, hold) = confirmed_archive(config, domain, cells, ns).await?;
+        let schema = source.route().schema_digest;
         let mut spec = ns.birth(config)?;
         spec.history = fresh(ns)?;
         spec.epoch = RouteEpoch::new(2)?;

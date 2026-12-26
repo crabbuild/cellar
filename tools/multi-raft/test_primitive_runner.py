@@ -1752,6 +1752,26 @@ class QueueDisasterTests(unittest.TestCase):
         self.driver.owner.lab.docker.assert_not_called()
         self.driver.launcher.certificate_payload.assert_not_called()
 
+    def test_managed_boot_observes_each_identity_before_starting_the_next_voter(self):
+        target = MagicMock()
+        self.driver.owner.replacement = SimpleNamespace(target=target)
+        voters = self.voters[3:]
+        expected = []
+        for v in voters:
+            v.update(voter_sha256="a" * 64, plan={"id": v["container"]})
+            expected.extend([mock.call.start_container(v),
+                             mock.call.wait(v, 80, ready=False, restart_exits=False),
+                             mock.call.identity(v, v["voter_sha256"])])
+        target.identity.side_effect = [v["plan"] for v in voters]
+        self.driver.boot_managed_targets(voters)
+        self.assertEqual(target.method_calls, expected)
+
+        target.reset_mock()
+        target.identity.side_effect = [{"id": "wrong"}]
+        with self.assertRaisesRegex(lab.RunnerError, "Changed managed target"):
+            self.driver.boot_managed_targets(voters)
+        target.start_container.assert_called_once_with(voters[0])
+
     def test_managed_challenge_must_cover_every_writer(self):
         self.driver.managed = True
         self.driver.launcher.bind.return_value = [("owner-0", "disk-0")]

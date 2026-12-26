@@ -118,14 +118,25 @@ pub async fn execute(
             .stable_recovery_basis(namespace, &op, BUDGET)
             .await
             .context("stable recovery basis")?;
-        let intent = ctrl
-            .prepare_stable_recovery_hold(PRINCIPAL, &basis, &group, BUDGET)
-            .await
-            .context("prepare stable recovery hold")?;
-        let hold = ctrl
-            .acquire_stable_recovery_hold(PRINCIPAL, &basis, &group, &intent, BUDGET)
-            .await
-            .context("acquire stable recovery hold")?;
+        let hold = if n == crate::configuration::Namespace::Probe {
+            // This is the first recovery. Its source quorum is still live, so
+            // bind the managed verifier to the exact pending queue cut.
+            ensure!(!config.restored() && index == 0);
+            let (_, _, hold) =
+                crate::queue_disaster::confirmed_archive(config, domain, service, n).await?;
+            hold
+        } else {
+            // The original disks are already gone. Use only the surviving
+            // catalog and the namespace's own authenticated RustFS archive.
+            ensure!(config.restored() && index != 0);
+            let intent = ctrl
+                .prepare_stable_recovery_hold(PRINCIPAL, &basis, &group, BUDGET)
+                .await
+                .context("prepare stable recovery hold")?;
+            ctrl.acquire_stable_recovery_hold(PRINCIPAL, &basis, &group, &intent, BUDGET)
+                .await
+                .context("acquire stable recovery hold")?
+        };
         let verified = ctrl
             .verify_stable_recovery_archives(PRINCIPAL, &basis, vec![hold], BUDGET)
             .await
