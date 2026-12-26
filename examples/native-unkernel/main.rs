@@ -1,19 +1,20 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Run a fixed Linux job in a disposable guest and keep its output in a Cellar cell.
+//! Run a Linux job in a disposable guest and keep its output in a Cellar cell.
 
+mod checkpoint;
 mod host;
 
 use anyhow::{ensure, Context as _, Result};
-use base64::{engine::general_purpose::STANDARD, Engine as _};
 use cellar::sdk::{http::Response, Cell, Context, HandlerFuture, Invocation, Output};
 use cellar_container::{
-    unkernel::{Config, Image, Unkernel},
-    Adapter, Limits, Operation, Ownership,
+    unkernel::{Config, Distro, Image, Job, JobState, Unkernel},
+    Ownership,
 };
+use futures_util::StreamExt;
 use host::{Host, CLASS};
 use serde_json::{json, Value};
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{io::Read, path::PathBuf, sync::Arc, time::Duration};
 
 // Only this program supplies shell source. The guest file must be fresh on every run.
 const SCRIPT: &str = r#"test ! -e /tmp/scores
@@ -24,35 +25,80 @@ while read -r score; do total=$((total + score)); done < /tmp/scores
 printf 'total=%d\n' "$total"
 printf 'processed %s scores\n' "$(wc -l < /tmp/scores)" >&2"#;
 
+// Only fixed scripts reach the shell. The input file contains data, never source.
+const LOGS: &str = r#"errors=0
+warnings=0
+while IFS= read -r line; do
+    case "$line" in
+        "ERROR "*) errors=$((errors + 1)) ;;
+        "WARN "*) warnings=$((warnings + 1)) ;;
+    esac
+done < /tmp/input
+printf 'errors=%d warnings=%d\n' "$errors" "$warnings"
+"#;
+
+// Each line is a canonical unsigned whole number of cents, up to 999999.
+const ORDERS: &str = r#"total=0
+orders=0
+while IFS= read -r cents; do
+    orders=$((orders + 1))
+    case "$cents" in
+        ''|*[!0-9]*|0?*|???????*)
+            printf 'invalid cents on line %d\n' "$orders" >&2
+            exit 2 ;;
+    esac
+    total=$((total + cents))
+done < /tmp/input
+printf 'orders=%d total_cents=%d\n' "$orders" "$total"
+"#;
+
 struct JobLog {
-    adapter: Option<Adapter>,
+    compute: Option<Unkernel>,
+    receipt: Option<String>,
+    oci_args: Vec<String>,
 }
 
-impl JobLog {
-    async fn run(&self, context: &Context) -> Result<Value> {
-        let session = self.adapter.as_ref().context("compute disabled")?.session();
-        let limits = Limits {
-            max_body_bytes: 4096,
-        };
-        session
-            .execute(context, Operation::Start, json!({"options": {}}), &limits)
-            .await?;
-        let output = session
-            .execute(
-                context,
-                Operation::ExecOutput,
-                json!({"options": {"cmd": ["sh", "-ec", SCRIPT]}, "max_bytes": 4096}),
-                &limits,
-            )
-            .await;
-        // Await cleanup even when execution failed. Never replay the command.
-        let cleanup = session
-            .execute(context, Operation::Destroy, json!({}), &limits)
-            .await;
-        let output = output?;
-        cleanup?;
-        Ok(output)
+fn limit(name: &str) -> usize {
+    if name == "pdf" {
+        1024 * 1024
+    } else {
+        4096
     }
+}
+
+fn job(name: &str, mut input: Vec<u8>) -> Result<Job> {
+    let script = match name {
+        "pdf" => {
+            ensure!(input.starts_with(b"%PDF-"), "expected a PDF on stdin");
+            return Ok(Job::oci(["/tmp/document.pdf", "-"]).file("/tmp/document.pdf", input));
+        }
+        "demo" => return Ok(Job::new(["sh", "-ec", SCRIPT])),
+        "alpine" | "debian" => {
+            return Ok(Job::new([
+                "sh",
+                "-ec",
+                r#". /etc/os-release; printf '%s\n' "$PRETTY_NAME""#,
+            ]))
+        }
+        "volume" => {
+            return Ok(
+                Job::new(["sh", "-ec", r#"echo run >> /data/runs; wc -l < /data/runs"#])
+                    .volume("workspace"),
+            )
+        }
+        "orders" => ORDERS,
+        "logs" => LOGS,
+        _ => anyhow::bail!("unknown job"),
+    };
+    ensure!(
+        !input.is_empty() && !input.contains(&0),
+        "expected nonempty text without NUL"
+    );
+    std::str::from_utf8(&input)?;
+    if !input.ends_with(b"\n") {
+        input.push(b'\n');
+    }
+    Ok(Job::new(["sh", "-ec", script]).file("/tmp/input", input))
 }
 
 impl Cell for JobLog {
@@ -61,6 +107,47 @@ impl Cell for JobLog {
             let Invocation::Fetch(request) = event else {
                 return Ok(Output::Done);
             };
+            let prepared = if request.method == "POST" {
+                let name = request.url.rsplit('/').next().context("missing job")?;
+                let mut body = context.take_body(request.body)?;
+                let mut input = Vec::new();
+                while let Some(chunk) = body.next().await {
+                    let chunk = chunk.map_err(anyhow::Error::msg)?;
+                    ensure!(
+                        chunk.len() <= limit(name) - input.len(),
+                        "input exceeds {} bytes",
+                        limit(name)
+                    );
+                    input.extend(chunk);
+                }
+                let compute = self.compute.as_ref().context("compute disabled")?;
+                let command = if name == "oci" {
+                    Job::oci(self.oci_args.clone())
+                } else {
+                    job(name, input)?
+                };
+                Some((compute, command.max_output_bytes(limit(name))))
+            } else {
+                ensure!(request.method == "GET", "unsupported request");
+                None
+            };
+            if let Some(key) = &self.receipt {
+                let state = match prepared {
+                    Some((provider, cmd)) => Some(provider.run_once(&context, key, cmd).await?),
+                    None => Unkernel::job_state(&context, key)?,
+                };
+                let response = match state {
+                    Some(JobState::Completed(output)) => json!({"state":"completed",
+                        "exit_code":output.exit_code,"stdout":String::from_utf8(output.stdout)?,
+                        "stderr":String::from_utf8(output.stderr)?}),
+                    Some(JobState::Cancelled) => json!({"state":"cancelled"}),
+                    Some(JobState::Unresolved) => json!({"state":"unresolved"}),
+                    None => json!({"state":"missing"}),
+                };
+                return Ok(Output::Http(
+                    Response::from_json(&response)?.into_http(&context)?,
+                ));
+            }
             // This SQLite database belongs to the named cell, outside guest RAM.
             let storage = context.storage()?;
             storage.sql(
@@ -70,25 +157,23 @@ impl Cell for JobLog {
                 )",
                 &[],
             )?;
-            let (columns, rows, _) = match request.method.as_str() {
-                "POST" => {
-                    let result = self.run(&context).await?;
-                    let text = |key: &str| -> Result<Value> {
-                        let encoded = result[key].as_str().context("missing command stream")?;
-                        Ok(Value::String(String::from_utf8(STANDARD.decode(encoded)?)?))
-                    };
-                    let code = result["exit_code"].as_i64().context("missing exit code")?;
+            let (columns, rows, _) = match prepared {
+                Some((provider, cmd)) => {
+                    let output = provider.run(&context, cmd).await?;
                     storage.sql(
                         "INSERT INTO runs (stdout, stderr, exit_code) VALUES (?, ?, ?)
                          RETURNING id, stdout, stderr, exit_code",
-                        &[text("stdout")?, text("stderr")?, code.into()],
+                        &[
+                            String::from_utf8(output.stdout)?.into(),
+                            String::from_utf8(output.stderr)?.into(),
+                            output.exit_code.into(),
+                        ],
                     )?
                 }
-                "GET" => storage.sql(
+                None => storage.sql(
                     "SELECT id, stdout, stderr, exit_code FROM runs ORDER BY id DESC LIMIT 10",
                     &[],
                 )?,
-                _ => anyhow::bail!("unsupported request"),
             };
             let records: Vec<Value> = rows
                 .into_iter()
@@ -101,22 +186,72 @@ impl Cell for JobLog {
     }
 }
 
+#[allow(clippy::disallowed_methods)] // Host-only startup configuration.
+fn load_image(bytes: &[u8]) -> Result<Image> {
+    match std::env::var_os("CELLAR_UNKERNEL_CACHE") {
+        Some(path) => Image::compile_cached(bytes, std::path::Path::new(&path)),
+        None => Image::compile(bytes),
+    }
+}
+
 fn main() -> Result<()> {
-    const USAGE: &str = "usage: native-unkernel run [DATA_DIR] [KERNEL] | history [DATA_DIR]";
+    const USAGE: &str = "usage: native-unkernel [logs|orders|alpine|debian|volume|oci|pdf] (run | once KEY | status KEY | history) [DATA_DIR] [KERNEL] [IMAGE_DIR | ROOTFS SHA256 [ARG ...]]\n       native-unkernel checkpoint (save|resume) DATA_DIR FILE KEY_FILE [KERNEL]";
     let mut args = std::env::args_os().skip(1);
-    let action = args.next().context(USAGE)?;
+    let first = args.next().context(USAGE)?;
+    let (name, action) = match first.to_str() {
+        Some("checkpoint") => return checkpoint::run(args),
+        Some("pdf") => ("pdf", args.next().context(USAGE)?),
+        Some("oci") => ("oci", args.next().context(USAGE)?),
+        Some("volume") => ("volume", args.next().context(USAGE)?),
+        Some("logs") => ("logs", args.next().context(USAGE)?),
+        Some("orders") => ("orders", args.next().context(USAGE)?),
+        Some("alpine") => ("alpine", args.next().context(USAGE)?),
+        Some("debian") => ("debian", args.next().context(USAGE)?),
+        _ => ("demo", first),
+    };
+    let receipt = if matches!(action.to_str(), Some("once" | "status")) {
+        Some(
+            args.next()
+                .and_then(|arg| arg.into_string().ok())
+                .context(USAGE)?,
+        )
+    } else {
+        None
+    };
+    let mut oci_args = Vec::new();
+    let mut body = Vec::new();
     let directory = args
         .next()
         .map(PathBuf::from)
         .unwrap_or_else(|| "examples/.cellar/native-unkernel".into());
-    let adapter =
+    let compute =
         match action.to_str() {
-            Some("run") => {
+            Some("run" | "once") => {
                 let kernel = args
                     .next()
                     .map(PathBuf::from)
                     .unwrap_or_else(|| "tools/qualification/unkernel/unkernel.wasm".into());
-                ensure!(args.next().is_none(), USAGE);
+                let bundle = if name == "pdf" {
+                    Some(
+                        args.next()
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| ".cellar/images/pdf-worker".into()),
+                    )
+                } else {
+                    None
+                };
+                ensure!(name == "oci" || args.next().is_none(), USAGE);
+                if matches!(name, "logs" | "orders" | "pdf") {
+                    let max = limit(name);
+                    std::io::stdin()
+                        .lock()
+                        .take(max as u64 + 1)
+                        .read_to_end(&mut body)?;
+                    ensure!(body.len() <= max, "input exceeds {max} bytes");
+                    if name == "pdf" {
+                        ensure!(body.starts_with(b"%PDF-"), "expected a PDF on stdin");
+                    }
+                }
                 #[expect(
                     clippy::disallowed_methods,
                     reason = "The CLI loads the operator's kernel before the Cellar node starts"
@@ -127,12 +262,50 @@ fn main() -> Result<()> {
                         kernel.display()
                     )
                 })?;
-                let image = Arc::new(Image::compile(&bytes)?);
+                let mut image = load_image(&bytes)?;
+                if let Some(bundle) = bundle {
+                    let (root, digest) = cellar::native_deploy::read_unkernel_root(&bundle)?;
+                    image = image.with_rootfs(root, &digest)?;
+                }
+                if matches!(name, "alpine" | "debian") {
+                    let distro = if name == "alpine" {
+                        Distro::Alpine
+                    } else {
+                        Distro::Debian
+                    };
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "CLI loads the operator's distro before starting the node"
+                    )]
+                    let disk = std::fs::read(kernel.with_file_name(format!("{name}.erofs")))
+                        .context("run python3 tools/qualification/unkernel/fetch.py --distros")?;
+                    image = image.with_distro(distro, disk)?;
+                }
+                if name == "oci" {
+                    let root = args.next().context(USAGE)?;
+                    let digest = args
+                        .next()
+                        .and_then(|v| v.into_string().ok())
+                        .context(USAGE)?;
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "CLI reads the packaged root before starting the node"
+                    )]
+                    let disk = std::fs::read(root)?;
+                    image = image.with_rootfs(disk, &digest)?;
+                    for arg in args {
+                        oci_args.push(
+                            arg.into_string()
+                                .map_err(|_| anyhow::anyhow!("expected UTF-8 OCI arguments"))?,
+                        );
+                    }
+                }
+                let image = Arc::new(image);
                 let config = Config::wasmtime(CLASS, image, Ownership::LocalChecksAndExpiry)?
                     .limits(1, 96, Duration::from_secs(60))?;
-                Some(Adapter::new(Arc::new(Unkernel::new(config))))
+                Some(Unkernel::new(config))
             }
-            Some("history") if args.next().is_none() => None,
+            Some("history" | "status") if args.next().is_none() => None,
             _ => anyhow::bail!(USAGE),
         };
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -140,14 +313,16 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?;
     let records = runtime.block_on(async {
-        let method = if adapter.is_some() { "POST" } else { "GET" };
+        let method = if compute.is_some() { "POST" } else { "GET" };
         let host = Host::start(directory, 1, move || {
             Arc::new(JobLog {
-                adapter: adapter.clone(),
+                compute: compute.clone(),
+                receipt: receipt.clone(),
+                oci_args: oci_args.clone(),
             })
         })
         .await?;
-        let result = host.call("demo", method).await;
+        let result = host.call(name, method, body.into()).await;
         host.shutdown().await?;
         result
     })?;

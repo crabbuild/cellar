@@ -15,9 +15,11 @@ path = "lib.rs"
 
 [features]
 unkernel = ["tokio/process"]
-unkernel-wasmtime = ["dep:wasmtime", "dep:wasmparser", "dep:wasm-encoder"]
+unkernel-wasmtime = ["dep:aes-gcm", "dep:flate2", "dep:wasmtime", "wasmtime/cache", "dep:wasmparser", "dep:wasm-encoder"]
 
 [dependencies]
+aes-gcm = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
 wasmparser = { workspace = true, optional = true }
 wasm-encoder = { workspace = true, optional = true }
 wasmtime = { workspace = true, optional = true }

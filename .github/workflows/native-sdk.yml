@@ -75,6 +75,33 @@ jobs:
   checks:
     if: github.event_name == 'schedule' || inputs.mode == 'nightly' || inputs.mode == 'qualification'
     uses: ./.github/workflows/ci.yml
+  unkernel_images:
+    if: inputs.mode == 'qualification'
+    name: Native unkernel images and PDF extraction
+    # The sample Dockerfile installs ARM64 packages at build time.
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build the CLI and embedded Wasmtime example
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          cargo build --locked -p cellar-main -p cellar-container \
+            --features cellar-container/unkernel-wasmtime --bin cellar --example native-unkernel
+      - name: Prepare the pinned guest kernel and local builder
+        run: |
+          python3 tools/qualification/unkernel/fetch.py
+          docker pull debian:bookworm-slim
+      - name: Package a local image and run its launcher offline
+        run: |
+          python3 tools/qualification/unkernel/smoke_oci.py target/debug/examples/native-unkernel \
+            tools/qualification/unkernel/unkernel.wasm
+      - name: Build a Dockerfile, extract text and recover the durable receipt
+        run: python3 examples/native-unkernel/pdf/smoke.py
+      - name: Resume an authenticated Linux checkpoint in a fresh process
+        run: python3 examples/native-unkernel/checkpoint_smoke.py
   filesystem_release:
     if: inputs.mode == 'qualification'
     name: Filesystem release application (${{ matrix.target }})
@@ -404,7 +431,7 @@ jobs:
         run: cargo test --workspace --exclude cellar-javascript --exclude cellar-rpc-qualification --all-features --doc --locked
       - name: Embedded Rust disposable Linux guests
         run: |
-          python3 tools/qualification/unkernel/fetch.py
+          python3 tools/qualification/unkernel/fetch.py --distros
           cargo test --locked -p cellar-container --features unkernel-wasmtime \
             --test unkernel -- --include-ignored --test-threads=1
           cargo build --locked -p cellar-container --features unkernel-wasmtime --example native-unkernel

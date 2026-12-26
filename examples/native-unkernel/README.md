@@ -8,7 +8,7 @@ The example embeds Cellar in one Rust executable. It needs neither Node.js nor D
 ## Run it
 
 From the repository root, fetch the pinned image once and build with the checkout's
-Rust toolchain. Python is only needed for the download and the optional test.
+Rust toolchain. Python is used for downloads, image builds and smoke tests.
 
 ```sh
 python3 tools/qualification/unkernel/fetch.py
@@ -42,11 +42,153 @@ The default data directory is `examples/.cellar/native-unkernel`. To choose path
 use `run DATA_DIR KERNEL` and `history DATA_DIR`. Pass the same directory both times.
 The default kernel is `tools/qualification/unkernel/unkernel.wasm`.
 
+## Keep a file across fresh guests
+
+From a fresh data directory, these commands print line counts of 1, 1 and 2.
+The second call reads a receipt. The third boots a new guest and appends to
+the same cell's `/data/runs` on its [workspace volume](../../crates/cellar-container/unkernel.md#persistent-data-in-native-jobs).
+
+```sh
+job=./target/debug/examples/native-unkernel
+"$job" volume once seed
+"$job" volume once seed
+"$job" volume run
+```
+
+## Analyze logs and total orders
+
+Use the same binary to pass data to two independent cells. Each accepts up to
+4 KiB of UTF-8 text without NUL, with one record per line.
+
+```sh
+job=./target/debug/examples/native-unkernel
+printf 'INFO started\nWARN retry\nERROR timeout\nERROR rollback\n' | "$job" logs run
+printf '1299\n2500\n499\n' | "$job" orders run
+printf '1299\noops\n' | "$job" orders run
+"$job" logs history
+"$job" orders history
+```
+
+| Cell | Input | Saved result |
+| --- | --- | --- |
+| `JOBS/logs` | Lines starting with `WARN ` or `ERROR ` | `errors=2 warnings=1` |
+| `JOBS/orders` | Whole cents from 0 to 999999 without leading zeros | `orders=3 total_cents=4298` |
+| `JOBS/orders` | Invalid second amount | Exit 2 with `invalid cents on line 2` on stderr |
+
+The host can successfully record a failed command. Inspect the returned
+`exit_code` for the guest's status. Each history reads only its cell's rows.
+
+## Recover a result after restart
+
+Use `once` when repeated requests should return one result. The key belongs
+to the named cell. A new invocation can check it without opening the kernel.
+
+```sh
+job=./target/debug/examples/native-unkernel
+printf '10\n15\n' | "$job" orders once batch-42
+printf '10\n15\n' | "$job" orders once batch-42
+"$job" orders status batch-42
+```
+
+These commands use a separate receipt table. Changing the input while keeping
+the key fails. An unresolved result requires [reconciliation](../../crates/cellar-container/unkernel.md#durable-receipts).
+
+## Boot a distribution
+
+Fetch the optional root images beside the kernel and read their release names.
+
+```sh
+python3 tools/qualification/unkernel/fetch.py --distros
+./target/debug/examples/native-unkernel alpine run
+./target/debug/examples/native-unkernel debian run
+```
+
+## Extract text from a PDF
+
+Build the example and fetch the kernel as in [Run it](#run-it). Use Python
+3.10+ and Docker with Linux ARM64 build support. The [Dockerfile](pdf/Dockerfile)
+installs Poppler. Pull the builder for the host platform first.
+
+```sh
+cargo build --locked -p cellar-main --bin cellar
+docker pull debian:bookworm-slim
+cli=./target/debug/cellar
+job=./target/debug/examples/native-unkernel
+"$cli" image build examples/native-unkernel/pdf --name pdf-worker --size-mib 192
+"$cli" image inspect pdf-worker --json
+"$job" pdf once invoice-1042 < examples/native-unkernel/pdf/invoice.pdf
+"$job" pdf status invoice-1042
+```
+
+The cell stages the [invoice](pdf/invoice.pdf) at `/tmp/document.pdf`.
+The guest runs `pdftotext`. Expect `state` of `completed`, `exit_code` of 0 and
+`stdout` containing “Invoice 1042” and “USD 44.00”. The result stays in
+cell SQLite. `status` reads it without loading the kernel or image.
+
+Use a new key for each different PDF or rebuilt disk. Use `pdf run` and
+`pdf history` for unkeyed runs. Supply trusted, text-based PDFs up to 1 MiB.
+Combined stdout and stderr are capped at 1 MiB. Scans need separate OCR.
+
+Build creates a new directory with `image.json` and `root.ext4`. To change
+locations, use `--output ./my-image`, inspect with `image inspect ./my-image`,
+then run `"$job" pdf once KEY DATA_DIR KERNEL ./my-image < input.pdf`.
+Only use trusted manifests. Pin the digest separately for deployments.
+
+The [end-to-end check](pdf/smoke.py) builds in a temporary directory, checks
+corruption detection and retries the job with an empty host `PATH`.
+Run `python3 examples/native-unkernel/pdf/smoke.py` after building both binaries.
+
+## Run a packaged OCI image
+
+Use `cellar image build --from LOCAL_IMAGE --name NAME` with a trusted local
+Linux ARM64 image. Packaging uses Docker to flatten the target without
+starting it. A separate local builder with `mke2fs` creates the read-only
+ext4 root. The default builder is `debian:bookworm-slim`. On x86 hosts use
+`--builder` to select a separate native builder tag.
+
+```sh
+tools=tools/qualification/unkernel
+job=./target/debug/examples/native-unkernel
+work=$(mktemp -d)
+./target/debug/cellar image build --from debian:bookworm-slim --name debian --output "$work/debian"
+digest=$(./target/debug/cellar image inspect "$work/debian" --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["sha256"])')
+"$job" oci run "$work/data" "$tools/unkernel.wasm" "$work/debian/root.ext4" "$digest" \
+  /bin/sh -ec 'cat /etc/os-release; uname -m'
+```
+
+Pin the resulting SHA-256 with your deployment. The Rust host verifies it with
+`Image::with_rootfs`. The [launcher](../../crates/cellar/cli/native_deploy/pack_oci.py)
+uses the image's working directory, environment and entrypoint. Extra arguments
+replace its default command. Treat the disk as sensitive if the image contains
+private configuration.
+
+### Choose the command user
+
+The image needs `/bin/sh` and standard Linux tools. For a non-root `USER`,
+include `/usr/bin/setpriv`, `id` and `chown`. The [PDF worker](pdf/Dockerfile)
+uses `USER nobody:nogroup`. Numeric IDs such as `12345:23456` also work.
+If the group is omitted, the launcher uses the primary group or the numeric
+UID for an unknown numeric user.
+
+The launcher clears supplementary groups and sets no-new-privileges for
+non-root commands. Use accessible working and input directories. Bootstrap
+runs as guest root. Use trusted images. Docker ports, mounts, resource limits
+and health checks do not transfer. Docker and Python are only needed when
+packaging or testing.
+
+The [SDK qualification](../../.github/workflows/native-sdk.yml) runs both image
+checks on ARM64 Linux. To check the local Debian image, build the CLI and
+example as above, then run
+`python3 "$tools/smoke_oci.py" "$job" "$tools/unkernel.wasm"` in the same shell.
+Inspection and execution use an empty host `PATH`.
+
 ## How it works
 
-[The embedded host](host.rs) sends one in-process request to the named cell
-`JOBS/demo`. [The cell](main.rs) creates a guest, runs a fixed shell script with
-`uname` and `wc`, adds three scores from a temporary file, then destroys the guest.
+[The embedded host](host.rs) sends one in-process request to a named cell.
+[The cell](main.rs) selects a fixed script. The default `JOBS/demo` script runs
+`uname` and `wc` and adds three scores. The logs and orders scripts read request data
+from `/tmp/input`. [Unkernel::run](../../crates/cellar-container/unkernel/job.rs)
+boots a fresh guest, stages the files, executes the command and retires the guest.
 
 The cell decodes the output as UTF-8 and inserts stdout, stderr and the exit
 code with a parameterized SQL statement. A nonzero command exit is also a result.
@@ -57,13 +199,34 @@ See the [provider limits](../../crates/cellar-container/unkernel.md#lifetime-and
 
 ## Check persistence
 
-The [smoke test](smoke.py) runs two jobs in a temporary directory and checks the
+The [smoke test](smoke.py) runs disposable and keyed jobs in a temporary directory and checks the
 exact records after each restart with no host executables on the child's `PATH`.
 
 ```sh
 python3 examples/native-unkernel/smoke.py target/debug/examples/native-unkernel \
   tools/qualification/unkernel/unkernel.wasm
 ```
+
+## Resume a Linux process
+
+The [checkpoint example](checkpoint.rs) saves a running Linux process and
+its PID file. A second invocation verifies both in the restored guest.
+Keep the raw key private. Move the authoritative cell storage together with
+the encrypted artifact after the first host shuts down.
+
+```sh
+job=./target/debug/examples/native-unkernel
+work=$(mktemp -d)
+python3 -c 'import os,sys; open(sys.argv[1], "xb").write(os.urandom(32))' "$work/key"
+"$job" checkpoint save "$work/cell" "$work/state" "$work/key"
+mv "$work/cell" "$work/moved"
+"$job" checkpoint resume "$work/moved" "$work/state" "$work/key"
+```
+
+Each artifact is single-use. The [restart check](checkpoint_smoke.py)
+also exercises corruption, a wrong key, missing storage and replay.
+Read the [checkpoint limits](../../crates/cellar-container/unkernel.md#live-vm-checkpoints)
+before moving state.
 
 ## Benchmark Linux startup
 
@@ -73,6 +236,8 @@ the kernel path. Run each cell count in a separate process.
 
 ```sh
 cargo build --locked --profile lab -p cellar-container --features unkernel-wasmtime --example unkernel-bench
+# Optional private directory for compiled Wasmtime code across processes
+export CELLAR_UNKERNEL_CACHE="$(mktemp -d)"
 for cells in 1 2 4 8; do
   ./target/lab/examples/unkernel-bench "$cells" 20 10
 done
@@ -85,7 +250,8 @@ The probe omits the example's SQL insert.
 
 | JSON field | What it measures |
 | --- | --- |
-| `compile_us` | One-time image validation and Wasmtime compilation |
+| `cache_hit` | Whether Wasmtime reused compiled code from the private cache |
+| `compile_us` | Image validation and Wasmtime compilation or cache load |
 | `first_batch_from_main_us` | From Rust main through loading, compilation, host startup and the first batch of verified results |
 | `boot_us` | Provider start through guest entrypoint launch with an already compiled image |
 | `cold.request_us` | A fresh boot and first command including Cellar dispatch |

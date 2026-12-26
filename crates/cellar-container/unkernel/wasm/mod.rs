@@ -1,5 +1,9 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
+mod block;
+mod disk;
+pub(super) use disk::{Disk, MAX_IMAGE};
+mod egress;
 mod files;
 mod host;
 mod kernel;
@@ -11,8 +15,10 @@ use super::Config;
 use crate::{values::field, Operation, Validation};
 use anyhow::{Context as _, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+pub use block::Distro;
 use cellar::asyncrt;
 pub use kernel::Image;
+pub(super) use kernel::HASH as KERNEL_HASH;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -21,6 +27,20 @@ use std::{
 use tokio::sync::{oneshot, watch, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tty::{Env, Process};
+
+#[derive(Clone, Default)]
+pub(super) struct Boot {
+    pub disk: Option<Disk>,
+    pub network: Option<super::Network>,
+    pub restore: Option<Arc<Checkpoint>>,
+}
+
+pub(super) struct Checkpoint {
+    pub(super) memory: Vec<u8>,
+    pub(super) monotonic: u64,
+    pub(super) cid: u32,
+    pub(super) max: usize,
+}
 
 struct Interrupt {
     image: Arc<Image>,
@@ -49,6 +69,7 @@ impl Drop for Handle {
 
 pub(super) struct Guest {
     client: vsock::Client,
+    verify_root: bool,
     env: OnceLock<Env>,
     main: OnceLock<Arc<Process>>,
     started: Mutex<Option<oneshot::Sender<Arc<Process>>>>,
@@ -61,6 +82,7 @@ impl Guest {
     pub fn boot(
         config: &Config,
         image: Arc<Image>,
+        boot: Boot,
         stop: CancellationToken,
         exit: watch::Sender<Option<i64>>,
     ) -> Result<Self> {
@@ -74,8 +96,9 @@ impl Guest {
             image: image.clone(),
             stop: stop.clone(),
         };
+        let verify_root = image.root_id() != "base";
         let token = stop.clone();
-        let mut worker = asyncrt::try_blocking(move || image.boot(mib, token, bus))?;
+        let mut worker = asyncrt::try_blocking(move || image.boot(mib, token, bus, boot))?;
         asyncrt::try_spawn(async move {
             let wait = async { main.await?.wait().await };
             let code = asyncrt::select_biased! {
@@ -98,6 +121,7 @@ impl Guest {
         .detach();
         Ok(Self {
             client,
+            verify_root,
             env: OnceLock::new(),
             main: OnceLock::new(),
             started: Mutex::new(Some(started)),
@@ -105,6 +129,10 @@ impl Guest {
             capacity: Arc::new(Semaphore::new(32)),
             pending: Semaphore::new(64),
         })
+    }
+
+    pub(super) async fn checkpoint(&self) -> Result<Checkpoint> {
+        self.client.checkpoint().await
     }
 
     pub fn retire(&self, session: u64) {
@@ -127,6 +155,15 @@ impl Guest {
         let opts = &input["options"];
         let number = |key: &str| input[key].as_u64().context("missing integer");
         if op == Start {
+            if self.verify_root {
+                // The initramfs otherwise falls back to a base shell if the
+                // supplied image cannot be mounted or has no working init.
+                let check = "test ! -L /run/kw-lower && /run/kw-lower/bin/busybox grep -q '^dev=/dev/wda$' /run/kw-base";
+                let opts = json!({"cmd":["/run/kw-lower/bin/busybox","sh","-ec",check]});
+                let (_, _, status) =
+                    tty::output(&self.client, &Env::new(), &opts, &[], 4096).await?;
+                anyhow::ensure!(status == 0, "configured root failed to boot");
+            }
             let args = opts["entrypoint"]
                 .as_array()
                 .cloned()
