@@ -46,6 +46,7 @@ pub(super) struct Checkpoint {
 }
 
 struct Interrupt {
+    client: vsock::Client,
     image: Arc<Image>,
     stop: CancellationToken,
 }
@@ -53,6 +54,8 @@ struct Interrupt {
 impl Drop for Interrupt {
     fn drop(&mut self) {
         self.stop.cancel();
+        // Epoch interruption only reaches executing Wasm. Wake host I/O too.
+        self.client.stop();
         self.image.interrupt();
     }
 }
@@ -97,6 +100,7 @@ impl Guest {
         // Own the interrupt before scheduling either task. Dropping an unpolled
         // supervisor during domain shutdown must also stop a busy kernel.
         let interrupt = Interrupt {
+            client: client.clone(),
             image: image.clone(),
             stop: stop.clone(),
         };
@@ -149,7 +153,7 @@ impl Guest {
         };
         // Mix independent host randomness before staging job data. Keep the
         // seed off the process command line. This cannot reset user-space PRNGs.
-        let script = r#""$0" cat > /dev/urandom; "$0" hostname "$1""#;
+        let script = r#"echo "$1" > /proc/sys/kernel/hostname; exec "$0" cat > /dev/urandom"#;
         let opts = json!({"cmd":[shell,"sh","-ec",script,shell,name]});
         let (_, _, status) =
             tty::output(&self.client, &Env::new(), &opts, &random[16..], 4096).await?;
@@ -191,7 +195,15 @@ impl Guest {
                 anyhow::ensure!(status == 0, "configured root failed to boot");
             }
             if self.prepared {
+                // Only run_prepared uses this private one-command guest. Its
+                // lifetime is bounded by the job, shutdown and the hard expiry.
+                // Keep the supervisor's entrypoint channel pending instead of
+                // launching another sleep process in the restored Linux VM.
                 self.initialize_clone().await?;
+                self.env
+                    .set(tty::env(opts)?)
+                    .map_err(|_| anyhow::anyhow!("already started"))?;
+                return Ok(Value::Null);
             }
             let args = opts["entrypoint"]
                 .as_array()
