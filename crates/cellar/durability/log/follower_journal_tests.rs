@@ -230,7 +230,8 @@ async fn interrupted_refill_recovers_from_the_inactive_checkpoint() -> anyhow::R
             }
             let dir = store.dir(LEADER);
             let cursor = store.journals.lock().unwrap()[LEADER];
-            assert_eq!(store.checkpoint_active(LEADER, cursor)?, state(3));
+            let saved = store.checkpoint_active(LEADER, cursor)?;
+            assert!(saved == state(3));
             assert!(!store.journals.lock().unwrap().contains_key(LEADER));
             drop(store);
             let [mut a, mut b] = open_pair(&DirectFileSystem, &dir)?;
