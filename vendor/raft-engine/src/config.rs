@@ -121,6 +121,17 @@ pub struct Config {
     ///
     /// Default: None
     pub prefill_limit: Option<ReadableSize>,
+
+    /// Length of the zero-filled files the file system makes new log files
+    /// from (Cellar patch).
+    ///
+    /// The newest file of a queue may then still hold zeros that were never
+    /// written. When it has exactly this length and every byte after its last
+    /// record is zero, recovery ends it at that record. Every other broken tail
+    /// follows `recovery_mode`.
+    ///
+    /// Default: None
+    pub preallocated_file_size: Option<ReadableSize>,
 }
 
 impl Default for Config {
@@ -144,6 +155,7 @@ impl Default for Config {
             enable_log_recycle: true,
             prefill_for_recycle: false,
             prefill_limit: None,
+            preallocated_file_size: None,
         };
         // Test-specific configurations.
         #[cfg(test)]

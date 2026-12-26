@@ -17,14 +17,14 @@ use crate::env::{DirectoryLock, FileSystem, Handle, Permission};
 use crate::errors::is_no_space_err;
 use crate::event_listener::EventListener;
 use crate::log_batch::{LogItemBatch, LOG_BATCH_HEADER_LEN};
-use crate::pipe_log::{FileId, FileSeq, LogQueue};
+use crate::pipe_log::{FileId, FileSeq, LogQueue, Version};
 use crate::util::{Factory, ReadableSize};
 use crate::{Error, Result};
 
 use super::format::{
     build_reserved_file_name, parse_reserved_file_name, FileNameExt, LogFileFormat,
 };
-use super::log_file::build_file_reader;
+use super::log_file::{build_file_reader, build_file_writer};
 use super::pipe::{
     find_available_dir, DualPipes, File, PathId, Paths, SinglePipe, DEFAULT_FIRST_FILE_SEQ,
 };
@@ -68,6 +68,10 @@ pub struct RecoveryConfig {
     pub mode: RecoveryMode,
     pub concurrency: usize,
     pub read_block_size: u64,
+    /// See [`Config::preallocated_file_size`].
+    pub preallocated_file_size: Option<u64>,
+    /// Format given to a preallocated file that was never written.
+    pub format_version: Version,
 }
 
 /// [`DualPipes`] factory that can also recover other customized memory states.
@@ -336,6 +340,8 @@ impl<F: FileSystem> DualPipesBuilder<F> {
             mode: self.cfg.recovery_mode,
             concurrency: append_concurrency,
             read_block_size: self.cfg.recovery_read_block_size.0,
+            preallocated_file_size: self.cfg.preallocated_file_size.map(|size| size.0),
+            format_version: self.cfg.format_version,
         };
         let rewrite_recovery_cfg = RecoveryConfig {
             queue: LogQueue::Rewrite,
@@ -388,6 +394,8 @@ impl<F: FileSystem> DualPipesBuilder<F> {
         let concurrency = recovery_cfg.concurrency;
         let recovery_mode = recovery_cfg.mode;
         let recovery_read_block_size = recovery_cfg.read_block_size as usize;
+        let preallocated_file_size = recovery_cfg.preallocated_file_size;
+        let format_version = recovery_cfg.format_version;
 
         let max_chunk_size = std::cmp::max((files.len() + concurrency - 1) / concurrency, 1);
         let chunks = files.par_chunks_mut(max_chunk_size);
@@ -402,9 +410,32 @@ impl<F: FileSystem> DualPipesBuilder<F> {
                 let file_count = chunk.len();
                 for (i, f) in chunk.iter_mut().enumerate() {
                     let is_last_file = index == chunk_count - 1 && i == file_count - 1;
+                    // Cellar patch: only the newest file can still hold
+                    // preallocated zeros; older files were truncated to their
+                    // records before the next one was created.
+                    let preallocated = is_last_file
+                        && preallocated_file_size == Some(f.handle.file_size()? as u64);
                     let file_reader = build_file_reader(file_system.as_ref(), f.handle.clone())?;
                     match reader.open(FileId { queue, seq: f.seq }, file_reader) {
                         Err(e) if matches!(e, Error::Io(_)) => return Err(e),
+                        Err(_)
+                            if preallocated
+                                && is_zero_from(file_system.as_ref(), &f.handle, 0)? =>
+                        {
+                            // Cellar patch: created from zeros and never
+                            // written. Start it again, durably, before any
+                            // later open can find it half written.
+                            f.format = LogFileFormat::new(format_version, 0);
+                            f.handle.truncate(0)?;
+                            build_file_writer(
+                                file_system.as_ref(),
+                                f.handle.clone(),
+                                f.format,
+                                true, /* force_reset */
+                            )?
+                            .sync()?;
+                            continue;
+                        }
                         Err(e) => {
                             // TODO: More reliable tail detection.
                             if recovery_mode == RecoveryMode::TolerateAnyCorruption
@@ -467,6 +498,21 @@ impl<F: FileSystem> DualPipesBuilder<F> {
                                 machine.replay(item_batch, FileId { queue, seq: f.seq })?;
                             }
                             Ok(None) => break,
+                            Err(e)
+                                if preallocated
+                                    && !matches!(e, Error::Io(_))
+                                    && is_zero_from(
+                                        file_system.as_ref(),
+                                        &f.handle,
+                                        reader.valid_offset(),
+                                    )? =>
+                            {
+                                // Cellar patch: the rest of the preallocated
+                                // file was never written.
+                                f.handle.truncate(reader.valid_offset())?;
+                                f.handle.sync()?;
+                                break;
+                            }
                             Err(e)
                                 if recovery_mode == RecoveryMode::TolerateTailCorruption
                                     && is_last_file || recovery_mode == RecoveryMode::TolerateAnyCorruption =>
@@ -611,6 +657,28 @@ impl<F: FileSystem> DualPipesBuilder<F> {
             Vec::new(),
         )?;
         DualPipes::open(self.dir_locks, appender, rewriter)
+    }
+}
+
+/// Whether every byte of the file from `offset` to its end is zero (Cellar
+/// patch).
+fn is_zero_from<F: FileSystem>(
+    system: &F,
+    handle: &Arc<F::Handle>,
+    offset: usize,
+) -> Result<bool> {
+    let mut reader = build_file_reader(system, handle.clone())?;
+    let mut block = vec![0; 64 * 1024];
+    let mut offset = offset as u64;
+    loop {
+        let read = reader.read_to(offset, &mut block)?;
+        if block[..read].iter().any(|&byte| byte != 0) {
+            return Ok(false);
+        }
+        if read < block.len() {
+            return Ok(true);
+        }
+        offset += read as u64;
     }
 }
 
