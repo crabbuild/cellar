@@ -1,0 +1,93 @@
+// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+use super::*;
+
+#[test]
+fn transport_pins_are_exact_and_stable_in_receipts() -> Result<()> {
+    let target = "192.0.2.5:443".parse()?;
+    let udp = "192.0.2.6:443".parse()?;
+    let policy = Gateway::default()
+        .allow_tcp("EXAMPLE.test.", target)?
+        .allow_udp("example.test", udp)?;
+    let reordered = Gateway::default()
+        .allow_udp("example.test", udp)?
+        .allow_tcp("example.test", target)?;
+    assert_eq!(policy.fingerprint()?, reordered.fingerprint()?);
+    assert_ne!(
+        policy.fingerprint()?,
+        reordered.limits(2, 1024, 1024)?.fingerprint()?
+    );
+    let ip = policy.resolve("example.test").unwrap();
+    let remote = SocketAddrV4::new(ip, 443);
+    assert_eq!(policy.target(Protocol::Tcp, remote), Some(target));
+    assert_eq!(policy.target(Protocol::Udp, remote), Some(udp));
+    assert_eq!(policy.target(Protocol::Tcp, target), None);
+    assert_eq!(
+        policy.target(Protocol::Tcp, SocketAddrV4::new(ip, 444)),
+        None
+    );
+    assert_eq!(policy.resolve("other.example.test"), None);
+    assert!(policy.allow_tcp("example.test", udp).is_err());
+    for host in ["", "*.test", "127.0.0.1", "one..two", "a/b"] {
+        assert!(Gateway::default().allow_tcp(host, target).is_err());
+    }
+    for bad in [
+        "127.0.0.1:0",
+        "255.255.255.255:80",
+        "0.0.0.0:80",
+        "224.0.0.1:80",
+    ] {
+        assert!(Gateway::default()
+            .allow_udp("app.test", bad.parse()?)
+            .is_err());
+    }
+    assert!(Gateway::default().limits(0, 1, 1).is_err());
+    assert!(Gateway::default().limits(65, 1, 1).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn job_and_cell_limits_charge_actual_io_and_release_slots() -> Result<()> {
+    let domain = asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let result = domain
+        .run(async {
+            let grant = Grant {
+                policy: Gateway::default().limits(1, 4, 6)?,
+                meter: Mutex::default(),
+            };
+            let slot = grant.slot().unwrap();
+            assert!(grant.slot().is_none());
+            drop(slot);
+            assert!(grant.slot().is_some());
+            let mut first = Budget::new(&grant);
+            let mut second = Budget::new(&grant);
+            first.transfer(Payload::TcpWrite, 9, |n| {
+                assert_eq!(n, 4);
+                Ok(3)
+            })??;
+            assert!(first
+                .transfer(Payload::UdpWrite, 2, |_| panic!(
+                    "oversized datagram was sent"
+                ))
+                .is_err());
+            first.transfer(Payload::TcpRead, 16, Ok)??;
+            first.transfer(Payload::TcpRead, 16, |_| Ok(0))??;
+            assert!(first.transfer(Payload::TcpRead, 16, Ok).is_err());
+            second.transfer(Payload::UdpRead, 2, Ok)??;
+            assert!(second.transfer(Payload::TcpWrite, 1, Ok).is_err());
+            let stats = grant.meter.lock().unwrap().stats;
+            assert_eq!(
+                (
+                    stats.bytes_sent,
+                    stats.bytes_received,
+                    stats.limited,
+                    stats.active_flows
+                ),
+                (3, 3, 4, 0)
+            );
+            Ok::<_, anyhow::Error>(())
+        })
+        .await;
+    domain.shutdown().await;
+    result?
+}
