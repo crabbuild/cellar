@@ -162,14 +162,16 @@ impl Job {
             .is_some_and(|cmd| cmd == "/usr/local/sbin/cellar-oci")
         {
             let mut input = input;
+            // These names are private to the guest launcher. It clears them
+            // before invoking the image command.
             let mut env: Vec<_> = self
                 .files
                 .iter()
                 .enumerate()
-                .map(|(index, (path, _))| json!([format!("CELLAR_INPUT_{index}"), path]))
+                .map(|(index, (path, _))| json!([format!("UNKERNEL_OCI_INPUT_{index}"), path]))
                 .collect();
             if !self.grants.is_empty() {
-                env.push(json!(["CELLAR_ROUTES", "1"]));
+                env.push(json!(["UNKERNEL_OCI_ROUTES", "1"]));
             }
             if !env.is_empty() {
                 input["options"]["env"] = Value::Array(env);

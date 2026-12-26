@@ -95,12 +95,12 @@ def launcher(config):
         lines.append(f"gid=$(id -g {user})")
     # The host supplies only the paths it staged for this job. Never parse a
     # file list from image environment variables or shell source.
-    paths = " ".join(f'"${{CELLAR_INPUT_{n}:-}}"' for n in range(32))
+    paths = " ".join(f'"${{UNKERNEL_OCI_INPUT_{n}:-}}"' for n in range(32))
     lines.extend([
         f"for file in {paths}; do",
         '  if [ -n "$file" ]; then test -f "$file"; test ! -L "$file"; chown "$uid" "$file"; fi',
         "done",
-        'if [ "${CELLAR_ROUTES:-}" = 1 ]; then',
+        'if [ "${UNKERNEL_OCI_ROUTES:-}" = 1 ]; then',
         '  chown "$uid" /tmp/.cellar-http /tmp/.cellar-http/*',
         'fi',
         'exec /usr/bin/setpriv --reuid="$uid" --regid="$gid" --clear-groups '
