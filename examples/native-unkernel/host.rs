@@ -14,7 +14,7 @@ use rand::RngCore;
 use serde_json::Value;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
-const NAME: &str = "native-unkernel";
+pub(super) const NAME: &str = "native-unkernel";
 pub const CLASS: &str = "JobLog";
 
 pub struct Host {

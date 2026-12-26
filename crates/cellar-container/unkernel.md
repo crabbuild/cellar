@@ -279,9 +279,60 @@ to 64 ports and queues 128 frames per port, up to 2,048 bytes each. Excess
 traffic drops. The [integration test](tests/unkernel.rs) exchanges TCP data
 between two guests.
 
-There is no built-in gateway, DHCP, DNS or internet route. A host application
-can use `Network::attach` to connect a gateway through `EthernetPort`. Enforce
-egress policy there. Ethernet traffic does not go through the egress helpers.
+Private segments have no default internet route. A host attaching a custom
+`EthernetPort` must enforce its own policy.
+
+## Policy-controlled internet gateway
+
+Use a [Gateway](unkernel/gateway/mod.rs) to give one named cell access to
+specific services. Configure the provider with the canonical scope returned
+by `namespace.id_from_name("worker").scope()`. The host selects the IPs.
+The job opts in without supplying a destination policy.
+
+```rust,no_run
+use cellar::sdk::Context;
+use cellar_container::unkernel::{Config, Gateway, Job, Unkernel};
+use std::net::{Ipv4Addr, SocketAddrV4};
+
+fn configure(config: Config, scope: &str, server: Ipv4Addr) -> anyhow::Result<Config> {
+    let policy = Gateway::default()
+        .allow_tcp("reports.example", SocketAddrV4::new(server, 443))?
+        .allow_udp("metrics.example", SocketAddrV4::new(server, 8125))?
+        .limits(8, 4 * 1024 * 1024, 1024 * 1024)?;
+    config.allow_gateway(scope, policy)
+}
+
+async fn fetch(compute: &Unkernel, context: &Context) -> anyhow::Result<Vec<u8>> {
+    let job = Job::new(["wget", "-qO-", "https://reports.example/today"]).gateway();
+    let output = compute.run(context, job).await?;
+    anyhow::ensure!(output.exit_code == 0);
+    let usage = compute.network_stats(context)?;
+    anyhow::ensure!(usage.bytes_received > 0);
+    Ok(output.stdout)
+}
+```
+
+Every job gets a private IPv4 link. DHCP sets the address, router and DNS.
+The local DNS server answers approved names with synthetic IPv4 addresses.
+It never forwards queries. Each connection must match a name's synthetic
+address, transport and port.
+
+Any protocol can use an approved socket. Choose
+trusted services, avoid open proxies and use a guest TLS client that verifies
+certificates. The gateway does not inspect URLs or terminate TLS.
+
+| Limit | Default |
+| --- | --- |
+| Concurrent TCP and UDP flows per cell | 16 |
+| Combined payload per job | 16 MiB |
+| Combined payload per cell per one-second window | 4 MiB |
+| UDP payload | 1,472 bytes, no IP fragmentation |
+
+Excess flows are refused. Exceeding a payload budget fails the job. Counters
+are cumulative per cell in one provider process and exclude local DNS, DHCP
+and protocol headers. Cancellation closes sockets. A remote write can survive
+failure. Durable receipts include the configured pins and limits. Shared
+Ethernet, helper grants and checkpoints cannot be combined with this gateway.
 
 ## Lifetime and limits
 
