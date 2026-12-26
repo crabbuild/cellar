@@ -58,7 +58,24 @@ impl Unkernel {
         template: &Template,
         job: Job,
     ) -> Result<ExecOutput> {
+        Ok(self.run_prepared_timed(context, template, job).await?.0)
+    }
+
+    /// Run a prepared job and report the time spent in the provider's start
+    /// operation. This includes admission, restore, root checks and fresh guest
+    /// identity. It excludes staging files, the user command and retirement.
+    /// As with `run_prepared`, the result is returned only after retirement.
+    pub async fn run_prepared_timed(
+        &self,
+        context: &Context,
+        template: &Template,
+        job: Job,
+    ) -> Result<(ExecOutput, std::time::Duration)> {
         let mode = Mode::Prepared(template.acquire()?);
-        Ok(Box::pin(self.execute_job(context, job, mode)).await?.output)
+        let completed = Box::pin(self.execute_job(context, job, mode)).await?;
+        let startup = completed
+            .startup
+            .context("missing prepared guest startup time")?;
+        Ok((completed.output, startup))
     }
 }

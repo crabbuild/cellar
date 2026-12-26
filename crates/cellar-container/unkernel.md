@@ -170,6 +170,10 @@ async fn run_batch(compute: &Unkernel, context: &Context) -> anyhow::Result<()> 
 }
 ```
 
+Use `run_prepared_timed` for the same result plus the duration of guest
+startup. Timing stops after identity initialization, before input files or
+the application command. The call still waits for teardown.
+
 Keep templates within one provider, execution domain, cell and ownership epoch.
 Setup must exit zero. Each job takes a guest slot until teardown. Saved RAM
 is separate from that limit. Budget it with `Template::retained_bytes`.
@@ -198,7 +202,7 @@ async fn resume_work(compute: &Unkernel, context: &Context) -> anyhow::Result<Ex
 }
 ```
 
-Cellar restores only live pages into private RAM. Resume consumes the
+Cellar omits free and all-zero pages from saved RAM and restores into private memory. Resume consumes the
 snapshot and requires the same provider, execution domain, cell and ownership
 epoch. Both checkpoint modes disallow writable volumes, Ethernet and egress
 grants. Host connections and terminal handles do not survive.
