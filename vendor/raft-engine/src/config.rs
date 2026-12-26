@@ -122,13 +122,14 @@ pub struct Config {
     /// Default: None
     pub prefill_limit: Option<ReadableSize>,
 
-    /// Length of the zero-filled files the file system makes new log files
-    /// from (Cellar patch).
+    /// Length of the zero-filled files that existing log files may have been
+    /// made from (Cellar patch).
     ///
     /// The newest file of a queue may then still hold zeros that were never
     /// written. When it has exactly this length and every byte after its last
     /// record is zero, recovery ends it at that record. Every other broken tail
-    /// follows `recovery_mode`.
+    /// follows `recovery_mode`. Only recovery reads this, so it is the length
+    /// the files were made with, whatever length new ones get.
     ///
     /// Default: None
     pub preallocated_file_size: Option<ReadableSize>,

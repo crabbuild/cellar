@@ -5,9 +5,15 @@
 //! Appending into one changes no file length, so flushing the log needs no
 //! filesystem metadata commit. A spare is written and synced off the storage
 //! worker, and renamed into the log when the engine rotates.
+//!
+//! The node directory records the length of the spares, because recovery needs
+//! the length a log file was made with and the configured one can change.
 
+use super::records;
+use super::storage::LogError;
 use crate::asyncrt::DomainToken;
 use cellar_ltx::FileSystem;
+use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -16,6 +22,60 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 const CHUNK_BYTES: u64 = 1024 * 1024;
 /// Bounds the files removed at open; a process leaves at most one behind.
 const MAX_LEFTOVERS: usize = 64;
+const LENGTH_RECORD: &str = "log-spare-length";
+const MAX_LENGTH_RECORD_BYTES: u64 = 4096;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LengthRecord {
+    format: u32,
+    bytes: u64,
+}
+
+/// The length of the spares that log files may have been made from, or `None`
+/// if this node never made one. A newest log file that still ends in unwritten
+/// zeros has this length.
+pub(super) fn recorded_length(
+    filesystem: &dyn FileSystem,
+    node: &Path,
+) -> Result<Option<u64>, LogError> {
+    let mut file = match filesystem.open(&node.join(LENGTH_RECORD)) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let length = file.file_len()?;
+    if length > MAX_LENGTH_RECORD_BYTES {
+        return Err(LogError::Corrupt("oversized log spare record".into()));
+    }
+    let record: LengthRecord = records::decode(&file.read_exact_at(0, length as usize)?)?;
+    if record.format != 1 {
+        return Err(LogError::Corrupt("unsupported log spare record".into()));
+    }
+    Ok(Some(record.bytes))
+}
+
+/// Durably record the length of the spares made from now on. Call after
+/// recovery, which trims unwritten zeros from the newest log file, and before
+/// the log takes a spare.
+pub(super) fn record_length(
+    filesystem: &dyn FileSystem,
+    node: &Path,
+    bytes: u64,
+) -> Result<(), LogError> {
+    let staged = node.join("log-spare-length.new");
+    match filesystem.remove_file(&staged) {
+        Ok(()) => (),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error.into()),
+    }
+    let mut file = filesystem.create_new(&staged)?;
+    file.write_all(&records::encode(&LengthRecord { format: 1, bytes })?)?;
+    file.sync_all()?;
+    filesystem.rename(&staged, &node.join(LENGTH_RECORD))?;
+    filesystem.sync_all(node)?;
+    Ok(())
+}
 
 pub(super) struct SpareFiles {
     shared: Arc<Shared>,

@@ -18,7 +18,7 @@ use super::performance::{
 use super::records::{
     self, GroupRecord, MappingRecord, NodeRecord, RootRecord, GROUP_KEY, ROOT_KEY,
 };
-use super::spare_files::SpareFiles;
+use super::spare_files::{self, SpareFiles};
 use ::raft::prelude::{ConfState, Entry};
 use cellar_logic::cell_group::{GroupHistory, GroupRoute};
 use cellar_logic::consensus::{
@@ -1312,6 +1312,9 @@ impl Worker {
                 found
             }
         };
+        // The configured file length can differ from the one the log's files
+        // were made with.
+        let spare_length = spare_files::recorded_length(fs.as_ref(), &options.directory)?;
         // A sibling of the log: the inventory there names every file.
         let spares = SpareFiles::open(
             fs.clone(),
@@ -1332,13 +1335,17 @@ impl Worker {
             purge_threshold: ReadableSize(options.purge_threshold_bytes),
             enable_log_recycle: false,
             prefill_for_recycle: false,
-            preallocated_file_size: Some(ReadableSize(options.target_file_bytes)),
+            preallocated_file_size: spare_length.map(ReadableSize),
             ..Default::default()
         };
         let engine_files =
             EngineFileSystem::new(fs.clone(), performance.clone()).with_spares(spares);
         let engine =
             Engine::open_with_file_system(config, Arc::new(engine_files)).map_err(engine_error)?;
+        // Recovery left no unwritten zeros behind, and no spare is taken yet.
+        if spare_length != Some(options.target_file_bytes) {
+            spare_files::record_length(fs.as_ref(), &options.directory, options.target_file_bytes)?;
+        }
         let root = match options.mode {
             LogOpenMode::Create => {
                 let root = RootRecord {

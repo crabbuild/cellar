@@ -1142,10 +1142,21 @@ fn newest_log(path: &Path) -> Result<(PathBuf, u64)> {
 
 /// Append until the newest file came from a spare, so unwritten zeros end it.
 async fn append_into_spare(log: &ReplicaLog, group: &GroupLog, path: &Path) -> Result<u64> {
-    for index in 2..500 {
+    append_until_spare(log, group, path, 2, SPARE_FILE_BYTES).await
+}
+
+/// Append from `first` until the newest file came from a spare of `length`.
+async fn append_until_spare(
+    log: &ReplicaLog,
+    group: &GroupLog,
+    path: &Path,
+    first: u64,
+    length: u64,
+) -> Result<u64> {
+    for index in first..first + 500 {
         append_block(log, group, index).await?;
         let (file, bytes) = newest_log(path)?;
-        if bytes == SPARE_FILE_BYTES && std::fs::read(file)?.ends_with(&[0; 64]) {
+        if bytes == length && std::fs::read(file)?.ends_with(&[0; 64]) {
             return Ok(index);
         }
         tokio::time::sleep(Duration::from_millis(2)).await;
@@ -1228,6 +1239,46 @@ async fn crash_image_of_a_spare_backed_log_recovers_and_keeps_appending() -> Res
     // The new write followed the last record; after the zeros it would be refused.
     let log = spare_node(&domain, &image, LogOpenMode::Resume, 3).await?;
     check_blocks(&log, last + 1)?;
+    log.close().await?;
+    domain.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn crash_image_recovers_after_the_log_file_length_changes() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("node");
+    let image = directory.path().join("image");
+    let unrecorded = directory.path().join("unrecorded");
+    let again = directory.path().join("again");
+    let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
+    let log = spare_node(&domain, &path, LogOpenMode::Create, 1).await?;
+    let group = log.create_group(bootstrap(10)).await?;
+    let last = append_into_spare(&log, &group, &path).await?;
+    copy_tree(&path, &image)?;
+    copy_tree(&path, &unrecorded)?;
+    log.close().await?;
+
+    // Without the record, nothing explains the zeros.
+    std::fs::remove_file(unrecorded.join("log-spare-length"))?;
+    ensure!(
+        refused(&domain, &unrecorded).await?,
+        "opened an unexplained tail"
+    );
+
+    // The zeros have the length of the first process, not of this one.
+    let mut longer = spare_options(&image, LogOpenMode::Resume, 2);
+    longer.target_file_bytes = 2 * SPARE_FILE_BYTES;
+    let log = start(&domain, longer, Arc::new(DirectFileSystem)).await?;
+    check_blocks(&log, last)?;
+    let group = log.group(&bootstrap(10).scope)?;
+    let last = append_until_spare(&log, &group, &image, last + 1, 2 * SPARE_FILE_BYTES).await?;
+    copy_tree(&image, &again)?;
+    log.close().await?;
+
+    // The record followed the second length.
+    let log = spare_node(&domain, &again, LogOpenMode::Resume, 3).await?;
+    check_blocks(&log, last)?;
     log.close().await?;
     domain.shutdown().await;
     Ok(())
