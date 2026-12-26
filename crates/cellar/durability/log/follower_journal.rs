@@ -469,6 +469,7 @@ impl FollowerStore {
         let offset = cursor.offset;
         cursor.advance(bytes.len(), chain, state.end);
         let (a, b, synced) = sync_pair(&mut files, offset, &cursor.publication(), mono_us)?;
+        self.latency.committed(entries.len());
         self.latency.sync_a.record(a);
         self.latency.sync_b.record(b);
         self.latency.journal.record(synced.saturating_sub(started));

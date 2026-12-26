@@ -110,6 +110,8 @@ impl Sender {
 
 #[derive(Default)]
 pub(super) struct Follower {
+    committed_entries: AtomicU64,
+    singleton_commits: AtomicU64,
     pub(super) guard: Histogram,
     pub(super) sync_a: Histogram,
     pub(super) sync_b: Histogram,
@@ -119,8 +121,18 @@ pub(super) struct Follower {
 }
 
 impl Follower {
+    /// Count accepted entries only after publication and both barriers.
+    pub(super) fn committed(&self, entries: usize) {
+        self.committed_entries.fetch_add(entries as u64, Relaxed);
+        if entries == 1 {
+            self.singleton_commits.fetch_add(1, Relaxed);
+        }
+    }
+
     fn snapshot(&self) -> Value {
         json!({
+            "committed_entries": self.committed_entries.load(Relaxed),
+            "singleton_commits": self.singleton_commits.load(Relaxed),
             "guard": self.guard.snapshot(),
             "sync_a": self.sync_a.snapshot(),
             "sync_b": self.sync_b.snapshot(),
