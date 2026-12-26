@@ -5,7 +5,7 @@ use super::vsock::Bus;
 use anyhow::{ensure, Context as _, Result};
 use cellar::asyncrt;
 use rand::RngCore;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -26,7 +26,9 @@ pub(super) struct Host {
     pub disk: Option<Arc<[u8]>>,
     pub irq: usize,
     pub stop: CancellationToken,
+    pub tasks: Arc<tokio::sync::Semaphore>,
     bus: Bus,
+    vsock_pending: bool,
     initrd: Arc<[u8]>,
     pos: usize,
     start: Instant,
@@ -42,7 +44,7 @@ fn region(m: &SharedMemory, p: usize, len: usize) -> Result<&[AtomicU8]> {
         .context("invalid Linux memory range")?;
     // SAFETY: Wasmtime keeps the shared allocation fixed for the entire
     // borrow. AtomicU8 and UnsafeCell<u8> have identical alignment and size.
-    // All host accesses are atomic and no guest is polled concurrently.
+    // The host uses atomic accesses to memory shared with guest CPUs.
     Ok(unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<AtomicU8>(), len) })
 }
 
@@ -76,6 +78,8 @@ impl Host {
     pub fn new(bus: Bus, stop: CancellationToken, initrd: Arc<[u8]>) -> Self {
         Self {
             bus,
+            vsock_pending: false,
+            tasks: Arc::new(tokio::sync::Semaphore::new(512)),
             stop,
             initrd,
             pos: 0,
@@ -88,6 +92,16 @@ impl Host {
             offset: 0,
             capture: None,
         }
+    }
+
+    pub(super) fn secondary(&self) -> Self {
+        let (_, bus) = Bus::new();
+        let mut host = Self::new(bus, self.stop.clone(), self.initrd.clone());
+        host.disk = self.disk.clone();
+        host.tasks = self.tasks.clone();
+        host.start = self.start;
+        host.offset = self.offset;
+        host
     }
 
     fn now(&self, clock: u32) -> u64 {
@@ -120,7 +134,11 @@ impl Host {
         } else {
             wait
         };
-        let mut pending = if self.bus.pump(wait)? { 1 << 6 } else { 0 };
+        let mut pending = 0u32;
+        if self.bus.pump(wait)? && !self.vsock_pending {
+            self.vsock_pending = true;
+            pending |= 1 << 6;
+        }
         // Signal the transition to a nonempty RX queue. Clock reads also
         // service the host, including while Linux handles an interrupt.
         // Reasserting the same frame there can stall boot before kwtty starts.
@@ -137,8 +155,16 @@ impl Host {
             }
         }
         if pending != 0 {
-            let bits = u32::from_le_bytes(get(m, self.irq)?) | pending;
-            put(m, self.irq, &bits.to_le_bytes())?;
+            let word = m
+                .data()
+                .get(self.irq..)
+                .and_then(|b| b.get(..4))
+                .context("invalid IRQ word")?;
+            let ptr = word.as_ptr().cast::<AtomicU32>();
+            ensure!(ptr.is_aligned(), "unaligned IRQ word");
+            // SAFETY: the pinned ABI exports a dedicated, aligned atomic u32.
+            // The shared memory allocation remains fixed while borrowed.
+            unsafe { &*ptr }.fetch_or(pending.to_le(), Ordering::SeqCst);
         }
         Ok(())
     }
@@ -227,6 +253,7 @@ impl Host {
             "wasm_driver_vsock_rx_len" => return Ok(self.bus.len() as i32),
             "wasm_driver_vsock_recv" => {
                 if let Some(pkt) = self.bus.pop() {
+                    self.vsock_pending = self.bus.len() != 0;
                     if p(0) != 0 {
                         put(m, p(0), &pkt[..a(1).min(pkt.len())])?;
                     }

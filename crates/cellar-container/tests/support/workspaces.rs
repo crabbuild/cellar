@@ -64,6 +64,29 @@ impl Cell for Fixture {
             };
             let keep = |ws| *self.held.lock().unwrap() = Some(ws);
             match request.url.rsplit('/').next().unwrap() {
+                phase @ ("smp" | "smp-recover") => {
+                    let script =
+                        "cat /sys/devices/system/cpu/online; grep -c ^processor /proc/cpuinfo";
+                    let mut ws = if phase == "smp" {
+                        provider.create_workspace(&context, "parallel").await?
+                    } else {
+                        take()?
+                    };
+                    let output = command(&mut ws, &context, script).await?;
+                    ensure!(
+                        output == b"0-1\n2\n",
+                        "online: {:?}",
+                        String::from_utf8_lossy(&output)
+                    );
+                    if phase == "smp" {
+                        db.put_json("smp_online", &json!(output))?;
+                        ws.hibernate(&context).await?;
+                        keep(ws);
+                    } else {
+                        ensure!(db.get_json("smp_online")? == Some(json!(output)));
+                        ws.delete(&context).await?;
+                    }
+                }
                 "create" => {
                     ensure!(provider.workspace(&context, "agent").await.is_err());
                     let mut ws = provider.create_workspace(&context, "agent").await?;
@@ -119,6 +142,10 @@ impl Cell for Fixture {
                         .run(&context, shell("echo discarded > /tmp/state; exit 7"))
                         .await?;
                     ensure!(result.exit_code == 7 && ws.generation() == 2 && !ws.resident());
+                    keep(ws);
+                }
+                "parent" => {
+                    let mut ws = take()?;
                     ensure!(
                         command(
                             &mut ws,
@@ -128,6 +155,11 @@ impl Cell for Fixture {
                         .await?
                             == b"base"
                     );
+                    keep(ws);
+                }
+                "pressure" => {
+                    let ws = take()?;
+                    ensure!(ws.resident());
                     let mut child = provider.workspace(&context, "child").await?;
                     let output = command(
                         &mut child,
@@ -140,6 +172,18 @@ impl Cell for Fixture {
                             && db.get_json("original")? != Some(json!(output))
                     );
                     ensure!(!ws.resident() && child.resident());
+                    let abort = web::AbortController::new();
+                    let pending = child.run(
+                        &context,
+                        shell("printf partial > /tmp/state; sleep 60").cancel_on(abort.signal()),
+                    );
+                    let cancel = async {
+                        cellar::asyncrt::sleep(Duration::from_millis(500)).await;
+                        abort.abort(None).unwrap();
+                    };
+                    let (result, ()) = futures_util::join!(pending, cancel);
+                    ensure!(result.unwrap_err().is::<cellar_container::Cancelled>());
+                    ensure!(child.generation() == 2 && !child.resident());
                     child.hibernate(&context).await?;
                     ensure!(provider.active_guests() == 0);
                     keep(ws);
@@ -180,9 +224,13 @@ impl Cell for Fixture {
                     ensure!(ws.generation() == 4);
                     ensure!(command(&mut ws, &context, "cat /tmp/state").await? == b"parent");
                     ws.delete(&context).await?;
+                }
+                "recover-child" => {
                     let mut child = provider.workspace(&context, "child").await?;
                     ensure!(command(&mut child, &context, "cat /tmp/state").await? == b"child");
                     child.delete(&context).await?;
+                }
+                "recover-template" => {
                     let template = provider.load_template(&context, "base").await?;
                     for _ in 0..2 {
                         let output = provider
@@ -298,8 +346,9 @@ async fn workspace_restart_forks_idle_pressure_fencing_and_templates() -> Result
             .await?;
         let result = async {
             if restart {
-                step(&address, "recover").await?;
-                step(&address, "corrupt").await?;
+                for phase in ["recover", "recover-child", "recover-template", "corrupt"] {
+                    step(&address, phase).await?;
+                }
             } else {
                 for phase in ["create", "other", "warm"] {
                     step(&address, phase).await?;
@@ -310,8 +359,9 @@ async fn workspace_restart_forks_idle_pressure_fencing_and_templates() -> Result
                     }
                 })
                 .await?;
-                step(&address, "idle").await?;
-                step(&address, "fence").await?;
+                for phase in ["idle", "parent", "pressure", "fence"] {
+                    step(&address, phase).await?;
+                }
             }
             Ok::<_, anyhow::Error>(())
         }
@@ -445,4 +495,38 @@ fn workspace_fleet_recovers_after_lease_loss() -> Result<()> {
         ensure!(fault.is_isolated() && next.active_guests() == 0);
         Ok(())
     })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the pinned unkernel SMP bundle"]
+async fn workspace_smp() -> Result<()> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tools/qualification/unkernel/unkernel.wasm");
+    let data = std::fs::read(path)?;
+    ensure!(
+        Image::compile_with_cpus(&data, 0).is_err() && Image::compile_with_cpus(&data, 17).is_err()
+    );
+    let image = Arc::new(Image::compile_with_cpus(&data, 2)?);
+    let provider = provider(image, Duration::from_secs(60))?;
+    let fixture = Fixture {
+        provider: provider.clone(),
+        held: Arc::default(),
+    };
+    let directory = tempfile::tempdir()?;
+    let (node, address) =
+        native::start_configured(directory.path(), Arc::new(fixture), |config, _, _| {
+            config.runtime.handler_budget = Duration::from_secs(60);
+            config.actor.core.operation_deadline_ms = Some(70_000);
+        })
+        .await?;
+    let result = async {
+        step(&address, "smp").await?;
+        step(&address, "smp-recover").await
+    }
+    .await;
+    let shutdown = close(node).await;
+    result?;
+    shutdown?;
+    ensure!(provider.active_guests() == 0);
+    Ok(())
 }

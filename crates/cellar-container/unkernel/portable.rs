@@ -32,6 +32,7 @@ pub(super) struct Codec {
     key: [u8; 32],
     binding: Vec<u8>,
     size: usize,
+    sparse: bool,
 }
 
 impl Codec {
@@ -43,19 +44,25 @@ impl Codec {
             #[cfg(feature = "unkernel")]
             Runtime::Node { .. } => anyhow::bail!(Validation),
         };
+        let mut binding = serde_json::to_vec(&(
+            MAGIC,
+            super::wasm::KERNEL_HASH,
+            image.root_id(),
+            config.memory_mib,
+            &identity.class,
+            &identity.scope,
+            &identity.name,
+        ))?;
+        if image.virtual_cpus() > 1 {
+            binding.extend_from_slice(b"\0cpus\0");
+            binding.extend_from_slice(&image.virtual_cpus().to_le_bytes());
+        }
         Ok(Self {
             key: config
                 .checkpoint_key
                 .context("portable checkpoints disabled")?,
-            binding: serde_json::to_vec(&(
-                MAGIC,
-                super::wasm::KERNEL_HASH,
-                image.root_id(),
-                config.memory_mib,
-                &identity.class,
-                &identity.scope,
-                &identity.name,
-            ))?,
+            binding,
+            sparse: false,
             size: (config.memory_mib as usize) << 20,
         })
     }
@@ -66,6 +73,7 @@ impl Codec {
         // as portable tickets or substituted for a different immutable object.
         codec.binding.extend_from_slice(b"\0workspace\0");
         codec.binding.extend_from_slice(artifact.as_bytes());
+        codec.sparse = true;
         Ok(codec)
     }
 
@@ -81,7 +89,11 @@ impl Codec {
         encoder.write_all(&state.monotonic.to_le_bytes())?;
         encoder.write_all(&state.cid.to_le_bytes())?;
         encoder.write_all(&u32::try_from(state.max)?.to_le_bytes())?;
-        state.memory.encode(&mut encoder)?;
+        if self.sparse {
+            state.memory.encode_sparse(&mut encoder)?;
+        } else {
+            state.memory.encode(&mut encoder)?;
+        }
         let mut artifact = encoder.finish()?;
         let tag = Aes256Gcm::new(&self.key.into())
             .encrypt_in_place_detached(&nonce.into(), &self.binding, &mut artifact[HEADER..])
@@ -119,7 +131,11 @@ impl Codec {
         let cid = u32::from_le_bytes(meta[8..12].try_into()?);
         let max = u32::from_le_bytes(meta[12..].try_into()?) as usize;
         ensure!((1..=4096).contains(&max), "invalid checkpoint vsock");
-        let memory = super::wasm::Memory::decode(&mut decoder, self.size)?;
+        let memory = if self.sparse {
+            super::wasm::Memory::decode_sparse(&mut decoder, self.size)?
+        } else {
+            super::wasm::Memory::decode(&mut decoder, self.size)?
+        };
         ensure!(
             decoder.read(&mut [0])? == 0 && decoder.total_in() == payload.len() as u64,
             "invalid checkpoint length"
@@ -217,6 +233,7 @@ mod tests {
             key: [3; 32],
             binding: b"test-cell".to_vec(),
             size: 4096,
+            sparse: false,
         };
         let snapshot = Checkpoint {
             memory: crate::unkernel::wasm::Memory::decode(&mut &[4; 4096][..], 4096)?,

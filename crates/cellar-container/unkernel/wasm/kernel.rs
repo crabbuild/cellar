@@ -1,7 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! Each parked Linux task owns a Wasmtime async call and its own Store.
-//! A single blocking domain task polls exactly one call at a time.
+//! Each virtual CPU polls one Linux task at a time on its own domain worker.
 use super::{host::Host, vsock::Bus};
 use anyhow::{ensure, Context as _, Result};
 use sha2::{Digest, Sha256};
@@ -28,6 +28,7 @@ pub(in crate::unkernel) const HASH: &str =
 
 /// A compile-once, shareable unkernel image. Each boot allocates private RAM.
 pub struct Image {
+    cpus: u32,
     engine: Engine,
     kernel: Module,
     initrd: Arc<[u8]>,
@@ -41,14 +42,14 @@ impl Image {
     /// Validate the upstream binary and compile it before accepting invocations.
     /// This is CPU-intensive synchronous host setup.
     pub fn compile(bytes: &[u8]) -> Result<Self> {
-        Self::load(bytes, None)
+        Self::load(bytes, None, 1)
     }
 
     /// Reuse Wasmtime's compiled native code across process restarts.
     /// Supply a dedicated, absolute, private directory controlled by the host.
     /// Cached code must be as trusted as the application executable.
     pub fn compile_cached(bytes: &[u8], directory: &std::path::Path) -> Result<Self> {
-        Self::load(bytes, Some(directory))
+        Self::load(bytes, Some(directory), 1)
     }
 
     /// Whether this image was loaded from Wasmtime's compiled module cache.
@@ -56,11 +57,37 @@ impl Image {
         self.cache_hit
     }
 
-    fn load(bytes: &[u8], directory: Option<&std::path::Path>) -> Result<Self> {
+    /// Compile the pinned Linux image for 1–16 CPUs. More than one CPU uses
+    /// the SMP kernel embedded in the upstream bundle.
+    pub fn compile_with_cpus(bytes: &[u8], cpus: u32) -> Result<Self> {
+        Self::load(bytes, None, cpus)
+    }
+
+    /// Compile a CPU profile with a private host-owned Wasmtime cache.
+    /// The same directory requirements apply as for `compile_cached`.
+    pub fn compile_cached_with_cpus(
+        bytes: &[u8],
+        directory: &std::path::Path,
+        cpus: u32,
+    ) -> Result<Self> {
+        Self::load(bytes, Some(directory), cpus)
+    }
+
+    /// Number of virtual CPUs required by this image.
+    pub fn virtual_cpus(&self) -> u32 {
+        self.cpus
+    }
+
+    fn load(bytes: &[u8], directory: Option<&std::path::Path>, cpus: u32) -> Result<Self> {
         ensure!(
             hex::encode(Sha256::digest(bytes)) == HASH,
             "expected the pinned unkernel.wasm"
         );
+        ensure!((1..=16).contains(&cpus), "expected 1 to 16 virtual CPUs");
+        let smp = (cpus > 1)
+            .then(|| super::bundle::derive(bytes))
+            .transpose()?;
+        let bytes = smp.as_deref().unwrap_or(bytes);
         let mut config = Config::new();
         config
             .shared_memory(true)
@@ -89,9 +116,11 @@ impl Image {
         let mut initial = Vec::new();
         let mut module = wasm_encoder::Module::new();
         let mut exports = ExportSection::new();
-        // Preserve the kernel's code and table verbatim. Share RAM within one
-        // guest, initialize it only at boot and carry both mutable globals
-        // between Stores, as in the original single-instance scheduler.
+        let mut scratch = 0;
+        let mut code = wasm_encoder::CodeSection::new();
+        let mut functions = 0;
+        // Share RAM within one guest, initialize it only at boot and carry
+        // CPU-local globals between Stores on each scheduler.
         for item in wasmparser::Parser::new(0).parse_all(bytes) {
             match item? {
                 Payload::CustomSection(s) => {
@@ -113,17 +142,49 @@ impl Image {
                     }
                     module.section(&imports);
                 }
+                Payload::GlobalSection(section) if cpus > 1 => {
+                    use wasm_encoder::{ConstExpr, GlobalSection, GlobalType, ValType};
+                    scratch = section.count();
+                    let mut globals = GlobalSection::new();
+                    RoundtripReencoder.parse_global_section(&mut globals, section)?;
+                    globals.global(
+                        GlobalType {
+                            val_type: ValType::I64,
+                            mutable: true,
+                            shared: false,
+                        },
+                        &ConstExpr::i64_const(0),
+                    );
+                    module.section(&globals);
+                }
+                Payload::CodeSectionStart { count, .. } if cpus > 1 => functions = count,
+                Payload::CodeSectionEntry(body) if cpus > 1 => {
+                    // The first function initializes the shared memory before
+                    // any secondary CPU starts.
+                    if code.is_empty() {
+                        code.raw(body.as_bytes());
+                    } else {
+                        super::cpu::interruptible_body(body, scratch, &mut code)?;
+                    }
+                    if code.len() == functions {
+                        module.section(&code);
+                    }
+                }
                 Payload::ExportSection(section) => {
                     RoundtripReencoder.parse_export_section(&mut exports, section)?;
                     exports.export("reg0", ExportKind::Global, 0);
                     exports.export("reg1", ExportKind::Global, 1);
+                    if cpus > 1 {
+                        exports.export("reg2", ExportKind::Global, 2);
+                        exports.export("reg3", ExportKind::Global, 3);
+                    }
                 }
                 Payload::StartSection { func, .. } => {
                     exports.export("initialize", ExportKind::Func, func);
                     module.section(&exports);
                 }
-                Payload::DataCountSection { .. } => {}
-                Payload::DataSection(section) => {
+                Payload::DataCountSection { .. } if cpus == 1 => {}
+                Payload::DataSection(section) if cpus == 1 => {
                     for d in section {
                         let d = d?;
                         let DataKind::Active {
@@ -153,6 +214,7 @@ impl Image {
         }
         let kernel = Module::from_binary(&engine, &module.finish())?;
         Ok(Self {
+            cpus,
             engine,
             kernel,
             initrd: initrd.context("missing unkernel initramfs")?,
@@ -193,11 +255,12 @@ impl Image {
     }
 
     pub(super) fn boot(
-        &self,
+        self: &Arc<Self>,
         mib: u32,
         stop: CancellationToken,
         bus: Bus,
         boot: super::Boot,
+        workers: super::cpu::Workers,
     ) -> Result<()> {
         let memory = SharedMemory::new(&self.engine, MemoryType::shared(mib * 16, mib * 16)?)?;
         let mut host = Host::new(bus, stop.clone(), self.initrd.clone());
@@ -208,23 +271,94 @@ impl Image {
             template: self.template.clone(),
         });
         host.initialize(&memory, &self.initial)?;
+        self.schedule(memory, host, boot.restore, None, Some(workers))
+    }
+
+    pub(super) fn schedule(
+        self: &Arc<Self>,
+        memory: SharedMemory,
+        host: Host,
+        restore: Option<Arc<super::Checkpoint>>,
+        secondary: Option<(i64, bool)>,
+        workers: Option<super::cpu::Workers>,
+    ) -> Result<()> {
+        let stop = host.stop.clone();
+        let resume = restore.is_some();
         let state = Arc::new(Mutex::new(State {
             host,
-            regs: [0; 2],
+            regs: [Val::I64(0); 4],
+            dropped: Vec::new(),
             prev: 0,
             switch: None,
         }));
         let mut linker = Linker::<Shared>::new(&self.engine);
         let store = Store::new(&self.engine, state.clone());
         linker.define(&store, "env", "memory", memory.clone())?;
+        let registers = if self.cpus > 1 {
+            &REGISTERS[..]
+        } else {
+            &REGISTERS[..2]
+        };
+        if self.cpus > 1 {
+            let cpus = self.cpus;
+            linker.func_wrap("unkernel", "wasm_cpu_count", move || cpus as i32)?;
+            linker.func_wrap("unkernel", "wasm_init_flag", |mut c: Caller<'_, Shared>| {
+                let flag = c
+                    .get_export("__wasm_init_memory_flag")
+                    .unwrap()
+                    .into_global()
+                    .unwrap()
+                    .get(&mut c);
+                match flag {
+                    Val::I32(n) => i64::from(n),
+                    Val::I64(n) => n,
+                    _ => 0,
+                }
+            })?;
+            let image = self.clone();
+            let ram = memory.clone();
+            linker.func_wrap(
+                "unkernel",
+                "wasm_cpu_start",
+                move |c: Caller<'_, Shared>, cpu: i32, idle: i64| {
+                    let workers = workers.as_ref().ok_or_else(|| {
+                        wasmtime::format_err!("secondary CPU cannot boot another CPU")
+                    })?;
+                    workers
+                        .start(
+                            image.clone(),
+                            ram.clone(),
+                            &c.data().lock().unwrap().host,
+                            cpu as u32,
+                            idle,
+                            resume,
+                        )
+                        .map_err(|e| wasmtime::format_err!("CPU startup: {e:#}"))?;
+                    Ok::<i32, wasmtime::Error>(0)
+                },
+            )?;
+        }
+        linker.func_wrap(
+            "unkernel",
+            "wasm_stack_drop",
+            |c: Caller<'_, Shared>, task: i64| {
+                c.data().lock().unwrap().dropped.push(task);
+            },
+        )?;
         linker.func_wrap_async(
             "unkernel",
             "wasm_switch_to",
-            |mut c: Caller<'_, Shared>, (prev, next, new, dead): (i64, i64, i32, i32)| {
+            move |mut c: Caller<'_, Shared>, (prev, next, new, dead): (i64, i64, i32, i32)| {
                 Box::new(async move {
-                    let globals = ["reg0", "reg1"]
-                        .map(|name| c.get_export(name).unwrap().into_global().unwrap());
-                    let regs = globals.map(|g| g.get(&mut c).unwrap_i64());
+                    let mut regs = [Val::I64(0); 4];
+                    for (reg, name) in regs.iter_mut().zip(registers) {
+                        *reg = c
+                            .get_export(name)
+                            .unwrap()
+                            .into_global()
+                            .unwrap()
+                            .get(&mut c);
+                    }
                     {
                         let mut s = c.data().lock().unwrap();
                         s.regs = regs;
@@ -249,8 +383,12 @@ impl Image {
                         let s = c.data().lock().unwrap();
                         (s.regs, s.prev)
                     };
-                    for (g, value) in globals.into_iter().zip(regs) {
-                        g.set(&mut c, Val::I64(value))?;
+                    for (name, value) in registers.iter().zip(regs) {
+                        c.get_export(name)
+                            .unwrap()
+                            .into_global()
+                            .unwrap()
+                            .set(&mut c, value)?;
                     }
                     Ok::<_, wasmtime::Error>(prev)
                 })
@@ -258,7 +396,15 @@ impl Image {
         )?;
         for imp in self.kernel.imports() {
             let name = imp.name();
-            if name == "wasm_switch_to" || name == "memory" {
+            if matches!(
+                name,
+                "wasm_switch_to"
+                    | "memory"
+                    | "wasm_stack_drop"
+                    | "wasm_cpu_start"
+                    | "wasm_cpu_count"
+                    | "wasm_init_flag"
+            ) {
                 continue;
             }
             let ty = imp.ty().unwrap_func().clone();
@@ -290,7 +436,9 @@ impl Image {
             &pre,
             state.clone(),
             None,
-            boot.restore.map(|saved| (memory, saved)),
+            restore.map(|saved| (memory, saved)),
+            secondary,
+            registers,
         );
         while !stop.is_cancelled() {
             if let Poll::Ready(result) = current.as_mut().poll(&mut cx) {
@@ -299,6 +447,9 @@ impl Image {
             }
             let switch = {
                 let mut s = state.lock().unwrap();
+                for id in s.dropped.drain(..) {
+                    tasks.remove(&id);
+                }
                 let sw = s.switch.take().context("unexpected kernel suspension")?;
                 s.prev = sw.prev;
                 sw
@@ -306,10 +457,16 @@ impl Image {
             if !switch.dead {
                 tasks.insert(switch.prev, current);
             }
-            ensure!(tasks.len() < 512, "guest task limit");
             current = if switch.new {
                 tasks.remove(&switch.next);
-                task(&pre, state.clone(), Some((switch.prev, switch.next)), None)
+                task(
+                    &pre,
+                    state.clone(),
+                    Some((switch.prev, switch.next)),
+                    None,
+                    None,
+                    registers,
+                )
             } else {
                 tasks.remove(&switch.next).context("unknown Linux task")?
             };
@@ -325,22 +482,36 @@ struct Switch {
     dead: bool,
 }
 
+const REGISTERS: [&str; 4] = ["reg0", "reg1", "reg2", "reg3"];
+
 struct State {
     host: Host,
-    regs: [i64; 2],
+    regs: [Val; 4],
+    dropped: Vec<i64>,
     prev: i64,
     switch: Option<Switch>,
 }
 
 type Shared = Arc<Mutex<State>>;
 
-fn task(
-    pre: &wasmtime::InstancePre<Shared>,
+fn task<'a>(
+    pre: &'a wasmtime::InstancePre<Shared>,
     state: Shared,
     fork: Option<(i64, i64)>,
     restore: Option<(SharedMemory, Arc<super::Checkpoint>)>,
-) -> Pin<Box<dyn Future<Output = Result<()>> + '_>> {
+    secondary: Option<(i64, bool)>,
+    registers: &'static [&'static str],
+) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
     Box::pin(async move {
+        // Count live continuations across all CPUs, including parked tasks.
+        let _permit = state
+            .lock()
+            .unwrap()
+            .host
+            .tasks
+            .clone()
+            .try_acquire_owned()
+            .context("guest task limit")?;
         let mut store = Store::new(pre.module().engine(), state.clone());
         store.set_epoch_deadline(1);
         store.epoch_deadline_callback(|c| {
@@ -353,15 +524,25 @@ fn task(
         let linux = pre.instantiate_async(&mut store).await?;
         if let Some(params) = fork {
             let regs = state.lock().unwrap().regs;
-            for (name, value) in ["reg0", "reg1"].into_iter().zip(regs) {
+            for (name, value) in registers.iter().zip(regs) {
                 linux
                     .get_global(&mut store, name)
                     .context("missing register")?
-                    .set(&mut store, Val::I64(value))?;
+                    .set(&mut store, value)?;
             }
             linux
                 .get_typed_func::<(i64, i64), ()>(&mut store, "ret_from_fork")?
                 .call_async(&mut store, params)
+                .await?;
+        } else if let Some((idle, resume)) = secondary {
+            let entry = if resume {
+                "kw_secondary_resume"
+            } else {
+                "kw_secondary_entry"
+            };
+            linux
+                .get_typed_func::<i64, ()>(&mut store, entry)?
+                .call_async(&mut store, idle)
                 .await?;
         } else {
             let irq = linux

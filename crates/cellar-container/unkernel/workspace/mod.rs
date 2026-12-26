@@ -136,6 +136,15 @@ impl Workspace {
         authority.before_effect(context).await?;
         self.head.check(&db)?;
         let guest = self.acquire(context, &db).await?;
+        // Loading a cold checkpoint can outlast the caller's deadline.
+        // Avoid dispatching an already cancelled command after decryption.
+        if signal.as_ref().is_some_and(|s| s.aborted()) {
+            Self::stop(&guest).await?;
+            return Err(Cancelled {
+                before_dispatch: true,
+            }
+            .into());
+        }
         let attempt = self.execute(context, &db, guest.clone(), job);
         let result = if let Some(signal) = signal {
             asyncrt::select_biased! {

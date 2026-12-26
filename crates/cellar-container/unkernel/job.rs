@@ -316,7 +316,13 @@ impl Unkernel {
             #[cfg(feature = "unkernel")]
             super::Runtime::Node { .. } => "node",
             #[cfg(feature = "unkernel-wasmtime")]
-            super::Runtime::Wasmtime(image) => image.root_id(),
+            super::Runtime::Wasmtime(image) => {
+                if image.virtual_cpus() > 1 {
+                    hash.update(b"\xffcpus");
+                    hash.update(image.virtual_cpus().to_le_bytes());
+                }
+                image.root_id()
+            }
         };
         hash.update(runtime);
         #[cfg(feature = "unkernel-wasmtime")]

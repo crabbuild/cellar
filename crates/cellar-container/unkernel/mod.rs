@@ -117,7 +117,14 @@ impl Config {
         image: Arc<Image>,
         ownership: Ownership,
     ) -> Result<Self> {
-        Self::configured(class.into(), Runtime::Wasmtime(image), ownership)
+        let large_smp = image.virtual_cpus() > 8;
+        let mut config = Self::configured(class.into(), Runtime::Wasmtime(image), ownership)?;
+        // The pinned kernel needs a larger contiguous per-CPU allocation
+        // during early boot for large profiles. Explicit limits still win.
+        if large_smp {
+            config.memory_mib = 256;
+        }
+        Ok(config)
     }
 
     fn configured(class: String, runtime: Runtime, ownership: Ownership) -> Result<Self> {

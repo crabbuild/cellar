@@ -180,10 +180,23 @@ Processes, files and application RNG state can be duplicated. Keep secrets,
 sessions and stateful services out of setup. Volumes, Ethernet and egress
 grants are unavailable. Use a one-use checkpoint for a live session.
 
+## Virtual CPUs
+
+`Image::compile` uses one CPU. Use `Image::compile_with_cpus(&bytes, 2)?`
+or `Image::compile_cached_with_cpus(&bytes, &directory, 2)?` to select
+1–16 CPUs. Cellar derives and verifies the bundled SMP kernel in Rust,
+shares RAM within one VM and runs a scheduler per CPU. Boot and resume
+check the online CPU set.
+
+Budget one blocking worker per CPU plus capacity for host work. The
+512-task limit applies across the VM. Guest RAM defaults to 96 MiB through
+eight CPUs and 256 MiB above eight. Reducing RAM can prevent Linux from
+allocating per-CPU storage at boot.
+
 ## Durable Linux workspaces
 
 Configure the same secret random `Config::checkpoint_key`, pinned kernel,
-root image and guest memory size on every eligible host. Keep one
+root image, CPU count and guest memory size on every eligible host. Keep one
 [workspace handle](unkernel/workspace/mod.rs) on the owning cell. Pass
 the current event context on each call. Use `create_workspace` once and
 `workspace` to recover after activation or ownership transfer.
