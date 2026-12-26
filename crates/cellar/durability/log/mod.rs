@@ -2132,7 +2132,7 @@ impl FollowerStore {
     #[doc(hidden)]
     pub fn persist(&self, leader: &str, state: FollowerState) -> anyhow::Result<()> {
         self.checkpoint_journal(leader)?;
-        self.persist_timed(leader, state, None, false)?;
+        self.persist_timed(leader, state, None)?;
         self.cache_state(leader, state);
         Ok(())
     }
@@ -2148,7 +2148,19 @@ impl FollowerStore {
         leader: &str,
         state: FollowerState,
         batch: Option<&Path>,
-        journal: bool,
+    ) -> anyhow::Result<FollowerPersistTiming> {
+        let marker = follower_state::encode_checkpoint(leader, &self.node, state, false)?;
+        self.publish_checkpoint(leader, &marker, batch, || Ok(()))
+    }
+
+    // The temporary marker has no authority. A journal can stage it while
+    // the fills are in writeback, but must finish both barriers before rename.
+    fn publish_checkpoint(
+        &self,
+        leader: &str,
+        marker: &[u8],
+        batch: Option<&Path>,
+        before_rename: impl FnOnce() -> anyhow::Result<()>,
     ) -> anyhow::Result<FollowerPersistTiming> {
         validate_log_leader(leader)?;
         let dir = self.dir(leader);
@@ -2156,16 +2168,14 @@ impl FollowerStore {
         let path = dir.join("state.json");
         let tmp = dir.join("state.json.tmp");
         let write_started = mono_us();
-        self.filesystem.write(
-            &tmp,
-            &follower_state::encode_checkpoint(leader, &self.node, state, journal)?,
-        )?;
+        self.filesystem.write(&tmp, marker)?;
         let write_us = mono_us().saturating_sub(write_started);
         let batch = batch.map(|batch| (dir.join(STAGED_BATCH), batch));
         let staged = batch.iter().map(|(staged, _)| staged.as_path());
         let staged = staged.chain([tmp.as_path()]).collect::<Vec<_>>();
         let fsync_started = mono_us();
         self.filesystem.sync_staged(&staged)?;
+        before_rename()?;
         let fsync_us = mono_us().saturating_sub(fsync_started);
         let rename_started = mono_us();
         if let Some((staged, batch)) = &batch {
@@ -2414,10 +2424,6 @@ impl FollowerStore {
             end: state.end,
             sealed_to: state.sealed_to,
         };
-        let dir = self.dir(&leader);
-        if self.filesystem.create_dir_all(&dir).is_err() {
-            return refusals(frames.len(), state);
-        }
         // The accepted prefix of every frame in the burst persists as ONE
         // checksum-protected commit file. It carries the entries and their
         // resulting follower state. The state file must independently retain
@@ -2528,6 +2534,12 @@ impl FollowerStore {
             }
             Ok(None) => {}
         }
+        // Journal appends only open already durable names. Keep directory
+        // creation on the fallback path that actually stages a new batch.
+        let dir = self.dir(&leader);
+        if self.filesystem.create_dir_all(&dir).is_err() {
+            return refusals(frame_count, state);
+        }
         let mut commit_ok = true;
         let mut batch_path = None;
         if !accepted.is_empty() {
@@ -2577,8 +2589,7 @@ impl FollowerStore {
             // task until the full barrier finishes. Other leaders and lease
             // renewals can progress while this worker waits for the disk.
             crate::asyncrt::blocking_region(|| {
-                let persisted =
-                    self.persist_timed(&leader, new_state, batch_path.as_deref(), false);
+                let persisted = self.persist_timed(&leader, new_state, batch_path.as_deref());
                 if persisted.is_ok() && (!accepted.is_empty() || new_state.base > state.base) {
                     // Reclaim only after the independent base/end is durable.
                     // Best-effort deletion may retain already-covered files.

@@ -488,6 +488,54 @@ impl HostFileIo for SyncFault {
     }
 }
 
+#[tokio::test]
+async fn failed_refill_never_publishes_the_staged_active_marker() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let domain = test_domain(root.path())?;
+    let result = domain
+        .run(async {
+            for failed in ["a", "b"] {
+                let fresh = || FollowerStore::new(root.path(), None, "node");
+                let store = fresh();
+                store.persist(LEADER, state(0))?;
+                let dir = store.dir(LEADER);
+                let inactive = DirectFileSystem.read(&dir.join("state.json"))?;
+                let cursor = Cursor::new(LEADER, "node", state(0))?;
+                let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let files = ["a", "b"].map(|name| {
+                    HostFile::from_io(SyncFault {
+                        hint_error: None,
+                        fail_sync: name == failed,
+                        fail_write: false,
+                        calls: calls.clone(),
+                        name,
+                    })
+                });
+                assert!(store
+                    .activate_journal(LEADER, &cursor, files, true)
+                    .is_err());
+                let expected = if failed == "a" {
+                    &["a"][..]
+                } else {
+                    &["a", "b"][..]
+                };
+                assert_eq!(*calls.lock().unwrap(), expected);
+                assert_eq!(DirectFileSystem.read(&dir.join("state.json"))?, inactive);
+                assert_eq!(
+                    DirectFileSystem.read(&dir.join("state.json.tmp"))?,
+                    cursor.marker.as_ref()
+                );
+                // A crash here must use only the inactive checkpoint. The
+                // active marker would require mirrors that do not exist.
+                assert!(fresh().load(LEADER)? == state(0));
+            }
+            anyhow::Ok(())
+        })
+        .await?;
+    domain.shutdown().await;
+    result
+}
+
 #[test]
 fn either_sync_failure_refuses_the_commit() {
     for fail in ["first", "publish", "second", "none"] {

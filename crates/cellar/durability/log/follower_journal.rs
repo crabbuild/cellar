@@ -387,16 +387,34 @@ impl FollowerStore {
         } else {
             self.create_pair(leader, &dir)?
         };
-        let initial = vec![UNUSED; SIZES[1]];
-        stage_fill(&mut a, &initial[..SIZES[0]])?;
-        stage_fill(&mut b, &initial)?;
-        a.sync_all()?;
-        b.sync_all()?;
-        if !rollover {
-            self.sync_directory(&dir)?;
-        }
-        self.persist_timed(leader, state, None, true)?;
-        Cursor::new(leader, &self.node, state)
+
+        // Share the immutable fill across leaders instead of allocating and
+        // faulting in two MiB while the append lane is waiting on each wrap.
+        static FILL: std::sync::LazyLock<Vec<u8>> =
+            std::sync::LazyLock::new(|| vec![UNUSED; SIZES[1]]);
+        stage_fill(&mut a, &FILL[..SIZES[0]])?;
+        stage_fill(&mut b, &FILL)?;
+        let cursor = Cursor::new(leader, &self.node, state)?;
+        self.activate_journal(leader, &cursor, [a, b], rollover)?;
+        Ok(cursor)
+    }
+
+    fn activate_journal(
+        &self,
+        leader: &str,
+        cursor: &Cursor,
+        [mut a, mut b]: [HostFile; 2],
+        rollover: bool,
+    ) -> anyhow::Result<()> {
+        self.publish_checkpoint(leader, &cursor.marker, None, || {
+            a.sync_all()?;
+            b.sync_all()?;
+            if !rollover {
+                self.sync_directory(&self.dir(leader))?;
+            }
+            Ok(())
+        })?;
+        Ok(())
     }
 
     // Called under the leader guard. An uncertain record write requires cold
@@ -612,7 +630,7 @@ impl FollowerStore {
         } else {
             None
         };
-        let timing = self.persist_timed(leader, state, path.as_deref(), false)?;
+        let timing = self.persist_timed(leader, state, path.as_deref())?;
         let _ = self.remove_entries_below(leader, state.base);
         Ok((state, timing))
     }
