@@ -290,6 +290,42 @@ async fn rollover_reuses_the_pair_only_after_a_durable_checkpoint() -> anyhow::R
 }
 
 #[tokio::test]
+async fn rollover_refuses_a_substituted_marker_before_refilling() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let domain = test_domain(root.path())?;
+    let result = domain
+        .run(async {
+            let store = FollowerStore::new(root.path(), None, "node");
+            store.persist(LEADER, state(0))?;
+            for seq in 1..=6 {
+                assert!(store.append(request(seq, 180_000)).await.ok);
+            }
+            let dir = store.dir(LEADER);
+            let path = dir.join("state.json");
+            let marker = DirectFileSystem.read(&path)?;
+            let images = NAMES.map(|name| DirectFileSystem.read(&dir.join(name)).unwrap());
+            for (end, active) in [(2, true), (5, false)] {
+                let other = follower_state::encode_checkpoint(LEADER, "node", state(end), active)?;
+                DirectFileSystem.write(&path, &other)?;
+                assert!(store.append(request(7, 180_000)).await.epoch.is_none());
+                assert_eq!(DirectFileSystem.read(&path)?, other);
+                for (name, image) in NAMES.into_iter().zip(&images) {
+                    assert_eq!(&DirectFileSystem.read(&dir.join(name))?, image);
+                }
+            }
+            DirectFileSystem.write(&path, &marker)?;
+            assert!(store.append(request(7, 180_000)).await.ok);
+            drop(store);
+            let cold = FollowerStore::new(root.path(), None, "node");
+            assert_eq!(cold.tail(&tail()).await?.range.end, 7);
+            anyhow::Ok(())
+        })
+        .await?;
+    domain.shutdown().await;
+    result
+}
+
+#[tokio::test]
 async fn interrupted_refill_recovers_from_the_inactive_checkpoint() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let domain = test_domain(root.path())?;

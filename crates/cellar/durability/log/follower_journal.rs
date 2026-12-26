@@ -85,6 +85,7 @@ pub(super) struct Cursor {
     checkpoint: FollowerState,
     end: u64,
     offset: usize,
+    checkpoint_pending: bool,
     chain: [u8; TAG],
 }
 
@@ -95,6 +96,7 @@ impl Cursor {
             checkpoint,
             end: checkpoint.end,
             offset: 0,
+            checkpoint_pending: false,
             chain: Sha256::digest(&anchor).into(),
             marker: anchor.into(),
         })
@@ -421,7 +423,7 @@ impl FollowerStore {
                 .lock()
                 .unwrap()
                 .get(leader)
-                .is_none_or(|c| c.offset != LIMIT)
+                .is_none_or(|c| !c.checkpoint_pending)
         {
             self.journals.lock().unwrap().remove(leader);
             self.logs.lock().unwrap().remove(leader);
@@ -442,7 +444,7 @@ impl FollowerStore {
         let setup = active.is_none();
         let rollover = active
             .as_ref()
-            .is_some_and(|cursor| cursor.offset + cost > LIMIT);
+            .is_some_and(|cursor| cursor.checkpoint_pending || cursor.offset + cost > LIMIT);
         let mut cursor = match active {
             Some(cursor) if !rollover => cursor,
             _ => self.start_journal(leader, previous, rollover)?,
@@ -501,7 +503,7 @@ impl FollowerStore {
                 // A failed publication can already have replaced state.json.
                 // Force a fresh checkpoint before any further append.
                 let original = current.clone();
-                current.offset = LIMIT;
+                current.checkpoint_pending = true;
                 original
             });
         let Some(cursor) = cursor else {
@@ -557,7 +559,24 @@ impl FollowerStore {
             Ok(image)
         };
         let cursor = Cursor::new(leader, &self.node, checkpoint)?;
+        let warm = expected.as_ref().map(|active| active.checkpoint_pending);
         let (state, mut entries) = cursor.recover([&read(0)?, &read(1)?], expected)?;
+        if let Some(retrying) = warm {
+            // Rollover replaces state.json before the next append checks it.
+            // Verify the old authority first. A previous checkpoint may have
+            // renamed the exact folded state before its directory sync failed.
+            let (saved, active) =
+                follower_state::load(fs, &dir.join("state.json"), leader, &self.node)?
+                    .context("missing follower checkpoint authority")?;
+            ensure!(
+                if active {
+                    saved == checkpoint
+                } else {
+                    retrying && saved == state
+                },
+                "changed follower checkpoint authority"
+            );
+        }
         entries.retain(|entry| entry.seq > state.base);
         let path = if let Some(first) = entries.first() {
             let path = dir.join(format!("{}-{}.batch", first.seq, state.end));
