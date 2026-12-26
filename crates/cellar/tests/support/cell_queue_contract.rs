@@ -157,6 +157,11 @@ impl Cell for Observed {
                     storage.tx(|tx| {
                         let local = tx.queue("local")?;
                         ensure!(matches!(
+                            local.enqueue_at(b"invalid", -1),
+                            Err(Error::InvalidDeadline)
+                        ));
+                        ensure!(matches!(tx.queue("jobs")?.pop(), Err(Error::WrongMode)));
+                        ensure!(matches!(
                             local.enqueue_json(&json!("1234567")),
                             Err(Error::PayloadTooLarge)
                         ));
@@ -221,10 +226,11 @@ impl Cell for Observed {
                             storage.tx(|tx| {
                                 let q = tx.queue("jobs")?;
                                 let previous = self.previous.lock().unwrap();
-                                ensure!(matches!(
-                                    q.ack(previous.as_ref().context("first claim")?),
-                                    Err(Error::StaleReceipt)
-                                ));
+                                let stale = previous.as_ref().context("first claim")?;
+                                ensure!(matches!(q.ack(stale), Err(Error::StaleReceipt)));
+                                ensure!(matches!(q.retry(stale, 0), Err(Error::StaleReceipt)));
+                                ensure!(matches!(q.dead_letter(stale), Err(Error::StaleReceipt)));
+                                ensure!(q.stats()?.leased == 1);
                                 q.retry(&job.receipt, 100)?;
                                 Ok(())
                             })?;

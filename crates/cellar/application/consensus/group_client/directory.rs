@@ -168,7 +168,7 @@ impl RaftCells {
             .map_err(|_| CommandFailure::Unavailable)
     }
 
-    async fn refresh_local_namespace_routes(
+    pub(super) async fn refresh_local_namespace_routes(
         &self,
         history: GroupHistory,
         deadline: u64,

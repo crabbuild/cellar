@@ -37,18 +37,11 @@ impl Jobs {
             let (status, reply) = d
                 .post(&format!("{}/queue-disaster", slot.command), &token)
                 .await?;
-            // This run fences after the archive has caught up. Report the
-            // observed loss independently from the pending-state comparison.
-            if let Some(recovered) = reply["sequence"].as_u64() {
-                eprintln!(
-                    "queue recovery minimum={} confirmed={confirmed} recovered={recovered} lost={}",
-                    d.configuration.minimum,
-                    confirmed.saturating_sub(recovered)
-                );
-            }
+            // Recovery imports the held image into a new history. Its first
+            // sequence is always one, independent of the source high water.
             ensure!(
                 status == 200
-                    && reply["sequence"].as_u64() == Some(confirmed)
+                    && reply["sequence"].as_u64() == Some(1)
                     && reply["rejected"] == true
                     && reply["incarnation"] == hex::encode([155; 16])
                     && nodes.insert(reply["node"].as_str().context("node")?.to_owned()),
@@ -60,7 +53,22 @@ impl Jobs {
         faults.physical("fresh-incarnation", &voters);
         faults.physical("old-token-refused", &voters);
         let after = events::query(&restored, 0, "p0", "cell-queue-state").await?;
-        ensure!(pending == after, "changed cold queue {after}");
+        // Measure the recovery gap in original commands at the frozen cut,
+        // before redelivery or same-ID reconciliation can mask a missing row.
+        let missing = self
+            .submitted
+            .iter()
+            .filter(|(path, call)| after[path.name()][0].as_str() != Some(call.identity.as_str()))
+            .count();
+        eprintln!(
+            "queue recovery minimum={} source_sequence={confirmed} origin_sequence=1 confirmed_commands={} lost_commands={missing}",
+            d.configuration.minimum,
+            self.submitted.len()
+        );
+        ensure!(
+            missing == 0 && pending == after,
+            "changed cold queue {after}"
+        );
         let expected = self.expected(false);
         wait_for_settlement("p0", &expected, Duration::from_secs(145), || {
             events::query(&restored, 1, "p0", "cell-queue-state")

@@ -36,7 +36,14 @@ impl Call {
     /// `fields` beside the path and operation.
     pub fn new(path: Path, operation: &'static str, fields: Value) -> Result<Self> {
         let identity = format!("{}:1", identity()?);
-        let retry_until = u64::try_from(cellar::asyncrt::wall_ms())? + 120_000;
+        // Queue movement and disaster cuts deliberately defer delivery for
+        // two minutes. Keep the original identity live through reconciliation.
+        let window = if operation == SUBMIT {
+            300_000
+        } else {
+            120_000
+        };
+        let retry_until = u64::try_from(cellar::asyncrt::wall_ms())? + window;
         let mut body = json!({"path": path.name(), "operation": operation});
         if matches!(operation, EFFECT | APPEND | SUBMIT) {
             body["command"] = json!(identity);

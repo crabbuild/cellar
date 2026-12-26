@@ -141,7 +141,9 @@ Invocation::CellQueue(job) => {
 ```
 
 - Fleet, Bucket and Quorum use the cell's usual proof. Each claim and its retry
-  deadline are durable before the handler runs. The application alarm stays free.
+  deadline are durable before the handler runs. If the lease expires while
+  waiting for that proof, the attempt still counts. The runtime skips the
+  handler and uses the recorded retry deadline. The application alarm stays free.
 - **Acknowledge explicitly.** Returning `Done` leaves an unacknowledged job leased.
   After 30 seconds by default, an expired lease permits redelivery and the old
   receipt is refused. Use `retry(&job.receipt, delay_ms)` to reschedule sooner or

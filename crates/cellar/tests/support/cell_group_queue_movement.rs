@@ -20,6 +20,11 @@ async fn transition(d: &Deployment, step: &'static str, faults: &mut Faults) -> 
         ensure!(plan["operation_id"].is_string() && resumed["resumed"] == plan["operation_id"]);
         faults.physical("controller-restarted", &[&d.slots[0]]);
         static_transition(d, step, &plan).await?;
+        // Static deployments have no managed router worker to replace a
+        // cached parent. Refresh every ingress, including the removed voter.
+        for slot in 0..4 {
+            ensure!(control(d, slot, "refresh", &Value::Null).await?["refreshed"] == true);
+        }
         faults.physical(step, &[&d.slots[0], &d.slots[1], &d.slots[3]]);
         return Ok(());
     }
@@ -158,7 +163,9 @@ impl Jobs {
         let pending = self.pending(d, faults, "movement").await?;
         transition(d, "split", faults).await?;
         placement(d, "right").await?;
-        let moved = events::query(d, 3, "p0", "cell-queue-state").await?;
+        let moved = events::query(d, 3, "p0", "cell-queue-state")
+            .await
+            .context("read after split")?;
         ensure!(pending == moved, "split changed pending jobs: {moved}");
         let voters = VOTERS.map(|i| &d.slots[i]);
         faults.physical("placed", &voters);
@@ -168,7 +175,9 @@ impl Jobs {
         stop(d).await?;
         transition(d, "merge", faults).await?;
         let (leader, term) = placement(d, "merged").await?;
-        let merged = events::query(d, 0, "p0", "cell-queue-state").await?;
+        let merged = events::query(d, 0, "p0", "cell-queue-state")
+            .await
+            .context("read after merge")?;
         ensure!(pending == merged, "merge changed pending jobs: {merged}");
         let parked = control(d, leader, "park", &Value::Null).await?;
         ensure!(parked["parked"].as_u64().is_some_and(|n| n > 0));

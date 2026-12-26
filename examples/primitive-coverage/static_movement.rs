@@ -363,6 +363,11 @@ pub async fn run(
 ) -> Result<Value> {
     ensure!(config.mode == Mode::Unmanaged && config.queue_movement);
     let op = RaftCellsOperator::new(service);
+    if action == "refresh" {
+        op.refresh_unmanaged_routes(Namespace::Probe.group()?, TIMEOUT)
+            .await?;
+        return Ok(json!({"refreshed":true}));
+    }
     if action == "park" {
         let group = op.group(history(151)?)?;
         let proof = group.quorum_membership(TIMEOUT).await?;

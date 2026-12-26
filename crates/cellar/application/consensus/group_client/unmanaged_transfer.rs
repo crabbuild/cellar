@@ -133,6 +133,27 @@ impl RaftGroupHandle {
 }
 
 impl RaftCellsOperator<'_> {
+    /// Refresh this unmanaged ingress node's namespace cache after publication.
+    /// The history only identifies a namespace. The directory selects the
+    /// routes, and each request still needs its own serving authority.
+    pub async fn refresh_unmanaged_routes(
+        &self,
+        history: GroupHistory,
+        timeout: Duration,
+    ) -> Result<()> {
+        let owner = self.cells;
+        if owner.handle.core.managed.is_some() {
+            return Err(catalog_error(CatalogError::Fenced));
+        }
+        let (deadline, _memory) = owner
+            .metadata_admission(timeout, 4096)
+            .map_err(admission_error)?;
+        owner
+            .refresh_local_namespace_routes(history, deadline)
+            .await?;
+        Ok(())
+    }
+
     /// Install a reserved child from the exact sealed sources into this node.
     /// The voter may neither serve nor vote until later authorization.
     pub async fn install_unmanaged_transfer_child(

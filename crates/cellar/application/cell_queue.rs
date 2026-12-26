@@ -124,10 +124,18 @@ pub struct Message {
 }
 
 /// Opaque authority for one delivery attempt.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Receipt {
     pub(crate) id: MessageId,
     pub(crate) lease: [u8; 16],
+}
+
+impl fmt::Debug for Receipt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Receipt")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug)]
@@ -137,6 +145,13 @@ pub struct Delivery {
     pub attempt: u32,
     pub leased_until_ms: i64,
     pub receipt: Receipt,
+}
+
+impl Delivery {
+    // Match the strict due > now predicate used by every settlement.
+    fn live_at(self, now_ms: i64) -> Option<Self> {
+        (self.leased_until_ms > now_ms).then_some(self)
+    }
 }
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
@@ -333,8 +348,46 @@ pub(crate) async fn claim(
         rearm(tx)?;
         Ok(delivery)
     })?;
-    if delivery.is_some() {
-        storage.sync().await?;
+    let Some(delivery) = delivery else {
+        return Ok(None);
+    };
+    storage.sync().await?;
+    // A slow proof can outlast the lease. Never start user work with an
+    // already stale receipt. The claim committed its own wake above, so
+    // expiry still counts this attempt and triggers retry or dead-lettering.
+    Ok(delivery.live_at(crate::asyncrt::wall_ms()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn delivery() -> Delivery {
+        Delivery {
+            queue: "jobs".into(),
+            message: Message {
+                id: [1; 16],
+                body: vec![],
+            },
+            attempt: 1,
+            leased_until_ms: 100,
+            receipt: Receipt {
+                id: [1; 16],
+                lease: [2; 16],
+            },
+        }
     }
-    Ok(delivery)
+
+    #[test]
+    fn expired_during_proof_does_not_enter_handler() {
+        assert!(delivery().live_at(99).is_some());
+        assert!(delivery().live_at(100).is_none());
+        assert!(delivery().live_at(101).is_none());
+    }
+
+    #[test]
+    fn delivery_debug_omits_lease_authority() {
+        let job = delivery();
+        assert!(!format!("{job:?}").contains(&format!("{:?}", job.receipt.lease)));
+    }
 }
