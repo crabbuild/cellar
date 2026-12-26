@@ -25,7 +25,7 @@ pub struct Job {
     max_output_bytes: usize,
     pub(super) signal: Option<AbortSignal>,
     #[cfg(feature = "unkernel-wasmtime")]
-    pub(super) io: super::command::CommandIo,
+    pub(super) io: Box<super::command::CommandIo>,
     #[cfg(feature = "unkernel-wasmtime")]
     pub(super) volume: Option<String>,
     #[cfg(feature = "unkernel-wasmtime")]
@@ -523,7 +523,7 @@ impl Unkernel {
             job: Some(guest.clone()),
         }))
         .session();
-        let call = async |op, input| session.execute(context, op, input, &LIMITS).await;
+        let call = |op, input| Box::pin(session.execute(context, op, input, &LIMITS));
         #[cfg(feature = "unkernel-wasmtime")]
         let mut startup = None;
         let execute = async {

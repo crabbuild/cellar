@@ -143,14 +143,14 @@ impl CommandIo {
         context: &Context,
         command: Value,
     ) -> Result<Value> {
-        let run = async {
+        // Keep the concurrent pipe futures off the worker stack. Even buffered
+        // commands would otherwise reserve space for all four operations.
+        let run: futures_util::future::BoxFuture<'_, Result<Value>> =
             if self.stdin.is_empty() && self.output.is_none() {
-                return session
-                    .execute(context, Operation::ExecOutput, command, &LIMITS)
-                    .await;
-            }
-            self.pipes(session, context, command).await
-        };
+                Box::pin(session.execute(context, Operation::ExecOutput, command, &LIMITS))
+            } else {
+                Box::pin(self.pipes(session, context, command))
+            };
         match self.timeout {
             Some(timeout) => asyncrt::timeout(timeout, run)
                 .await
@@ -160,7 +160,7 @@ impl CommandIo {
     }
 
     async fn pipes(&self, session: &Session, context: &Context, command: Value) -> Result<Value> {
-        let call = async |op, input| session.execute(context, op, input, &LIMITS).await;
+        let call = |op, input| Box::pin(session.execute(context, op, input, &LIMITS));
         let limit = command["max_bytes"]
             .as_u64()
             .context("missing output limit")? as usize;

@@ -54,6 +54,19 @@ pub(super) async fn invoke(provider: &Unkernel, ctx: &Context, phase: &str) -> R
                 .run(shell("rm /tmp/result; echo fail").stream_to(tx))
                 .await
                 .is_err());
+            let (tx, _rx) = tokio::sync::mpsc::channel(4);
+            let overflow = sb
+                .run(
+                    shell("printf abc; printf def >&2")
+                        .stream_to(tx)
+                        .max_output_bytes(5),
+                )
+                .await
+                .unwrap_err();
+            ensure!(
+                overflow.to_string().contains("guest output exceeds limit"),
+                "{overflow:#}"
+            );
             let error = sb
                 .run(shell("rm /tmp/result; sleep 10").timeout(Duration::from_millis(100)))
                 .await
