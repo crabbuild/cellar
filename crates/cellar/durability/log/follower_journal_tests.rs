@@ -754,7 +754,7 @@ fn publication_requires_a_recoverable_image_even_after_a_torn_write() -> anyhow:
     // A single barrier after publishing could expose an end before either
     // image. Recovery cannot treat that as an uncommitted, empty suffix.
     let begin = Cursor::new(LEADER, "node", state(1))?;
-    let mut next = begin;
+    let mut next = begin.clone();
     let body = encode_committed_batch(state(2), &request(2, 16).entries);
     let (record, tag) = next.record(&body);
     next.advance(record.len(), tag, 2);
@@ -764,10 +764,10 @@ fn publication_requires_a_recoverable_image_even_after_a_torn_write() -> anyhow:
     for length in [1, END_RECORD, PUBLICATION] {
         right[LIMIT..LIMIT + length].copy_from_slice(&stamp[..length]);
         // Both records are missing. Any publication forbids rollback.
-        assert!(begin.recover([&left, &right], None).is_err());
+        assert!(begin.clone().recover([&left, &right], None).is_err());
         // The actual first barrier makes A available even if B never lands.
         left[..record.len()].copy_from_slice(&record);
-        let (saved, entries) = begin.recover([&left, &right], None)?;
+        let (saved, entries) = begin.clone().recover([&left, &right], None)?;
         assert_eq!(saved.end, 2);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].bytes, vec![2; 16]);
