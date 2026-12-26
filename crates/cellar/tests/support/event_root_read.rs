@@ -7,6 +7,7 @@
 
 use anyhow::{Context as _, Result};
 use bytes::Bytes;
+use cellar::node_log::{FollowerStore, TailRange, TailReq};
 use futures_util::{stream::BoxStream, StreamExt as _};
 use object_store::{path::Path, *};
 use std::sync::{
@@ -14,6 +15,9 @@ use std::sync::{
     Arc, Mutex,
 };
 use tokio::sync::Semaphore;
+
+/// A follower's row: sequence, cell, cell epoch, transaction and frame bytes.
+type Row = (u64, String, u64, u64, Vec<u8>);
 
 #[derive(Debug)]
 pub(super) struct RootReadCut {
@@ -250,6 +254,48 @@ pub(super) fn follower_proof(
         "no retained committed follower batch"
     );
     Ok(rows)
+}
+
+/// What a recovery would read from each follower in `proof`: its range and rows.
+///
+/// A seal moves acknowledged rows from the journal into a batch file, so file
+/// names alone cannot show whether a row was kept. This opens a private copy,
+/// because opening a follower's log folds its journal.
+pub(super) async fn follower_rows(
+    proof: &[(String, Vec<u8>)],
+    lease: &serde_json::Value,
+) -> Result<Vec<(String, TailRange, Vec<Row>)>> {
+    let part = |key: &str| lease[key].as_str().context("proof session missing");
+    let leader = format!(
+        "refusal-destination/{}/{}",
+        part("lineage")?,
+        part("generation")?
+    );
+    let copy = tempfile::tempdir()?;
+    let mut members = std::collections::BTreeSet::new();
+    for (name, bytes) in proof {
+        let (label, file) = name.split_once('/').context("invalid proof name")?;
+        let leaf = copy.path().join(label).join("peerlog").join(&leader);
+        std::fs::create_dir_all(&leaf)?;
+        std::fs::write(leaf.join(file), bytes)?;
+        members.insert(label);
+    }
+    let mut found = Vec::new();
+    for label in members {
+        let node = format!("refusal-{label}");
+        let store = FollowerStore::new(&copy.path().join(label), None, &node);
+        let leader = leader.clone();
+        let tail = store.tail(&TailReq { leader }).await?;
+        anyhow::ensure!(
+            tail.range.complete && !tail.entries.is_empty(),
+            "{node} cannot prove its retained rows: {:?}",
+            tail.range
+        );
+        let rows = tail.entries.into_iter();
+        let rows = rows.map(|row| (row.seq, row.cell, row.cell_epoch, row.txid, row.bytes));
+        found.push((label.to_owned(), tail.range, rows.collect()));
+    }
+    Ok(found)
 }
 
 // Fault-adapter contract only; these bytes are not a Cellar durability witness.

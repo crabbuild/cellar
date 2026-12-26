@@ -4,7 +4,7 @@
 //! proof, remove the old owner's disk, and audit recovery before receipt reuse.
 
 use super::event_clock_retention::{history, number, owner, pending, wall};
-use super::event_root_read::{follower_proof, RootReadCut};
+use super::event_root_read::{follower_proof, follower_rows, RootReadCut};
 use super::event_settlement_race::{fetch, settle, status};
 use super::event_unproven_ack::PublicationFault;
 use super::*;
@@ -1440,22 +1440,24 @@ async fn run_case(
                 // The stale response can legitimately let an in-flight gather
                 // seal followers and publish per-cell copies before its final
                 // root read refuses. That work cannot remove accepted bytes.
-                let before = proof_at_cut.lock().unwrap();
+                let (payload_before, followers_before) = proof_at_cut.lock().unwrap().clone();
                 ensure!(
-                    before.0.iter().all(|entry| payload_after.contains(entry)),
+                    payload_before
+                        .iter()
+                        .all(|entry| payload_after.contains(entry)),
                     "failed recovery removed or changed retained bucket proof"
                 );
-                let batches = |proof: &[(String, Vec<u8>)]| {
-                    proof
-                        .iter()
-                        .filter(|(name, _)| name.ends_with(".batch"))
-                        .cloned()
-                        .collect::<Vec<_>>()
-                };
-                ensure!(
-                    batches(&before.1) == batches(&followers_after),
-                    "failed recovery lost or changed the acknowledged follower batches"
-                );
+                let lease = old_lease.clone();
+                observer
+                    .run(async move {
+                        ensure!(
+                            follower_rows(&followers_before, &lease).await?
+                                == follower_rows(&followers_after, &lease).await?,
+                            "failed recovery lost or changed the acknowledged follower rows"
+                        );
+                        Ok::<_, anyhow::Error>(())
+                    })
+                    .await??;
             } else {
                 ensure!(
                     (payload_after, followers_after) == *proof_at_cut.lock().unwrap(),
