@@ -59,7 +59,9 @@ pub async fn execute(
     let original = n.group()?;
     let history = crate::queue_disaster::fresh(n)?;
     let namespace = &hex::encode(original.namespace.bytes());
-    let operation = ProposalId::new([40 + index as u8; 16])?;
+    // The CLI reserves 30..=65 for node grants and first-group work.
+    // Keep stable recovery requests and operations distinct across namespaces.
+    let operation = ProposalId::new([180 + index as u8; 16])?;
     let op = hex::encode(operation.bytes());
     let group = RaftFleetTransitionGroup {
         group_id: hex::encode(original.group.bytes()),
@@ -97,35 +99,45 @@ pub async fn execute(
         ensure!(config.slot == 0);
         let sources = ctrl
             .stable_recovery_sources(namespace, std::slice::from_ref(&group), BUDGET)
-            .await?;
+            .await
+            .context("stable recovery sources")?;
         ensure!(sources.groups == std::slice::from_ref(&group));
         let request = RaftFleetStableRecoveryRequest {
             catalog_id: ctrl.catalog_id().into(),
             namespace_id: namespace.clone(),
             operation_id: op.clone(),
-            request_id: hex::encode([60 + index as u8; 16]),
+            request_id: hex::encode([190 + index as u8; 16]),
             expected_revision: sources.fleet_revision,
             directory_digest: sources.directory_digest,
             groups: sources.groups,
         };
         ctrl.admit_stable_recovery(PRINCIPAL, namespace, &request, BUDGET)
-            .await?;
-        let basis = ctrl.stable_recovery_basis(namespace, &op, BUDGET).await?;
+            .await
+            .context("admit stable recovery")?;
+        let basis = ctrl
+            .stable_recovery_basis(namespace, &op, BUDGET)
+            .await
+            .context("stable recovery basis")?;
         let intent = ctrl
             .prepare_stable_recovery_hold(PRINCIPAL, &basis, &group, BUDGET)
-            .await?;
+            .await
+            .context("prepare stable recovery hold")?;
         let hold = ctrl
             .acquire_stable_recovery_hold(PRINCIPAL, &basis, &group, &intent, BUDGET)
-            .await?;
+            .await
+            .context("acquire stable recovery hold")?;
         let verified = ctrl
             .verify_stable_recovery_archives(PRINCIPAL, &basis, vec![hold], BUDGET)
-            .await?;
+            .await
+            .context("verify stable recovery archives")?;
         let intent = ctrl
             .stage_transition_recovery_intent(PRINCIPAL, &op, &verified, BUDGET)
-            .await?;
+            .await
+            .context("stage transition recovery intent")?;
         let (selection, challenge) = ctrl
             .transition_recovery_challenge(PRINCIPAL, namespace, &intent, BUDGET)
-            .await?;
+            .await
+            .context("transition recovery challenge")?;
         return Ok(
             json!({"selection":selection,"challenge":serde_json::from_slice::<Value>(&challenge)?}),
         );
@@ -147,7 +159,8 @@ pub async fn execute(
                 &authority.with_certificate(certificate)?,
                 BUDGET,
             )
-            .await?;
+            .await
+            .context("fence selected transition recovery")?;
         ensure!(
             fenced.archives().len() == 1
                 && fenced.archives()[0].marker().route().history == original
@@ -161,9 +174,11 @@ pub async fn execute(
         }
         let plan = ctrl
             .stage_transition_recovery_replacement(namespace, &fenced, vec![spec], BUDGET)
-            .await?;
+            .await
+            .context("stage transition recovery replacement")?;
         ctrl.reserve_transition_recovery_range(namespace, &fenced, &plan, history, BUDGET)
-            .await?;
+            .await
+            .context("reserve transition recovery range")?;
         return Ok(json!({"plan":plan.digest()}));
     }
     let digest: [u8; 32] = serde_json::from_value(body["plan"].clone())?;
@@ -186,10 +201,12 @@ pub async fn execute(
             );
             let prepared = local
                 .prepare_managed_recovery_seed(&fenced, &plan, &reservation, &pool, BUDGET)
-                .await?;
+                .await
+                .context("prepare managed recovery seed")?;
             let seed = local
                 .seed_managed_recovery_range(fenced, plan, reservation, prepared, BUDGET)
-                .await?;
+                .await
+                .context("seed managed recovery range")?;
             ensure!(
                 seed.route.history == history
                     && seed.member.get() == 11 + config.slot as u64
@@ -199,9 +216,11 @@ pub async fn execute(
         }
         let seeds = ctrl
             .select_transition_recovery_seed_quorums(namespace, &fenced, &plan, BUDGET)
-            .await?;
+            .await
+            .context("select transition recovery seed quorums")?;
         ctrl.publish_transition_recovery(namespace, &fenced, &plan, &seeds, BUDGET)
-            .await?;
+            .await
+            .context("publish transition recovery")?;
         return Ok(json!({"seeds":seeds.digest()}));
     }
     let request = FleetRecoveryAttachRequest {
@@ -214,7 +233,8 @@ pub async fn execute(
         "attach" => {
             local
                 .attach_managed_recovery_voter(request, history, BUDGET)
-                .await?;
+                .await
+                .context("attach managed recovery voter")?;
             Ok(json!({"ok":true}))
         }
         "leader" => {
@@ -225,7 +245,8 @@ pub async fn execute(
             let result = local
                 .group(history)?
                 .activate_managed_recovery(request, BUDGET)
-                .await?;
+                .await
+                .context("activate managed recovery")?;
             Ok(json!({"ok":result.is_some()}))
         }
         "settle" => {

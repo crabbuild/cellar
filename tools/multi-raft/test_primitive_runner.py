@@ -21,6 +21,7 @@ from unittest import mock
 import primitive_coverage as coverage
 import primitive_control as control
 import primitive_docker as docker
+import primitive_disaster as disaster
 import primitive_lab as lab
 import primitive_node_inventory as node_inventory
 import primitive_runner as runner
@@ -1713,6 +1714,53 @@ class FaultControlTests(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 mailbox.take()
             self.assertTrue(response.exists())
+
+
+class QueueDisasterTests(unittest.TestCase):
+    def setUp(self):
+        # Exercise the launch boundary without creating keys or Docker objects.
+        self.voters = [{
+            "slot": i, "container": f"owner-{i}", "disk": f"/root/{i}",
+            "identity": {key: f"{key}-{i}" for key in ("node", "disk", "process")},
+        } for i in range(6)]
+        self.driver = disaster.Recovery.__new__(disaster.Recovery)
+        self.driver.public = [7] * 32
+        self.driver.managed = False
+        self.driver.launcher = MagicMock()
+        self.driver.owner = SimpleNamespace(voters=self.voters, lab=MagicMock(), ident="fixture")
+
+    def test_disjoint_original_and_recovery_cohorts(self):
+        roster = [v["identity"] for v in self.voters]
+        for slot in range(6):
+            config = {}
+            self.driver.configure(config, slot, self.voters)
+            self.assertEqual(config["slot"], slot % 3)
+            self.assertEqual(config["voters"], roster[:3] if slot < 3 else roster[3:])
+            self.assertEqual(config["queue_disaster"]["replacement"], slot >= 3)
+            self.assertEqual(config["queue_disaster"]["targets"], [v["node"] for v in roster[3:]])
+        for key in ("node", "disk", "process"):
+            with self.subTest(key), patch.dict(roster[4], {key: roster[1][key]}):
+                with self.assertRaisesRegex(lab.RunnerError, "distinct voter"):
+                    self.driver.configure({}, 4, self.voters)
+
+    def test_incomplete_fence_never_erases_or_signs(self):
+        self.driver.owner.lab.run.return_value = json.dumps([{"digest": str(i)} for i in range(3)])
+        self.driver.launcher.revoke.return_value = [("owner-0", "disk-0"), ("owner-1", "disk-1"),
+                                                     ("owner-4", "disk-4")]
+        with self.assertRaisesRegex(lab.RunnerError, "Fence set differs"):
+            self.driver.restore("owner-0")
+        self.driver.owner.lab.docker.assert_not_called()
+        self.driver.launcher.certificate_payload.assert_not_called()
+
+    def test_managed_challenge_must_cover_every_writer(self):
+        self.driver.managed = True
+        self.driver.launcher.bind.return_value = [("owner-0", "disk-0")]
+        proof = {"challenge": {}, "selection": {"fence_digest": "a" * 64}}
+        with patch.object(self.driver, "stable", return_value=proof):
+            with self.assertRaisesRegex(lab.RunnerError, "every original writer"):
+                self.driver.restore("owner-0")
+        self.driver.launcher.fence.assert_not_called()
+        self.driver.launcher.certificate_payload.assert_not_called()
 
 
 class DockerContractTests(unittest.TestCase):

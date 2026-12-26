@@ -184,7 +184,8 @@ class Operator:
         for offset, verb in enumerate(("qualify", "activate")):
             revision = self.call("status")["observed_revision"]
             self.call("nodes", verb, node, "--attestation", attestation, "--operation-id",
-                      hex16(30 + 2 * index + offset), "--expected-revision", str(revision))
+                      hex16((30 if index < 4 else 150) + 2 * index + offset),
+                      "--expected-revision", str(revision))
 
     def provision(self, nodes, capacity, target="sql"):
         """Admit the three initial voters, then create both namespaces' first groups.

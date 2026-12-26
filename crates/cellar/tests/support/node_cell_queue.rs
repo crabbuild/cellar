@@ -69,12 +69,24 @@ async fn verify_renewal(bucket: &Bucket, node: &Node) -> Result<()> {
         "expired initial lease for {}",
         node.info().node
     );
-    tokio::time::sleep(Duration::from_millis(remaining)).await;
+    // Tokio sleeps use monotonic time. Cross the stored wall-clock
+    // boundary before reading the successor lease. The outer recovery
+    // deadline bounds this wait even across a backward clock step.
+    let mut delay = remaining;
+    while delay != 0 {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+        delay = initial.saturating_sub(cellar::ownership_store::now_ms());
+    }
     let renewed = lease_expiry(bucket, node).await?;
     let now = cellar::ownership_store::now_ms();
     ensure!(
-        now >= initial && renewed > now && node.is_ready().await?,
-        "no live renewal for {} across expiry {initial}",
+        now >= initial && renewed > now,
+        "no live renewal for {} across expiry {initial} at {now}, observed {renewed}",
+        node.info().node
+    );
+    ensure!(
+        node.is_ready().await?,
+        "node {} not ready after renewal",
         node.info().node
     );
     Ok(())

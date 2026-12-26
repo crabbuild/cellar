@@ -1,9 +1,10 @@
 # Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 """Closed inventory for one primitive deployment's cold restore."""
-import json
 import hashlib
+import json
 from pathlib import Path
+import secrets
 import shlex
 import sys
 import time
@@ -11,9 +12,8 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "perf"))
 from group_fence import Launcher, PURPOSE, fence_and_delete
 from managed_group_fence import ManagedLauncher
-from primitive_lab import Operator
+from primitive_lab import Operator, redact, require
 from raft_disaster import LABEL, command
-from primitive_lab import require, redact
 
 
 class Recovery:
@@ -31,9 +31,12 @@ class Recovery:
         self.public = list(data[12:])
 
     def configure(self, config, slot, voters):
+        require(len(voters) == 6 and slot in range(6)
+                and all(len({v["identity"][key] for v in voters}) == 6 for key in ("node", "disk", "process")),
+                "Recovery requires six distinct voter identities")
         start = 3 if slot >= 3 else 0
         roster = [v["identity"] for v in voters]
-        config.update(slot=slot-start, voters=roster[start:start+3], queue_disaster={
+        config.update(slot=slot - start, voters=roster[start:start + 3], queue_disaster={
             "public": self.public, "replacement": bool(start), "targets": [v["node"] for v in roster[3:]]})
 
         if self.managed:
@@ -64,7 +67,9 @@ class Recovery:
             require(self.managed, "Unplanned recovery launch")
             return self.launcher.launch(1, name, voter["disk"],
                 lambda: owner.lab.docker(*arguments, environment=environment), identity=identity)
-        volume = name + "-data"
+        # Report attempt ordinals can recur in another campaign. Never
+        # reuse a retained disk or treat it as part of this fence set.
+        volume = f"{name}-data-{secrets.token_hex(12)}"
         docker = owner.lab.docker
         label = f"{LABEL}={owner.ident}"
         require(volume not in docker("volume", "ls", "--format", "{{.Name}}").split(), "Existing volume")
@@ -126,7 +131,7 @@ class Recovery:
         self.operator(targets[0], "queue-publish")
         for voter in targets:
             owner.lab.docker("start", voter["container"])
-        owner.wait_events(targets, time.monotonic()+120)
+        owner.wait_events(targets, time.monotonic() + 120)
         for voter in targets:
             record = owner.identity(voter, voter["voter_sha256"])
             require(record["id"] == voter["plan"]["id"], "Recovery changed target identity")
@@ -135,7 +140,7 @@ class Recovery:
     def stable(self, slot, action, body):
         owner = self.owner
         address = owner.address(slot, "ingress")
-        code, out, err = owner.lab.guest(
+        code, out, _ = owner.lab.guest(
             f'printf "authorization: Bearer %s\\n" {shlex.quote(owner.secrets["token"])} | '
             'curl --noproxy "*" -sS --max-time 70 -H @- -H "Content-Type: application/json" '
             f'--data-binary {shlex.quote(json.dumps(body))} http://{address}/queue-stable/{action}\n',
@@ -199,5 +204,5 @@ class Recovery:
             owner.lab.push(v["disk"], {"released": (b"1", 0o600)})
         for v in targets:
             owner.start_container(v)
-        owner.wait_events(targets, time.monotonic()+120)
+        owner.wait_events(targets, time.monotonic() + 120)
         return {"process": process}
