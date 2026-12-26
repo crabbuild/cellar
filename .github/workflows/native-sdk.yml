@@ -17,6 +17,7 @@ on:
         default: qualification
         options:
           - qualification
+          - checkpoint-transfer
           - nightly
           - consumer-replay
           - clock-replay
@@ -102,6 +103,75 @@ jobs:
         run: python3 examples/native-unkernel/pdf/smoke.py
       - name: Resume an authenticated Linux checkpoint in a fresh process
         run: python3 examples/native-unkernel/checkpoint_smoke.py
+  checkpoint_export:
+    if: inputs.mode == 'checkpoint-transfer' || inputs.mode == 'qualification'
+    name: Save synthetic Linux checkpoint (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: aarch64, runner: ubuntu-22.04-arm }
+          - { arch: x86_64, runner: ubuntu-22.04 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build the native host and park a live Linux process
+        run: |
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          cargo build --locked -p cellar-container --features unkernel-wasmtime --example native-unkernel
+          python3 tools/qualification/unkernel/fetch.py
+          python3 examples/native-unkernel/checkpoint_smoke.py --export "$RUNNER_TEMP/fixture"
+          tar -C "$RUNNER_TEMP/fixture" -cf "$RUNNER_TEMP/cell.tar" cell state fixture.json
+      # Keep the native executable separate. Only the cell and encrypted
+      # guest state cross architectures, never a native module cache.
+      - uses: actions/upload-artifact@v6
+        with:
+          name: unkernel-cell-${{ matrix.arch }}
+          path: ${{ runner.temp }}/cell.tar
+          retention-days: 1
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v6
+        with:
+          name: unkernel-host-${{ matrix.arch }}
+          path: target/debug/examples/native-unkernel
+          retention-days: 1
+          if-no-files-found: error
+  checkpoint_restore:
+    needs: checkpoint_export
+    name: Resume Linux checkpoint (${{ matrix.source }} to ${{ matrix.destination }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { source: aarch64, destination: x86_64, runner: ubuntu-22.04 }
+          - { source: x86_64, destination: aarch64, runner: ubuntu-22.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: unkernel-host-${{ matrix.destination }}
+          path: ${{ runner.temp }}/host
+      - uses: actions/download-artifact@v7
+        with:
+          name: unkernel-cell-${{ matrix.source }}
+          path: ${{ runner.temp }}/transfer
+      - name: Verify live state and reject tampering and replay
+        run: |
+          test "$(uname -m)" = "${{ matrix.destination }}"
+          python3 tools/qualification/unkernel/fetch.py
+          chmod 700 "$RUNNER_TEMP/host/native-unkernel"
+          mkdir "$RUNNER_TEMP/received"
+          tar -C "$RUNNER_TEMP/received" -xf "$RUNNER_TEMP/transfer/cell.tar"
+          python3 examples/native-unkernel/checkpoint_smoke.py \
+            --binary "$RUNNER_TEMP/host/native-unkernel" --restore "$RUNNER_TEMP/received"
   filesystem_release:
     if: inputs.mode == 'qualification'
     name: Filesystem release application (${{ matrix.target }})
