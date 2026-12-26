@@ -5720,8 +5720,9 @@ impl NodeLogManager {
                     }
                     let waited_from = mono_ms();
                     let mut reported = waited_from;
-                    for delay in startup_retry::claim_polls() {
-                        crate::asyncrt::sleep(delay).await;
+                    loop {
+                        let deadline = startup_retry::next_claim_poll_ms(waited_from, mono_ms());
+                        crate::asyncrt::sleep_until(deadline).await;
                         let Some(current) = read_record(&self.bucket, dead).await? else {
                             return Ok(());
                         };
