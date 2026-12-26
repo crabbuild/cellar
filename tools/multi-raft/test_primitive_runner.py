@@ -969,8 +969,12 @@ class PlanningTests(unittest.TestCase):
             self.assertEqual(config.get("static_repair", False),
                              execution["scenario"] == "leader" and config["namespace"] == "unmanaged")
             self.assertEqual(config.get("physical_controls", False), execution["scenario"] in runner.QUEUE_LIFECYCLE)
-            self.assertEqual(runner.execution_slots(execution),
-                             (4 if execution["scenario"] == "leader" else 3, 3))
+            if execution["scenario"] == "movement" and config["namespace"] == "unmanaged":
+                with self.assertRaisesRegex(runner.RunnerError, "transfer controller"):
+                    runner.execution_slots(execution)
+            else:
+                self.assertEqual(runner.execution_slots(execution),
+                                 (4 if execution["scenario"] in {"leader", "movement"} else 3, 3))
 
     def test_cell_queue_compatibility_separates_native_and_guest_builds(self):
         plans = runner.plan(self.inventory, ["cell-queue"], ["compatibility"])

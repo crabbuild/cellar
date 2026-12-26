@@ -162,6 +162,8 @@ pub struct Config {
     pub queue_successor: bool,
     #[serde(default)]
     pub queue_archive: bool,
+    #[serde(default)]
+    pub queue_movement: bool,
     /// Private file holding the application bearer token.
     pub token: PathBuf,
     /// Private file holding the 32-byte version-signing key, hex encoded.

@@ -22,6 +22,7 @@ mod events;
 mod ingress;
 mod kv;
 mod queue_callback;
+mod queue_movement;
 mod replacement_diagnostic;
 mod sql;
 mod static_repair;
@@ -258,6 +259,13 @@ fn serve() -> Result<()> {
                     .lock()
                     .map_err(|_| anyhow::anyhow!("startup state poisoned"))?
                     .clone();
+                if config.queue_movement {
+                    ingress
+                        .movement
+                        .lock()
+                        .await
+                        .configure(declarations.clone());
+                }
                 if let Some(admin) = &config.admin {
                     let mut operator =
                         managed::operator(&config, admin, &domain, &service, &declarations).await?;

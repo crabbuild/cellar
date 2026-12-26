@@ -49,7 +49,7 @@ fn submit(ctx: &CommandContext<'_>, payload: &[u8]) -> Result<Vec<u8>> {
     let (cut, path) = input.split_once('/').unwrap_or(("retry", input));
     ensure!(matches!(
         cut,
-        "retry" | "clock" | "leader" | "bounds" | "archive" | "redeploy" | "idle"
+        "retry" | "clock" | "leader" | "bounds" | "archive" | "redeploy" | "idle" | "movement"
     ));
     ensure!(PATHS.contains(&path));
     let storage = ctx.storage()?;
@@ -103,11 +103,12 @@ fn submit(ctx: &CommandContext<'_>, payload: &[u8]) -> Result<Vec<u8>> {
         let restored = manual.pop()?.context("missing restored job")?;
         ensure!(restored.id == id && restored.body == serde_json::to_vec(path)?);
         ensure!(manual.pop()?.is_none());
-        let deferred = matches!(cut, "redeploy" | "idle");
+        let deferred = matches!(cut, "redeploy" | "idle" | "movement");
         let at = cellar::asyncrt::wall_ms()
             + match cut {
                 "clock" => 8_000,
                 "redeploy" | "idle" => 30_000,
+                "movement" => 120_000,
                 _ => 0,
             };
         let job = tx
@@ -148,7 +149,7 @@ pub async fn deliver(
         let cut = tx
             .get_json(&format!("cut/{path}"))?
             .context("missing cut")?;
-        if cut == "redeploy" || cut == "idle" {
+        if cut == "redeploy" || cut == "idle" || cut == "movement" {
             ensure!(job.queue == path);
             ensure!(
                 successor == (cut == "redeploy"),
@@ -189,7 +190,7 @@ pub async fn deliver(
                     .get_json(&format!("accepted/{path}"))?
                     .context("missing command")?;
                 tx.put_json(&format!("completed/{path}"), &accepted)?;
-                if cut == "idle" {
+                if cut == "idle" || cut == "movement" {
                     completed = Some(accepted.as_str().context("command ID")?.to_owned());
                 }
             }

@@ -84,7 +84,12 @@ async fn managed_park(d: &Deployment, group: &crate::primitive_leader::Group) ->
 }
 
 impl Jobs {
-    async fn pending(&mut self, d: &Deployment, faults: &mut Faults, cut: &str) -> Result<Value> {
+    pub(super) async fn pending(
+        &mut self,
+        d: &Deployment,
+        faults: &mut Faults,
+        cut: &str,
+    ) -> Result<Value> {
         for (slot, path) in Path::APPLICATION.into_iter().enumerate() {
             self.submit(d, slot, path, faults, cut).await?;
         }

@@ -194,7 +194,7 @@ pub async fn prepare_namespaces(
         data: tokio::net::TcpListener::bind(peer.data_address).await?,
         query: tokio::net::TcpListener::bind(peer.query_address).await?,
     };
-    let shared = limits(config.target);
+    let shared = node_limits(&config);
     let mut log = ReplicaLogOptions::new(
         native.data_dir.join("raft"),
         peer.node,
@@ -273,6 +273,19 @@ pub async fn prepare_namespaces(
         versions: config.versions()?,
     };
     Ok((cells, declarations))
+}
+
+pub fn node_limits(config: &Config) -> cellar::raft::hosting::CellGroupNodeLimits {
+    let mut shared = limits(config.target);
+    if config.queue_movement {
+        // Two children can coexist with their sealed parents until retirement.
+        shared.controller.max_groups += 3;
+        shared.directory.max_groups = 4;
+        if let Some(checkpoints) = &mut shared.checkpoints {
+            checkpoints.max_sources += 3;
+        }
+    }
+    shared
 }
 
 async fn inspect(service: &RaftCells, node: NodeId, revision: u64) -> Result<RaftHostObservation> {

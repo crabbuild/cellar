@@ -643,6 +643,7 @@ macro_rules! cell_queue_cases {
 }
 
 cell_queue_cases! {
+    primitives_split_merge_placement_and_wakeup,
     primitives_archive_outage_reclaim_and_recovery,
     primitives_due_work_recovery_without_requests,
     primitives_schema_definition_and_deployment_changes,
@@ -692,8 +693,6 @@ blocked_cases! {
         "blocked: no stateless binding acceptance driver; the retry probe is diagnostic",
     primitives_public_sdk_native_axum_cli_admin =>
         "blocked: no public ingress driver for the CLI and admin paths",
-    primitives_split_merge_placement_and_wakeup =>
-        "blocked: no movement fault driver",
     primitives_zero_quorum_fresh_incarnation =>
         "blocked: no zero-quorum disaster driver",
     primitives_activation_storage_backend_bridge =>

@@ -177,7 +177,7 @@ For CellQueue, run `python3 tools/multi-raft/cell_queue_rustfs.py` with
 [restart test](../../crates/cellar/tests/support/node_cell_queue.rs) uses a
 fresh store and the ten-second Fleet node lease.
 
-Fleet checks cold cell readiness with a read-only RPC before submitting the
+Fleet checks cold cell readiness with a read-only request before submitting the
 enqueue once. After restart, both tests require automatic redelivery without a business request
 and verify that the new owner and any witness renew their leases past the
 first observed expiry.
@@ -191,6 +191,27 @@ python3 tools/multi-raft/primitive_runner.py plan --entry cell-queue --namespace
 Select one feature per Docker run with `--only` and the planned execution
 names. The image's `QUEUE_FEATURE` build argument must match `native`,
 `native-no-default` or `mixed`. Mixed also requires `QUALIFICATION_SQL_REPLY_LOSS=1`.
+
+For the ordinary Python and JavaScript runs, build the `cell-queue-python`
+or `cell-queue-javascript` target from the same source revision.
+
+```sh
+for language in python javascript; do
+  git archive HEAD | docker build --target "cell-queue-$language" \
+    --build-arg SOURCE_REVISION="$(git rev-parse HEAD)" \
+    -f tools/multi-raft/primitive.Dockerfile -t "cellar-cell-queue:$language" -
+done
+```
+
+The [Python](../../examples/primitive-guest-storage/cell_queue.py) and
+[JavaScript](../../examples/primitive-guest-storage/cell_queue.mjs) handlers
+use the SDK cell fetch binding. The Rust account owns the transactional
+queue. The report stores each handler separately from its host executable.
+
+The `due-work` driver parks an RF3 group after losing a leader. Managed
+groups need a fleet reservation. Unmanaged groups require the exact applied
+position and membership revision. The driver waits for completion signals
+from the workers before querying the cell.
 
 During Docker events activation, the runner checks all voters together and
 restarts exited peers on retained disks within the original limits. If both peers have restarted, one exits again

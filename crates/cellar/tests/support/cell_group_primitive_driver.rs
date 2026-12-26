@@ -809,6 +809,7 @@ pub(super) async fn run_execution(
                     | "nested"
                     | "shutdown"
                     | "redeploy"
+                    | "movement"
                     | "due-work"
                     | "archive"
             ) && entries.len() == 1
@@ -834,7 +835,8 @@ pub(super) async fn run_execution(
     let use_operator = entries.contains("kv-operator-revisions")
         || entries.contains("queue")
         || entries.contains("event-catalog");
-    let deployment = Deployment::open(&execution, leader, use_operator).await?;
+    let deployment =
+        Deployment::open(&execution, leader || scenario == "movement", use_operator).await?;
     let mut faults = Faults::default();
     for driver in &mut drivers {
         driver.prepare(&deployment).await?;
@@ -875,7 +877,7 @@ pub(super) async fn run_execution(
         .await?
     } else if matches!(
         scenario.as_str(),
-        "callback" | "nested" | "shutdown" | "redeploy" | "due-work" | "archive"
+        "callback" | "nested" | "shutdown" | "redeploy" | "due-work" | "archive" | "movement"
     ) {
         for driver in &mut drivers {
             driver

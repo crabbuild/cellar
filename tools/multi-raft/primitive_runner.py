@@ -94,7 +94,7 @@ PROBE_COMPLETION = {
 # container identity before the test starts its daemon.
 SLOTS = {"retry": (3, 3), "leader": (4, 3), "movement": (4, 3), "archive": (4, 3),
          "disaster": (6, 3), "shutdown": (3, 3), "clock": (3, 3)}
-QUEUE_LIFECYCLE = {"callback", "nested", "shutdown", "redeploy", "due-work", "archive"}
+QUEUE_LIFECYCLE = {"movement", "callback", "nested", "shutdown", "redeploy", "due-work", "archive"}
 EVENT_DEPLOYMENT_ENTRIES = {"outbox-inbox", "event-stream", "event-catalog", "cell-event-log", "cell-kv-sql", "cell-storage", "cell-queue"}
 RETRY_ENTRIES = {"sql-binding", "kv-binding", "kv-operator-revisions", "kv-stateless-identity", "queue",
                  *EVENT_DEPLOYMENT_ENTRIES}
@@ -235,6 +235,8 @@ def voter_deployment(planned):
     queue_retry = (planned["entry"], planned["scenario"]) == ("queue", "retry")
     # The EventStream driver redeploys every voter onto a declared successor.
     queue_lifecycle = planned["entry"] == "cell-queue" and planned["scenario"] in QUEUE_LIFECYCLE
+    if queue_lifecycle and planned["scenario"] == "movement":
+        deployment["queue_movement"] = True
     if queue_lifecycle and planned["scenario"] == "redeploy":
         deployment["queue_redeploy"] = True
     if queue_lifecycle and planned["scenario"] == "archive":
@@ -415,6 +417,10 @@ def execution_slots(planned):
         require(backend in ("fleet", "bucket", "cell-group-raft"), "Unexpected queue backend")
         return (3, 3) if backend == "cell-group-raft" else (1, 1)
     if planned.get("entry") == "cell-queue" and planned["scenario"] in QUEUE_LIFECYCLE | {"bounds"}:
+        if planned["scenario"] == "movement":
+            require(planned["deployment"]["namespace"] == "managed",
+                    "Unmanaged movement needs a physical transfer controller")
+            return 4, 3
         return 3, 3
     require(planned["scenario"] in SLOTS, f"No slot plan for {planned['scenario']}")
     slots, initial = SLOTS[planned["scenario"]]

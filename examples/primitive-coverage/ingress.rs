@@ -51,6 +51,7 @@ pub struct Ingress {
     effects: Option<Arc<crate::events::Effects>>,
     #[cfg(feature = "qualification-sql-reply-loss")]
     event_fault: Option<cellar_primitive_coverage::event_append_reply_loss::Fault>,
+    pub movement: tokio::sync::Mutex<crate::queue_movement::Controller>,
     standby_origin: Option<(NodeId, FleetCatalog)>,
 }
 
@@ -115,6 +116,7 @@ impl Ingress {
                 .is_some()
                 .then(|| cellar_primitive_coverage::event_append_reply_loss::Fault::new(config)),
             effects,
+            movement: Default::default(),
             standby_origin,
             deployment,
         }))
@@ -501,6 +503,25 @@ struct ParkRequest {
     term: u64,
     applied: u64,
     membership_revision: u64,
+}
+
+async fn queue_transition(
+    State(ingress): State<Arc<Ingress>>,
+    headers: HeaderMap,
+    Path(action): Path<String>,
+    Json(body): Json<Value>,
+) -> Reply {
+    let service = match ingress.service(&headers) {
+        Ok(service) => service,
+        Err(reply) => return reply,
+    };
+    let mut controller = ingress.movement.lock().await;
+    match Box::pin(controller.execute(&ingress.config, &ingress.domain, &service, &action, body))
+        .await
+    {
+        Ok(value) => (StatusCode::OK, Json(value)),
+        Err(error) => failure(StatusCode::CONFLICT, &format!("{error:#}"), true),
+    }
 }
 
 async fn queue_park(
@@ -1180,6 +1201,7 @@ pub fn router(ingress: Arc<Ingress>) -> Router {
                 post(static_repair),
             )
             .route("/queue-park", post(queue_park))
+            .route("/queue-transition/{action}", post(queue_transition))
             .route("/queue-archive/{action}", post(queue_archive))
             .route("/queue-deployment", get(queue_deployment))
             .route("/queue-callback/{action}", post(queue_callback))

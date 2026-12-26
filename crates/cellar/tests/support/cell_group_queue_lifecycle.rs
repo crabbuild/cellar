@@ -221,6 +221,9 @@ impl Jobs {
     ) -> Result<()> {
         self.scoped_lifecycle = scenario != "archive";
         let mut lab = Lab::open(plan)?;
+        if scenario == "movement" {
+            return self.movement(d, &mut lab, faults).await;
+        }
         if scenario == "archive" {
             return self.archive(d, plan, &mut lab, faults).await;
         }

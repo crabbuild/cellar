@@ -314,6 +314,8 @@ class Docker:
             config = slot_configuration(voter["slot"], self.mode, self.deployment, paths, store,
                                         self.address(voter["slot"], "ingress"), admin,
                                         [other["identity"] for other in voters])
+            if self.deployment.get("queue_movement"):
+                config["queue_movement"] = True
             if self.deployment.get("queue_archive"):
                 config["queue_archive"] = True
             if self.deployment.get("case12"):
