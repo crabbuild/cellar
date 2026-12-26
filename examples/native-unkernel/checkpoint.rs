@@ -28,8 +28,12 @@ impl Cell for Worker {
                 return Ok(Output::Done);
             };
             let output = if self.save {
-                let setup =
-                    "sleep 3600 </dev/null >/dev/null 2>&1 & echo $! > /tmp/pid; cat /tmp/pid";
+                // Only the running process retains this random marker in the guest.
+                let setup = r#"marker=$(cat /proc/sys/kernel/random/uuid)
+                    VM_MARKER="$marker" sleep 3600 </dev/null >/dev/null 2>&1 &
+                    echo $! > /tmp/pid
+                    cat /tmp/pid
+                    echo "$marker""#;
                 let (out, bytes) = self
                     .compute
                     .checkpoint_portable(&context, Job::new(["sh", "-ec", setup]))
@@ -43,7 +47,11 @@ impl Cell for Worker {
                     .unwrap()
                     .take()
                     .context("missing checkpoint")?;
-                let verify = r#"pid=$(cat /tmp/pid); kill -0 "$pid"; test "$(cat /proc/$pid/comm)" = sleep; cat /tmp/pid"#;
+                let verify = r#"pid=$(cat /tmp/pid)
+                    kill -0 "$pid"
+                    test "$(cat /proc/$pid/comm)" = sleep
+                    echo "$pid"
+                    tr '\000' '\n' < "/proc/$pid/environ" | sed -n 's/^VM_MARKER=//p'"#;
                 self.compute
                     .resume_portable(&context, bytes, Job::new(["sh", "-ec", verify]))
                     .await?
@@ -53,9 +61,14 @@ impl Cell for Worker {
                 "checkpoint job failed: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            let pid: u32 = std::str::from_utf8(&output.stdout)?.trim().parse()?;
+            let (pid, marker) = std::str::from_utf8(&output.stdout)?
+                .trim()
+                .split_once('\n')
+                .context("guest process marker missing")?;
+            let pid: u32 = pid.parse()?;
+            ensure!(marker.len() == 36, "invalid guest process marker");
             Ok(Output::Http(
-                Response::from_json(&json!({"pid":pid}))?.into_http(&context)?,
+                Response::from_json(&json!({"pid":pid,"marker":marker}))?.into_http(&context)?,
             ))
         })
     }

@@ -63,6 +63,9 @@ impl Client {
 
     pub async fn connect(&self) -> Result<Stream> {
         // Only retry a refused vsock handshake before any OPEN payload.
+        // kwtty normally starts shortly after vsock. Probe more frequently
+        // during the first few handshakes, then back off for slow boots.
+        let mut early = 8;
         loop {
             let port = self.next.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = channel::unbounded_channel();
@@ -80,7 +83,13 @@ impl Client {
             if opened.await.is_ok() {
                 return Ok(s);
             }
-            asyncrt::sleep(Duration::from_millis(20)).await;
+            let delay = if early > 0 {
+                early -= 1;
+                2
+            } else {
+                20
+            };
+            asyncrt::sleep(Duration::from_millis(delay)).await;
         }
     }
 }
