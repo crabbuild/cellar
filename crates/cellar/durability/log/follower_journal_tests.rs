@@ -376,7 +376,7 @@ async fn interrupted_refill_recovers_from_the_inactive_checkpoint() -> anyhow::R
                 assert!(store.append(request(seq, 64)).await.ok);
             }
             let dir = store.dir(LEADER);
-            let saved = store.checkpoint_active(LEADER)?.unwrap();
+            let (saved, _) = store.checkpoint_active(LEADER)?.unwrap();
             assert!(saved == state(3));
             assert!(!store.journals.lock().unwrap().contains_key(LEADER));
             drop(store);
@@ -796,6 +796,11 @@ async fn contiguous_entries_share_both_barriers_and_survive_cold_recovery() -> a
             assert_eq!(reply.epoch, Some(7));
             assert_eq!(store.latency.sync_a.snapshot()["count"], 1);
             assert_eq!(store.latency.sync_b.snapshot()["count"], 1);
+            let metrics = super::super::latency::Sender::default();
+            assert!(metrics.follower.set(store.latency.clone()).is_ok());
+            let snapshot = metrics.snapshot();
+            assert_eq!(snapshot["follower"]["committed_entries"], 4);
+            assert_eq!(snapshot["follower"]["singleton_commits"], 0);
             drop(store);
             let saved = fresh().tail(&tail()).await?;
             assert!(saved.range.complete);
@@ -805,6 +810,46 @@ async fn contiguous_entries_share_both_barriers_and_survive_cold_recovery() -> a
                 assert_eq!(entry.seq, i as u64 + 1);
                 assert_eq!(entry.bytes, vec![i as u8 + 1; 8]);
             }
+            anyhow::Ok(())
+        })
+        .await?;
+    domain.shutdown().await;
+    result
+}
+
+#[tokio::test]
+async fn only_an_unchanged_warm_probe_can_reuse_the_fold_barrier() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let domain = test_domain(root.path())?;
+    let result = domain
+        .run(async {
+            let fresh = || FollowerStore::new(root.path(), None, "node");
+            let store = fresh();
+            store.persist(LEADER, state(0))?;
+            for seq in 1..=2 {
+                assert!(store.append(request(seq, 8)).await.ok);
+            }
+            assert!(store
+                .journal_commit(LEADER, state(2), state(2), &[])?
+                .is_some());
+            assert!(store
+                .journal_commit(LEADER, state(2), state(2), &[])?
+                .is_none());
+            assert_eq!(fresh().tail(&tail()).await?.range.end, 2);
+            assert!(store.append(request(3, 8)).await.ok);
+            let mut changed = state(3);
+            changed.base = 1;
+            assert!(store
+                .journal_commit(LEADER, state(3), changed, &[])?
+                .is_none());
+            let mut probe = request(4, 8);
+            probe.entries.clear();
+            probe.truncate_to = 1;
+            assert!(store.append(probe).await.ok);
+            drop(store);
+            let saved = fresh().tail(&tail()).await?;
+            assert_eq!(saved.range.end, 3);
+            assert_eq!(saved.range.base, 1);
             anyhow::Ok(())
         })
         .await?;

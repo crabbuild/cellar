@@ -50,7 +50,9 @@ For small appends under a durable root, each session can use two 1 MiB
 [journals](../../crates/cellar/durability/log/follower_journal.rs)
 on the same disk. After syncing the first copy, the follower publishes the end
 and chain in an extra 1 MiB region of the second file and syncs it before
-confirmation.
+confirmation. On Linux, direct file I/O uses data sync for these fixed-size
+overwrites. Initialization, rollover and checkpoint publication retain full
+syncs. Other providers default to full sync for overwrites too.
 
 Recovery can use either valid copy. Before publication, a torn append leaves
 the previous prefix recoverable. Any publication without a valid copy blocks

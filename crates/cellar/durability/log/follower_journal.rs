@@ -5,7 +5,7 @@
 //! Two independent files each carry the entire transition. Their names and
 //! initialized storage are durable before state.json authorizes use. Each
 //! record starts on a fresh block. A reply requires both original handles to
-//! have completed a full sync. Only after the first sync may the second
+//! have persisted their updates. Only after the first sync may the second
 //! file publish an independent end on its own fresh block.
 //! No name changes on the steady-state path.
 //! Checkpointing makes the retained rows and the new, independent end durable
@@ -272,11 +272,11 @@ fn sync_pair(
     now: impl Fn() -> u64,
 ) -> std::io::Result<(u64, u64, u64)> {
     let first = now();
-    a.sync_all()?;
+    a.sync_overwrite()?;
     let synced = now();
     b.write_all_at_window((LIMIT + offset) as u64, proof)?;
     let second = now();
-    b.sync_all()?;
+    b.sync_overwrite()?;
     let done = now();
     Ok((
         synced.saturating_sub(first),
@@ -379,7 +379,7 @@ impl FollowerStore {
             // Do not touch either old image until its rows, inactive state
             // and directory entry are durable. The names stay linked, so a
             // crash during refill only exposes spent files beside that state.
-            let saved = self
+            let (saved, _) = self
                 .checkpoint_active(leader)?
                 .context("missing follower rollover cursor")?;
             ensure!(saved == state, "unexpected follower rollover checkpoint");
@@ -422,6 +422,17 @@ impl FollowerStore {
             + COMMITTED_BATCH_OVERHEAD
             + HEADER
             + TRAILER;
+        if entries.is_empty() && previous == state {
+            // A warm probe already gets a fresh batch, state and directory
+            // barrier from the fold. Never substitute a cached end for it.
+            let Some((saved, timing)) = self.checkpoint_active(leader)? else {
+                return Ok(None);
+            };
+            ensure!(saved == state, "unexpected follower probe checkpoint");
+            self.discard_pair(leader);
+            self.cache_state(leader, saved);
+            return Ok(Some(timing));
+        }
         if entries.is_empty() || previous.end == 0 || cost > LIMIT / 4 {
             self.checkpoint_journal(leader)?;
             return Ok(None);
@@ -503,7 +514,10 @@ impl FollowerStore {
         })
     }
 
-    fn checkpoint_active(&self, leader: &str) -> anyhow::Result<Option<FollowerState>> {
+    fn checkpoint_active(
+        &self,
+        leader: &str,
+    ) -> anyhow::Result<Option<(FollowerState, FollowerPersistTiming)>> {
         let cursor = self
             .journals
             .lock()
@@ -550,7 +564,7 @@ impl FollowerStore {
         checkpoint: FollowerState,
         fs: &dyn FileSystem,
     ) -> anyhow::Result<FollowerState> {
-        let state = self.fold_journal(leader, checkpoint, None, fs)?;
+        let (state, _) = self.fold_journal(leader, checkpoint, None, fs)?;
         self.discard_pair(leader);
         Ok(state)
     }
@@ -561,7 +575,7 @@ impl FollowerStore {
         checkpoint: FollowerState,
         expected: Option<Cursor>,
         fs: &dyn FileSystem,
-    ) -> anyhow::Result<FollowerState> {
+    ) -> anyhow::Result<(FollowerState, FollowerPersistTiming)> {
         let dir = self.dir(leader);
         let read = |i: usize| -> anyhow::Result<_> {
             let image = follower_file::read(fs, &dir.join(NAMES[i]), SIZES[i], "follower journal")?
@@ -598,8 +612,8 @@ impl FollowerStore {
         } else {
             None
         };
-        self.persist_timed(leader, state, path.as_deref(), false)?;
+        let timing = self.persist_timed(leader, state, path.as_deref(), false)?;
         let _ = self.remove_entries_below(leader, state.base);
-        Ok(state)
+        Ok((state, timing))
     }
 }

@@ -2520,7 +2520,7 @@ impl FollowerStore {
                     entry_write_us = elapsed.write_us,
                     state_write_us = 0,
                     state_fsync_us = elapsed.fsync_us,
-                    state_rename_us = 0,
+                    state_rename_us = elapsed.rename_us,
                     state_directory_us = elapsed.directory_us,
                     "follower persisted journal append"
                 );

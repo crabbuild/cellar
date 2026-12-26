@@ -226,3 +226,47 @@ fn dispatch_observes_both_ends_of_a_batch() {
     assert_eq!(http["rounds"], 2);
     assert_eq!(http["entries"], 2);
 }
+
+#[tokio::test]
+async fn starting_a_batch_neither_confirms_jobs_nor_discards_the_carry() {
+    let metrics = super::super::latency::Sender::default();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (first, mut proof) = job(1);
+    tx.send(first).unwrap();
+    tx.send(job(3).0).unwrap();
+    let mut carry = None;
+    let first = LaneBatch::receive(&mut rx, &mut carry).await.unwrap();
+    metrics.dispatched(&first, 1);
+    assert!(matches!(
+        proof.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    let next = LaneBatch::receive(&mut rx, &mut carry).await.unwrap();
+    assert_eq!(next.last_seq(), 3);
+    drop(first);
+    assert!(proof.await.is_err());
+}
+
+#[tokio::test]
+async fn busy_lane_batches_three_singletons_without_granting_early_credit() {
+    let metrics = super::super::latency::Sender::default();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let first = LaneBatch::from(job(1).0);
+    metrics.dispatched(&first, 0);
+    let mut replies = Vec::new();
+    for seq in 2..=4 {
+        let (job, response) = job(seq);
+        tx.send(job).unwrap();
+        replies.push(response);
+    }
+    let next = LaneBatch::receive(&mut rx, &mut None).await.unwrap();
+    assert_eq!(next.entry_count(), 3);
+    assert_eq!(next.last_seq(), 4);
+    metrics.dispatched(&next, 10);
+    for mut response in replies {
+        assert!(matches!(
+            response.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+    }
+}

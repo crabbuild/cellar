@@ -122,6 +122,14 @@ pub trait HostFileIo: Send {
         Ok(())
     }
 
+    /// Persist overwritten data and all metadata required to recover it.
+    /// Callers must have durably initialized the file and its name, and
+    /// must stay within the initialized extent. Providers may always use
+    /// a full sync. An error leaves durability uncertain.
+    fn sync_overwrite(&mut self) -> io::Result<()> {
+        self.sync_all()
+    }
+
     fn sync_all(&mut self) -> io::Result<()>;
 
     /// The file's current length, from the open handle (an `fstat`, not a
@@ -235,6 +243,13 @@ impl HostFile {
             return Ok(());
         }
         let result = self.inner.write_all_at_window(offset, bytes);
+        self.record_activity(result)
+    }
+
+    /// Persist an in-place update to a durably initialized file.
+    /// See [HostFileIo::sync_overwrite] for the required preconditions.
+    pub fn sync_overwrite(&mut self) -> io::Result<()> {
+        let result = self.inner.sync_overwrite();
         self.record_activity(result)
     }
 
@@ -568,6 +583,11 @@ impl HostFileIo for DirectFile {
             self.file.read_exact(&mut bytes)?;
         }
         Ok(bytes)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn sync_overwrite(&mut self) -> io::Result<()> {
+        self.file.sync_data()
     }
 
     fn sync_all(&mut self) -> io::Result<()> {
