@@ -76,6 +76,17 @@ def validate(data, spec, meta):
             and state.get("pipeline") == expected_depth,
             f"{node} pipeline mismatch",
         )
+        # The override is a request. Check the independently observed startup
+        # value when available. Old binaries did not log their default depth.
+        if "observed_pipeline" in state and spec["engine"] != "cello":
+            observed = state["observed_pipeline"]
+            if expected_depth is not None or (
+                meta.get("transport") and observed is not None
+            ):
+                require(
+                    observed == (expected_depth or 4),
+                    f"{node} observed pipeline mismatch",
+                )
         if meta.get("transport") and spec["engine"] != "cello":
             require(
                 state.get("transport") == spec["mode"],

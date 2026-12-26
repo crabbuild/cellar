@@ -192,6 +192,23 @@ class FleetComparison(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "pipeline"):
             perf.validate(data, candidate, self.meta)
 
+    def test_matched_pipeline_checks_observed_depth(self):
+        for mode in ("http", "stream"):
+            spec = perf.schedule(1, "serial", mode)[1]
+            meta = dict(self.meta, transport=mode)
+            data = trial(spec)
+            for node in data["nodes"].values():
+                node.update(transport=mode, observed_pipeline=4)
+            perf.validate(data, spec, meta)
+            data["nodes"]["n2"]["observed_pipeline"] = 8
+            with self.assertRaisesRegex(ValueError, "observed pipeline"):
+                perf.validate(data, spec, meta)
+        data = trial(self.plan[1])
+        for node in data["nodes"].values():
+            node.update(pipeline=8, observed_pipeline=None)
+        with self.assertRaisesRegex(ValueError, "observed pipeline"):
+            perf.validate(data, self.plan[1], dict(self.meta, candidate_pipeline=8))
+
     def test_rejects_bad_evidence(self):
         for message, path, value in [
             ("epoch", ("end", "n2", "epoch"), 2),

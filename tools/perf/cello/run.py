@@ -74,7 +74,7 @@ def audit(lab, node, bucket, pipeline, transport):
         f"grep -Eic ' ERROR |panic|fenced|shortfall|degraded' {bucket}.log || test $? = 1",
     )
     timing = (state.get("durability") or {}).get("replication_latency")
-    selected = None
+    depth = selected = None
     if pipeline is not None or transport is not None:
         # Verify what the guest actually selected, including old binaries
         # which silently ignore the benchmark setting.
@@ -96,10 +96,13 @@ for line in open(sys.argv[1]):
             raise ValueError("candidate pipeline was not applied")
         if transport is not None and selected != transport:
             raise ValueError("requested transport was not applied")
+        if transport == "http" and pipeline is None and depth not in (None, 4):
+            raise ValueError("matched HTTP requires default pipeline depth four")
         if transport == "stream" and depth not in (None, 4):
             raise ValueError("matched streams require pipeline depth four")
     return {
         "pipeline": pipeline,
+        "observed_pipeline": depth,
         "transport": selected,
         "replication_latency": timing,
         "owned": state["owned_cells"],
