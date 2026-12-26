@@ -152,6 +152,23 @@ impl Cell for Root {
                     );
                 }
                 #[cfg(feature = "unkernel-wasmtime")]
+                "template-missing-root-marker" => {
+                    // A trusted setup can change the root marker after the cold
+                    // boot check. No user job may run on the resulting clone.
+                    let setup = Job::new(["sh", "-ec", ": > /run/kw-base"]);
+                    let template = self.0.prepare(&context, setup).await?;
+                    let error = self
+                        .0
+                        .run_prepared(&context, &template, Job::new(["true"]))
+                        .await
+                        .unwrap_err();
+                    ensure!(
+                        format!("{error:#}").contains("configured root failed to boot"),
+                        "{error:#}"
+                    );
+                    ensure!(self.0.active_guests() == 0);
+                }
+                #[cfg(feature = "unkernel-wasmtime")]
                 "template-setup" => {
                     let failed = self
                         .0
@@ -221,7 +238,14 @@ impl Cell for Root {
                         let (status, ()) = futures_util::join!(work, abort);
                         ensure!(status.unwrap_err().is::<cellar_container::Cancelled>());
                         ensure!(self.0.active_guests() == 0);
-                        ensure!(run(Job::new(["false"])).await?.exit_code != 0);
+                        let start = cellar::asyncrt::instant();
+                        let (failed, startup) = self
+                            .0
+                            .run_prepared_timed(&context, &template, Job::new(["false"]))
+                            .await?;
+                        ensure!(failed.exit_code != 0);
+                        ensure!(!startup.is_zero() && startup <= start.elapsed());
+                        ensure!(self.0.active_guests() == 0);
                         template.clone().invalidate();
                         ensure!(template.retained_bytes() == 0);
                         ensure!(run(Job::new(["true"])).await.is_err());
@@ -1103,7 +1127,14 @@ async fn verified_linux_distributions() -> Result<()> {
             )?;
             let config =
                 Config::wasmtime("Counter", Arc::new(custom), Ownership::LocalChecksAndExpiry)?;
-            exercise(&tempfile::tempdir()?, config, 1, 120, &[(name, 0)]).await?;
+            exercise(
+                &tempfile::tempdir()?,
+                config,
+                1,
+                120,
+                &[(name, 0), ("template-missing-root-marker", 0)],
+            )
+            .await?;
         }
         let image = Image::compile_cached(&kernel, cache.path())?.with_distro(distro, disk)?;
         ensure!(image.cache_hit(), "expected cached kernel for {name}");

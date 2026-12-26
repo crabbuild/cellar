@@ -48,16 +48,16 @@ impl Cell for Probe {
             };
             if matches!(request.method.as_str(), "PUT" | "PATCH") {
                 let start = cellar::asyncrt::instant();
-                let retained_bytes = if request.method == "PUT" {
+                let (retained_bytes, boot_us) = if request.method == "PUT" {
                     let template = self.compute.prepare(&context, Job::new(["true"])).await?;
                     let size = template.retained_bytes();
                     ensure!(self.template.set(template).is_ok(), "duplicate prepare");
-                    Some(size)
+                    (Some(size), None)
                 } else {
                     let template = self.template.get().context("template unavailable")?;
-                    let result = self
+                    let (result, startup) = self
                         .compute
-                        .run_prepared(&context, template, Job::new(["uname", "-s"]))
+                        .run_prepared_timed(&context, template, Job::new(["uname", "-s"]))
                         .await?;
                     ensure!(
                         result.exit_code == 0
@@ -65,10 +65,10 @@ impl Cell for Probe {
                             && result.stderr.is_empty(),
                         "prepared uname failed"
                     );
-                    None
+                    (None, Some(micros(startup)))
                 };
                 let timing = Timing {
-                    boot_us: None,
+                    boot_us,
                     ready_us: micros(start.elapsed()),
                     retained_bytes,
                 };
@@ -82,7 +82,12 @@ impl Cell for Probe {
             };
             let call = async |op, input| session.execute(&context, op, input, &limits).await;
             if request.method == "DELETE" {
-                call(Operation::Destroy, json!({})).await?;
+                if let Some(template) = self.template.get() {
+                    template.invalidate();
+                    ensure!(template.retained_bytes() == 0);
+                } else {
+                    call(Operation::Destroy, json!({})).await?;
+                }
                 return Ok(Output::Http(
                     Response::from_json(&Value::Null)?.into_http(&context)?,
                 ));
@@ -174,8 +179,9 @@ async fn wave(
     phase.total += elapsed;
     for (duration, value) in results {
         let timing: Timing = serde_json::from_value(value?)?;
-        ensure!(timing.boot_us.is_some() == (method == "POST"));
+        ensure!(timing.boot_us.is_some() == matches!(method, "POST" | "PATCH"));
         if let Some(us) = timing.boot_us {
+            ensure!(us <= timing.ready_us, "startup exceeded provider call");
             boot.0.push(us);
         }
         if let Some(bytes) = timing.retained_bytes {
@@ -240,15 +246,22 @@ async fn measure(
         ensure!(provider.active_guests() == 0 && setup.retained_bytes.len() == names.len());
         let saved = rss()?;
         let mut restored = Phase::default();
+        let mut startup = Samples::default();
         for _ in 0..rounds {
-            wave(host, names, "PATCH", &mut restored, &mut boot).await?;
+            wave(host, names, "PATCH", &mut restored, &mut startup).await?;
             ensure!(provider.active_guests() == 0);
         }
+        let retired = rss()?;
+        for name in names {
+            host.call(name, "DELETE", Default::default()).await?;
+        }
+        ensure!(startup.0.len() == names.len() * rounds);
         json!({
+            "startup_us":startup.summary()?,
             "retained_bytes":setup.retained_bytes,
             "setup":setup.summary()?,
             "disposable":restored.summary()?,
-            "rss_bytes":{"before":before,"saved":saved,"retired":rss()?},
+            "rss_bytes":{"before":before,"saved":saved,"retired":retired,"invalidated":rss()?},
         })
     } else {
         Value::Null
@@ -286,19 +299,27 @@ fn main() -> Result<()> {
     let bytes = std::fs::read(&kernel).with_context(|| format!("read {kernel}"))?;
     let load_us = micros(entry.elapsed());
     let start = Instant::now();
-    let image = Arc::new(match std::env::var_os("CELLAR_UNKERNEL_CACHE") {
+    let mut image = match std::env::var_os("CELLAR_UNKERNEL_CACHE") {
         Some(path) => Image::compile_cached(&bytes, std::path::Path::new(&path))?,
         None => Image::compile(&bytes)?,
-    });
+    };
     let cache_hit = image.cache_hit();
     let compile_us = micros(start.elapsed());
     drop(bytes);
     let compiled = rss()?;
-    let config = Config::wasmtime(CLASS, image, Ownership::LocalChecksAndExpiry)?.limits(
-        cells,
-        MEMORY_MIB,
-        Duration::from_secs(300),
-    )?;
+    let root = if let Some(bundle) = std::env::var_os("CELLAR_UNKERNEL_IMAGE") {
+        let start = Instant::now();
+        let (disk, digest) =
+            cellar::native_deploy::read_unkernel_root(std::path::Path::new(&bundle))?;
+        let size = disk.len();
+        image = image.with_rootfs(disk, &digest)?;
+        let load_us = micros(start.elapsed());
+        Some(json!({"sha256":digest, "bytes":size, "load_us":load_us, "rss_bytes":rss()?}))
+    } else {
+        None
+    };
+    let config = Config::wasmtime(CLASS, Arc::new(image), Ownership::LocalChecksAndExpiry)?
+        .limits(cells, MEMORY_MIB, Duration::from_secs(300))?;
     let provider = Arc::new(Unkernel::new(config));
     let adapter = Adapter::new(provider.clone());
     let directory = tempfile::tempdir()?;
@@ -326,7 +347,7 @@ fn main() -> Result<()> {
     })?;
     let report = json!({
         "cells":cells, "rounds":rounds, "warm_per_round":repeats,
-        "host_start_us":host_us,
+        "host_start_us":host_us, "root":root,
         "cache_hit":cache_hit, "guest_mib":MEMORY_MIB, "load_us":load_us, "compile_us": compile_us,
         "baseline_rss_bytes":baseline, "compiled_rss_bytes":compiled, "results":results,
     });
