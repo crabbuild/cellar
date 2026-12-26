@@ -162,7 +162,9 @@ class Recovery:
         owner = self.owner
         erased = {v["container"] for v in old}
         for index in range(3):
-            proof = self.stable(3 if index else 0, "challenge", {"index": index})
+            controller = 3 if index else 0
+            staged = self.stable(controller, "stage", {"index": index})
+            proof = self.stable(controller, "challenge", {"index": index, "intent": staged["intent"]})
             challenge = json.dumps(proof["challenge"], separators=(",", ":")).encode()
             digest = proof["selection"]["fence_digest"]
             inventory = self.launcher.bind(digest, challenge)

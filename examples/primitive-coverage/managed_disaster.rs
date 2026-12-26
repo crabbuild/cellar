@@ -95,7 +95,7 @@ pub async fn execute(
     .with_node_observer(service.clone())
     .with_transition_preparer(verifier, pool.clone());
     let local = RaftCellsOperator::new(service);
-    if action == "challenge" {
+    if action == "stage" {
         ensure!(config.slot == 0);
         let sources = ctrl
             .stable_recovery_sources(namespace, std::slice::from_ref(&group), BUDGET)
@@ -134,10 +134,31 @@ pub async fn execute(
             .stage_transition_recovery_intent(PRINCIPAL, &op, &verified, BUDGET)
             .await
             .context("stage transition recovery intent")?;
-        let (selection, challenge) = ctrl
-            .transition_recovery_challenge(PRINCIPAL, namespace, &intent, BUDGET)
-            .await
-            .context("transition recovery challenge")?;
+        return Ok(json!({"intent": hex::encode(intent.digest())}));
+    }
+    if action == "challenge" {
+        ensure!(config.slot == 0);
+        // Reopen the persisted selection after releasing the staging
+        // verifier and its held images. Reconcile only this exact intent.
+        let mut retries = 0;
+        let (selection, challenge) = loop {
+            let intent = ctrl
+                .reopen_transition_recovery_intent(PRINCIPAL, namespace, &op, BUDGET)
+                .await?
+                .context("missing staged recovery intent")?;
+            ensure!(body["intent"] == hex::encode(intent.digest()));
+            match ctrl
+                .transition_recovery_challenge(PRINCIPAL, namespace, &intent, BUDGET)
+                .await
+            {
+                Ok(result) => break result,
+                Err(error) if retries < 2 && error.code == RaftFleetFailureCode::Unavailable => {
+                    retries += 1;
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                Err(error) => return Err(error).context("transition recovery challenge"),
+            }
+        };
         return Ok(
             json!({"selection":selection,"challenge":serde_json::from_slice::<Value>(&challenge)?}),
         );

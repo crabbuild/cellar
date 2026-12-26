@@ -1755,7 +1755,7 @@ class QueueDisasterTests(unittest.TestCase):
     def test_managed_challenge_must_cover_every_writer(self):
         self.driver.managed = True
         self.driver.launcher.bind.return_value = [("owner-0", "disk-0")]
-        proof = {"challenge": {}, "selection": {"fence_digest": "a" * 64}}
+        proof = {"intent": "b" * 64, "challenge": {}, "selection": {"fence_digest": "a" * 64}}
         with patch.object(self.driver, "stable", return_value=proof):
             with self.assertRaisesRegex(lab.RunnerError, "every original writer"):
                 self.driver.restore("owner-0")
