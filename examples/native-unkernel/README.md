@@ -168,8 +168,11 @@ are rejected. Docker runtime settings such as published ports, mounts, resource
 limits and health checks do not transfer. Docker and Python are only needed
 when packaging or testing.
 
-To check the Debian example with the runtime's host `PATH` empty, run
+The [SDK qualification](../../.github/workflows/native-sdk.yml) runs both image
+checks on ARM64 Linux. To check the local Debian image, build the CLI and
+example as above, then run
 `python3 "$tools/smoke_oci.py" "$job" "$tools/unkernel.wasm"` in the same shell.
+Inspection and execution use an empty host `PATH`.
 
 ## How it works
 

@@ -8,20 +8,31 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from pack_oci import pack
+ROOT = Path(__file__).resolve().parents[3]
 
 
-def check(binary, kernel, image, builder, parent):
+def check(cli, binary, kernel, image, builder, parent):
     with tempfile.TemporaryDirectory(dir=parent) as directory:
-        root = Path(directory)
-        disk = root / "debian.ext4"
-        digest = pack(image, builder, disk, 128)
-        args = [binary.resolve(), "oci", "run", "data", kernel.resolve(), disk, digest]
+        root = Path(directory).resolve()
+        bundle = root / "debian"
+        built = json.loads(subprocess.check_output(
+            [cli, "image", "build", "--from", image, "--builder", builder, "--name", "debian",
+             "--size-mib", "128", "--output", bundle, "--json"],
+            cwd=root, timeout=600,
+        ))
+        offline = {**os.environ, "PATH": str(root)}
+        inspected = json.loads(subprocess.check_output(
+            [cli, "image", "inspect", bundle, "--json"], cwd=root, env=offline, timeout=120,
+        ))
+        if built != inspected or Path(built["rootfs"]) != bundle / "root.ext4":
+            raise RuntimeError(f"unexpected Debian bundle: {built!r}, {inspected!r}")
+        args = [binary.resolve(), "oci", "run", "data", kernel.resolve(),
+                built["rootfs"], built["sha256"]]
         literal = 'a b; "$thing"'
         result = subprocess.run(
             [*args, "/bin/sh", "-ec", '. /etc/os-release; printf "%s\\n" "$ID" "$1"; uname -m',
              "test", literal],
-            cwd=root, env={**os.environ, "PATH": directory}, check=True,
+            cwd=root, env=offline, check=True,
             stdout=subprocess.PIPE, timeout=180,
         )
         expected = {"id": 1, "exit_code": 0, "stdout": f"debian\n{literal}\naarch64\n", "stderr": ""}
@@ -33,9 +44,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("kernel", type=Path)
+    parser.add_argument("--cli", type=Path, default=ROOT / "target/debug/cellar")
     parser.add_argument("--image", default="debian:bookworm-slim")
     parser.add_argument("--builder", default="debian:bookworm-slim")
     parser.add_argument("--scratch", type=Path)
     args = parser.parse_args()
-    check(args.binary, args.kernel, args.image, args.builder, args.scratch)
+    check(args.cli.resolve(), args.binary, args.kernel, args.image, args.builder, args.scratch)
     print("Debian OCI packaging and native Rust guest execution passed.")
