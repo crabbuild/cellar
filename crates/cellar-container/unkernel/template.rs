@@ -45,7 +45,9 @@ impl Unkernel {
     /// without secrets, open sessions or stateful application random generators.
     /// A failed command or unsupported device never publishes a template.
     pub async fn prepare(&self, context: &Context, setup: Job) -> Result<Template> {
-        let (output, snapshot) = self.checkpoint(context, setup).await?;
+        let done = Box::pin(self.execute_job(context, setup, Mode::Prepare)).await?;
+        let output = done.output;
+        let snapshot = done.snapshot.context("missing prepared checkpoint")?;
         ensure!(
             output.exit_code == 0,
             "Linux template setup exited with status {}",
@@ -55,7 +57,7 @@ impl Unkernel {
     }
 
     /// Restore an independent disposable guest, stage job files, run one command
-    /// and retire it. Volumes, network attachments and grants are disallowed.
+    /// and retire it. Only an explicit Job::gateway can request network access.
     pub async fn run_prepared(
         &self,
         context: &Context,
