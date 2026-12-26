@@ -5652,6 +5652,40 @@ fn lap_us(lap: &mut u64) -> u64 {
     delta
 }
 
+fn needs_capture(cell: &CellHandle) -> bool {
+    let req = cell.req_seq.load(Ordering::SeqCst);
+    req > cell.submitted_seq.load(Ordering::SeqCst)
+        && req > cell.bucket_through.load(Ordering::SeqCst)
+        && req > cell.synced_seq.load(Ordering::SeqCst)
+}
+
+// Recheck only small, unpaged sets. Never wait for the registry, revisit
+// the original cell (even after reactivation), or bypass a Queue's window.
+// The regular scan retains its cursor and any outstanding notification.
+fn late_captures<T: Clone>(
+    cells: &Mutex<BTreeMap<(String, u64), T>>,
+    first: &str,
+    dirty: impl Fn(&T) -> bool,
+) -> Vec<((String, u64), T)> {
+    let Ok(map) = cells.try_lock() else {
+        return Vec::new();
+    };
+    if map.len() > 128 {
+        return Vec::new();
+    }
+    map.iter()
+        .filter(|((cell, _), handle)| {
+            cell != first
+                && !cell
+                    .split_once(':')
+                    .is_some_and(|(class, _)| class == crate::deploy::QUEUE_CLASS)
+                && dirty(handle)
+        })
+        .take(3)
+        .map(|(key, handle)| (key.clone(), handle.clone()))
+        .collect()
+}
+
 async fn ship_loop(
     cells: Arc<Mutex<BTreeMap<(String, u64), CellHandle>>>,
     dirty_ship: Arc<Notify>,
@@ -5832,14 +5866,10 @@ async fn ship_loop(
             current_epoch = Some(capture_epoch);
         }
         ledger.observe_epoch(capture_epoch);
+        let continuing = scan.pending();
         let mut work = {
             let map = cells.lock().unwrap();
-            scan.next_page(&map, |cell| {
-                let req = cell.req_seq.load(Ordering::SeqCst);
-                req > cell.submitted_seq.load(Ordering::SeqCst)
-                    && req > cell.bucket_through.load(Ordering::SeqCst)
-                    && req > cell.synced_seq.load(Ordering::SeqCst)
-            })
+            scan.next_page(&map, needs_capture)
         };
         if scan.pending() {
             dirty_ship.notify_one();
@@ -5856,6 +5886,15 @@ async fn ship_loop(
         // the completeness check are per cell, so cross-cell order is
         // free — and the fan-out is what keeps a network disk's per-cell
         // sync latency out of the round's serial cost (#140, stage 2).
+        // Only an already pipelined singleton can grow. Reuse its worker
+        // and byte budget, without adding a timer or an extra ship round.
+        let mut revisit = (work.len() == 1
+            && !inflight.is_empty()
+            && !continuing
+            && !scan.pending()
+            && !queue_pending
+            && targets.manager.exposure.is_none())
+        .then(|| (cells.clone(), work[0].1.clone()));
         let workers = work.len().clamp(1, CAPTURE_WORKERS);
         let mut chunks: Vec<Vec<((String, u64), CellHandle)>> =
             (0..workers).map(|_| Vec::new()).collect();
@@ -5867,6 +5906,7 @@ async fn ship_loop(
         let spawned = asyncrt::mono_us();
         let budget = Arc::new(Mutex::new(CaptureBudget::default()));
         let captures = futures_util::future::join_all(chunks.into_iter().map(|chunk| {
+            let revisit = revisit.take();
             let budget = budget.clone();
             asyncrt::blocking(move || {
                 // The closed-book ledger: pool_wait is the blocking-pool
@@ -5892,13 +5932,28 @@ async fn ship_loop(
                     std::hint::black_box(asyncrt::mono_us());
                 }
                 let probe_us = asyncrt::mono_us().saturating_sub(probe_started);
-                for ((cell, epoch), handle) in chunk {
+                // The iterator runs after the initial cut has released
+                // its replica lock. A busy extra stays dirty for next time.
+                let initial = chunk.len();
+                let extras = revisit.into_iter().flat_map(|(cells, first)| {
+                    late_captures(&cells, &first.identity.0, needs_capture)
+                });
+                for (index, ((cell, epoch), handle)) in chunk.into_iter().chain(extras).enumerate()
+                {
                     // Tickets taken before the capture are covered by it —
                     // the same discipline as sync_cell.
                     let tickets = handle.req_seq.load(Ordering::SeqCst);
-                    note_capture(&handle, tickets);
                     let lock_started = asyncrt::mono_us();
-                    let mut replica = handle.replica.lock().unwrap();
+                    let mut replica = if index < initial {
+                        note_capture(&handle, tickets);
+                        handle.replica.lock().unwrap()
+                    } else {
+                        let Ok(replica) = handle.replica.try_lock() else {
+                            continue;
+                        };
+                        note_capture(&handle, tickets);
+                        replica
+                    };
                     let sync_started = asyncrt::mono_us();
                     lock_us += sync_started.saturating_sub(lock_started);
                     let Some(db) = managed_db_mut(&mut replica) else {

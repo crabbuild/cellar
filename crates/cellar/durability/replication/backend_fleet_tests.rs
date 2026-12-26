@@ -404,3 +404,28 @@ async fn preserving_scan_checks_all_chunks_and_refuses_an_incomplete_inventory(
     domain.shutdown().await;
     result
 }
+
+#[test]
+fn late_captures_only_add_ready_peers_without_waiting_or_revisiting() {
+    let cells = Mutex::new(BTreeMap::from([
+        (("a".to_owned(), 1), true),
+        (("a".to_owned(), 2), true),
+        (("b".to_owned(), 3), false),
+        ((format!("{}:queue", crate::deploy::QUEUE_CLASS), 1), true),
+    ]));
+    let extras = || late_captures(&cells, "a", |dirty| *dirty);
+    assert!(extras().is_empty());
+    {
+        let mut map = cells.lock().unwrap();
+        for name in ["c", "d", "e", "f"] {
+            map.insert((name.to_owned(), 1), true);
+        }
+        assert!(extras().is_empty());
+    }
+    let selected: Vec<_> = extras().into_iter().map(|((name, _), _)| name).collect();
+    assert_eq!(selected, ["c", "d", "e"]);
+    for n in 0..129 {
+        cells.lock().unwrap().insert((n.to_string(), 1), true);
+    }
+    assert!(extras().is_empty());
+}
