@@ -1366,8 +1366,8 @@ const STAGED_BATCH: &str = "batch.tmp";
 // one frame's budget. The stream carries any additional frame into the next
 // commit. Retained readers use the same bound plus the fixed CLB1 envelope.
 const COMMITTED_BATCH_ENTRY_CAP: usize = STREAM_FRAME_CAP;
-const COMMITTED_BATCH_MAX_BYTES: usize =
-    4 + 4 * 8 + 4 + COMMITTED_BATCH_ENTRY_CAP + COMMITTED_BATCH_DIGEST_LEN;
+const COMMITTED_BATCH_OVERHEAD: usize = 4 + 4 * 8 + 4 + COMMITTED_BATCH_DIGEST_LEN;
+const COMMITTED_BATCH_MAX_BYTES: usize = COMMITTED_BATCH_OVERHEAD + COMMITTED_BATCH_ENTRY_CAP;
 
 fn committed_entry_bytes(entries: &[Entry]) -> Option<usize> {
     u32::try_from(entries.len()).ok()?;
@@ -1475,9 +1475,19 @@ impl CommittedBatchScan {
 }
 
 fn encode_committed_batch(state: FollowerState, entries: &[Entry]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(
+        COMMITTED_BATCH_OVERHEAD + committed_entry_bytes(entries).unwrap_or_default(),
+    );
+    append_committed_batch(&mut out, state, entries);
+    out
+}
+
+// A journal record already has a header. Only the CLB1 bytes belong to
+// the batch digest, whether the batch is standalone or inside a journal.
+fn append_committed_batch(out: &mut Vec<u8>, state: FollowerState, entries: &[Entry]) {
     use sha2::Digest as _;
 
-    let mut out = Vec::with_capacity(72 + committed_entry_bytes(entries).unwrap_or_default());
+    let start = out.len();
     out.extend_from_slice(COMMITTED_BATCH_MAGIC);
     out.extend_from_slice(&state.fragment_epoch.to_le_bytes());
     out.extend_from_slice(&state.base.to_le_bytes());
@@ -1485,11 +1495,10 @@ fn encode_committed_batch(state: FollowerState, entries: &[Entry]) -> Vec<u8> {
     out.extend_from_slice(&state.sealed_to.to_le_bytes());
     out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
     for entry in entries {
-        encode_entry(entry, &mut out);
+        encode_entry(entry, out);
     }
-    let digest = sha2::Sha256::digest(&out);
+    let digest = sha2::Sha256::digest(&out[start..]);
     out.extend_from_slice(&digest);
-    out
 }
 
 fn decode_committed_batch(bytes: &[u8]) -> anyhow::Result<CommittedBatch> {
@@ -2304,7 +2313,7 @@ impl FollowerStore {
         // Reserve before entering the follower commit path. The guard
         // covers the accepted entries and encoded copy through both syncs.
         let _commit = if let Some(profile) = &self.profile {
-            let charge = (batch.entry_bytes.unwrap_or_default() + 72) * 2;
+            let charge = (batch.entry_bytes.unwrap_or_default() + COMMITTED_BATCH_OVERHEAD) * 2;
             let Some(slot) = profile.receiver.enter() else {
                 return refusals(batch.frames.len(), FollowerState::default());
             };
@@ -2539,7 +2548,7 @@ impl FollowerStore {
                     .spool
                     .lock()
                     .unwrap()
-                    .reserve(&path, (cost + 72) as u64)
+                    .reserve(&path, (cost + COMMITTED_BATCH_OVERHEAD) as u64)
                 {
                     profile.receiver.decline();
                     return refusals(frame_count, state);

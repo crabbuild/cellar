@@ -12,9 +12,9 @@
 //! before the pair can be discarded or reused.
 
 use super::{
-    committed_entry_bytes, decode_committed_batch, encode_committed_batch, follower_file,
-    follower_state, mono_us, Entry, FollowerPersistTiming, FollowerState, FollowerStore,
-    STAGED_BATCH,
+    append_committed_batch, committed_entry_bytes, decode_committed_batch, encode_committed_batch,
+    follower_file, follower_state, mono_us, Entry, FollowerPersistTiming, FollowerState,
+    FollowerStore, COMMITTED_BATCH_OVERHEAD, STAGED_BATCH,
 };
 use anyhow::{ensure, Context};
 use cellar_ltx::{FileSystem, HostFile};
@@ -78,8 +78,10 @@ fn check_retired(proofs: &[u8], checkpoint: FollowerState) -> anyhow::Result<()>
     Ok(())
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct Cursor {
+    // The exact checksummed, identity-bound bytes used to seed this chain.
+    marker: std::sync::Arc<[u8]>,
     checkpoint: FollowerState,
     end: u64,
     offset: usize,
@@ -93,8 +95,20 @@ impl Cursor {
             checkpoint,
             end: checkpoint.end,
             offset: 0,
-            chain: Sha256::digest(anchor).into(),
+            chain: Sha256::digest(&anchor).into(),
+            marker: anchor.into(),
         })
+    }
+
+    fn matches_marker(&self, bytes: &[u8], leader: &str, node: &str) -> anyhow::Result<bool> {
+        // The active cursor belongs to this leader and store. Compare the
+        // newly read bytes, never just a path, file length or cached state.
+        // A different JSON representation still gets full validation.
+        if bytes == self.marker.as_ref() {
+            return Ok(true);
+        }
+        let (state, journal) = follower_state::decode(bytes, leader, node)?;
+        Ok(journal && state == self.checkpoint)
     }
 
     fn tag(&self, body: &[u8]) -> [u8; TAG] {
@@ -105,14 +119,22 @@ impl Cursor {
         hash.finalize().into()
     }
 
-    fn record(&self, body: &[u8]) -> (Vec<u8>, [u8; TAG]) {
-        let tag = self.tag(body);
-        let mut bytes = Vec::with_capacity(HEADER + body.len() + TRAILER);
+    fn encode_record(
+        &self,
+        state: FollowerState,
+        entries: &[Entry],
+        cost: usize,
+    ) -> (Vec<u8>, [u8; TAG]) {
+        // Reuse the validated rollover size for the entire record. Both
+        // journal mirrors can write this same allocation.
+        let mut bytes = Vec::with_capacity(cost);
         bytes.extend_from_slice(MAGIC);
-        bytes.extend_from_slice(&(body.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(body);
+        bytes.extend_from_slice(&((cost - HEADER - TRAILER) as u32).to_le_bytes());
+        append_committed_batch(&mut bytes, state, entries);
+        let tag = self.tag(&bytes[HEADER..]);
         bytes.extend_from_slice(&tag);
         bytes.push(COMPLETE);
+        debug_assert_eq!(bytes.len(), cost);
         (bytes, tag)
     }
 
@@ -338,14 +360,16 @@ impl FollowerStore {
         &self,
         leader: &str,
         state: FollowerState,
-        rollover: Option<Cursor>,
+        rollover: bool,
     ) -> anyhow::Result<Cursor> {
         let dir = self.dir(leader);
-        let [mut a, mut b] = if let Some(cursor) = rollover {
+        let [mut a, mut b] = if rollover {
             // Do not touch either old image until its rows, inactive state
             // and directory entry are durable. The names stay linked, so a
             // crash during refill only exposes spent files beside that state.
-            let saved = self.checkpoint_active(leader, cursor)?;
+            let saved = self
+                .checkpoint_active(leader)?
+                .context("missing follower rollover cursor")?;
             ensure!(saved == state, "unexpected follower rollover checkpoint");
             open_pair(self.filesystem.as_ref(), &dir)?
         } else {
@@ -356,7 +380,7 @@ impl FollowerStore {
         stage_fill(&mut b, &initial)?;
         a.sync_all()?;
         b.sync_all()?;
-        if rollover.is_none() {
+        if !rollover {
             self.sync_directory(&dir)?;
         }
         self.persist_timed(leader, state, None, true)?;
@@ -383,7 +407,7 @@ impl FollowerStore {
             return Ok(None);
         }
         let cost = committed_entry_bytes(entries).context("unrepresentable journal batch")?
-            + 72
+            + COMMITTED_BATCH_OVERHEAD
             + HEADER
             + TRAILER;
         if entries.is_empty() || previous.end == 0 || cost > LIMIT / 4 {
@@ -414,11 +438,14 @@ impl FollowerStore {
         cost: usize,
     ) -> anyhow::Result<FollowerPersistTiming> {
         let started = mono_us();
-        let active = self.journals.lock().unwrap().get(leader).copied();
-        let rollover = active.is_some_and(|old| old.offset + cost > LIMIT);
+        let active = self.journals.lock().unwrap().get(leader).cloned();
+        let setup = active.is_none();
+        let rollover = active
+            .as_ref()
+            .is_some_and(|cursor| cursor.offset + cost > LIMIT);
         let mut cursor = match active {
             Some(cursor) if !rollover => cursor,
-            _ => self.start_journal(leader, previous, active)?,
+            _ => self.start_journal(leader, previous, rollover)?,
         };
         let ready = mono_us();
         ensure!(
@@ -426,14 +453,15 @@ impl FollowerStore {
                 && previous.fragment_epoch == cursor.checkpoint.fragment_epoch,
             "stale follower journal"
         );
-        let body = encode_committed_batch(state, entries);
-        let (bytes, chain) = cursor.record(&body);
+        let (bytes, chain) = cursor.encode_record(state, entries, cost);
+        let dir = self.dir(leader);
+        let marker = follower_state::read(self.filesystem.as_ref(), &dir.join("state.json"))?
+            .context("missing follower journal authority")?;
         ensure!(
-            matches!(follower_state::load(self.filesystem.as_ref(),&self.dir(leader).join("state.json"),leader,&self.node)?,
-            Some((saved,true)) if saved==cursor.checkpoint),
-            "missing or stale follower journal authority"
+            cursor.matches_marker(&marker, leader, &self.node)?,
+            "stale follower journal authority"
         );
-        let mut files = open_pair(self.filesystem.as_ref(), &self.dir(leader))?;
+        let mut files = open_pair(self.filesystem.as_ref(), &dir)?;
         for file in &mut files {
             file.write_all_at_window(cursor.offset as u64, &bytes)?;
         }
@@ -446,7 +474,7 @@ impl FollowerStore {
         self.latency.journal.record(synced.saturating_sub(started));
         if rollover {
             self.latency.rollover.record(ready.saturating_sub(started));
-        } else if active.is_none() {
+        } else if setup {
             self.latency.setup.record(ready.saturating_sub(started));
         }
         self.journals
@@ -462,32 +490,35 @@ impl FollowerStore {
         })
     }
 
-    fn checkpoint_active(&self, leader: &str, cursor: Cursor) -> anyhow::Result<FollowerState> {
-        // A failed publication can already have replaced state.json.
-        // Force a fresh checkpoint before any further append. Once the
-        // checkpoint succeeds, no retry may use the old cursor, even if
-        // refilling one of the files subsequently fails.
-        self.journals.lock().unwrap().insert(
-            leader.to_owned(),
-            Cursor {
-                offset: LIMIT,
-                ..cursor
-            },
-        );
+    fn checkpoint_active(&self, leader: &str) -> anyhow::Result<Option<FollowerState>> {
+        let cursor = self
+            .journals
+            .lock()
+            .unwrap()
+            .get_mut(leader)
+            .map(|current| {
+                // A failed publication can already have replaced state.json.
+                // Force a fresh checkpoint before any further append.
+                let original = current.clone();
+                current.offset = LIMIT;
+                original
+            });
+        let Some(cursor) = cursor else {
+            return Ok(None);
+        };
         let saved = self.fold_journal(
             leader,
             cursor.checkpoint,
             Some(cursor),
             self.filesystem.as_ref(),
         )?;
+        // Even a failed refill must never restore the spent cursor.
         self.journals.lock().unwrap().remove(leader);
-        Ok(saved)
+        Ok(Some(saved))
     }
 
     pub(super) fn checkpoint_journal(&self, leader: &str) -> anyhow::Result<()> {
-        let cursor = self.journals.lock().unwrap().get(leader).copied();
-        if let Some(cursor) = cursor {
-            self.checkpoint_active(leader, cursor)?;
+        if self.checkpoint_active(leader)?.is_some() {
             self.discard_pair(leader);
         }
         Ok(())

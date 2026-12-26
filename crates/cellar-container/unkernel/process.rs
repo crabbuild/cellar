@@ -33,7 +33,11 @@ impl Drop for Run {
 }
 
 impl Run {
-    pub async fn spawn(config: &Config, id: String) -> Result<Arc<Self>> {
+    pub async fn spawn(
+        config: &Config,
+        id: String,
+        #[cfg(feature = "unkernel-wasmtime")] boot: super::wasm::Boot,
+    ) -> Result<Arc<Self>> {
         let (exit, observed) = watch::channel(None);
         let stop = CancellationToken::new();
         let driver = match &config.runtime {
@@ -45,6 +49,7 @@ impl Run {
             Runtime::Wasmtime(image) => Driver::Wasmtime(Box::new(super::wasm::Guest::boot(
                 config,
                 image.clone(),
+                boot,
                 stop.clone(),
                 exit,
             )?)),
@@ -57,6 +62,15 @@ impl Run {
             ready: AtomicBool::new(false),
             next: AtomicU64::new(1),
         }))
+    }
+
+    #[cfg(feature = "unkernel-wasmtime")]
+    pub(super) fn wasm(&self) -> Result<&super::wasm::Guest> {
+        match &self.driver {
+            Driver::Wasmtime(guest) => Ok(guest),
+            #[cfg(feature = "unkernel")]
+            Driver::Node(_) => anyhow::bail!("HTTP jobs require Wasmtime"),
+        }
     }
 
     pub fn live(&self) -> bool {
@@ -75,8 +89,12 @@ impl Run {
         Ok(())
     }
 
-    pub async fn stop(&self) -> Result<()> {
+    pub fn cancel(&self) {
         self.stop.cancel();
+    }
+
+    pub async fn stop(&self) -> Result<()> {
+        self.cancel();
         self.wait().await.map(|_| ())
     }
 

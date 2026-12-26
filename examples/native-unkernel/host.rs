@@ -9,7 +9,7 @@ use cellar::{
     fleet::LoadedDeployment,
     sdk::*,
 };
-use http_body_util::{BodyExt, Empty};
+use http_body_util::{BodyExt, Full};
 use rand::RngCore;
 use serde_json::Value;
 use std::{path::PathBuf, sync::Arc, time::Duration};
@@ -102,7 +102,13 @@ impl Host {
                 public_address,
                 ingress_capacity: capacity,
                 internal_listener,
-                peer_http: reqwest::Client::new(),
+                // Only a local HTTP peer exists in this example. Avoid proxy
+                // discovery and OS trust-store loading on every cold launch.
+                // This client is separate from application HTTP egress.
+                peer_http: reqwest::Client::builder()
+                    .no_proxy()
+                    .tls_built_in_root_certs(false)
+                    .build()?,
                 peer_auth: Arc::new(PeerAuth::new(key, NAME)?),
                 probe_signer: signer,
                 fleet: None,
@@ -120,11 +126,11 @@ impl Host {
         })
     }
 
-    pub async fn call(&self, name: &str, method: &str) -> Result<Value> {
+    pub async fn call(&self, name: &str, method: &str, body: Bytes) -> Result<Value> {
         let request = hyper::Request::builder()
             .method(method)
             .uri(format!("http://local/{name}"))
-            .body(Empty::<Bytes>::new())?;
+            .body(Full::new(body))?;
         let response = self.ingress.call(request).await;
         let status = response.status();
         let bytes = response.into_body().collect().await?.to_bytes();

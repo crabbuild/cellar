@@ -48,10 +48,80 @@ fn tail() -> TailReq {
     }
 }
 
+// Keep the original two-buffer framing as an independent fixture for
+// recovery tests and a byte-for-byte reference for the journal writer.
+impl Cursor {
+    fn record(&self, body: &[u8]) -> (Vec<u8>, [u8; TAG]) {
+        let tag = self.tag(body);
+        let mut bytes = Vec::with_capacity(HEADER + body.len() + TRAILER);
+        bytes.extend_from_slice(MAGIC);
+        bytes.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(body);
+        bytes.extend_from_slice(&tag);
+        bytes.push(COMPLETE);
+        (bytes, tag)
+    }
+}
+
+#[test]
+fn marker_match_requires_the_exact_journal_checkpoint() -> anyhow::Result<()> {
+    let mut cursor = Cursor::new(LEADER, "node", state(1))?;
+    let marker = follower_state::encode_checkpoint(LEADER, "node", state(1), true)?;
+    cursor.advance(BLOCK, [1; TAG], 2);
+    assert!(cursor.matches_marker(&marker, LEADER, "node")?);
+    let mut spaced = marker.clone();
+    spaced.push(b' ');
+    assert!(cursor.matches_marker(&spaced, LEADER, "node")?);
+    for (checkpoint, journal) in [(state(2), true), (state(1), false)] {
+        let changed = follower_state::encode_checkpoint(LEADER, "node", checkpoint, journal)?;
+        assert!(!cursor.matches_marker(&changed, LEADER, "node")?);
+    }
+    let other = follower_state::encode_checkpoint(LEADER, "other", state(1), true)?;
+    assert!(cursor.matches_marker(&other, LEADER, "node").is_err());
+    let mut corrupt = marker;
+    // Still valid JSON of the same length, with a damaged checksum.
+    let last_digit = corrupt.len() - 3;
+    corrupt[last_digit] = if corrupt[last_digit] == b'0' {
+        b'1'
+    } else {
+        b'0'
+    };
+    assert!(cursor.matches_marker(&corrupt, LEADER, "node").is_err());
+    Ok(())
+}
+
+#[test]
+fn direct_encoding_matches_standalone_batches_across_blocks() -> anyhow::Result<()> {
+    let mut cursor = Cursor::new(LEADER, "node", state(1))?;
+    for (start, sizes) in [
+        (2, &[0][..]),
+        (3, &[1, BLOCK, BLOCK + 1][..]),
+        (6, &[64 * 1024][..]),
+    ] {
+        let entries: Vec<_> = sizes
+            .iter()
+            .enumerate()
+            .flat_map(|(i, &size)| request(start + i as u64, size).entries)
+            .collect();
+        let end = entries.last().unwrap().seq;
+        let body = encode_committed_batch(state(end), &entries);
+        let cost =
+            HEADER + COMMITTED_BATCH_OVERHEAD + committed_entry_bytes(&entries).unwrap() + TRAILER;
+        let (record, tag) = cursor.encode_record(state(end), &entries, cost);
+        assert_eq!(record.len(), cost);
+        let expected = cursor.record(&body);
+        assert_eq!(record, expected.0);
+        assert_eq!(tag, expected.1);
+        assert_eq!(cursor.verified(&record), Some(body.as_slice()));
+        cursor.advance(cost, tag, end);
+    }
+    Ok(())
+}
+
 #[test]
 fn interrupted_mirrors_preserve_the_previous_commit() -> anyhow::Result<()> {
     let begin = Cursor::new(LEADER, "node", state(1))?;
-    let mut next = begin;
+    let mut next = begin.clone();
     let body = encode_committed_batch(state(2), &request(2, 16).entries);
     let (first, _) = next.record(&body);
     next.advance(first.len(), next.tag(&body), 2);
@@ -73,14 +143,14 @@ fn interrupted_mirrors_preserve_the_previous_commit() -> anyhow::Result<()> {
     ] {
         image[next.offset..next.offset + n].copy_from_slice(&second[..n]);
         right[next.offset..next.offset + n].copy_from_slice(&second[..n]);
-        let (saved, entries) = begin.recover([&image, &right], None)?;
+        let (saved, entries) = begin.clone().recover([&image, &right], None)?;
         assert_eq!(saved.end, if n == second.len() { 3 } else { 2 });
         assert_eq!(entries[0].bytes, vec![2; 16]);
     }
     image[HEADER + 2] ^= 1;
-    assert_eq!(begin.recover([&image, &right], None)?.0.end, 3);
+    assert_eq!(begin.clone().recover([&image, &right], None)?.0.end, 3);
     right[HEADER + 2] ^= 1;
-    assert!(begin.recover([&image, &right], None).is_err());
+    assert!(begin.clone().recover([&image, &right], None).is_err());
     image[..BLOCK].fill(UNUSED);
     right[..BLOCK].fill(UNUSED);
     assert!(begin.recover([&image, &right], None).is_err());
@@ -93,11 +163,14 @@ fn wrong_session_conflict_and_known_short_suffix_are_rejected() -> anyhow::Resul
     let mut a = vec![UNUSED; LIMIT];
     let mut b = vec![UNUSED; SIZES[1]];
     let body = encode_committed_batch(state(2), &request(2, 16).entries);
-    let mut expected = cursor;
+    let mut expected = cursor.clone();
     expected.advance(HEADER + body.len() + TRAILER, expected.tag(&body), 2);
-    assert!(cursor.recover([&a, &b], Some(expected)).is_err());
+    assert!(cursor.clone().recover([&a, &b], Some(expected)).is_err());
     let holes = vec![0u8; SIZES[1]];
-    assert!(cursor.recover([&holes[..LIMIT], &holes], None).is_err());
+    assert!(cursor
+        .clone()
+        .recover([&holes[..LIMIT], &holes], None)
+        .is_err());
     let (record, _) = cursor.record(&body);
     a[..record.len()].copy_from_slice(&record);
     assert!(Cursor::new(LEADER, "another", state(1))?
@@ -175,7 +248,7 @@ async fn rollover_reuses_the_pair_only_after_a_durable_checkpoint() -> anyhow::R
             }
             let dir = store.dir(LEADER);
             let mut pinned = open_pair(&DirectFileSystem, &dir)?;
-            let old = store.journals.lock().unwrap()[LEADER];
+            let old = store.journals.lock().unwrap()[LEADER].clone();
             assert_eq!(old.checkpoint.end, 1);
             let before = NAMES.map(|name| DirectFileSystem.read(&dir.join(name)).unwrap());
             // Fail publication of the inactive checkpoint on the first
@@ -188,7 +261,7 @@ async fn rollover_reuses_the_pair_only_after_a_durable_checkpoint() -> anyhow::R
             }
             DirectFileSystem.remove_dir_all(&obstacle)?;
             assert!(store.append(request(7, 180_000)).await.ok);
-            let next = store.journals.lock().unwrap()[LEADER];
+            let next = store.journals.lock().unwrap()[LEADER].clone();
             assert_eq!(next.checkpoint.end, 6);
             // Descriptors opened before rollover must see the new generation,
             // including a clean suffix in both images and the publication area.
@@ -229,8 +302,7 @@ async fn interrupted_refill_recovers_from_the_inactive_checkpoint() -> anyhow::R
                 assert!(store.append(request(seq, 64)).await.ok);
             }
             let dir = store.dir(LEADER);
-            let cursor = store.journals.lock().unwrap()[LEADER];
-            let saved = store.checkpoint_active(LEADER, cursor)?;
+            let saved = store.checkpoint_active(LEADER)?.unwrap();
             assert!(saved == state(3));
             assert!(!store.journals.lock().unwrap().contains_key(LEADER));
             drop(store);
@@ -521,12 +593,12 @@ fn publication_survives_missing_headers_and_detects_stale_authority() -> anyhow:
         state(2),
         &request(2, 3 * BLOCK).entries,
     ));
-    let mut next = begin;
+    let mut next = begin.clone();
     next.advance(record.len(), chain, 2);
     let mut a = vec![UNUSED; LIMIT];
     let mut b = vec![UNUSED; SIZES[1]];
     b[LIMIT..LIMIT + PUBLICATION].copy_from_slice(&next.publication());
-    assert!(begin.recover([&a, &b], None).is_err());
+    assert!(begin.clone().recover([&a, &b], None).is_err());
     assert!(check_retired(&b[LIMIT..], state(1)).is_err());
     check_retired(&b[LIMIT..], state(2))?;
     // Every sector subset before publication can preserve only the
@@ -543,7 +615,7 @@ fn publication_survives_missing_headers_and_detects_stale_authority() -> anyhow:
             }
         }
         b[..LIMIT].copy_from_slice(&a);
-        let end = begin.recover([&a, &b], None)?.0.end;
+        let end = begin.clone().recover([&a, &b], None)?.0.end;
         assert_eq!(end, if mask == 15 { 2 } else { 1 });
     }
     Ok(())

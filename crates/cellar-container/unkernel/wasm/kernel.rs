@@ -23,20 +23,40 @@ use wasmtime::{
     ValType,
 };
 
-const HASH: &str = "462be42ae29e3b0797dbb49fd55bf1a092d8b7f31c4dcd781c42038edd52d61b";
+pub(in crate::unkernel) const HASH: &str =
+    "462be42ae29e3b0797dbb49fd55bf1a092d8b7f31c4dcd781c42038edd52d61b";
 
 /// A compile-once, shareable unkernel image. Each boot allocates private RAM.
 pub struct Image {
     engine: Engine,
     kernel: Module,
     initrd: Arc<[u8]>,
+    template: Arc<super::disk::Template>,
+    root: Option<(String, Arc<[u8]>)>,
     initial: Vec<(usize, Vec<u8>)>,
+    cache_hit: bool,
 }
 
 impl Image {
     /// Validate the upstream binary and compile it before accepting invocations.
     /// This is CPU-intensive synchronous host setup.
     pub fn compile(bytes: &[u8]) -> Result<Self> {
+        Self::load(bytes, None)
+    }
+
+    /// Reuse Wasmtime's compiled native code across process restarts.
+    /// Supply a dedicated, absolute, private directory controlled by the host.
+    /// Cached code must be as trusted as the application executable.
+    pub fn compile_cached(bytes: &[u8], directory: &std::path::Path) -> Result<Self> {
+        Self::load(bytes, Some(directory))
+    }
+
+    /// Whether this image was loaded from Wasmtime's compiled module cache.
+    pub fn cache_hit(&self) -> bool {
+        self.cache_hit
+    }
+
+    fn load(bytes: &[u8], directory: Option<&std::path::Path>) -> Result<Self> {
         ensure!(
             hex::encode(Sha256::digest(bytes)) == HASH,
             "expected the pinned unkernel.wasm"
@@ -47,8 +67,25 @@ impl Image {
             .wasm_threads(true)
             .epoch_interruption(true)
             .cranelift_opt_level(wasmtime::OptLevel::None);
+        let cache = if let Some(path) = directory {
+            ensure!(
+                path.is_absolute(),
+                "expected absolute Wasmtime cache directory"
+            );
+            let mut settings = wasmtime::CacheConfig::new();
+            // The first compression runs on the launch path. Leave heavier
+            // recompression to Wasmtime's background cache worker.
+            settings
+                .with_directory(path)
+                .with_baseline_compression_level(1);
+            Some(wasmtime::Cache::new(settings)?)
+        } else {
+            None
+        };
+        config.cache(cache.clone());
         let engine = Engine::new(&config)?;
         let mut initrd = None;
+        let mut template = None;
         let mut initial = Vec::new();
         let mut module = wasm_encoder::Module::new();
         let mut exports = ExportSection::new();
@@ -58,6 +95,9 @@ impl Image {
         for item in wasmparser::Parser::new(0).parse_all(bytes) {
             match item? {
                 Payload::CustomSection(s) => {
+                    if s.name() == "unkernel.datadisk" {
+                        template = Some(Arc::new(super::disk::Template::parse(s.data())?));
+                    }
                     if s.name() == "unkernel.initrd" {
                         initrd = Some(Arc::from(s.data()));
                     }
@@ -116,17 +156,57 @@ impl Image {
             engine,
             kernel,
             initrd: initrd.context("missing unkernel initramfs")?,
+            root: None,
+            template: template.context("missing kwdata template")?,
             initial,
+            cache_hit: cache.is_some_and(|c| c.cache_hits() > 0),
         })
+    }
+
+    /// Attach a digest-checked read-only root before sharing this compiled image.
+    /// Each boot gets a fresh writable overlay in its own guest RAM.
+    pub fn with_distro(mut self, distro: super::Distro, bytes: Vec<u8>) -> Result<Self> {
+        distro.verify(&bytes)?;
+        let id = match distro {
+            super::Distro::Alpine => "alpine",
+            super::Distro::Debian => "debian",
+        };
+        self.root = Some((id.into(), bytes.into()));
+        Ok(self)
+    }
+
+    /// Attach a trusted, prepared unkernel EROFS or ext4 kwroot disk.
+    /// Supply an independently pinned lowercase SHA-256. The disk must include
+    /// compatible userspace and init. This does not interpret container manifests.
+    pub fn with_rootfs(mut self, bytes: Vec<u8>, sha256: &str) -> Result<Self> {
+        super::block::verify_root(&bytes, sha256)?;
+        self.root = Some((format!("kwroot:{sha256}"), bytes.into()));
+        Ok(self)
+    }
+
+    pub(in crate::unkernel) fn root_id(&self) -> &str {
+        self.root.as_ref().map_or("base", |(id, _)| id.as_str())
     }
 
     pub(super) fn interrupt(&self) {
         self.engine.increment_epoch();
     }
 
-    pub(super) fn boot(&self, mib: u32, stop: CancellationToken, bus: Bus) -> Result<()> {
+    pub(super) fn boot(
+        &self,
+        mib: u32,
+        stop: CancellationToken,
+        bus: Bus,
+        boot: super::Boot,
+    ) -> Result<()> {
         let memory = SharedMemory::new(&self.engine, MemoryType::shared(mib * 16, mib * 16)?)?;
         let mut host = Host::new(bus, stop.clone(), self.initrd.clone());
+        host.disk = self.root.as_ref().map(|(_, disk)| disk.clone());
+        host.port = boot.network.map(|net| net.attach()).transpose()?;
+        host.data = boot.disk.map(|disk| super::disk::Data {
+            disk,
+            template: self.template.clone(),
+        });
         host.initialize(&memory, &self.initial)?;
         let state = Arc::new(Mutex::new(State {
             host,
@@ -206,7 +286,12 @@ impl Image {
         let pre = linker.instantiate_pre(&self.kernel)?;
         let mut tasks = HashMap::new();
         let mut cx = Context::from_waker(Waker::noop());
-        let mut current = task(&pre, state.clone(), None);
+        let mut current = task(
+            &pre,
+            state.clone(),
+            None,
+            boot.restore.map(|saved| (memory, saved)),
+        );
         while !stop.is_cancelled() {
             if let Poll::Ready(result) = current.as_mut().poll(&mut cx) {
                 result?;
@@ -224,7 +309,7 @@ impl Image {
             ensure!(tasks.len() < 512, "guest task limit");
             current = if switch.new {
                 tasks.remove(&switch.next);
-                task(&pre, state.clone(), Some((switch.prev, switch.next)))
+                task(&pre, state.clone(), Some((switch.prev, switch.next)), None)
             } else {
                 tasks.remove(&switch.next).context("unknown Linux task")?
             };
@@ -253,6 +338,7 @@ fn task(
     pre: &wasmtime::InstancePre<Shared>,
     state: Shared,
     fork: Option<(i64, i64)>,
+    restore: Option<(SharedMemory, Arc<super::Checkpoint>)>,
 ) -> Pin<Box<dyn Future<Output = Result<()>> + '_>> {
     Box::pin(async move {
         let mut store = Store::new(pre.module().engine(), state.clone());
@@ -283,12 +369,20 @@ fn task(
                 .context("missing IRQ address")?
                 .get(&mut store);
             state.lock().unwrap().host.irq = irq.unwrap_i64() as usize;
-            for name in ["initialize", "_start"] {
-                linux
-                    .get_typed_func::<(), ()>(&mut store, name)?
-                    .call_async(&mut store, ())
-                    .await?;
-            }
+            linux
+                .get_typed_func::<(), ()>(&mut store, "initialize")?
+                .call_async(&mut store, ())
+                .await?;
+            let entry = if let Some((memory, saved)) = restore {
+                state.lock().unwrap().host.restore(&memory, &saved)?;
+                "kw_resume"
+            } else {
+                "_start"
+            };
+            linux
+                .get_typed_func::<(), ()>(&mut store, entry)?
+                .call_async(&mut store, ())
+                .await?;
         }
         Ok(())
     })
