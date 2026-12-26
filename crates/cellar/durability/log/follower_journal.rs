@@ -172,7 +172,7 @@ impl Cursor {
                 && matches!(trailer[TAG], UNUSED | COMPLETE))
     }
 
-    fn verified<'a>(&self, bytes: &'a [u8]) -> Option<&'a [u8]> {
+    fn verified<'a>(&self, bytes: &'a [u8]) -> Option<(&'a [u8], [u8; TAG])> {
         if bytes.get(..4)? != MAGIC {
             return None;
         }
@@ -180,7 +180,11 @@ impl Cursor {
         let remaining = bytes.get(HEADER..)?;
         let body = remaining.get(..len)?;
         let tail = remaining.get(len..)?;
-        (tail.get(..TAG)? == self.tag(body) && tail.get(TAG) == Some(&COMPLETE)).then_some(body)
+        if tail.get(TAG) != Some(&COMPLETE) {
+            return None;
+        }
+        let tag = self.tag(body);
+        (tail[..TAG] == tag).then_some((body, tag))
     }
 
     fn recover(
@@ -199,21 +203,27 @@ impl Cursor {
         while self.offset < LIMIT {
             let proof = &proofs[self.offset..];
             let [left, right] = [a, b].map(|image| &image[self.offset..]);
-            let body = match (self.verified(left), self.verified(right)) {
-                (Some(a), Some(b)) => {
-                    ensure!(a == b, "conflicting follower journal records");
-                    a
-                }
-                (Some(a), None) | (None, Some(a)) => a,
-                (None, None) => {
-                    // Even a partial publication means A was synced. Missing
-                    // both copies at or before that point is never EOF.
-                    ensure!(
-                        unused(proof) && self.possible_tear(left) && self.possible_tear(right),
-                        "damaged or discontinuous follower journal"
-                    );
-                    break;
-                }
+            let verified = if let Some((body, tag)) = self.verified(left) {
+                // A byte-identical frame has the same verified tag. Compare
+                // just this frame. Any different, independently valid frame
+                // at this offset conflicts, even if both belong to this chain.
+                let frame = &left[..HEADER + body.len() + TRAILER];
+                ensure!(
+                    right.starts_with(frame) || self.verified(right).is_none(),
+                    "conflicting follower journal records"
+                );
+                Some((body, tag))
+            } else {
+                self.verified(right)
+            };
+            let Some((body, tag)) = verified else {
+                // Even a partial publication means A was synced. Missing
+                // both copies at or before that point is never EOF.
+                ensure!(
+                    unused(proof) && self.possible_tear(left) && self.possible_tear(right),
+                    "damaged or discontinuous follower journal"
+                );
+                break;
             };
             let batch = decode_committed_batch(body)?;
             ensure!(
@@ -229,7 +239,7 @@ impl Cursor {
                 "oversized journal record"
             );
             let offset = self.offset;
-            self.advance(HEADER + body.len() + TRAILER, self.tag(body), state.end);
+            self.advance(HEADER + body.len() + TRAILER, tag, state.end);
             let published = self.publication();
             let stamp = &proof[..PUBLICATION];
             // A crash in the second barrier can leave any subset of the

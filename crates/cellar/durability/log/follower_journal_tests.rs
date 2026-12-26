@@ -112,7 +112,10 @@ fn direct_encoding_matches_standalone_batches_across_blocks() -> anyhow::Result<
         let expected = cursor.record(&body);
         assert_eq!(record, expected.0);
         assert_eq!(tag, expected.1);
-        assert_eq!(cursor.verified(&record), Some(body.as_slice()));
+        assert_eq!(
+            cursor.verified(&record),
+            Some((body.as_slice(), cursor.tag(&body)))
+        );
         cursor.advance(cost, tag, end);
     }
     Ok(())
