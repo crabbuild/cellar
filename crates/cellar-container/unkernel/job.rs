@@ -419,6 +419,8 @@ impl Unkernel {
         #[cfg(feature = "unkernel-wasmtime")]
         let capture = matches!(mode, Mode::Capture);
         #[cfg(feature = "unkernel-wasmtime")]
+        let prepared = matches!(mode, Mode::Prepared(_));
+        #[cfg(feature = "unkernel-wasmtime")]
         if !matches!(mode, Mode::Fresh) {
             ensure!(
                 matches!(self.host.config.runtime, super::Runtime::Wasmtime(_))
@@ -491,7 +493,7 @@ impl Unkernel {
             boot: super::wasm::Boot {
                 disk: volume.as_ref().map(|v| v.disk.clone()),
                 restore,
-                prepared: matches!(mode, Mode::Prepared(_)),
+                prepared,
                 network: job
                     .network
                     .as_ref()
@@ -511,7 +513,7 @@ impl Unkernel {
         let mut startup = None;
         let execute = async {
             #[cfg(feature = "unkernel-wasmtime")]
-            let started = guest.boot.prepared.then(cellar::asyncrt::instant);
+            let started = prepared.then(cellar::asyncrt::instant);
             call(Operation::Start, json!({"options":{}})).await?;
             #[cfg(feature = "unkernel-wasmtime")]
             if let Some(started) = started {
