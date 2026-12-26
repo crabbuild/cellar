@@ -91,6 +91,48 @@ impl Memory {
         })
     }
 
+    // Workspaces publish after every zero exit. Avoid processing empty RAM on
+    // the command path. The portable ticket format still uses the full stream.
+    pub(in crate::unkernel) fn encode_sparse(&self, writer: &mut impl Write) -> Result<()> {
+        writer.write_all(&u32::try_from(self.runs.len())?.to_le_bytes())?;
+        for (offset, bytes) in &self.runs {
+            writer.write_all(&u32::try_from(*offset)?.to_le_bytes())?;
+            writer.write_all(&u32::try_from(bytes.len())?.to_le_bytes())?;
+            writer.write_all(bytes)?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::unkernel) fn decode_sparse(reader: &mut impl Read, size: usize) -> Result<Self> {
+        fn number(reader: &mut impl Read) -> Result<usize> {
+            let mut buf = [0; 4];
+            reader.read_exact(&mut buf)?;
+            Ok(u32::from_le_bytes(buf) as usize)
+        }
+        let count = number(reader)?;
+        ensure!(count <= size.div_ceil(PAGE), "too many memory runs");
+        let mut runs = Vec::new();
+        let mut end = 0;
+        for _ in 0..count {
+            let offset = number(reader)?;
+            let len = number(reader)?;
+            ensure!(
+                offset >= end
+                    && offset < size
+                    && offset.is_multiple_of(PAGE)
+                    && len > 0
+                    && len <= size - offset
+                    && (len.is_multiple_of(PAGE) || len == size - offset),
+                "invalid memory run"
+            );
+            end = offset + len;
+            let mut bytes = vec![0; len];
+            reader.read_exact(&mut bytes)?;
+            runs.push((offset, bytes));
+        }
+        Ok(Self { size, runs })
+    }
+
     pub(in crate::unkernel) fn encode(&self, writer: &mut impl Write) -> Result<()> {
         self.visit(|_, bytes, _| Ok(writer.write_all(bytes)?))
     }
@@ -121,6 +163,24 @@ mod tests {
         );
         assert_eq!(pages(PAGE, &[], 0).next(), Some(0..PAGE));
         assert_eq!(pages(PAGE, &[1], 1).next(), None);
+    }
+
+    #[test]
+    fn workspace_runs_are_sparse_bounded_and_ordered() -> Result<()> {
+        let size = 100 * PAGE;
+        let state = Memory {
+            size,
+            runs: vec![(PAGE, vec![1; PAGE]), (99 * PAGE, vec![2; PAGE])],
+        };
+        let mut data = Vec::new();
+        state.encode_sparse(&mut data)?;
+        assert!(data.len() < 3 * PAGE);
+        assert_eq!(Memory::decode_sparse(&mut data.as_slice(), size)?, state);
+        assert!(Memory::decode_sparse(&mut &data[..data.len() - 1], size).is_err());
+        assert!(Memory::decode_sparse(&mut data.as_slice(), size - PAGE).is_err());
+        data[12 + PAGE..16 + PAGE].copy_from_slice(&0u32.to_le_bytes());
+        assert!(Memory::decode_sparse(&mut data.as_slice(), size).is_err());
+        Ok(())
     }
 
     #[test]

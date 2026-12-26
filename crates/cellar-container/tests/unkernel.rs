@@ -1236,6 +1236,14 @@ async fn bounded_job_egress() -> Result<()> {
 }
 
 #[cfg(feature = "unkernel-wasmtime")]
+#[path = "../../cellar/tests/support/store_outage.rs"]
+mod store_outage;
+
+#[cfg(feature = "unkernel-wasmtime")]
+#[path = "support/workspaces.rs"]
+mod workspaces;
+
+#[cfg(feature = "unkernel-wasmtime")]
 async fn gateway_job(provider: &Unkernel, context: &Context, phase: &str) -> Result<()> {
     let mut parts = phase.split('-').skip(1);
     let tcp = parts.next().unwrap().parse::<u16>()?;

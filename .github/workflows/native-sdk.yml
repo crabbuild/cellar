@@ -105,7 +105,7 @@ jobs:
         run: python3 examples/native-unkernel/checkpoint_smoke.py
   checkpoint_export:
     if: inputs.mode == 'checkpoint-transfer' || inputs.mode == 'qualification'
-    name: Save synthetic Linux checkpoint (${{ matrix.arch }})
+    name: Save Linux checkpoint and fence workspace owner (${{ matrix.arch }})
     strategy:
       fail-fast: false
       matrix:
@@ -125,7 +125,18 @@ jobs:
           cargo build --locked -p cellar-container --features unkernel-wasmtime --example native-unkernel
           python3 tools/qualification/unkernel/fetch.py
           python3 examples/native-unkernel/checkpoint_smoke.py --export "$RUNNER_TEMP/fixture"
-          tar -C "$RUNNER_TEMP/fixture" -cf "$RUNNER_TEMP/cell.tar" cell state fixture.json
+      - name: Publish a two-CPU workspace and force fleet lease expiry
+        shell: bash
+        run: |
+          set -euo pipefail
+          test_bin=$(cargo test --locked -p cellar-container --features unkernel-wasmtime \
+            --test unkernel --no-run --message-format=json | \
+            jq -ser '[.[] | select(.target.name == "unkernel" and .executable != null)] |
+              if length == 1 then .[0].executable else error("missing unkernel harness") end')
+          cp "$test_bin" target/debug/examples/workspace-test
+          python3 tools/qualification/unkernel/workspace_transfer.py export "$test_bin" \
+            --output "$RUNNER_TEMP/fixture/workspace"
+          tar -C "$RUNNER_TEMP/fixture" -cf "$RUNNER_TEMP/cell.tar" cell state fixture.json workspace
       # Keep the native executable separate. Only the cell and encrypted
       # guest state cross architectures, never a native module cache.
       - uses: actions/upload-artifact@v6
@@ -137,12 +148,14 @@ jobs:
       - uses: actions/upload-artifact@v6
         with:
           name: unkernel-host-${{ matrix.arch }}
-          path: target/debug/examples/native-unkernel
+          path: |
+            target/debug/examples/native-unkernel
+            target/debug/examples/workspace-test
           retention-days: 1
           if-no-files-found: error
   checkpoint_restore:
     needs: checkpoint_export
-    name: Resume Linux checkpoint (${{ matrix.source }} to ${{ matrix.destination }})
+    name: Recover Linux checkpoint and workspace (${{ matrix.source }} to ${{ matrix.destination }})
     strategy:
       fail-fast: false
       matrix:
@@ -172,6 +185,17 @@ jobs:
           tar -C "$RUNNER_TEMP/received" -xf "$RUNNER_TEMP/transfer/cell.tar"
           python3 examples/native-unkernel/checkpoint_smoke.py \
             --binary "$RUNNER_TEMP/host/native-unkernel" --restore "$RUNNER_TEMP/received"
+      - name: Recover from replicas and reject the former owner’s write
+        run: |
+          chmod 700 "$RUNNER_TEMP/host/workspace-test"
+          python3 tools/qualification/unkernel/workspace_transfer.py promote "$RUNNER_TEMP/host/workspace-test" \
+            --source "$RUNNER_TEMP/received/workspace" --output "$RUNNER_TEMP/successor"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: workspace-successor-${{ matrix.destination }}
+          path: ${{ runner.temp }}/successor/
+          retention-days: 1
+          if-no-files-found: error
   filesystem_release:
     if: inputs.mode == 'qualification'
     name: Filesystem release application (${{ matrix.target }})

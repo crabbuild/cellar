@@ -1,11 +1,14 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 mod block;
+mod bundle;
+mod cpu;
 mod disk;
 pub(super) use disk::{Disk, MAX_IMAGE};
 mod egress;
 mod files;
 mod host;
+mod idle;
 mod kernel;
 mod memory;
 pub(super) use memory::Memory;
@@ -74,8 +77,10 @@ impl Drop for Handle {
 }
 
 pub(super) struct Guest {
+    idle: Arc<idle::Idle>,
     client: vsock::Client,
     verify_root: bool,
+    cpus: u32,
     prepared: bool,
     env: OnceLock<Env>,
     main: OnceLock<Arc<Process>>,
@@ -105,32 +110,43 @@ impl Guest {
             stop: stop.clone(),
         };
         let prepared = boot.prepared;
+        let cpus = image.virtual_cpus();
         let verify_root = image.root_id() != "base";
+        let idle = Arc::new(idle::Idle::new());
+        let timer = idle.clone();
         let token = stop.clone();
-        let mut worker = asyncrt::try_blocking(move || image.boot(mib, token, bus, boot))?;
+        let workers = cpu::Workers::default();
+        let secondaries = workers.clone();
+        let mut worker =
+            asyncrt::try_blocking(move || image.boot(mib, token, bus, boot, secondaries))?;
         asyncrt::try_spawn(async move {
             let wait = async { main.await?.wait().await };
             let code = asyncrt::select_biased! {
                 "retirement and expiry take priority over guest traffic";
                 _ = stop.cancelled() => 137,
                 _ = asyncrt::sleep(lifetime) => 137,
+                _ = timer.expired() => 137,
                 code = wait => code.unwrap_or(-1),
                 _ = &mut worker => {
-                    stop.cancel();
+                    drop(interrupt);
+                    workers.join().await;
                     exit.send_replace(Some(-1));
                     return;
                 },
             };
             drop(interrupt);
             // Join before freeing the slot, even after an observed normal exit.
-            if worker.await.is_ok() {
+            let primary = worker.await.is_ok();
+            if workers.join().await && primary {
                 exit.send_replace(Some(code));
             }
         })?
         .detach();
         Ok(Self {
+            idle,
             client,
             verify_root,
+            cpus,
             prepared,
             env: OnceLock::new(),
             main: OnceLock::new(),
@@ -139,6 +155,18 @@ impl Guest {
             capacity: Arc::new(Semaphore::new(32)),
             pending: Semaphore::new(64),
         })
+    }
+
+    pub(super) fn park(&self, timeout: std::time::Duration) {
+        self.idle.park(timeout);
+    }
+
+    pub(super) fn acquire(&self) -> bool {
+        self.idle.acquire()
+    }
+
+    pub(super) fn reclaim(&self) -> bool {
+        self.idle.retire()
     }
 
     async fn initialize_clone(&self) -> Result<()> {
@@ -193,6 +221,22 @@ impl Guest {
                 let (_, _, status) =
                     tty::output(&self.client, &Env::new(), &opts, &[], 4096).await?;
                 anyhow::ensure!(status == 0, "configured root failed to boot");
+            }
+            if self.cpus > 1 {
+                // Linux can continue booting with fewer CPUs after a secondary
+                // fails. Only admit a guest matching its checkpoint profile.
+                let busybox = if self.verify_root {
+                    "/run/kw-lower/bin/busybox"
+                } else {
+                    "/bin/busybox"
+                };
+                let probe = json!({"cmd":[busybox, "cat", "/sys/devices/system/cpu/online"]});
+                let (online, _, status) =
+                    tty::output(&self.client, &Env::new(), &probe, &[], 4096).await?;
+                anyhow::ensure!(
+                    status == 0 && online == format!("0-{}\n", self.cpus - 1).as_bytes(),
+                    "Linux CPU profile mismatch"
+                );
             }
             if self.prepared {
                 // Only run_prepared uses this private one-command guest. Its

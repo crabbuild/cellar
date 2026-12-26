@@ -42,6 +42,26 @@ The default data directory is `examples/.cellar/native-unkernel`. To choose path
 use `run DATA_DIR KERNEL` and `history DATA_DIR`. Pass the same directory both times.
 The default kernel is `tools/qualification/unkernel/unkernel.wasm`.
 
+## Fork and recover a Linux workspace
+
+The [workspace example](workspace.rs) commits a draft, saves a reusable
+template and edits a fork. It hibernates each guest immediately. A second
+process verifies that the project and template still contain the draft,
+while the fork contains the revision. Both launches require the same
+CPU count, guest image and private 32-byte key.
+
+```sh
+demo=$(mktemp -d)
+openssl rand -out "$demo/key" 32
+job=./target/debug/examples/native-unkernel
+"$job" workspace init "$demo/cell" "$demo/key" 2
+"$job" workspace verify "$demo/cell" "$demo/key" 2
+```
+
+Only the demonstration keeps its key beside its temporary data directory.
+Provision the key separately on trusted production hosts. See the
+[workspace contract](../../crates/cellar-container/workspaces.md).
+
 ## Fetch a public page from Linux
 
 The [gateway example](gateway.rs) issues a plain HTTP request for the public
