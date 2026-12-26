@@ -50,8 +50,13 @@ pub(super) fn parse(frame: &[u8]) -> Option<Input<'_>> {
     }
     let caps = checksums();
     let packet = Ipv4Packet::new_checked(eth.payload()).ok()?;
+    // Keep the gateway's packet boundary even if another dependency enables
+    // smoltcp's IPv4 reassembly feature through Cargo feature unification.
+    if packet.more_frags() || packet.frag_offset() != 0 || packet.total_len() > 1500 {
+        return None;
+    }
     let ip = Ipv4Repr::parse(&packet, &caps).ok()?;
-    if ip.hop_limit == 0 || ip.payload_len > 1480 {
+    if ip.hop_limit == 0 {
         return None;
     }
     let src = ip.src_addr.into();
@@ -201,5 +206,36 @@ impl phy::TxToken for Tx<'_> {
             self.0.failed = true;
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::unkernel::Network;
+
+    #[test]
+    fn gateway_rejects_first_and_later_fragments() -> Result<()> {
+        let network = Network::default();
+        let sender = Link::new(network.attach()?);
+        let peer = network.attach()?;
+        let route = Route {
+            mac: EthernetAddress(peer.mac()),
+            port: 7000,
+            remote: SocketAddrV4::new(GUEST, 8000),
+        };
+        sender.reply(route, b"datagram", false)?;
+        let frame = peer.try_receive().unwrap();
+        assert!(matches!(parse(&frame), Some(Input::Udp(_, b"datagram"))));
+        for (more, offset) in [(true, 0), (false, 8)] {
+            let mut fragment = frame.to_vec();
+            let mut packet = Ipv4Packet::new_checked(&mut fragment[14..]).unwrap();
+            packet.set_dont_frag(false);
+            packet.set_more_frags(more);
+            packet.set_frag_offset(offset);
+            packet.fill_checksum();
+            assert!(parse(&fragment).is_none());
+        }
+        Ok(())
     }
 }

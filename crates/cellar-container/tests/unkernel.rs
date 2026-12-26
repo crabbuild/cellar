@@ -1133,7 +1133,8 @@ async fn gateway_job(provider: &Unkernel, context: &Context, phase: &str) -> Res
             .unwrap_err()
             .is::<Validation>());
     }
-    ensure!(matches!(provider.checkpoint(context,gateway()).await,Err(e) if e.is::<Validation>()));
+    let capture = provider.checkpoint(context, gateway()).await;
+    ensure!(matches!(capture, Err(e) if e.is::<Validation>()));
     let script = format!(
         r#"set -ex
         ip route | grep 'default via 10.77.0.1'
@@ -1288,7 +1289,10 @@ async fn gateway_limits(provider: &Unkernel, context: &Context, port: u16) -> Re
         "{stats:?}"
     );
     let cancel = web::AbortController::new();
-    let script=format!("printf ok | nc -u -w 2 first.test {port} & printf ok | nc -u -w 2 second.test {port} & sleep 30");
+    let script = format!(
+        "printf ok | nc -u -w 2 first.test {port} & \
+         printf ok | nc -u -w 2 second.test {port} & sleep 30"
+    );
     let job = Job::new(["sh", "-ec", &script])
         .gateway()
         .cancel_on(cancel.signal());
