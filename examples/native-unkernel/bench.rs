@@ -1,6 +1,6 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Measure fresh Linux boots and warm commands through actual root cells.
+//! Measure fresh Linux boots, warm commands and disposable restores through actual root cells.
 
 mod host;
 
@@ -9,7 +9,7 @@ use cellar::sdk::{
     http::Response, memory::resident_bytes, Cell, Context, HandlerFuture, Invocation, Output,
 };
 use cellar_container::{
-    unkernel::{Config, Image, Unkernel},
+    unkernel::{Config, Image, Job, Template, Unkernel},
     Adapter, Limits, Operation, Ownership,
 };
 use futures_util::future::join_all;
@@ -17,18 +17,23 @@ use host::{Host, CLASS};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
 const MEMORY_MIB: u32 = 96;
 
-struct Probe(Adapter);
+struct Probe {
+    adapter: Adapter,
+    compute: Arc<Unkernel>,
+    template: OnceLock<Template>,
+}
 
 #[derive(Serialize, Deserialize)]
 struct Timing {
     boot_us: Option<u64>,
     ready_us: u64,
+    retained_bytes: Option<usize>,
 }
 
 fn micros(duration: Duration) -> u64 {
@@ -41,7 +46,37 @@ impl Cell for Probe {
             let Invocation::Fetch(request) = event else {
                 return Ok(Output::Done);
             };
-            let session = self.0.session();
+            if matches!(request.method.as_str(), "PUT" | "PATCH") {
+                let start = cellar::asyncrt::instant();
+                let retained_bytes = if request.method == "PUT" {
+                    let template = self.compute.prepare(&context, Job::new(["true"])).await?;
+                    let size = template.retained_bytes();
+                    ensure!(self.template.set(template).is_ok(), "duplicate prepare");
+                    Some(size)
+                } else {
+                    let template = self.template.get().context("template unavailable")?;
+                    let result = self
+                        .compute
+                        .run_prepared(&context, template, Job::new(["uname", "-s"]))
+                        .await?;
+                    ensure!(
+                        result.exit_code == 0
+                            && result.stdout == b"Linux\n"
+                            && result.stderr.is_empty(),
+                        "prepared uname failed"
+                    );
+                    None
+                };
+                let timing = Timing {
+                    boot_us: None,
+                    ready_us: micros(start.elapsed()),
+                    retained_bytes,
+                };
+                return Ok(Output::Http(
+                    Response::from_json(&timing)?.into_http(&context)?,
+                ));
+            }
+            let session = self.adapter.session();
             let limits = Limits {
                 max_body_bytes: 4096,
             };
@@ -73,7 +108,11 @@ impl Cell for Probe {
                 result == json!({"stdout": "TGludXgK", "stderr": "", "exit_code": 0}),
                 "uname failed: {result}"
             );
-            let timing = Timing { boot_us, ready_us };
+            let timing = Timing {
+                boot_us,
+                ready_us,
+                retained_bytes: None,
+            };
             Ok(Output::Http(
                 Response::from_json(&timing)?.into_http(&context)?,
             ))
@@ -100,6 +139,7 @@ struct Phase {
     request: Samples,
     batch: Samples,
     total: Duration,
+    retained_bytes: Vec<usize>,
 }
 
 impl Phase {
@@ -138,6 +178,9 @@ async fn wave(
         if let Some(us) = timing.boot_us {
             boot.0.push(us);
         }
+        if let Some(bytes) = timing.retained_bytes {
+            phase.retained_bytes.push(bytes);
+        }
         phase.inside.0.push(timing.ready_us);
         phase.request.0.push(micros(duration));
     }
@@ -157,6 +200,7 @@ async fn measure(
     rounds: usize,
     repeats: usize,
     entry: Instant,
+    templates: bool,
 ) -> Result<Value> {
     let mut boot = Samples::default();
     let mut cold = Phase::default();
@@ -189,6 +233,26 @@ async fn measure(
         ensure!(provider.active_guests() == 0);
         resident.push(json!({"before":before, "ready":ready, "warm":warmed, "destroyed":rss()?}));
     }
+    let prepared = if templates {
+        let before = rss()?;
+        let mut setup = Phase::default();
+        wave(host, names, "PUT", &mut setup, &mut boot).await?;
+        ensure!(provider.active_guests() == 0 && setup.retained_bytes.len() == names.len());
+        let saved = rss()?;
+        let mut restored = Phase::default();
+        for _ in 0..rounds {
+            wave(host, names, "PATCH", &mut restored, &mut boot).await?;
+            ensure!(provider.active_guests() == 0);
+        }
+        json!({
+            "retained_bytes":setup.retained_bytes,
+            "setup":setup.summary()?,
+            "disposable":restored.summary()?,
+            "rss_bytes":{"before":before,"saved":saved,"retired":rss()?},
+        })
+    } else {
+        Value::Null
+    };
     let under = cold.request.0.iter().filter(|&&us| us < 1_000_000).count();
     Ok(json!({
         "first_batch_from_main_us":first,
@@ -196,6 +260,7 @@ async fn measure(
         "cold_request_under_1s":under,
         "cold": cold.summary()?,
         "warm": warm.summary()?,
+        "prepared": prepared,
         "rss_bytes":resident,
     }))
 }
@@ -242,14 +307,20 @@ fn main() -> Result<()> {
         .worker_threads(4)
         .enable_all()
         .build()?;
+    let templates = std::env::var_os("CELLAR_UNKERNEL_TEMPLATES").is_some();
+    let compute = provider.clone();
     let host_start = Instant::now();
     let (host_us, results) = runtime.block_on(async {
         let host = Host::start(directory.path().into(), cells, move || {
-            Arc::new(Probe(adapter.clone()))
+            Arc::new(Probe {
+                adapter: adapter.clone(),
+                compute: compute.clone(),
+                template: OnceLock::new(),
+            })
         })
         .await?;
         let host_us = micros(host_start.elapsed());
-        let result = measure(&host, &provider, &names, rounds, repeats, entry).await;
+        let result = measure(&host, &provider, &names, rounds, repeats, entry, templates).await;
         host.shutdown().await?;
         result.map(|report| (host_us, report))
     })?;

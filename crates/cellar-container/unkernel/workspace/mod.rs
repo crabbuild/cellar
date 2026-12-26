@@ -1,0 +1,239 @@
+// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+//! A durable head in the owning cell and an optional, disposable warm VM.
+//! Successful commands commit before returning. No timer holds a Context.
+mod machine;
+mod store;
+mod templates;
+
+use super::{portable::Codec, Config, Job, JobGuest, Unkernel};
+use crate::{Cancelled, Validation};
+use anyhow::{ensure, Context as _, Result};
+use cellar::{
+    asyncrt,
+    sdk::{containers::ExecOutput, CellIdentity, Context, Storage},
+};
+use std::{
+    sync::{Arc, Weak},
+    time::Duration,
+};
+use store::Head;
+
+/// The workspace is missing, was reclaimed or no longer has this generation.
+/// Recover the current head explicitly. Never automatically replay a command.
+#[derive(Debug)]
+pub struct WorkspaceFenced;
+
+impl std::fmt::Display for WorkspaceFenced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("workspace missing or ownership changed")
+    }
+}
+
+impl std::error::Error for WorkspaceFenced {}
+
+/// One exclusive claim on a named Linux workspace. Retain the handle on the
+/// owning cell for warm reuse. Dropping it releases the VM, keeping SQLite.
+#[doc = include_str!("../../workspaces.md")]
+pub struct Workspace {
+    provider: Unkernel,
+    identity: CellIdentity,
+    domain: Weak<dyn Send + Sync>,
+    head: Head,
+    warm: Option<Arc<JobGuest>>,
+}
+
+impl Config {
+    /// Retire a committed workspace VM after this much idle time. Zero releases
+    /// the guest before returning each result. The hard guest lifetime still applies.
+    pub fn workspace_idle_timeout(mut self, timeout: Duration) -> Result<Self> {
+        ensure!(timeout <= Duration::from_secs(3600), Validation);
+        self.workspace_idle = timeout;
+        Ok(self)
+    }
+}
+
+impl Unkernel {
+    /// Create an empty workspace, refusing any existing name. Requires a
+    /// checkpoint key. The first successful command publishes generation one.
+    pub async fn create_workspace(&self, context: &Context, name: &str) -> Result<Workspace> {
+        self.claim(context, name, true).await
+    }
+
+    /// Claim an existing workspace, superseding previous handles. Recovery
+    /// authenticates the committed checkpoint lazily before starting Linux.
+    pub async fn workspace(&self, context: &Context, name: &str) -> Result<Workspace> {
+        self.claim(context, name, false).await
+    }
+
+    async fn claim(&self, context: &Context, name: &str, create: bool) -> Result<Workspace> {
+        super::volume::validate(name)?;
+        let authority = context.container_provider_authority()?;
+        Codec::workspace(&self.host.config, context, "")?;
+        let identity = context.identity().context(Validation)?.clone();
+        let db = context.storage()?;
+        authority.before_effect(context).await?;
+        let head = Head::claim(&db, name, identity.epoch, create)?;
+        // Cancel already admitted local workers without retaining their event.
+        // The durable claim still fences publication from a concurrent worker.
+        let previous = self.retire_workspace(&identity, name);
+        db.sync().await?;
+        for run in previous {
+            run.wait().await?;
+        }
+        authority.check(context)?;
+        head.check(&db)?;
+        Ok(Workspace {
+            provider: self.clone(),
+            identity,
+            domain: Arc::downgrade(&asyncrt::services()) as Weak<dyn Send + Sync>,
+            head,
+            warm: None,
+        })
+    }
+}
+
+impl Workspace {
+    /// Last generation acknowledged through this handle. This is not an ownership check.
+    pub fn generation(&self) -> i64 {
+        self.head.generation
+    }
+
+    /// Local observation only. A running guest may expire immediately.
+    pub fn resident(&self) -> bool {
+        self.warm
+            .as_ref()
+            .and_then(|g| g.run.get())
+            .is_some_and(|run| run.running())
+    }
+
+    fn storage(&self, context: &Context) -> Result<Storage> {
+        let current: Weak<dyn Send + Sync> =
+            Arc::downgrade(&asyncrt::services()) as Weak<dyn Send + Sync>;
+        context.container_provider_authority()?.check(context)?;
+        ensure!(
+            self.domain.ptr_eq(&current) && context.identity() == Some(&self.identity),
+            WorkspaceFenced
+        );
+        let db = context.storage()?;
+        self.head.check(&db)?;
+        Ok(db)
+    }
+
+    /// Run one command. A zero exit commits a new checkpoint. A nonzero exit
+    /// discards the private guest. If acknowledgement is lost, reopen and
+    /// inspect durable state before deciding whether a retry is safe.
+    pub async fn run(&mut self, context: &Context, mut job: Job) -> Result<ExecOutput> {
+        let db = self.storage(context)?;
+        let authority = context.container_provider_authority()?;
+        let signal = job.signal.take();
+        if signal.as_ref().is_some_and(|s| s.aborted()) {
+            return Err(Cancelled {
+                before_dispatch: true,
+            }
+            .into());
+        }
+        job.validate_resume()?;
+        authority.before_effect(context).await?;
+        self.head.check(&db)?;
+        let guest = self.acquire(context, &db).await?;
+        // Loading a cold checkpoint can outlast the caller's deadline.
+        // Avoid dispatching an already cancelled command after decryption.
+        if signal.as_ref().is_some_and(|s| s.aborted()) {
+            Self::stop(&guest).await?;
+            return Err(Cancelled {
+                before_dispatch: true,
+            }
+            .into());
+        }
+        let attempt = self.execute(context, &db, guest.clone(), job);
+        let result = if let Some(signal) = signal {
+            asyncrt::select_biased! {
+                "an acknowledged result wins over late cancellation";
+                result = attempt => result,
+                _ = signal.cancelled() => Err(Cancelled { before_dispatch:false }.into()),
+            }
+        } else {
+            attempt.await
+        };
+        let commit = match result {
+            Ok((output, None)) => {
+                Self::stop(&guest).await?;
+                authority.check(context)?;
+                self.head.check(&db)?;
+                return Ok(output);
+            }
+            Err(error) => {
+                if let Err(cleanup) = Self::stop(&guest).await {
+                    return Err(error.context(format!("workspace cleanup also failed: {cleanup}")));
+                }
+                return Err(error);
+            }
+            Ok((output, Some(commit))) => (output, commit),
+        };
+        let (output, (artifact, bytes)) = commit;
+        authority.check(context)?;
+        self.head.publish(&db, &artifact, &bytes)?;
+        db.sync().await?;
+        authority.check(context)?;
+        self.head.artifact = artifact;
+        self.head.generation += 1;
+        self.head.check(&db)?;
+        let idle = self.provider.host.config.workspace_idle;
+        if idle.is_zero() {
+            Self::stop(&guest).await?;
+            authority.check(context)?;
+        } else {
+            guest
+                .run
+                .get()
+                .context("missing workspace VM")?
+                .wasm()?
+                .park(idle);
+            self.warm = Some(guest);
+        }
+        Ok(output)
+    }
+
+    /// Fork the last committed VM state into a new name in this cell.
+    /// Both heads share the immutable object until their next successful write.
+    pub async fn fork(&self, context: &Context, name: &str) -> Result<Self> {
+        super::volume::validate(name)?;
+        let db = self.storage(context)?;
+        let authority = context.container_provider_authority()?;
+        authority.before_effect(context).await?;
+        let head = self.head.fork(&db, name)?;
+        db.sync().await?;
+        authority.check(context)?;
+        head.check(&db)?;
+        Ok(Self {
+            provider: self.provider.clone(),
+            domain: self.domain.clone(),
+            identity: self.identity.clone(),
+            head,
+            warm: None,
+        })
+    }
+
+    /// Release the warm machine immediately. Successful commands are already durable.
+    pub async fn hibernate(&mut self, context: &Context) -> Result<()> {
+        let db = self.storage(context)?;
+        let authority = context.container_provider_authority()?;
+        if let Some(guest) = self.warm.take() {
+            Self::stop(&guest).await?;
+        }
+        authority.check(context)?;
+        self.head.check(&db)
+    }
+
+    /// Delete only this head. The last reference reclaims its checkpoint.
+    pub async fn delete(mut self, context: &Context) -> Result<()> {
+        self.hibernate(context).await?;
+        let db = self.storage(context)?;
+        let authority = context.container_provider_authority()?;
+        authority.before_effect(context).await?;
+        self.head.delete(&db)?;
+        db.sync().await?;
+        authority.check(context)
+    }
+}

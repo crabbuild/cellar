@@ -376,7 +376,7 @@ async fn interrupted_refill_recovers_from_the_inactive_checkpoint() -> anyhow::R
                 assert!(store.append(request(seq, 64)).await.ok);
             }
             let dir = store.dir(LEADER);
-            let (saved, _) = store.checkpoint_active(LEADER)?.unwrap();
+            let (saved, _) = store.checkpoint_active(LEADER, None)?.unwrap();
             assert!(saved == state(3));
             assert!(!store.journals.lock().unwrap().contains_key(LEADER));
             drop(store);
@@ -403,6 +403,195 @@ async fn interrupted_refill_recovers_from_the_inactive_checkpoint() -> anyhow::R
         .await?;
     domain.shutdown().await;
     result
+}
+
+#[tokio::test]
+async fn seal_folds_the_journal_and_fences_restarts_with_retired_mirrors() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let domain = test_domain(root.path())?;
+    let result = domain
+        .run(async {
+            let fresh = || FollowerStore::new(root.path(), None, "node");
+            let store = fresh();
+            store.persist(LEADER, state(0))?;
+            for seq in 1..=3 {
+                assert!(store.append(request(seq, 8)).await.ok);
+            }
+            let dir = store.dir(LEADER);
+            let images = NAMES.map(|name| DirectFileSystem.read(&dir.join(name)).unwrap());
+            let seal = SealReq {
+                leader: LEADER.into(),
+                epoch: 7,
+            };
+            let response = store.seal(&seal).await?;
+            assert_eq!((response.fragment_epoch, response.end), (7, 3));
+            let batch = decode_committed_batch(&DirectFileSystem.read(&dir.join("2-3.batch"))?)?;
+            assert_eq!(batch.state.sealed_to, 7);
+            let (saved, active) =
+                follower_state::load(&DirectFileSystem, &dir.join("state.json"), LEADER, "node")?
+                    .unwrap();
+            assert!(!active && saved == batch.state);
+            assert!(!store.append(request(4, 8)).await.ok);
+            drop(store);
+
+            // Crash after the checkpoint directory sync, before unlinking the pair.
+            for (name, bytes) in NAMES.into_iter().zip(images) {
+                DirectFileSystem.write(&dir.join(name), &bytes)?;
+            }
+            let cold = fresh();
+            assert!(!cold.append(request(4, 8)).await.ok);
+            let recovered = cold.tail(&tail()).await?;
+            assert!(recovered.range.complete);
+            assert_eq!(recovered.entries.len(), 3);
+            assert_eq!(recovered.entries[2].bytes, vec![3; 8]);
+            assert_eq!(cold.seal(&seal).await?.end, 3);
+            anyhow::Ok(())
+        })
+        .await?;
+    domain.shutdown().await;
+    result
+}
+
+#[tokio::test]
+async fn failed_seal_keeps_the_journal_recoverable_before_retry() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let domain = test_domain(root.path())?;
+    let result = domain
+        .run(async {
+            let fresh = || FollowerStore::new(root.path(), None, "node");
+            let store = fresh();
+            store.persist(LEADER, state(0))?;
+            for seq in 1..=2 {
+                assert!(store.append(request(seq, 8)).await.ok);
+            }
+            let dir = store.dir(LEADER);
+            let marker = dir.join("state.json");
+            let active = DirectFileSystem.read(&marker)?;
+            let seal = SealReq {
+                leader: LEADER.into(),
+                epoch: 7,
+            };
+            let obstacle = dir.join("state.json.tmp");
+            DirectFileSystem.create_dir_all(&obstacle)?;
+            assert!(store.seal(&seal).await.is_err());
+            assert_eq!(DirectFileSystem.read(&marker)?, active);
+            assert_eq!(store.load(LEADER)?.sealed_to, 0);
+            for name in NAMES {
+                assert!(DirectFileSystem.metadata(&dir.join(name))?.is_file);
+            }
+            drop(store);
+            DirectFileSystem.remove_dir_all(&obstacle)?;
+            let cold = fresh();
+            assert_eq!(cold.seal(&seal).await?.end, 2);
+            let recovered = fresh().tail(&tail()).await?;
+            assert!(recovered.range.complete);
+            assert_eq!(recovered.entries[1].bytes, vec![2; 8]);
+            assert!(!fresh().append(request(3, 8)).await.ok);
+            anyhow::Ok(())
+        })
+        .await?;
+    domain.shutdown().await;
+    result
+}
+
+#[tokio::test]
+async fn seal_rejects_substituted_authority_even_on_a_second_attempt() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let domain = test_domain(root.path())?;
+    let result = domain
+        .run(async {
+            let store = FollowerStore::new(root.path(), None, "node");
+            store.persist(LEADER, state(0))?;
+            for seq in 1..=3 {
+                assert!(store.append(request(seq, 8)).await.ok);
+            }
+            let dir = store.dir(LEADER);
+            let path = dir.join("state.json");
+            let active = DirectFileSystem.read(&path)?;
+            let seal = SealReq {
+                leader: LEADER.into(),
+                epoch: 7,
+            };
+            // A failed verification never reached publication. Even an
+            // otherwise matching inactive checkpoint cannot explain it.
+            for (saved, journal) in [(state(2), true), (state(3), false)] {
+                let other = follower_state::encode_checkpoint(LEADER, "node", saved, journal)?;
+                DirectFileSystem.write(&path, &other)?;
+                assert!(store.seal(&seal).await.is_err());
+                assert_eq!(DirectFileSystem.read(&path)?, other);
+            }
+            DirectFileSystem.write(&path, &active)?;
+            assert_eq!(store.seal(&seal).await?.end, 3);
+            anyhow::Ok(())
+        })
+        .await?;
+    domain.shutdown().await;
+    result
+}
+
+#[tokio::test]
+async fn uncertain_checkpoint_retries_preserve_the_exact_seal_and_grouped_rows(
+) -> anyhow::Result<()> {
+    for sealing in [false, true] {
+        let root = tempfile::tempdir()?;
+        let domain = test_domain(root.path())?;
+        let result = domain
+            .run(async {
+                let fresh = || FollowerStore::new(root.path(), None, "node");
+                let store = fresh();
+                store.persist(LEADER, state(0))?;
+                assert!(store.append(request(1, 8)).await.ok);
+                let mut group = request(2, 8);
+                group.entries.extend(request(3, 8).entries);
+                assert!(store.append(group).await.ok);
+                let dir = store.dir(LEADER);
+                let obstacle = dir.join("state.json.tmp");
+                let seal = SealReq {
+                    leader: LEADER.into(),
+                    epoch: 7,
+                };
+                DirectFileSystem.create_dir_all(&obstacle)?;
+                if sealing {
+                    assert!(store.seal(&seal).await.is_err());
+                } else {
+                    assert!(store.checkpoint_journal(LEADER).is_err());
+                }
+                DirectFileSystem.remove_dir_all(&obstacle)?;
+                // Model a rename visible after a failed directory sync. The
+                // marker alone must never suffice to certify the grouped rows.
+                let marker = dir.join("state.json");
+                let mut saved = state(3);
+                if sealing {
+                    saved.sealed_to = 7;
+                }
+                let bytes = follower_state::encode_checkpoint(LEADER, "node", saved, false)?;
+                DirectFileSystem.write(&marker, &bytes)?;
+                if sealing {
+                    let mut probe = request(4, 8);
+                    probe.entries.clear();
+                    assert!(store.append(probe).await.epoch.is_none());
+                    assert!(store.append(request(4, 8)).await.epoch.is_none());
+                    assert_eq!(DirectFileSystem.read(&marker)?, bytes);
+                }
+                let response = store.seal(&seal).await?;
+                assert_eq!((response.fragment_epoch, response.end), (7, 3));
+                drop(store);
+                let cold = fresh();
+                assert_eq!(cold.load(LEADER)?.sealed_to, 7);
+                assert!(!cold.append(request(4, 8)).await.ok);
+                let recovered = cold.tail(&tail()).await?;
+                assert!(recovered.range.complete);
+                assert_eq!(recovered.entries.len(), 3);
+                for entry in recovered.entries {
+                    assert_eq!(entry.bytes, vec![entry.seq as u8; 8]);
+                }
+                anyhow::Ok(())
+            })
+            .await?;
+        domain.shutdown().await;
+        result?;
+    }
+    Ok(())
 }
 
 #[tokio::test]

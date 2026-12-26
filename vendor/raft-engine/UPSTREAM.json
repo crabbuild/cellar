@@ -9,9 +9,10 @@
     "path_in_vcs": ""
   },
   "registry_checksum": "1213c3a24e3fee8afcc74b2be08c4081adde96f092e0fc1c607abb3e16ae722e",
-  "patch_scope": "Injected directory operations and fail-closed sync-error propagation; upstream log format and Raft behavior retained. Expose purge and segment inspection and sync directory changes after deleting expired log files.",
+  "patch_scope": "Injected directory operations and fail-closed sync-error propagation; upstream log format and Raft behavior retained. Expose purge and segment inspection and sync directory changes after deleting expired log files. Recover a preallocated newest log file that ends in unwritten zeros.",
   "patched_files": [
     "Cargo.toml",
+    "src/config.rs",
     "src/engine.rs",
     "src/env/mod.rs",
     "src/file_pipe_log/log_file.rs",

@@ -6,6 +6,10 @@
     doc = include_str!("../unkernel.md")
 )]
 mod durable;
+#[cfg(feature = "unkernel-wasmtime")]
+mod gateway;
+#[cfg(feature = "unkernel-wasmtime")]
+pub use gateway::{Gateway, NetworkStats};
 mod job;
 #[cfg(feature = "unkernel-wasmtime")]
 mod network;
@@ -17,9 +21,17 @@ mod node;
 mod portable;
 mod process;
 #[cfg(feature = "unkernel-wasmtime")]
+mod template;
+#[cfg(feature = "unkernel-wasmtime")]
+pub use template::Template;
+#[cfg(feature = "unkernel-wasmtime")]
 mod volume;
 #[cfg(feature = "unkernel-wasmtime")]
 mod wasm;
+#[cfg(feature = "unkernel-wasmtime")]
+mod workspace;
+#[cfg(feature = "unkernel-wasmtime")]
+pub use workspace::{Workspace, WorkspaceFenced};
 
 use crate::{
     Environment, Fencing, Limits, Operation, Ownership, Provider, ProviderFuture, ProviderSession,
@@ -75,7 +87,11 @@ pub struct Config {
     #[cfg(feature = "unkernel-wasmtime")]
     networks: BTreeMap<String, Network>,
     #[cfg(feature = "unkernel-wasmtime")]
+    gateways: BTreeMap<String, gateway::Grant>,
+    #[cfg(feature = "unkernel-wasmtime")]
     checkpoint_key: Option<[u8; 32]>,
+    #[cfg(feature = "unkernel-wasmtime")]
+    workspace_idle: Duration,
     memory_mib: u32,
     max_guests: usize,
     lifetime: Duration,
@@ -107,7 +123,14 @@ impl Config {
         image: Arc<Image>,
         ownership: Ownership,
     ) -> Result<Self> {
-        Self::configured(class.into(), Runtime::Wasmtime(image), ownership)
+        let large_smp = image.virtual_cpus() > 8;
+        let mut config = Self::configured(class.into(), Runtime::Wasmtime(image), ownership)?;
+        // The pinned kernel needs a larger contiguous per-CPU allocation
+        // during early boot for large profiles. Explicit limits still win.
+        if large_smp {
+            config.memory_mib = 256;
+        }
+        Ok(config)
     }
 
     fn configured(class: String, runtime: Runtime, ownership: Ownership) -> Result<Self> {
@@ -124,7 +147,11 @@ impl Config {
             #[cfg(feature = "unkernel-wasmtime")]
             networks: BTreeMap::new(),
             #[cfg(feature = "unkernel-wasmtime")]
+            gateways: BTreeMap::new(),
+            #[cfg(feature = "unkernel-wasmtime")]
             checkpoint_key: None,
+            #[cfg(feature = "unkernel-wasmtime")]
+            workspace_idle: Duration::from_secs(30),
             memory_mib: 96,
             max_guests: 4,
             lifetime: Duration::from_secs(600),
@@ -230,6 +257,8 @@ impl Config {
 }
 
 struct Slot {
+    #[cfg(feature = "unkernel-wasmtime")]
+    workspace: Option<String>,
     // Keep the domain allocation unique even after its last strong reference.
     _domain: Weak<dyn Send + Sync>,
     lifecycle: tokio::sync::Mutex<()>,
@@ -391,7 +420,12 @@ impl Session {
             domain: Arc::as_ptr(&asyncrt::services()) as usize,
             scope: cell.scope.clone(),
             epoch: cell.epoch,
-            job: self.job.as_ref().map(|_| self.id),
+            // A workspace keeps its private VM across events. Each event
+            // still has its own Session and invocation authority.
+            job: self
+                .job
+                .as_ref()
+                .map(|job| *job.slot.get_or_init(|| self.id)),
         })
     }
 
@@ -407,6 +441,8 @@ impl Session {
         ensure!(slots.len() < self.host.config.max_guests, Validation);
         let domain = Arc::downgrade(&asyncrt::services());
         let slot = Arc::new(Slot {
+            #[cfg(feature = "unkernel-wasmtime")]
+            workspace: self.job.as_ref().and_then(|job| job.workspace.clone()),
             _domain: domain,
             lifecycle: Default::default(),
             run: Mutex::default(),
@@ -424,6 +460,10 @@ impl Session {
     ) -> Result<Value> {
         use Operation::*;
         self.preflight(context, op, &input)?;
+        #[cfg(feature = "unkernel-wasmtime")]
+        if op == Start {
+            self.reclaim_idle(context).await?;
+        }
         let slot = self.slot(context, op == Start)?;
         let current = slot.as_ref().and_then(|slot| slot.current());
         match op {
@@ -457,7 +497,7 @@ impl Session {
                     #[cfg(feature = "unkernel-wasmtime")]
                     self.job
                         .as_ref()
-                        .map(|j| j.boot.clone())
+                        .map(|j| std::mem::take(&mut *j.boot.lock().unwrap()))
                         .unwrap_or_default(),
                 )
                 .await?;

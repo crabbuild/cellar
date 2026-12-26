@@ -185,6 +185,7 @@ sha1 = "0.10"
 # Enable runtime-detected ARM SHA instructions for image hashes and peer HMACs.
 # sha2 keeps its software fallback on CPUs without the required instructions.
 sha2 = { version = "0.10", features = ["asm"] }
+smoltcp = { version = "=0.14.0", default-features = false, features = ["std", "medium-ethernet", "proto-ipv4", "proto-dhcpv4", "socket-tcp", "socket-tcp-pause-synack"] }
 # sqlite-vec is pre-v1, and its Rust binding is outside its compatibility
 # policy. Pin the audited C amalgamation exactly.
 sqlite-vec = "=0.1.9"

@@ -1,0 +1,539 @@
+// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+use super::*;
+use anyhow::Context as _;
+use cellar::bucket::Bucket;
+use cellar_container::unkernel::{Image, Workspace, WorkspaceFenced};
+use std::{path::Path, sync::Mutex};
+
+#[path = "workspace_transfer.rs"]
+mod transfer;
+
+#[derive(Clone)]
+struct Fixture {
+    provider: Unkernel,
+    held: Arc<Mutex<Option<Workspace>>>,
+}
+
+impl Application for Fixture {
+    fn supports_cell(&self, class: &str) -> bool {
+        class == "Counter"
+    }
+
+    fn create_cell(&self, _: Context, _: &CellIdentity) -> Result<Arc<dyn Cell>> {
+        Ok(Arc::new(self.clone()))
+    }
+
+    fn invoke(self: Arc<Self>, context: Context, event: Invocation) -> HandlerFuture<Output> {
+        Box::pin(async move {
+            let Invocation::Fetch(request) = event else {
+                return Ok(Output::Done);
+            };
+            let name = if request.url.ends_with("/other") {
+                "bob"
+            } else {
+                "alice"
+            };
+            let target = context.namespace("COUNTERS")?.get_by_name(name);
+            Ok(Output::Http(target.fetch(&context, request).await?))
+        })
+    }
+}
+
+fn shell(script: &str) -> Job {
+    Job::new(["sh", "-ec", script])
+}
+
+async fn command(workspace: &mut Workspace, context: &Context, script: &str) -> Result<Vec<u8>> {
+    let result = workspace.run(context, shell(script)).await?;
+    ensure!(result.exit_code == 0, "{result:?}");
+    Ok(result.stdout)
+}
+
+impl Cell for Fixture {
+    fn invoke(self: Arc<Self>, context: Context, event: Invocation) -> HandlerFuture<Output> {
+        Box::pin(async move {
+            let Invocation::Fetch(request) = event else {
+                return Ok(Output::Done);
+            };
+            let provider = &self.provider;
+            let db = context.storage()?;
+            let take = || {
+                self.held
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .context("missing retained workspace")
+            };
+            let keep = |ws| *self.held.lock().unwrap() = Some(ws);
+            match request.url.rsplit('/').next().unwrap() {
+                step if step.starts_with("handoff-") => {
+                    transfer::invoke(&context, self.as_ref(), step).await?;
+                }
+                phase @ ("smp" | "smp-recover") => {
+                    let script =
+                        "cat /sys/devices/system/cpu/online; grep -c ^processor /proc/cpuinfo";
+                    let mut ws = if phase == "smp" {
+                        provider.create_workspace(&context, "parallel").await?
+                    } else {
+                        take()?
+                    };
+                    let output = command(&mut ws, &context, script).await?;
+                    ensure!(
+                        output == b"0-1\n2\n",
+                        "online: {:?}",
+                        String::from_utf8_lossy(&output)
+                    );
+                    if phase == "smp" {
+                        db.put_json("smp_online", &json!(output))?;
+                        ws.hibernate(&context).await?;
+                        keep(ws);
+                    } else {
+                        ensure!(db.get_json("smp_online")? == Some(json!(output)));
+                        ws.delete(&context).await?;
+                    }
+                }
+                "create" => {
+                    ensure!(provider.workspace(&context, "agent").await.is_err());
+                    let mut ws = provider.create_workspace(&context, "agent").await?;
+                    ensure!(ws.generation() == 0 && ws.fork(&context, "empty").await.is_err());
+                    ensure!(provider.create_workspace(&context, "agent").await.is_err());
+                    ensure!(ws
+                        .run(&context, shell("true").network("shared"))
+                        .await
+                        .is_err());
+                    ensure!(ws.run(&context, shell("true").gateway()).await.is_err());
+                    let output = ws
+                        .run(
+                            &context,
+                            shell("cat /tmp/state; hostname").file("/tmp/state", b"base".to_vec()),
+                        )
+                        .await?;
+                    ensure!(
+                        output.exit_code == 0 && output.stdout.starts_with(b"basecellar-"),
+                        "{output:?}"
+                    );
+                    db.put_json("owner", &json!(context.identity().unwrap().epoch))?;
+                    db.put_json("original", &json!(output.stdout))?;
+                    ensure!(ws.generation() == 1 && ws.resident());
+                    keep(ws);
+                }
+                "other" => {
+                    let mut ws = take()?;
+                    let error = ws.run(&context, shell("true")).await.unwrap_err();
+                    ensure!(error.is::<WorkspaceFenced>());
+                    ensure!(provider.workspace(&context, "agent").await.is_err());
+                    keep(ws);
+                }
+                "warm" => {
+                    let mut ws = take()?;
+                    ensure!(ws.resident());
+                    let output = command(&mut ws, &context, "cat /tmp/state; hostname").await?;
+                    ensure!(db.get_json("original")? == Some(json!(output)));
+                    ensure!(ws.generation() == 2);
+                    ws.save_template(&context, "base").await?;
+                    ensure!(ws.save_template(&context, "base").await.is_err());
+                    let child = ws.fork(&context, "child").await?;
+                    ensure!(!child.resident() && ws.fork(&context, "child").await.is_err());
+                    let (_, rows, _) = db.sql(
+                        "SELECT COUNT(DISTINCT artifact) FROM unkernel_workspace_parts",
+                        &[],
+                    )?;
+                    ensure!(rows[0][0] == 1);
+                    keep(ws);
+                }
+                "idle" => {
+                    let mut ws = take()?;
+                    ensure!(!ws.resident() && provider.active_guests() == 0);
+                    let result = ws
+                        .run(&context, shell("echo discarded > /tmp/state; exit 7"))
+                        .await?;
+                    ensure!(result.exit_code == 7 && ws.generation() == 2 && !ws.resident());
+                    keep(ws);
+                }
+                "parent" => {
+                    let mut ws = take()?;
+                    ensure!(
+                        command(
+                            &mut ws,
+                            &context,
+                            "cat /tmp/state; printf parent > /tmp/state"
+                        )
+                        .await?
+                            == b"base"
+                    );
+                    keep(ws);
+                }
+                "pressure" => {
+                    let ws = take()?;
+                    ensure!(ws.resident());
+                    let mut child = provider.workspace(&context, "child").await?;
+                    let output = command(
+                        &mut child,
+                        &context,
+                        "cat /tmp/state; hostname; printf child > /tmp/state",
+                    )
+                    .await?;
+                    ensure!(
+                        output.starts_with(b"basecellar-")
+                            && db.get_json("original")? != Some(json!(output))
+                    );
+                    ensure!(!ws.resident() && child.resident());
+                    let abort = web::AbortController::new();
+                    let pending = child.run(
+                        &context,
+                        shell("printf partial > /tmp/state; sleep 60").cancel_on(abort.signal()),
+                    );
+                    let cancel = async {
+                        cellar::asyncrt::sleep(Duration::from_millis(500)).await;
+                        abort.abort(None).unwrap();
+                    };
+                    let (result, ()) = futures_util::join!(pending, cancel);
+                    ensure!(result.unwrap_err().is::<cellar_container::Cancelled>());
+                    ensure!(child.generation() == 2 && !child.resident());
+                    child.hibernate(&context).await?;
+                    ensure!(provider.active_guests() == 0);
+                    keep(ws);
+                }
+                "fence" => {
+                    let mut old = take()?;
+                    let mut current = provider.workspace(&context, "agent").await?;
+                    ensure!(old
+                        .run(&context, shell("touch /tmp/stale"))
+                        .await
+                        .unwrap_err()
+                        .is::<WorkspaceFenced>());
+                    ensure!(old.delete(&context).await.is_err());
+                    ensure!(
+                        command(
+                            &mut current,
+                            &context,
+                            "test ! -e /tmp/stale; cat /tmp/state"
+                        )
+                        .await?
+                            == b"parent"
+                    );
+                    let next = provider.workspace(&context, "agent").await?;
+                    ensure!(
+                        !current.resident() && current.fork(&context, "invalid").await.is_err()
+                    );
+                    ensure!(next.generation() == 4);
+                    keep(next);
+                }
+                "recover" => {
+                    let mut old = take()?;
+                    ensure!(old
+                        .run(&context, shell("true"))
+                        .await
+                        .unwrap_err()
+                        .is::<WorkspaceFenced>());
+                    let mut ws = provider.workspace(&context, "agent").await?;
+                    ensure!(ws.generation() == 4);
+                    ensure!(command(&mut ws, &context, "cat /tmp/state").await? == b"parent");
+                    ws.delete(&context).await?;
+                }
+                "recover-child" => {
+                    let mut child = provider.workspace(&context, "child").await?;
+                    ensure!(command(&mut child, &context, "cat /tmp/state").await? == b"child");
+                    child.delete(&context).await?;
+                }
+                "recover-template" => {
+                    let template = provider.load_template(&context, "base").await?;
+                    for _ in 0..2 {
+                        let output = provider
+                            .run_prepared(
+                                &context,
+                                &template,
+                                shell("cat /tmp/state; rm /tmp/state"),
+                            )
+                            .await?;
+                        ensure!(output.exit_code == 0 && output.stdout == b"base");
+                    }
+                    provider.delete_template(&context, "base").await?;
+                    ensure!(provider.load_template(&context, "base").await.is_err());
+                    let (_, rows, _) =
+                        db.sql("SELECT COUNT(*) FROM unkernel_workspace_parts", &[])?;
+                    ensure!(rows[0][0] == 0);
+                }
+                "recover-owner" => {
+                    let mut stale = take()?;
+                    let old = db.get_json("owner")?.context("missing old epoch")?;
+                    ensure!(context.identity().unwrap().epoch > old.as_u64().unwrap());
+                    ensure!(stale
+                        .run(&context, shell("touch /tmp/stale"))
+                        .await
+                        .unwrap_err()
+                        .is::<WorkspaceFenced>());
+                    let mut current = provider.workspace(&context, "agent").await?;
+                    ensure!(current.generation() == 1);
+                    ensure!(
+                        command(
+                            &mut current,
+                            &context,
+                            "test ! -e /tmp/stale; cat /tmp/state"
+                        )
+                        .await?
+                            == b"base"
+                    );
+                    ensure!(current.generation() == 2);
+                    current.delete(&context).await?;
+                }
+                "corrupt" => {
+                    let mut ws = provider.create_workspace(&context, "damage").await?;
+                    command(&mut ws, &context, "echo only > /tmp/state").await?;
+                    ws.hibernate(&context).await?;
+                    db.sql("DELETE FROM unkernel_workspace_parts WHERE part=0", &[])?;
+                    ensure!(ws.run(&context, shell("true")).await.is_err());
+                    ensure!(ws.generation() == 1 && provider.active_guests() == 0);
+                    ws.delete(&context).await?;
+                }
+                _ => anyhow::bail!("unknown workspace step"),
+            }
+            Ok(Output::Http(
+                http::Response::from_json(&json!(true))?.into_http(&context)?,
+            ))
+        })
+    }
+}
+
+fn image() -> Result<Arc<Image>> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tools/qualification/unkernel/unkernel.wasm");
+    Ok(Arc::new(Image::compile(&std::fs::read(path)?)?))
+}
+
+fn provider(image: Arc<Image>, idle: Duration) -> Result<Unkernel> {
+    let config = Config::wasmtime("Counter", image, Ownership::LocalChecksAndExpiry)?
+        .checkpoint_key([42; 32])
+        .limits(1, 96, Duration::from_secs(120))?
+        .workspace_idle_timeout(idle)?;
+    Ok(Unkernel::new(config))
+}
+
+async fn step(address: &str, path: &str) -> Result<()> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(80))
+        .build()?;
+    let response = client.get(format!("{address}/{path}")).send().await?;
+    let status = response.status();
+    let body = response.text().await?;
+    ensure!(
+        status.is_success() && body == "true",
+        "{path} {status}: {body}"
+    );
+    Ok(())
+}
+
+async fn close(node: Node) -> Result<()> {
+    let outcome = node.shutdown(ShutdownMode::Preserve).await?;
+    ensure!(
+        matches!(outcome,NodeOutcome::Stopped(ref report) if report.cells_drained && report.application_work_drained && !report.drain_timed_out),
+        "{outcome:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the pinned unkernel kernel"]
+async fn workspace_restart_forks_idle_pressure_fencing_and_templates() -> Result<()> {
+    let image = image()?;
+    let directory = tempfile::tempdir()?;
+    let held = Arc::new(Mutex::new(None));
+    for restart in [false, true] {
+        let provider = provider(image.clone(), Duration::from_secs(2))?;
+        let fixture = Fixture {
+            provider: provider.clone(),
+            held: held.clone(),
+        };
+        let (node, address) =
+            native::start_configured(directory.path(), Arc::new(fixture), |config, _, _| {
+                config.runtime.handler_budget = Duration::from_secs(60);
+                config.actor.core.operation_deadline_ms = Some(70_000);
+            })
+            .await?;
+        let result = async {
+            if restart {
+                for phase in ["recover", "recover-child", "recover-template", "corrupt"] {
+                    step(&address, phase).await?;
+                }
+            } else {
+                for phase in ["create", "other", "warm"] {
+                    step(&address, phase).await?;
+                }
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while provider.active_guests() != 0 {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await?;
+                for phase in ["idle", "parent", "pressure", "fence"] {
+                    step(&address, phase).await?;
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        let shutdown = close(node).await;
+        result?;
+        shutdown?;
+        ensure!(provider.active_guests() == 0);
+    }
+    Ok(())
+}
+
+async fn start_fleet(
+    path: &Path,
+    name: &str,
+    app: Arc<dyn Application>,
+    bucket: cellar::bucket::Bucket,
+    core: tokio::runtime::Handle,
+) -> Result<(Node, String)> {
+    native::start_named(path, app, name, |config, services, _| {
+        config.actor.lease_ttl_ms = 5000;
+        config.actor.core.max_resident = 64;
+        config.actor.core.max_cached_routes = 2048;
+        config.actor.core.max_activations = 16;
+        config.actor.core.max_evictions = 16;
+        config.actor.core.operation_deadline_ms = Some(70_000);
+        config.startup.recovery_retry_backoff = Duration::from_secs(5);
+        config.startup.bootstrap_timeout = Duration::from_secs(45);
+        config.maintenance.fleet_sample_period = Duration::from_millis(100);
+        config.maintenance.wake_period = Duration::from_millis(100);
+        config.runtime.handler_budget = Duration::from_secs(60);
+        services.core_executor = core;
+        services.fleet = Some(NodeFleet {
+            replica_storage: ReplicaStorage::new(
+                bucket.store.clone(),
+                ReplicaStorageOptions {
+                    prefix: bucket.prefix.clone(),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+            lease_bucket: bucket.clone(),
+            bucket,
+            replication: ReplicationOptions {
+                flush_interval: Duration::ZERO,
+                compaction: None,
+                ..Default::default()
+            },
+            log_transport: Arc::new(SignedPeerTransport::from_clients(
+                services.peer_http.clone(),
+                services.peer_http.clone(),
+                services.peer_auth.clone(),
+            )),
+            log: LogOptions {
+                record_publish_timeout: Duration::from_secs(3),
+                ..Default::default()
+            },
+            fleet_durability: true,
+        });
+    })
+    .await
+}
+
+#[test]
+#[ignore = "requires the pinned unkernel kernel and a real fleet ownership transfer"]
+fn workspace_fleet_recovers_after_lease_loss() -> Result<()> {
+    let core = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let host = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()?;
+    let image = image()?;
+    host.block_on(async {
+        let directory = tempfile::tempdir()?;
+        let bucket = Bucket::open_dev(&directory.path().join("fleet.sqlite"))?;
+        let (isolated, fault) = store_outage::Outage::wrap(&bucket)?;
+        let held = Arc::new(Mutex::new(None));
+        let app = |provider| {
+            Arc::new(Fixture {
+                provider,
+                held: held.clone(),
+            })
+        };
+        let first = provider(image.clone(), Duration::from_secs(90))?;
+        let (node, address) = start_fleet(
+            &directory.path().join("first"),
+            "workspace-first",
+            app(first.clone()),
+            isolated,
+            core.handle().clone(),
+        )
+        .await?;
+        if let Err(error) = step(&address, "create").await {
+            close(node).await?;
+            return Err(error);
+        }
+        ensure!(first.active_guests() == 1);
+        fault.isolate();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(30),
+            node.run_until(std::future::pending()),
+        )
+        .await??;
+        ensure!(
+            matches!(
+                outcome,
+                NodeOutcome::Fenced {
+                    reason: FenceReason::NodeLeaseExpired,
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+        ensure!(fault.refused() > 0 && first.active_guests() == 0);
+        let next = provider(image, Duration::ZERO)?;
+        let (node, address) = start_fleet(
+            &directory.path().join("second"),
+            "workspace-second",
+            app(next.clone()),
+            bucket,
+            core.handle().clone(),
+        )
+        .await?;
+        let recovered = step(&address, "recover-owner").await;
+        let shutdown = close(node).await;
+        recovered?;
+        shutdown?;
+        ensure!(fault.is_isolated() && next.active_guests() == 0);
+        Ok(())
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the pinned unkernel SMP bundle"]
+async fn workspace_smp() -> Result<()> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tools/qualification/unkernel/unkernel.wasm");
+    let data = std::fs::read(path)?;
+    ensure!(
+        Image::compile_with_cpus(&data, 0).is_err() && Image::compile_with_cpus(&data, 17).is_err()
+    );
+    let image = Arc::new(Image::compile_with_cpus(&data, 2)?);
+    let provider = provider(image, Duration::from_secs(60))?;
+    let fixture = Fixture {
+        provider: provider.clone(),
+        held: Arc::default(),
+    };
+    let directory = tempfile::tempdir()?;
+    let (node, address) =
+        native::start_configured(directory.path(), Arc::new(fixture), |config, _, _| {
+            config.runtime.handler_budget = Duration::from_secs(60);
+            config.actor.core.operation_deadline_ms = Some(70_000);
+        })
+        .await?;
+    let result = async {
+        step(&address, "smp").await?;
+        step(&address, "smp-recover").await
+    }
+    .await;
+    let shutdown = close(node).await;
+    result?;
+    shutdown?;
+    ensure!(provider.active_guests() == 0);
+    Ok(())
+}

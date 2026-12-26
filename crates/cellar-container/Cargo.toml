@@ -15,9 +15,11 @@ path = "lib.rs"
 
 [features]
 unkernel = ["tokio/process"]
-unkernel-wasmtime = ["dep:aes-gcm", "dep:flate2", "dep:wasmtime", "wasmtime/cache", "dep:wasmparser", "dep:wasm-encoder"]
+unkernel-wasmtime = ["dep:smoltcp", "dep:hickory-proto", "dep:aes-gcm", "dep:flate2", "dep:wasmtime", "wasmtime/cache", "dep:wasmparser", "dep:wasm-encoder"]
 
 [dependencies]
+smoltcp = { workspace = true, optional = true }
+hickory-proto = { workspace = true, optional = true }
 aes-gcm = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 wasmparser = { workspace = true, optional = true }
@@ -71,4 +73,9 @@ required-features = ["unkernel-wasmtime"]
 [[example]]
 name = "unkernel-bench"
 path = "../../examples/native-unkernel/bench.rs"
+required-features = ["unkernel-wasmtime"]
+
+[[example]]
+name = "unkernel-gateway"
+path = "../../examples/native-unkernel/gateway.rs"
 required-features = ["unkernel-wasmtime"]
