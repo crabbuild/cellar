@@ -209,7 +209,7 @@ pub async fn prepare_namespaces(
             false,
         )?);
         groups.push(RaftGroupAssignment {
-            history: selected.group()?,
+            history: config.history(selected)?,
             placement: if config.is_standby() && !native.data_dir.join("raft").exists() {
                 RaftGroupPlacement::QueryRouter
             } else {

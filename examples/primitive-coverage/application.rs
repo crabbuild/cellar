@@ -235,7 +235,8 @@ impl Cell for Probe {
                 Invocation::CellQueue(job) if self.target == Target::Events => {
                     let gate = self.callback.as_ref().context("missing queue gate")?;
                     return crate::cell_queue::deliver(&context, job, self.queue_successor, gate)
-                        .await;
+                        .await
+                        .inspect_err(|error| eprintln!("queue delivery failed: {error:#}"));
                 }
                 Invocation::CellRpc {
                     method,

@@ -302,6 +302,39 @@ async fn restore_cell<T: Send + 'static>(
     verified
 }
 
+/// A Raft commit can lead its RustFS publication. Release a proven
+/// predecessor before allocating a new hold. Never replace an ambiguous
+/// allocation or treat an unrelated error as publication lag.
+pub(super) async fn wait_for_hold(
+    domain: &ExecutionDomain,
+    registry: &CellGroupArchiveRegistry,
+    path: &Path,
+    accepts: impl Fn(&CellGroupArchiveHold) -> bool,
+) -> Result<CellGroupArchiveHold> {
+    let journal = path.join("intent");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        match acquire_hold(domain, registry, path, &journal).await {
+            Ok(hold) if accepts(&hold) => return Ok(hold),
+            Ok(hold) => {
+                registry.release(domain, &hold).await?;
+                remove_intent(domain, journal.clone()).await?;
+            }
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<CellGroupArchiveError>(),
+                    Some(CellGroupArchiveError::Unconfirmed)
+                ) => {}
+            Err(error) => return Err(error),
+        }
+        ensure!(
+            tokio::time::Instant::now() < deadline,
+            "expected archive publication did not arrive"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    }
+}
+
 pub(super) async fn acquire_hold(
     domain: &ExecutionDomain,
     registry: &CellGroupArchiveRegistry,
@@ -399,7 +432,7 @@ async fn remove_intent(domain: &ExecutionDomain, journal: PathBuf) -> Result<()>
         .await?
 }
 
-fn read_services() -> ReadServices {
+pub(super) fn read_services() -> ReadServices {
     ReadServices {
         now_unix_millis: Arc::new(cellar::asyncrt::wall_ms),
         fill_random: Arc::new(|bytes| {
@@ -408,7 +441,7 @@ fn read_services() -> ReadServices {
     }
 }
 
-fn cache_limits() -> CacheLimits {
+pub(super) fn cache_limits() -> CacheLimits {
     CacheLimits {
         max_cached_bytes: EXTENT_BYTES,
         max_cached_extents: 1,

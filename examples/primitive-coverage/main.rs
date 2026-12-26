@@ -47,10 +47,33 @@ static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 fn main() -> Result<()> {
     let mut arguments = std::env::args_os().skip(1);
-    if arguments
-        .next()
-        .is_some_and(|argument| argument == "provision")
+    let action = arguments.next();
+    if let Some(command @ ("queue-seed" | "queue-publish")) =
+        action.as_deref().and_then(|value| value.to_str())
     {
+        let path = PathBuf::from(arguments.next().context("missing private directory")?);
+        anyhow::ensure!(arguments.next().is_none() && path.is_absolute());
+        let config = Config::from_env()?;
+        let plans = serde_json::from_slice(&std::fs::read(path.join("restore.json"))?)?;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        return runtime.block_on(async {
+            let domain = ExecutionDomain::new(runtime.handle().clone());
+            let result = Box::pin(cellar_primitive_coverage::queue_disaster::restore(
+                &config,
+                &domain,
+                &path.join("node"),
+                plans,
+                command == "queue-publish",
+            ))
+            .await;
+            domain.shutdown().await;
+            result
+        });
+    }
+    if action.is_some_and(|argument| argument == "provision") {
         let directory = arguments
             .next()
             .context("provision needs a private directory")?;
@@ -259,7 +282,7 @@ fn serve() -> Result<()> {
                     .lock()
                     .map_err(|_| anyhow::anyhow!("startup state poisoned"))?
                     .clone();
-                if config.queue_movement {
+                if config.queue_movement || config.queue_disaster.is_some() {
                     ingress
                         .movement
                         .lock()
@@ -292,6 +315,20 @@ fn serve() -> Result<()> {
                     }
                     serve(admin.listen, operator)?;
                 }
+                if config.restored() {
+                    let ready = config
+                        .token
+                        .parent()
+                        .context("recovery path")?
+                        .join("released");
+                    tokio::time::timeout(std::time::Duration::from_secs(300), async {
+                        while !tokio::fs::try_exists(&ready).await? {
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        }
+                        Ok::<_, anyhow::Error>(())
+                    })
+                    .await??;
+                }
                 managed::start(&config, &domain, &service).await?;
             }
             *ingress
@@ -301,7 +338,17 @@ fn serve() -> Result<()> {
             Ok(())
         }
     };
-    let result = HostRaft::new(host)
+    let mut host = HostRaft::new(host);
+    if let Some(setup) = config
+        .queue_disaster
+        .as_ref()
+        .filter(|d| d.replacement && config.mode == Mode::Unmanaged)
+    {
+        host = host.with_recovery_authority(Arc::new(
+            cellar::raft::hosting::CellGroupPermanentFenceAuthority::new(setup.public)?,
+        ));
+    }
+    let result = host
         .raft_cells_with_startup(SCRIPT, prepare, bind)?
         .run_until(std::future::pending());
     let _ = stop.send(true);

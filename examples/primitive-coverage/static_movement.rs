@@ -105,7 +105,13 @@ impl Controller<'_> {
                     .open_group_archive(self.domain, &self.archives, &birth)
                     .await?;
                 let path = root.join(format!("{stage}-{n}"));
-                archive::acquire_hold(self.domain, &registry, &path, &path.join("intent")).await?
+                archive::wait_for_hold(self.domain, &registry, &path, |hold| match stage {
+                    "sealed" => hold.marker().source_seal().is_some(),
+                    "activated" => hold.marker().is_active(),
+                    _ => false,
+                })
+                .await
+                .with_context(|| format!("wait for {stage} archive for group {n}"))?
             };
             let (receiver, _, private) = archive::receiver(
                 self.domain,
@@ -182,7 +188,10 @@ impl Controller<'_> {
                 } else {
                     Some(dir.sealed_source_holds(&plan).await?)
                 };
-                let (sources, _files) = self.inputs(&self.parents, holds, "sealed").await?;
+                let (sources, _files) = self
+                    .inputs(&self.parents, holds, "sealed")
+                    .await
+                    .context("read sealed sources")?;
                 let verified = dir
                     .verify_and_record_sealed_sources(
                         self.domain,
@@ -191,7 +200,8 @@ impl Controller<'_> {
                         &plan,
                         sources,
                     )
-                    .await?;
+                    .await
+                    .context("verify exact source seals")?;
                 member
                     .install_unmanaged_transfer_child(
                         plan,

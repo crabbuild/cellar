@@ -54,7 +54,7 @@ fn child(config: &Config, n: u8) -> Result<RaftFleetTransitionChild> {
 
 #[derive(Default)]
 pub struct Controller {
-    declarations: Vec<RaftNamespaceRegistration>,
+    pub(crate) declarations: Vec<RaftNamespaceRegistration>,
     worker: Option<(RaftFleetControl, RaftFleetTransitionService)>,
 }
 

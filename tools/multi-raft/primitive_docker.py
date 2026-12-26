@@ -237,6 +237,10 @@ class Docker:
         self.secrets = {"token": secrets.token_hex(32), "access": secrets.token_hex(10),
                         "secret": secrets.token_hex(32), "version_key": secrets.token_hex(32)}
         self.labels = ["--label", f"{LABEL}={ident}"]
+        self.recovery = None
+        if deployment.get("queue_disaster"):
+            from primitive_disaster import Recovery
+            self.recovery = Recovery(self)
 
     def secret_values(self):
         return list(self.secrets.values())
@@ -314,6 +318,8 @@ class Docker:
             config = slot_configuration(voter["slot"], self.mode, self.deployment, paths, store,
                                         self.address(voter["slot"], "ingress"), admin,
                                         [other["identity"] for other in voters])
+            if self.recovery:
+                self.recovery.configure(config, voter["slot"], voters)
             if self.deployment.get("queue_movement"):
                 config["queue_movement"] = True
             if self.deployment.get("queue_archive"):
@@ -437,7 +443,10 @@ class Docker:
         arguments += ["--data-dir", f"{disk}/node", "--listen", self.address(slot, "public"),
                       "--internal-listen", self.address(slot, "internal"), "--bucket", f"s3://{self.bucket}/run/node",
                       "--endpoint", self.storage_endpoint(), "--region", "us-east-1"]
-        voter["container"] = self.lab.docker(*arguments, environment=environment)
+        if self.recovery and (slot < INITIAL_VOTERS or self.mode == "managed"):
+            voter["container"] = self.recovery.create(voter, arguments, environment)
+        else:
+            voter["container"] = self.lab.docker(*arguments, environment=environment)
         self.containers[f"slot-{slot}"] = voter["container"]
 
     def probe(self, voter, timeout, ready):
@@ -473,13 +482,20 @@ done'''
         return self.lab.run(f"TOKEN={self.secrets['token']}\nREADY={'1' if ready else ''}\n{script}\n",
                             timeout=timeout + 60).strip()
 
+    def start_container(self, voter):
+        container = voter["container"]
+        if self.recovery and (voter["slot"] < INITIAL_VOTERS or self.mode == "managed"):
+            self.recovery.launcher.restart(container, lambda: self.lab.docker("start", container))
+        else:
+            self.lab.docker("start", container)
+
     def restart_voter(self, voter):
         """Retain the container, disk and identity across a bounded startup retry."""
         slot = voter["slot"]
         restarts = self.restarts.get(slot, 0)
         require(restarts < RESTARTS, f"voter slot {slot} exited during startup")
         self.restarts[slot] = restarts + 1
-        self.lab.docker("start", voter["container"])
+        self.start_container(voter)
 
     def wait(self, voter, timeout, ready, restart_exits=True):
         while True:
@@ -600,13 +616,13 @@ done'''
 
     def observe_standby(self, voter, voter_sha256):
         """Measure the container before arming its daemon for a later Docker start."""
-        require(voter.get("role") == "standby" and voter["slot"] == INITIAL_VOTERS,
-                "Only the reserved fourth voter can enter standby measurement")
+        require(voter.get("role") == "standby" and (voter["slot"] == INITIAL_VOTERS or self.recovery and voter["slot"] in (4, 5)),
+                "Only a planned standby can enter standby measurement")
         container = voter["container"]
         flag = shlex.quote(f"{voter['disk']}/start-voter")
         ready = shlex.quote(f"{voter['disk']}/start-voter.measuring")
         self.lab.run(f"test ! -e {flag} && test ! -e {ready}")
-        self.lab.docker("start", container)
+        self.start_container(voter)
         try:
             self.lab.run(f'''deadline=$(( $(date +%s) + 10 ))
 while [ ! -f {ready} ]; do
@@ -663,9 +679,8 @@ done''', timeout=20)
                     and self.deployment.get("target") == "events", "Invalid ordinary queue slot")
             return self.ordinary_queue(voter_sha256)
 
-        require(initial_voters == 3 and slots in (3, 4), "Expected three initial voters and at most one standby")
-        require(slots == initial_voters or self.mode == "managed"
-                or self.unmanaged_standby(),
+        require(initial_voters == 3 and (slots == 6 if self.recovery else slots in (3, 4)), "Invalid standby count")
+        require(slots == initial_voters or self.recovery or self.mode == "managed" or self.unmanaged_standby(),
                 "A fourth voter requires a managed standby or a static replacement plan")
         if slots > initial_voters and self.feature != "native":
             require_lab_capacity(self.lab, slots)
@@ -674,6 +689,8 @@ done''', timeout=20)
         store = self.start_rustfs()
         self.configure(slots, store)
         self.provision()
+        if self.recovery and self.mode == "managed":
+            self.recovery.declare()
         initial = self.voters[:initial_voters]
         standby = self.voters[initial_voters:]
         for voter in initial:
@@ -683,6 +700,7 @@ done''', timeout=20)
         for voter in self.voters:
             self.create(voter)
         for voter in standby:
+            voter["voter_sha256"] = voter_sha256
             voter["process"] = self.observe_standby(voter, voter_sha256)
         started = time.monotonic()
         events = self.deployment.get("target") == "events"
@@ -690,7 +708,7 @@ done''', timeout=20)
         # needs all its peers running before activation can make progress.
         observe_boot = self.mode == "managed" or (self.feature == "native" and not events)
         for voter in initial:
-            self.lab.docker("start", voter["container"])
+            self.start_container(voter)
             if observe_boot:
                 self.wait(voter, max(60, timeout - (time.monotonic() - started)), ready=False)
         if observe_boot:
@@ -805,6 +823,9 @@ for clock do cat "$clock/offset-ms"; done
         require(re.fullmatch(r"[0-9a-f]{64}", process) is not None and voter["container"] == process,
                 "Invalid controlled container identity")
         require((action == "redeploy") == (selection is not None), "Only a redeploy selects a deployment")
+        if self.recovery:
+            require(action == "recover" and slot == 0, "Only the loss controller may act")
+            return self.recovery.restore(process)
         if action == "redeploy":
             return self.redeploy(voter, selection)
         if action == "clock-offset-voters":

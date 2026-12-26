@@ -17,8 +17,9 @@ mod guest_storage_archive;
 pub use guest_storage_archive::restore_queue;
 pub mod guest_storage_observe;
 pub mod managed;
+pub mod managed_disaster;
 pub mod queue;
+pub mod queue_disaster;
 pub mod replacement;
-pub mod unmanaged;
-
 pub mod static_movement;
+pub mod unmanaged;

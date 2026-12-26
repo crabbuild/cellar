@@ -126,7 +126,7 @@ impl Ingress {
         // Stateless handlers reach the events probes by name, so commands
         // and enrollment address the same named cells.
         if self.effects.is_some() {
-            return crate::events::probe(name);
+            return crate::events::probe_for(&self.config, name);
         }
         match self.binding_capacity.as_deref().map(|cut| cut.forwarded) {
             Some(false) if name == "p1" => binding_capacity::target(false),
@@ -225,7 +225,7 @@ async fn membership(
         );
     };
     let observed = async {
-        let history = namespace.group()?;
+        let history = ingress.config.history(namespace)?;
         let proof = RaftCellsOperator::new(&service)
             .group(history)?
             .quorum_membership(TIMEOUT)
@@ -503,6 +503,129 @@ struct ParkRequest {
     term: u64,
     applied: u64,
     membership_revision: u64,
+}
+
+async fn queue_stable(
+    State(ingress): State<Arc<Ingress>>,
+    headers: HeaderMap,
+    Path(action): Path<String>,
+    Json(body): Json<Value>,
+) -> Reply {
+    if let Err(reply) = ingress.authorized(&headers) {
+        return reply;
+    }
+    let Some(service) = ingress.startup.lock().ok().and_then(|cells| cells.clone()) else {
+        return failure(StatusCode::SERVICE_UNAVAILABLE, "not started", false);
+    };
+    let controller = ingress.movement.lock().await;
+    let result = Box::pin(cellar_primitive_coverage::managed_disaster::execute(
+        &ingress.config,
+        &ingress.domain,
+        &service,
+        &controller.declarations,
+        &action,
+        body,
+    ))
+    .await;
+    match result {
+        Ok(reply) => (StatusCode::OK, Json(reply)),
+        Err(error) => failure(StatusCode::CONFLICT, &format!("{error:#}"), true),
+    }
+}
+
+async fn queue_disaster(
+    State(ingress): State<Arc<Ingress>>,
+    headers: HeaderMap,
+    Json(value): Json<Value>,
+) -> Reply {
+    let service = match ingress.service(&headers) {
+        Ok(service) => service,
+        Err(reply) => return reply,
+    };
+    let config = &ingress.config;
+    let domain = &ingress.domain;
+    let result = async {
+        anyhow::ensure!(config.queue_disaster.is_some());
+        let fresh = ingress.probe("p0")?;
+        let cell = service.cell(fresh.clone())?;
+        let contract = cell.contract(crate::cell_queue::STATE)?;
+        let observation = cell
+            .query(
+                ProposalId::new([201; 16])?,
+                &contract,
+                vec![],
+                QueryOptions {
+                    consistency: QueryConsistency::Linearizable,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let history = config.history(Namespace::Probe)?;
+        anyhow::ensure!(
+            observation.witness.group == history && observation.version.history == fresh
+        );
+        let sequence = observation.version.sequence.get();
+        if !config.restored() {
+            if config.mode == Mode::Unmanaged {
+                let plans = Box::pin(cellar_primitive_coverage::queue_disaster::plan(
+                    config, domain, &service,
+                ))
+                .await?;
+                let path = config
+                    .token
+                    .parent()
+                    .context("missing private path")?
+                    .join("loss.json");
+                let bytes = serde_json::to_vec(&plans)?;
+                domain
+                    .blocking(move || std::fs::write(path, bytes))?
+                    .await??;
+            }
+            return Ok::<_, anyhow::Error>(
+                json!({"token": observation.version_token.as_str(), "sequence": sequence}),
+            );
+        }
+        let proof = RaftCellsOperator::new(&service)
+            .group(history)?
+            .quorum_membership(TIMEOUT)
+            .await?;
+        let schema = proof.root().route().schema_digest;
+        let token =
+            CellVersionToken::from_encoded(value["token"].as_str().context("no old token")?)?;
+        let old = crate::events::probe("p0")?;
+        let now = domain
+            .run(async { cellar::asyncrt::wall_ms().max(0) as u64 })
+            .await?;
+        let keys = config.versions()?;
+        anyhow::ensure!(
+            keys.verify_cell(&token, &old, schema, now)?.witness.group
+                == Namespace::Probe.group()?
+        );
+        anyhow::ensure!(
+            keys.verify_cell(&token, &fresh, schema, now) == Err(VersionError::WrongHistory)
+        );
+        anyhow::ensure!(cell
+            .query(
+                ProposalId::new([202; 16])?,
+                &contract,
+                vec![],
+                QueryOptions {
+                    consistency: QueryConsistency::AtLeast(token),
+                    ..Default::default()
+                }
+            )
+            .await
+            .is_err());
+        Ok(
+            json!({"rejected": true, "incarnation": hex::encode(fresh.incarnation.bytes()),
+                  "node": hex::encode(proof.replica().node.bytes()), "sequence": sequence}),
+        )
+    }
+    .await;
+    match result {
+        Ok(value) => (StatusCode::OK, Json(value)),
+        Err(error) => failure(StatusCode::CONFLICT, &format!("{error:#}"), false),
+    }
 }
 
 async fn queue_transition(
@@ -787,7 +910,7 @@ async fn observe(State(ingress): State<Arc<Ingress>>, headers: HeaderMap) -> Rep
     };
     let mut groups = Vec::new();
     for &namespace in ingress.namespaces {
-        match observe_group(&service, namespace).await {
+        match observe_group(&ingress, &service, namespace).await {
             Ok(group) => groups.push(group),
             Err(error)
                 if ingress.standby
@@ -817,8 +940,12 @@ async fn observe(State(ingress): State<Arc<Ingress>>, headers: HeaderMap) -> Rep
     )
 }
 
-async fn observe_group(service: &RaftCells, namespace: Namespace) -> anyhow::Result<Value> {
-    let history = namespace.group()?;
+async fn observe_group(
+    ingress: &Ingress,
+    service: &RaftCells,
+    namespace: Namespace,
+) -> anyhow::Result<Value> {
+    let history = ingress.config.history(namespace)?;
     let observed = RaftCellsOperator::new(service)
         .group(history)?
         .observe(TIMEOUT)
@@ -860,7 +987,7 @@ async fn observe_namespace(
             false,
         );
     };
-    match observe_group(&service, namespace).await {
+    match observe_group(&ingress, &service, namespace).await {
         Ok(group) => (StatusCode::OK, Json(group)),
         Err(error) => failure(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1200,6 +1327,8 @@ pub fn router(ingress: Arc<Ingress>) -> Router {
                 "/fixture/static-repair/{namespace}/{action}",
                 post(static_repair),
             )
+            .route("/queue-stable/{action}", post(queue_stable))
+            .route("/queue-disaster", post(queue_disaster))
             .route("/queue-park", post(queue_park))
             .route("/queue-transition/{action}", post(queue_transition))
             .route("/queue-archive/{action}", post(queue_archive))
