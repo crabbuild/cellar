@@ -59,8 +59,9 @@ syncs. Other providers default to full sync for overwrites too.
 Recovery can use either valid copy. Before publication, a torn append leaves
 the previous prefix recoverable. Any publication without a valid copy blocks
 recovery. Rollover durably checkpoints the retained rows and end before
-refilling both files in place. Both refills must sync before the new journal
-becomes active.
+refilling both files in place. The next marker can be staged while the fills
+write back. Only after both files sync can the marker replace the inactive
+checkpoint. A directory sync completes activation.
 
 Keep the entire session directory
 together during recovery. A missing required file blocks certification.
