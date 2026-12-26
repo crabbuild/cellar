@@ -6,6 +6,7 @@ pub(super) use disk::{Disk, MAX_IMAGE};
 mod egress;
 mod files;
 mod host;
+mod idle;
 mod kernel;
 mod memory;
 pub(super) use memory::Memory;
@@ -74,6 +75,7 @@ impl Drop for Handle {
 }
 
 pub(super) struct Guest {
+    idle: Arc<idle::Idle>,
     client: vsock::Client,
     verify_root: bool,
     prepared: bool,
@@ -106,6 +108,8 @@ impl Guest {
         };
         let prepared = boot.prepared;
         let verify_root = image.root_id() != "base";
+        let idle = Arc::new(idle::Idle::new());
+        let timer = idle.clone();
         let token = stop.clone();
         let mut worker = asyncrt::try_blocking(move || image.boot(mib, token, bus, boot))?;
         asyncrt::try_spawn(async move {
@@ -114,6 +118,7 @@ impl Guest {
                 "retirement and expiry take priority over guest traffic";
                 _ = stop.cancelled() => 137,
                 _ = asyncrt::sleep(lifetime) => 137,
+                _ = timer.expired() => 137,
                 code = wait => code.unwrap_or(-1),
                 _ = &mut worker => {
                     stop.cancel();
@@ -129,6 +134,7 @@ impl Guest {
         })?
         .detach();
         Ok(Self {
+            idle,
             client,
             verify_root,
             prepared,
@@ -139,6 +145,18 @@ impl Guest {
             capacity: Arc::new(Semaphore::new(32)),
             pending: Semaphore::new(64),
         })
+    }
+
+    pub(super) fn park(&self, timeout: std::time::Duration) {
+        self.idle.park(timeout);
+    }
+
+    pub(super) fn acquire(&self) -> bool {
+        self.idle.acquire()
+    }
+
+    pub(super) fn reclaim(&self) -> bool {
+        self.idle.retire()
     }
 
     async fn initialize_clone(&self) -> Result<()> {

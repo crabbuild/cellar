@@ -1215,3 +1215,11 @@ async fn bounded_job_egress() -> Result<()> {
     .await??;
     Ok(())
 }
+
+#[cfg(feature = "unkernel-wasmtime")]
+#[path = "../../cellar/tests/support/store_outage.rs"]
+mod store_outage;
+
+#[cfg(feature = "unkernel-wasmtime")]
+#[path = "support/workspaces.rs"]
+mod workspaces;

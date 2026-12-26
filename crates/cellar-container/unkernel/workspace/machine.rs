@@ -1,0 +1,174 @@
+// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+use super::{store, Workspace};
+use crate::unkernel::{
+    job::LIMITS, portable::Codec, wasm::Boot, Job, JobGuest, Run, Session, Unkernel,
+};
+use crate::{values::field, Adapter, Operation};
+use anyhow::{Context as _, Result};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use cellar::{
+    asyncrt,
+    sdk::{containers::ExecOutput, CellIdentity, Context, Storage},
+};
+use rand::RngCore;
+use serde_json::json;
+use std::sync::Arc;
+
+impl Session {
+    // A full provider may reclaim one acknowledged idle VM in this domain.
+    // Never hold the slot lock while waiting for the worker to join.
+    pub(in crate::unkernel) async fn reclaim_idle(&self, context: &Context) -> Result<()> {
+        let key = self.key(context)?;
+        let victim = {
+            let slots = self.host.slots.lock().unwrap();
+            if slots.contains_key(&key)
+                || slots.len() < self.host.config.max_guests
+                || slots.values().any(|slot| {
+                    Arc::strong_count(slot) == 1 && slot.current().is_none_or(|r| !r.live())
+                })
+            {
+                return Ok(());
+            }
+            slots
+                .iter()
+                .filter(|(k, slot)| k.domain == key.domain && slot.workspace.is_some())
+                .filter_map(|(_, slot)| slot.current())
+                .find(|run| run.running() && run.wasm().is_ok_and(|vm| vm.reclaim()))
+        };
+        if let Some(run) = victim {
+            run.stop().await?;
+            context.container_provider_authority()?.check(context)?;
+        }
+        Ok(())
+    }
+}
+
+impl Unkernel {
+    pub(super) fn retire_workspace(&self, cell: &CellIdentity, name: &str) -> Vec<Arc<Run>> {
+        let domain = Arc::as_ptr(&asyncrt::services()) as usize;
+        let runs: Vec<_> = self
+            .host
+            .slots
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(key, slot)| {
+                key.domain == domain
+                    && key.scope == cell.scope
+                    && key.epoch <= cell.epoch
+                    && slot.workspace.as_deref() == Some(name)
+            })
+            .filter_map(|(_, slot)| slot.current())
+            .filter(|run| run.live())
+            .collect();
+        for run in &runs {
+            run.cancel();
+        }
+        runs
+    }
+}
+
+impl Workspace {
+    pub(super) async fn stop(guest: &JobGuest) -> Result<()> {
+        if let Some(run) = guest.run.get() {
+            run.stop().await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn acquire(
+        &mut self,
+        context: &Context,
+        db: &Storage,
+    ) -> Result<Arc<JobGuest>> {
+        if let Some(guest) = self.warm.take() {
+            let run = guest.run.get().context("missing workspace VM")?;
+            if run.running() && run.wasm()?.acquire() {
+                return Ok(guest);
+            }
+            Self::stop(&guest).await?;
+        }
+        let restore = if self.head.generation == 0 {
+            None
+        } else {
+            let codec = Codec::workspace(&self.provider.host.config, context, &self.head.artifact)?;
+            self.head.check(db)?;
+            let bytes = store::Head::read(db, &self.head.artifact, codec.max_bytes())?;
+            Some(Arc::new(
+                asyncrt::try_blocking(move || codec.open(bytes))?.await??,
+            ))
+        };
+        self.storage(context)?;
+        Ok(Arc::new(JobGuest {
+            workspace: Some(self.head.name.clone()),
+            boot: Boot {
+                restore,
+                prepared: true,
+                ..Default::default()
+            }
+            .into(),
+            slot: Default::default(),
+            run: Default::default(),
+        }))
+    }
+
+    pub(super) async fn execute(
+        &self,
+        context: &Context,
+        db: &Storage,
+        guest: Arc<JobGuest>,
+        job: Job,
+    ) -> Result<(ExecOutput, Option<(String, Vec<u8>)>)> {
+        let authority = context.container_provider_authority()?;
+        let provider = Unkernel {
+            host: self.provider.host.clone(),
+            job: Some(guest.clone()),
+        };
+        let session = Adapter::new(Arc::new(provider)).session();
+        if guest.run.get().is_none() {
+            session
+                .execute(context, Operation::Start, json!({"options":{}}), &LIMITS)
+                .await?;
+        }
+        let command = job.prepare()?;
+        for (path, data) in job.files {
+            session
+                .execute(
+                    context,
+                    Operation::WriteFile,
+                    json!({"path":path,"data":STANDARD.encode(data),"mode":0o600}),
+                    &LIMITS,
+                )
+                .await?;
+        }
+        self.head.check(db)?;
+        let value = session
+            .execute(context, Operation::ExecOutput, command, &LIMITS)
+            .await?;
+        let output = ExecOutput {
+            exit_code: value["exit_code"].as_i64().context("missing exit code")?,
+            stdout: STANDARD.decode(field(&value, "stdout")?)?,
+            stderr: STANDARD.decode(field(&value, "stderr")?)?,
+        };
+        if output.exit_code != 0 {
+            return Ok((output, None));
+        }
+        authority.before_effect(context).await?;
+        self.head.check(db)?;
+        let snapshot = guest
+            .run
+            .get()
+            .context("missing workspace VM")?
+            .wasm()?
+            .checkpoint()
+            .await?;
+        authority.check(context)?;
+        let artifact = store::id()?;
+        let codec = Codec::workspace(&self.provider.host.config, context, &artifact)?;
+        let mut nonce = [0u8; 12];
+        asyncrt::rng("unkernel.workspace.checkpoint").try_fill_bytes(&mut nonce)?;
+        let bytes = asyncrt::try_blocking(move || codec.seal(&snapshot, nonce))?.await??;
+        Ok((output, Some((artifact, bytes))))
+    }
+}

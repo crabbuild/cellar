@@ -21,9 +21,9 @@ use std::{
 #[must_use]
 pub struct Job {
     command: Vec<String>,
-    files: Vec<(String, Vec<u8>)>,
+    pub(super) files: Vec<(String, Vec<u8>)>,
     max_output_bytes: usize,
-    signal: Option<AbortSignal>,
+    pub(super) signal: Option<AbortSignal>,
     #[cfg(feature = "unkernel-wasmtime")]
     pub(super) volume: Option<String>,
     #[cfg(feature = "unkernel-wasmtime")]
@@ -136,7 +136,7 @@ impl Job {
         Ok(())
     }
 
-    fn prepare(&self) -> Result<Value> {
+    pub(super) fn prepare(&self) -> Result<Value> {
         #[cfg(feature = "unkernel-wasmtime")]
         if let Some(name) = &self.volume {
             super::volume::validate(name)?;
@@ -186,7 +186,7 @@ impl Job {
     }
 }
 
-const LIMITS: Limits = Limits {
+pub(super) const LIMITS: Limits = Limits {
     max_body_bytes: MAX_BYTES,
 };
 
@@ -194,9 +194,12 @@ const LIMITS: Limits = Limits {
 // exact run even when cancellation interrupts an output gate or guest boot.
 #[derive(Default)]
 pub(super) struct JobGuest {
-    run: OnceLock<Arc<Run>>,
+    pub(super) slot: OnceLock<u64>,
+    pub(super) run: OnceLock<Arc<Run>>,
     #[cfg(feature = "unkernel-wasmtime")]
-    pub(super) boot: super::wasm::Boot,
+    pub(super) workspace: Option<String>,
+    #[cfg(feature = "unkernel-wasmtime")]
+    pub(super) boot: std::sync::Mutex<super::wasm::Boot>,
 }
 
 /// An opaque, single-use live VM checkpoint. Bound to the creating provider,
@@ -440,7 +443,10 @@ impl Unkernel {
             .map(|name| super::volume::Volume::load(context, name))
             .transpose()?;
         let guest = Arc::new(JobGuest {
+            slot: OnceLock::new(),
             run: OnceLock::new(),
+            #[cfg(feature = "unkernel-wasmtime")]
+            workspace: None,
             #[cfg(feature = "unkernel-wasmtime")]
             boot: super::wasm::Boot {
                 disk: volume.as_ref().map(|v| v.disk.clone()),
@@ -451,7 +457,8 @@ impl Unkernel {
                     .as_ref()
                     .and_then(|name| self.host.config.networks.get(name))
                     .cloned(),
-            },
+            }
+            .into(),
         });
         let session = Adapter::new(Arc::new(Self {
             host: self.host.clone(),

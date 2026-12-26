@@ -1,0 +1,213 @@
+// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+//! The cell's SQLite head is authoritative. A fork references the same sealed
+//! artifact until either head changes. No VM or async work inside transactions.
+use super::WorkspaceFenced;
+use anyhow::{ensure, Context as _, Result};
+use cellar::{
+    asyncrt,
+    sdk::{storage::SqlValue, Storage},
+};
+use rand::RngCore;
+use serde_json::Value;
+
+const CHUNK: usize = 1024 * 1024;
+
+pub(super) fn id() -> Result<String> {
+    let mut bytes = [0; 16];
+    asyncrt::rng("unkernel.workspace").try_fill_bytes(&mut bytes)?;
+    Ok(hex::encode(bytes))
+}
+
+pub(super) struct Head {
+    pub name: String,
+    pub generation: i64,
+    pub artifact: String,
+    epoch: String,
+    lease: String,
+}
+
+impl Head {
+    pub fn claim(db: &Storage, name: &str, epoch: u64, create: bool) -> Result<Self> {
+        let lease = id()?;
+        // Fixed-width text preserves ordering over the entire unsigned range.
+        let epoch = format!("{epoch:016x}");
+        db.transaction_sync(|tx| {
+            let db = tx.storage();
+            db.sql(
+                "CREATE TABLE IF NOT EXISTS unkernel_workspaces (
+                name TEXT PRIMARY KEY, epoch TEXT NOT NULL, lease TEXT NOT NULL,
+                generation INTEGER NOT NULL, artifact TEXT NOT NULL)",
+                &[],
+            )?;
+            db.sql(
+                "CREATE TABLE IF NOT EXISTS unkernel_workspace_parts (
+                artifact TEXT NOT NULL, part INTEGER NOT NULL, data BLOB NOT NULL,
+                PRIMARY KEY(artifact,part))",
+                &[],
+            )?;
+            db.sql(
+                "CREATE TABLE IF NOT EXISTS unkernel_workspace_templates (
+                name TEXT PRIMARY KEY, artifact TEXT NOT NULL)",
+                &[],
+            )?;
+            let (_, rows, _) = if create {
+                db.sql(
+                    "INSERT INTO unkernel_workspaces VALUES(?,?,?,0,'')
+                    RETURNING generation,artifact",
+                    &[name.into(), epoch.clone().into(), lease.clone().into()],
+                )?
+            } else {
+                db.sql(
+                    "UPDATE unkernel_workspaces SET epoch=?1,lease=?2
+                    WHERE name=?3 AND epoch<=?1 RETURNING generation,artifact",
+                    &[epoch.clone().into(), lease.clone().into(), name.into()],
+                )?
+            };
+            let row = rows.first().context(WorkspaceFenced)?;
+            let generation = row[0].as_i64().context("invalid workspace generation")?;
+            let artifact = row[1].as_str().context("invalid workspace artifact")?;
+            ensure!(
+                (generation == 0 && artifact.is_empty())
+                    || (generation > 0
+                        && artifact.len() == 32
+                        && artifact.bytes().all(|b| b.is_ascii_hexdigit())),
+                "invalid workspace head"
+            );
+            Ok(Self {
+                name: name.into(),
+                epoch,
+                lease,
+                generation,
+                artifact: artifact.into(),
+            })
+        })
+    }
+
+    fn expected(&self) -> [Value; 5] {
+        [
+            self.name.as_str().into(),
+            self.epoch.as_str().into(),
+            self.lease.as_str().into(),
+            self.generation.into(),
+            self.artifact.as_str().into(),
+        ]
+    }
+
+    pub fn check(&self, db: &Storage) -> Result<()> {
+        let (_, rows, _) = db.sql(
+            "SELECT 1 FROM unkernel_workspaces
+            WHERE name=? AND epoch=? AND lease=? AND generation=? AND artifact=?",
+            &self.expected(),
+        )?;
+        ensure!(rows.len() == 1, WorkspaceFenced);
+        Ok(())
+    }
+
+    pub fn read(db: &Storage, artifact: &str, max: usize) -> Result<Vec<u8>> {
+        let mut cursor = db.sql_cursor(
+            "SELECT part,data FROM unkernel_workspace_parts
+            WHERE artifact=? ORDER BY part",
+            &[artifact.into()],
+        )?;
+        let mut bytes = Vec::new();
+        while let Some(row) = cursor.next_raw()? {
+            let [SqlValue::Integer(index), SqlValue::Blob(part)] = row.as_slice() else {
+                anyhow::bail!("invalid workspace part");
+            };
+            ensure!(
+                bytes.len().is_multiple_of(CHUNK)
+                    && *index == (bytes.len() / CHUNK) as i64
+                    && (1..=CHUNK).contains(&part.len())
+                    && part.len() <= max - bytes.len(),
+                "invalid workspace part"
+            );
+            bytes.extend_from_slice(part);
+        }
+        ensure!(!bytes.is_empty(), "missing workspace checkpoint");
+        Ok(bytes)
+    }
+
+    pub fn fork(&self, db: &Storage, name: &str) -> Result<Self> {
+        ensure!(self.generation > 0, "no committed workspace checkpoint");
+        let lease = id()?;
+        db.transaction_sync(|tx| {
+            let db = tx.storage();
+            self.check(db)?;
+            db.sql(
+                "INSERT INTO unkernel_workspaces VALUES(?,?,?,1,?)",
+                &[
+                    name.into(),
+                    self.epoch.as_str().into(),
+                    lease.as_str().into(),
+                    self.artifact.as_str().into(),
+                ],
+            )?;
+            Ok(Self {
+                name: name.into(),
+                generation: 1,
+                epoch: self.epoch.clone(),
+                lease,
+                artifact: self.artifact.clone(),
+            })
+        })
+    }
+
+    // The compare-and-swap and reclamation run in the same transaction as
+    // the chunk inserts. A failed publication leaves the old head intact.
+    pub fn publish(&self, db: &Storage, artifact: &str, bytes: &[u8]) -> Result<()> {
+        let generation = self
+            .generation
+            .checked_add(1)
+            .context("workspace generation exhausted")?;
+        db.transaction_sync(|tx| {
+            let db = tx.storage();
+            let mut args = self.expected().to_vec();
+            args.extend([Value::from(generation), Value::from(artifact)]);
+            let (_, rows, _) = db.sql(
+                "UPDATE unkernel_workspaces SET generation=?6,artifact=?7
+                WHERE name=?1 AND epoch=?2 AND lease=?3 AND generation=?4 AND artifact=?5
+                RETURNING generation",
+                &args,
+            )?;
+            ensure!(rows.len() == 1, WorkspaceFenced);
+            for (index, data) in bytes.chunks(CHUNK).enumerate() {
+                let mut insert = db.sql_cursor(
+                    "INSERT INTO unkernel_workspace_parts VALUES(?,?,?)",
+                    &[artifact.into(), (index as i64).into(), data.to_vec().into()],
+                )?;
+                ensure!(
+                    insert.next_raw()?.is_none() && insert.rows_written() == 1,
+                    "workspace part not written"
+                );
+            }
+            Self::collect(db, &self.artifact)
+        })
+    }
+
+    pub fn delete(&self, db: &Storage) -> Result<()> {
+        db.transaction_sync(|tx| {
+            let db = tx.storage();
+            let (_, rows, _) = db.sql(
+                "DELETE FROM unkernel_workspaces
+                WHERE name=? AND epoch=? AND lease=? AND generation=? AND artifact=?
+                RETURNING generation",
+                &self.expected(),
+            )?;
+            ensure!(rows.len() == 1, WorkspaceFenced);
+            Self::collect(db, &self.artifact)
+        })
+    }
+
+    pub fn collect(db: &Storage, artifact: &str) -> Result<()> {
+        if !artifact.is_empty() {
+            db.sql(
+                "DELETE FROM unkernel_workspace_parts WHERE artifact=?1
+                AND NOT EXISTS (SELECT 1 FROM unkernel_workspaces WHERE artifact=?1)
+                AND NOT EXISTS (SELECT 1 FROM unkernel_workspace_templates WHERE artifact=?1)",
+                &[artifact.into()],
+            )?;
+        }
+        Ok(())
+    }
+}

@@ -28,7 +28,7 @@ impl Config {
     }
 }
 
-struct Codec {
+pub(super) struct Codec {
     key: [u8; 32],
     binding: Vec<u8>,
     size: usize,
@@ -60,7 +60,20 @@ impl Codec {
         })
     }
 
-    fn seal(self, state: &Checkpoint, nonce: [u8; 12]) -> Result<Vec<u8>> {
+    pub(super) fn workspace(config: &Config, context: &Context, artifact: &str) -> Result<Self> {
+        let mut codec = Self::new(config, context)?;
+        // Workspace objects can be shared by forks but must never be accepted
+        // as portable tickets or substituted for a different immutable object.
+        codec.binding.extend_from_slice(b"\0workspace\0");
+        codec.binding.extend_from_slice(artifact.as_bytes());
+        Ok(codec)
+    }
+
+    pub(super) fn max_bytes(&self) -> usize {
+        self.size + self.size / 8 + 4096
+    }
+
+    pub(super) fn seal(self, state: &Checkpoint, nonce: [u8; 12]) -> Result<Vec<u8>> {
         ensure!(state.memory.len() == self.size, Validation);
         let mut header = MAGIC.to_vec();
         header.extend(nonce);
@@ -80,13 +93,13 @@ impl Codec {
     fn validate(&self, artifact: &[u8]) -> Result<()> {
         ensure!(
             artifact.starts_with(MAGIC)
-                && (HEADER + TAG..=self.size + self.size / 8 + 4096).contains(&artifact.len()),
+                && (HEADER + TAG..=self.max_bytes()).contains(&artifact.len()),
             "invalid checkpoint envelope"
         );
         Ok(())
     }
 
-    fn open(self, mut artifact: Vec<u8>) -> Result<Checkpoint> {
+    pub(super) fn open(self, mut artifact: Vec<u8>) -> Result<Checkpoint> {
         self.validate(&artifact)?;
         let (header, rest) = artifact.split_at_mut(HEADER);
         let (payload, tag) = rest.split_at_mut(rest.len() - TAG);
