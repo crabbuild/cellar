@@ -307,7 +307,7 @@ impl ManifestPins {
             left: left.root().0,
             right: right.root().0,
         };
-        let reference = wire.reference(&page_wire::encode(&wire, route, limits)?, limits)?;
+        let (_, reference) = page_wire::encode(&wire, route, limits)?;
         Ok(Self::node(
             reference,
             page.key.clone(),
@@ -357,7 +357,7 @@ impl ManifestPins {
                         left: page.left.root().0,
                         right: page.right.root().0,
                     };
-                    let bytes = page_wire::encode(&wire, route, ManifestLimits::default())?;
+                    let (bytes, _) = page_wire::encode(&wire, route, ManifestLimits::default())?;
                     store.put(page.reference.digest, &bytes)?;
                 }
                 Ok(())

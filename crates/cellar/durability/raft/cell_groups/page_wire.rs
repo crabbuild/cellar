@@ -201,7 +201,7 @@ pub(super) fn encode(
     page: &Page,
     route: &GroupRoute,
     limits: ManifestLimits,
-) -> Result<Vec<u8>, ManifestError> {
+) -> Result<(Vec<u8>, PageRef), ManifestError> {
     page.leaf.validate(route)?;
     let leaf = &page.leaf;
     let history = &leaf.version.history;
@@ -232,8 +232,8 @@ pub(super) fn encode(
     if bytes.len() > MAX_PAGE_BYTES {
         return Err(ManifestError::Limit);
     }
-    page.reference(&bytes, limits)?;
-    Ok(bytes)
+    let reference = page.reference(&bytes, limits)?;
+    Ok((bytes, reference))
 }
 
 pub(super) fn decode(
@@ -288,7 +288,7 @@ pub(super) fn decode(
         left: wire.left,
         right: wire.right,
     };
-    if encode(&page, route, limits)? != bytes {
+    if encode(&page, route, limits)?.0 != bytes {
         return Err(ManifestError::Invalid("noncanonical page"));
     }
     Ok(page)

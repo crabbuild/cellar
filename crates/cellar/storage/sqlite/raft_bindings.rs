@@ -22,6 +22,17 @@ pub(crate) fn install(connection: &Connection) -> Result<()> {
     // The intent stays in a rowid table. Its large body lives on the table's
     // leaf pages, and the parent identity and due indexes carry only keys.
     as_framework_sql(|| {
+        // Parsing these definitions on every command costs more than finding
+        // them, and a writer that has them needs nothing more.
+        let present: i64 = connection.cached_row(
+            "SELECT count(*) FROM sqlite_schema WHERE name IN ('__sys_raft_binding_intents',
+             '__sys_raft_binding_due','__sys_raft_binding_lanes','__sys_raft_binding_sequences')",
+            [],
+            |row| row.get(0),
+        )?;
+        if present == 4 {
+            return Ok(());
+        }
         connection.execute_batch(&format!(
         "CREATE TABLE IF NOT EXISTS __sys_raft_binding_intents(
           parent_client BLOB NOT NULL CHECK(typeof(parent_client)='blob' AND length(parent_client)=16),

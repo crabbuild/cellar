@@ -2747,6 +2747,11 @@ async fn rooted_locally_durable_uncommitted_successor_is_not_prefetched() -> Res
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn submitted_mark_reached_after_apply_keeps_the_writer_warm() -> Result<()> {
+    Box::pin(runtime_fixture::late_submitted_mark()).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn rooted_warm_writer_reuses_workspace_and_drains_on_retirement() -> Result<()> {
     Box::pin(runtime_fixture::warm_writer_reuse()).await
 }
