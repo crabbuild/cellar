@@ -131,6 +131,7 @@ impl Controller {
                     RaftFleetTransitionServiceOptions {
                         coordinate: config.slot == 0,
                         interval: Duration::from_millis(100),
+                        retry_max_interval: Duration::from_secs(1),
                         ..Default::default()
                     },
                     TIMEOUT,
@@ -219,7 +220,8 @@ impl Controller {
                 }
                 Ok(
                     json!({"settled":state.phase==Some(TransitionPhase::Retired) && !state.fleet_slot_held,
-                    "phase":format!("{:?}",state.phase),"step":status.last_action}),
+                    "phase":format!("{:?}",state.phase),"step":status.last_action,
+                    "failure":status.last_failure.as_ref().map(|e|format!("{:?}", e.code))}),
                 )
             }
             "right" | "merged" => {

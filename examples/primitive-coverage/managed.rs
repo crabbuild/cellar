@@ -233,8 +233,9 @@ pub async fn prepare_namespaces(
         region: "local".into(),
         zone: format!("slot-{}", config.slot),
         group_capacity: u32::try_from(host.max_groups)?,
+        // Sealing reserves the children while their parents still occupy disk.
         byte_capacity: bytes_per_group
-            .checked_mul(u64::try_from(declarations.len())?)
+            .checked_mul(u64::try_from(host.max_groups)?)
             .context("placement capacity overflow")?,
         bytes_per_group,
         leader_capacity: u32::try_from(host.max_groups)?,
