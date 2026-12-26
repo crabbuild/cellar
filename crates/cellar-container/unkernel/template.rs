@@ -12,6 +12,10 @@ use std::sync::{Arc, Mutex};
 pub struct Template(Arc<Mutex<Option<Arc<Snapshot>>>>);
 
 impl Template {
+    pub(super) fn from_snapshot(snapshot: Snapshot) -> Self {
+        Self(Arc::new(Mutex::new(Some(Arc::new(snapshot)))))
+    }
+
     /// Saved guest RAM bytes, excluding metadata. Zero after invalidation.
     pub fn retained_bytes(&self) -> usize {
         self.0
@@ -47,7 +51,7 @@ impl Unkernel {
             "Linux template setup exited with status {}",
             output.exit_code
         );
-        Ok(Template(Arc::new(Mutex::new(Some(Arc::new(snapshot))))))
+        Ok(Template::from_snapshot(snapshot))
     }
 
     /// Restore an independent disposable guest, stage job files, run one command

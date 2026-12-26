@@ -4,6 +4,7 @@
 
 mod checkpoint;
 mod host;
+mod workspace;
 
 use anyhow::{ensure, Context as _, Result};
 use cellar::sdk::{http::Response, Cell, Context, HandlerFuture, Invocation, Output};
@@ -227,10 +228,11 @@ fn prepare(kernel: PathBuf) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    const USAGE: &str = "usage: native-unkernel [logs|orders|alpine|debian|volume|oci|pdf] (run | once KEY | status KEY | history) [DATA_DIR] [KERNEL] [IMAGE_DIR | ROOTFS SHA256 [ARG ...]]\n       native-unkernel pdf batch DATA_DIR KERNEL IMAGE_DIR PDF...\n       native-unkernel checkpoint (save|resume) DATA_DIR FILE KEY_FILE [KERNEL]\n       native-unkernel prepare [KERNEL]";
+    const USAGE: &str = "usage: native-unkernel [logs|orders|alpine|debian|volume|oci|pdf] (run | once KEY | status KEY | history) [DATA_DIR] [KERNEL] [IMAGE_DIR | ROOTFS SHA256 [ARG ...]]\n       native-unkernel pdf batch DATA_DIR KERNEL IMAGE_DIR PDF...\n       native-unkernel checkpoint (save|resume) DATA_DIR FILE KEY_FILE [KERNEL]\n       native-unkernel prepare [KERNEL]\n       native-unkernel workspace (init|verify) DATA_DIR KEY_FILE [CPUS]";
     let mut args = std::env::args_os().skip(1);
     let first = args.next().context(USAGE)?;
     let (name, action) = match first.to_str() {
+        Some("workspace") => return workspace::run(args),
         Some("prepare") => {
             let path = args
                 .next()

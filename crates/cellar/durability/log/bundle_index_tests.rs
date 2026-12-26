@@ -571,6 +571,46 @@ fn saturation_retains_index_charges_until_gc() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_single_cell_epoch_in_one_window_skips_the_final_hint() -> anyhow::Result<()> {
+    use recovery_progress::{CoveredCell, Progress};
+    with_throttled_log(async |manager, _| {
+        let mut beat = ClaimBeat::new();
+        for (session, windows, epochs, checkpoint) in [
+            ("single", 1, 1, false),
+            ("windows", 2, 1, true),
+            ("epochs", 1, 2, true),
+        ] {
+            let mut progress = Progress::load(manager, session, &mut beat).await?;
+            for epoch in 1..=epochs {
+                progress
+                    .completed(
+                        &manager.bucket,
+                        CoveredCell {
+                            cell: "a".into(),
+                            epoch,
+                            through: 7,
+                        },
+                    )
+                    .await;
+            }
+            progress.finish_window(&manager.bucket, windows).await;
+            let keys = manager
+                .bucket
+                .list(&format!("log/{session}/recovered/"))
+                .await?;
+            assert_eq!(keys.len(), usize::from(checkpoint));
+            let cold = Progress::load(manager, session, &mut beat).await?;
+            for epoch in 1..=epochs {
+                assert_eq!(progress.through("a", epoch), Some(7));
+                assert_eq!(cold.through("a", epoch), checkpoint.then_some(7));
+            }
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cold_recovery_reuses_partial_windows_and_rejects_corrupt_hints() -> anyhow::Result<()> {
     use recovery_progress::{CoveredCell, Progress};
     with_throttled_log(async |manager, _| {

@@ -78,6 +78,15 @@ fn check_retired(proofs: &[u8], checkpoint: FollowerState) -> anyhow::Result<()>
     Ok(())
 }
 
+// Verification failures force another fold, but only an attempted
+// publication can explain an inactive marker beside a live cursor.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CheckpointStatus {
+    Idle,
+    Verifying,
+    Publishing(u64),
+}
+
 #[derive(Clone)]
 pub(super) struct Cursor {
     // The exact checksummed, identity-bound bytes used to seed this chain.
@@ -85,7 +94,7 @@ pub(super) struct Cursor {
     checkpoint: FollowerState,
     end: u64,
     offset: usize,
-    checkpoint_pending: bool,
+    checkpoint_status: CheckpointStatus,
     chain: [u8; TAG],
 }
 
@@ -96,7 +105,7 @@ impl Cursor {
             checkpoint,
             end: checkpoint.end,
             offset: 0,
-            checkpoint_pending: false,
+            checkpoint_status: CheckpointStatus::Idle,
             chain: Sha256::digest(&anchor).into(),
             marker: anchor.into(),
         })
@@ -380,7 +389,7 @@ impl FollowerStore {
             // and directory entry are durable. The names stay linked, so a
             // crash during refill only exposes spent files beside that state.
             let (saved, _) = self
-                .checkpoint_active(leader)?
+                .checkpoint_active(leader, None)?
                 .context("missing follower rollover cursor")?;
             ensure!(saved == state, "unexpected follower rollover checkpoint");
             open_pair(self.filesystem.as_ref(), &dir)?
@@ -425,7 +434,7 @@ impl FollowerStore {
         if entries.is_empty() && previous == state {
             // A warm probe already gets a fresh batch, state and directory
             // barrier from the fold. Never substitute a cached end for it.
-            let Some((saved, timing)) = self.checkpoint_active(leader)? else {
+            let Some((saved, timing)) = self.checkpoint_active(leader, None)? else {
                 return Ok(None);
             };
             ensure!(saved == state, "unexpected follower probe checkpoint");
@@ -444,7 +453,7 @@ impl FollowerStore {
                 .lock()
                 .unwrap()
                 .get(leader)
-                .is_none_or(|c| !c.checkpoint_pending)
+                .is_none_or(|c| c.checkpoint_status == CheckpointStatus::Idle)
         {
             self.journals.lock().unwrap().remove(leader);
             self.logs.lock().unwrap().remove(leader);
@@ -463,9 +472,9 @@ impl FollowerStore {
         let started = mono_us();
         let active = self.journals.lock().unwrap().get(leader).cloned();
         let setup = active.is_none();
-        let rollover = active
-            .as_ref()
-            .is_some_and(|cursor| cursor.checkpoint_pending || cursor.offset + cost > LIMIT);
+        let rollover = active.as_ref().is_some_and(|cursor| {
+            cursor.checkpoint_status != CheckpointStatus::Idle || cursor.offset + cost > LIMIT
+        });
         let mut cursor = match active {
             Some(cursor) if !rollover => cursor,
             _ => self.start_journal(leader, previous, rollover)?,
@@ -514,9 +523,25 @@ impl FollowerStore {
         })
     }
 
+    /// Under the fragment guard, publish the verified batch and seal together.
+    /// A retry may have to finish an earlier checkpoint before advancing the seal.
+    pub(super) fn persist_seal(&self, leader: &str, sealed: FollowerState) -> anyhow::Result<()> {
+        if let Some((saved, _)) = self.checkpoint_active(leader, Some(sealed))? {
+            self.discard_pair(leader);
+            self.cache_state(leader, saved);
+            if saved == sealed {
+                return Ok(());
+            }
+        }
+        self.persist_timed(leader, sealed, None, false)?;
+        self.cache_state(leader, sealed);
+        Ok(())
+    }
+
     fn checkpoint_active(
         &self,
         leader: &str,
+        seal: Option<FollowerState>,
     ) -> anyhow::Result<Option<(FollowerState, FollowerPersistTiming)>> {
         let cursor = self
             .journals
@@ -527,7 +552,9 @@ impl FollowerStore {
                 // A failed publication can already have replaced state.json.
                 // Force a fresh checkpoint before any further append.
                 let original = current.clone();
-                current.checkpoint_pending = true;
+                if current.checkpoint_status == CheckpointStatus::Idle {
+                    current.checkpoint_status = CheckpointStatus::Verifying;
+                }
                 original
             });
         let Some(cursor) = cursor else {
@@ -537,6 +564,7 @@ impl FollowerStore {
             leader,
             cursor.checkpoint,
             Some(cursor),
+            seal,
             self.filesystem.as_ref(),
         )?;
         // Even a failed refill must never restore the spent cursor.
@@ -545,7 +573,7 @@ impl FollowerStore {
     }
 
     pub(super) fn checkpoint_journal(&self, leader: &str) -> anyhow::Result<()> {
-        if self.checkpoint_active(leader)?.is_some() {
+        if self.checkpoint_active(leader, None)?.is_some() {
             self.discard_pair(leader);
         }
         Ok(())
@@ -564,7 +592,7 @@ impl FollowerStore {
         checkpoint: FollowerState,
         fs: &dyn FileSystem,
     ) -> anyhow::Result<FollowerState> {
-        let (state, _) = self.fold_journal(leader, checkpoint, None, fs)?;
+        let (state, _) = self.fold_journal(leader, checkpoint, None, None, fs)?;
         self.discard_pair(leader);
         Ok(state)
     }
@@ -574,6 +602,7 @@ impl FollowerStore {
         leader: &str,
         checkpoint: FollowerState,
         expected: Option<Cursor>,
+        seal: Option<FollowerState>,
         fs: &dyn FileSystem,
     ) -> anyhow::Result<(FollowerState, FollowerPersistTiming)> {
         let dir = self.dir(leader);
@@ -583,23 +612,33 @@ impl FollowerStore {
             Ok(image)
         };
         let cursor = Cursor::new(leader, &self.node, checkpoint)?;
-        let warm = expected.as_ref().map(|active| active.checkpoint_pending);
-        let (state, mut entries) = cursor.recover([&read(0)?, &read(1)?], expected)?;
-        if let Some(retrying) = warm {
-            // Rollover replaces state.json before the next append checks it.
-            // Verify the old authority first. A previous checkpoint may have
-            // renamed the exact folded state before its directory sync failed.
+        let warm = expected.as_ref().map(|active| active.checkpoint_status);
+        let (mut state, mut entries) = cursor.recover([&read(0)?, &read(1)?], expected)?;
+        if let Some(sealed) = seal {
+            state.sealed_to = state.sealed_to.max(sealed.sealed_to);
+            ensure!(
+                state == sealed,
+                "follower seal does not match the verified journal"
+            );
+        }
+        if let Some(pending) = warm {
             let (saved, active) =
                 follower_state::load(fs, &dir.join("state.json"), leader, &self.node)?
                     .context("missing follower checkpoint authority")?;
-            ensure!(
-                if active {
-                    saved == checkpoint
-                } else {
-                    retrying && saved == state
-                },
-                "changed follower checkpoint authority"
-            );
+            if active {
+                ensure!(saved == checkpoint, "changed follower checkpoint authority");
+            } else {
+                // A prior rename may have succeeded before the directory sync
+                // failed. Republish that exact checkpoint first. A probe or
+                // rollover must never overwrite a visible seal with a lower one.
+                ensure!(
+                    pending == CheckpointStatus::Publishing(saved.sealed_to)
+                        && saved.sealed_to <= state.sealed_to,
+                    "changed follower checkpoint authority"
+                );
+                state.sealed_to = saved.sealed_to;
+                ensure!(state == saved, "changed follower checkpoint authority");
+            }
         }
         entries.retain(|entry| entry.seq > state.base);
         let path = if let Some(first) = entries.first() {
@@ -612,6 +651,15 @@ impl FollowerStore {
         } else {
             None
         };
+        if warm.is_some() {
+            // Remember the exact target before the rename can become visible.
+            self.journals
+                .lock()
+                .unwrap()
+                .get_mut(leader)
+                .context("missing follower checkpoint cursor")?
+                .checkpoint_status = CheckpointStatus::Publishing(state.sealed_to);
+        }
         let timing = self.persist_timed(leader, state, path.as_deref(), false)?;
         let _ = self.remove_entries_below(leader, state.base);
         Ok((state, timing))
