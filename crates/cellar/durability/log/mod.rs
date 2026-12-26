@@ -2538,7 +2538,7 @@ impl FollowerStore {
         // creation on the fallback path that actually stages a new batch.
         let dir = self.dir(&leader);
         if self.filesystem.create_dir_all(&dir).is_err() {
-            return refusals(frames.len(), state);
+            return refusals(frame_count, state);
         }
         let mut commit_ok = true;
         let mut batch_path = None;
