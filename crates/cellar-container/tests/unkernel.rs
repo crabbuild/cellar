@@ -63,6 +63,8 @@ impl Application for App {
             self.0.clone(),
             #[cfg(feature = "unkernel-wasmtime")]
             self.1.clone(),
+            #[cfg(feature = "unkernel-wasmtime")]
+            Default::default(),
         )))
     }
 }
@@ -70,6 +72,8 @@ impl Application for App {
 struct Root(
     Arc<Unkernel>,
     #[cfg(feature = "unkernel-wasmtime")] Templates,
+    #[cfg(feature = "unkernel-wasmtime")]
+    std::sync::Mutex<Option<cellar_container::unkernel::Workspace>>,
 );
 
 impl Cell for Root {
@@ -91,7 +95,7 @@ impl Cell for Root {
             match request.url.rsplit('/').next().unwrap() {
                 #[cfg(feature = "unkernel-wasmtime")]
                 phase if phase.starts_with("link-") => {
-                    Box::pin(gateway_resume::invoke(&self.0, &context, phase)).await?;
+                    Box::pin(gateway_resume::invoke(&self, &context, phase)).await?;
                 }
                 #[cfg(feature = "unkernel-wasmtime")]
                 "gateway-other" => {

@@ -11,7 +11,8 @@ fn shell(script: &str) -> Job {
     Job::new(["sh", "-ec", script])
 }
 
-pub(super) async fn invoke(provider: &Unkernel, context: &Context, phase: &str) -> Result<()> {
+pub(super) async fn invoke(root: &Root, context: &Context, phase: &str) -> Result<()> {
+    let provider = &root.0;
     let mut parts = phase.split('-').skip(1);
     let action = parts.next().unwrap();
     let tcp = parts.next().unwrap().parse::<u16>()?;
@@ -34,6 +35,16 @@ pub(super) async fn invoke(provider: &Unkernel, context: &Context, phase: &str) 
                 .await?;
             let stats = provider.network_stats(context)?;
             ensure!(stats.active_flows == 0 && stats.tcp_connections == 1);
+            *root.1.lock().unwrap() = Some(template);
+        }
+        "clone" => {
+            let template = root
+                .1
+                .lock()
+                .unwrap()
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("missing prepared template"))?;
+            let stats = provider.network_stats(context)?;
             verify(
                 provider
                     .run_prepared(context, &template, shell(offline))
@@ -55,6 +66,16 @@ pub(super) async fn invoke(provider: &Unkernel, context: &Context, phase: &str) 
             let offline_setup = shell("test ! -s /etc/resolv.conf; echo local >/tmp/base");
             verify(ws.run(context, offline_setup).await?, b"")?;
             ensure!(ws.resident());
+            *root.2.lock().unwrap() = Some(ws);
+        }
+        "attach" => {
+            let mut ws = root
+                .2
+                .lock()
+                .unwrap()
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("missing warm workspace"))?;
+            ensure!(ws.resident());
             verify(
                 ws.run(context, shell(&format!("{fetch} > /tmp/base")).gateway())
                     .await?,
@@ -74,6 +95,12 @@ pub(super) async fn invoke(provider: &Unkernel, context: &Context, phase: &str) 
             let stats = provider.network_stats(context)?;
             verify(ws.run(context, shell(offline)).await?, b"ready")?;
             ensure!(provider.network_stats(context)? == stats);
+            ensure!(ws.generation() == 3);
+            ws.hibernate(context).await?;
+        }
+        "narrowed" => {
+            let mut ws = provider.workspace(context, "packages").await?;
+            let stats = provider.network_stats(context)?;
             let script =
                 format!("if nslookup mirror.test; then exit 12; fi >/dev/null 2>&1; {query}");
             verify(ws.run(context, shell(&script).gateway()).await?, b"answer")?;
@@ -85,9 +112,16 @@ pub(super) async fn invoke(provider: &Unkernel, context: &Context, phase: &str) 
             let mut ws = provider.workspace(context, "packages").await?;
             let job = shell("rm /tmp/base; exit 7").gateway();
             ensure!(ws.run(context, job).await?.exit_code == 7 && ws.generation() == 4);
+            ensure!(!ws.resident() && provider.network_stats(context)?.active_flows == 0);
+        }
+        "fork" => {
+            let ws = provider.workspace(context, "packages").await?;
+            ensure!(ws.generation() == 4);
             let mut child = ws.fork(context, "trial").await?;
             verify(child.run(context, shell(offline)).await?, b"ready")?;
             child.delete(context).await?;
+        }
+        "saved" => {
             let template = provider.load_template(context, "packages").await?;
             verify(
                 provider
@@ -177,8 +211,11 @@ async fn gateway_templates_and_durable_workspaces() -> Result<()> {
             .clone()
             .allow_tcp("mirror.test", format!("127.0.0.1:{tcp}").parse()?)?;
         for (policy, phases) in [
-            (Some(both), &["template", "setup"][..]),
-            (Some(policy), &["recover", "rollback"]),
+            (Some(both), &["template", "clone", "setup", "attach"][..]),
+            (
+                Some(policy),
+                &["recover", "narrowed", "rollback", "fork", "saved"],
+            ),
             (None, &["revoked"]),
         ] {
             let mut config =
@@ -191,7 +228,11 @@ async fn gateway_templates_and_durable_workspaces() -> Result<()> {
                 .iter()
                 .map(|action| format!("link-{action}-{tcp}-{udp}"))
                 .collect();
-            let steps: Vec<_> = paths.iter().map(|p| (p.as_str(), 0)).collect();
+            let steps: Vec<_> = paths
+                .iter()
+                .zip(phases)
+                .map(|(p, action)| (p.as_str(), usize::from(*action == "setup")))
+                .collect();
             exercise(&directory, config, 2, 120, &steps).await?;
         }
         Ok::<_, anyhow::Error>(())
