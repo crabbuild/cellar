@@ -545,7 +545,7 @@ done'''
                 self.restart_voter(voter)
             time.sleep(0.25)
 
-    def identity(self, voter, voter_sha256, *, measuring=False):
+    def identity(self, voter, voter_sha256, *, measuring=False, retained_boot=False):
         """The slot's process record, from the guest's view of its cgroup."""
         container = voter["container"]
         pid = self.lab.docker("inspect", "--format", "{{.State.Pid}}", container)
@@ -573,16 +573,16 @@ for name in cpu.max memory.max memory.swap.max memory.current; do
     value=$(cat "/sys/fs/cgroup$cgroup/$name")
     printf '%s %s\n' "$name" "$value"
 done'''
-        measure_disk = voter.get("role") == "standby" and not measuring
+        measure_disk = retained_boot or (voter.get("role") == "standby" and not measuring)
         if measure_disk:
             script += f"\ndu --summarize --one-file-system --block-size=1 -- {shlex.quote(voter['disk'])}"
         lines = self.lab.run(script, timeout=30 if measure_disk else 900).splitlines()
         require(len(lines) == (6 if measure_disk else 5), f"Invalid slot {voter['slot']} resource measurement")
         if measure_disk:
             used, _, disk = lines.pop().partition("\t")
-            require(used.isdigit() and disk == voter["disk"], "Invalid standby disk measurement")
+            require(used.isdigit() and disk == voter["disk"], "Invalid voter disk measurement")
             require(self.lab.docker("inspect", "--format", "{{.State.Pid}}", container, timeout=15) == pid,
-                    "Standby process changed during capacity measurement")
+                    "Voter process changed during capacity measurement")
             voter["used_durable_bytes"] = int(used)
         cgroup, limits = lines[0], dict(line.split(" ", 1) for line in lines[1:])
         voter["limits"] = limits
@@ -604,9 +604,9 @@ done'''
         voter = self.voters[index]
         record = {"container": voter["container"], "cgroup": voter["process"]["cgroup"], **voter["limits"]}
         used_durable_bytes = 64 * 1024 * 1024
-        if voter.get("role") == "standby":
+        if voter.get("role") == "standby" or "used_durable_bytes" in voter:
             used_durable_bytes = voter.get("used_durable_bytes")
-            require(type(used_durable_bytes) is int, "Standby disk capacity was not measured")
+            require(type(used_durable_bytes) is int, "Voter disk capacity was not measured")
             record.update(disk=voter["disk"], used_durable_bytes=used_durable_bytes)
         quota, period = voter["limits"]["cpu.max"].split()
         body = json.dumps({
@@ -615,7 +615,8 @@ done'''
             "memory_swap_disabled": voter["limits"]["memory.swap.max"] == "0",
             "used_memory_bytes": int(voter["limits"]["memory.current"]), "used_durable_bytes": used_durable_bytes,
             "evidence_sha256": evidence(record), "evidence_reference": f"docker:{voter['container']}"})
-        path = f"{self.root}/cli/capacity-{index}.json"
+        suffix = "-retained" if voter.get("role") == "voter" and "used_durable_bytes" in voter else ""
+        path = f"{self.root}/cli/capacity-{index}{suffix}.json"
         self.lab.run(f"TOKEN={self.secrets['token']}\n"
                      f'curl -sf -m 90 --retry 5 --retry-all-errors --retry-delay 2 -o {shlex.quote(path)} '
                      f'-H "authorization: Bearer $TOKEN" '
@@ -725,6 +726,7 @@ done''', timeout=20)
         if observe_boot:
             for voter in initial:
                 voter["process"] = self.identity(voter, voter_sha256)
+        admitted_restarts = self.restarts.copy()
         if self.mode == "managed":
             self.operator = Operator(self.execute, self.put, f"http://{self.address(0, 'admin')}",
                                      self.secrets["token"])
@@ -736,10 +738,16 @@ done''', timeout=20)
         elif self.feature == "native" or self.runtime != "Node" or compiled_guest:
             for voter in initial:
                 self.wait(voter, max(60, timeout - (time.monotonic() - started)), ready=True)
-        # A retained restart keeps the container, disk and cgroup; read the
-        # record again in case startup restarted a voter.
+        # Retained activation restarts preserve container identity but invalidate
+        # the boot-bound proof needed to reserve split and merge children.
         for voter in initial:
-            voter["process"] = self.identity(voter, voter_sha256)
+            slot = voter["slot"]
+            if (self.mode == "managed" and self.deployment.get("queue_movement")
+                    and self.restarts.get(slot, 0) > admitted_restarts.get(slot, 0)):
+                voter["process"] = self.identity(voter, voter_sha256, retained_boot=True)
+                self.operator.admit(slot, voter["identity"]["node"], self.capacity, retained_boot=True)
+            else:
+                voter["process"] = self.identity(voter, voter_sha256)
         processes = [voter["process"] for voter in self.voters]
         records = []
         native_command = self.feature == "native" or bool(standby)

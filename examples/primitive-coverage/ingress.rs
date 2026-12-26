@@ -839,6 +839,14 @@ async fn probe_query(
         Ok(prepared) => prepared,
         Err(error) => return failure(StatusCode::BAD_REQUEST, &format!("{error:#}"), false),
     };
+    // A queue settlement read can overlap durable delivery on the new
+    // voters. Keep it inside the driver's 45s HTTP deadline, including
+    // when a single query spans a leadership change.
+    let timeout = if operation == crate::cell_queue::STATE {
+        Duration::from_secs(20)
+    } else {
+        TIMEOUT
+    };
     match cell
         .query(
             invocation,
@@ -846,7 +854,7 @@ async fn probe_query(
             Vec::new(),
             QueryOptions {
                 consistency: QueryConsistency::Linearizable,
-                timeout: TIMEOUT,
+                timeout,
                 ..Default::default()
             },
         )

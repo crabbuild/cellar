@@ -175,8 +175,15 @@ class Operator:
             time.sleep(min(0.5 * 2 ** attempt, 5))
         raise RunnerError(f"cellar raft fleet {' '.join(args[:2])} failed: {failure}")
 
-    def admit(self, index, node, capacity):
+    def admit(self, index, node, capacity, *, retained_boot=False):
         """Qualify and activate an observed host, independently of group placement."""
+        # The post-activation boot has a different attestation. Never replay
+        # the initial admission's operation IDs with that new payload.
+        if retained_boot:
+            require(0 <= index < INITIAL_VOTERS, "Only initial voters can renew startup capacity")
+            base = 180
+        else:
+            base = 30 if index < 4 else 150
         status = self.call("status")
         if self.catalog is None:
             self.catalog = status["catalog_id"]
@@ -184,7 +191,7 @@ class Operator:
         for offset, verb in enumerate(("qualify", "activate")):
             revision = self.call("status")["observed_revision"]
             self.call("nodes", verb, node, "--attestation", attestation, "--operation-id",
-                      hex16((30 if index < 4 else 150) + 2 * index + offset),
+                      hex16(base + 2 * index + offset),
                       "--expected-revision", str(revision))
 
     def provision(self, nodes, capacity, target="sql"):

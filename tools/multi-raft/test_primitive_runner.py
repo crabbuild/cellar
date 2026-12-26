@@ -1455,6 +1455,21 @@ class OperatorTests(unittest.TestCase):
         self.assertEqual(applies[0], applies[1])
         self.assertEqual(applies[1], applies[2])
 
+    def test_retained_capacity_uses_fresh_ids_and_replays_only_the_same_boot(self):
+        operator = lab.Operator(self.execute, self.put, "http://admin", "t" * 64)
+        capacity = MagicMock(side_effect=["first.json", "retained.json"])
+        operator.admit(1, "b" * 32, capacity)
+        self.failures["nodes qualify"] = 1
+        with patch.object(lab.time, "sleep"):
+            operator.admit(1, "b" * 32, capacity, retained_boot=True)
+        commands = [argv for argv, _ in self.calls if argv[2] == "nodes"]
+        self.assertEqual([argv[3] for argv in commands], ["qualify", "activate", "qualify", "qualify", "activate"])
+        self.assertEqual(commands[2], commands[3])
+        self.assertEqual(len({argv[argv.index("--operation-id") + 1] for argv in commands}), 4)
+        self.assertEqual([argv[argv.index("--attestation") + 1] for argv in commands],
+                         ["first.json"] * 2 + ["retained.json"] * 3)
+        self.assertEqual(capacity.call_args_list, [mock.call(1, 10), mock.call(1, 12)])
+
     def test_standby_capacity_admission_does_not_change_first_group_voters(self):
         operator = lab.Operator(self.execute, self.put, "http://10.0.0.10:8091", "t" * 64)
         initial = ["a" * 32, "b" * 32, "e" * 32]
@@ -1891,6 +1906,27 @@ class DockerContractTests(unittest.TestCase):
             self.assertEqual(checked, [0, 1, 2, 0, 1, 2])
             self.assertEqual(platform.restarts, {0: 1, 1: 1, 2: 1})
             self.assertEqual(guest.docker.call_args_list, [mock.call("start", str(i)) for i in range(3)] * 2)
+
+    def test_movement_renews_only_capacity_invalidated_after_provisioning(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            platform = docker.Docker(MagicMock(), "image", "/guest", Path(temporary) / "private",
+                                     "managed", {"target": "events", "queue_movement": True}, "movement")
+            platform.prefix = "10.231.12"
+            platform.containers["rustfs"] = "storage"
+            platform.voters = [{"slot": i, "identity": {"node": str(i)}} for i in range(4)]
+            platform.restarts[0] = 1  # Before provisioning, the current boot is already qualified.
+            platform.restarts[1] = 1
+            with patch.multiple(platform, journal=MagicMock(), network=MagicMock(),
+                                start_rustfs=MagicMock(return_value={}), configure=MagicMock(),
+                                provision=MagicMock(), start_container=MagicMock(),
+                                wait=MagicMock(), observe_standby=MagicMock(return_value={"id": "standby"}),
+                                wait_events=lambda *_: platform.restarts.update({1: 2}),
+                                identity=MagicMock(return_value={"id": "boot"})), \
+                    patch.object(platform, "create"), patch.object(docker, "Operator"):
+                platform.deploy(4, self.CONTAINER, "movement")
+                platform.operator.admit.assert_called_once_with(1, "1", platform.capacity, retained_boot=True)
+                renewed = [c for c in platform.identity.call_args_list if c.kwargs.get("retained_boot")]
+                self.assertEqual(renewed, [mock.call(platform.voters[1], self.CONTAINER, retained_boot=True)])
 
     def test_events_docker_unready_survivor_cannot_strand_repeated_peer_boots(self):
         # Two voters refused activation. The third entered shutdown but
