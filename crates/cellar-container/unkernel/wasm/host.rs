@@ -120,11 +120,14 @@ impl Host {
             wait
         };
         let mut pending = if self.bus.pump(wait)? { 1 << 6 } else { 0 };
+        // Signal the transition to a nonempty RX queue. Clock reads also
+        // service the host, including while Linux handles an interrupt.
+        // Reasserting the same frame there can stall boot before kwtty starts.
         if self.frame.is_none() {
             self.frame = self.port.as_ref().and_then(|p| p.try_receive());
-        }
-        if self.frame.is_some() {
-            pending |= 1 << 2;
+            if self.frame.is_some() {
+                pending |= 1 << 2;
+            }
         }
         if self.capture.is_none() {
             self.capture = self.bus.take_checkpoint();

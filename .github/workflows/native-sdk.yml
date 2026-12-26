@@ -100,6 +100,8 @@ jobs:
             tools/qualification/unkernel/unkernel.wasm
       - name: Build a Dockerfile, extract text and recover the durable receipt
         run: python3 examples/native-unkernel/pdf/smoke.py
+      - name: Resume an authenticated Linux checkpoint in a fresh process
+        run: python3 examples/native-unkernel/checkpoint_smoke.py
   filesystem_release:
     if: inputs.mode == 'qualification'
     name: Filesystem release application (${{ matrix.target }})

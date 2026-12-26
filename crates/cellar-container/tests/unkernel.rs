@@ -328,6 +328,46 @@ impl Cell for Root {
                     }
                 }
                 #[cfg(feature = "unkernel-wasmtime")]
+                "tcp-job" => {
+                    for denied in [
+                        Job::new(["true"]).allow_tcp("missing"),
+                        Job::new(["true"]).allow_get("echo"),
+                        Job::new(["true"]).allow_tcp("first"),
+                    ] {
+                        ensure!(self
+                            .0
+                            .run(&context, denied)
+                            .await
+                            .unwrap_err()
+                            .is::<Validation>());
+                    }
+                    let route = |script: &'static str| {
+                        Job::new(["sh", "-ec", script])
+                            .file("/tmp/binary", [0, 255, 1])
+                            .allow_tcp("echo")
+                    };
+                    let ok = route(
+                        "test ! -e /sys/class/net/eth0; /tmp/.cellar-http/tcp echo < /tmp/binary",
+                    );
+                    let out = self.0.run(&context, ok).await?;
+                    ensure!(out.exit_code == 0 && out.stdout == [1, 255, 0], "{out:?}");
+                    let denied = route("/tmp/.cellar-http/tcp other < /tmp/binary");
+                    let err = self.0.run(&context, denied).await.unwrap_err();
+                    ensure!(format!("{err:#}").contains("route denied"), "{err:#}");
+                    let twice = route("/tmp/.cellar-http/tcp echo < /tmp/binary; /tmp/.cellar-http/tcp echo < /tmp/binary");
+                    let err = self.0.run(&context, twice).await.unwrap_err();
+                    ensure!(
+                        format!("{err:#}").contains("duplicate guest TCP"),
+                        "{err:#}"
+                    );
+                    let large = route("/tmp/.cellar-http/tcp echo < /tmp/binary");
+                    let err = self.0.run(&context, large).await.unwrap_err();
+                    ensure!(
+                        format!("{err:#}").contains("response exceeds limit"),
+                        "{err:#}"
+                    );
+                }
+                #[cfg(feature = "unkernel-wasmtime")]
                 "http-job" => {
                     let get = "/tmp/.cellar-http/get";
                     let cmd = Job::new([
@@ -914,10 +954,15 @@ async fn verified_linux_distributions() -> Result<()> {
     use cellar_container::unkernel::{Distro, Image};
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tools/qualification/unkernel");
     let kernel = std::fs::read(dir.join("unkernel.wasm"))?;
+    let cache = tempfile::tempdir()?;
+    ensure!(Image::compile_cached(&kernel, std::path::Path::new("relative")).is_err());
     for (distro, name) in [(Distro::Alpine, "alpine"), (Distro::Debian, "debian")] {
         let disk = std::fs::read(dir.join(format!("{name}.erofs")))?;
         if name == "alpine" {
-            let custom = Image::compile(&kernel)?.with_rootfs(
+            let cold = Image::compile_cached(&kernel, cache.path())?;
+            ensure!(!cold.cache_hit());
+            ensure!(Image::compile_cached(b"invalid kernel", cache.path()).is_err());
+            let custom = cold.with_rootfs(
                 disk.clone(),
                 "562fe5903b78ff621cb06ba89c16a07a62eb951fbbad3a2873975a09541c28bc",
             )?;
@@ -925,7 +970,8 @@ async fn verified_linux_distributions() -> Result<()> {
                 Config::wasmtime("Counter", Arc::new(custom), Ownership::LocalChecksAndExpiry)?;
             exercise(&tempfile::tempdir()?, config, 1, 120, &[(name, 0)]).await?;
         }
-        let image = Image::compile(&kernel)?.with_distro(distro, disk)?;
+        let image = Image::compile_cached(&kernel, cache.path())?.with_distro(distro, disk)?;
+        ensure!(image.cache_hit(), "expected cached kernel for {name}");
         let config = Config::wasmtime("Counter", Arc::new(image), Ownership::LocalChecksAndExpiry)?;
         exercise(
             &tempfile::tempdir()?,
@@ -1009,6 +1055,7 @@ async fn bounded_job_egress() -> Result<()> {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tools/qualification/unkernel");
     let image = Arc::new(Image::compile(&std::fs::read(dir.join("unkernel.wasm"))?)?);
     let config = Config::wasmtime("Counter", image, Ownership::LocalChecksAndExpiry)?
+        .allow_tcp("echo", addr)?
         .allow_get("first", &format!("http://{addr}/one"))?
         .allow_get("second", &format!("https://{addr}/two"))?
         .allow_post("upload", &format!("http://{addr}/upload"))?
@@ -1024,14 +1071,26 @@ async fn bounded_job_egress() -> Result<()> {
         .await?;
         serve(listener.accept().await?.0, "upload", b"ok").await?;
         serve(listener.accept().await?.0, "upload", b"ok").await?;
-        serve(listener.accept().await?.0, "redirect", b"").await
+        serve(listener.accept().await?.0, "redirect", b"").await?;
+        for i in 0..3 {
+            let (mut stream, _) = listener.accept().await?;
+            let mut bytes = Vec::new();
+            stream.read_to_end(&mut bytes).await?;
+            ensure!(bytes == [0, 255, 1], "unexpected TCP payload");
+            if i == 2 {
+                stream.write_all(&vec![0; 256 * 1024 + 1]).await?;
+            } else {
+                stream.write_all(&[1, 255, 0]).await?;
+            }
+        }
+        Ok::<_, anyhow::Error>(())
     };
     let client = exercise_http(
         &directory,
         config,
         1,
         120,
-        &[("http-job", 0)],
+        &[("http-job", 0), ("tcp-job", 0)],
         Some(factory),
     );
     tokio::time::timeout(Duration::from_secs(40), async {

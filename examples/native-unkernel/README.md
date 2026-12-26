@@ -162,11 +162,19 @@ uses the image's working directory, environment and entrypoint. Extra arguments
 replace its default command. Treat the disk as sensitive if the image contains
 private configuration.
 
-The image must have a working `/bin/sh`, standard Linux tools and a root user.
-Non-root USER settings, other CPU architectures and existing launcher paths
-are rejected. Docker runtime settings such as published ports, mounts, resource
-limits and health checks do not transfer. Docker and Python are only needed
-when packaging or testing.
+### Choose the command user
+
+The image needs `/bin/sh` and standard Linux tools. For a non-root `USER`,
+include `/usr/bin/setpriv`, `id` and `chown`. The [PDF worker](pdf/Dockerfile)
+uses `USER nobody:nogroup`. Numeric IDs such as `12345:23456` also work.
+If the group is omitted, the launcher uses the primary group or the numeric
+UID for an unknown numeric user.
+
+The launcher clears supplementary groups and sets no-new-privileges for
+non-root commands. Use accessible working and input directories. Bootstrap
+runs as guest root. Use trusted images. Docker ports, mounts, resource limits
+and health checks do not transfer. Docker and Python are only needed when
+packaging or testing.
 
 The [SDK qualification](../../.github/workflows/native-sdk.yml) runs both image
 checks on ARM64 Linux. To check the local Debian image, build the CLI and
@@ -199,6 +207,27 @@ python3 examples/native-unkernel/smoke.py target/debug/examples/native-unkernel 
   tools/qualification/unkernel/unkernel.wasm
 ```
 
+## Resume a Linux process
+
+The [checkpoint example](checkpoint.rs) saves a running Linux process and
+its PID file. A second invocation verifies both in the restored guest.
+Keep the raw key private. Move the authoritative cell storage together with
+the encrypted artifact after the first host shuts down.
+
+```sh
+job=./target/debug/examples/native-unkernel
+work=$(mktemp -d)
+python3 -c 'import os,sys; open(sys.argv[1], "xb").write(os.urandom(32))' "$work/key"
+"$job" checkpoint save "$work/cell" "$work/state" "$work/key"
+mv "$work/cell" "$work/moved"
+"$job" checkpoint resume "$work/moved" "$work/state" "$work/key"
+```
+
+Each artifact is single-use. The [restart check](checkpoint_smoke.py)
+also exercises corruption, a wrong key, missing storage and replay.
+Read the [checkpoint limits](../../crates/cellar-container/unkernel.md#live-vm-checkpoints)
+before moving state.
+
 ## Benchmark Linux startup
 
 The [benchmark](bench.rs) runs on Linux and macOS. Supply the number of cells
@@ -207,6 +236,8 @@ the kernel path. Run each cell count in a separate process.
 
 ```sh
 cargo build --locked --profile lab -p cellar-container --features unkernel-wasmtime --example unkernel-bench
+# Optional private directory for compiled Wasmtime code across processes
+export CELLAR_UNKERNEL_CACHE="$(mktemp -d)"
 for cells in 1 2 4 8; do
   ./target/lab/examples/unkernel-bench "$cells" 20 10
 done
@@ -219,7 +250,8 @@ The probe omits the example's SQL insert.
 
 | JSON field | What it measures |
 | --- | --- |
-| `compile_us` | One-time image validation and Wasmtime compilation |
+| `cache_hit` | Whether Wasmtime reused compiled code from the private cache |
+| `compile_us` | Image validation and Wasmtime compilation or cache load |
 | `first_batch_from_main_us` | From Rust main through loading, compilation, host startup and the first batch of verified results |
 | `boot_us` | Provider start through guest entrypoint launch with an already compiled image |
 | `cold.request_us` | A fresh boot and first command including Cellar dispatch |

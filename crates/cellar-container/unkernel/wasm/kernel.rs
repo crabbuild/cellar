@@ -23,7 +23,8 @@ use wasmtime::{
     ValType,
 };
 
-const HASH: &str = "462be42ae29e3b0797dbb49fd55bf1a092d8b7f31c4dcd781c42038edd52d61b";
+pub(in crate::unkernel) const HASH: &str =
+    "462be42ae29e3b0797dbb49fd55bf1a092d8b7f31c4dcd781c42038edd52d61b";
 
 /// A compile-once, shareable unkernel image. Each boot allocates private RAM.
 pub struct Image {
@@ -33,12 +34,29 @@ pub struct Image {
     template: Arc<super::disk::Template>,
     root: Option<(String, Arc<[u8]>)>,
     initial: Vec<(usize, Vec<u8>)>,
+    cache_hit: bool,
 }
 
 impl Image {
     /// Validate the upstream binary and compile it before accepting invocations.
     /// This is CPU-intensive synchronous host setup.
     pub fn compile(bytes: &[u8]) -> Result<Self> {
+        Self::load(bytes, None)
+    }
+
+    /// Reuse Wasmtime's compiled native code across process restarts.
+    /// Supply a dedicated, absolute, private directory controlled by the host.
+    /// Cached code must be as trusted as the application executable.
+    pub fn compile_cached(bytes: &[u8], directory: &std::path::Path) -> Result<Self> {
+        Self::load(bytes, Some(directory))
+    }
+
+    /// Whether this image was loaded from Wasmtime's compiled module cache.
+    pub fn cache_hit(&self) -> bool {
+        self.cache_hit
+    }
+
+    fn load(bytes: &[u8], directory: Option<&std::path::Path>) -> Result<Self> {
         ensure!(
             hex::encode(Sha256::digest(bytes)) == HASH,
             "expected the pinned unkernel.wasm"
@@ -49,6 +67,18 @@ impl Image {
             .wasm_threads(true)
             .epoch_interruption(true)
             .cranelift_opt_level(wasmtime::OptLevel::None);
+        let cache = if let Some(path) = directory {
+            ensure!(
+                path.is_absolute(),
+                "expected absolute Wasmtime cache directory"
+            );
+            let mut settings = wasmtime::CacheConfig::new();
+            settings.with_directory(path);
+            Some(wasmtime::Cache::new(settings)?)
+        } else {
+            None
+        };
+        config.cache(cache.clone());
         let engine = Engine::new(&config)?;
         let mut initrd = None;
         let mut template = None;
@@ -125,6 +155,7 @@ impl Image {
             root: None,
             template: template.context("missing kwdata template")?,
             initial,
+            cache_hit: cache.is_some_and(|c| c.cache_hits() > 0),
         })
     }
 

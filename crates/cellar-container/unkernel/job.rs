@@ -49,7 +49,7 @@ impl Job {
         }
     }
 
-    /// Run the launcher installed by pack_oci.py. Empty arguments select
+    /// Run the launcher installed by `cellar image build`. Empty arguments select
     /// the image's Cmd. Other arguments replace Cmd and preserve Entrypoint.
     #[cfg(feature = "unkernel-wasmtime")]
     pub fn oci(args: impl IntoIterator<Item = impl Into<String>>) -> Self {
@@ -60,6 +60,7 @@ impl Job {
     }
 
     /// Write a binary file with mode 0600 under an existing guest directory.
+    /// The OCI launcher gives the configured image user ownership of staged files.
     /// Use distinct canonical absolute paths. Up to 32 files and 1 MiB total.
     pub fn file(mut self, path: impl Into<String>, data: impl Into<Vec<u8>>) -> Self {
         self.files.push((path.into(), data.into()));
@@ -89,6 +90,13 @@ impl Job {
         self
     }
 
+    /// Grant one bounded exchange via /tmp/.cellar-http/tcp ALIAS.
+    #[cfg(feature = "unkernel-wasmtime")]
+    pub fn allow_tcp(mut self, name: impl Into<String>) -> Self {
+        self.grants.push((name.into(), "TCP"));
+        self
+    }
+
     /// Attach eth0 to an operator-configured segment for this job only.
     #[cfg(feature = "unkernel-wasmtime")]
     pub fn network(mut self, name: impl Into<String>) -> Self {
@@ -114,6 +122,20 @@ impl Job {
         self.max_output_bytes
     }
 
+    #[cfg(feature = "unkernel-wasmtime")]
+    pub(super) fn validate_resume(&self) -> Result<()> {
+        ensure!(
+            self.volume.is_none() && self.network.is_none() && self.grants.is_empty(),
+            Validation
+        );
+        ensure!(
+            !self.signal.as_ref().is_some_and(AbortSignal::aborted),
+            Validation
+        );
+        self.prepare().context(Validation)?;
+        Ok(())
+    }
+
     fn prepare(&self) -> Result<Value> {
         #[cfg(feature = "unkernel-wasmtime")]
         if let Some(name) = &self.volume {
@@ -133,6 +155,29 @@ impl Job {
                 .context("job input exceeds 1 MiB")?;
         }
         let input = json!({"options":{"cmd": self.command}, "max_bytes": self.max_output_bytes});
+        #[cfg(feature = "unkernel-wasmtime")]
+        let input = if self
+            .command
+            .first()
+            .is_some_and(|cmd| cmd == "/usr/local/sbin/cellar-oci")
+        {
+            let mut input = input;
+            let mut env: Vec<_> = self
+                .files
+                .iter()
+                .enumerate()
+                .map(|(index, (path, _))| json!([format!("CELLAR_INPUT_{index}"), path]))
+                .collect();
+            if !self.grants.is_empty() {
+                env.push(json!(["CELLAR_ROUTES", "1"]));
+            }
+            if !env.is_empty() {
+                input["options"]["env"] = Value::Array(env);
+            }
+            input
+        } else {
+            input
+        };
         crate::native::validate(Operation::ExecOutput.name(), &input, &LIMITS)?;
         super::validate(Operation::ExecOutput, &input)?;
         Ok(input)
@@ -159,7 +204,24 @@ pub struct Snapshot {
     host: std::sync::Weak<super::Host>,
     domain: std::sync::Weak<dyn Send + Sync>,
     identity: cellar::sdk::CellIdentity,
-    saved: Arc<super::wasm::Checkpoint>,
+    pub(super) saved: Arc<super::wasm::Checkpoint>,
+}
+
+#[cfg(feature = "unkernel-wasmtime")]
+impl Snapshot {
+    pub(super) fn bind(
+        provider: &Unkernel,
+        context: &Context,
+        saved: super::wasm::Checkpoint,
+    ) -> Result<Self> {
+        let domain = Arc::downgrade(&cellar::asyncrt::services());
+        Ok(Self {
+            host: Arc::downgrade(&provider.host),
+            domain,
+            identity: context.identity().context(Validation)?.clone(),
+            saved: Arc::new(saved),
+        })
+    }
 }
 
 pub(super) enum Mode {
@@ -203,16 +265,18 @@ impl Unkernel {
         }
         ensure!(job.grants.len() <= 8, Validation);
         for (name, method) in &job.grants {
-            let url = self.host.config.routes.get(name).context(Validation)?;
+            let route = self.host.config.routes.get(name).context(Validation)?;
             ensure!(
                 matches!(
-                    (*method, url),
-                    ("GET", Endpoint::Get(_)) | ("POST", Endpoint::Post { .. })
+                    (*method, route),
+                    ("GET", Endpoint::Get(_))
+                        | ("POST", Endpoint::Post { .. })
+                        | ("TCP", Endpoint::Tcp { .. })
                 ),
                 Validation
             );
             ensure!(
-                routes.insert(name.clone(), url.clone()).is_none(),
+                routes.insert(name.clone(), route.clone()).is_none(),
                 Validation
             );
         }
@@ -426,7 +490,7 @@ impl Unkernel {
                     .get()
                     .context("missing job guest")?
                     .wasm()?
-                    .with_http(context, &routes, execute)
+                    .with_egress(context, &routes, execute)
                     .await?
             };
             #[cfg(not(feature = "unkernel-wasmtime"))]
@@ -452,13 +516,7 @@ impl Unkernel {
                     .checkpoint()
                     .await?;
                 authority.check(context)?;
-                let domain = Arc::downgrade(&cellar::asyncrt::services());
-                snapshot = Some(Snapshot {
-                    host: Arc::downgrade(&self.host),
-                    domain,
-                    identity: context.identity().context(Validation)?.clone(),
-                    saved: Arc::new(saved),
-                });
+                snapshot = Some(Snapshot::bind(self, context, saved)?);
             }
             Ok::<_, anyhow::Error>(ExecOutput {
                 exit_code: out["exit_code"].as_i64().context("missing exit code")?,

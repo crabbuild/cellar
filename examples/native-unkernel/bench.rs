@@ -221,7 +221,11 @@ fn main() -> Result<()> {
     let bytes = std::fs::read(&kernel).with_context(|| format!("read {kernel}"))?;
     let load_us = micros(entry.elapsed());
     let start = Instant::now();
-    let image = Arc::new(Image::compile(&bytes)?);
+    let image = Arc::new(match std::env::var_os("CELLAR_UNKERNEL_CACHE") {
+        Some(path) => Image::compile_cached(&bytes, std::path::Path::new(&path))?,
+        None => Image::compile(&bytes)?,
+    });
+    let cache_hit = image.cache_hit();
     let compile_us = micros(start.elapsed());
     drop(bytes);
     let compiled = rss()?;
@@ -249,7 +253,7 @@ fn main() -> Result<()> {
     })?;
     let report = json!({
         "cells":cells, "rounds":rounds, "warm_per_round":repeats,
-        "guest_mib":MEMORY_MIB, "load_us":load_us, "compile_us": compile_us,
+        "cache_hit":cache_hit, "guest_mib":MEMORY_MIB, "load_us":load_us, "compile_us": compile_us,
         "baseline_rss_bytes":baseline, "compiled_rss_bytes":compiled, "results":results,
     });
     cellar::cli_output::Output::new(cellar::cli_output::Format::Text)

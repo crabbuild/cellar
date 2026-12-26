@@ -2,6 +2,7 @@
 
 //! Run a Linux job in a disposable guest and keep its output in a Cellar cell.
 
+mod checkpoint;
 mod host;
 
 use anyhow::{ensure, Context as _, Result};
@@ -185,11 +186,20 @@ impl Cell for JobLog {
     }
 }
 
+#[allow(clippy::disallowed_methods)] // Host-only startup configuration.
+fn load_image(bytes: &[u8]) -> Result<Image> {
+    match std::env::var_os("CELLAR_UNKERNEL_CACHE") {
+        Some(path) => Image::compile_cached(bytes, std::path::Path::new(&path)),
+        None => Image::compile(bytes),
+    }
+}
+
 fn main() -> Result<()> {
-    const USAGE: &str = "usage: native-unkernel [logs|orders|alpine|debian|volume|oci|pdf] (run | once KEY | status KEY | history) [DATA_DIR] [KERNEL] [IMAGE_DIR | ROOTFS SHA256 [ARG ...]]";
+    const USAGE: &str = "usage: native-unkernel [logs|orders|alpine|debian|volume|oci|pdf] (run | once KEY | status KEY | history) [DATA_DIR] [KERNEL] [IMAGE_DIR | ROOTFS SHA256 [ARG ...]]\n       native-unkernel checkpoint (save|resume) DATA_DIR FILE KEY_FILE [KERNEL]";
     let mut args = std::env::args_os().skip(1);
     let first = args.next().context(USAGE)?;
     let (name, action) = match first.to_str() {
+        Some("checkpoint") => return checkpoint::run(args),
         Some("pdf") => ("pdf", args.next().context(USAGE)?),
         Some("oci") => ("oci", args.next().context(USAGE)?),
         Some("volume") => ("volume", args.next().context(USAGE)?),
@@ -252,7 +262,7 @@ fn main() -> Result<()> {
                         kernel.display()
                     )
                 })?;
-                let mut image = Image::compile(&bytes)?;
+                let mut image = load_image(&bytes)?;
                 if let Some(bundle) = bundle {
                     let (root, digest) = cellar::native_deploy::read_unkernel_root(&bundle)?;
                     image = image.with_rootfs(root, &digest)?;

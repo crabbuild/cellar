@@ -39,6 +39,29 @@ def check(cli, binary, kernel, image, builder, parent):
         if json.loads(result.stdout) != [expected]:
             raise RuntimeError(f"unexpected OCI output: {result.stdout!r}")
 
+        # Build a second image with numeric IDs absent from /etc/passwd.
+        context = root / "worker"
+        context.mkdir()
+        (context / "Dockerfile").write_text(
+            "FROM debian:bookworm-slim\nUSER 12345:23456\nWORKDIR /tmp\nCMD [\"id\"]\n"
+        )
+        worker = json.loads(subprocess.check_output(
+            [cli, "image", "build", context, "--builder", builder, "--name", "worker",
+             "--size-mib", "128", "--json"],
+            cwd=root, timeout=600,
+        ))
+        script = ('id -u; id -g; id -G; pwd; test ! -w /etc/passwd; '
+                  'grep -Eq "^NoNewPrivs:[[:space:]]+1$" /proc/self/status')
+        result = json.loads(subprocess.check_output(
+            [binary.resolve(), "oci", "run", "worker-data", kernel.resolve(),
+             worker["rootfs"], worker["sha256"], "/bin/sh", "-ec", script],
+            cwd=root, env=offline, timeout=180,
+        ))
+        expected = {"id": 1, "exit_code": 0,
+                    "stdout": "12345\n23456\n23456\n/tmp\n", "stderr": ""}
+        if result != [expected]:
+            raise RuntimeError(f"unexpected non-root execution: {result!r}")
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
@@ -50,4 +73,4 @@ if __name__ == "__main__":
     parser.add_argument("--scratch", type=Path)
     args = parser.parse_args()
     check(args.cli.resolve(), args.binary, args.kernel, args.image, args.builder, args.scratch)
-    print("Debian OCI packaging and native Rust guest execution passed.")
+    print("Debian root and non-root OCI execution passed.")

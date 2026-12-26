@@ -3,9 +3,9 @@
 mod block;
 mod disk;
 pub(super) use disk::{Disk, MAX_IMAGE};
+mod egress;
 mod files;
 mod host;
-mod http;
 mod kernel;
 mod port;
 mod tty;
@@ -18,6 +18,7 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 pub use block::Distro;
 use cellar::asyncrt;
 pub use kernel::Image;
+pub(super) use kernel::HASH as KERNEL_HASH;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -35,10 +36,10 @@ pub(super) struct Boot {
 }
 
 pub(super) struct Checkpoint {
-    memory: Vec<u8>,
-    monotonic: u64,
-    cid: u32,
-    max: usize,
+    pub(super) memory: Vec<u8>,
+    pub(super) monotonic: u64,
+    pub(super) cid: u32,
+    pub(super) max: usize,
 }
 
 struct Interrupt {

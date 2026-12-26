@@ -13,6 +13,8 @@ mod network;
 pub use network::{EthernetPort, Network};
 #[cfg(feature = "unkernel")]
 mod node;
+#[cfg(feature = "unkernel-wasmtime")]
+mod portable;
 mod process;
 #[cfg(feature = "unkernel-wasmtime")]
 mod volume;
@@ -61,6 +63,7 @@ enum Runtime {
 enum Endpoint {
     Get(String),
     Post { url: String },
+    Tcp { address: std::net::SocketAddr },
 }
 
 /// Host-only settings. Select a backend explicitly before serving requests.
@@ -71,6 +74,8 @@ pub struct Config {
     routes: BTreeMap<String, Endpoint>,
     #[cfg(feature = "unkernel-wasmtime")]
     networks: BTreeMap<String, Network>,
+    #[cfg(feature = "unkernel-wasmtime")]
+    checkpoint_key: Option<[u8; 32]>,
     memory_mib: u32,
     max_guests: usize,
     lifetime: Duration,
@@ -118,6 +123,8 @@ impl Config {
             routes: BTreeMap::new(),
             #[cfg(feature = "unkernel-wasmtime")]
             networks: BTreeMap::new(),
+            #[cfg(feature = "unkernel-wasmtime")]
+            checkpoint_key: None,
             memory_mib: 96,
             max_guests: 4,
             lifetime: Duration::from_secs(600),
@@ -142,6 +149,17 @@ impl Config {
         Ok(self)
     }
 
+    /// Permit a single request/response over TCP to a host-pinned IP and port.
+    /// Jobs must separately request this grant. No DNS resolution or forwarding.
+    #[cfg(feature = "unkernel-wasmtime")]
+    pub fn allow_tcp(self, name: &str, address: std::net::SocketAddr) -> Result<Self> {
+        ensure!(
+            address.port() != 0 && !address.ip().is_unspecified() && !address.ip().is_multicast(),
+            "invalid TCP destination"
+        );
+        self.add_route(name, Endpoint::Tcp { address })
+    }
+
     /// Grant an exact HTTP(S) GET endpoint to Wasmtime jobs that explicitly
     /// request this alias. Configure only trusted destinations, never guest URLs.
     #[cfg(feature = "unkernel-wasmtime")]
@@ -157,7 +175,7 @@ impl Config {
 
     #[cfg(feature = "unkernel-wasmtime")]
     fn grant(
-        mut self,
+        self,
         name: &str,
         endpoint: &str,
         route: impl FnOnce(String) -> Endpoint,
@@ -172,18 +190,21 @@ impl Config {
                 && endpoint.len() <= 8192,
             "invalid HTTP endpoint"
         );
+        self.add_route(name, route(url.into()))
+    }
+
+    #[cfg(feature = "unkernel-wasmtime")]
+    fn add_route(mut self, name: &str, endpoint: Endpoint) -> Result<Self> {
         ensure!(
             (1..=64).contains(&name.len())
                 && name
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
-            "invalid HTTP alias"
+            "invalid egress alias"
         );
         ensure!(
-            self.routes
-                .insert(name.to_owned(), route(url.into()))
-                .is_none(),
-            "duplicate HTTP alias"
+            self.routes.insert(name.to_owned(), endpoint).is_none(),
+            "duplicate egress alias"
         );
         Ok(self)
     }

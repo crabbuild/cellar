@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import tempfile
@@ -18,6 +19,9 @@ set -eu
 cd /work
 mkdir root
 tar -xf - -C root --numeric-owner
+if [ "$3" = user ]; then
+    test -f root/usr/bin/setpriv || { echo 'OCI USER requires /usr/bin/setpriv' >&2; exit 1; }
+fi
 for dir in usr usr/local usr/local/sbin dev proc sys tmp run data; do
     test ! -L "root/$dir"
     mkdir -p "root/$dir"
@@ -41,9 +45,22 @@ cat disk
 """
 
 
+def identity(config):
+    user = config.get("User") or "0"
+    if user in ("root", "0", "root:root", "0:0"):
+        return None
+    fields = user.split(":")
+    if len(fields) > 2:
+        raise ValueError("invalid OCI USER")
+    for field in fields:
+        if not re.fullmatch(r"(?:0|[1-9][0-9]{0,9}|[a-zA-Z_][a-zA-Z0-9_.-]{0,127})", field):
+            raise ValueError("invalid OCI USER")
+        if field.isdecimal() and int(field) >= 2**32 - 1:
+            raise ValueError("invalid OCI user or group ID")
+    return fields
+
+
 def launcher(config):
-    if config.get("User") not in (None, "", "0", "root", "0:0", "root:root"):
-        raise ValueError("non-root OCI USER is unsupported")
     workdir = config.get("WorkingDir") or "/"
     if not workdir.startswith("/"):
         raise ValueError("OCI working directory must be absolute")
@@ -56,15 +73,41 @@ def launcher(config):
         raise ValueError("invalid OCI environment")
     if not entry and not cmd:
         raise ValueError("image has no default executable")
-    # Treat all image fields as data. Job arguments replace Cmd only.
-    return "\n".join([
-        "#!/bin/sh",
-        "set -eu",
+    # Apply image environment and working directory only after dropping privilege.
+    command = [
         "cd " + shlex.quote(workdir),
         'if [ "$#" -eq 0 ]; then set -- ' + shlex.join(cmd) + "; fi",
         "exec /run/kw-lower/bin/busybox env -i " + shlex.join(env + entry) + ' "$@"',
+    ]
+    lines = ["#!/bin/sh", "set -eu"]
+    fields = identity(config)
+    if fields is None:
+        return "\n".join(lines + command + [""])
+    user = fields[0]
+    lines.append("uid=" + (user if user.isdecimal() else f"$(id -u {user})"))
+    if user not in ("root", "0"):
+        lines.append('test "$uid" -gt 0')
+    if len(fields) == 2:
+        lines.append("gid=" + fields[1])
+    elif user.isdecimal():
+        lines.append(f"gid=$(id -g {user} 2>/dev/null || echo {user})")
+    else:
+        lines.append(f"gid=$(id -g {user})")
+    # The host supplies only the paths it staged for this job. Never parse a
+    # file list from image environment variables or shell source.
+    paths = " ".join(f'"${{CELLAR_INPUT_{n}:-}}"' for n in range(32))
+    lines.extend([
+        f"for file in {paths}; do",
+        '  if [ -n "$file" ]; then test -f "$file"; test ! -L "$file"; chown "$uid" "$file"; fi',
+        "done",
+        'if [ "${CELLAR_ROUTES:-}" = 1 ]; then',
+        '  chown "$uid" /tmp/.cellar-http /tmp/.cellar-http/*',
+        'fi',
+        'exec /usr/bin/setpriv --reuid="$uid" --regid="$gid" --clear-groups '
+        '--no-new-privs /bin/sh -ec ' + shlex.quote("\n".join(command)) + ' cellar-oci "$@"',
         "",
     ])
+    return "\n".join(lines)
 
 
 def pack(image, builder, output, size):
@@ -84,12 +127,15 @@ def pack(image, builder, output, size):
         with tempfile.NamedTemporaryFile(dir=output.parent) as disk:
             with subprocess.Popen(["docker", "export", cid], stdout=subprocess.PIPE) as source:
                 try:
-                    subprocess.run([
+                    packed = subprocess.run([
                         "docker", "run", "--rm", "--pull=never", "--network=none",
                         "--read-only", "--tmpfs", f"/work:rw,nosuid,nodev,noexec,size={size*2+64}m",
                         "--entrypoint=/bin/sh", "-i", "--", builder, "-ec", BUILD,
-                        "pack", script, str(size),
-                    ], stdin=source.stdout, stdout=disk, check=True)
+                        "pack", script, str(size), "user" if identity(data["Config"]) else "root",
+                    ], stdin=source.stdout, stdout=disk, check=False)
+                    if packed.returncode:
+                        # The arguments include the image environment.
+                        raise RuntimeError("Docker root disk build failed")
                 finally:
                     source.stdout.close()
                 if source.wait():
