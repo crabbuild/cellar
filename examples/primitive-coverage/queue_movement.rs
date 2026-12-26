@@ -87,7 +87,35 @@ impl Controller {
         action: &str,
         body: Value,
     ) -> Result<Value> {
-        ensure!(config.mode == Mode::Managed && config.queue_movement && config.voters.len() == 4);
+        ensure!(config.queue_movement && config.voters.len() == 4);
+        if config.mode == Mode::Unmanaged && !matches!(action, "right" | "merged") {
+            return Box::pin(cellar_primitive_coverage::static_movement::run(
+                config,
+                domain,
+                service,
+                action,
+                body,
+                crate::events::probe("p0")?.cell,
+            ))
+            .await;
+        }
+        if matches!(action, "right" | "merged") {
+            let target = history(if action == "right" { RIGHT } else { MERGED })?;
+            let handle = RaftCellsOperator::new(service).group(target)?;
+            let proof = handle.quorum_membership(TIMEOUT).await?;
+            ensure!(proof.root().is_active() && proof.root().route().history == target);
+            let mut voters = proof.configuration().voters.clone();
+            voters.sort_unstable();
+            ensure!(
+                voters == [1, 2, 3]
+                    && proof.configuration().learners.is_empty()
+                    && proof.configuration().voters_outgoing.is_empty()
+            );
+            return Ok(
+                json!({"member":proof.replica().member.get(),"leader":proof.status().leader,
+                    "term":proof.status().term.get(),"group":group(target),"ready":proof.status().ready}),
+            );
+        }
         let namespace = hex::encode(Namespace::Probe.id()?.bytes());
         if action == "stop" {
             let (_, worker) = self.worker.take().context("missing transition worker")?;
@@ -251,23 +279,6 @@ impl Controller {
                     json!({"settled":state.phase==Some(TransitionPhase::Retired) && !state.fleet_slot_held,
                     "phase":format!("{:?}",state.phase),"step":status.last_action,
                     "failure":status.last_failure.as_ref().map(|e|format!("{:?}", e.code))}),
-                )
-            }
-            "right" | "merged" => {
-                let target = history(if action == "right" { RIGHT } else { MERGED })?;
-                let handle = RaftCellsOperator::new(service).group(target)?;
-                let proof = handle.quorum_membership(TIMEOUT).await?;
-                ensure!(proof.root().is_active() && proof.root().route().history == target);
-                let mut voters = proof.configuration().voters.clone();
-                voters.sort_unstable();
-                ensure!(
-                    voters == [1, 2, 3]
-                        && proof.configuration().learners.is_empty()
-                        && proof.configuration().voters_outgoing.is_empty()
-                );
-                Ok(
-                    json!({"member":proof.replica().member.get(),"leader":proof.status().leader,
-                    "term":proof.status().term.get(),"group":group(target),"ready":proof.status().ready}),
                 )
             }
             "park" => {

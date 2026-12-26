@@ -145,7 +145,7 @@ pub async fn prepare_namespaces(
         data: tokio::net::TcpListener::bind(local.data_address).await?,
         query: tokio::net::TcpListener::bind(local.query_address).await?,
     };
-    let shared = limits(config.target);
+    let shared = crate::managed::node_limits(&config);
     let mut log = ReplicaLogOptions::new(
         native.data_dir.join("raft"),
         local.node,

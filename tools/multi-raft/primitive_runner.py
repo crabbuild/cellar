@@ -418,8 +418,6 @@ def execution_slots(planned):
         return (3, 3) if backend == "cell-group-raft" else (1, 1)
     if planned.get("entry") == "cell-queue" and planned["scenario"] in QUEUE_LIFECYCLE | {"bounds"}:
         if planned["scenario"] == "movement":
-            require(planned["deployment"]["namespace"] == "managed",
-                    "Unmanaged movement needs a physical transfer controller")
             return 4, 3
         return 3, 3
     require(planned["scenario"] in SLOTS, f"No slot plan for {planned['scenario']}")

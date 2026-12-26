@@ -15,6 +15,14 @@ async fn control(d: &Deployment, slot: usize, step: &str, value: &Value) -> Resu
 
 async fn transition(d: &Deployment, step: &'static str, faults: &mut Faults) -> Result<()> {
     let plan = control(d, 0, step, &Value::Null).await?;
+    if d.configuration.namespace == "unmanaged" {
+        let resumed = control(d, 0, "resume", &plan).await?;
+        ensure!(plan["operation_id"].is_string() && resumed["resumed"] == plan["operation_id"]);
+        faults.physical("controller-restarted", &[&d.slots[0]]);
+        static_transition(d, step, &plan).await?;
+        faults.physical(step, &[&d.slots[0], &d.slots[1], &d.slots[3]]);
+        return Ok(());
+    }
     for slot in (0..4).rev() {
         ensure!(control(d, slot, "start", &Value::Null).await?["started"] == true);
     }
@@ -34,6 +42,70 @@ async fn transition(d: &Deployment, step: &'static str, faults: &mut Faults) -> 
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
     faults.physical(step, &[&d.slots[0], &d.slots[1], &d.slots[3]]);
+    Ok(())
+}
+
+async fn static_transition(d: &Deployment, step: &str, plan: &Value) -> Result<()> {
+    let split = step == "split";
+    let (parents, children) = if split { (1, 2) } else { (2, 1) };
+    let mut request = plan.clone();
+    for action in [
+        "seal",
+        "install",
+        "attach",
+        "quorum",
+        "publish",
+        "activate",
+        "activated",
+        "retire",
+        "settle",
+    ] {
+        let parent = matches!(action, "seal" | "retire");
+        let collective = matches!(action, "publish" | "activated" | "settle");
+        let count = if collective {
+            1
+        } else if parent {
+            parents
+        } else {
+            children
+        };
+        for index in 0..count {
+            request["parent"] = json!(parent);
+            request["child"] = json!(index);
+            let started = tokio::time::Instant::now();
+            loop {
+                ensure!(
+                    started.elapsed() < Duration::from_secs(15),
+                    "static {step} {action} did not converge"
+                );
+                if matches!(action, "install" | "attach") {
+                    for slot in VOTERS {
+                        ensure!(control(d, slot, action, &request).await?["ok"] == true);
+                    }
+                    break;
+                }
+                let slot = if collective {
+                    0
+                } else {
+                    let status = control(d, 0, "leader", &request).await?;
+                    let Some(member) = status["leader"].as_u64() else {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    };
+                    ensure!((1..=3).contains(&member));
+                    if split && parent {
+                        member as usize - 1
+                    } else {
+                        VOTERS[member as usize - 1]
+                    }
+                };
+                if control(d, slot, action, &request).await?["ok"] == true {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -59,6 +131,9 @@ async fn placement(d: &Deployment, step: &str) -> Result<(usize, u64)> {
 }
 
 async fn stop(d: &Deployment) -> Result<()> {
+    if d.configuration.namespace == "unmanaged" {
+        return Ok(());
+    }
     for slot in 0..4 {
         ensure!(control(d, slot, "stop", &Value::Null).await?["stopped"] == true);
     }
@@ -72,9 +147,14 @@ impl Jobs {
         lab: &mut Lab,
         faults: &mut Faults,
     ) -> Result<()> {
-        ensure!(d.configuration.namespace == "managed");
+        ensure!(matches!(
+            d.configuration.namespace.as_str(),
+            "managed" | "unmanaged"
+        ));
         let boot = lab.action(Action::Start, 3).await?;
-        ensure!(boot.capacity.is_some() && boot.admin.is_some());
+        if d.configuration.namespace == "managed" {
+            ensure!(boot.capacity.is_some() && boot.admin.is_some());
+        }
         let pending = self.pending(d, faults, "movement").await?;
         transition(d, "split", faults).await?;
         placement(d, "right").await?;

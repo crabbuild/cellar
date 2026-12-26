@@ -1,6 +1,6 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Prepare exactly one managed child in the destination's retained stores.
+//! Prepare exactly one transfer child in the destination's retained stores.
 use super::*;
 use crate::raft::{
     cell_groups::{
@@ -140,6 +140,47 @@ impl CellGroupController {
             .bootstrap_managed_pending_transfer_voter(transition, route, log, host, deadline)
             .await
             .map_err(catalog_error)?;
+        self.attach_installed_child(route, permit, config, transport, stop)
+            .await
+    }
+
+    pub(crate) async fn attach_unmanaged_transfer_child(
+        &self,
+        directory: &RangeDirectory,
+        plan: &crate::raft::cell_groups::DirectoryMutation,
+        route: &GroupRoute,
+        transport: &RaftTransport,
+        stop: &tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(), CellGroupControllerError> {
+        let shared = &self.handle.0;
+        let log = shared.runtime.log();
+        let config = shared
+            .provisioning
+            .lock()
+            .map_err(|_| CellGroupControllerError::Closed)?
+            .clone()
+            .ok_or(CellGroupControllerError::Invalid(
+                "transfer provisioning owner",
+            ))?;
+        config.images(directory)?;
+        let permit = directory
+            .bootstrap_pending_transfer_voter(plan, route.history, log)
+            .await
+            .map_err(catalog_error)?;
+        self.attach_installed_child(route, permit, config, transport, stop)
+            .await
+    }
+
+    async fn attach_installed_child(
+        &self,
+        route: &GroupRoute,
+        permit: crate::raft::cell_groups::CellGroupBootstrapPermit,
+        config: Arc<Config>,
+        transport: &RaftTransport,
+        stop: &tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(), CellGroupControllerError> {
+        let shared = &self.handle.0;
+        let log = shared.runtime.log();
         if shared.groups.contains(&route.history)? {
             return Ok(());
         }
@@ -186,6 +227,71 @@ impl CellGroupController {
             .lock()
             .map_err(|_| CellGroupControllerError::Closed)?
             .remove(&route.history);
+        Ok(())
+    }
+
+    pub(crate) async fn install_unmanaged_transfer_child(
+        &self,
+        directory: &RangeDirectory,
+        plan: &crate::raft::cell_groups::DirectoryMutation,
+        sources: &VerifiedCellGroupTransitionSources,
+        route: &GroupRoute,
+        recovery: &CellGroupRecoveryPool,
+        stop: &tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(), CellGroupControllerError> {
+        let shared = &self.handle.0;
+        let log = shared.runtime.log();
+        let domain = log.domain();
+        if *stop.borrow() || shared.closing.load(Ordering::Acquire) {
+            return Err(CellGroupControllerError::Closed);
+        }
+        let config = shared
+            .provisioning
+            .lock()
+            .map_err(|_| CellGroupControllerError::Closed)?
+            .clone()
+            .ok_or(CellGroupControllerError::Invalid(
+                "transfer provisioning owner",
+            ))?;
+        let images = config.images(directory)?;
+        let _preparation = config
+            .preparations
+            .acquire(config.bytes)
+            .ok_or(RuntimeError::Overloaded)?;
+        let _parallel = config
+            .parallel
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| RuntimeError::Overloaded)?;
+        let target = config
+            .open_import_target(log, images, route, "transfer-spools")
+            .await?;
+        let prepared = Arc::new(
+            recovery
+                .prepare_transfer_child(&domain, sources, target)
+                .await
+                .map_err(|error| CellGroupControllerError::Archive(Arc::new(error.into())))?,
+        );
+        if *stop.borrow() || shared.closing.load(Ordering::Acquire) {
+            return Err(CellGroupControllerError::Closed);
+        }
+        // Keep the physical owner across an ambiguous install. A concurrent
+        // install must never displace an attached or pending owner.
+        {
+            let mut parked = config
+                .parked
+                .lock()
+                .map_err(|_| CellGroupControllerError::Closed)?;
+            if parked.contains_key(&route.history) || shared.groups.contains(&route.history)? {
+                return Err(catalog_error(CatalogError::Fenced));
+            }
+            parked.insert(route.history, PendingGroupOwner::Seeded(prepared.clone()));
+        }
+        directory
+            .install_transfer_voter(plan, &prepared, log)
+            .await
+            .map_err(catalog_error)?;
+        config.retain_synced_transfer(log, &prepared)?;
         Ok(())
     }
 

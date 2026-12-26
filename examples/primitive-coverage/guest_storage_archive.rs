@@ -302,7 +302,7 @@ async fn restore_cell<T: Send + 'static>(
     verified
 }
 
-async fn acquire_hold(
+pub(super) async fn acquire_hold(
     domain: &ExecutionDomain,
     registry: &CellGroupArchiveRegistry,
     path: &Path,
@@ -415,7 +415,7 @@ fn cache_limits() -> CacheLimits {
     }
 }
 
-async fn receiver(
+pub(super) async fn receiver(
     domain: &ExecutionDomain,
     base: &Path,
     route: GroupRoute,
@@ -425,6 +425,20 @@ async fn receiver(
     ScratchPool,
     tempfile::TempDir,
 )> {
+    let (store, scratch, private) = transfer_store(domain, base, route, layout).await?;
+    let bounds = limits(crate::configuration::Target::Sql);
+    let receiver =
+        CellGroupCheckpointPool::new(bounds.checkpoints.context("missing checkpoint limits")?)?
+            .receive_archive(store, scratch.clone(), private.path().to_owned())?;
+    Ok((receiver, scratch, private))
+}
+
+pub(super) async fn transfer_store(
+    domain: &ExecutionDomain,
+    base: &Path,
+    route: GroupRoute,
+    layout: RaftImageStorage,
+) -> Result<(CellGroupArchiveStore, ScratchPool, tempfile::TempDir)> {
     let base = base.to_owned();
     let bounds = limits(crate::configuration::Target::Sql);
     domain
@@ -472,11 +486,7 @@ async fn receiver(
                 bounds.entries,
                 bounds.max_effect_rows,
             )?;
-            let receiver = CellGroupCheckpointPool::new(
-                bounds.checkpoints.context("missing checkpoint limits")?,
-            )?
-            .receive_archive(store, scratch.clone(), path.to_owned())?;
-            Ok((receiver, scratch, private))
+            Ok((store, scratch, private))
         })?
         .await?
 }

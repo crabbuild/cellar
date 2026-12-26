@@ -20,3 +20,5 @@ pub mod managed;
 pub mod queue;
 pub mod replacement;
 pub mod unmanaged;
+
+pub mod static_movement;

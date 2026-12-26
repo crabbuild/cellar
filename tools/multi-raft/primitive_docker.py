@@ -665,7 +665,7 @@ done''', timeout=20)
 
         require(initial_voters == 3 and slots in (3, 4), "Expected three initial voters and at most one standby")
         require(slots == initial_voters or self.mode == "managed"
-                or (self.mode == "unmanaged" and self.deployment.get("static_repair")),
+                or self.unmanaged_standby(),
                 "A fourth voter requires a managed standby or a static replacement plan")
         if slots > initial_voters and self.feature != "native":
             require_lab_capacity(self.lab, slots)
@@ -874,7 +874,7 @@ cat offset-ms
             return self.wait_lease_expired(slot, process)
         if action == "start":
             require(state in ("created", "exited"), f"Slot {slot} is not stopped")
-            admitting = standby and not voter.get("admitted") and not self.deployment.get("static_repair")
+            admitting = standby and not voter.get("admitted") and not self.unmanaged_standby()
             if admitting:
                 require(slot == INITIAL_VOTERS and self.operator is not None, "No managed standby was reserved")
             self.lab.docker("start", process, timeout=60)
@@ -987,8 +987,11 @@ cat offset-ms
         self.lease_expiry = {"slot": slot, "process": process, "exit_code": code, "report": expected}
         return {"process": process, "exit_code": code}
 
+    def unmanaged_standby(self):
+        return self.mode == "unmanaged" and (self.deployment.get("static_repair") or self.deployment.get("queue_movement"))
+
     def wait_standby(self, voter, admitting):
-        if self.deployment.get("static_repair"):
+        if self.unmanaged_standby():
             self.wait(voter, 120, ready=True, restart_exits=False)
             return
         if self.deployment.get("target") == "events":
