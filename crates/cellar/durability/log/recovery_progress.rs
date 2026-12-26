@@ -174,6 +174,17 @@ impl Progress {
         self.flush(bucket).await;
     }
 
+    pub async fn finish_window(&mut self, bucket: &Bucket, window_count: usize) {
+        // For a single cell epoch in a single window, a hint would save
+        // only one coverage lookup on a restart before the seal. Leave
+        // the durable LTX as the proof and avoid a PUT on the seal path.
+        if window_count == 1 && self.covered.len() == 1 {
+            self.pending.clear();
+            return;
+        }
+        self.flush(bucket).await;
+    }
+
     pub async fn flush(&mut self, bucket: &Bucket) {
         if !self.writable || self.pending.is_empty() {
             return;

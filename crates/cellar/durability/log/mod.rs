@@ -2649,13 +2649,11 @@ impl FollowerStore {
             sealed_to: state.sealed_to,
         };
         let end = log.seal(req.epoch);
-        self.persist(
-            &req.leader,
-            FollowerState {
-                sealed_to: log.sealed_to,
-                ..state
-            },
-        )?;
+        let sealed = FollowerState {
+            sealed_to: log.sealed_to,
+            ..state
+        };
+        self.persist_seal(&req.leader, sealed)?;
         // Verify each committed payload once while retaining only bounded
         // metadata. The held guard freezes the range against append/adoption/GC;
         // certifying it does not require materializing a TailResp payload.
@@ -5788,8 +5786,9 @@ impl NodeLogManager {
                     }
                     let waited_from = mono_ms();
                     let mut reported = waited_from;
-                    for delay in startup_retry::claim_polls() {
-                        crate::asyncrt::sleep(delay).await;
+                    loop {
+                        let deadline = startup_retry::next_claim_poll_ms(waited_from, mono_ms());
+                        crate::asyncrt::sleep_until(deadline).await;
                         let Some(current) = read_record(&self.bucket, dead).await? else {
                             return Ok(());
                         };
@@ -6027,7 +6026,7 @@ impl NodeLogManager {
                     .upload_spilled(gathered, Some((dead, &mut beat, loaded)))
                     .await?;
                 self.beat_claim(dead, &mut beat).await?;
-                loaded.flush(&self.bucket).await;
+                loaded.finish_window(&self.bucket, window_count).await;
                 self.beat_claim(dead, &mut beat).await?;
                 upload_ms += mono_ms().saturating_sub(upload_started);
             }
