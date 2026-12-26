@@ -133,10 +133,22 @@ impl Workspace {
             }
             .into());
         }
-        job.validate_resume()?;
+        job.validate_workspace()?;
+        let provider = self.provider.clone();
+        let online = job.gateway;
+        let (network, driver) =
+            provider.private_link(context, online, self.head.generation == 0)?;
+        if network.is_some() && self.warm.is_some() {
+            // Never reuse a switch, a packet queue or a guest with local
+            // background activity when granting a new outbound capability.
+            self.hibernate(context).await?;
+        }
         authority.before_effect(context).await?;
         self.head.check(&db)?;
         let guest = self.acquire(context, &db).await?;
+        if let Some(network) = network {
+            guest.boot.lock().unwrap().network = Some(network);
+        }
         // Loading a cold checkpoint can outlast the caller's deadline.
         // Avoid dispatching an already cancelled command after decryption.
         if signal.as_ref().is_some_and(|s| s.aborted()) {
@@ -146,7 +158,7 @@ impl Workspace {
             }
             .into());
         }
-        let attempt = self.execute(context, &db, guest.clone(), job);
+        let attempt = self.execute(context, &db, guest.clone(), job, driver);
         let result = if let Some(signal) = signal {
             asyncrt::select_biased! {
                 "an acknowledged result wins over late cancellation";
@@ -180,7 +192,7 @@ impl Workspace {
         self.head.generation += 1;
         self.head.check(&db)?;
         let idle = self.provider.host.config.workspace_idle;
-        if idle.is_zero() {
+        if online || idle.is_zero() {
             Self::stop(&guest).await?;
             authority.check(context)?;
         } else {

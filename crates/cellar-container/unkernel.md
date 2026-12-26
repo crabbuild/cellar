@@ -181,8 +181,9 @@ Invalidating any handle prevents new runs. Existing runs can finish.
 
 Each clone gets a new hostname and fresh host input to the Linux random pool.
 Processes, files and application RNG state can be duplicated. Keep secrets,
-sessions and stateful services out of setup. Volumes, Ethernet and egress
-grants are unavailable. Use a one-use checkpoint for a live session.
+sessions and stateful services out of setup. Request `Job::gateway()` separately
+for setup and each restored job. Shared Ethernet, helper grants and volumes
+are unavailable. Use a one-use checkpoint for a live session.
 
 ## Virtual CPUs
 
@@ -202,8 +203,8 @@ allocating per-CPU storage at boot.
 Use a [workspace](workspaces.md) to commit successful commands to cell
 SQLite, fork a saved VM or restore it after a change of owner. A fresh claim
 fences stale handles. The fleet protects durable writes. A disconnected guest
-can continue computing until stopped. Workspaces exclude network access
-and writable volumes.
+can continue computing until stopped. Workspaces can request a fresh gateway per command.
+Shared Ethernet and writable volumes are excluded.
 
 ## Live VM checkpoints
 
@@ -391,8 +392,8 @@ certificates. The gateway does not inspect URLs or terminate TLS.
 Excess flows are refused. Exceeding a payload budget fails the job. Counters
 are cumulative per cell in one provider process and exclude local DNS, DHCP
 and protocol headers. Cancellation closes sockets. A remote write can survive
-failure. Durable receipts include the configured pins and limits. Shared
-Ethernet, helper grants and checkpoints cannot be combined with this gateway.
+failure. Durable receipts include the configured pins and limits. Shared Ethernet,
+helper grants and live session checkpoints cannot use this gateway.
 
 ## Lifetime and limits
 

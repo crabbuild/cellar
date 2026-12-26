@@ -2,7 +2,7 @@
 
 use super::{store, Workspace};
 use crate::unkernel::{
-    job::LIMITS, portable::Codec, wasm::Boot, Job, JobGuest, Run, Session, Unkernel,
+    gateway, job::LIMITS, portable::Codec, wasm::Boot, Job, JobGuest, Run, Session, Unkernel,
 };
 use crate::{values::field, Adapter, Operation};
 use anyhow::{Context as _, Result};
@@ -119,6 +119,7 @@ impl Workspace {
         db: &Storage,
         guest: Arc<JobGuest>,
         job: Job,
+        driver: Option<gateway::Driver<'_>>,
     ) -> Result<(ExecOutput, Option<(String, Vec<u8>)>)> {
         let authority = context.container_provider_authority()?;
         let provider = Unkernel {
@@ -126,26 +127,39 @@ impl Workspace {
             job: Some(guest.clone()),
         };
         let session = Adapter::new(Arc::new(provider)).session();
-        if guest.run.get().is_none() {
+        let linked = driver.is_some();
+        let online = job.gateway;
+        let run = async {
+            if guest.run.get().is_none() {
+                session
+                    .execute(context, Operation::Start, json!({"options":{}}), &LIMITS)
+                    .await?;
+            }
+            if linked {
+                gateway::ready(&session, context, self.head.generation != 0, online).await?;
+            }
+            let command = job.prepare()?;
+            for (path, data) in job.files {
+                session
+                    .execute(
+                        context,
+                        Operation::WriteFile,
+                        json!({"path":path,"data":STANDARD.encode(data),"mode":0o600}),
+                        &LIMITS,
+                    )
+                    .await?;
+            }
+            self.head.check(db)?;
             session
-                .execute(context, Operation::Start, json!({"options":{}}), &LIMITS)
-                .await?;
-        }
-        let command = job.prepare()?;
-        for (path, data) in job.files {
-            session
-                .execute(
-                    context,
-                    Operation::WriteFile,
-                    json!({"path":path,"data":STANDARD.encode(data),"mode":0o600}),
-                    &LIMITS,
-                )
-                .await?;
-        }
-        self.head.check(db)?;
-        let value = session
-            .execute(context, Operation::ExecOutput, command, &LIMITS)
-            .await?;
+                .execute(context, Operation::ExecOutput, command, &LIMITS)
+                .await
+        };
+        let value = match driver {
+            Some(driver) => {
+                Box::pin(driver.run_checked(context, run, || self.head.check(db))).await?
+            }
+            None => run.await?,
+        };
         let output = ExecOutput {
             exit_code: value["exit_code"].as_i64().context("missing exit code")?,
             stdout: STANDARD.decode(field(&value, "stdout")?)?,
@@ -153,6 +167,9 @@ impl Workspace {
         };
         if output.exit_code != 0 {
             return Ok((output, None));
+        }
+        if online {
+            gateway::down(&session, context).await?;
         }
         authority.before_effect(context).await?;
         self.head.check(db)?;

@@ -55,10 +55,39 @@ Each open replaces the previous claim. Publication checks the cell, epoch,
 claim and generation. The fleet must fence writes to the authoritative cell
 database. A disconnected VM may still compute locally until stopped.
 
-External
-network grants, the internet gateway, Ethernet and writable volumes are excluded. Keep background
-processes quiescent between commands. Recovery restores the last committed
-command boundary. Uncommitted background activity can disappear.
+Shared Ethernet, helper grants and writable volumes are excluded. Keep
+background processes quiescent between commands. Recovery restores the last
+committed command boundary. Uncommitted background activity can disappear.
+
+Set a [gateway policy](unkernel.md#policy-controlled-internet-gateway) for
+the cell **before creating the base**. Linux enumerates devices at first boot.
+A base created without a configured gateway needs rebuilding to gain eth0.
+Setup and each subsequent command must request access independently.
+
+```rust,no_run
+use cellar::sdk::Context;
+use cellar_container::unkernel::{Job, Unkernel};
+
+async fn prepare(compute: &Unkernel, ctx: &Context) -> anyhow::Result<()> {
+    let fetch = Job::new(["wget", "-O", "/tmp/input", "http://mirror.test/data"])
+        .gateway();
+    let template = compute.prepare(ctx, fetch.clone()).await?;
+    let offline = Job::new(["wc", "-c", "/tmp/input"]);
+    let result = compute.run_prepared(ctx, &template, offline).await?;
+    anyhow::ensure!(result.exit_code == 0);
+    let mut workspace = compute.create_workspace(ctx, "reports").await?;
+    anyhow::ensure!(workspace.run(ctx, fetch).await?.exit_code == 0);
+    Ok(())
+}
+```
+
+The example requires an explicit TCP pin for `mirror.test` on port 80.
+Only boot DHCP is serviced for an offline base. Each online command starts
+from committed state with a fresh switch, lease and current cell policy.
+The host closes its sockets and takes the guest link down before capture.
+Online workspace commands retire the VM. Remote effects can survive failure.
+Do not keep guest network clients, cached DNS results or credentials in
+templates. See the [restart and revocation test](tests/support/gateway_resume.rs).
 
 ## Hibernation and retention
 

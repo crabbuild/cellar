@@ -185,9 +185,16 @@ jobs:
           tar -C "$RUNNER_TEMP/received" -xf "$RUNNER_TEMP/transfer/cell.tar"
           python3 examples/native-unkernel/checkpoint_smoke.py \
             --binary "$RUNNER_TEMP/host/native-unkernel" --restore "$RUNNER_TEMP/received"
+      - name: Check gateway policy on templates and recovered workspaces
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod 700 "$RUNNER_TEMP/host/workspace-test"
+          "$RUNNER_TEMP/host/workspace-test" --ignored --exact gateway_resume::gateway_templates_and_durable_workspaces |
+            tee "$RUNNER_TEMP/gateway-test.log"
+          grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/gateway-test.log"
       - name: Recover from replicas and reject the former owner’s write
         run: |
-          chmod 700 "$RUNNER_TEMP/host/workspace-test"
           python3 tools/qualification/unkernel/workspace_transfer.py promote "$RUNNER_TEMP/host/workspace-test" \
             --source "$RUNNER_TEMP/received/workspace" --output "$RUNNER_TEMP/successor"
       - uses: actions/upload-artifact@v6
