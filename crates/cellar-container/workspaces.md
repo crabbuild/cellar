@@ -80,7 +80,9 @@ The native [command options](unkernel/command.rs) also work with disposable
 and prepared jobs. Use `env` and `user` to set the guest environment and user.
 Stdin and input files share 1 MiB. Streamed frames keep the combined output
 budget and replace buffered output. Drain concurrently. Each pipe keeps its
-own ordering. Already delivered bytes can outlive a failed command. Wait for
+own ordering.
+
+Already delivered bytes can outlive a failed command. Wait for
 the final result before assuming a commit. Use buffered output with `run_once`.
 Command deadlines include pipe backpressure and exclude setup and persistence.
 
