@@ -288,6 +288,8 @@ async fn reordered_replies_and_empty_rounds_cannot_cross_a_failed_head() -> anyh
     domain
         .run(async {
             let round = |completion| ShipRound {
+                completed_us: asyncrt::mono_us(),
+                latency: Default::default(),
                 completion,
                 credits: vec![],
                 permission: None,
@@ -297,11 +299,11 @@ async fn reordered_replies_and_empty_rounds_cannot_cross_a_failed_head() -> anyh
                 covered_seq: 0,
                 entries: 0,
                 bytes: 0,
-                capture_ms: 0,
+                capture_us: 0,
                 sync_ms: 0,
                 lock_ms: 0,
                 gap_ms: 0,
-                submitted: asyncrt::mono_ms(),
+                submitted_us: asyncrt::mono_us(),
                 read_us: 0,
                 pool_wait_us: 0,
                 sync_timing: Default::default(),
@@ -401,4 +403,29 @@ async fn preserving_scan_checks_all_chunks_and_refuses_an_incomplete_inventory(
         .await?;
     domain.shutdown().await;
     result
+}
+
+#[test]
+fn late_captures_only_add_ready_peers_without_waiting_or_revisiting() {
+    let cells = Mutex::new(BTreeMap::from([
+        (("a".to_owned(), 1), true),
+        (("a".to_owned(), 2), true),
+        (("b".to_owned(), 3), false),
+        ((format!("{}:queue", crate::deploy::QUEUE_CLASS), 1), true),
+    ]));
+    let extras = || late_captures(&cells, "a", |dirty| *dirty);
+    assert!(extras().is_empty());
+    {
+        let mut map = cells.lock().unwrap();
+        for name in ["c", "d", "e", "f"] {
+            map.insert((name.to_owned(), 1), true);
+        }
+        assert!(extras().is_empty());
+    }
+    let selected: Vec<_> = extras().into_iter().map(|((name, _), _)| name).collect();
+    assert_eq!(selected, ["c", "d", "e"]);
+    for n in 0..129 {
+        cells.lock().unwrap().insert((n.to_string(), 1), true);
+    }
+    assert!(extras().is_empty());
 }

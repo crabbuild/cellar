@@ -5,7 +5,7 @@
 //! Two independent files each carry the entire transition. Their names and
 //! initialized storage are durable before state.json authorizes use. Each
 //! record starts on a fresh block. A reply requires both original handles to
-//! have completed a full sync. Only after the first sync may the second
+//! have persisted their updates. Only after the first sync may the second
 //! file publish an independent end on its own fresh block.
 //! No name changes on the steady-state path.
 //! Checkpointing makes the retained rows and the new, independent end durable
@@ -85,6 +85,7 @@ pub(super) struct Cursor {
     checkpoint: FollowerState,
     end: u64,
     offset: usize,
+    checkpoint_pending: bool,
     chain: [u8; TAG],
 }
 
@@ -95,6 +96,7 @@ impl Cursor {
             checkpoint,
             end: checkpoint.end,
             offset: 0,
+            checkpoint_pending: false,
             chain: Sha256::digest(&anchor).into(),
             marker: anchor.into(),
         })
@@ -170,7 +172,7 @@ impl Cursor {
                 && matches!(trailer[TAG], UNUSED | COMPLETE))
     }
 
-    fn verified<'a>(&self, bytes: &'a [u8]) -> Option<&'a [u8]> {
+    fn verified<'a>(&self, bytes: &'a [u8]) -> Option<(&'a [u8], [u8; TAG])> {
         if bytes.get(..4)? != MAGIC {
             return None;
         }
@@ -178,7 +180,11 @@ impl Cursor {
         let remaining = bytes.get(HEADER..)?;
         let body = remaining.get(..len)?;
         let tail = remaining.get(len..)?;
-        (tail.get(..TAG)? == self.tag(body) && tail.get(TAG) == Some(&COMPLETE)).then_some(body)
+        if tail.get(TAG) != Some(&COMPLETE) {
+            return None;
+        }
+        let tag = self.tag(body);
+        (tail[..TAG] == tag).then_some((body, tag))
     }
 
     fn recover(
@@ -197,21 +203,27 @@ impl Cursor {
         while self.offset < LIMIT {
             let proof = &proofs[self.offset..];
             let [left, right] = [a, b].map(|image| &image[self.offset..]);
-            let body = match (self.verified(left), self.verified(right)) {
-                (Some(a), Some(b)) => {
-                    ensure!(a == b, "conflicting follower journal records");
-                    a
-                }
-                (Some(a), None) | (None, Some(a)) => a,
-                (None, None) => {
-                    // Even a partial publication means A was synced. Missing
-                    // both copies at or before that point is never EOF.
-                    ensure!(
-                        unused(proof) && self.possible_tear(left) && self.possible_tear(right),
-                        "damaged or discontinuous follower journal"
-                    );
-                    break;
-                }
+            let verified = if let Some((body, tag)) = self.verified(left) {
+                // A byte-identical frame has the same verified tag. Compare
+                // just this frame. Any different, independently valid frame
+                // at this offset conflicts, even if both belong to this chain.
+                let frame = &left[..HEADER + body.len() + TRAILER];
+                ensure!(
+                    right.starts_with(frame) || self.verified(right).is_none(),
+                    "conflicting follower journal records"
+                );
+                Some((body, tag))
+            } else {
+                self.verified(right)
+            };
+            let Some((body, tag)) = verified else {
+                // Even a partial publication means A was synced. Missing
+                // both copies at or before that point is never EOF.
+                ensure!(
+                    unused(proof) && self.possible_tear(left) && self.possible_tear(right),
+                    "damaged or discontinuous follower journal"
+                );
+                break;
             };
             let batch = decode_committed_batch(body)?;
             ensure!(
@@ -227,7 +239,7 @@ impl Cursor {
                 "oversized journal record"
             );
             let offset = self.offset;
-            self.advance(HEADER + body.len() + TRAILER, self.tag(body), state.end);
+            self.advance(HEADER + body.len() + TRAILER, tag, state.end);
             let published = self.publication();
             let stamp = &proof[..PUBLICATION];
             // A crash in the second barrier can leave any subset of the
@@ -257,10 +269,20 @@ fn sync_pair(
     [a, b]: &mut [HostFile; 2],
     offset: usize,
     proof: &[u8; PUBLICATION],
-) -> std::io::Result<()> {
-    a.sync_all()?;
+    now: impl Fn() -> u64,
+) -> std::io::Result<(u64, u64, u64)> {
+    let first = now();
+    a.sync_overwrite()?;
+    let synced = now();
     b.write_all_at_window((LIMIT + offset) as u64, proof)?;
-    b.sync_all()
+    let second = now();
+    b.sync_overwrite()?;
+    let done = now();
+    Ok((
+        synced.saturating_sub(first),
+        done.saturating_sub(second),
+        done,
+    ))
 }
 
 // Submit the fills before waiting so the provider can overlap writeback.
@@ -330,29 +352,49 @@ impl FollowerStore {
         Ok(())
     }
 
-    fn start_journal(&self, leader: &str, state: FollowerState) -> anyhow::Result<Cursor> {
-        let dir = self.dir(leader);
-        let fs = self.filesystem.as_ref();
+    fn create_pair(&self, leader: &str, dir: &Path) -> anyhow::Result<[HostFile; 2]> {
         // A visible prior checkpoint may have lost its final directory
         // barrier in a crash. Stabilize it before recycling old names.
-        self.sync_leader_directory(leader, &dir)?;
-        let initial = vec![UNUSED; SIZES[1]];
-        let prepare = |i: usize| -> anyhow::Result<HostFile> {
-            let path = dir.join(NAMES[i]);
-            match fs.remove_file(&path) {
+        self.sync_leader_directory(leader, dir)?;
+        let create = |name: &str| -> std::io::Result<HostFile> {
+            let path = dir.join(name);
+            match self.filesystem.remove_file(&path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
+                Err(e) => return Err(e),
             }
-            let mut file = fs.create_read_write(&path)?;
-            stage_fill(&mut file, &initial[..SIZES[i]])?;
-            Ok(file)
+            self.filesystem.create_read_write(&path)
         };
-        let mut a = prepare(0)?;
-        let mut b = prepare(1)?;
+        Ok([create(NAMES[0])?, create(NAMES[1])?])
+    }
+
+    fn start_journal(
+        &self,
+        leader: &str,
+        state: FollowerState,
+        rollover: bool,
+    ) -> anyhow::Result<Cursor> {
+        let dir = self.dir(leader);
+        let [mut a, mut b] = if rollover {
+            // Do not touch either old image until its rows, inactive state
+            // and directory entry are durable. The names stay linked, so a
+            // crash during refill only exposes spent files beside that state.
+            let (saved, _) = self
+                .checkpoint_active(leader)?
+                .context("missing follower rollover cursor")?;
+            ensure!(saved == state, "unexpected follower rollover checkpoint");
+            open_pair(self.filesystem.as_ref(), &dir)?
+        } else {
+            self.create_pair(leader, &dir)?
+        };
+        let initial = vec![UNUSED; SIZES[1]];
+        stage_fill(&mut a, &initial[..SIZES[0]])?;
+        stage_fill(&mut b, &initial)?;
         a.sync_all()?;
         b.sync_all()?;
-        self.sync_directory(&dir)?;
+        if !rollover {
+            self.sync_directory(&dir)?;
+        }
         self.persist_timed(leader, state, None, true)?;
         Cursor::new(leader, &self.node, state)
     }
@@ -380,6 +422,17 @@ impl FollowerStore {
             + COMMITTED_BATCH_OVERHEAD
             + HEADER
             + TRAILER;
+        if entries.is_empty() && previous == state {
+            // A warm probe already gets a fresh batch, state and directory
+            // barrier from the fold. Never substitute a cached end for it.
+            let Some((saved, timing)) = self.checkpoint_active(leader)? else {
+                return Ok(None);
+            };
+            ensure!(saved == state, "unexpected follower probe checkpoint");
+            self.discard_pair(leader);
+            self.cache_state(leader, saved);
+            return Ok(Some(timing));
+        }
         if entries.is_empty() || previous.end == 0 || cost > LIMIT / 4 {
             self.checkpoint_journal(leader)?;
             return Ok(None);
@@ -391,7 +444,7 @@ impl FollowerStore {
                 .lock()
                 .unwrap()
                 .get(leader)
-                .is_none_or(|c| c.offset != LIMIT)
+                .is_none_or(|c| !c.checkpoint_pending)
         {
             self.journals.lock().unwrap().remove(leader);
             self.logs.lock().unwrap().remove(leader);
@@ -408,17 +461,14 @@ impl FollowerStore {
         cost: usize,
     ) -> anyhow::Result<FollowerPersistTiming> {
         let started = mono_us();
-        let mut active = self.journals.lock().unwrap().get(leader).cloned();
+        let active = self.journals.lock().unwrap().get(leader).cloned();
+        let setup = active.is_none();
         let rollover = active
             .as_ref()
-            .is_some_and(|cursor| cursor.offset + cost > LIMIT);
-        if rollover {
-            self.checkpoint_journal(leader)?;
-            active = None;
-        }
+            .is_some_and(|cursor| cursor.checkpoint_pending || cursor.offset + cost > LIMIT);
         let mut cursor = match active {
-            Some(cursor) => cursor,
-            None => self.start_journal(leader, previous)?,
+            Some(cursor) if !rollover => cursor,
+            _ => self.start_journal(leader, previous, rollover)?,
         };
         let ready = mono_us();
         ensure!(
@@ -441,8 +491,16 @@ impl FollowerStore {
         let written = mono_us();
         let offset = cursor.offset;
         cursor.advance(bytes.len(), chain, state.end);
-        sync_pair(&mut files, offset, &cursor.publication())?;
-        let synced = mono_us();
+        let (a, b, synced) = sync_pair(&mut files, offset, &cursor.publication(), mono_us)?;
+        self.latency.committed(entries.len());
+        self.latency.sync_a.record(a);
+        self.latency.sync_b.record(b);
+        self.latency.journal.record(synced.saturating_sub(started));
+        if rollover {
+            self.latency.rollover.record(ready.saturating_sub(started));
+        } else if setup {
+            self.latency.setup.record(ready.saturating_sub(started));
+        }
         self.journals
             .lock()
             .unwrap()
@@ -456,7 +514,10 @@ impl FollowerStore {
         })
     }
 
-    pub(super) fn checkpoint_journal(&self, leader: &str) -> anyhow::Result<()> {
+    fn checkpoint_active(
+        &self,
+        leader: &str,
+    ) -> anyhow::Result<Option<(FollowerState, FollowerPersistTiming)>> {
         let cursor = self
             .journals
             .lock()
@@ -466,28 +527,55 @@ impl FollowerStore {
                 // A failed publication can already have replaced state.json.
                 // Force a fresh checkpoint before any further append.
                 let original = current.clone();
-                current.offset = LIMIT;
+                current.checkpoint_pending = true;
                 original
             });
-        if let Some(cursor) = cursor {
-            self.fold_journal(
-                leader,
-                cursor.checkpoint,
-                Some(cursor),
-                self.filesystem.as_ref(),
-            )?;
-            self.journals.lock().unwrap().remove(leader);
+        let Some(cursor) = cursor else {
+            return Ok(None);
+        };
+        let saved = self.fold_journal(
+            leader,
+            cursor.checkpoint,
+            Some(cursor),
+            self.filesystem.as_ref(),
+        )?;
+        // Even a failed refill must never restore the spent cursor.
+        self.journals.lock().unwrap().remove(leader);
+        Ok(Some(saved))
+    }
+
+    pub(super) fn checkpoint_journal(&self, leader: &str) -> anyhow::Result<()> {
+        if self.checkpoint_active(leader)?.is_some() {
+            self.discard_pair(leader);
         }
         Ok(())
     }
 
-    pub(super) fn fold_journal(
+    fn discard_pair(&self, leader: &str) {
+        let dir = self.dir(leader);
+        for name in NAMES {
+            let _ = self.filesystem.remove_file(&dir.join(name));
+        }
+    }
+
+    pub(super) fn recover_journal(
+        &self,
+        leader: &str,
+        checkpoint: FollowerState,
+        fs: &dyn FileSystem,
+    ) -> anyhow::Result<FollowerState> {
+        let (state, _) = self.fold_journal(leader, checkpoint, None, fs)?;
+        self.discard_pair(leader);
+        Ok(state)
+    }
+
+    fn fold_journal(
         &self,
         leader: &str,
         checkpoint: FollowerState,
         expected: Option<Cursor>,
         fs: &dyn FileSystem,
-    ) -> anyhow::Result<FollowerState> {
+    ) -> anyhow::Result<(FollowerState, FollowerPersistTiming)> {
         let dir = self.dir(leader);
         let read = |i: usize| -> anyhow::Result<_> {
             let image = follower_file::read(fs, &dir.join(NAMES[i]), SIZES[i], "follower journal")?
@@ -495,7 +583,24 @@ impl FollowerStore {
             Ok(image)
         };
         let cursor = Cursor::new(leader, &self.node, checkpoint)?;
+        let warm = expected.as_ref().map(|active| active.checkpoint_pending);
         let (state, mut entries) = cursor.recover([&read(0)?, &read(1)?], expected)?;
+        if let Some(retrying) = warm {
+            // Rollover replaces state.json before the next append checks it.
+            // Verify the old authority first. A previous checkpoint may have
+            // renamed the exact folded state before its directory sync failed.
+            let (saved, active) =
+                follower_state::load(fs, &dir.join("state.json"), leader, &self.node)?
+                    .context("missing follower checkpoint authority")?;
+            ensure!(
+                if active {
+                    saved == checkpoint
+                } else {
+                    retrying && saved == state
+                },
+                "changed follower checkpoint authority"
+            );
+        }
         entries.retain(|entry| entry.seq > state.base);
         let path = if let Some(first) = entries.first() {
             let path = dir.join(format!("{}-{}.batch", first.seq, state.end));
@@ -507,11 +612,8 @@ impl FollowerStore {
         } else {
             None
         };
-        self.persist_timed(leader, state, path.as_deref(), false)?;
-        for name in NAMES {
-            let _ = self.filesystem.remove_file(&dir.join(name));
-        }
+        let timing = self.persist_timed(leader, state, path.as_deref(), false)?;
         let _ = self.remove_entries_below(leader, state.base);
-        Ok(state)
+        Ok((state, timing))
     }
 }

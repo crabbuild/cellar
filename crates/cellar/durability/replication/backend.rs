@@ -3389,14 +3389,15 @@ impl LtxRepl {
         epoch: u64,
         ticket: u64,
     ) -> anyhow::Result<cellar_logic::ProofSource> {
+        let started_us = asyncrt::mono_us();
         let wait = ProofWait {
-            started_ms: asyncrt::mono_ms(),
+            started_ms: started_us / 1000,
             ticket,
             budget_ms: self.durability_timeout_ms,
         };
-        let started = wait.started_ms;
-        let protected =
-            registered_durability(&self.registration).filter(|t| t.manager.exposure.is_some());
+        let registered = registered_durability(&self.registration);
+        let latency = registered.as_ref().map(|t| t.manager.latency.clone());
+        let protected = registered.filter(|t| t.manager.exposure.is_some());
         let admission = protected
             .as_ref()
             .and_then(|t| t.manager.proof_grant(false));
@@ -3422,11 +3423,21 @@ impl LtxRepl {
                 } else {
                     cellar_logic::ProofSource::Bucket
                 };
+                let wait_us = asyncrt::mono_us().saturating_sub(started_us);
+                if let Some(stats) = &latency {
+                    // This is the ticket selection. The actor still rechecks
+                    // the grant and the core makes the final release decision.
+                    if shipped {
+                        stats.fleet.record(wait_us);
+                    } else {
+                        stats.bucket.record(wait_us);
+                    }
+                }
                 tracing::debug!(
                     target: "timing",
                     event = "durable_wait",
                     cell,
-                    wait_us = asyncrt::mono_ms().saturating_sub(started).saturating_mul(1_000),
+                    wait_us,
                     proof = if shipped { "fleet" } else { "bucket" },
                     "durability proof reached"
                 );
@@ -3446,11 +3457,16 @@ impl LtxRepl {
                 },
             );
             let deadline = if protected.is_some() {
-                deadline.min(started.saturating_add(self.durability_timeout_ms))
+                deadline.min(wait.started_ms.saturating_add(self.durability_timeout_ms))
             } else {
                 deadline
             };
             if asyncrt::mono_ms() >= deadline {
+                if let Some(stats) = &latency {
+                    stats
+                        .timeout
+                        .record(asyncrt::mono_us().saturating_sub(started_us));
+                }
                 anyhow::bail!("ltx durability timed out for {cell} epoch {epoch}");
             }
             let _ = asyncrt::timeout_at(deadline, ready).await;
@@ -5636,6 +5652,40 @@ fn lap_us(lap: &mut u64) -> u64 {
     delta
 }
 
+fn needs_capture(cell: &CellHandle) -> bool {
+    let req = cell.req_seq.load(Ordering::SeqCst);
+    req > cell.submitted_seq.load(Ordering::SeqCst)
+        && req > cell.bucket_through.load(Ordering::SeqCst)
+        && req > cell.synced_seq.load(Ordering::SeqCst)
+}
+
+// Recheck only small, unpaged sets. Never wait for the registry, revisit
+// the original cell (even after reactivation), or bypass a Queue's window.
+// The regular scan retains its cursor and any outstanding notification.
+fn late_captures<T: Clone>(
+    cells: &Mutex<BTreeMap<(String, u64), T>>,
+    first: &str,
+    dirty: impl Fn(&T) -> bool,
+) -> Vec<((String, u64), T)> {
+    let Ok(map) = cells.try_lock() else {
+        return Vec::new();
+    };
+    if map.len() > 128 {
+        return Vec::new();
+    }
+    map.iter()
+        .filter(|((cell, _), handle)| {
+            cell != first
+                && !cell
+                    .split_once(':')
+                    .is_some_and(|(class, _)| class == crate::deploy::QUEUE_CLASS)
+                && dirty(handle)
+        })
+        .take(3)
+        .map(|(key, handle)| (key.clone(), handle.clone()))
+        .collect()
+}
+
 async fn ship_loop(
     cells: Arc<Mutex<BTreeMap<(String, u64), CellHandle>>>,
     dirty_ship: Arc<Notify>,
@@ -5724,8 +5774,10 @@ async fn ship_loop(
                     _ = stop.stopped() => break 'shipping,
                     round = futures_util::StreamExt::next(&mut inflight) => round,
                 };
-                stall_us += lap_us(&mut lap);
+                let waited = lap_us(&mut lap);
+                stall_us += waited;
                 if let Some(round) = round {
+                    round.latency.stalled.record(waited);
                     apply_ordered(&mut ledger, &mut inflight, &cells, round);
                 }
                 apply_us += lap_us(&mut lap);
@@ -5789,8 +5841,7 @@ async fn ship_loop(
             group_us += lap_us(&mut lap);
         }
         let targets = registered_durability(&registration);
-        let installed = targets.as_ref().map(|targets| targets.shipper.clone());
-        let Some(active) = installed.filter(|shipper| shipper.active()) else {
+        let Some(targets) = targets.filter(|t| t.shipper.active()) else {
             // The shipper is gone or degraded: outstanding rounds can never
             // credit under it, so they die uncredited — conservative, the
             // gates ride the bucket proof.
@@ -5802,6 +5853,7 @@ async fn ship_loop(
             current_epoch = None;
             continue;
         };
+        let active = &targets.shipper;
         let capture_epoch = active.epoch();
         if current_epoch != Some(capture_epoch) {
             // An ensemble swap orphans the old shipper's rounds: their
@@ -5814,14 +5866,10 @@ async fn ship_loop(
             current_epoch = Some(capture_epoch);
         }
         ledger.observe_epoch(capture_epoch);
+        let continuing = scan.pending();
         let mut work = {
             let map = cells.lock().unwrap();
-            scan.next_page(&map, |cell| {
-                let req = cell.req_seq.load(Ordering::SeqCst);
-                req > cell.submitted_seq.load(Ordering::SeqCst)
-                    && req > cell.bucket_through.load(Ordering::SeqCst)
-                    && req > cell.synced_seq.load(Ordering::SeqCst)
-            })
+            scan.next_page(&map, needs_capture)
         };
         if scan.pending() {
             dirty_ship.notify_one();
@@ -5831,12 +5879,22 @@ async fn ship_loop(
         if work.is_empty() {
             continue;
         }
-        let round = asyncrt::mono_ms();
+        let latency = &targets.manager.latency;
+        let round_us = asyncrt::mono_us();
         // Capture fans out across cells: each chunk syncs and reads its
         // cells exactly as the serial walk did — per-cell contiguity and
         // the completeness check are per cell, so cross-cell order is
         // free — and the fan-out is what keeps a network disk's per-cell
         // sync latency out of the round's serial cost (#140, stage 2).
+        // Only an already pipelined singleton can grow. Reuse its worker
+        // and byte budget, without adding a timer or an extra ship round.
+        let mut revisit = (work.len() == 1
+            && !inflight.is_empty()
+            && !continuing
+            && !scan.pending()
+            && !queue_pending
+            && targets.manager.exposure.is_none())
+        .then(|| (cells.clone(), work[0].1.clone()));
         let workers = work.len().clamp(1, CAPTURE_WORKERS);
         let mut chunks: Vec<Vec<((String, u64), CellHandle)>> =
             (0..workers).map(|_| Vec::new()).collect();
@@ -5848,6 +5906,7 @@ async fn ship_loop(
         let spawned = asyncrt::mono_us();
         let budget = Arc::new(Mutex::new(CaptureBudget::default()));
         let captures = futures_util::future::join_all(chunks.into_iter().map(|chunk| {
+            let revisit = revisit.take();
             let budget = budget.clone();
             asyncrt::blocking(move || {
                 // The closed-book ledger: pool_wait is the blocking-pool
@@ -5873,13 +5932,28 @@ async fn ship_loop(
                     std::hint::black_box(asyncrt::mono_us());
                 }
                 let probe_us = asyncrt::mono_us().saturating_sub(probe_started);
-                for ((cell, epoch), handle) in chunk {
+                // The iterator runs after the initial cut has released
+                // its replica lock. A busy extra stays dirty for next time.
+                let initial = chunk.len();
+                let extras = revisit.into_iter().flat_map(|(cells, first)| {
+                    late_captures(&cells, &first.identity.0, needs_capture)
+                });
+                for (index, ((cell, epoch), handle)) in chunk.into_iter().chain(extras).enumerate()
+                {
                     // Tickets taken before the capture are covered by it —
                     // the same discipline as sync_cell.
                     let tickets = handle.req_seq.load(Ordering::SeqCst);
-                    note_capture(&handle, tickets);
                     let lock_started = asyncrt::mono_us();
-                    let mut replica = handle.replica.lock().unwrap();
+                    let mut replica = if index < initial {
+                        note_capture(&handle, tickets);
+                        handle.replica.lock().unwrap()
+                    } else {
+                        let Ok(replica) = handle.replica.try_lock() else {
+                            continue;
+                        };
+                        note_capture(&handle, tickets);
+                        replica
+                    };
                     let sync_started = asyncrt::mono_us();
                     lock_us += sync_started.saturating_sub(lock_started);
                     let Some(db) = managed_db_mut(&mut replica) else {
@@ -6042,6 +6116,10 @@ async fn ship_loop(
             read_bytes_total += chunk_read_bytes;
             probe_us_max = probe_us_max.max(chunk_probe_us);
         }
+        let captured_us = asyncrt::mono_us().saturating_sub(round_us);
+        latency.capture.record(captured_us);
+        latency.capture_queue.record(pool_wait_us_max);
+        latency.read.record(read_us_total);
         if credits.is_empty() {
             continue;
         }
@@ -6050,7 +6128,6 @@ async fn ship_loop(
         }
         ledger.advance(|cells| ship_batch_covered(cells));
         let covered_seq = ledger.covered_seq();
-        let captured_ms = asyncrt::mono_ms().saturating_sub(round);
         capture_us += lap_us(&mut lap);
         let entry_count = entries.len();
         let byte_count = entries.iter().map(|entry| entry.bytes.len()).sum::<usize>();
@@ -6074,17 +6151,14 @@ async fn ship_loop(
             .collect::<Vec<_>>();
         let mut permission = None;
         let mut appended = BTreeSet::new();
-        if let Some(manager) = targets
-            .as_ref()
-            .map(|t| &t.manager)
-            .filter(|m| m.exposure.is_some())
-        {
+        let manager = &targets.manager;
+        if let Some(exposure) = &manager.exposure {
             let by_identity = credits
                 .iter()
                 .map(|(h, _, _)| ((&*h.identity.0, h.identity.1), h))
                 .collect::<BTreeMap<_, _>>();
             let allowed = {
-                let mut ledger = manager.exposure.as_ref().unwrap().lock().unwrap();
+                let mut ledger = exposure.lock().unwrap();
                 let now = asyncrt::mono_ms();
                 let reserved = entries.iter().all(|entry| {
                     let Some(handle) = by_identity.get(&(entry.cell.as_str(), entry.epoch)) else {
@@ -6128,7 +6202,8 @@ async fn ship_loop(
             handle.submitted_txid.fetch_max(*position, Ordering::SeqCst);
             handle.submitted_seq.fetch_max(*tickets, Ordering::SeqCst);
         }
-        let submitted = asyncrt::mono_ms();
+        let latency = latency.clone();
+        let submitted_us = asyncrt::mono_us();
         inflight.push_back(Box::pin(async move {
             ShipRound {
                 permission,
@@ -6139,15 +6214,17 @@ async fn ship_loop(
                     Some(append) => ShipRoundCompletion::Append(append.await),
                     None => ShipRoundCompletion::OrderedEmpty,
                 },
+                completed_us: asyncrt::mono_us(),
+                latency,
                 credits,
                 covered_seq,
                 entries: entry_count,
                 bytes: byte_count,
-                capture_ms: captured_ms,
+                capture_us: captured_us,
                 sync_ms: sync_us_total / 1000,
                 lock_ms: lock_us_total / 1000,
                 gap_ms: since_last,
-                submitted,
+                submitted_us,
                 read_us: read_us_total,
                 pool_wait_us: pool_wait_us_max,
                 sync_timing: timing_total,
@@ -6172,6 +6249,8 @@ enum ShipRoundCompletion {
 
 /// One pipelined round's completion, applied strictly in submission order.
 struct ShipRound {
+    latency: Arc<crate::node_log::latency::Sender>,
+    completed_us: u64,
     appended: BTreeSet<(String, u64, u64)>,
     permission: Option<(Arc<crate::node_log::NodeLogManager>, PeerGrant)>,
     #[cfg(all(test, cellar_internal_tests))]
@@ -6181,14 +6260,14 @@ struct ShipRound {
     covered_seq: u64,
     entries: usize,
     bytes: usize,
-    capture_ms: u64,
+    capture_us: u64,
     /// Worker-summed per-cell db.sync time inside the capture.
     sync_ms: u64,
     /// Worker-summed replica-lock wait inside the capture.
     lock_ms: u64,
     /// Time since the previous round's submission — the cadence.
     gap_ms: u64,
-    submitted: u64,
+    submitted_us: u64,
     /// The closed-book capture interior, worker-summed per round:
     /// frame reads, the worst chunk's blocking-pool queue delay, and the
     /// per-phase split of every db.sync (the log-lazy-local-sync
@@ -6225,6 +6304,11 @@ fn apply_round(
     ledger: &mut cellar_logic::log_tier::ShipLedger<Vec<(CellHandle, u64)>>,
     round: ShipRound,
 ) -> bool {
+    let applying = asyncrt::mono_us();
+    round
+        .latency
+        .ordered_wait
+        .record(applying.saturating_sub(round.completed_us));
     let proof_last_seq = match &round.completion {
         ShipRoundCompletion::Append(completion) => {
             let Some(last_seq) = completion.last_seq() else {
@@ -6257,11 +6341,11 @@ fn apply_round(
         entries = round.entries,
         cells = round.credits.len(),
         bytes = round.bytes,
-        capture_ms = round.capture_ms,
+        capture_ms = round.capture_us / 1000,
         sync_ms = round.sync_ms,
         lock_ms = round.lock_ms,
         gap_ms = round.gap_ms,
-        ship_ms = asyncrt::mono_ms().saturating_sub(round.submitted),
+        ship_ms = applying.saturating_sub(round.submitted_us) / 1000,
         read_us = round.read_us,
         pool_wait_us = round.pool_wait_us,
         prep_us = round.sync_timing.prepare_us,
@@ -6334,6 +6418,17 @@ fn apply_round(
         note_proof(&handle);
         handle.ready.notify_waiters();
     }
+    round
+        .latency
+        .applied(crate::node_log::latency::RoundSample {
+            entries: round.entries,
+            capture_us: round.capture_us,
+            pool_wait_us: round.pool_wait_us,
+            read_us: round.read_us,
+            response_us: round.completed_us.saturating_sub(round.submitted_us),
+            ordered_wait_us: applying.saturating_sub(round.completed_us),
+            apply_us: asyncrt::mono_us().saturating_sub(applying),
+        });
     true
 }
 

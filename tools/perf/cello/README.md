@@ -48,7 +48,25 @@ Each cycle rotates the hot owner across all servers. Within a rotation,
 compare baseline, candidate and Cello over HTTP, then compare candidate and
 Cello using their defaults. Starting order rotates and reverses on alternate
 cycles. Use `--cycles 2` to balance both orders. Use `--suite serial` for
-only the three-way HTTP comparison with one outstanding write.
+only the three-way comparison with one outstanding write.
+
+Use `--transport http` or `--transport stream` in separate output directories
+to run just the three-way comparison over HTTP or ordered streams. Both
+options work with either suite. Streams use pipeline depth four with the
+explicit window disabled. The runner checks Cellar's startup transport and
+sets Cello's environment. These checks cannot detect runtime fallback.
+
+- For an HTTP depth sweep, repeat with `--candidate-pipeline 2`, `4` and `8` in
+  separate directories. Only the candidate receives the override. The runner
+  checks each startup report. The default depth is four.
+- Raw node samples include `durability.replication_latency` when available.
+  Counts include seed and warm-up. Histograms use disjoint microsecond bins
+  with inclusive bounds in `upper_us` and a final null for overflow. HTTP
+  queue samples count batches per peer. Ticket selections precede actor
+  validation. Use durability decisions for final gate outcomes.
+- `round_samples` retains up to 16 applied rounds, sampling one in 64.
+  Response time ends when the sender observes completion. A concurrent
+  scrape can skip a sample. The histogram counts still advance.
 
 Each trial starts fresh processes, a new bucket and empty server directories.
 Seed 97 entities. Measure serial and 16-client writes to one entity, then

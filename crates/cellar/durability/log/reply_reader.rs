@@ -381,7 +381,7 @@ mod tests {
                                     bytes: vec![1; 1024],
                                 }],
                             }),
-                            enqueued: crate::asyncrt::mono_ms(),
+                            enqueued: crate::asyncrt::mono_us(),
                             bytes: 1024,
                             resp,
                         })?;
