@@ -1227,7 +1227,10 @@ async fn verified_linux_distributions() -> Result<()> {
         }
         let image = Image::compile_cached(&kernel, cache.path())?.with_distro(distro, disk)?;
         ensure!(image.cache_hit(), "expected cached kernel for {name}");
-        ensure!(image.rewrite_cache_hit(), "expected cached rewrite for {name}");
+        ensure!(
+            image.rewrite_cache_hit(),
+            "expected cached rewrite for {name}"
+        );
         let config = Config::wasmtime("Counter", Arc::new(image), Ownership::LocalChecksAndExpiry)?;
         exercise(
             &tempfile::tempdir()?,
