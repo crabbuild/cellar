@@ -5,6 +5,8 @@
 mod checkpoint;
 pub(super) use checkpoint::Base;
 mod machine;
+mod retention;
+pub(super) use retention::Retention;
 mod sandbox;
 pub use sandbox::Sandbox;
 mod store;
@@ -100,7 +102,7 @@ impl Unkernel {
         let identity = context.identity().context(Validation)?.clone();
         let db = context.storage()?;
         authority.before_effect(context).await?;
-        let head = Head::claim(&db, name, identity.epoch, claim)?;
+        let head = Head::claim(&db, name, identity.epoch, claim, self.host.config.retention)?;
         // Cancel already admitted local workers without retaining their event.
         // The durable claim still fences publication from a concurrent worker.
         let previous = self.retire_workspace(&identity, name);
@@ -220,7 +222,12 @@ impl Workspace {
         };
         let (output, commit) = commit;
         authority.check(context)?;
-        self.head.publish(&db, &commit)?;
+        if let Err(error) = self.head.publish(&db, &commit) {
+            if let Err(cleanup) = Self::stop(&guest).await {
+                return Err(error.context(format!("workspace cleanup also failed: {cleanup}")));
+            }
+            return Err(error);
+        }
         db.sync().await?;
         authority.check(context)?;
         self.head.artifact = commit.artifact;

@@ -35,6 +35,9 @@ impl Workspace {
                 "INSERT INTO unkernel_workspace_templates VALUES(?,?)",
                 &[name.into(), self.head.artifact.as_str().into()],
             )?;
+            if let Some(limit) = self.head.retention {
+                limit.check_names(tx.storage())?;
+            }
             Ok(())
         })?;
         db.sync().await?;

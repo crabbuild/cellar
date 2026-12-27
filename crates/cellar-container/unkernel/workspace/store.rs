@@ -2,7 +2,7 @@
 
 //! The cell's SQLite head is authoritative. A fork references the same sealed
 //! artifact until either head changes. No VM or async work inside transactions.
-use super::{checkpoint::Commit, Claim, WorkspaceFenced};
+use super::{checkpoint::Commit, Claim, Retention, WorkspaceFenced};
 use anyhow::{ensure, Context as _, Result};
 use cellar::{
     asyncrt,
@@ -25,10 +25,17 @@ pub(super) struct Head {
     pub artifact: String,
     epoch: String,
     lease: String,
+    pub(super) retention: Option<Retention>,
 }
 
 impl Head {
-    pub fn claim(db: &Storage, name: &str, epoch: u64, claim: Claim<'_>) -> Result<Self> {
+    pub fn claim(
+        db: &Storage,
+        name: &str,
+        epoch: u64,
+        claim: Claim<'_>,
+        retention: Option<Retention>,
+    ) -> Result<Self> {
         let lease = id()?;
         // Fixed-width text preserves ordering over the entire unsigned range.
         let epoch = format!("{epoch:016x}");
@@ -58,6 +65,11 @@ impl Head {
             db.sql(
                 "CREATE INDEX IF NOT EXISTS unkernel_workspace_base ON unkernel_workspace_deltas(base)", &[],
             )?;
+            let adding_name=match claim {
+                Claim::Recover=>false,
+                Claim::Open if retention.is_some()=>db.sql("SELECT 1 FROM unkernel_workspaces WHERE name=?", &[name.into()])?.1.is_empty(),
+                _=>true,
+            };
             let mut args = vec![name.into(), epoch.clone().into(), lease.clone().into()];
             let sql = match claim {
                 Claim::Create => {
@@ -94,7 +106,11 @@ impl Head {
                         && artifact.bytes().all(|b| b.is_ascii_hexdigit())),
                 "invalid workspace head"
             );
+            if let Some(limit)=retention.filter(|_|adding_name) {
+                limit.check_names(db)?;
+            }
             Ok(Self {
+                retention,
                 name: name.into(),
                 epoch,
                 lease,
@@ -186,6 +202,7 @@ impl Head {
         let mut heads = Vec::with_capacity(names.len());
         for &name in names {
             heads.push(Self {
+                retention: self.retention,
                 name: name.into(),
                 generation: 1,
                 epoch: self.epoch.clone(),
@@ -201,6 +218,9 @@ impl Head {
                     "INSERT INTO unkernel_workspaces VALUES(?,?,?,?,?)",
                     &head.expected(),
                 )?;
+            }
+            if let Some(limit) = self.retention {
+                limit.check_names(db)?;
             }
             Ok(heads)
         })
@@ -251,7 +271,11 @@ impl Head {
                     );
                 }
             }
-            Self::collect(db, &self.artifact)
+            Self::collect(db, &self.artifact)?;
+            if let Some(limit) = self.retention {
+                limit.check_bytes(db)?;
+            }
+            Ok(())
         })
     }
 

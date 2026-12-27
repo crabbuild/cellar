@@ -114,6 +114,8 @@ pub struct Config {
     governor: Option<Arc<governor::Governor>>,
     #[cfg(feature = "unkernel-wasmtime")]
     volume_mib: usize,
+    #[cfg(feature = "unkernel-wasmtime")]
+    retention: Option<workspace::Retention>,
     memory_mib: u32,
     max_guests: usize,
     lifetime: Duration,
@@ -180,6 +182,8 @@ impl Config {
             governor: None,
             #[cfg(feature = "unkernel-wasmtime")]
             volume_mib: 8,
+            #[cfg(feature = "unkernel-wasmtime")]
+            retention: None,
             memory_mib: 96,
             max_guests: 4,
             lifetime: Duration::from_secs(600),
