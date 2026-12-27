@@ -43,6 +43,7 @@ pub(super) struct Boot {
 
 pub(super) struct Checkpoint {
     pub(super) memory: Memory,
+    pub(super) template_charge: Option<super::template_memory::Charge>,
     pub(super) monotonic: u64,
     pub(super) cid: u32,
     pub(super) max: usize,

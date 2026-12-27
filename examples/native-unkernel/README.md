@@ -50,6 +50,9 @@ process verifies that the project and template still contain the draft,
 while the fork contains the revision. Both launches require the same
 CPU count, guest image and private 32-byte key.
 
+The example limits loaded templates to 64 MiB per cell and 128 MiB overall.
+Each request checks that dropping its handle releases all retained template RAM.
+
 ```sh
 demo=$(mktemp -d)
 openssl rand -out "$demo/key" 32
@@ -352,6 +355,7 @@ inside the verified root. It does not invoke the image entrypoint.
 | `prepared.startup_us` | Provider start through restore, root validation and fresh guest identity, before staging inputs |
 | `prepared.disposable.request_us` | Dispatch, restore, initialize identity, run `uname -s` and retire the guest |
 | `prepared.retained_bytes` | Saved guest memory per cell, excluding metadata |
+| `prepared.provider_bytes` | Total retained template RAM after setup and after invalidation |
 | `prepared.rss_bytes` | Process RSS before preparation, with templates, after runs and after invalidation |
 | `batch_us` | Time for all cells in one batch to respond |
 | `rss_bytes` | Whole-process resident memory around each round, including shared runtime overhead |

@@ -65,6 +65,10 @@ impl Cell for Project {
                 _ => anyhow::bail!("unknown workspace operation"),
             };
             ensure!(compute.active_guests() == 0, "workspace did not hibernate");
+            ensure!(
+                compute.retained_template_bytes() == 0,
+                "template still held"
+            );
             Ok(Output::Http(
                 Response::from_json(&report)?.into_http(&context)?,
             ))
@@ -107,6 +111,7 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
     });
     let config = Config::wasmtime(CLASS, image, Ownership::LocalChecksAndExpiry)?
         .checkpoint_key(key)
+        .template_memory_limits(128 << 20, 64 << 20)?
         .workspace_idle_timeout(Duration::ZERO)?;
     let compute = Unkernel::new(config);
     let runtime = tokio::runtime::Builder::new_multi_thread()

@@ -29,6 +29,10 @@ mod template;
 #[cfg(feature = "unkernel-wasmtime")]
 pub use template::Template;
 #[cfg(feature = "unkernel-wasmtime")]
+mod template_memory;
+#[cfg(feature = "unkernel-wasmtime")]
+pub use template_memory::TemplateMemoryLimit;
+#[cfg(feature = "unkernel-wasmtime")]
 mod volume;
 #[cfg(feature = "unkernel-wasmtime")]
 mod wasm;
@@ -96,6 +100,8 @@ pub struct Config {
     checkpoint_key: Option<[u8; 32]>,
     #[cfg(feature = "unkernel-wasmtime")]
     workspace_idle: Duration,
+    #[cfg(feature = "unkernel-wasmtime")]
+    template_memory: Arc<template_memory::Budget>,
     memory_mib: u32,
     max_guests: usize,
     lifetime: Duration,
@@ -156,6 +162,8 @@ impl Config {
             checkpoint_key: None,
             #[cfg(feature = "unkernel-wasmtime")]
             workspace_idle: Duration::from_secs(30),
+            #[cfg(feature = "unkernel-wasmtime")]
+            template_memory: Arc::new(template_memory::Budget::new(usize::MAX, usize::MAX)),
             memory_mib: 96,
             max_guests: 4,
             lifetime: Duration::from_secs(600),

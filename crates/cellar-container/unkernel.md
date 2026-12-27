@@ -47,7 +47,8 @@ use std::sync::Arc;
 fn provider() -> anyhow::Result<Unkernel> {
     let bytes = std::fs::read("unkernel.wasm")?;
     let image = Arc::new(Image::compile(&bytes)?);
-    let config = Config::wasmtime("JobLog", image, Ownership::LocalChecksAndExpiry)?;
+    let config = Config::wasmtime("JobLog", image, Ownership::LocalChecksAndExpiry)?
+        .template_memory_limits(256 << 20, 64 << 20)?;
     Ok(Unkernel::new(config))
 }
 
@@ -170,16 +171,28 @@ async fn run_batch(compute: &Unkernel, context: &Context) -> anyhow::Result<()> 
 }
 ```
 
-Use `run_prepared_timed` for the same result plus the duration of guest
-startup. Timing stops after identity initialization, before input files or
-the application command. The call still waits for teardown.
+`run_prepared_timed` also measures startup through identity initialization,
+excluding file staging, command execution and teardown.
 
-Keep templates within one provider, execution domain, cell and ownership epoch.
-Setup must exit zero. Each job takes a guest slot until teardown. Saved RAM
-is separate from that limit. Budget it with `Template::retained_bytes`.
-Invalidating any handle prevents new runs. Existing runs can finish.
+Templates bind to one provider, execution domain, cell and ownership epoch.
+Setup must exit zero. Guest slots stay occupied through teardown.
 
-Each clone gets a new hostname and fresh host input to the Linux random pool.
+`Config::template_memory_limits(total, per_cell)` caps saved RAM in bytes.
+The example allows 256 MiB across the provider and 64 MiB per cell scope
+across epochs. Both limits default to unlimited.
+
+| Operation | Effect on retained RAM |
+| --- | --- |
+| `prepare` or `load_template` | Checks actual saved pages after capture or decode. Each load counts separately. |
+| Clone a handle | Shares the charge reported by `Template::retained_bytes`. |
+| Invalidate | Blocks new runs. `Unkernel::retained_template_bytes()` counts pages until the last reference releases them. |
+
+A refusal returns `TemplateMemoryLimit::Cell` or `TemplateMemoryLimit::Provider`.
+Setup may have had external effects. Existing templates remain usable.
+The limits exclude temporary buffers, active guest RAM, metadata, one-use
+snapshots and SQLite storage.
+
+Clones get fresh hostnames and Linux entropy.
 Processes, files and application RNG state can be duplicated. Keep secrets,
 sessions and stateful services out of setup. Request `Job::gateway()` separately
 for setup and each restored job. Shared Ethernet, helper grants and volumes
