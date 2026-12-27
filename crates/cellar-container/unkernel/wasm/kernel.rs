@@ -109,10 +109,12 @@ impl Image {
                 "expected absolute Wasmtime cache directory"
             );
             let mut settings = wasmtime::CacheConfig::new();
+            // Wasmtime reclaims unrecognized files during cache maintenance.
+            // Give it a subtree so it never collects Cellar's rewrite files.
             // The first compression runs on the launch path. Leave heavier
             // recompression to Wasmtime's background cache worker.
             settings
-                .with_directory(path)
+                .with_directory(path.join("wasmtime"))
                 .with_baseline_compression_level(1);
             Some(wasmtime::Cache::new(settings)?)
         } else {
