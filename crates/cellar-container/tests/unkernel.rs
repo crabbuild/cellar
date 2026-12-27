@@ -346,6 +346,10 @@ impl Cell for Root {
                     );
                 }
                 #[cfg(feature = "unkernel-wasmtime")]
+                phase @ ("large-seed" | "large-rollback" | "large-reopen" | "large-restore") => {
+                    large_volume(&self.0, &context, phase).await?;
+                }
+                #[cfg(feature = "unkernel-wasmtime")]
                 "mount-input" => {
                     use sha2::{Digest, Sha256};
                     let data = vec![7u8; (2 << 20) + 1];
@@ -375,10 +379,6 @@ impl Cell for Root {
                         .run(&context, Job::new(["test", "!", "-e", "/mnt/input/binary"]))
                         .await?;
                     ensure!(clean.exit_code == 0);
-                }
-                #[cfg(feature = "unkernel-wasmtime")]
-                phase @ ("large-seed" | "large-rollback" | "large-reopen" | "large-restore") => {
-                    large_volume(&self.0, &context, phase).await?;
                 }
                 #[cfg(feature = "unkernel-wasmtime")]
                 phase @ ("volume-seed" | "volume-reopen") => {
