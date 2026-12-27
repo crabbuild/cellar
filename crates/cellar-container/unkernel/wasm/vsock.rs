@@ -38,6 +38,7 @@ enum Request {
     Open(channel::UnboundedSender<Bytes>, Ack),
     Send(Bytes, Ack),
     Consumed(u32),
+    EndWrite(Ack),
     Close,
 }
 
@@ -47,7 +48,7 @@ pub(super) struct Client {
     next: Arc<AtomicU32>,
 }
 
-pub(super) struct Stream {
+pub(in crate::unkernel) struct Stream {
     tx: mpsc::Sender<(u32, Request)>,
     port: u32,
     rx: channel::UnboundedReceiver<Bytes>,
@@ -103,6 +104,18 @@ impl Client {
     }
 }
 
+impl Stream {
+    // Raw CONNECT carries TCP payload. The kwtty stdin EOF frame would
+    // corrupt that payload. Half-close the vsock send direction instead.
+    pub(in crate::unkernel) async fn end_write(&mut self) -> Result<()> {
+        let (done, ack) = oneshot::channel();
+        self.tx
+            .send((self.port, Request::EndWrite(done)))
+            .map_err(|_| anyhow::anyhow!("kernel stopped"))?;
+        ack.await.context("guest port closed")
+    }
+}
+
 impl Drop for Stream {
     fn drop(&mut self) {
         let _ = self.tx.send((self.port, Request::Close));
@@ -136,7 +149,7 @@ impl Writer {
 }
 
 impl Stream {
-    pub fn writer(&self) -> Writer {
+    pub(super) fn writer(&self) -> Writer {
         Writer {
             tx: self.tx.clone(),
             port: self.port,
@@ -271,7 +284,7 @@ impl Bus {
             to,
             data.len() as u32,
             1 | (u32::from(op) << 16),
-            0,
+            if op == SHUTDOWN { 2 } else { 0 },
             WINDOW,
             forwarded,
         ] {
@@ -454,6 +467,12 @@ impl Bus {
                     if let Some(socket) = self.sockets.get_mut(&port) {
                         socket.consumed = socket.consumed.wrapping_add(n);
                         self.packet(port, CREDIT_UPDATE, &[])?;
+                    }
+                }
+                Request::EndWrite(ack) => {
+                    if self.sockets.contains_key(&port) {
+                        self.packet(port, SHUTDOWN, &[])?;
+                        let _ = ack.send(());
                     }
                 }
                 Request::Close => {

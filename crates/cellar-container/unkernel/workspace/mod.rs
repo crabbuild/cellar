@@ -16,6 +16,8 @@ mod retention;
 pub(super) use retention::Retention;
 mod sandbox;
 pub use sandbox::Sandbox;
+mod session;
+pub use session::{GuestProcess, GuestTcp, ManagedSession};
 mod store;
 mod templates;
 

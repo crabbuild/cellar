@@ -40,6 +40,10 @@ async fn connect(client: &Client, port: u16, ms: u64) -> Result<super::vsock::St
 }
 
 impl super::Guest {
+    pub(in crate::unkernel) async fn open_tcp(&self, port: u16) -> Result<super::TcpStream> {
+        connect(&self.client, port, 5000).await
+    }
+
     /// The readiness handshake is the data socket. Probing separately
     /// would consume the sole accept of a one-shot server.
     pub(in crate::unkernel) async fn exchange(
