@@ -310,6 +310,7 @@ fn main() -> Result<()> {
         None => Image::compile(&bytes)?,
     };
     let cache_hit = image.cache_hit();
+    let rewrite_hit = image.rewrite_cache_hit();
     let compile_us = micros(start.elapsed());
     drop(bytes);
     let compiled = rss()?;
@@ -356,7 +357,7 @@ fn main() -> Result<()> {
     let report = json!({
         "cells":cells, "rounds":rounds, "warm_per_round":repeats,
         "host_start_us":host_us, "root":root,
-        "cache_hit":cache_hit, "guest_mib":MEMORY_MIB, "load_us":load_us, "compile_us": compile_us,
+        "rewrite_hit":rewrite_hit, "cache_hit":cache_hit, "guest_mib":MEMORY_MIB, "load_us":load_us, "compile_us": compile_us,
         "baseline_rss_bytes":baseline, "compiled_rss_bytes":compiled, "results":results,
     });
     cellar::cli_output::Output::new(cellar::cli_output::Format::Text)

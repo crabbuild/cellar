@@ -15,9 +15,10 @@ path = "lib.rs"
 
 [features]
 unkernel = ["tokio/process"]
-unkernel-wasmtime = ["dep:smoltcp", "dep:hickory-proto", "dep:ring", "dep:flate2", "dep:wasmtime", "wasmtime/cache", "dep:wasmparser", "dep:wasm-encoder"]
+unkernel-wasmtime = ["dep:tempfile", "dep:smoltcp", "dep:hickory-proto", "dep:ring", "dep:flate2", "dep:wasmtime", "wasmtime/cache", "dep:wasmparser", "dep:wasm-encoder"]
 
 [dependencies]
+tempfile = { workspace = true, optional = true }
 smoltcp = { workspace = true, optional = true }
 hickory-proto = { workspace = true, optional = true }
 ring = { workspace = true, optional = true }

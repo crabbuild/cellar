@@ -2,6 +2,7 @@
 
 mod block;
 mod bundle;
+mod cache;
 mod cow;
 mod cpu;
 mod dirty;

@@ -1200,6 +1200,7 @@ async fn verified_linux_distributions() -> Result<()> {
         if name == "alpine" {
             let cold = Image::compile_cached(&kernel, cache.path())?;
             ensure!(!cold.cache_hit());
+            ensure!(!cold.rewrite_cache_hit());
             ensure!(Image::compile_cached(b"invalid kernel", cache.path()).is_err());
             let custom = cold.with_rootfs(
                 disk.clone(),
@@ -1218,6 +1219,7 @@ async fn verified_linux_distributions() -> Result<()> {
         }
         let image = Image::compile_cached(&kernel, cache.path())?.with_distro(distro, disk)?;
         ensure!(image.cache_hit(), "expected cached kernel for {name}");
+        ensure!(image.rewrite_cache_hit(), "expected cached rewrite for {name}");
         let config = Config::wasmtime("Counter", Arc::new(image), Ownership::LocalChecksAndExpiry)?;
         exercise(
             &tempfile::tempdir()?,
