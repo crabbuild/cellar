@@ -82,6 +82,14 @@ Stdin and input files share 1 MiB. Streamed frames keep the combined output
 budget and replace buffered output. Drain concurrently. Each pipe keeps its
 own ordering.
 
+For larger files, use `write_file_stream(path, length, receiver)` and
+`read_file_stream(path, maximum, sender)` with bounded Tokio channels of
+`Vec<u8>`. Pump the other end concurrently. Upload nonempty chunks up to
+1 MiB and drop all senders at EOF. Only the exact declared size commits.
+
+Downloads leave the generation unchanged. Discard partial results on error.
+The transfer cap is 256 MiB and guest filesystem capacity still applies.
+
 Already delivered bytes can outlive a failed command. Wait for
 the final result before assuming a commit. Use buffered output with `run_once`.
 Command deadlines include pipe backpressure and exclude setup and persistence.
@@ -157,11 +165,14 @@ the committed checkpoint until they diverge. Each guest gets private RAM.
 | Small write | One authenticated delta records changed and cleared 4 KiB pages against the immutable base. |
 | Large write | High churn, a delta over 1 MiB or no usable base triggers a new full checkpoint. Budget for full copies in SQLite and replicas. |
 | Recovery | Read one base and at most one delta. A resident VM can retain up to 64 MiB of sparse base pages for reuse across forks. |
+| Retention | `Config::workspace_retention(names, bytes)` caps workspace and template names together and sealed bytes per cell. Shared bases count once. Exceeding either limit rolls back publication. Remote effects may survive. Recovery and deletion remain available. |
 | Deletion | The last reference releases the stored data. Loaded templates remain valid until invalidated or dropped. |
 
-On Linux and macOS the single-CPU kernel tracks guest and device writes in
-4 KiB pages. Forks restore a private copy-on-write mapping and replay any
-delta. With a resident base, capture reuses clean pages. SMP, unavailable
+On Linux and macOS all CPUs and devices mark writes to 4 KiB pages.
+The boot CPU reads the shared map after the kernel parks its peers.
+
+Forks restore a private copy-on-write mapping and replay any
+delta. With a resident base, capture reuses clean pages. Unavailable
 backing storage and expired bases can require a full scan. The serialized
 format stays independent of host memory mappings.
 

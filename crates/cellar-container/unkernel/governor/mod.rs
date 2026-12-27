@@ -95,6 +95,7 @@ pub enum ResourceLimit {
     Memory,
     CellMemory,
     CheckpointMemory,
+    WorkspaceRetention,
     CpuTime,
 }
 

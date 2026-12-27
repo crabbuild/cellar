@@ -5,10 +5,11 @@ use crate::{unkernel::job::LIMITS, Operation};
 use anyhow::{ensure, Context as _, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use cellar::sdk::{
-    containers::{ExecOutput, FileMetadata},
+    containers::{ExecOutput, FileMetadata, FilePath},
     Context,
 };
 use serde_json::{json, Value};
+use tokio::sync::mpsc;
 
 /// A named durable Linux sandbox bound to one cell event. Drop to release
 /// the guest, or retain the underlying workspace on the cell for warm reuse.
@@ -72,6 +73,45 @@ impl<'a> Sandbox<'a> {
         Ok(())
     }
 
+    /// Commit exactly `length` bytes once the sender closes. Send nonempty
+    /// chunks of up to 1 MiB concurrently. A short or long stream fails
+    /// before publication. Maximum 256 MiB, subject to guest filesystem space.
+    pub async fn write_file_stream(
+        &mut self,
+        path: &str,
+        length: usize,
+        source: mpsc::Receiver<Vec<u8>>,
+    ) -> Result<()> {
+        FilePath::new(path)?;
+        ensure!(path != "/", "invalid destination");
+        let script = r#"test ! -L "$1"; if test -e "$1"; then test -f "$1"; fi; umask 077; cat > "$1"; chmod 600 "$1""#;
+        let mut job = Job::new(["/bin/sh", "-ec", script, "file", path]);
+        job.io.upload(length, source)?;
+        let result = self.run(job).await?;
+        ensure!(result.exit_code == 0, "sandbox upload failed");
+        Ok(())
+    }
+
+    /// Stream a regular file without committing a generation. Drain concurrently
+    /// and discard any partial data on failure. Maximum 256 MiB.
+    pub async fn read_file_stream(
+        &mut self,
+        path: &str,
+        max_bytes: usize,
+        sink: mpsc::Sender<Vec<u8>>,
+    ) -> Result<()> {
+        FilePath::new(path)?;
+        let script = r#"test -f "$1"; test ! -L "$1"; cat "$1""#;
+        let mut job = Job::new(["/bin/sh", "-ec", script, "file", path]);
+        job.io.download(max_bytes, sink)?;
+        let input = job.prepare()?;
+        let result = self
+            .inspect_inner(Operation::ExecOutput, input, Some(&job))
+            .await?;
+        ensure!(result["exit_code"] == 0, "sandbox download failed");
+        Ok(())
+    }
+
     /// Read a regular file without publishing a new generation.
     pub async fn read_file(&mut self, path: &str, max_bytes: usize) -> Result<Vec<u8>> {
         let data = self
@@ -109,10 +149,19 @@ impl<'a> Sandbox<'a> {
     }
 
     async fn inspect(&mut self, operation: Operation, input: Value) -> Result<Value> {
+        crate::files::validate(operation, &input, &LIMITS)?;
+        self.inspect_inner(operation, input, None).await
+    }
+
+    async fn inspect_inner(
+        &mut self,
+        operation: Operation,
+        input: Value,
+        download: Option<&Job>,
+    ) -> Result<Value> {
         let context = self.context;
         let workspace = &mut self.workspace;
         let db = workspace.storage(context)?;
-        crate::files::validate(operation, &input, &LIMITS)?;
         context
             .container_provider_authority()?
             .before_effect(context)
@@ -122,7 +171,12 @@ impl<'a> Sandbox<'a> {
         let result = async {
             let session = workspace.session(context, &guest).await?;
             workspace.storage(context)?;
-            let data = session.execute(context, operation, input, &LIMITS).await?;
+            let data = if let Some(job) = download {
+                Box::pin(job.io.execute(&session, context, input)).await?
+            } else {
+                session.execute(context, operation, input, &LIMITS).await?
+            };
+            workspace.head.check(&db)?;
             workspace.storage(context)?;
             Ok::<_, anyhow::Error>(data)
         }

@@ -13,7 +13,7 @@ use std::{
 pub(super) const SIZE: u64 = 1 << 32;
 const PAGE: usize = 4096;
 const MAX_PAGES: usize = 2048;
-const ENTRY: usize = PAGE + 4;
+const REGION: u32 = 256;
 const ZERO: [u8; PAGE] = [0; PAGE];
 
 type Pages = BTreeMap<u32, Box<[u8; PAGE]>>;
@@ -51,45 +51,100 @@ impl Template {
     }
 }
 
-pub(in crate::unkernel) const MAX_IMAGE: usize = 32 + MAX_PAGES * ENTRY;
+pub(in crate::unkernel) const MAX_VOLUME_MIB: usize = 256;
 
-/// Private to one boot. The supervisor joins the only writer before publication.
-#[derive(Clone, Default)]
-pub(in crate::unkernel) struct Disk(Arc<Mutex<Pages>>);
+/// One 1 MiB logical region per chunk. A write in a sparse hole cannot
+/// move pages in later regions. Only materialized pages consume storage.
+#[derive(Clone)]
+pub(in crate::unkernel) struct Disk {
+    pages: Arc<Mutex<Pages>>,
+    limit: usize,
+}
 
 impl Disk {
-    pub(in crate::unkernel) fn restore(bytes: &[u8]) -> Result<Self> {
-        ensure!(
-            (32..=MAX_IMAGE).contains(&bytes.len()) && (bytes.len() - 32).is_multiple_of(ENTRY),
-            "invalid volume length"
-        );
-        let (hash, payload) = bytes.split_at(32);
-        ensure!(
-            Sha256::digest(payload).as_slice() == hash,
-            "invalid volume checksum"
-        );
-        let mut pages = Pages::new();
-        for entry in payload.as_chunks::<ENTRY>().0 {
-            let n = u32::from_le_bytes(entry[..4].try_into()?);
-            ensure!(
-                u64::from(n) < SIZE / PAGE as u64
-                    && pages.insert(n, Box::new(entry[4..].try_into()?)).is_none(),
-                "invalid volume block"
-            );
+    pub(in crate::unkernel) fn new(mib: usize) -> Self {
+        Self {
+            pages: Default::default(),
+            limit: mib * REGION as usize,
         }
-        Ok(Self(Arc::new(Mutex::new(pages))))
     }
 
-    pub(in crate::unkernel) fn finish(&self) -> Vec<u8> {
-        let pages = std::mem::take(&mut *self.0.lock().unwrap());
-        let mut data = vec![0; 32];
-        for (n, bytes) in pages {
-            data.extend_from_slice(&n.to_le_bytes());
-            data.extend_from_slice(bytes.as_slice());
+    pub(in crate::unkernel) fn load_region(
+        &self,
+        header: &[u8],
+        bytes: &[u8],
+        digest: &[u8],
+    ) -> Result<()> {
+        ensure!(
+            header.len() == 36
+                && !bytes.is_empty()
+                && bytes.len() <= PAGE * REGION as usize
+                && bytes.len().is_multiple_of(PAGE),
+            "invalid volume region"
+        );
+        ensure!(
+            Sha256::new()
+                .chain_update(header)
+                .chain_update(bytes)
+                .finalize()
+                .as_slice()
+                == digest,
+            "invalid volume checksum"
+        );
+        let first = u32::from_le_bytes(header[..4].try_into()?);
+        ensure!(
+            first.is_multiple_of(REGION) && u64::from(first) < SIZE / PAGE as u64,
+            "invalid disk offset"
+        );
+        let mut pages = self.pages.lock().unwrap();
+        ensure!(
+            pages.len() + bytes.len() / PAGE <= self.limit,
+            "volume exceeds changed block limit"
+        );
+        ensure!(
+            pages.last_key_value().is_none_or(|(n, _)| *n < first),
+            "unordered volume regions"
+        );
+        let mut blocks = bytes.as_chunks::<PAGE>().0.iter();
+        for i in 0..REGION {
+            if header[4 + i as usize / 8] & (1 << (i % 8)) != 0 {
+                pages.insert(
+                    first + i,
+                    Box::new(*blocks.next().context("missing volume block")?),
+                );
+            }
         }
-        let hash = Sha256::digest(&data[32..]);
-        data[..32].copy_from_slice(&hash);
-        data
+        ensure!(blocks.next().is_none(), "unexpected volume block");
+        Ok(())
+    }
+
+    // The supervisor joins the only writer before publication. Drain one
+    // region at a time without holding the disk mutex during SQLite I/O.
+    pub(in crate::unkernel) fn finish(
+        self,
+        mut emit: impl FnMut(Vec<u8>, Vec<u8>, Vec<u8>) -> Result<()>,
+    ) -> Result<()> {
+        let mut pages = std::mem::take(&mut *self.pages.lock().unwrap())
+            .into_iter()
+            .peekable();
+        while let Some(&(n, _)) = pages.peek() {
+            let first = n / REGION * REGION;
+            let mut header = vec![0; 36];
+            header[..4].copy_from_slice(&first.to_le_bytes());
+            let mut data = Vec::new();
+            while let Some((index, page)) = pages.next_if(|(index, _)| *index < first + REGION) {
+                let at = (index - first) as usize;
+                header[4 + at / 8] |= 1 << (at % 8);
+                data.extend_from_slice(page.as_slice());
+            }
+            let key = Sha256::new()
+                .chain_update(&header)
+                .chain_update(&data)
+                .finalize()
+                .to_vec();
+            emit(key, header, data)?;
+        }
+        Ok(())
     }
 }
 
@@ -109,7 +164,7 @@ impl Data {
             offset as u64 <= SIZE && bytes.len() as u64 <= SIZE - offset as u64,
             "invalid data disk range"
         );
-        let mut pages = self.disk.0.lock().unwrap();
+        let mut pages = self.disk.pages.lock().unwrap();
         while !bytes.is_empty() {
             let n = (offset / PAGE) as u32;
             let start = offset % PAGE;
@@ -120,8 +175,8 @@ impl Data {
                 // Skip writes of unchanged blocks, including sparse zeroes.
                 if pages.contains_key(&n) || bytes[..len] != base[range.clone()] {
                     ensure!(
-                        pages.len() < MAX_PAGES || pages.contains_key(&n),
-                        "volume exceeds 8 MiB of changed blocks"
+                        pages.len() < self.disk.limit || pages.contains_key(&n),
+                        "volume exceeds changed block limit"
                     );
                     let page = pages.entry(n).or_insert_with(|| Box::new(*base));
                     page[range].copy_from_slice(&bytes[..len]);
@@ -151,22 +206,55 @@ mod tests {
         let template = Arc::new(Template(BTreeMap::from([(1, Box::new([7; PAGE]))])));
         let mut data = Data {
             template,
-            disk: Disk::default(),
+            disk: Disk::new(8),
         };
         let mut buf = [0; 4];
         data.transfer(PAGE - 2, &mut buf, false)?;
         assert_eq!(buf, [0, 0, 7, 7]);
         data.transfer(PAGE - 2, &mut [1, 2, 3, 4], true)?;
-        let mut image = data.disk.finish();
-        assert_eq!(image.len(), 32 + 2 * ENTRY);
-        data.disk = Disk::restore(&image)?;
-        image[32] ^= 1;
-        assert!(Disk::restore(&image).is_err());
+        let restored = Disk::new(8);
+        data.disk.finish(|digest, header, mut bytes| {
+            assert_eq!(bytes.len(), 2 * PAGE);
+            restored.load_region(&header, &bytes, &digest)?;
+            bytes[0] ^= 1;
+            assert!(Disk::new(8).load_region(&header, &bytes, &digest).is_err());
+            Ok(())
+        })?;
+        data.disk = restored;
         data.transfer(PAGE - 2, &mut buf, false)?;
         assert_eq!(buf, [1, 2, 3, 4]);
         data.transfer(PAGE - 2, &mut [0, 0, 7, 7], true)?;
-        assert_eq!(data.disk.finish().len(), 32);
+        assert!(data.disk.pages.lock().unwrap().is_empty());
         assert!(data.transfer(usize::MAX, &mut buf, false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn filling_a_hole_preserves_later_region_digests() -> Result<()> {
+        let regions = |fill| -> Result<Vec<Vec<u8>>> {
+            let data = Data {
+                template: Arc::new(Template(Pages::new())),
+                disk: Disk::new(16),
+            };
+            for n in 0..=MAX_PAGES {
+                data.transfer(n * PAGE, &mut [1], true)?;
+            }
+            if fill {
+                data.transfer(12 << 20, &mut [5], true)?;
+            }
+            data.transfer((SIZE - 1) as usize, &mut [3], true)?;
+            let mut keys = vec![];
+            data.disk.finish(|key, _, _| {
+                keys.push(key);
+                Ok(())
+            })?;
+            Ok(keys)
+        };
+        let a = regions(false)?;
+        let b = regions(true)?;
+        assert_eq!(a.len() + 1, b.len());
+        assert_eq!(a.last(), b.last());
+        assert_eq!(a[..a.len() - 1], b[..a.len() - 1]);
         Ok(())
     }
 
@@ -174,7 +262,7 @@ mod tests {
     fn quota_counts_distinct_changes() -> Result<()> {
         let data = Data {
             template: Arc::new(Template(Pages::new())),
-            disk: Disk::default(),
+            disk: Disk::new(8),
         };
         for n in 0..MAX_PAGES {
             data.transfer(n * PAGE, &mut [1], true)?;

@@ -45,6 +45,42 @@ pub(super) async fn invoke(provider: &Unkernel, ctx: &Context, phase: &str) -> R
             ensure!(sb.generation() == 2);
             sb.hibernate().await?;
         }
+        "sdk-file" => {
+            let mut file = provider.sandbox(ctx, "transfer").await?;
+            let path = "/tmp/binary file";
+            let length = 2 * 1024 * 1024;
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            let send = async move {
+                for n in 0..32u8 {
+                    tx.send(vec![n; 65536]).await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            futures_util::future::try_join(file.write_file_stream(path, length, rx), send).await?;
+            ensure!(file.generation() == 1);
+            file.hibernate().await?;
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            tx.send(vec![1]).await?;
+            drop(tx);
+            ensure!(file.write_file_stream(path, 2, rx).await.is_err());
+            ensure!(file.generation() == 1);
+            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            let collect = async move {
+                let mut at = 0usize;
+                while let Some(chunk) = rx.recv().await {
+                    for byte in chunk {
+                        ensure!(usize::from(byte) == at / 65536);
+                        at += 1;
+                    }
+                }
+                ensure!(at == length);
+                Ok::<_, anyhow::Error>(())
+            };
+            futures_util::future::try_join(file.read_file_stream(path, length, tx), collect)
+                .await?;
+            ensure!(file.generation() == 1);
+            file.delete().await?;
+        }
         "sdk-errors" => {
             ensure!(sb.read_file("/tmp/a ' b", 3).await.is_err());
             ensure!(sb.write_file("/tmp/../oops", bytes).await.is_err());
@@ -126,7 +162,7 @@ async fn sandbox_sdk_end_to_end() -> Result<()> {
     let image = image()?;
     let directory = tempfile::tempdir()?;
     for phases in [
-        &["sdk-stream", "sdk-errors"][..],
+        &["sdk-stream", "sdk-errors", "sdk-file"][..],
         &["sdk-restart", "sdk-disposable"],
     ] {
         let provider = provider(image.clone(), Duration::from_secs(15))?;

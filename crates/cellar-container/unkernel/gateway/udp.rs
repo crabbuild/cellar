@@ -10,7 +10,7 @@ use anyhow::Result;
 use cellar::{asyncrt, sdk::Context};
 use std::{
     io,
-    net::Ipv4Addr,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     time::{Duration, Instant},
 };
 use tokio::net::UdpSocket;
@@ -50,7 +50,12 @@ impl<'a> Udp<'a> {
             let Some(slot) = grant.slot() else {
                 return Ok(());
             };
-            let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
+            let bind = if target.is_ipv4() {
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+            } else {
+                IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+            };
+            let socket = UdpSocket::bind((bind, 0)).await?;
             socket.connect(target).await?;
             self.0.push(Flow {
                 _slot: slot,

@@ -1,6 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 use super::*;
+use anyhow::Context as _;
 use cellar_container::unkernel::{Gateway, Image, WorkspaceFenced};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -156,6 +157,33 @@ pub(super) async fn invoke(root: &Root, context: &Context, phase: &str) -> Resul
                 b"answer",
             )?;
         }
+        "withdraw" => {
+            let scope = &context.identity().context("missing scope")?.scope;
+            let before = provider.network_stats(context)?;
+            let run = provider.run(context, shell("sleep 30").gateway());
+            let revoke = async {
+                while provider.network_stats(context)?.leases == before.leases {
+                    cellar::asyncrt::sleep(Duration::from_millis(5)).await;
+                }
+                provider.revoke_gateway(scope)
+            };
+            let (result, revoked) = futures_util::future::join(
+                run,
+                cellar::asyncrt::timeout(Duration::from_secs(20), revoke),
+            )
+            .await;
+            revoked??;
+            ensure!(result
+                .unwrap_err()
+                .downcast_ref::<cellar_container::Cancelled>()
+                .is_some_and(|e| !e.before_dispatch()));
+            ensure!(provider
+                .run(context, shell("true").gateway())
+                .await
+                .unwrap_err()
+                .is::<Validation>());
+            ensure!(provider.network_stats(context)?.active_flows == 0);
+        }
         "revoked" => {
             let mut ws = provider.workspace(context, "packages").await?;
             let template = provider.load_template(context, "packages").await?;
@@ -262,7 +290,7 @@ async fn exercise_gateway(image: Arc<Image>) -> Result<()> {
             (
                 Some(policy),
                 &[
-                    "recover", "narrowed", "rollback", "fork", "derived", "saved",
+                    "recover", "narrowed", "rollback", "fork", "derived", "saved", "withdraw",
                 ],
             ),
             (None, &["revoked", "reopen"]),

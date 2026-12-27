@@ -498,7 +498,7 @@ impl Unkernel {
         let volume = job
             .volume
             .as_deref()
-            .map(|name| super::volume::Volume::load(context, name))
+            .map(|name| super::volume::Volume::load(context, name, self.host.config.volume_mib))
             .transpose()?;
         #[cfg(feature = "unkernel-wasmtime")]
         let (gateway_network, gateway) = self.private_link(context, job.gateway, setup)?;

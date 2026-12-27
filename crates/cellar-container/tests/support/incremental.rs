@@ -1,6 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 use super::*;
+use cellar_container::unkernel::ResourceLimit;
 
 fn stored_bytes(db: &Storage) -> Result<u64> {
     let (_, rows, _) = db.sql(
@@ -15,6 +16,21 @@ pub(super) async fn invoke(context: &Context, provider: &Unkernel, stage: &str) 
     let db = context.storage()?;
     let now = cellar::asyncrt::instant;
     match stage {
+        "inc-limit" => {
+            let mut ws = provider.create_workspace(context, "tiny").await?;
+            let refused = ws
+                .run(context, shell("echo data >/tmp/state"))
+                .await
+                .unwrap_err();
+            ensure!(
+                refused.downcast_ref::<ResourceLimit>() == Some(&ResourceLimit::WorkspaceRetention),
+                "{refused:#}"
+            );
+            ensure!(
+                ws.generation() == 0 && stored_bytes(&db)? == 0 && provider.active_guests() == 0
+            );
+            ws.delete(context).await?;
+        }
         "inc-create" => {
             let mut ws = provider.create_workspace(context, "source").await?;
             let hash = command(&mut ws, context, "dd if=/dev/urandom of=/tmp/data bs=65536 count=32 2>/dev/null; sha256sum /tmp/data").await?;
@@ -26,6 +42,16 @@ pub(super) async fn invoke(context: &Context, provider: &Unkernel, stage: &str) 
             ensure!(ws.fork_many(context, &[]).await.is_err());
             ensure!(ws.fork_many(context, &["one", "one"]).await.is_err());
             ensure!(ws.fork_many(context, &["one", "source"]).await.is_err());
+            ws.save_template(context, "pin").await?;
+            let refused = ws
+                .fork_many(context, &["one", "two", "three"])
+                .await
+                .err()
+                .context("retention exceeded")?;
+            ensure!(
+                refused.downcast_ref::<ResourceLimit>() == Some(&ResourceLimit::WorkspaceRetention)
+            );
+            provider.delete_template(context, "pin").await?;
             let t = now();
             let forks = ws.fork_many(context, &["one", "two", "three"]).await?;
             let fork_ms = t.elapsed().as_secs_f64() * 1000.;
@@ -159,7 +185,13 @@ pub(super) async fn invoke(context: &Context, provider: &Unkernel, stage: &str) 
 
 async fn lifecycle(image: Arc<Image>) -> Result<()> {
     let directory = tempfile::tempdir()?;
-    for stage in ["inc-create", "inc-restore", "inc-validate", "inc-resident"] {
+    for stage in [
+        "inc-limit",
+        "inc-create",
+        "inc-restore",
+        "inc-validate",
+        "inc-resident",
+    ] {
         let config = Config::wasmtime("Counter", image.clone(), Ownership::LocalChecksAndExpiry)?
             .checkpoint_key([42; 32])
             .limits(
@@ -167,6 +199,11 @@ async fn lifecycle(image: Arc<Image>) -> Result<()> {
                 96,
                 Duration::from_secs(120),
             )?;
+        let config = match stage {
+            "inc-limit" => config.workspace_retention(1, 1)?,
+            "inc-create" => config.workspace_retention(4, 64 << 20)?,
+            _ => config,
+        };
         let provider = Unkernel::new(config);
         let fixture = Fixture {
             provider: provider.clone(),

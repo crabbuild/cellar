@@ -37,6 +37,14 @@ impl std::fmt::Display for CommandTimeout {
 
 impl std::error::Error for CommandTimeout {}
 
+const MAX_TRANSFER: usize = 256 << 20;
+
+#[derive(Clone)]
+struct Upload {
+    expected: usize,
+    source: std::sync::Arc<std::sync::Mutex<Option<mpsc::Receiver<Vec<u8>>>>>,
+}
+
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct CommandIo {
@@ -45,6 +53,10 @@ pub(super) struct CommandIo {
     user: Option<String>,
     stdin: Vec<u8>,
     timeout: Option<Duration>,
+    #[serde(skip)]
+    upload: Option<Upload>,
+    #[serde(skip)]
+    download: Option<(usize, mpsc::Sender<Vec<u8>>)>,
     #[serde(skip)]
     pub(super) output: Option<mpsc::Sender<OutputChunk>>,
 }
@@ -91,10 +103,36 @@ impl Job {
 }
 
 impl CommandIo {
+    pub(super) fn buffered(&self) -> bool {
+        self.output.is_none() && self.upload.is_none() && self.download.is_none()
+    }
+
+    pub(super) fn upload(
+        &mut self,
+        expected: usize,
+        source: mpsc::Receiver<Vec<u8>>,
+    ) -> Result<()> {
+        ensure!(expected <= MAX_TRANSFER, "file exceeds stream limit");
+        self.upload = Some(Upload {
+            expected,
+            source: std::sync::Arc::new(std::sync::Mutex::new(Some(source))),
+        });
+        Ok(())
+    }
+
+    pub(super) fn download(&mut self, maximum: usize, sink: mpsc::Sender<Vec<u8>>) -> Result<()> {
+        ensure!(
+            (1..=MAX_TRANSFER).contains(&maximum),
+            "invalid file stream limit"
+        );
+        self.download = Some((maximum, sink));
+        Ok(())
+    }
+
     #[cfg(feature = "unkernel")]
     pub(super) fn is_default(&self) -> bool {
         self.stdin.is_empty()
-            && self.output.is_none()
+            && self.buffered()
             && self.timeout.is_none()
             && self.user.is_none()
             && self.cwd.is_none()
@@ -129,7 +167,7 @@ impl CommandIo {
     }
 
     pub(super) fn receipt(&self, hash: &mut Sha256) -> Result<()> {
-        ensure!(self.output.is_none(), "run_once requires buffered output");
+        ensure!(self.buffered(), "run_once requires buffered output");
         if !self.stdin.is_empty() || self.timeout.is_some() {
             hash.update(b"\xffio");
             hash.update(self.timeout.map_or(0, |d| d.as_nanos()).to_le_bytes());
@@ -148,7 +186,7 @@ impl CommandIo {
         // Keep the concurrent pipe futures off the worker stack. Even buffered
         // commands would otherwise reserve space for all four operations.
         let run: futures_util::future::BoxFuture<'_, Result<Value>> =
-            if self.stdin.is_empty() && self.output.is_none() {
+            if self.stdin.is_empty() && self.buffered() {
                 Box::pin(session.execute(context, Operation::ExecOutput, command, &LIMITS))
             } else {
                 Box::pin(self.pipes(session, context, command))
@@ -167,18 +205,43 @@ impl CommandIo {
             .as_u64()
             .context("missing output limit")? as usize;
         ensure!(limit <= MAX_BYTES, "invalid output limit");
-        let remaining = AtomicUsize::new(limit);
+        let remaining = AtomicUsize::new(self.download.as_ref().map_or(limit, |(max, _)| *max));
         let id = call(Operation::Exec, json!({"options":command["options"]})).await?;
         let handle = json!({"id":id});
         // All three pipes must progress together, including while a guest
         // produces output before consuming the rest of its input.
         let send = async {
-            for bytes in self.stdin.chunks(16384) {
-                call(
-                    Operation::WriteStdin,
-                    json!({"id":id,"data":STANDARD.encode(bytes)}),
-                )
-                .await?;
+            let write = async |data: &[u8]| -> Result<()> {
+                for bytes in data.chunks(16384) {
+                    call(
+                        Operation::WriteStdin,
+                        json!({"id":id,"data":STANDARD.encode(bytes)}),
+                    )
+                    .await?;
+                }
+                Ok(())
+            };
+            if let Some(upload) = &self.upload {
+                let mut rx = upload
+                    .source
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .context("file stream already consumed")?;
+                let mut left = upload.expected;
+                while let Some(chunk) = rx.recv().await {
+                    ensure!(
+                        (1..=MAX_BYTES).contains(&chunk.len()),
+                        "invalid upload chunk"
+                    );
+                    left = left
+                        .checked_sub(chunk.len())
+                        .context("file longer than declared")?;
+                    write(&chunk).await?;
+                }
+                ensure!(left == 0, "incomplete file upload");
+            } else {
+                write(&self.stdin).await?;
             }
             call(Operation::CloseStdin, handle.clone()).await
         };
@@ -195,7 +258,12 @@ impl CommandIo {
                         n.checked_sub(bytes.len())
                     })
                     .map_err(|_| anyhow::anyhow!("guest output exceeds limit"))?;
-                if let Some(sender) = &self.output {
+                if let Some((_, sink)) = &self.download {
+                    ensure!(op == Operation::ReadStdout, "guest file read failed");
+                    sink.send(bytes)
+                        .await
+                        .map_err(|_| anyhow::anyhow!("file receiver closed"))?;
+                } else if let Some(sender) = &self.output {
                     let chunk = if op == Operation::ReadStdout {
                         OutputChunk::Stdout(bytes)
                     } else {

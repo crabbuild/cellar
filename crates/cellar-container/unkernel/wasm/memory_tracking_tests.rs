@@ -52,6 +52,25 @@ fn write_guest(engine: &Engine, ram: &SharedMemory, flags: &SharedMemory) -> Res
             src_mem: 0,
             dst_mem: 0,
         },
+        I32Const(10 * 4096),
+        I64Const(0x1111111111111111),
+        I64Const(42),
+        I64AtomicRmwCmpxchg(MemArg {
+            offset: 0,
+            align: 3,
+            target: MemArgTarget::Memory(0),
+            ordering: None,
+        }),
+        Drop,
+        I32Const(11 * 4096),
+        I32Const(3),
+        I32AtomicRmw8AddU(MemArg {
+            offset: 0,
+            align: 0,
+            target: MemArgTarget::Memory(0),
+            ordering: None,
+        }),
+        Drop,
         I32Const(65536),
         I32Const(0),
         I32Const(0),
@@ -130,8 +149,10 @@ fn dirty_and_full_captures_agree_across_cow_siblings_and_reuse() -> Result<()> {
     dirty::write(&a, Some(&fa), 9 * PAGE - 2, &[21; 5])?;
     assert_eq!(
         host::read(&fa, 0, 12)?,
-        [1, 1, 0, 1, 0, 1, 1, 0, 1, 1, 0, 0]
+        [1, 1, 0, 1, 0, 1, 1, 0, 1, 1, 1, 1]
     );
+    assert_eq!(host::read(&a, 10 * PAGE, 8)?, 42u64.to_le_bytes());
+    assert_eq!(host::read(&a, 11 * PAGE, 1)?, [20]);
     assert_eq!(host::read(&b, 4093, 8)?, [17; 8]);
     assert_eq!(host::read(&a, 4093, 8)?, [255; 8]);
     assert_eq!(host::read(&a, 4 * PAGE, 4)?, [0; 4]);

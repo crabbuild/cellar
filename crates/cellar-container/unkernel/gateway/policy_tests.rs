@@ -19,8 +19,8 @@ fn transport_pins_are_exact_and_stable_in_receipts() -> Result<()> {
     );
     let ip = policy.resolve("example.test").unwrap();
     let remote = SocketAddrV4::new(ip, 443);
-    assert_eq!(policy.target(Protocol::Tcp, remote), Some(target));
-    assert_eq!(policy.target(Protocol::Udp, remote), Some(udp));
+    assert_eq!(policy.target(Protocol::Tcp, remote), Some(target.into()));
+    assert_eq!(policy.target(Protocol::Udp, remote), Some(udp.into()));
     assert_eq!(policy.target(Protocol::Tcp, target), None);
     assert_eq!(
         policy.target(Protocol::Tcp, SocketAddrV4::new(ip, 444)),
@@ -54,6 +54,7 @@ async fn job_and_cell_limits_charge_actual_io_and_release_slots() -> Result<()> 
             let grant = Grant {
                 policy: Gateway::default().limits(1, 4, 6)?,
                 meter: Mutex::default(),
+                revoked: Default::default(),
             };
             let slot = grant.slot().unwrap();
             assert!(grant.slot().is_none());
@@ -75,6 +76,11 @@ async fn job_and_cell_limits_charge_actual_io_and_release_slots() -> Result<()> 
             assert!(first.transfer(Payload::TcpRead, 16, Ok).is_err());
             second.transfer(Payload::UdpRead, 2, Ok)??;
             assert!(second.transfer(Payload::TcpWrite, 1, Ok).is_err());
+            grant.revoked.cancel();
+            assert!(grant.slot().is_none());
+            assert!(Budget::new(&grant)
+                .transfer(Payload::TcpWrite, 1, |_| panic!("revoked grant"))
+                .is_err());
             let stats = grant.meter.lock().unwrap().stats;
             assert_eq!(
                 (
@@ -90,4 +96,27 @@ async fn job_and_cell_limits_charge_actual_io_and_release_slots() -> Result<()> 
         .await;
     domain.shutdown().await;
     result?
+}
+
+#[test]
+fn guest_alias_routes_only_pinned_ipv6_transports() -> Result<()> {
+    let dest = "[::1]:443".parse()?;
+    let policy = Gateway::default().allow_tcp_v6("local.test", dest)?;
+    let guest = SocketAddrV4::new(policy.resolve("local.test").unwrap(), 443);
+    assert_eq!(
+        policy.target(Protocol::Tcp, guest),
+        Some(SocketAddr::V6(dest))
+    );
+    assert_eq!(policy.target(Protocol::Udp, guest), None);
+    for bad in [
+        "[::]:80",
+        "[ff02::1]:80",
+        "[::ffff:127.0.0.1]:80",
+        "[fe80::1]:80",
+    ] {
+        assert!(Gateway::default()
+            .allow_udp_v6("local.test", bad.parse()?)
+            .is_err());
+    }
+    Ok(())
 }
