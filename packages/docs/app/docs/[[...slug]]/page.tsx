@@ -1,0 +1,437 @@
+// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+import Link from "next/link";
+import { notFound } from "next/navigation";
+import {
+  ArrowRight,
+  ArrowLeft,
+  ArrowUpRight,
+  ChevronRight,
+  BookOpen,
+  Box,
+  Braces,
+  ChartNetwork,
+  Cloud,
+  Command,
+  Database,
+  FileText,
+  FlaskConical,
+  Layers,
+  Library,
+  Network,
+  Server,
+  Terminal,
+} from "lucide-react";
+import { pages, params, getItem, getArticle, sha } from "@/lib/source";
+import { sections, href, repo, type Item, type Section } from "@/lib/model";
+import { Directory, Explorer, Outline } from "@/components/explorer";
+import { RaftLab, StorageLab, ModePicker } from "@/components/labs";
+import { SourceExample } from "@/components/source-example";
+import { GuideFigure, RecordMap, simulations } from "@/components/visuals";
+import { Quickstarts } from "@/components/quickstart";
+import { ReplicationSketch } from "@/components/fleet-map";
+import { CellScene } from "@/components/cell-scene";
+import { IdentityDemo } from "@/components/home-labs";
+import { ArticleTools, ReadingChoice } from "@/components/copy";
+export const dynamicParams = false;
+export function generateStaticParams() {
+  return params();
+}
+type Props = { params: Promise<{ slug?: string[] }> };
+export async function generateMetadata({ params }: Props) {
+  const item = getItem((await params).slug);
+  if (!item) return {};
+  return {
+    title: item.title,
+    description: item.summary,
+    alternates: { canonical: href(item.slug) },
+  };
+}
+const icons: Record<Section, typeof Library> = {
+  "": Library,
+  start: Terminal,
+  concepts: Box,
+  architecture: Network,
+  durability: Layers,
+  build: Braces,
+  primitives: Database,
+  languages: Command,
+  examples: FlaskConical,
+  deploy: Cloud,
+  operate: Server,
+  reference: BookOpen,
+  design: ChartNetwork,
+  contribute: FileText,
+};
+const groups: [string, Section[]][] = [
+  ["Get started", ["", "start", "concepts"]],
+  ["Development", ["build", "primitives", "languages", "examples"]],
+  ["Infrastructure", ["architecture", "durability", "deploy", "operate"]],
+  ["Resources", ["reference", "design", "contribute"]],
+];
+const order = [
+  "start/overview",
+  "start/quickstart",
+  "concepts/cellularization",
+  "concepts/cells",
+  "architecture/overview",
+  "architecture/multi-raft",
+  "durability/local",
+  "durability/bucket",
+  "durability/fleet",
+  "durability/quorum",
+  "durability/s3",
+  "deploy/first-deployment",
+  "languages/rust",
+  "languages/python",
+  "languages/javascript",
+  "languages/typescript",
+];
+const weight = (s: string) => (order.includes(s) ? order.indexOf(s) : 100);
+function children(section: Section) {
+  return pages
+    .filter((i) => i.section === section && i.slug !== section)
+    .sort((a, b) => weight(a.slug) - weight(b.slug));
+}
+function Navigation({ item }: { item: Item }) {
+  return (
+    <nav className="side-links" aria-label="Documentation sections">
+      {groups.map(([label, categories]) => (
+        <div key={label} className="nav-group">
+          <strong>{label}</strong>
+          {categories.map((key) => {
+            const Icon = icons[key];
+            const links = children(key);
+            const open = item.section === key;
+            const large = links.length > 20;
+            const sub = large
+              ? links.filter(
+                  (l) =>
+                    l.group === item.group || l.slug === key + "/multi-raft",
+                )
+              : links;
+            return (
+              <div key={key}>
+                <a className="side-main" data-current={open} href={href(key)}>
+                  <Icon size={16} />
+                  {key === ""
+                    ? "Introduction"
+                    : key === "start"
+                      ? "First steps"
+                      : sections[key]}
+                </a>
+                {open && key && (
+                  <div className="sub-links">
+                    {large && item.group && <small>{item.group}</small>}
+                    {sub.map((l) => (
+                      <a
+                        key={l.slug}
+                        href={href(l.slug)}
+                        aria-current={item.slug === l.slug ? "page" : undefined}
+                      >
+                        {l.title}
+                      </a>
+                    ))}
+                    {large && (
+                      <a href={href(key)}>
+                        All {sections[key].toLowerCase()} →
+                      </a>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      ))}
+    </nav>
+  );
+}
+const opening = [
+  "start/quickstart",
+  "concepts/cellularization",
+  "concepts/cells",
+  "architecture/multi-raft",
+  "durability",
+  "primitives",
+  "languages",
+  "examples",
+  "deploy/first-deployment",
+  "operate",
+  "reference",
+  "design",
+  "contribute",
+];
+const modes = ["local", "bucket", "fleet", "quorum", "s3"];
+export default async function Docs({ params }: Props) {
+  const item = getItem((await params).slug);
+  if (!item) notFound();
+  const { slug, section, title, summary, source } = item;
+  const { scene, headings, html, panels, figure, quickstarts } =
+    getArticle(slug);
+  const siblings = children(section);
+  const index = siblings.findIndex((i) => i.slug === slug);
+  const prev = siblings[index - 1],
+    next = siblings[index + 1];
+  const landing = slug === section;
+  const introduction = landing && source?.startsWith("packages/docs/");
+  const article = html && (
+    <div
+      className="article-content"
+      dangerouslySetInnerHTML={{ __html: html }}
+    />
+  );
+  const directory = section
+    ? siblings
+    : opening.map((s) => pages.find((i) => i.slug === s)!);
+  const mode = slug.split("/")[1];
+  const toc = quickstarts
+    ? [
+        { title: "Quickstart", id: "quickstart", depth: 2 },
+        { title: "Inside the counter", id: "inside-the-counter", depth: 2 },
+        ...headings,
+        { title: "Guides", id: "guides", depth: 2 },
+      ]
+    : headings.length > 45
+      ? headings.filter((h) => h.depth === 2)
+      : headings;
+  const Simulation = simulations[slug];
+  const visual = Simulation ? (
+    <Simulation />
+  ) : slug === "examples/multi-tenant" ? (
+    <>
+      <CellScene />
+      <p className="lab-help">
+        This Fleet simulation applies the account example’s receipt logic across
+        two servers. The local example runs on one host.
+      </p>
+    </>
+  ) : slug === "concepts/cells" ? (
+    <IdentityDemo inGuide />
+  ) : slug === "start/quickstart" ? (
+    <>
+      <StorageLab mode="local" />
+      <a href="#1-run-the-counter" className="text-link">
+        Run this counter locally <ArrowRight size={16} />
+      </a>
+    </>
+  ) : slug === "architecture/multi-raft" ? (
+    <RaftLab mode="multi-raft" />
+  ) : section === "durability" && modes.includes(mode) ? (
+    mode === "s3" || mode === "quorum" ? (
+      <RaftLab mode={mode} />
+    ) : (
+      <StorageLab mode={mode as "local" | "bucket" | "fleet"} />
+    )
+  ) : slug === "durability" ? (
+    <ModePicker />
+  ) : null;
+  const record =
+    (section === "design" || section === "reference") &&
+    !landing &&
+    scene.name === "Section explorer";
+  const walkthrough = (
+    <div id="walkthrough">
+      {visual ??
+        (figure ? (
+          <GuideFigure scene={scene} figure={figure} />
+        ) : record ? (
+          <RecordMap scene={scene} headings={headings} />
+        ) : (
+          <Explorer scene={scene} />
+        ))}
+      {visual && scene.failure && <Explorer scene={scene} />}
+    </div>
+  );
+  const showFirst =
+    !!Simulation ||
+    !!figure ||
+    slug === "architecture/multi-raft" ||
+    slug === "examples/multi-tenant";
+  const status = section === "design" && !landing && (
+    <aside className="notice">
+      Engineering record · Read this in its original scope. Check{" "}
+      <Link prefetch={false} href="/docs/operate/readiness/">
+        release gates
+      </Link>{" "}
+      for qualification.
+    </aside>
+  );
+  const original = source && !source.startsWith("packages/docs/");
+  return (
+    <main id="main" className="docs-shell">
+      <div className="sidebar">
+        <Navigation item={item} />
+      </div>
+      <article>
+        {quickstarts ? (
+          <header className="docs-intro">
+            <div>
+              <h1>{title}</h1>
+              <p className="summary">{summary}</p>
+            </div>
+            <ReplicationSketch />
+          </header>
+        ) : (
+          <>
+            <div className="crumb">
+              <Link prefetch={false} href="/docs/">
+                Docs
+              </Link>
+              {section && (
+                <>
+                  <ChevronRight size={14} />
+                  <a href={href(section)}>{sections[section]}</a>
+                </>
+              )}
+              {item.group && (
+                <>
+                  <ChevronRight size={14} />
+                  {item.group}
+                </>
+              )}
+            </div>
+            <h1>{title}</h1>
+            <p className="summary">{summary}</p>
+          </>
+        )}
+        {section === "primitives" && item.tags && (
+          <code className="signature">{item.tags[0]}</code>
+        )}
+        {section === "examples" && item.tags && (
+          <div className="meta-tags">{item.tags.join(" · ")}</div>
+        )}
+        {status}
+        {/class="reading-(more|block)/.test(html) && (
+          <ReadingChoice key={slug} />
+        )}
+        {toc.length > 0 && (
+          <details className="mobile-toc">
+            <summary>On this page</summary>
+            {toc.map((h) => (
+              <a key={h.id} href={"#" + h.id}>
+                {h.title}
+              </a>
+            ))}
+          </details>
+        )}
+        {quickstarts ? (
+          <>
+            <Quickstarts choices={quickstarts} />
+            <h2 id="inside-the-counter" className="intro-heading">
+              Inside the counter
+            </h2>
+            <SourceExample panels={panels} />
+          </>
+        ) : (
+          panels.length > 0 && (
+            <>
+              <nav className="article-links" aria-label="Jump to content">
+                <a href="#example-code">Code example</a>
+                <a href="#walkthrough">
+                  {visual
+                    ? "Try the simulation"
+                    : figure
+                      ? "View diagram"
+                      : record
+                        ? "Section map"
+                        : "Visual walkthrough"}
+                </a>
+                {landing && !visual ? (
+                  <a href="#all-pages">Browse all pages</a>
+                ) : (
+                  headings[0] && (
+                    <a href={"#" + headings[0].id}>
+                      {section === "primitives" ? "How it works" : "Read guide"}
+                    </a>
+                  )
+                )}
+                {section === "primitives" && !landing && (
+                  <a href="#try-it-locally">Try it locally</a>
+                )}
+              </nav>
+              {!showFirst && <SourceExample panels={panels} />}
+            </>
+          )
+        )}
+        {!quickstarts && walkthrough}
+        {showFirst && panels.length > 0 && <SourceExample panels={panels} />}
+        {introduction && article}
+        {landing && !visual && (
+          <div id="all-pages">
+            {quickstarts && (
+              <>
+                <h2 id="guides" className="intro-heading">
+                  Guides
+                </h2>
+                {walkthrough}
+              </>
+            )}
+            <Directory items={directory} filters={directory.length > 15} />
+          </div>
+        )}
+        {section === "durability" && (
+          <nav className="mode-links" aria-label="Write models">
+            {modes.map((m) => (
+              <a
+                key={m}
+                href={href("durability/" + m)}
+                aria-current={mode === m ? "page" : undefined}
+              >
+                {m === "s3" ? "S3" : m[0].toUpperCase() + m.slice(1)}
+              </a>
+            ))}
+          </nav>
+        )}
+        {!introduction && article}
+        {original && (
+          <div className="doc-source">
+            <a href={repo + "/blob/" + sha + "/" + source}>
+              View source <ArrowUpRight size={14} />
+            </a>
+            <a href={repo + "/edit/main/" + source}>
+              Edit this page <ArrowUpRight size={14} />
+            </a>
+          </div>
+        )}
+        <div className="pagination">
+          {prev && (
+            <a href={href(prev.slug)}>
+              <ArrowLeft size={16} />
+              {prev.title}
+            </a>
+          )}
+          {next && (
+            <a href={href(next.slug)}>
+              {next.title}
+              <ArrowRight size={16} />
+            </a>
+          )}
+        </div>
+        <ArticleTools />
+      </article>
+      <aside className="outline">
+        {toc.length > 0 && (
+          <>
+            <strong>On this page</strong>
+            <Outline headings={toc} />
+          </>
+        )}
+        <div className="shortcuts">
+          <strong>Explore</strong>
+          <Link prefetch={false} href="/docs/start/quickstart/">
+            Run the counter
+          </Link>
+          <Link prefetch={false} href="/docs/architecture/multi-raft/">
+            Multi-Raft architecture
+          </Link>
+          <Link prefetch={false} href="/docs/durability/">
+            Durability models
+          </Link>
+          <Link prefetch={false} href="/docs/reference/sdk/">
+            SDK map
+          </Link>
+        </div>
+      </aside>
+    </main>
+  );
+}

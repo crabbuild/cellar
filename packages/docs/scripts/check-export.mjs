@@ -1,0 +1,150 @@
+// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+import { load } from "cheerio";
+import { readFileSync, existsSync, statSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import { gzipSync } from "node:zlib";
+import { href } from "../lib/model.ts";
+const { pages } = JSON.parse(
+  readFileSync(".generated/index-data.json", "utf8"),
+);
+const routes = ["/", ...pages.map((p) => href(p.slug))];
+const origin = process.env.SITE_ORIGIN || "https://cellule.dev";
+const sitemap = readFileSync("out/sitemap.xml", "utf8");
+const ids = new Map();
+const errors = new Set();
+const anchors = [];
+const children = new Map();
+const assets = new Set();
+let max = 0;
+let longestParagraph = 0;
+const sizes = new Map();
+for (const route of routes) {
+  const file = join("out", route, "index.html");
+  if (!existsSync(file)) {
+    errors.add("Missing HTML " + route);
+    continue;
+  }
+  const html = readFileSync(file, "utf8");
+  if (/\/(Users|home)\/[\w.-]+\//.test(html))
+    errors.add("Local home directory in " + route);
+  const $ = load(html);
+  children.set(route, new Set());
+  if ($(".reading-more :is(h1,h2,h3,h4,h5,h6)[id]").length)
+    errors.add("A section heading starts inside collapsed content " + route);
+  $(".article-content p").each((_, paragraph) => {
+    const words = $(paragraph).text().trim().split(/\s+/).length;
+    longestParagraph = Math.max(longestParagraph, words);
+  });
+  if (
+    $("h1").length !== 1 ||
+    !$("main [data-visual]").length ||
+    $("#__next_error__").length
+  )
+    errors.add("Missing page or visual " + route);
+  if (/^\/docs\/(primitives|examples)\/[^/]+\/$/.test(route)) {
+    if (
+      route.startsWith("/docs/primitives/") &&
+      !$("#walkthrough :is(.concept, .guide-figure [data-zoom] img)").length
+    )
+      errors.add("Missing concept demo or diagram " + route);
+    const sample = $("#example-code");
+    if (
+      !sample.find("pre code").text().trim() ||
+      !/#L\d+-L\d+$/.test(sample.find(".codebar a").attr("href") ?? "")
+    )
+      errors.add("Missing source example or line link " + route);
+    if (
+      route.startsWith("/docs/primitives/") &&
+      (!$("#try-it-locally").length || !$("#troubleshooting").length)
+    )
+      errors.add("Missing local exercise or troubleshooting " + route);
+  }
+  if (
+    $("link[rel=canonical]").attr("href") !== origin + route ||
+    !sitemap.includes("<loc>" + origin + route + "</loc>")
+  )
+    errors.add("Metadata " + route);
+  const targets = $("[id]")
+    .toArray()
+    .map((n) => $(n).attr("id"));
+  ids.set(route, new Set(targets));
+  if (targets.length !== ids.get(route).size)
+    errors.add("Duplicate ID " + route);
+  $('a[href],img[src],script[src],link[rel="stylesheet"]').each((_, el) => {
+    const ref = $(el).attr("src") || $(el).attr("href");
+    const u = new URL(ref, origin + route);
+    if (u.origin !== origin) {
+      if (u.hostname === "github.com" && /%23L[0-9]+/.test(u.pathname))
+        errors.add("Encoded line anchor " + ref);
+      return;
+    }
+    if (el.tagName === "a") children.get(route).add(u.pathname);
+    if (!u.pathname.includes(".") && u.pathname !== "/") {
+      if (!routes.includes(u.pathname))
+        errors.add("Missing route " + route + " -> " + ref);
+    } else if (u.pathname !== "/") assets.add(u.pathname);
+    if (u.hash && u.pathname.endsWith("/"))
+      anchors.push([route, u.pathname, decodeURIComponent(u.hash.slice(1))]);
+  });
+  let total = 0;
+  $("script[src]").each((_, el) => {
+    const path = join("out", $(el).attr("src"));
+    if (!sizes.has(path)) sizes.set(path, gzipSync(readFileSync(path)).length);
+    total += sizes.get(path);
+  });
+  max = Math.max(max, total);
+}
+// Search can open a non-default tab directly. Check both directions so
+// added or reordered samples cannot silently disappear from the index.
+const tabs = new Set();
+for (const [path, targets] of ids)
+  if (path !== "/")
+    for (const id of targets)
+      if (/^example-code-\d+$/.test(id)) tabs.add(path + "#" + id);
+const tabCount = tabs.size;
+for (const file of readdirSync("out/search")) {
+  if (!/-\d+\.json$/.test(file)) continue;
+  const records = JSON.parse(readFileSync(join("out/search", file), "utf8"));
+  for (const { url } of records)
+    if (url.includes("#example-code-") && !tabs.delete(url))
+      errors.add("Missing or duplicate search destination " + url);
+}
+for (const url of tabs) errors.add("Unindexed example " + url);
+const reachable = new Set(["/"]);
+for (const route of reachable)
+  for (const next of children.get(route) ?? []) reachable.add(next);
+for (const route of routes)
+  if (!reachable.has(route)) errors.add("Unreachable page " + route);
+for (const [route, target, id] of anchors)
+  if (!ids.get(target)?.has(id))
+    errors.add("Missing fragment " + route + " -> " + target + "#" + id);
+for (const item of assets)
+  if (!existsSync(join("out", item))) errors.add("Missing file " + item);
+for (const file of readdirSync("out", { recursive: true }))
+  if (
+    statSync(join("out", file)).size > 25 * 1024 * 1024 ||
+    /\.(log|pem|env|sqlite|map)$/.test(file)
+  )
+    errors.add("Unexpected output " + file);
+const search = gzipSync(readFileSync("out/search/index.json")).length;
+console.log(
+  routes.length +
+    " pages, " +
+    tabCount +
+    " searchable code tabs, " +
+    anchors.length +
+    " fragment links, " +
+    assets.size +
+    " linked assets. Longest article paragraph " +
+    longestParagraph +
+    " words. Largest initial scripts " +
+    Math.round(max / 1024) +
+    " KiB, default search " +
+    Math.round(search / 1024) +
+    " KiB gzip.",
+);
+if (max > 250 * 1024 || search > 750 * 1024) errors.add("Size budget exceeded");
+if (errors.size) {
+  console.error([...errors].slice(0, 55).join("\n"));
+  throw Error(errors.size + " export errors");
+}

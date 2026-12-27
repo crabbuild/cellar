@@ -1,0 +1,205 @@
+/* Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. */
+
+.nav-group + .nav-group {
+  margin-top: 22px;
+}
+.nav-group > strong {
+  display: block;
+  margin: 0 0 6px 12px;
+  font-weight: 650;
+  font-size: 14px;
+}
+.nav-group .side-main {
+  font-weight: 500;
+  padding-block: 7px;
+}
+.nav-group .side-main:not(:hover, [data-current="true"]) {
+  color: var(--muted);
+}
+.docs-intro {
+  display: grid;
+  grid-template-columns: 1fr 29%;
+  align-items: center;
+  gap: 2%;
+  margin-bottom: 32px;
+}
+.docs-intro h1 {
+  font-size: clamp(34px, 3.1vw, 43px);
+  margin: 0 0 14px;
+}
+.docs-intro .summary {
+  font-size: 19px;
+  line-height: 1.47;
+  margin: 0;
+}
+.replication-sketch {
+  display: block;
+  background: radial-gradient(var(--line) 0.9px, transparent 1px) center / 12px
+    12px;
+  border-radius: 10px;
+}
+.replication-sketch svg {
+  width: 100%;
+  transition: transform 180ms ease;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .replication-sketch:hover svg {
+    transform: translateY(-3px);
+  }
+}
+.intro-heading,
+.quickstart h2 {
+  font-size: 27px;
+  margin-bottom: 10px;
+}
+.intro-heading {
+  margin-top: 46px;
+}
+.quickstart p {
+  line-height: 1.5;
+  color: var(--muted);
+}
+.quickstart a {
+  color: var(--blue);
+}
+.quickstart p a {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-color: var(--dot);
+}
+.quick-choices {
+  display: flex;
+  column-gap: clamp(12px, 2.3vw, 32px);
+  border-bottom: 1px solid var(--line);
+  margin: 14px 0 24px;
+}
+.quick-choices button {
+  position: relative;
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  color: var(--muted);
+  padding: 11px 1px;
+  font-size: 16px;
+  line-height: 1.4;
+  font-weight: 560;
+}
+.quick-choices button:hover,
+.quick-choices button[aria-pressed="true"] {
+  color: var(--blue);
+}
+.quick-choices button[aria-pressed="true"]::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 -1px;
+  height: 2px;
+  background: currentColor;
+}
+.quick-steps {
+  counter-reset: step;
+  margin-left: 13px;
+}
+.quick-steps li {
+  position: relative;
+  padding: 0 0 25px 30px;
+  border-left: 1px solid var(--line);
+  counter-increment: step;
+}
+.quick-steps li:last-child {
+  padding-bottom: 14px;
+  border-color: transparent;
+}
+.quick-steps li::before {
+  content: counter(step);
+  position: absolute;
+  left: -14px;
+  display: grid;
+  width: 27px;
+  height: 27px;
+  place-items: center;
+  border-radius: 50%;
+  font: 14px var(--mono);
+  background: var(--soft);
+  color: var(--accent);
+  box-shadow: 0 0 0 4px var(--paper);
+}
+.quick-steps h3 {
+  font-size: 19px;
+  line-height: 27px;
+  letter-spacing: -0.025em;
+}
+.quick-steps p {
+  margin: 5px 0 12px;
+}
+.quick-command {
+  position: relative;
+  background: var(--shade);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+.quick-command pre {
+  padding: 14px 75px 14px 17px;
+  white-space: pre-wrap;
+  text-wrap: pretty;
+  overflow-wrap: anywhere;
+  font-size: 15px;
+}
+.quick-command .copy {
+  position: absolute;
+  right: 7px;
+  max-width: calc(100% - 14px);
+  background: var(--shade);
+  top: 8px;
+  font-size: 14px;
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 6px;
+  border-radius: 5px;
+}
+.quick-command .copy:hover {
+  background: var(--soft);
+  color: var(--blue);
+}
+.quickstart .text-link {
+  margin-left: 44px;
+}
+@media (max-width: 640px) {
+  .docs-intro {
+    grid-template-columns: 1fr;
+    margin-bottom: 20px;
+  }
+  .replication-sketch {
+    display: none;
+  }
+  .docs-intro .summary {
+    font-size: 18px;
+  }
+  .quick-choices {
+    justify-content: space-between;
+    column-gap: 5px;
+  }
+  .quick-choices button {
+    font-size: 15px;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .quick-steps li {
+    padding-left: 23px;
+  }
+  .quick-command {
+    margin-left: -15px;
+  }
+  .quick-command pre {
+    padding: 12px;
+    font-size: 14px;
+  }
+  .quick-command .copy {
+    position: static;
+    margin: 0 4px 4px auto;
+  }
+  .quickstart .text-link {
+    margin-left: 36px;
+  }
+}

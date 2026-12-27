@@ -1,0 +1,485 @@
+// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+"use client";
+import { InteractiveButton } from "./interactive";
+import { useState } from "react";
+import {
+  Database,
+  HardDrive,
+  Cloud,
+  Check,
+  Clock3,
+  RotateCcw,
+  Power,
+  ArrowRight,
+} from "lucide-react";
+import { ArchiveChart } from "./concept-labs";
+import { majority, raftProof } from "@/lib/proof";
+import { href } from "@/lib/model";
+
+function Result({
+  ok,
+  title,
+  text,
+}: {
+  ok: boolean;
+  title: string;
+  text: string;
+}) {
+  return (
+    <div className={"verdict " + (ok ? "positive" : "holding")} role="status">
+      {ok ? <Check size={18} /> : <Clock3 size={18} />}
+      <div>
+        <strong>{title}</strong>
+        <p>{text}</p>
+      </div>
+    </div>
+  );
+}
+function Toggle({
+  on,
+  toggle,
+  label,
+}: {
+  on: boolean;
+  toggle: () => void;
+  label: string;
+}) {
+  return (
+    <InteractiveButton
+      className="toggle"
+      role="switch"
+      aria-checked={on}
+      onClick={toggle}
+    >
+      <span />
+      {label}
+    </InteractiveButton>
+  );
+}
+export function RaftLab({ mode }: { mode: "multi-raft" | "quorum" | "s3" }) {
+  const topology = mode === "multi-raft",
+    archive = mode === "s3";
+  const [total, size] = useState(3);
+  const [offline, setOffline] = useState<number[]>([]);
+  const [group, choose] = useState(0);
+  const [image, publish] = useState(true);
+  const [stored, store] = useState(false);
+  const [min, minimum] = useState(false);
+  const [lost, lose] = useState(false);
+  const members = Array.from({ length: total }, (_, i) => i);
+  const voters = members.filter((i) => !offline.includes(i));
+  const votes = voters.length;
+  const lead = (group: number) =>
+    votes >= majority(total)
+      ? (voters.find((i) => i >= group) ?? voters[0])
+      : -1;
+  const result = raftProof(total, votes, image, stored, min || archive);
+  const reset = () => {
+    setOffline([]);
+    publish(true);
+    store(false);
+    minimum(false);
+    lose(false);
+    size(3);
+    choose(0);
+  };
+  const viewGroups = topology ? [0, 1] : [0];
+  return (
+    <section
+      className="lab"
+      data-visual={mode}
+      aria-label="Interactive Raft simulation"
+    >
+      <div className="lab-head">
+        <span>
+          {topology
+            ? "Group placement"
+            : archive
+              ? "Archive coverage"
+              : "Majority calculator"}
+        </span>
+        <InteractiveButton onClick={reset}>
+          <RotateCcw size={14} />
+          Reset
+        </InteractiveButton>
+      </div>
+      <div className="lab-body">
+        {topology ? (
+          <div className="segmented">
+            {["Cart · alpha", "Cart · beta", "Room · 7"].map((name, i) => (
+              <InteractiveButton
+                key={name}
+                aria-pressed={i === group}
+                onClick={() => choose(i)}
+              >
+                {name}
+              </InteractiveButton>
+            ))}
+          </div>
+        ) : (
+          <div className="segmented">
+            {[3, 5].map((n) => (
+              <InteractiveButton
+                key={n}
+                aria-pressed={total === n}
+                onClick={() => {
+                  size(n);
+                  setOffline([]);
+                }}
+              >
+                {n} voters
+              </InteractiveButton>
+            ))}
+          </div>
+        )}
+        <p className="lab-help">
+          {topology
+            ? "Select a cell, then switch nodes off to simulate a failure and a new election."
+            : "Toggle voters to explore a new command at log position 42."}
+        </p>
+        <div className="topology">
+          {viewGroups.map((g) => {
+            const active = group === 2 ? g === 1 : g === 0;
+            return (
+              <div className="group-line" key={g} data-selected={active}>
+                <div className="row between">
+                  <strong>
+                    {topology
+                      ? g
+                        ? "G2 · Room 7"
+                        : "G1 · Cart alpha + beta"
+                      : "Group 1"}
+                  </strong>
+                  <small>
+                    {votes}/{total} online
+                  </small>
+                </div>
+                <div className="replicas">
+                  {members.map((id) => (
+                    <div
+                      className="replica"
+                      key={id}
+                      data-state={
+                        offline.includes(id)
+                          ? "down"
+                          : lead(g) === id
+                            ? "leader"
+                            : "voter"
+                      }
+                    >
+                      <HardDrive size={20} />
+                      <span>
+                        {offline.includes(id)
+                          ? "Offline"
+                          : lead(g) === id
+                            ? "Leader"
+                            : "Voter"}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            );
+          })}
+          <div className="replicas switches">
+            {members.map((id) => (
+              <InteractiveButton
+                key={id}
+                title={"Toggle node " + (id + 1)}
+                aria-pressed={!offline.includes(id)}
+                onClick={() =>
+                  setOffline(
+                    offline.includes(id)
+                      ? offline.filter((i) => i !== id)
+                      : [...offline, id],
+                  )
+                }
+              >
+                <Power size={14} />
+                {"N" + (id + 1)}
+              </InteractiveButton>
+            ))}
+          </div>
+        </div>
+        {topology ? (
+          <Result
+            ok={votes >= majority(total)}
+            title={
+              votes >= 2
+                ? "Group " +
+                  (group === 2 ? 2 : 1) +
+                  " routes to N" +
+                  (lead(group === 2 ? 1 : 0) + 1)
+                : "No group can elect a leader"
+            }
+            text={
+              votes < 2
+                ? "Both groups use the same three nodes here. Each needs two voters. Restore a node before admitting another write."
+                : group === 2
+                  ? "Room 7 has its own group log. The same machines also host the two cart replicas."
+                  : "Alpha and beta share a group leader and an ordered log. Each has separate SQLite state and receipts."
+            }
+          />
+        ) : (
+          <>
+            {archive ? (
+              <ArchiveChart
+                commit={votes >= majority(total)}
+                image={image}
+                archive={stored}
+              />
+            ) : (
+              <div className="gate-row">
+                <span data-ok={votes >= majority(total)}>
+                  {majority(total)} votes needed
+                </span>
+                <ArrowRight />
+                <span data-ok={image && votes >= majority(total)}>Image</span>
+                <ArrowRight />
+                <span data-ok={stored && image && votes >= majority(total)}>
+                  S3 · {stored && image && votes >= majority(total) ? 42 : 41}
+                </span>
+              </div>
+            )}
+            <div className="toggles">
+              <Toggle
+                label="Publish durable image"
+                on={image}
+                toggle={() => publish(!image)}
+              />
+              <Toggle
+                label="Archive through 42"
+                on={stored}
+                toggle={() => store(!stored)}
+              />
+              {!archive && (
+                <Toggle
+                  label="S3 namespace minimum"
+                  on={min}
+                  toggle={() => minimum(!min)}
+                />
+              )}
+              <Toggle
+                label="Lose the reply"
+                on={lost}
+                toggle={() => lose(!lost)}
+              />
+            </div>
+            {lost && result.allowed ? (
+              <Result
+                ok={false}
+                title="Committed · caller uncertain"
+                text="The proof passed, but the caller received no answer. Reconcile using the same command ID, input and retry deadline."
+              />
+            ) : (
+              <Result ok={result.allowed} {...result} />
+            )}
+          </>
+        )}
+        <p className="small">
+          Simulation · Fixed membership, successful elections when possible and
+          no other failures. Each change evaluates a fresh scenario.
+        </p>
+      </div>
+    </section>
+  );
+}
+export function StorageLab({ mode }: { mode: "local" | "bucket" | "fleet" }) {
+  const local = mode === "local",
+    fleet = mode === "fleet";
+  const [peer, setPeer] = useState(true),
+    [upload, setUpload] = useState(false),
+    [valid, setValid] = useState(true);
+  const [count, change] = useState(0),
+    [beta, select] = useState(false),
+    [other, changeOther] = useState(0);
+  const [note, setNote] = useState(
+    "Select a counter and write to it. Then simulate restarting the process.",
+  );
+  const ok = valid && (upload || (fleet && peer));
+  return (
+    <section className="lab" data-visual={mode}>
+      <div className="lab-head">
+        {local ? "Restart a local counter" : "Output gate simulator"}
+        <InteractiveButton
+          onClick={() => {
+            setPeer(true);
+            setUpload(false);
+            setValid(true);
+            change(0);
+            changeOther(0);
+            select(false);
+            setNote("Both counters start at zero.");
+          }}
+        >
+          <RotateCcw size={14} />
+          Reset
+        </InteractiveButton>
+      </div>
+      <div className="lab-body">
+        {local ? (
+          <>
+            <div className="replicas">
+              {[count, other].map((n, i) => (
+                <InteractiveButton
+                  key={i}
+                  className="cell-value"
+                  aria-pressed={beta === !!i}
+                  onClick={() => select(!!i)}
+                >
+                  <Database />
+                  {i ? "beta" : "alpha"} · {n}
+                </InteractiveButton>
+              ))}
+            </div>
+            <div className="row toggles">
+              <InteractiveButton
+                className="button primary-btn"
+                onClick={() => {
+                  if (beta) changeOther(other + 1);
+                  else change(count + 1);
+                  setNote(
+                    "The selected SQLite store changed. The other count is independent.",
+                  );
+                }}
+              >
+                POST +1
+              </InteractiveButton>
+              <InteractiveButton
+                className="button"
+                onClick={() =>
+                  setNote(
+                    "The same state directory reopened. Both counters retained their values.",
+                  )
+                }
+              >
+                Restart
+              </InteractiveButton>
+              <InteractiveButton
+                className="button"
+                onClick={() => {
+                  change(0);
+                  changeOther(0);
+                  setNote(
+                    "The simulated local state was deleted. Both names start fresh.",
+                  );
+                }}
+              >
+                Simulate clean
+              </InteractiveButton>
+            </div>
+            <Result ok title="Local simulation" text={note} />
+          </>
+        ) : (
+          <>
+            <div className="gate-row">
+              <span data-ok>
+                <Database />
+                SQLite
+              </span>
+              <ArrowRight />
+              {fleet && (
+                <>
+                  <span data-ok={peer}>
+                    <HardDrive />
+                    Peer log
+                  </span>
+                  <b>or</b>
+                </>
+              )}
+              <span data-ok={upload}>
+                <Cloud />
+                Bucket
+              </span>
+            </div>
+            <div className="toggles">
+              {fleet && (
+                <Toggle
+                  label="Peer proof"
+                  on={peer}
+                  toggle={() => setPeer(!peer)}
+                />
+              )}
+              <Toggle
+                label="Upload proven"
+                on={upload}
+                toggle={() => setUpload(!upload)}
+              />
+              <Toggle
+                label="Valid owner"
+                on={valid}
+                toggle={() => setValid(!valid)}
+              />
+            </div>
+            <Result
+              ok={ok}
+              title={
+                ok
+                  ? "Success can be released"
+                  : valid
+                    ? "Waiting for proof"
+                    : "Owner fenced"
+              }
+              text={
+                !valid
+                  ? "A stale activation cannot release success, even with durable data."
+                  : !ok
+                    ? "A local commit may exist. Withhold success until the required evidence is available."
+                    : fleet && peer && !upload
+                      ? "Follower proof covers the write. A restore must include any acknowledged history missing from the bucket."
+                      : "The bucket proof covers this write and the owner still has authority."
+              }
+            />
+          </>
+        )}
+      </div>
+    </section>
+  );
+}
+const models = [
+  ["local", "Local", "Development store"],
+  ["bucket", "Bucket", "Upload proof"],
+  ["fleet", "Fleet", "Peer or bucket"],
+  ["quorum", "Quorum", "Raft and publication"],
+  ["s3", "S3", "Raft and archive"],
+];
+export function ModePicker() {
+  const [selected, set] = useState(3);
+  return (
+    <section className="lab" data-visual="modes">
+      <div className="lab-head">Compare write paths</div>
+      <div className="lab-body">
+        <div className="segmented">
+          {models.map(([mode, title], i) => (
+            <InteractiveButton
+              key={mode}
+              aria-pressed={i === selected}
+              onClick={() => set(i)}
+            >
+              {title}
+            </InteractiveButton>
+          ))}
+        </div>
+        <div className="gate-row">
+          <span data-ok>
+            <Database />
+            State
+          </span>
+          <ArrowRight />
+          <span data-ok>{models[selected][2]}</span>
+          <ArrowRight />
+          <span data-ok>
+            <Check />
+            Reply
+          </span>
+        </div>
+        <a
+          className="text-link"
+          href={href("durability/" + models[selected][0])}
+        >
+          Explore {models[selected][1]} <ArrowRight size={16} />
+        </a>
+      </div>
+    </section>
+  );
+}

@@ -1,0 +1,65 @@
+# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+name: Documentation website
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/docs-website.yml
+      - packages/docs/**
+      - packages/**/*.md
+      - docs/**
+      - tools/docs/**
+      - tools/multi-raft/release/primitive-inventory.json
+      - tools/**/README.md
+      - examples/**
+      - crates/**/*.md
+      - crates/cellar-logic/**
+      - crates/cellar-container/**
+      - crates/cellar/tests/**
+      - crates/cellar/durability/raft/**
+      - crates/cellar/application/**
+      - crates/cellar/runtime/policy.rs
+permissions:
+  contents: read
+jobs:
+  website:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: packages/docs
+    env:
+      NEXT_TELEMETRY_DISABLED: '1'
+      WRANGLER_SEND_METRICS: 'false'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24.13.1'
+          cache: npm
+          cache-dependency-path: packages/docs/package-lock.json
+      - run: npm ci
+      - run: npm run build
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
+      - run: npm run check:export
+      - run: npx wrangler deploy --dry-run --env production
+      - run: npx playwright install --with-deps chromium firefox webkit
+      - run: npm run test:ui
+      - name: Check mobile layouts and illustrations on every route
+        run: |
+          node_modules/.bin/wrangler dev --ip 127.0.0.1 --port 8787 > "$RUNNER_TEMP/preview.log" 2>&1 &
+          preview=$!
+          trap 'kill "$preview" || true' EXIT
+          curl --retry 10 --retry-delay 1 --retry-connrefused --fail --silent --show-error http://127.0.0.1:8787/ -o /dev/null
+          npm run check:browser
+      - uses: actions/upload-artifact@v6
+        if: failure()
+        with:
+          name: docs-browser-results
+          path: packages/docs/dist/test-results
+          retention-days: 7

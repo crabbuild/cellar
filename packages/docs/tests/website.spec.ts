@@ -1,0 +1,554 @@
+// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+import { test, expect } from "@playwright/test";
+import AxeBuilder from "@axe-core/playwright";
+
+test("home, independent group failures, publication and theme", async ({
+  page,
+}) => {
+  await page.goto("/");
+  const map = page.locator(".fleet-map");
+  await map.getByRole("button", { name: "Server A" }).click();
+  await expect(map).toContainText("All groups can reply");
+  await map.getByRole("button", { name: "Server B" }).click();
+  await expect(map).toContainText("2 of 3 groups can reply");
+  await expect(map.getByRole("status")).toContainText(
+    "Fewer than two voters remain for Carts",
+  );
+  await map.getByRole("switch").click();
+  await expect(map).toContainText("Waiting for durable publication");
+  await map.getByRole("button", { name: "Reset" }).click();
+  await expect(map).toContainText("All groups can reply");
+  await page.getByLabel("Toggle theme").click();
+  await expect(page.locator("html")).toHaveClass(/dark/);
+  await page.getByRole("link", { name: "Get started" }).click();
+  await expect(page.locator("h1")).toHaveText("Run your first cell");
+  await expect(page.locator("html")).toHaveClass(/dark/);
+  await expect(page.locator("pre").first()).toContainText(
+    "dev examples/native-counter",
+  );
+});
+test("multi-raft election and loss of quorum", async ({ page }) => {
+  await page.goto("/docs/architecture/multi-raft/");
+  const status = page.getByRole("status");
+  await expect(status).toContainText("routes to N1");
+  await page.getByRole("button", { name: "Room · 7" }).click();
+  await expect(status).toContainText("routes to N2");
+  await page.getByRole("button", { name: "N2", exact: true }).click();
+  await expect(status).toContainText("routes to N3");
+  await page.getByRole("button", { name: "N3", exact: true }).click();
+  await expect(status).toContainText("No group");
+  await page.getByRole("button", { name: "Reset" }).click();
+  await expect(status).toContainText("routes to N1");
+});
+test("proof before success, namespace minimum, lost reply and archive", async ({
+  page,
+}) => {
+  await page.goto("/docs/durability/quorum/");
+  const status = page.getByRole("status");
+  await page.getByText("5 voters", { exact: true }).click();
+  for (const n of [1, 3])
+    await page.getByRole("button", { name: "N" + n, exact: true }).click();
+  await expect(status).toContainText("Quorum proof satisfied");
+  await page.getByRole("button", { name: "N4", exact: true }).click();
+  await expect(status).toContainText("No majority");
+  await page.getByRole("button", { name: "N4", exact: true }).click();
+  await page.getByText("Publish durable image").click();
+  await expect(status).toContainText("Waiting for publication");
+  await page.getByText("Publish durable image").click();
+  await page.getByText("S3 namespace minimum").click();
+  await expect(status).toContainText("Waiting for S3 coverage");
+  await page.getByText("Archive through 42").click();
+  await expect(status).toContainText("S3 proof satisfied");
+  await page.getByText("Lose the reply").click();
+  await expect(status).toContainText("caller uncertain");
+  await page.locator(".mode-links a").last().click();
+  await expect(status).toContainText("Waiting for S3 coverage");
+  await page.getByText("Archive through 42").click();
+  await expect(status).toContainText("S3 proof satisfied");
+});
+test("local, bucket and fleet have different gates", async ({ page }) => {
+  await page.goto("/docs/durability/local/");
+  await page.getByText("POST +1").click();
+  await page.getByText("Restart", { exact: true }).click();
+  await expect(page.getByText("alpha · 1")).toBeVisible();
+  await page.getByText("Simulate clean").click();
+  await expect(page.getByText("alpha · 0")).toBeVisible();
+  for (const mode of ["bucket", "fleet"]) {
+    await page.goto("/docs/durability/" + mode + "/");
+    if (mode === "fleet")
+      await page.getByText("Peer proof", { exact: true }).click();
+    await expect(page.getByRole("status")).toContainText("Waiting for proof");
+    await page.getByText("Upload proven").click();
+    await expect(page.getByRole("status")).toContainText(
+      "Success can be released",
+    );
+    await page.getByText("Valid owner").click();
+    await expect(page.getByRole("status")).toContainText("Owner fenced");
+  }
+});
+test("search, example filters and portable deep links", async ({ page }) => {
+  await page.goto("/docs/examples/");
+  await page.getByLabel("Runtime or requirement").selectOption("Python");
+  await page.getByLabel("Filter by topic or name").fill("FastAPI");
+  await page.reload();
+  await expect(page.locator(".directory .dir-grid a").first()).toContainText(
+    "FastAPI",
+  );
+  await page.getByRole("button", { name: "Search docs" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.locator("input").fill("tx.emit");
+  await expect(dialog.locator("a").first()).toContainText("Outbox and inbox");
+  await dialog.locator("input").press("Enter");
+  await expect(page.locator("h1")).toHaveText("Outbox and inbox");
+  await page.keyboard.press("Control+k");
+  await dialog.locator("select").selectOption("durability");
+  await dialog.locator("input").fill("reconcile");
+  await expect(dialog.locator("a").first()).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+});
+test("flow failure branches and direct step links", async ({ page }) => {
+  await page.goto("/docs/architecture/write-flow/#step-2");
+  await expect(page.locator("#step-2")).toHaveAttribute("aria-pressed", "true");
+  await page.getByText("Failure path", { exact: true }).click();
+  await expect(page.locator(".step-description")).toContainText(
+    "Cellar does not report success without proof",
+  );
+  await page.getByText("Normal path").click();
+  await page.getByRole("button", { name: "Next", exact: true }).click();
+  await expect(page.locator("#step-4")).toHaveAttribute("aria-pressed", "true");
+});
+test("missing paths and clean redirects", async ({ request }) => {
+  expect((await request.get("/docs/does-not-exist/")).status()).toBe(404);
+  expect((await request.get("/docs/durability/quorum")).url()).toMatch(
+    /quorum\/$/,
+  );
+  expect((await request.get("/quickstart")).url()).toMatch(
+    /start\/quickstart\/$/,
+  );
+});
+test("phone, tablet, desktop and reduced motion", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  for (const width of [360, 768, 1440]) {
+    await page.setViewportSize({ width, height: 860 });
+    for (const path of [
+      "/",
+      "/docs/",
+      "/docs/architecture/multi-raft/",
+      "/docs/durability/quorum/",
+      "/docs/primitives/kv/",
+      "/docs/examples/",
+    ]) {
+      await page.goto(path);
+      expect(
+        await page.evaluate(
+          () => document.documentElement.scrollWidth <= innerWidth,
+        ),
+        path + " at " + width,
+      ).toBe(true);
+      await expect(page.locator("main [data-visual]").first()).toBeVisible();
+    }
+  }
+});
+test("read without scripts", async ({ browser, baseURL }) => {
+  const page = await browser.newPage({ javaScriptEnabled: false, baseURL });
+  await page.goto("/docs/");
+  await expect(page.locator(".quick-steps")).toContainText(
+    "dev examples/native-counter",
+  );
+  await expect(page.locator(".quick-steps")).toContainText("counters/beta");
+  await page.goto("/docs/durability/quorum/");
+  await expect(page.locator("article h2").first()).toContainText(
+    "What two of three means",
+  );
+  await expect(page.locator("pre").first()).toContainText("x-command-id");
+  await page.close();
+});
+test("accessibility scan", async ({ page }) => {
+  for (const path of [
+    "/",
+    "/docs/",
+    "/docs/start/quickstart/",
+    "/docs/concepts/cellularization/",
+    "/docs/primitives/rpc/",
+    "/docs/durability/quorum/",
+    "/docs/architecture/multi-raft/",
+    "/docs/examples/",
+  ]) {
+    await page.goto(path);
+    const { violations } = await new AxeBuilder({ page })
+      .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"])
+      .analyze();
+    expect
+      .soft(
+        violations.map((v) => [v.id, v.nodes.map((n) => n.target).slice(0, 4)]),
+        path,
+      )
+      .toEqual([]);
+  }
+});
+
+test("keyboard diagram expansion and counter example", async ({ page }) => {
+  await page.goto("/docs/start/quickstart/");
+  await page.getByText("POST +1").click();
+  await page.getByText("Restart", { exact: true }).click();
+  await expect(page.getByText("alpha · 1")).toBeVisible();
+  await page.getByRole("link", { name: "Run this counter locally" }).click();
+  await expect(page).toHaveURL(/#1-run-the-counter$/);
+  const image = page.locator("[data-zoom]").first();
+  await image.focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("dialog").locator("img")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(image).toBeFocused();
+});
+test("quickstarts switch projects and preserve the selected task in a shared link", async ({
+  page,
+}) => {
+  await page.goto("/docs/");
+  const start = page.locator("#quickstart");
+  const commands = start.locator("pre");
+  for (const [title, project, check, guide] of [
+    ["Counter", "native-counter", "counters/alpha", "start/quickstart"],
+    ["Safe retries", "multi-tenant", "credit1", "examples/multi-tenant"],
+    ["Queues", "queues", "queue-effects", "examples/queues"],
+    ["Streaming", "streaming", "rooms/demo/state", "examples/streaming"],
+  ]) {
+    const button = start.getByRole("button", { name: title, exact: true });
+    await button.click();
+    await expect(button).toHaveAttribute("aria-pressed", "true");
+    await expect(commands).toHaveCount(3);
+    await expect(commands.first()).toContainText(
+      "dev examples/" + project + "/",
+    );
+    await expect(commands.last()).toContainText(check);
+    await expect(start.locator("a.text-link")).toHaveAttribute(
+      "href",
+      "/docs/" + guide + "/",
+    );
+  }
+  await expect(page).toHaveURL(/#quickstart-streaming$/);
+  await page.reload();
+  await expect(commands.nth(1)).toContainText("curl -N");
+  await start.locator("a.text-link").click();
+  await expect(page).toHaveURL(/\/docs\/examples\/streaming\/$/);
+  await page.goto("/docs/");
+  await page
+    .getByRole("link", { name: "Explore a three-voter Raft group" })
+    .click();
+  await expect(page.locator("h1")).toHaveText("Multi-Raft architecture");
+});
+
+test("copy exactly the displayed command", async ({ page }) => {
+  // Intercept clipboard writes to leave the reviewer's system clipboard alone.
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "clipboard", {
+      value: {
+        writeText: async (text: string) => {
+          document.body.dataset.copied = text;
+        },
+      },
+    });
+  });
+  await page.goto("/docs/#quickstart-retries");
+  const credit = page.locator(".quick-command").nth(1);
+  await expect(credit).toContainText("credit1");
+  await credit.getByRole("button", { name: "Copy" }).click();
+  await expect(page.locator("body")).toHaveAttribute(
+    "data-copied",
+    await credit.locator("code").innerText(),
+  );
+  await page.goto("/docs/start/quickstart/");
+  const first = page.locator(".code").first();
+  await first.getByRole("button", { name: "Copy" }).click();
+  await expect(first.getByText("Copied")).toBeVisible();
+  await expect(page.locator("body")).toHaveAttribute(
+    "data-copied",
+    await first.locator("code").innerText(),
+  );
+});
+test("mobile navigation and search fallback", async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 800 });
+  await page.route("**/search/index.json", (route) => route.abort());
+  await page.goto("/");
+  await page.getByRole("button", { name: "Navigation" }).click();
+  await page
+    .getByRole("navigation", { name: "Mobile" })
+    .getByText("Durability")
+    .click();
+  await page.getByRole("button", { name: "Fleet", exact: true }).click();
+  await expect(page.locator("[data-visual=modes]")).toContainText(
+    "Peer or bucket",
+  );
+  await page.getByRole("button", { name: "Search docs" }).click();
+  await page.getByText("Browse the directory").click();
+  await expect(page.getByRole("dialog")).toBeHidden();
+  await expect(page.locator("h1")).toHaveText("Cellar documentation");
+});
+test("separate experimental designs from decision records", async ({
+  page,
+}) => {
+  await page.goto("/docs/design/");
+  const kind = page.getByLabel("Record type");
+  await kind.selectOption("Experimental");
+  await expect(page.locator(".dir-grid a").first()).toContainText(
+    "Experimental",
+  );
+  await kind.selectOption("Decision");
+  await page.reload();
+  await expect(kind).toHaveValue("Decision");
+  await expect(page.locator(".dir-grid a").first()).toBeVisible();
+});
+
+test("read and share language examples, expand the project and reach the exercise", async ({
+  page,
+}) => {
+  await page.goto("/docs/primitives/cells/");
+  const code = page.locator("#example-code");
+  await code.getByRole("button", { name: "Python" }).click();
+  await expect(code.locator("pre")).toContainText("get_by_name");
+  await expect(code.locator(".codebar a")).toHaveAttribute(
+    "href",
+    /bindings\/app\.py#L\d+-L\d+$/,
+  );
+  await code.getByRole("button", { name: "TypeScript" }).click();
+  await expect(page).toHaveURL(/#example-code-2$/);
+  await page.reload();
+  await expect(code.locator("pre")).toContainText("ctx.cell(");
+  await code.getByRole("button", { name: "Config" }).click();
+  await expect(code.locator("pre")).toContainText("COUNTER_ALIAS");
+  await code.getByRole("button", { name: "Show full excerpt" }).click();
+  await expect(
+    code.getByRole("button", { name: "Collapse code" }),
+  ).toHaveAttribute("aria-expanded", "true");
+  await code.getByRole("button", { name: "Wrap lines" }).click();
+  await expect(code.locator(".code")).toHaveAttribute("data-wrap", "false");
+  await page
+    .getByRole("navigation", { name: "Jump to content" })
+    .getByText("Try it locally")
+    .click();
+  await expect(page.locator("#try-it-locally")).toBeInViewport();
+});
+
+test("route aliases to the same cell and keep the other class independent", async ({
+  page,
+}) => {
+  await page.goto("/#cells");
+  const model = page.locator("#cells");
+  await model.getByRole("button", { name: "Increment alpha" }).click();
+  await model.getByLabel("Binding").selectOption("1");
+  await expect(model.locator("figcaption")).toContainText('"count":1');
+  await expect(model.locator(".diagram-bar")).toContainText(
+    "COUNTER_ALIAS/alpha",
+  );
+  await model.getByLabel("Binding").selectOption("2");
+  await expect(model.locator("figcaption")).toContainText('"count":0');
+  await model.getByRole("button", { name: "beta", exact: true }).click();
+  await model.getByRole("button", { name: "Increment beta" }).click();
+  await expect(model.getByRole("img")).toHaveAttribute(
+    "aria-label",
+    /OtherCounter \/ beta, count 1/,
+  );
+  await model.getByText("Reset").click();
+  await expect(model.locator("figcaption")).toContainText('"count":0');
+});
+
+test("change proof requirements and open a primitive exercise from home", async ({
+  page,
+}) => {
+  await page.goto("/#durability");
+  const proof = page.locator("#durability");
+  await expect(proof.locator("figcaption")).toContainText(
+    "Quorum proof satisfied",
+  );
+  await proof.getByRole("button", { name: "S3", exact: true }).click();
+  await expect(proof.locator("figcaption")).toContainText(
+    "Waiting for S3 coverage",
+  );
+  await proof.getByRole("switch").click();
+  await expect(proof.locator("figcaption")).toContainText("S3 proof satisfied");
+  await proof.getByRole("slider").press("Home");
+  await expect(proof.locator("figcaption")).toContainText("No majority");
+  await page.locator("#recipe").getByRole("button", { name: "Queues" }).click();
+  await page.reload();
+  await page.locator("#recipe").getByText("Try the Queues example").click();
+  await expect(page).toHaveURL(/primitives\/queue\/#try-it-locally$/);
+});
+
+test("filter the SDK index and expand a long reference table", async ({
+  page,
+}) => {
+  await page.goto("/docs/primitives/containers/");
+  const group = page.locator(".symbol-filter").first();
+  await group.locator("summary").click();
+  await group.getByRole("searchbox").fill("container_provider_authority");
+  await expect(group.locator("li:visible").first()).toContainText(
+    "container_provider_authority",
+  );
+  await group.getByRole("searchbox").fill("no_matching_cellar_symbol");
+  await expect(group.locator("output")).toHaveText("0 matches");
+  await group.getByRole("searchbox").clear();
+  await expect(group.locator("li:visible").first()).toBeVisible();
+  await page.goto("/docs/reference/configuration/");
+  const block = page
+    .locator(".reading-block")
+    .filter({ has: page.locator("table") })
+    .first();
+  await block.getByRole("button", { name: /Show all .* rows/ }).click();
+  await expect(block).toHaveAttribute("data-expanded", "true");
+  await block.getByRole("button", { name: "Collapse" }).click();
+  await expect(block).toHaveAttribute("data-expanded", "false");
+  await page.getByRole("button", { name: "Expand all details" }).click();
+  await expect(block).toHaveAttribute("data-expanded", "true");
+  await expect(page.locator(".reading-more:not([open])")).toHaveCount(0);
+  await page.getByRole("button", { name: "Restore compact view" }).click();
+  await expect(page.locator(".reading-more[open]")).toHaveCount(0);
+});
+
+test("recover an account after a lost reply and replay the receipt", async ({
+  page,
+}) => {
+  await page.goto("/docs/examples/multi-tenant/");
+  const demo = page.locator(".cell-scene");
+  await expect(demo).toContainText("A · owner");
+  await page.getByLabel("Next write step").click();
+  await expect(page.getByText("Commit locally")).toBeVisible();
+  await demo.getByRole("button", { name: "Commit", exact: true }).click();
+  await expect(demo).toContainText("acme:main · 10");
+  await demo.getByRole("button", { name: "Replicate", exact: true }).click();
+  await expect(demo).toContainText("B · saved");
+  await demo.getByRole("button", { name: "Failover", exact: true }).click();
+  await expect(demo).toContainText("A · offline");
+  await expect(demo).toContainText("B · owner");
+  await demo.getByRole("button", { name: "Retry", exact: true }).click();
+  await expect(demo).toContainText("acme:main · 10");
+  await expect(demo.locator("figcaption")).toContainText("saved receipt");
+  await demo.getByLabel("Restart write").click();
+  await expect(demo).toContainText("acme:main · 0");
+});
+
+test("business scenarios connect application responsibilities with runnable examples", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await page.getByRole("link", { name: "Explore use cases" }).click();
+  const section = page.locator("#use-cases");
+  for (const [label, slug, detail] of [
+    ["Account updates", "multi-tenant", "receipt"],
+    ["Order processing", "durable-streams", "pending events"],
+    ["Long-running agents", "durable-agent", "checkpoint"],
+  ]) {
+    await section.getByRole("button", { name: label }).click();
+    await expect(section.locator("dl")).toContainText(detail);
+    await expect(section.getByRole("link")).toHaveAttribute(
+      "href",
+      "/docs/examples/" + slug + "/",
+    );
+  }
+  await section.getByRole("link").click();
+  await expect(page).toHaveURL(/\/docs\/examples\/durable-agent\/$/);
+});
+
+test("place cells, vary traffic skew and scrub the event lifetime", async ({
+  page,
+}) => {
+  const lab = page.locator(".concept");
+  const result = lab.getByRole("status");
+  await page.goto("/docs/concepts/cellularization/");
+  await lab.getByRole("button", { name: "Cart 9", exact: true }).click();
+  await expect(result).toContainText("Cart 9 → G3 → leader C");
+  await lab.getByRole("button", { name: "1 group" }).click();
+  await expect(result).toContainText("12 carts share");
+  await page.goto("/docs/operate/capacity/");
+  await expect(result).toContainText("55.0%");
+  await expect(lab.getByLabel("Nodes")).toBeEnabled();
+  await lab.getByLabel("Nodes").press("End");
+  await expect(result).toContainText("50.0%");
+  await lab.getByLabel("Hot cell traffic").press("End");
+  await expect(result).toContainText("100.0%");
+  await page.goto("/docs/concepts/lifetimes/");
+  await expect(lab.getByRole("slider")).toBeEnabled();
+  await lab.getByRole("slider").press("ArrowLeft");
+  await expect(result).toContainText("client has a response");
+  await lab.getByRole("slider").press("End");
+  await expect(result).toContainText("A retires");
+});
+
+test("replay, input conflict and consumer redelivery", async ({ page }) => {
+  const lab = page.locator(".concept");
+  const result = lab.getByRole("status");
+  await page.goto("/docs/primitives/transactions/");
+  await lab.getByRole("button", { name: "Send r7", exact: true }).click();
+  await lab.getByRole("button", { name: "Send r7", exact: true }).click();
+  await expect(result).toContainText("Replayed");
+  await lab.getByRole("slider").press("End");
+  await lab.getByRole("button", { name: "Send r7", exact: true }).click();
+  await expect(result).toContainText("Conflict");
+  await expect(lab.locator(".ledger")).toContainText("r7 → +10");
+  await page.goto("/docs/primitives/outbox/");
+  await lab
+    .getByRole("button", { name: "Deliver & sync", exact: true })
+    .click();
+  await lab
+    .getByRole("button", { name: "Lose ACK & redeliver", exact: true })
+    .click();
+  await expect(result).toContainText("stays at one");
+  await lab.getByRole("button", { name: "Acknowledge" }).click();
+  await expect(result).toContainText("settled");
+});
+
+test("dead letters, alarm delivery, bounded streams and recovery gates", async ({
+  page,
+}) => {
+  const lab = page.locator(".concept");
+  const result = lab.getByRole("status");
+  await page.goto("/docs/primitives/queue/");
+  for (let n = 0; n < 3; n++)
+    await lab
+      .getByRole("button", { name: "Fail attempt", exact: true })
+      .click();
+  await expect(result).toContainText("dead-letter");
+  await page.goto("/docs/primitives/alarms/");
+  await expect(
+    lab.getByRole("button", { name: "Deliver", exact: true }),
+  ).toBeDisabled();
+  for (let n = 0; n < 5; n++)
+    await lab.getByRole("button", { name: "+1 min", exact: true }).click();
+  await lab.getByRole("button", { name: "Deliver", exact: true }).click();
+  await expect(result).toContainText("saved completion");
+  await page.goto("/docs/primitives/streams/");
+  await lab.getByRole("button", { name: "Write chunk", exact: true }).click();
+  await lab.getByRole("button", { name: "Write chunk", exact: true }).click();
+  await expect(
+    lab.getByRole("button", { name: "Write chunk", exact: true }),
+  ).toBeDisabled();
+  await lab.getByRole("button", { name: "Read chunk", exact: true }).click();
+  await expect(result).toContainText("3 of 4");
+  await page.goto("/docs/operate/recovery/");
+  await expect(
+    lab.getByRole("button", { name: /Probes passed/ }),
+  ).toBeDisabled();
+  for (const name of [
+    "Replacement authorized",
+    "Cell activated",
+    "Probes passed",
+  ])
+    await lab.getByRole("button", { name: new RegExp(name) }).click();
+  await expect(result).toContainText("all four checks");
+});
+test("inspect a sequence diagram and explore a design record", async ({
+  page,
+}) => {
+  await page.goto("/docs/primitives/rpc/");
+  const figure = page.locator(".guide-figure");
+  await figure.locator("summary").click();
+  await expect(figure.locator("details p").first()).toBeVisible();
+  await figure.getByRole("link").first().click();
+  await expect(page.getByRole("dialog").getByRole("img")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await page.goto("/docs/reference/configuration/");
+  const topic = page.locator(".record-map details").first();
+  await topic.locator("summary").click();
+  await topic.getByText("Read section", { exact: false }).click();
+  await expect(page).toHaveURL(/#know-the-rules$/);
+});

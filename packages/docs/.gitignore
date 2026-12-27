@@ -1,0 +1,10 @@
+!package-lock.json
+.next/
+.generated/
+out/
+public/library/
+public/search/
+tsconfig.tsbuildinfo
+playwright-report/
+dist/
+next-env.d.ts

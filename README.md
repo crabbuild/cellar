@@ -193,6 +193,8 @@ for credentials, storage and rollout.
 
 The [documentation index](docs/README.md) lists every guide by task, and the
 [designs](docs/design/README.md) explain why each feature works the way it does.
+Run the [developer website](packages/docs/README.md) locally for searchable
+guides, runnable examples and interactive simulations.
 Open [docs/index.html](docs/index.html) from a checkout for interactive request,
 write, recovery and shutdown flows.
 
