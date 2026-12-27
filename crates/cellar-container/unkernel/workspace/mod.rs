@@ -2,6 +2,7 @@
 
 //! A durable head in the owning cell and an optional, disposable warm VM.
 //! Successful commands commit before returning. No timer holds a Context.
+mod activity;
 mod batch;
 use batch::{Batch, Completed};
 mod checkpoint;
@@ -10,6 +11,7 @@ mod fork;
 mod machine;
 mod manager;
 pub use manager::SandboxManager;
+mod request;
 mod retention;
 pub(super) use retention::Retention;
 mod sandbox;

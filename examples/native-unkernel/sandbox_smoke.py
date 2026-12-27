@@ -17,10 +17,11 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 @contextmanager
-def serve(host, directory, env):
+def serve(host, directory, env, *, crash=False):
     with subprocess.Popen(
         [host, directory], cwd=ROOT, stdout=subprocess.PIPE, text=True, env=env
     ) as process:
+        expected_exit = 0
         try:
             with selectors.DefaultSelector() as poller:
                 poller.register(process.stdout, selectors.EVENT_READ)
@@ -30,8 +31,15 @@ def serve(host, directory, env):
             if not url.startswith("http://127.0.0.1:"):
                 raise RuntimeError(f"expected loopback endpoint, got {url!r}")
             yield url
+            if crash:
+                # Only kill our private fixture after the client received its
+                # commit acknowledgement. No drain or checkpoint-on-stop.
+                if process.poll() is not None:
+                    raise RuntimeError("host exited before crash injection")
+                process.kill()
+                expected_exit = -signal.SIGKILL
         finally:
-            if process.poll() is None:
+            if not expected_exit and process.poll() is None:
                 process.send_signal(signal.SIGTERM if "CELLAR_SANDBOX_TOKEN_FILE" in env else signal.SIGINT)
             try:
                 process.wait(timeout=60)
@@ -39,7 +47,7 @@ def serve(host, directory, env):
                 process.kill()
                 process.wait()
                 raise
-            if process.returncode:
+            if process.returncode != expected_exit:
                 raise RuntimeError(f"sandbox host exited with {process.returncode}")
 
 
@@ -124,7 +132,22 @@ def run(cli, host, root, worker):
             deleted = call("destroy", name)
             assert deleted["result"]["kind"] == "destroyed"
             call("inspect", name, refused=True)
-    print("sandbox CLI passed authorization, epoch, binary transfer, fork, execution, restart and destroy")
+    with serve(host, directory, node, crash=True) as url:
+        call("create", "before-crash")
+        assert call("upload", "before-crash", source, "/tmp/item")["generation"] == 1
+        call("fork", "before-crash", "after-crash")
+        saved = call("exec", "after-crash", "--", "sh", "-ec", "echo durable >>/tmp/item")
+        assert saved["result"]["exit_code"] == 0
+    with serve(host, directory, node) as url:
+        recovered = call("inspect", "after-crash")
+        assert recovered["generation"] == saved["generation"] and not recovered["resident"]
+        assert call("inspect", "before-crash")["generation"] == 1
+        for name, expected in [("before-crash", data), ("after-crash", data + b"durable\n")]:
+            target = root / name
+            assert call("download", name, "/tmp/item", target)["bytes"] == len(expected)
+            assert target.read_bytes() == expected
+            assert call("destroy", name)["result"]["kind"] == "destroyed"
+    print("sandbox CLI passed authorization, epoch, binary transfer, fork, execution, restart, crash recovery and destroy")
 
 
 if __name__ == "__main__":

@@ -202,6 +202,17 @@ impl Unkernel {
         Ok(capacity)
     }
 
+    /// Snapshot this governor's contribution to Linux fleet telemetry.
+    /// The provider lifetime bounds these counters, including managed calls
+    /// from cells that have already been evicted.
+    pub fn runtime_load(&self) -> Option<LinuxRuntimeLoad> {
+        self.host
+            .config
+            .governor
+            .as_ref()
+            .map(|g| *g.metrics.lock().unwrap())
+    }
+
     /// Observe the shared provider ledger. Returns None without a governor.
     pub fn resource_usage(&self) -> Option<ResourceUsage> {
         self.host

@@ -111,6 +111,10 @@ and sends no redirected requests. It emits JSON with base64 for command
 output. Upload and download handle binary files up to 512 KiB. Downloads
 require a new destination.
 
+Invalid commands, paths, fork names and encoded
+uploads return HTTP 400 before claiming a workspace or removing a warm guest.
+A request body over 1 MiB returns HTTP 413.
+
 ```sh
 sandbox() { target/debug/cellar sandbox --endpoint "$URL" "$@"; }
 sandbox create draft
@@ -124,9 +128,17 @@ sandbox destroy draft
 sandbox destroy copy
 ```
 
-The [CLI test](../../examples/native-unkernel/sandbox_smoke.py) restarts the
-server. The [fleet test](tests/support/managed.rs) isolates the owner and
-checks recovery through another live node.
+The [CLI test](../../examples/native-unkernel/sandbox_smoke.py) checks a clean restart
+and kills its own host after a commit acknowledgement. The [fleet test](tests/support/managed.rs) isolates the owner and
+checks recovery through another live node. The [load test](tests/support/managed_load.rs)
+uses identical workspace names in different cells and checks rollback after
+failed commands, stale requests and repeated hibernation.
+
+A governed provider exposes `runtime_load()`. Fleet node details aggregate
+the counters of live providers. Managed call time includes queueing. Finished
+calls include nonzero exits, missing or fenced heads, other errors and dropped
+futures. A dropped call can have committed. Inspect its durable generation
+before taking further action. No command text, payload or cell ID is recorded.
 
 ## Embed the client
 

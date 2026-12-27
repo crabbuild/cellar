@@ -2,12 +2,13 @@
 
 //! One manager per cell activation. Only warm handles live in memory.
 //! Recovery always requires an existing SQLite head and fresh authority.
+use super::request::{prepare, Prepared};
 use super::{sandbox::Sandbox, Unkernel, Workspace, WorkspaceFenced};
-use crate::unkernel::{IsolatedWorker, Job};
+use crate::{unkernel::IsolatedWorker, Validation};
 use anyhow::{ensure, Context as _, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use cellar::sdk::{
-    linux_sandbox::{Command, Outcome, Reply, Request, MAX_MESSAGE, MAX_PAYLOAD},
+    linux_sandbox::{Outcome, Reply, Request, MAX_MESSAGE, MAX_PAYLOAD},
     CellIdentity, Context,
 };
 use std::{
@@ -61,6 +62,21 @@ impl SandboxManager {
     /// Execute once. A successful mutation waits for the owning cell's
     /// durability proof. A transport error must not trigger automatic replay.
     pub async fn execute(&self, context: &Context, request: Request) -> Result<Reply> {
+        let activity = self
+            .provider
+            .host
+            .config
+            .governor
+            .as_ref()
+            .map(|g| super::activity::Activity::begin(&g.metrics));
+        let result = self.dispatch(context, request).await;
+        if let Some(activity) = activity {
+            activity.finish(&result);
+        }
+        result
+    }
+
+    async fn dispatch(&self, context: &Context, request: Request) -> Result<Reply> {
         let identity = context.identity().context("sandbox requires a cell")?;
         let authority = context.container_provider_authority()?;
         authority.check(context)?;
@@ -74,19 +90,14 @@ impl SandboxManager {
             self.owner.get_or_init(|| identity.clone()) == identity,
             WorkspaceFenced
         );
-        ensure!(
-            serde_json::to_vec(&request)?.len() <= MAX_MESSAGE,
-            "oversized sandbox request"
-        );
-        let Request { name, command, .. } = request;
-        super::super::volume::validate(&name)?;
+        let (name, command) = prepare(request).context(Validation)?;
         // Serialize operations on this cell, including forks. Recheck event
         // authority after waiting and remove the active handle before work.
         // Cancellation drops the private VM and leaves only durable state.
         let mut cache = self.warm.lock().await;
         authority.check(context)?;
         cache.retain(|_, workspace| workspace.resident());
-        let workspace = if matches!(command, Command::Create) {
+        let workspace = if matches!(command, Prepared::Create) {
             self.provider.create_workspace(context, &name).await?
         } else if let Some(ws) = cache.remove(&name) {
             ws.storage(context)?;
@@ -103,9 +114,9 @@ impl SandboxManager {
             result: Outcome::Ready,
         };
         match command {
-            Command::Create | Command::Inspect => {}
-            Command::Exec { argv } => {
-                let job = Job::new(argv).max_output_bytes(MAX_PAYLOAD);
+            Prepared::Create | Prepared::Inspect => {}
+            Prepared::Exec(job) => {
+                let job = *job;
                 let job = if self.gateway { job.gateway() } else { job };
                 let output = sandbox.run_on(self.worker.as_deref(), job).await?;
                 reply.result = Outcome::Executed {
@@ -114,14 +125,12 @@ impl SandboxManager {
                     stderr_base64: STANDARD.encode(output.stderr),
                 };
             }
-            Command::Upload { path, base64 } => {
-                let bytes = STANDARD.decode(base64)?;
-                ensure!(bytes.len() <= MAX_PAYLOAD, "oversized sandbox file");
+            Prepared::Upload { path, bytes } => {
                 sandbox
                     .write_on(self.worker.as_deref(), &path, bytes)
                     .await?;
             }
-            Command::Download { path } => {
+            Prepared::Download { path } => {
                 let bytes = match &self.worker {
                     Some(worker) => {
                         sandbox
@@ -134,13 +143,13 @@ impl SandboxManager {
                     base64: STANDARD.encode(bytes),
                 };
             }
-            Command::Fork { destination } => {
+            Prepared::Fork { destination } => {
                 let child = sandbox.fork(&destination).await?;
                 reply.generation = child.generation();
                 reply.name = destination;
             }
-            Command::Hibernate => sandbox.hibernate().await?,
-            Command::Destroy => {
+            Prepared::Hibernate => sandbox.hibernate().await?,
+            Prepared::Destroy => {
                 sandbox.delete().await?;
                 reply.result = Outcome::Destroyed;
                 return Ok(reply);
@@ -195,6 +204,7 @@ impl cellar::sdk::Cell for SandboxManager {
             };
             let response = match self.execute(&context, command).await {
                 Ok(reply) => Response::from_json(&reply)?,
+                Err(error) if error.is::<Validation>() => Response::empty(400, Vec::new()),
                 Err(error) if error.is::<WorkspaceFenced>() => {
                     Response::new(409, WorkspaceFenced.to_string(), Vec::new())
                 }
