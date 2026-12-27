@@ -16,6 +16,17 @@ export const sections = {
   contribute: "Contribute",
 };
 export type Section = keyof typeof sections;
+export const navLabels = {
+  ...sections,
+  "": "Introduction",
+  start: "First steps",
+};
+export const navGroups: [string, Section[]][] = [
+  ["Get started", ["", "start", "concepts"]],
+  ["Development", ["build", "primitives", "languages", "examples"]],
+  ["Infrastructure", ["architecture", "durability", "deploy", "operate"]],
+  ["Resources", ["reference", "design", "contribute"]],
+];
 export type Item = {
   slug: string;
   title: string;

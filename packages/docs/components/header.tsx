@@ -12,9 +12,16 @@ import {
   Menu,
   X,
   ArrowRight,
-  ArrowUpRight,
+  ChevronRight,
 } from "lucide-react";
-import { href, repo, sections, type SearchEntry } from "@/lib/model";
+import {
+  href,
+  repo,
+  navGroups,
+  navLabels,
+  sections,
+  type SearchEntry,
+} from "@/lib/model";
 import { rank } from "@/lib/search";
 
 const links = [
@@ -163,22 +170,32 @@ export function Header() {
   const { resolvedTheme, setTheme } = useTheme();
   const dialog = useRef<HTMLDialogElement>(null);
   const [searching, search] = useState(false);
-  const [menu, toggle] = useState(false);
+  const menu = useRef<HTMLDialogElement>(null);
+  const current =
+    links.slice(1).find(([, key]) => pathname.startsWith(href(key)))?.[1] ??
+    (pathname.startsWith(href("")) ? "" : undefined);
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
-        toggle(false);
+        menu.current?.close();
         search(true);
         dialog.current?.showModal();
       }
-      if (e.key === "Escape") toggle(false);
+    };
+    const desktop = matchMedia("(min-width: 931px)");
+    const dismiss = () => {
+      if (desktop.matches) menu.current?.close();
     };
     document.addEventListener("keydown", key);
-    return () => document.removeEventListener("keydown", key);
+    desktop.addEventListener("change", dismiss);
+    return () => {
+      document.removeEventListener("keydown", key);
+      desktop.removeEventListener("change", dismiss);
+    };
   }, []);
   const openSearch = () => {
-    toggle(false);
+    menu.current?.close();
     search(true);
     dialog.current?.showModal();
   };
@@ -196,8 +213,12 @@ export function Header() {
             <a
               key={name}
               href={href(key)}
-              data-current={
-                !!key ? pathname.startsWith(href(key)) : pathname === "/docs/"
+              aria-current={
+                pathname === href(key)
+                  ? "page"
+                  : key === current
+                    ? "true"
+                    : undefined
               }
             >
               {name}
@@ -237,23 +258,64 @@ export function Header() {
           </InteractiveButton>
           <InteractiveButton
             aria-label="Navigation"
-            aria-expanded={menu}
+            aria-haspopup="dialog"
             className="icon hamburger"
-            onClick={() => toggle(!menu)}
+            onClick={(event) => {
+              // WebKit does not focus a clicked button by default. Make it
+              // the dialog's return target for Escape and the close button.
+              event.currentTarget.focus({ preventScroll: true });
+              menu.current?.showModal();
+            }}
           >
-            {menu ? <X /> : <Menu />}
+            <Menu />
           </InteractiveButton>
         </div>
-        {menu && (
-          <nav className="mobile-menu" aria-label="Mobile">
-            {Object.entries(sections).map(([key, label]) => (
-              <a key={key} href={href(key)}>
-                {label}
-                <ArrowUpRight size={15} />
-              </a>
-            ))}
-          </nav>
-        )}
+        <dialog
+          ref={menu}
+          className="mobile-menu"
+          aria-label="Documentation menu"
+          onClick={(event) => {
+            if (event.target === event.currentTarget) menu.current?.close();
+          }}
+        >
+          <div>
+            <div className="menu-title">
+              Browse docs
+              <button
+                type="button"
+                className="icon"
+                aria-label="Close navigation"
+                onClick={() => menu.current?.close()}
+              >
+                <X size={20} />
+              </button>
+            </div>
+            <nav aria-label="Mobile">
+              {navGroups.map(([label, keys]) => (
+                <div key={label} className="nav-group">
+                  <strong>{label}</strong>
+                  {keys.map((key) => (
+                    <a
+                      key={key}
+                      href={href(key)}
+                      aria-current={
+                        pathname === href(key)
+                          ? "page"
+                          : key && pathname.startsWith(href(key))
+                            ? "true"
+                            : undefined
+                      }
+                      onClick={() => menu.current?.close()}
+                    >
+                      {navLabels[key]}
+                      <ChevronRight size={16} aria-hidden />
+                    </a>
+                  ))}
+                </div>
+              ))}
+            </nav>
+          </div>
+        </dialog>
         <dialog
           ref={dialog}
           aria-label="Search Cellar"

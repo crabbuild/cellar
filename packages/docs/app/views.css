@@ -37,11 +37,11 @@
   gap: 0 clamp(16px, 2vw, 32px);
   color: var(--muted);
   border-bottom: 1px solid var(--line);
-  margin-bottom: 25px;
+  margin-bottom: 18px;
 }
 .view-links a {
-  padding: 12px 0;
-  font-size: 16px;
+  padding: 10px 0;
+  font-size: 1rem;
   font-weight: 580;
 }
 .view-links a:hover,
@@ -67,17 +67,23 @@
   margin-bottom: 0;
 }
 .home-views .view-links a {
-  padding: 18px 5px;
+  padding: 14px 5px;
 }
 .home-views .start-panel,
 .home-views .use-cases {
-  padding-block: 50px;
+  padding-block: 36px;
 }
 .doc-views :is(.lab, .intro-heading, .filters, .source-example):first-child {
   margin-top: 0;
 }
 .doc-views .lab {
-  margin-bottom: 18px;
+  margin-bottom: 16px;
+}
+.doc-views :is(.lab, .source-example):last-child {
+  margin-bottom: 0;
+}
+.doc-views .source-example > p:last-child {
+  margin-bottom: 0;
 }
 .doc-views .notice {
   margin-bottom: 16px;
@@ -113,8 +119,8 @@
 }
 .guide-topic > summary h2 {
   font-size: 20px;
-  margin: 17px 0;
-  letter-spacing: -0.03em;
+  margin: 14px 0;
+  letter-spacing: -0.022em;
 }
 .guide-topic > summary:hover,
 .guide-topic > summary:has(:target) {
@@ -162,8 +168,8 @@
   padding-inline: 13px;
 }
 .counter-demo h2 {
-  font-size: 24px;
-  letter-spacing: -0.04em;
+  font-size: 1.4375rem;
+  letter-spacing: -0.024em;
 }
 .counter-demo > p,
 .write-note p {
@@ -184,7 +190,7 @@
   color: var(--blue);
 }
 .counter-demo .lab {
-  margin: 18px 0 22px;
+  margin: 15px 0 18px;
 }
 .counter-cells,
 .write-trace {
@@ -196,14 +202,14 @@
 .counter-cells {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  padding: 24px clamp(14px, 3vw, 42px);
+  padding: 20px clamp(14px, 2.5vw, 36px);
   gap: clamp(12px, 2vw, 28px);
 }
 .counter-cells button {
   border-radius: 12px;
   border: 1px solid var(--dot);
   background: var(--paper);
-  padding: 16px 8px;
+  padding: 12px 8px;
   gap: clamp(12px, 2vw, 28px);
   justify-content: center;
   text-align: left;
@@ -229,7 +235,7 @@
   max-width: 74px;
 }
 .request-panel {
-  padding: 16px 21px;
+  padding: 14px var(--panel-space);
 }
 .request-line {
   gap: 14px;
@@ -273,17 +279,49 @@
 .curl-label a {
   font-size: 15px;
 }
+.trace-steps {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+  padding: 10px var(--panel-space) 0;
+  background: var(--panel);
+}
+.trace-steps li {
+  border-top: 3px solid var(--dot);
+  padding-top: 4px;
+  font-size: 0.875rem;
+  color: var(--muted);
+  text-align: center;
+}
+.trace-steps li[aria-current] {
+  color: var(--blue);
+  border-color: currentColor;
+  font-weight: 650;
+}
+.trace-steps [data-state="complete"] {
+  color: var(--green);
+  border-color: currentColor;
+}
+.trace-steps [data-state="failed"] {
+  color: var(--warning);
+  border-color: currentColor;
+}
 .write-trace {
+  --trace-line: color-mix(in srgb, var(--muted) 75%, var(--paper));
   display: block;
   width: 100%;
-  max-height: 265px;
+  max-height: 234px;
   color: var(--blue);
-  padding: 12px 0;
+  padding: 7px 0;
 }
 .write-trace text {
   font: 650 17px var(--display);
   fill: var(--ink);
   text-anchor: middle;
+}
+.write-trace .trace-labels text {
+  font: 14px var(--mono);
+  fill: var(--blue);
 }
 .write-trace .write-state text,
 .write-trace .return-label {
@@ -291,8 +329,7 @@
   fill: var(--muted);
 }
 .write-note {
-  padding: 20px 24px 0;
-  min-height: 126px;
+  padding: 16px var(--panel-space) 0;
 }
 .write-note strong {
   font: 640 20px/1.25 var(--display);
@@ -301,7 +338,7 @@
 .write-actions {
   flex-wrap: wrap;
   gap: 12px;
-  padding: 16px 24px 22px;
+  padding: 16px var(--panel-space);
 }
 @media (max-width: 930px) {
   .home-views .view-links {
@@ -313,6 +350,12 @@
   }
 }
 @media (max-width: 640px) {
+  .pagination a {
+    align-items: start;
+  }
+  .pagination svg {
+    margin-top: 22px;
+  }
   .view-links {
     justify-content: space-between;
     gap: 4px 10px;
@@ -393,6 +436,7 @@
   .write-actions .button {
     padding: 9px 11px;
   }
+  .write-trace .trace-labels text,
   .write-trace .write-state text,
   .write-trace .return-label {
     font:
@@ -538,6 +582,13 @@
     min-height: 44px;
     min-width: 44px;
   }
+  .expand-code,
+  .scenario-picker button,
+  .lab-range input,
+  .vote-range input,
+  .sub-links a,
+  .sub-links summary,
+  .side-main,
   .mobile-toc a,
   .mobile-toc summary,
   .doc-source a,

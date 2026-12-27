@@ -30,7 +30,8 @@ export function DiagramViewer() {
         const image = target.querySelector("img")!;
         const fit = Math.min(
           contentRect.width / Number(image.getAttribute("width")),
-          510 / Number(image.getAttribute("height")),
+          parseFloat(target.style.getPropertyValue("--figure-height")) /
+            Number(image.getAttribute("height")),
         );
         setMode(target, fit * Number(target.dataset.minFont) < 12);
       }

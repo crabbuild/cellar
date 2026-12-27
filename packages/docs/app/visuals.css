@@ -7,10 +7,10 @@
 }
 .fleet-map {
   min-width: 0;
-  padding: 20px clamp(14px, 2vw, 28px);
+  padding: 16px clamp(14px, 2vw, 26px);
   background: var(--paper);
   border: 1px solid var(--line);
-  border-radius: 20px;
+  border-radius: 16px;
   box-shadow:
     0 24px 64px -30px #214eaf38,
     var(--shadow);
@@ -93,9 +93,9 @@
   font: 500 16px var(--mono);
 }
 .map-legend {
-  font: 13px var(--mono);
+  font: 500 var(--label-size)/1.4 var(--body);
   color: var(--muted);
-  margin: 12px 0 16px;
+  margin: 9px 0 12px;
 }
 .map-legend svg {
   color: var(--blue);
@@ -105,14 +105,14 @@
   padding-top: 16px;
 }
 .fleet-map figcaption p {
-  min-height: 2.8em;
+  text-wrap: pretty;
   line-height: 1.4;
   color: var(--muted);
   margin: 7px 0;
 }
 .fleet-map small {
   display: block;
-  font-size: 13px;
+  font-size: 0.875rem;
   color: var(--muted);
 }
 #walkthrough .cell-scene {
@@ -158,7 +158,6 @@
     font-size: 13px;
   }
   .fleet-map figcaption p {
-    min-height: 4.2em;
     font-size: 15px;
   }
   .fleet-map .toggle {

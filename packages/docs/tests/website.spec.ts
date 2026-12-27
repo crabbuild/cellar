@@ -644,6 +644,7 @@ test("distinguish a failed proof, a lost response and success", async ({
   for (const outcome of ["Fail proof", "Lose reply", "Deliver reply"]) {
     await press("Send POST");
     await press("Commit locally");
+    await expect(demo.locator('[aria-current="step"]')).toHaveText("Prove");
     await expect(status).toContainText("output gate holds");
     await expect(demo.getByText("200 OK")).toHaveCount(0);
     if (outcome !== "Fail proof") {
@@ -651,6 +652,9 @@ test("distinguish a failed proof, a lost response and success", async ({
       await expect(status).toContainText("gate opens");
     }
     await press(outcome);
+    await expect(demo.locator('[aria-current="step"]')).toHaveText(
+      outcome === "Fail proof" ? "Prove" : "Reply",
+    );
     await expect(status).toContainText(
       outcome === "Fail proof"
         ? "may have survived"
@@ -752,4 +756,57 @@ test("small diagrams can be read, enlarged, panned and fitted by keyboard", asyn
     .toBeLessThanOrEqual(1);
   await page.keyboard.press("Escape");
   await expect(enlarge).toBeFocused();
+});
+
+test("keep the current reference in view without scrolling the article", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 640 });
+  await page.goto("/docs/reference/tools/xtask/");
+  const sidebar = page.getByRole("navigation", {
+    name: "Documentation sections",
+  });
+  const current = sidebar.locator('[aria-current="page"]');
+  await expect(current).toHaveAttribute("href", "/docs/reference/tools/xtask/");
+  await expect(current).toBeInViewport({ ratio: 1 });
+  await expect(page.locator("h1")).toBeInViewport();
+  await expect(page.locator(".primary [aria-current]")).toHaveText("Reference");
+  const group = sidebar.locator("summary").filter({ hasText: "cellar-admin" });
+  await group.click();
+  await expect(sidebar.locator("details[open]")).toHaveCount(2);
+  await expect(current).toBeVisible();
+});
+
+test("mobile menu shows the section and restores keyboard focus when dismissed", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 375, height: 740 });
+  await page.goto("/docs/primitives/rpc/");
+  const menu = page.getByRole("button", { name: "Navigation" });
+  await menu.click();
+  const dialog = page.getByRole("dialog", { name: "Documentation menu" });
+  await expect(dialog.locator("[aria-current]")).toHaveText("Primitives");
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await expect(menu).toBeFocused();
+  await menu.click();
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await expect(dialog).toBeHidden();
+  await expect(
+    page.locator(".side-links [aria-current=page]"),
+  ).toBeInViewport();
+});
+
+test("a single previous page stays on the left", async ({ page }) => {
+  await page.goto("/docs/start/quickstart/");
+  const nav = page.getByRole("navigation", { name: "Adjacent pages" });
+  await expect(nav.getByRole("link")).toHaveCount(1);
+  await expect(nav.getByRole("link")).toHaveAttribute("rel", "prev");
+  expect(
+    await nav.evaluate(
+      (el) =>
+        el.querySelector("a")!.getBoundingClientRect().left -
+        el.getBoundingClientRect().left,
+    ),
+  ).toBeLessThan(1);
 });

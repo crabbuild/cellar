@@ -30,6 +30,21 @@ for (const route of routes) {
     errors.add("Local home directory in " + route);
   const $ = load(html);
   children.set(route, new Set());
+  if (route.startsWith("/docs/")) {
+    const current = $(".side-links [aria-current]");
+    if (
+      current.length !== 1 ||
+      current.attr("href") !== route ||
+      current.closest("details:not([open])").length
+    )
+      errors.add("Missing or hidden sidebar destination " + route);
+    if (
+      $(".shortcuts a, .pagination a")
+        .toArray()
+        .some((link) => $(link).attr("href") === route)
+    )
+      errors.add("Navigation loops back to " + route);
+  }
   $('img[src^="/library/"][src$=".svg"]').each((_, element) => {
     const img = $(element);
     const src = img.attr("src");

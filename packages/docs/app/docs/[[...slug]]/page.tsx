@@ -22,7 +22,15 @@ import {
   Terminal,
 } from "lucide-react";
 import { pages, params, getItem, getArticle, sha } from "@/lib/source";
-import { sections, href, repo, type Item, type Section } from "@/lib/model";
+import {
+  navGroups,
+  navLabels,
+  sections,
+  href,
+  repo,
+  type Item,
+  type Section,
+} from "@/lib/model";
 import { Directory, Explorer, Outline } from "@/components/explorer";
 import { RaftLab, StorageLab, ModePicker } from "@/components/labs";
 import { SourceExample } from "@/components/source-example";
@@ -64,12 +72,6 @@ const icons: Record<Section, typeof Library> = {
   design: ChartNetwork,
   contribute: FileText,
 };
-const groups: [string, Section[]][] = [
-  ["Get started", ["", "start", "concepts"]],
-  ["Development", ["build", "primitives", "languages", "examples"]],
-  ["Infrastructure", ["architecture", "durability", "deploy", "operate"]],
-  ["Resources", ["reference", "design", "contribute"]],
-];
 const order = [
   "start/overview",
   "start/quickstart",
@@ -94,51 +96,61 @@ function children(section: Section) {
     .filter((i) => i.section === section && i.slug !== section)
     .sort((a, b) => weight(a.slug) - weight(b.slug));
 }
+function SectionLinks({ item, links }: { item: Item; links: Item[] }) {
+  const entries = (items: Item[]) =>
+    items.map((link) => (
+      <a
+        key={link.slug}
+        href={href(link.slug)}
+        aria-current={item.slug === link.slug ? "page" : undefined}
+      >
+        {link.title}
+      </a>
+    ));
+  if (!links.length) return null;
+  // Keep the active group open without hiding the other groups behind
+  // a trip back to the directory. Native disclosures work before hydration.
+  const groups = Object.groupBy(links, (link) => link.group ?? "");
+  return (
+    <div className="sub-links">
+      {entries(groups[""] ?? [])}
+      {Object.entries(groups).map(([group, children]) =>
+        group && children ? (
+          <details key={group} open={item.group === group}>
+            <summary>
+              {group}
+              <ChevronRight size={14} aria-hidden />
+            </summary>
+            {entries(children)}
+          </details>
+        ) : null,
+      )}
+    </div>
+  );
+}
+
 function Navigation({ item }: { item: Item }) {
   return (
     <nav className="side-links" aria-label="Documentation sections">
-      {groups.map(([label, categories]) => (
+      {navGroups.map(([label, categories]) => (
         <div key={label} className="nav-group">
           <strong>{label}</strong>
           {categories.map((key) => {
             const Icon = icons[key];
-            const links = children(key);
             const open = item.section === key;
-            const large = links.length > 20;
-            const sub = large
-              ? links.filter(
-                  (l) =>
-                    l.group === item.group || l.slug === key + "/multi-raft",
-                )
-              : links;
             return (
               <div key={key}>
-                <a className="side-main" data-current={open} href={href(key)}>
-                  <Icon size={16} />
-                  {key === ""
-                    ? "Introduction"
-                    : key === "start"
-                      ? "First steps"
-                      : sections[key]}
+                <a
+                  className="side-main"
+                  data-current={open}
+                  aria-current={item.slug === key ? "page" : undefined}
+                  href={href(key)}
+                >
+                  <Icon size={16} aria-hidden />
+                  {navLabels[key]}
                 </a>
                 {open && key && (
-                  <div className="sub-links">
-                    {large && item.group && <small>{item.group}</small>}
-                    {sub.map((l) => (
-                      <a
-                        key={l.slug}
-                        href={href(l.slug)}
-                        aria-current={item.slug === l.slug ? "page" : undefined}
-                      >
-                        {l.title}
-                      </a>
-                    ))}
-                    {large && (
-                      <a href={href(key)}>
-                        All {sections[key].toLowerCase()} →
-                      </a>
-                    )}
-                  </div>
+                  <SectionLinks item={item} links={children(key)} />
                 )}
               </div>
             );
@@ -163,6 +175,30 @@ const opening = [
   "design",
   "contribute",
 ];
+const related: Record<Section, string[]> = {
+  "": ["start/quickstart", "concepts/cellularization", "architecture/overview"],
+  start: ["concepts/cells", "languages/rust", "examples"],
+  concepts: ["start/quickstart", "architecture/overview", "primitives"],
+  build: ["languages/rust", "reference/sdk", "examples"],
+  primitives: ["reference/sdk", "examples", "concepts/cells"],
+  languages: ["start/quickstart", "examples", "reference/sdk"],
+  examples: ["primitives", "languages", "reference/sdk"],
+  architecture: ["concepts/cellularization", "durability", "operate/recovery"],
+  durability: [
+    "architecture/overview",
+    "architecture/multi-raft",
+    "operate/recovery",
+  ],
+  deploy: ["durability", "operate/readiness", "reference/configuration"],
+  operate: ["deploy/first-deployment", "durability", "reference/configuration"],
+  reference: ["languages", "primitives", "examples"],
+  design: [
+    "architecture/overview",
+    "architecture/multi-raft",
+    "operate/readiness",
+  ],
+  contribute: ["start/quickstart", "architecture/overview", "design"],
+};
 const modes = ["local", "bucket", "fleet", "quorum", "s3"];
 export default async function Docs({ params }: Props) {
   const item = getItem((await params).slug);
@@ -171,10 +207,13 @@ export default async function Docs({ params }: Props) {
   const { scene, headings, html, panels, figure, quickstarts } =
     getArticle(slug);
   const siblings = children(section);
-  const index = siblings.findIndex((i) => i.slug === slug);
-  const prev = siblings[index - 1],
-    next = siblings[index + 1];
   const landing = slug === section;
+  const peers = landing
+    ? siblings
+    : siblings.filter((page) => page.group === item.group);
+  const index = peers.findIndex((page) => page.slug === slug);
+  const prev = peers[index - 1];
+  const next = peers[index + 1];
   const directory = section
     ? siblings
     : opening.map((s) => pages.find((i) => i.slug === s)!);
@@ -183,9 +222,9 @@ export default async function Docs({ params }: Props) {
     ? [
         { title: "Try a counter", id: "try-counter", depth: 2 },
         { title: "Run locally", id: "quickstart", depth: 2 },
+        { title: "Guides", id: "guides", depth: 2 },
         { title: "Inside the counter", id: "inside-the-counter", depth: 2 },
         ...headings,
-        { title: "Guides", id: "guides", depth: 2 },
       ]
     : headings.length > 45
       ? headings.filter((h) => h.depth === 2)
@@ -358,11 +397,11 @@ export default async function Docs({ params }: Props) {
           </header>
         ) : (
           <>
-            <div className="crumb">
+            <nav className="crumb" aria-label="Breadcrumb">
               <Link prefetch={false} href="/docs/">
                 Docs
               </Link>
-              {section && (
+              {section && !landing && (
                 <>
                   <ChevronRight size={14} />
                   <a href={href(section)}>{sections[section]}</a>
@@ -374,7 +413,7 @@ export default async function Docs({ params }: Props) {
                   {item.group}
                 </>
               )}
-            </div>
+            </nav>
             <h1>{title}</h1>
             <p className="summary">{summary}</p>
           </>
@@ -424,44 +463,45 @@ export default async function Docs({ params }: Props) {
             </a>
           </div>
         )}
-        <div className="pagination">
-          {prev && (
-            <a href={href(prev.slug)}>
-              <ArrowLeft size={16} />
-              {prev.title}
-            </a>
-          )}
-          {next && (
-            <a href={href(next.slug)}>
-              {next.title}
-              <ArrowRight size={16} />
-            </a>
-          )}
-        </div>
+        {(prev || next) && (
+          <nav className="pagination" aria-label="Adjacent pages">
+            {prev && (
+              <a rel="prev" href={href(prev.slug)}>
+                <ArrowLeft size={16} />
+                <span>
+                  <small>Previous</small>
+                  {prev.title}
+                </span>
+              </a>
+            )}
+            {next && (
+              <a rel="next" href={href(next.slug)}>
+                <span>
+                  <small>Next</small>
+                  {next.title}
+                </span>
+                <ArrowRight size={16} />
+              </a>
+            )}
+          </nav>
+        )}
         <ArticleTools />
       </article>
       <aside className="doc-outline">
         {toc.length > 0 && (
           <div className="outline-topics">
-            <strong>On this page</strong>
+            <strong>{quickstarts ? "On this page" : "Guide topics"}</strong>
             <Outline headings={toc} />
           </div>
         )}
-        <div className="shortcuts">
-          <strong>Explore</strong>
-          <Link prefetch={false} href="/docs/start/quickstart/">
-            Run the counter
-          </Link>
-          <Link prefetch={false} href="/docs/architecture/multi-raft/">
-            Multi-Raft architecture
-          </Link>
-          <Link prefetch={false} href="/docs/durability/">
-            Durability models
-          </Link>
-          <Link prefetch={false} href="/docs/reference/sdk/">
-            SDK map
-          </Link>
-        </div>
+        <nav className="shortcuts" aria-label="Related reading">
+          <strong>Related reading</strong>
+          {related[section].map((key) => (
+            <Link key={key} prefetch={false} href={href(key)}>
+              {pages.find((page) => page.slug === key)!.title}
+            </Link>
+          ))}
+        </nav>
       </aside>
     </main>
   );

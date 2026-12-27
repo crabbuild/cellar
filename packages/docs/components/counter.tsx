@@ -199,7 +199,7 @@ function Trace({ stage }: { stage: Stage }) {
   const committed = stage !== "ready" && stage !== "routed";
   const replied = stage === "replied";
   const active = "var(--blue)",
-    waiting = "var(--dot)",
+    waiting = "var(--trace-line)",
     error = "var(--warning)";
   const success = "var(--green)";
   const proof = proven
@@ -224,10 +224,7 @@ function Trace({ stage }: { stage: Stage }) {
         strokeLinecap="round"
         strokeLinejoin="round"
       >
-        <path
-          d="M108 104h95l-6 -5m6 5l-6 5"
-          stroke={stage === "ready" ? waiting : active}
-        />
+        <path d="M108 104h95l-6 -5m6 5l-6 5" stroke={active} />
         <path
           d="M293 104h94l-6 -5m6 5l-6 5"
           stroke={proof}
@@ -246,6 +243,14 @@ function Trace({ stage }: { stage: Stage }) {
         stroke={proof}
         strokeDasharray={proven ? undefined : "5 5"}
       />
+      <g className="trace-labels">
+        <text x="155" y="93">
+          POST
+        </text>
+        <text x="340" y="93">
+          LTX
+        </text>
+      </g>
       <text x="342" y="18" className="return-label">
         {proven ? "Proven" : stage === "failed" ? "Failed" : "Proof"}
       </text>
@@ -351,10 +356,28 @@ function Trace({ stage }: { stage: Stage }) {
   );
 }
 
+// Failed proof stops at verification. A lost reply has already passed it.
+const phases = ["Route", "Commit", "Prove", "Reply"];
+const phaseIndex: Record<Stage, number> = {
+  ready: 0,
+  routed: 1,
+  committed: 2,
+  failed: 2,
+  proven: 3,
+  lost: 3,
+  replied: 3,
+};
+
 export function WritePath() {
   const [stage, step] = useState<Stage>("ready");
   const [title, note] = stages[stage];
   const done = !actions[stage].length;
+  const phase = phaseIndex[stage];
+  function state(index: number) {
+    if (index < phase || stage === "replied") return "complete";
+    if (index > phase) return "pending";
+    return done ? "failed" : "current";
+  }
   return (
     <section
       className="lab write-path"
@@ -368,6 +391,17 @@ export function WritePath() {
           <RotateCcw size={15} /> Reset
         </Button>
       </div>
+      <ol className="trace-steps" aria-label="Write stages">
+        {phases.map((name, index) => (
+          <li
+            key={name}
+            aria-current={phase === index ? "step" : undefined}
+            data-state={state(index)}
+          >
+            {name}
+          </li>
+        ))}
+      </ol>
       <Trace stage={stage} />
       <div className="write-note" role="status">
         <strong>

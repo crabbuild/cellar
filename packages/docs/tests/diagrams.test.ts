@@ -62,3 +62,41 @@ test("wide paths reflow without losing their branch labels", () => {
   assert.deepEqual(stacked.rows, original.rows);
   assert.equal(stacked.rows[1].detail, "Accepted");
 });
+
+test("only ordered exchanges use a numbered reading view", () => {
+  const sequence = layout(
+    "sequenceDiagram\nA->>B: Read\nB-->>A: Value",
+    "Request",
+  );
+  const flow = layout(
+    "graph TD\nA[Client] --> B[Server]\nA --> C[Cache]",
+    "Lookup",
+  );
+  assert.equal(
+    load(reader("a.svg", sequence))(".diagram").attr("data-kind"),
+    "sequence",
+  );
+  assert.equal(
+    load(reader("b.svg", flow))(".diagram").attr("data-kind"),
+    "flow",
+  );
+  const nodes = load(flow.svg, { xml: true });
+  assert.deepEqual(
+    nodes("[data-origin]")
+      .map((_, node) => nodes(node).attr("data-id"))
+      .get(),
+    ["A"],
+  );
+});
+
+test("the web palette keeps authored arrows, labels and dark paints intact", () => {
+  const image = describe(
+    '<svg viewBox="0 0 100 50"><desc>Write</desc><text fill="#cbd5e1">Write #cbd5e1</text><path stroke="#22d3ee" marker-end="url(#cyan)"/></svg>',
+    "Write",
+  );
+  const $ = load(image.svg, { xml: true });
+  assert.equal($("text").text(), "Write #cbd5e1");
+  assert.equal($("path").attr("marker-end"), "url(#cyan)");
+  assert.match($("path").attr("stroke")!, /var\(.+, #22d3ee\)/);
+  assert.match($("style").text(), /prefers-color-scheme: light/);
+});

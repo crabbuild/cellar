@@ -45,14 +45,20 @@
 .diagram [data-zoom] img {
   width: 100%;
   height: auto;
-  max-height: 510px;
+  max-height: var(--figure-height);
   object-fit: contain;
   margin: 0;
+  box-shadow: 0 -1px var(--line);
+  border-radius: 0;
 }
 .diagram-lines {
   display: block;
   overflow-wrap: anywhere;
-  padding: 4px 18px 16px;
+  padding: 10px var(--panel-space) 14px;
+  border-top: 1px solid var(--line);
+  background: var(--panel);
+  border-radius: inherit;
+  counter-reset: message;
 }
 .diagram-lines [role="listitem"] {
   display: flex;
@@ -60,6 +66,7 @@
   position: relative;
   padding-block: 6px;
   font-weight: 600;
+  counter-increment: message;
 }
 .diagram-lines [role="listitem"]::before {
   content: "";
@@ -78,6 +85,28 @@
   left: 4px;
   width: 2px;
   background: var(--dot);
+}
+/* Only sequences have a reading order. A line between two independent
+   graph edges would imply a relationship the author didn't specify. */
+.diagram:not([data-kind="sequence"]) [role="listitem"]::after {
+  display: none;
+}
+.diagram[data-kind="sequence"] [role="listitem"]::before {
+  content: counter(message);
+  flex-basis: 24px;
+  height: 24px;
+  margin-top: 0;
+  display: grid;
+  place-items: center;
+  font: 0.8125rem var(--mono);
+  color: var(--blue);
+  background: var(--soft);
+  border: 0;
+}
+.diagram[data-kind="sequence"] [role="listitem"]:not(:last-child)::after {
+  top: 30px;
+  bottom: -6px;
+  left: 11px;
 }
 .diagram-detail {
   display: block;

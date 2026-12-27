@@ -29,6 +29,25 @@ export function CopyButton({ value }: { value: string }) {
 }
 export function ArticleTools() {
   useEffect(() => {
+    // Reveal deep entries in the navigation without moving the article or
+    // disturbing the browser's scroll position for a fragment link.
+    const sidebar = document.querySelector<HTMLElement>(".side-links");
+    const current = sidebar?.querySelector<HTMLElement>(
+      '[aria-current="page"]',
+    );
+    const revealCurrent = new ResizeObserver(() => {
+      if (!sidebar?.clientHeight || !current?.offsetHeight) return;
+      const offset =
+        current.getBoundingClientRect().top -
+        sidebar.getBoundingClientRect().top;
+      if (
+        offset < 0 ||
+        offset + current.offsetHeight > sidebar.clientHeight - 24
+      )
+        sidebar.scrollTop += offset - sidebar.clientHeight / 2;
+    });
+    if (sidebar && current) revealCurrent.observe(sidebar);
+
     // The static document makes scrolling regions keyboard reachable.
     // Remove extra tab stops when the content fits, including after resize.
     const regions =
@@ -123,6 +142,7 @@ export function ArticleTools() {
     document.addEventListener("keydown", scrollRegion);
     document.addEventListener("click", onClick);
     return () => {
+      revealCurrent.disconnect();
       observer.disconnect();
       document.removeEventListener("keydown", scrollRegion);
       document.removeEventListener("click", onClick);
