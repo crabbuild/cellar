@@ -2,7 +2,7 @@
 
 use super::{checkpoint_packing as packing, objects::Object, *};
 use futures_util::{stream::FuturesOrdered, StreamExt};
-use std::io::Write;
+use std::{future::Future, io::Write};
 
 // Keep room for one more maximum-sized container before admitting a read
 // or polling the producer. Completed out-of-order results remain charged
@@ -59,6 +59,71 @@ pub(super) struct Chunk {
 struct ReadPlan {
     data: Vec<Chunk>,
     metadata: packing::Merge,
+}
+
+impl ReadPlan {
+    // Stage only verified, whole containers. Retire in wire order so a
+    // timed-out GET can resume at its own boundary without retransmitting
+    // any fragment already accepted by the physical receiver.
+    async fn stream_seed<Get, Check, SendPart>(
+        self,
+        mut window: Window,
+        read: impl Fn(Object) -> Get,
+        check: impl Fn() -> Check,
+        mut sink: impl FnMut(wire::Chunk) -> SendPart,
+    ) -> Result<()>
+    where
+        Get: Future<Output = Result<bytes::Bytes>>,
+        Check: Future<Output = Result<()>>,
+        SendPart: Future<Output = Result<()>>,
+    {
+        // A packed object never substitutes for the live upload hold.
+        // Fence every physical fragment, including metadata.
+        let mut deliver = async |part| {
+            check().await?;
+            sink(part).await
+        };
+        let mut metadata = self.metadata;
+        while let Some(page) = metadata.due() {
+            deliver(page).await?;
+        }
+        let mut remaining = self.data.into_iter();
+        let mut pending = FuturesOrdered::new();
+        let read = &read;
+        let result = async {
+            loop {
+                while !window.full() {
+                    let Some(chunk) = remaining.next() else { break };
+                    window.enter(chunk.object.length);
+                    pending.push_back(async move {
+                        // Only an immutable read is repeatable. Recheck the
+                        // upload fence on retry under the same seed deadline.
+                        let body = match read(chunk.object.clone()).await {
+                            Err(CellGroupArchiveError::Timeout) => read(chunk.object).await?,
+                            result => result?,
+                        };
+                        packing::unpack(chunk.parts, body).map_err(CellGroupArchiveError::from)
+                    });
+                }
+                let Some(parts) = pending.next().await else {
+                    return Ok(());
+                };
+                for part in parts? {
+                    deliver(part).await?;
+                    metadata.delivered();
+                    while let Some(page) = metadata.due() {
+                        deliver(page).await?;
+                    }
+                }
+                window.retire();
+            }
+        }
+        .await;
+        // Stop admission on any failure. Join the bounded reads already
+        // entered before releasing the operation's buffer reservation.
+        while pending.next().await.is_some() {}
+        result
+    }
 }
 
 impl Index {
@@ -225,7 +290,7 @@ impl CellGroupArchiveUpload {
         &self,
         domain: &impl CellGroupArchiveExecution,
         reference: &CellGroupArchiveReference,
-        mut sink: F,
+        sink: F,
     ) -> Result<()>
     where
         F: FnMut(wire::Chunk) -> Fut + Send,
@@ -241,30 +306,23 @@ impl CellGroupArchiveUpload {
                     .checkpoint_index(domain, reference, permit.clone())
                     .await?;
                 let metadata = if let Some(chunk) = index.metadata() {
-                    Some(self.seed_container(chunk).await?)
+                    Some(self.seed_container(&chunk.object).await?)
                 } else {
                     None
                 };
-                let ReadPlan { data, mut metadata } = index.reads(metadata)?;
-                // A packed object never substitutes for the live upload hold.
-                // Preserve the original per-fragment fence.
-                let mut deliver = async |part| {
-                    self.registry().pending(&self.ticket()).await?;
-                    sink(part).await
-                };
-                while let Some(page) = metadata.due() {
-                    deliver(page).await?;
-                }
-                for chunk in data {
-                    let bytes = self.seed_container(&chunk).await?;
-                    for part in packing::unpack(chunk.parts, bytes)? {
-                        deliver(part).await?;
-                        metadata.delivered();
-                        while let Some(page) = metadata.due() {
-                            deliver(page).await?;
-                        }
-                    }
-                }
+                let window = Window::new(packing::bundle_metadata(index.marker.root().cells()));
+                index
+                    .reads(metadata)?
+                    .stream_seed(
+                        window,
+                        |object| async move { self.seed_container(&object).await },
+                        || async {
+                            self.registry().pending(&self.ticket()).await?;
+                            Ok(())
+                        },
+                        sink,
+                    )
+                    .await?;
                 self.registry().pending(&self.ticket()).await?;
                 Ok(())
             }))
@@ -272,13 +330,10 @@ impl CellGroupArchiveUpload {
             .map_err(|_| CellGroupArchiveError::Stopped)?
     }
 
-    async fn seed_container(&self, chunk: &Chunk) -> Result<bytes::Bytes> {
+    async fn seed_container(&self, object: &Object) -> Result<bytes::Bytes> {
         self.registry().pending(&self.ticket()).await?;
-        self.allows_object(super::graph::Kind::Chunks, &chunk.object)?;
-        Ok(self
-            .get("chunks", &chunk.object, CONTAINER_BYTES)
-            .await?
-            .into())
+        self.allows_object(super::graph::Kind::Chunks, object)?;
+        Ok(self.get("chunks", object, CONTAINER_BYTES).await?.into())
     }
 
     /// Capture is supplied by the caller's node checkpoint pool. The bounded
@@ -665,6 +720,100 @@ impl CellGroupArchive {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn seed_plan() -> ReadPlan {
+        let fragment = |offset| packing::Fragment {
+            part: wire::Part::Header,
+            offset,
+            length: 4,
+            bytes: 1,
+        };
+        ReadPlan {
+            data: [0u8, 2, 3]
+                .into_iter()
+                .map(|n| Chunk {
+                    parts: vec![fragment(n.into())],
+                    object: Object::of([1; 32], 2 + u64::from(n), &[n]),
+                })
+                .collect(),
+            metadata: packing::Merge::new(
+                vec![1],
+                Some(packing::unpack(vec![fragment(1)], bytes::Bytes::from_static(&[1])).unwrap()),
+            ),
+        }
+    }
+
+    #[tokio::test]
+    async fn seed_resumes_only_the_timed_out_container_in_wire_order() {
+        let attempts = std::cell::RefCell::new([0; 4]);
+        let mut delivered = Vec::new();
+        let second_started = tokio::sync::Notify::new();
+        seed_plan()
+            .stream_seed(
+                Window::new(false),
+                |object| {
+                    let attempts = &attempts;
+                    let second_started = &second_started;
+                    async move {
+                        let n = (object.generation - 2) as usize;
+                        attempts.borrow_mut()[n] += 1;
+                        if n == 0 {
+                            second_started.notified().await;
+                        }
+                        if n == 2 && attempts.borrow()[n] == 1 {
+                            second_started.notify_one();
+                            return Err(CellGroupArchiveError::Timeout);
+                        }
+                        Ok(bytes::Bytes::from(vec![n as u8]))
+                    }
+                },
+                || std::future::ready(Ok(())),
+                |part| {
+                    delivered.push((part.offset, part.bytes[0]));
+                    std::future::ready(Ok(()))
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(attempts.into_inner(), [1, 0, 2, 1]);
+        assert_eq!(delivered, [(0, 0), (1, 1), (2, 2), (3, 3)]);
+    }
+
+    #[tokio::test]
+    async fn seed_never_retries_invalid_data_or_a_receiver_failure() {
+        for receiver in [false, true] {
+            let attempts = std::cell::Cell::new(0);
+            let mut delivered = 0;
+            let result = seed_plan()
+                .stream_seed(
+                    Window::new(false),
+                    |object| {
+                        let attempts = &attempts;
+                        async move {
+                            attempts.set(attempts.get() + 1);
+                            if !receiver && object.generation == 2 {
+                                return Err(CellGroupArchiveError::Invalid("object digest/length"));
+                            }
+                            Ok(bytes::Bytes::from_static(&[0]))
+                        }
+                    },
+                    || std::future::ready(Ok(())),
+                    |_| {
+                        delivered += 1;
+                        std::future::ready(Err(CellGroupArchiveError::Timeout))
+                    },
+                )
+                .await;
+            assert_eq!(attempts.get(), 2);
+            if receiver {
+                assert!(matches!(result, Err(CellGroupArchiveError::Timeout)));
+                assert_eq!(delivered, 1);
+            } else {
+                assert!(matches!(result, Err(CellGroupArchiveError::Invalid(_))));
+                assert_eq!(delivered, 0);
+            }
+        }
+    }
 
     #[test]
     fn ordered_window_reserves_space_before_entering_another_request() {

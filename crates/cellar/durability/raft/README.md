@@ -39,14 +39,10 @@ sequenceDiagram
     participant V as Other voters
     D->>S: Run the command on a private image
     S->>G: Changed pages, result and receipt
-    par Local disk
-        G->>E: Append and sync
-        E-->>G: Synced
-    and Network
-        G->>V: Append
-        V-->>G: Synced by one more voter
-    end
-    G->>G: Commit, apply, publish the new root
+    G->>E: Start local append and sync
+    G->>V: Replicate the append
+    Note over G,V: Count each voter only after its own sync
+    G->>G: On a durable majority, commit, apply and publish
     G-->>D: Receipt, durable at Quorum
     Note over D: At S3, wait for a checked archive copy too
 ```
@@ -60,7 +56,7 @@ Most bugs here come from trusting the wrong source. Each fact has one owner:
 
 | Fact | Decided by | Never by |
 | --- | --- | --- |
-| Who leads, and the order of writes | The group's `RawNode`, after its log is synced | A route, a hint or a health sample |
+| Who leads, and the order of writes | The group's `RawNode`, with a durable majority for commit | A route, a hint or a health sample |
 | Who may vote | Configuration entries in the group's own log | The fleet catalog or the directory |
 | Which data is current | The root marker in the log engine | Files that happen to be on disk |
 | Where a cell lives | The range directory, then the group itself | A cached route |

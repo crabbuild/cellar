@@ -119,3 +119,30 @@ fn a_growing_log_reports_its_share_before_it_refuses_writes() {
     assert_eq!(node.usage().unwrap().retained_entries, 245);
     assert!(!pressured[0] && pressured[9], "{pressured:?}");
 }
+
+#[test]
+fn writer_cleanup_cannot_refund_a_pending_append() {
+    let node = small();
+    let group = node.register(1, Charge::default()).unwrap();
+    let entry = Entry {
+        index: 2,
+        term: 1,
+        data: vec![1].into(),
+        ..Default::default()
+    };
+    let writer = group.reserve_entry(&entry).unwrap();
+    let write = writer.clone();
+    write
+        .enter_persistence(crate::raft::completion::entry_digest(&entry).unwrap())
+        .unwrap();
+    writer.release().unwrap();
+    drop(writer);
+    assert_eq!(group.usage().unwrap().reserved_entries, 1);
+    group
+        .publish(Charge::entry(&entry).unwrap(), &[write])
+        .unwrap();
+    let usage = group.usage().unwrap();
+    assert_eq!(usage.retained_entries, 1);
+    assert_eq!(usage.reserved_entries, 0);
+    assert_eq!(node.usage().unwrap(), usage);
+}

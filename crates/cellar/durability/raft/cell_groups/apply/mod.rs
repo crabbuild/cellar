@@ -267,8 +267,9 @@ impl CellGroupApplier {
         }
         let cache = self.group.read().map_err(storage)?;
         if cache.serving_manifest() != Some(work.base.marker())
-            || !work.ticket.covers_committed_entry(&self.group, &cache)
-            || cache.entries.get(&work.entry.index) != Some(&work.entry)
+            || !work
+                .ticket
+                .covers_committed_entry(&self.group, &cache, &work.entry)
             || !cache.membership.permits_group(self.group.identity())
         {
             return Err(ExecutionError::Invalid("group apply committed base"));

@@ -1271,12 +1271,19 @@ impl CellGroupRuntime {
         index: u64,
         pool: CellGroupCheckpointPool,
     ) -> Result<(), CellGroupCheckpointError> {
-        let source = self.capture_checkpoint(history, &pool).await?;
-        if source.marker().position().index.get() != index {
+        // Compact the exact written cut the controller selected. Asking for
+        // the latest applied root can force a newer seal on busy groups.
+        let written = self
+            .written_root(history)
+            .await
+            .map_err(CellGroupCheckpointError::Authority)?;
+        if written.marker().position().index.get() != index {
             return Err(CellGroupCheckpointError::Authority(
                 RuntimeError::StaleCompletion,
             ));
         }
+        let group = self.log().cell_group(&history)?;
+        let source = pool.capture_owner(&group, &written)?;
         self.publish_covered(history, source.prepare_publication()?)
             .await
             .map_err(CellGroupCheckpointError::Authority)
