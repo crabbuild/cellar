@@ -112,6 +112,8 @@ pub struct Config {
     template_memory: Arc<template_memory::Budget>,
     #[cfg(feature = "unkernel-wasmtime")]
     governor: Option<Arc<governor::Governor>>,
+    #[cfg(feature = "unkernel-wasmtime")]
+    volume_mib: usize,
     memory_mib: u32,
     max_guests: usize,
     lifetime: Duration,
@@ -176,6 +178,8 @@ impl Config {
             template_memory: Arc::new(template_memory::Budget::new(usize::MAX, usize::MAX)),
             #[cfg(feature = "unkernel-wasmtime")]
             governor: None,
+            #[cfg(feature = "unkernel-wasmtime")]
+            volume_mib: 8,
             memory_mib: 96,
             max_guests: 4,
             lifetime: Duration::from_secs(600),
@@ -257,6 +261,15 @@ impl Config {
             self.routes.insert(name.to_owned(), endpoint).is_none(),
             "duplicate egress alias"
         );
+        Ok(self)
+    }
+
+    /// Maximum materialized 4 KiB blocks per durable data disk, measured
+    /// in MiB. Defaults to 8. This working set is additional to guest RAM.
+    #[cfg(feature = "unkernel-wasmtime")]
+    pub fn volume_limit_mib(mut self, mib: usize) -> Result<Self> {
+        ensure!((1..=wasm::MAX_VOLUME_MIB).contains(&mib), Validation);
+        self.volume_mib = mib;
         Ok(self)
     }
 

@@ -2,15 +2,16 @@
 
 //! Volume publication is a generation-checked SQLite write in the owning cell.
 use super::{
-    wasm::{Disk, MAX_IMAGE},
+    wasm::{Disk, MAX_VOLUME_MIB},
     Unkernel,
 };
 use crate::Validation;
 use anyhow::{ensure, Context as _, Result};
 use cellar::sdk::{storage::SqlValue, Context, Storage, TransactionStorage};
 
-// Leave room for row metadata under the default SQLite value and cursor limits.
-const CHUNK: usize = 1024 * 1024;
+use sha2::{Digest, Sha256};
+
+const SNAPSHOTS: i64 = 64;
 
 pub(super) fn validate(name: &str) -> Result<()> {
     ensure!(
@@ -30,19 +31,43 @@ fn open(context: &Context, name: &str) -> Result<Storage> {
         part INTEGER NOT NULL, image BLOB NOT NULL, PRIMARY KEY(name,snapshot,part))",
         &[],
     )?;
+    db.sql(
+        "CREATE TABLE IF NOT EXISTS unkernel_volume_chunks (
+           digest BLOB PRIMARY KEY, header BLOB NOT NULL, data BLOB NOT NULL) WITHOUT ROWID",
+        &[],
+    )?;
+    db.sql(
+        "CREATE INDEX IF NOT EXISTS unkernel_volume_refs ON unkernel_volumes(image)",
+        &[],
+    )?;
     Ok(db)
 }
 
-fn read(db: &Storage, name: &str, snapshot: &str) -> Result<Option<(i64, Vec<u8>)>> {
+fn reclaim(db: &Storage) -> Result<()> {
+    db.sql(
+        "DELETE FROM unkernel_volume_chunks WHERE NOT EXISTS
+        (SELECT 1 FROM unkernel_volumes WHERE image=unkernel_volume_chunks.digest)",
+        &[],
+    )?;
+    Ok(())
+}
+
+// Part zero checks the ordered list of region checksums. A LEFT JOIN
+// keeps a missing last chunk distinguishable from a shorter disk.
+fn read(db: &Storage, name: &str, snapshot: &str, limit: usize) -> Result<Option<(i64, Disk)>> {
     let mut cursor = db.sql_cursor(
-        "SELECT generation,part,image FROM unkernel_volumes
-         WHERE name=? AND snapshot=? ORDER BY part",
+        "SELECT v.generation,v.part,v.image,c.header,c.data FROM unkernel_volumes v
+         LEFT JOIN unkernel_volume_chunks c ON v.part>0 AND v.image=c.digest
+         WHERE v.name=? AND v.snapshot=? ORDER BY v.part",
         &[name.into(), snapshot.into()],
     )?;
-    let mut bytes = Vec::new();
+    let disk = Disk::new(limit);
     let mut generation = None;
+    let mut expected = Vec::new();
+    let mut manifest = Sha256::new();
+    let mut index = 0;
     while let Some(row) = cursor.next_raw()? {
-        let [SqlValue::Integer(version), SqlValue::Integer(part), SqlValue::Blob(data)] =
+        let [SqlValue::Integer(version), SqlValue::Integer(part), SqlValue::Blob(key), header, data] =
             row.as_slice()
         else {
             anyhow::bail!("invalid volume record")
@@ -51,21 +76,28 @@ fn read(db: &Storage, name: &str, snapshot: &str) -> Result<Option<(i64, Vec<u8>
             *version > 0 && *generation.get_or_insert(*version) == *version,
             "invalid volume generation"
         );
-        ensure!(
-            bytes.len().is_multiple_of(CHUNK)
-                && *part == (bytes.len() / CHUNK) as i64
-                && (1..=CHUNK).contains(&data.len())
-                && data.len() <= MAX_IMAGE - bytes.len(),
-            "invalid volume chunk"
-        );
-        bytes.extend_from_slice(data);
+        ensure!(*part == index && key.len() == 32, "invalid volume manifest");
+        if index == 0 {
+            expected.clone_from(key);
+        } else {
+            let (SqlValue::Blob(header), SqlValue::Blob(bytes)) = (header, data) else {
+                anyhow::bail!("missing volume region")
+            };
+            disk.load_region(header, bytes, key)?;
+            manifest.update(key);
+        }
+        index += 1;
     }
-    Ok(generation.map(|version| (version, bytes)))
+    ensure!(
+        generation.is_none() || expected.as_slice() == manifest.finalize().as_slice(),
+        "invalid volume manifest checksum"
+    );
+    Ok(generation.map(|version| (version, disk)))
 }
 
 // A failed generation check or chunk insert rolls the deletion back. Restoring
 // a snapshot always advances the current generation, never the snapshot's.
-fn replace(tx: &TransactionStorage, name: &str, expected: Option<i64>, bytes: &[u8]) -> Result<()> {
+fn replace(tx: &TransactionStorage, name: &str, expected: Option<i64>, disk: Disk) -> Result<()> {
     let db = tx.storage();
     let (_, rows, _) = db.sql(
         "DELETE FROM unkernel_volumes WHERE name=? AND snapshot='' RETURNING generation",
@@ -89,23 +121,39 @@ fn replace(tx: &TransactionStorage, name: &str, expected: Option<i64>, bytes: &[
     let generation = previous
         .checked_add(1)
         .context("volume generation exhausted")?;
-    for (part, chunk) in bytes.chunks(CHUNK).enumerate() {
+    let insert_ref = |part: i64, key: Vec<u8>| -> Result<()> {
         let mut insert = db.sql_cursor(
             "INSERT INTO unkernel_volumes (name,snapshot,generation,part,image)
              VALUES (?,'',?,?,?)",
-            &[
-                name.into(),
-                generation.into(),
-                (part as i64).into(),
-                chunk.to_vec().into(),
-            ],
+            &[name.into(), generation.into(), part.into(), key.into()],
         )?;
         ensure!(
             insert.next_raw()?.is_none() && insert.rows_written() == 1,
             "volume chunk was not written"
         );
-    }
-    Ok(())
+        Ok(())
+    };
+    let mut manifest = Sha256::new();
+    let mut part = 0i64;
+    disk.finish(|key,header,data|{
+        // Avoid rewriting an existing chunk. Reject corrupt content even
+        // when its key was present before this transaction.
+        let values=[SqlValue::Blob(key.clone()),SqlValue::Blob(header),SqlValue::Blob(data)];
+        let mut insert=db.sql_cursor(
+            "INSERT INTO unkernel_volume_chunks(digest,header,data) VALUES(?,?,?) ON CONFLICT(digest) DO NOTHING",
+            &values)?;
+        ensure!(insert.next_raw()?.is_none(),"unexpected volume row");
+        if insert.rows_written()==0 {
+            drop(insert);
+            let (_,rows,_)=db.sql("SELECT 1 FROM unkernel_volume_chunks WHERE digest=? AND header=? AND data=?", &values)?;
+            ensure!(rows.len()==1,"corrupt shared volume region");
+        }
+        manifest.update(&key);
+        part+=1;
+        insert_ref(part,key)
+    })?;
+    insert_ref(0, manifest.finalize().to_vec())?;
+    reclaim(db)
 }
 
 pub(super) struct Volume {
@@ -115,12 +163,10 @@ pub(super) struct Volume {
 }
 
 impl Volume {
-    pub(super) fn load(context: &Context, name: &str) -> Result<Self> {
+    pub(super) fn load(context: &Context, name: &str, limit: usize) -> Result<Self> {
         let db = open(context, name)?;
-        let (generation, disk) = match read(&db, name, "")? {
-            Some((generation, bytes)) => (generation, Disk::restore(&bytes)?),
-            None => (0, Disk::default()),
-        };
+        let (generation, disk) =
+            read(&db, name, "", limit)?.unwrap_or_else(|| (0, Disk::new(limit)));
         Ok(Self {
             name: name.into(),
             generation,
@@ -129,15 +175,19 @@ impl Volume {
     }
 
     pub(super) fn publish(self, tx: &TransactionStorage) -> Result<()> {
-        replace(tx, &self.name, Some(self.generation), &self.disk.finish())
+        replace(tx, &self.name, Some(self.generation), self.disk)
     }
 }
 
 impl Unkernel {
-    /// Copy the last committed disk image. Snapshot names are immutable within a volume.
+    /// Pin the committed regions. Each volume retains up to 64 immutable snapshots.
     pub async fn snapshot_volume(context: &Context, name: &str, snapshot: &str) -> Result<()> {
         validate(snapshot)?;
         let db = open(context, name)?;
+        db.transaction_sync(|tx| {
+        let db=tx.storage();
+        let (_,count,_)=db.sql("SELECT count(DISTINCT snapshot) FROM unkernel_volumes WHERE name=? AND snapshot<>''",&[name.into()])?;
+        ensure!(count[0][0].as_i64().is_some_and(|n| n<SNAPSHOTS),"volume snapshot limit reached");
         let (_, rows, _) = db.sql(
             "INSERT INTO unkernel_volumes
             SELECT name,?,generation,part,image FROM unkernel_volumes WHERE name=? AND snapshot=''
@@ -145,6 +195,8 @@ impl Unkernel {
             &[snapshot.into(), name.into()],
         )?;
         ensure!(!rows.is_empty(), "missing volume");
+        Ok(())
+        })?;
         db.sync().await
     }
 
@@ -154,10 +206,9 @@ impl Unkernel {
         validate(snapshot)?;
         let db = open(context, name)?;
         db.transaction_sync(|tx| {
-            let (_, bytes) =
-                read(tx.storage(), name, snapshot)?.context("missing volume snapshot")?;
-            Disk::restore(&bytes)?;
-            replace(tx, name, None, &bytes)
+            let (_, disk) = read(tx.storage(), name, snapshot, MAX_VOLUME_MIB)?
+                .context("missing volume snapshot")?;
+            replace(tx, name, None, disk)
         })?;
         db.sync().await
     }
@@ -166,11 +217,15 @@ impl Unkernel {
     pub async fn delete_snapshot(context: &Context, name: &str, snapshot: &str) -> Result<()> {
         validate(snapshot)?;
         let db = open(context, name)?;
-        let (_, rows, _) = db.sql(
-            "DELETE FROM unkernel_volumes WHERE name=? AND snapshot=? RETURNING generation",
-            &[name.into(), snapshot.into()],
-        )?;
-        ensure!(!rows.is_empty(), "missing volume snapshot");
+        db.transaction_sync(|tx| {
+            let db = tx.storage();
+            let (_, rows, _) = db.sql(
+                "DELETE FROM unkernel_volumes WHERE name=? AND snapshot=? RETURNING generation",
+                &[name.into(), snapshot.into()],
+            )?;
+            ensure!(!rows.is_empty(), "missing volume snapshot");
+            reclaim(db)
+        })?;
         db.sync().await
     }
 }

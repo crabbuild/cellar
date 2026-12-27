@@ -126,10 +126,12 @@ On exit zero, Cellar syncs the guest, stops it and publishes the changed blocks
 in `unkernel_volumes`. A concurrent write or restore rejects a stale writer.
 A nonzero exit or interrupted command discards its private disk.
 
-Each disk allows 8 MiB of changed blocks including ext4 metadata, even if Linux
-reports more free space. Cellar stores the checksummed image in binary chunks
-of at most 1 MiB in one transaction. Each snapshot stores another copy.
-Budget SQLite space for page indexes, checksums and transaction overhead.
+Each 4 GiB disk defaults to 8 MiB of changed blocks including ext4 metadata.
+Use `Config::volume_limit_mib` for 1–256 MiB. Budget that working set in
+addition to guest RAM. SQLite stores only changed 4 KiB pages, grouped by
+1 MiB logical region. Up to 64 named snapshots per volume share unchanged
+regions. Publication and snapshot deletion reclaim unreferenced regions.
+Checksums cover each region and the ordered list of references.
 
 With `run_once`, the volume update and completion receipt share a transaction.
 A missing acknowledgement can still mean both committed. Check the receipt
