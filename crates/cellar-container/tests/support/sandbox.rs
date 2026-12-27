@@ -82,7 +82,66 @@ pub(super) async fn invoke(provider: &Unkernel, ctx: &Context, phase: &str) -> R
                 "{server:?}"
             );
             ensure!(group.generation() == 2);
-            group.delete().await?;
+            let session = group.session(Duration::from_secs(10)).await?;
+            let cat = session
+                .spawn(
+                    ctx,
+                    [
+                        "sh",
+                        "-ec",
+                        "cat > /tmp/session; cat /tmp/session; printf error >&2",
+                    ],
+                )
+                .await?;
+            ensure!(!session.quiescent());
+            cat.write_stdin(ctx, b"one").await?;
+            cat.write_stdin(ctx, b"two").await?;
+            cat.close_stdin(ctx).await?;
+            ensure!(cat.stdout(ctx).await? == b"onetwo");
+            ensure!(cat.stderr(ctx).await? == b"error");
+            ensure!(cat.wait(ctx).await? == 0);
+            let server = session
+                .spawn(
+                    ctx,
+                    ["sh", "-ec", "printf 'ready' | timeout 8 nc -l -p 7010"],
+                )
+                .await?;
+            let mut stream = session.connect_tcp(ctx, 7010).await?;
+            stream.write_all(ctx, b"ping").await?;
+            stream.write_all(ctx, b"pong").await?;
+            let mut response = Vec::new();
+            while response.len() < 5 {
+                let chunk = stream.read_chunk(ctx).await?;
+                ensure!(!chunk.is_empty());
+                response.extend(chunk);
+            }
+            ensure!(response == b"ready");
+            stream.close();
+            let mut received = Vec::new();
+            loop {
+                let data = server.stdout(ctx).await?;
+                if data.is_empty() {
+                    break;
+                }
+                received.extend(data);
+            }
+            ensure!(received == b"pingpong" && server.wait(ctx).await? == 0);
+            ensure!(session.quiescent());
+            let mut ws = session.commit(ctx).await?;
+            ensure!(ws.generation() == 3);
+            ensure!(ws.run(ctx, shell("cat /tmp/session")).await?.stdout == b"onetwo");
+            ws.delete(ctx).await?;
+            let session = provider
+                .sandbox(ctx, "stale")
+                .await?
+                .session(Duration::from_secs(5))
+                .await?;
+            let process = session.spawn(ctx, ["cat"]).await?;
+            let new_owner = provider.workspace(ctx, "stale").await?;
+            ensure!(process.write_stdin(ctx, b"late").await.is_err());
+            drop(process);
+            drop(session);
+            new_owner.delete(ctx).await?;
         }
         "sdk-file" => {
             let mut file = provider.sandbox(ctx, "transfer").await?;
