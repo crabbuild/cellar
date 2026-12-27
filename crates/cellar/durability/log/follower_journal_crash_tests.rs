@@ -52,6 +52,7 @@ enum Step {
 #[derive(Default)]
 struct Log {
     steps: Vec<Step>,
+    journal_reads: usize,
     files: Vec<Vec<u8>>,
     names: BTreeMap<PathBuf, usize>,
     directories: BTreeSet<PathBuf>,
@@ -283,7 +284,10 @@ impl HostFileIo for RecordedFile {
     }
 
     fn read_exact_at(&mut self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
-        let log = self.recorder.log();
+        let mut log = self.recorder.log();
+        if len == SIZE {
+            log.journal_reads += 1;
+        }
         let bytes = log.files[self.file].get(offset as usize..offset as usize + len);
         bytes
             .map(<[u8]>::to_vec)
@@ -597,7 +601,10 @@ async fn record_appends() -> anyhow::Result<Recording> {
         if seq % 5 == 3 {
             store.publish_end(LEADER)?;
         }
-        store.keep_up(LEADER);
+        // Drive the burst without letting wall time turn it into a pause.
+        if !store.due_upkeep(0, &BTreeSet::new()).0.is_empty() {
+            store.keep_up(LEADER);
+        }
         let upkeep = taken().into_iter();
         recording
             .upkeep
@@ -757,6 +764,47 @@ async fn an_append_takes_one_sync_even_when_it_turns_to_the_other_file() -> anyh
     assert_eq!(upkeep.iter().filter(|(_, step)| is_fill(step)).count(), 2);
     assert_eq!(upkeep.iter().filter(|(_, step)| created(step)).count(), 1);
     Ok(())
+}
+
+#[tokio::test]
+async fn retirement_and_refill_share_one_journal_read() -> anyhow::Result<()> {
+    in_domain(async {
+        for pause in [false, true] {
+            let recorder = Recorder::default();
+            let store = recorder.store();
+            store.persist(
+                LEADER,
+                FollowerState {
+                    fragment_epoch: 7,
+                    ..Default::default()
+                },
+            )?;
+            for seq in 1..=18 {
+                assert!(store.append(request(seq)).await.ok);
+                if pause && seq == 12 {
+                    // Pause just after the turn, before a spare is due.
+                    let mut journals = store.journals.lock().unwrap();
+                    journals.get_mut(LEADER).unwrap().unpublished_ms = Some(0);
+                    drop(journals);
+                    store.keep_up(LEADER);
+                    assert!(store.journals.lock().unwrap()[LEADER].retired.is_none());
+                }
+                if !store.due_upkeep(0, &BTreeSet::new()).0.is_empty() {
+                    store.keep_up(LEADER);
+                }
+            }
+            assert!(store.journals.lock().unwrap()[LEADER].spare);
+            let log = recorder.log();
+            assert_eq!(log.journal_reads, 1);
+            let refill = log.steps.iter().filter(|step| is_fill(step)).nth(2);
+            let Some(Step::Write(_, _, bytes)) = refill else {
+                anyhow::bail!("missing refill");
+            };
+            assert_eq!(bytes.len() == SIZE, pause);
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// Each shard crashes at its own points, and upkeep overlaps in another order.

@@ -60,8 +60,8 @@ flowchart LR
     C -.-> F["After a full file:<br/>move its rows to a batch,<br/>blank it for its next turn"]
 ```
 
-Upkeep reads the spent file, blanks changed blocks in up to eight ranges
-and syncs the file and directory before marking it ready.
+At half capacity, upkeep checkpoints the spent file and uses that read to blank up to eight ranges.
+After a separate checkpoint it blanks the whole file. File and directory syncs precede the ready mark.
 
 A hash chain across both files distinguishes interrupted appends from damage.
 
