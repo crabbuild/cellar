@@ -17,10 +17,11 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 @contextmanager
-def serve(host, directory, env):
+def serve(host, directory, env, *, crash=False):
     with subprocess.Popen(
         [host, directory], cwd=ROOT, stdout=subprocess.PIPE, text=True, env=env
     ) as process:
+        expected_exit = 0
         try:
             with selectors.DefaultSelector() as poller:
                 poller.register(process.stdout, selectors.EVENT_READ)
@@ -30,8 +31,15 @@ def serve(host, directory, env):
             if not url.startswith("http://127.0.0.1:"):
                 raise RuntimeError(f"expected loopback endpoint, got {url!r}")
             yield url
+            if crash:
+                # Only kill our private fixture after the client received its
+                # commit acknowledgement. No drain or checkpoint-on-stop.
+                if process.poll() is not None:
+                    raise RuntimeError("host exited before crash injection")
+                process.kill()
+                expected_exit = -signal.SIGKILL
         finally:
-            if process.poll() is None:
+            if not expected_exit and process.poll() is None:
                 process.send_signal(signal.SIGINT)
             try:
                 process.wait(timeout=60)
@@ -39,7 +47,7 @@ def serve(host, directory, env):
                 process.kill()
                 process.wait()
                 raise
-            if process.returncode:
+            if process.returncode != expected_exit:
                 raise RuntimeError(f"sandbox host exited with {process.returncode}")
 
 
@@ -82,9 +90,15 @@ def run(cli, host, root):
         assert output["result"]["exit_code"] == 0
         assert base64.b64decode(output["result"]["stdout_base64"]) == b"Linux\n"
         assert not call("hibernate", "main")["resident"]
-    with serve(host, directory, node) as url:
+    with serve(host, directory, node, crash=True) as url:
         assert call("inspect", "main")["generation"] == 1
-        for name, expected in [("main", data), ("branch", b"changed\n")]:
+        saved = call("exec", "branch", "--", "sh", "-ec", "echo durable >>/tmp/item")
+        assert saved["result"]["exit_code"] == 0 and saved["resident"]
+    with serve(host, directory, node) as url:
+        recovered = call("inspect", "branch")
+        assert recovered["generation"] == saved["generation"] and not recovered["resident"]
+        assert call("inspect", "main")["generation"] == 1
+        for name, expected in [("main", data), ("branch", b"changed\ndurable\n")]:
             target = root / name
             assert call("download", name, "/tmp/item", target)["bytes"] == len(expected)
             assert target.read_bytes() == expected
@@ -93,7 +107,7 @@ def run(cli, host, root):
             deleted = call("destroy", name)
             assert deleted["result"]["kind"] == "destroyed"
             call("inspect", name, refused=True)
-    print("sandbox CLI passed authorization, epoch, binary transfer, fork, execution, restart and destroy")
+    print("sandbox CLI passed authorization, epoch, binary transfer, fork, execution, restart, crash recovery and destroy")
 
 
 if __name__ == "__main__":

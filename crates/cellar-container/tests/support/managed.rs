@@ -140,6 +140,21 @@ async fn exercise_fleet(image: Arc<Image>, core: tokio::runtime::Handle) -> Resu
         )
         .await?;
     ensure!(saved.resident && saved.generation == 1);
+    // Invalid input must not evict the committed guest or advance its head.
+    let invalid = client
+        .call(
+            "project",
+            epoch,
+            Command::Upload {
+                path: "/tmp/item".into(),
+                base64: "!!".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+    ensure!(invalid.to_string().starts_with("400"), "{invalid:#}");
+    let untouched = client.call("project", epoch, Command::Inspect).await?;
+    ensure!(untouched.resident && untouched.generation == saved.generation);
     let child = client
         .call(
             "project",

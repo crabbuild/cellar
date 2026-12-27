@@ -201,8 +201,12 @@ jobs:
           python3 tools/qualification/unkernel/fetch.py
           cargo build --locked -p cellar-main -p cellar-container --features cellar-container/unkernel-wasmtime \
             --bin cellar --example unkernel-sandbox
-      - name: Run the client against two host processes in sequence
+      - name: Verify sandbox CLI recovery after graceful restart and forced host exit
         run: python3 examples/native-unkernel/sandbox_smoke.py
+      - name: Check admission bounds and dropped-call accounting
+        run: |
+          cargo test --locked -p cellar-container --features unkernel-wasmtime --lib -- \
+            workspace::request::tests workspace::activity::tests
       - name: Recover a sandbox on a surviving fleet node
         shell: bash
         run: |
