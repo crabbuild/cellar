@@ -3,7 +3,7 @@
 //! Client for an application-authorized Linux sandbox cell.
 use crate::{
     cli_output::{Format, Output},
-    sdk::linux_sandbox::{Command, Outcome, Reply, Request, MAX_MESSAGE, MAX_PAYLOAD},
+    sdk::linux_sandbox::{Client, Command, Outcome, Request, MAX_PAYLOAD},
 };
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -11,7 +11,6 @@ use std::{
     fs,
     io::{Read, Write},
     path::PathBuf,
-    time::Duration,
 };
 
 const HELP: &str = "cellar sandbox --endpoint URL [--epoch N] ACTION NAME [ARGS...]
@@ -40,19 +39,7 @@ fn parse(args: Vec<String>) -> Result<Call> {
     let mut args = args.into_iter().peekable();
     ensure!(args.next().as_deref() == Some("--endpoint"), HELP);
     let endpoint = url::Url::parse(&args.next().context(HELP)?)?;
-    let local = match endpoint.host() {
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        _ => false,
-    };
-    ensure!(
-        endpoint.host().is_some()
-            && endpoint.username().is_empty()
-            && endpoint.password().is_none()
-            && endpoint.fragment().is_none()
-            && (endpoint.scheme() == "https" || (local && endpoint.scheme() == "http")),
-        "expected HTTPS or a numeric HTTP loopback endpoint without credentials"
-    );
+    Client::validate_endpoint(&endpoint)?;
     let expected_epoch = if args.peek().is_some_and(|a| a == "--epoch") {
         args.next();
         Some(args.next().context(HELP)?.parse()?)
@@ -118,68 +105,20 @@ pub(super) async fn run(args: Vec<String>) -> Result<()> {
         return output.help(HELP);
     }
     let call = parse(args)?;
-    let body = serde_json::to_vec(&call.request)?;
-    ensure!(body.len() <= MAX_MESSAGE, "command exceeds sandbox limit");
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .timeout(Duration::from_secs(90))
-        .build()?;
-    let mut request = client
-        .post(call.endpoint)
-        .header("content-type", "application/json")
-        .body(body);
-    if let Some(token) = std::env::var_os("CELLAR_SANDBOX_TOKEN") {
-        let token = token.to_str().context("invalid sandbox token")?;
-        ensure!(!token.is_empty(), "empty sandbox token");
-        request = request.bearer_auth(token);
-    }
-    let mut response = request
-        .send()
-        .await
-        .context("sandbox response lost, inspect state before retrying")?;
-    ensure!(
-        response.status().is_success(),
-        "sandbox returned {}, inspect state before retrying",
-        response.status()
-    );
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        ensure!(
-            chunk.len() <= MAX_MESSAGE - bytes.len(),
-            "oversized sandbox response"
-        );
-        bytes.extend_from_slice(&chunk);
-    }
-    let mut reply: Reply = serde_json::from_slice(&bytes)?;
-    let expected = match &call.request.command {
-        Command::Fork { destination } => destination,
-        _ => &call.request.name,
-    };
-    ensure!(
-        reply.name == *expected && call.request.expected_epoch.is_none_or(|e| reply.epoch == e),
-        "sandbox acknowledgement mismatch"
-    );
-    match (&call.request.command, &mut reply.result) {
-        (Command::Download { .. }, Outcome::File { base64 }) => {
-            let data = STANDARD.decode(base64.as_bytes())?;
-            ensure!(data.len() <= MAX_PAYLOAD, "oversized file");
-            let mut file = fs::File::create_new(call.download.context("missing destination")?)?;
-            file.write_all(&data)?;
-            file.sync_all()?;
-            return output.line(format_args!("{}",serde_json::json!({"name":reply.name,"epoch":reply.epoch,"generation":reply.generation,"bytes":data.len()})));
-        }
-        (Command::Destroy, Outcome::Destroyed)
-        | (Command::Exec { .. }, Outcome::Executed { .. })
-        | (
-            Command::Create
-            | Command::Upload { .. }
-            | Command::Inspect
-            | Command::Fork { .. }
-            | Command::Hibernate,
-            Outcome::Ready,
-        ) => {}
-        _ => bail!("unexpected sandbox acknowledgement"),
+    let token = std::env::var_os("CELLAR_SANDBOX_TOKEN");
+    let token = token
+        .as_ref()
+        .map(|value| value.to_str().context("invalid sandbox token"))
+        .transpose()?;
+    let reply = Client::new(call.endpoint, token)?
+        .execute(&call.request)
+        .await?;
+    if let Outcome::File { base64 } = &reply.result {
+        let data = STANDARD.decode(base64.as_bytes())?;
+        let mut file = fs::File::create_new(call.download.context("missing destination")?)?;
+        file.write_all(&data)?;
+        file.sync_all()?;
+        return output.line(format_args!("{}",serde_json::json!({"name":reply.name,"epoch":reply.epoch,"generation":reply.generation,"bytes":data.len()})));
     }
     output.line(format_args!("{}", serde_json::to_string(&reply)?))
 }
