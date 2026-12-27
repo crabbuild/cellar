@@ -260,12 +260,16 @@ async fn probe(
         }
         Ok::<_, anyhow::Error>(())
     };
-    let result = tokio::time::timeout(Duration::from_secs(seconds * 10 + 20), async {
-        tokio::try_join!(host.call("test", "POST", Default::default()), serve)
-    })
-    .await;
+    let domain = cellar::sdk::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let result = domain
+        .run(cellar::asyncrt::timeout(
+            Duration::from_secs(seconds * 10 + 20),
+            async { tokio::try_join!(host.call("test", "POST", Default::default()), serve) },
+        ))
+        .await;
+    domain.shutdown().await;
     host.shutdown().await?;
-    ensure!(result??.0 == "passed");
+    ensure!(result???.0 == "passed");
     Ok(())
 }
 

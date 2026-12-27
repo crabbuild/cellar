@@ -174,11 +174,7 @@ impl Unkernel {
         reserve_mib: usize,
     ) -> Result<usize> {
         let config = &self.host.config;
-        let image = match &config.runtime {
-            Runtime::Wasmtime(image) => image,
-            #[cfg(feature = "unkernel")]
-            Runtime::Node { .. } => anyhow::bail!(Validation),
-        };
+        let image = config.runtime.image().ok_or(Validation)?;
         let limits = config.governor.as_ref().ok_or(Validation)?.limits;
         let ram = (config.memory_mib as usize) << 20;
         let cpus = image.virtual_cpus() as usize;
