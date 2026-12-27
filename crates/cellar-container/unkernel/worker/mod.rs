@@ -217,6 +217,7 @@ async fn exchange(
                 .context("missing worker output")?,
         )?;
         stdin.write_all(&frame).await?;
+        drop(frame);
         drop(stdin);
         let mut bytes = Vec::new();
         stdout

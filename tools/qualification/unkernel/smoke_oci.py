@@ -1,5 +1,5 @@
 # Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
-"""Package a local linux/arm64 Debian image and run it without host executables."""
+"""Package ARM64 images and run their launchers with an empty host PATH."""
 
 import argparse
 import json
@@ -11,9 +11,17 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[3]
 
 
-def check(cli, binary, kernel, image, builder, parent, pull=False):
+def check(cli, binary, kernel, image, builder, parent, pull=False, alpine=None):
     with tempfile.TemporaryDirectory(dir=parent) as directory:
         root = Path(directory).resolve()
+        rejected = root / "unpinned"
+        refused = subprocess.run(
+            [cli, "image", "build", "--pull", "--from", "docker.io/library/debian:bookworm-slim",
+             "--name", "unpinned", "--output", rejected, "--json"],
+            cwd=root, capture_output=True, timeout=30,
+        )
+        if not refused.returncode or b"pinned registry digest" not in refused.stderr or rejected.exists():
+            raise RuntimeError("mutable registry reference was not rejected before publication")
         bundle = root / "debian"
         built = json.loads(subprocess.check_output(
             [cli, "image", "build", *(["--pull"] if pull else []), "--from", image, "--builder", builder, "--name", "debian",
@@ -64,6 +72,48 @@ def check(cli, binary, kernel, image, builder, parent, pull=False):
         if result != [expected]:
             raise RuntimeError(f"unexpected non-root execution: {result!r}")
 
+        # Image defaults and explicit argv must both preserve the user, image
+        # environment, entrypoint and working directory without shell expansion.
+        cmd = ['id -u', 'id -g', 'id -G', 'pwd', 'echo "$CHECK"', 'echo "$1"']
+        entry = ["/bin/sh", "-ec", "; ".join(cmd), "worker"]
+        (context / "Dockerfile").write_text(
+            "FROM debian:bookworm-slim\nWORKDIR /tmp\nUSER nobody\nENV CHECK=cellar\n"
+            f"ENTRYPOINT {json.dumps(entry)}\n" + 'CMD ["image default"]\n'
+        )
+        named = json.loads(subprocess.check_output(
+            [cli, "image", "build", context, "--builder", builder, "--name", "named",
+             "--size-mib", "128", "--json"], cwd=root, timeout=600,
+        ))
+        for key, command, text in [("default", [], "image default"), ("override", [literal], literal)]:
+            result = json.loads(subprocess.check_output(
+                [binary.resolve(), "oci", "run", key, kernel.resolve(), named["rootfs"],
+                 named["sha256"], *command], cwd=root, env=offline, timeout=180,
+            ))
+            expected["stdout"] = f"65534\n65534\n65534\n/tmp\ncellar\n{text}\n"
+            if result != [expected]:
+                raise RuntimeError(f"unexpected named user or entrypoint output: {result!r}")
+
+        if alpine:
+            bundle = root / "alpine"
+            built = json.loads(subprocess.check_output(
+                [cli, "image", "build", *(["--pull"] if pull else []), "--from", alpine,
+                 "--name", "alpine", "--output", bundle, "--builder", builder, "--size-mib", "64",
+                 "--json"], cwd=root, timeout=600,
+            ))
+            inspected = json.loads(subprocess.check_output(
+                [cli, "image", "inspect", bundle, "--json"], cwd=root, env=offline, timeout=120,
+            ))
+            if inspected != built or (pull and built.get("registry_source") != alpine):
+                raise RuntimeError("Alpine image identity mismatch")
+            result = json.loads(subprocess.check_output(
+                [binary.resolve(), "oci", "run", "alpine-data", kernel.resolve(), built["rootfs"],
+                 built["sha256"], "/bin/sh", "-ec", '. /etc/os-release; echo "$ID"; uname -m'],
+                cwd=root, env=offline, timeout=180,
+            ))
+            expected["stdout"] = "alpine\naarch64\n"
+            if result != [expected]:
+                raise RuntimeError(f"unexpected Alpine output: {result!r}")
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
@@ -72,8 +122,9 @@ if __name__ == "__main__":
     parser.add_argument("--cli", type=Path, default=ROOT / "target/debug/cellar")
     parser.add_argument("--pull", action="store_true")
     parser.add_argument("--image", default="debian:bookworm-slim")
+    parser.add_argument("--alpine", help="also run this Alpine reference")
     parser.add_argument("--builder", default="debian:bookworm-slim")
     parser.add_argument("--scratch", type=Path)
     args = parser.parse_args()
-    check(args.cli.resolve(), args.binary, args.kernel, args.image, args.builder, args.scratch, args.pull)
-    print("Debian root and non-root OCI execution passed.")
+    check(args.cli.resolve(), args.binary, args.kernel, args.image, args.builder, args.scratch, args.pull, args.alpine)
+    print("OCI image identity, user and launcher checks passed.")

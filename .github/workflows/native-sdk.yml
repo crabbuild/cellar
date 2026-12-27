@@ -19,6 +19,7 @@ on:
           - qualification
           - checkpoint-transfer
           - linux-governor
+          - linux-scale
           - linux-sandbox
           - linux-soak
           - linux-release
@@ -101,12 +102,15 @@ jobs:
         run: |
           python3 tools/qualification/unkernel/fetch.py
           docker pull debian:bookworm-slim
+          docker pull alpine:3.22
       - name: Package a local image and run its launcher offline
         run: |
           digest=$(docker image inspect --format '{{ index .RepoDigests 0 }}' debian:bookworm-slim)
           digest="${digest##*@}"
+          alpine=$(docker image inspect --format '{{ index .RepoDigests 0 }}' alpine:3.22)
           python3 tools/qualification/unkernel/smoke_oci.py target/debug/examples/native-unkernel \
-            tools/qualification/unkernel/unkernel.wasm --pull --image "docker.io/library/debian@$digest"
+            tools/qualification/unkernel/unkernel.wasm --pull --image "docker.io/library/debian@$digest" \
+            --alpine "docker.io/library/alpine@${alpine##*@}"
       - name: Build a Dockerfile, extract text and recover the durable receipt
         run: python3 examples/native-unkernel/pdf/smoke.py
       - name: Resume an authenticated Linux checkpoint in a fresh process
@@ -255,6 +259,42 @@ jobs:
         with:
           name: governed-warm-release
           path: ${{ runner.temp }}/governed-warm.json
+  unkernel_scale:
+    if: inputs.mode == 'linux-scale' || inputs.mode == 'linux-release' || inputs.mode == 'qualification'
+    name: Linux worker, scale and failure campaign
+    runs-on: ubuntu-22.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build pinned Linux host and supervised worker
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          python3 tools/qualification/unkernel/fetch.py
+          cargo build --locked -p cellar-container --features unkernel-wasmtime --example unkernel-worker
+          cargo test --locked -p cellar-container --features unkernel-wasmtime --lib unkernel::
+      - name: Run network jobs, recover a durable worker and reject stale writers
+        run: |
+          target/debug/examples/unkernel-worker "$PWD/tools/qualification/unkernel/unkernel.wasm" \
+            "$(mktemp -d)" 180 --self-test
+      - name: Check guest scale, stream boundaries, snapshot recovery and revocation
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p cellar-container --features unkernel-wasmtime --test unkernel -- \
+            --ignored --exact --test-threads=1 --nocapture \
+            workspaces::scale::parallel_guests workspaces::scale::large_io \
+            workspaces::workspace_restart_forks_idle_pressure_fencing_and_templates \
+            workspaces::incremental::workspace_forks_under_load gateway_resume::gateway_mixed_load \
+            2>&1 | tee "$RUNNER_TEMP/scale.log"
+          grep -F 'test result: ok. 5 passed;' "$RUNNER_TEMP/scale.log"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: linux-scale
+          path: ${{ runner.temp }}/scale.log
+          if-no-files-found: warn
   unkernel_governor:
     if: inputs.mode == 'linux-governor' || inputs.mode == 'qualification' || inputs.mode == 'linux-release'
     name: Native Linux resource pressure

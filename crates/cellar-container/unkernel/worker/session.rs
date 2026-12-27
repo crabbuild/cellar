@@ -125,7 +125,12 @@ impl IsolatedWorker {
             asyncrt::try_blocking(move || wire::decode::<wire::Output>(&bytes, account))?.await??;
         let output = reply.result.checked(limit)?;
         ensure!(
-            state.is_some() == (durable && output.exit_code == 0),
+            state.is_some() == (durable && output.exit_code == 0)
+                && reply
+                    .read_bytes
+                    .checked_add(reply.reused_bytes)
+                    .is_some_and(|n| n <= wire::RAM)
+                && (state.is_some() || (reply.read_bytes == 0 && reply.reused_bytes == 0)),
             Validation
         );
         let saved = state.map(|state| {
