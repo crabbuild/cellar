@@ -61,7 +61,7 @@ fn main() -> Result<()> {
         samples.push(json!([warm, prepared, handle, fork_commit, restore_commit]));
     }
     parent.close()?;
-    runtime.close();
+    runtime.shutdown();
     println!("{}", json!(samples));
     Ok(())
 }
