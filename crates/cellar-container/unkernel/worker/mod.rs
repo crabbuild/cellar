@@ -5,6 +5,7 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod cpu;
 mod link;
+mod overlay;
 mod session;
 mod stream;
 mod wire;
@@ -55,6 +56,7 @@ struct Reply {
 pub struct IsolatedWorker {
     profile: wire::Profile,
     class: String,
+    root: Option<(PathBuf, String)>,
     executable: PathBuf,
     kernel: PathBuf,
     cache: PathBuf,
@@ -117,6 +119,7 @@ impl IsolatedWorker {
         );
         Ok(Self {
             profile: wire::Profile::BASE,
+            root: None,
             class,
             executable,
             kernel,
@@ -124,6 +127,21 @@ impl IsolatedWorker {
             slots: Arc::new(Semaphore::new(capacity)),
             lifetime,
         })
+    }
+
+    /// Require the companion to verify the same private root as the parent.
+    /// The path is host configuration and is never taken from a job.
+    pub fn with_root(mut self, path: PathBuf, image: &super::Image) -> Result<Self> {
+        ensure!(
+            path.is_absolute() && image.root_id() != "base" && !image.hardware(),
+            Validation
+        );
+        self.root = Some((path, image.root_id().to_owned()));
+        Ok(self)
+    }
+
+    fn root_id(&self) -> &str {
+        self.root.as_ref().map_or("base", |(_, id)| id.as_str())
     }
 
     /// Select a worker profile matching the provider. Defaults to one CPU
