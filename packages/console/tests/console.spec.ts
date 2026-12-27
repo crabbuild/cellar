@@ -1,5 +1,6 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
+import { readFileSync } from "node:fs"
 import { test, expect } from "@playwright/test"
 
 const now = Date.now()
@@ -169,6 +170,94 @@ test("overview, cells and node deep links stay inside the selected fleet", async
   await expect(
     page.getByRole("button", { name: "Run signed probe" })
   ).toBeVisible()
+})
+
+test("Linux node observations follow workspace pressure and retirement", async ({
+  page,
+}) => {
+  const active = {
+    guests: 1,
+    vcpus: 1,
+    memory_bytes: 112 << 20,
+    checkpoint_bytes: 16 << 20,
+    refusals: 3,
+    cpu_interruptions: 2,
+    commits: 4,
+    forks: 1,
+    bytes_read: 6 << 20,
+    bytes_reused: 10 << 20,
+    capture_us: 50000,
+  }
+  const retired = {
+    ...active,
+    guests: 0,
+    vcpus: 0,
+    memory_bytes: 0,
+    checkpoint_bytes: 0,
+  }
+  // The SDK qualification job replays only the counters emitted from
+  // actual node leases. Ordinary console CI also covers nonzero refusals.
+  const log = process.env.CELLAR_LINUX_LEASE_LOG
+  const samples: (typeof active)[] = log
+    ? readFileSync(log, "utf8")
+        .split("\n")
+        .filter((line) => line.includes("linux-console-sample "))
+        .map((line) => JSON.parse(line.split("linux-console-sample ")[1]))
+    : [active, retired]
+  expect(samples).toHaveLength(2)
+  expect(samples.map((s) => s.guests)).toEqual([1, 0])
+  expect(samples[1].memory_bytes).toBe(0)
+  const node = nodes[0]
+  let load: typeof active | undefined
+  await page.route("**/api/v1/fleets/main/nodes/node-vancouver-01", (route) =>
+    route.fulfill({
+      json: { ...node, load: { ...node.load, linux_runtime: load } },
+    })
+  )
+  const value = (name: string) =>
+    page
+      .getByText(name, { exact: true })
+      .locator("xpath=following-sibling::dd[1]")
+  const formatted = (n: number) =>
+    n === 0 ? "0 B" : (n / (1 << 20)).toFixed(1) + " MiB"
+  const refresh = () =>
+    page.getByRole("button", { name: "Refresh", exact: true }).first().click()
+  for (const [index, sample] of samples.entries()) {
+    load = sample
+    if (index === 0)
+      await page.getByRole("link", { name: /node-vancouver-01/ }).click()
+    else await refresh()
+    await expect(value("Linux guests / vCPUs")).toHaveText(
+      sample.guests + " / " + sample.vcpus
+    )
+    await expect(value("Linux reserved memory")).toHaveText(
+      formatted(sample.memory_bytes)
+    )
+    await expect(value("Of which checkpoints")).toHaveText(
+      formatted(sample.checkpoint_bytes)
+    )
+    await expect(value("Refusals / CPU stops")).toHaveText(
+      sample.refusals + " / " + sample.cpu_interruptions
+    )
+    await expect(value("Workspace commits / forks")).toHaveText(
+      sample.commits + " / " + sample.forks
+    )
+    await expect(value("RAM read / reused")).toHaveText(
+      formatted(sample.bytes_read) + " / " + formatted(sample.bytes_reused)
+    )
+    await expect(value("Mean capture")).toHaveText(
+      (sample.capture_us / sample.commits / 1000).toFixed(1) + " ms"
+    )
+  }
+  load = { ...retired, commits: 0, capture_us: 0 }
+  await refresh()
+  await expect(value("Mean capture")).toHaveText("—")
+  load = undefined
+  await refresh()
+  await expect(page.getByText("Memory · RSS", { exact: true })).toBeVisible()
+  await expect(
+    page.getByText("Linux guests / vCPUs", { exact: true })
+  ).toHaveCount(0)
 })
 
 test("SQL workspace confirms the selected target before submitting", async ({

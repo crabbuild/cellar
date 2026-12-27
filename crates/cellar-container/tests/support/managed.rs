@@ -96,6 +96,46 @@ fn managed_sandbox_recovers_after_fencing_and_reclaims_idle_capacity() -> Result
     host.block_on(exercise_fleet(image, core.handle().clone()))
 }
 
+// Observe a real lease publication, including the provider registry and wire
+// serialization. Only counters leave the fixture, never lease credentials.
+async fn observe_load(bucket: &Bucket, node: &str, guests: u64) -> Result<()> {
+    use cellar::sdk::containers::LinuxRuntimeLoad;
+    let observer = ExecutionDomain::new(tokio::runtime::Handle::current());
+    let sample = observer
+        .run(async {
+            let key = format!("nodes/{node}.json");
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    if let Some((bytes, _)) = bucket.get(&key).await? {
+                        let lease: Value = serde_json::from_slice(&bytes)?;
+                        if let Some(value) = lease["load"].get("linux_runtime") {
+                            let load: LinuxRuntimeLoad = serde_json::from_value(value.clone())?;
+                            if load.guests == guests
+                                && load.vcpus == guests
+                                && load.commits >= 2
+                                && load.forks >= 1
+                                && load.bytes_read > 0
+                                && (guests != 0
+                                    || (load.memory_bytes == 0 && load.checkpoint_bytes == 0))
+                            {
+                                return Ok::<_, anyhow::Error>(load);
+                            }
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .context("Linux metrics were absent or stale in lease")?
+        })
+        .await;
+    observer.shutdown().await;
+    let load = sample??;
+    ensure!(load.memory_bytes >= guests * (96 << 20));
+    cellar::note!("linux-console-sample {}", serde_json::to_string(&load)?);
+    Ok(())
+}
+
 async fn exercise_fleet(image: Arc<Image>, core: tokio::runtime::Handle) -> Result<()> {
     let directory = tempfile::tempdir()?;
     let bucket = Bucket::open_dev(&directory.path().join("fleet.sqlite"))?;
@@ -149,12 +189,13 @@ async fn exercise_fleet(image: Arc<Image>, core: tokio::runtime::Handle) -> Resu
         usage.peak_vcpus == 1 && usage.refusals == 0 && usage.guests == 1,
         "{usage:?}"
     );
+    observe_load(&bucket, "sandbox-old", 1).await?;
     let next = governed(image, 2)?;
     let (survivor, url) = start_weighted(
         &directory.path().join("new"),
         "sandbox-new",
         application(next.clone())?,
-        bucket,
+        bucket.clone(),
         core.clone(),
         Some((&next, 2)),
     )
@@ -178,7 +219,8 @@ async fn exercise_fleet(image: Arc<Image>, core: tokio::runtime::Handle) -> Resu
             "{outcome:?}"
         );
         ensure!(fault.refused() > 0 && first.active_guests() == 0);
-        verify_recovery(&client, &next, original.epoch, &data).await
+        verify_recovery(&client, &next, original.epoch, &data).await?;
+        observe_load(&bucket, "sandbox-new", 0).await
     }
     .await;
     let shutdown = close(survivor).await;
