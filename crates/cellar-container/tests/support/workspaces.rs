@@ -88,6 +88,7 @@ impl Cell for Fixture {
                 phase if phase.starts_with("smp-") => {
                     let (step, count) = phase.rsplit_once('-').context("missing SMP profile")?;
                     let count = count.parse::<u32>()?;
+                    ensure!(matches!(step, "smp-start" | "smp-recover"));
                     ensure!(matches!(count, 2 | 4 | 8 | 16));
                     let mut ws = if step == "smp-start" {
                         provider.create_workspace(&context, "parallel").await?
@@ -99,7 +100,9 @@ impl Cell for Fixture {
                     } else {
                         "test \"$(cat /tmp/owner)\" = parent"
                     };
-                    let script=format!("{prefix}; cat /sys/devices/system/cpu/online; grep -c ^processor /proc/cpuinfo");
+                    let script = format!(
+                        "{prefix}; cat /sys/devices/system/cpu/online; grep -c ^processor /proc/cpuinfo"
+                    );
                     let output = command(&mut ws, &context, &script).await?;
                     ensure!(
                         output == format!("0-{}\n{count}\n", count - 1).as_bytes(),

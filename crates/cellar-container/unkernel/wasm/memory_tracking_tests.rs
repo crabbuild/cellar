@@ -120,6 +120,31 @@ fn compare(
 }
 
 #[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn direct_capture_spans_windows_and_private_backing_has_bounds() -> Result<()> {
+    let engine = Engine::new(Config::new().shared_memory(true).wasm_threads(true))?;
+    let ram = SharedMemory::new(&engine, MemoryType::shared(4, 4)?)?;
+    let flags = SharedMemory::new(&engine, MemoryType::shared(1, 1)?)?;
+    let end = ram.data_size();
+    host::put(&ram, ZERO.len() - 1, &[1, 2, 3])?;
+    host::put(&ram, end - 1, &[7])?;
+    let mut tracker = Tracker::default();
+    let saved = tracker.capture(&ram, Some(&flags), 0, 0, None)?;
+    ensure!(saved.image.is_some());
+    ensure!(saved.retained() == 3 * PAGE);
+    ensure!(saved.read_bytes == end && saved.reused_bytes == 0);
+    assert_eq!(saved, Memory::full(&ram, &[], 0, None)?);
+    host::put(&ram, end - 1, &[8])?;
+    ensure!(saved.image.as_ref().unwrap().data[end - 1] == 7);
+    let mut builder = cow::Builder::new(end).unwrap();
+    builder.write(PAGE, &[1, 2]).unwrap();
+    assert!(builder.write(PAGE + 1, &[3]).is_none());
+    assert!(builder.write(usize::MAX, &[4]).is_none());
+    assert!(builder.write(end - 1, &[1, 2]).is_none());
+    Ok(())
+}
+
+#[test]
 fn dirty_and_full_captures_agree_across_cow_siblings_and_reuse() -> Result<()> {
     let engine = Engine::new(
         Config::new()
@@ -178,30 +203,5 @@ fn dirty_and_full_captures_agree_across_cow_siblings_and_reuse() -> Result<()> {
     drop(restored);
     drop(base);
     compare(&mut tb, &b, &fb, &[], 0)?;
-    Ok(())
-}
-
-#[test]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn direct_capture_spans_windows_and_private_backing_has_bounds() -> Result<()> {
-    let engine = Engine::new(Config::new().shared_memory(true).wasm_threads(true))?;
-    let ram = SharedMemory::new(&engine, MemoryType::shared(4, 4)?)?;
-    let flags = SharedMemory::new(&engine, MemoryType::shared(1, 1)?)?;
-    let end = ram.data_size();
-    host::put(&ram, ZERO.len() - 1, &[1, 2, 3])?;
-    host::put(&ram, end - 1, &[7])?;
-    let mut tracker = Tracker::default();
-    let saved = tracker.capture(&ram, Some(&flags), 0, 0, None)?;
-    ensure!(saved.image.is_some());
-    ensure!(saved.retained() == 3 * PAGE);
-    ensure!(saved.read_bytes == end && saved.reused_bytes == 0);
-    assert_eq!(saved, Memory::full(&ram, &[], 0, None)?);
-    host::put(&ram, end - 1, &[8])?;
-    ensure!(saved.image.as_ref().unwrap().data[end - 1] == 7);
-    let mut builder = cow::Builder::new(end).unwrap();
-    builder.write(PAGE, &[1, 2])?;
-    assert!(builder.write(PAGE + 1, &[3]).is_err());
-    assert!(builder.write(usize::MAX, &[4]).is_err());
-    assert!(builder.write(end - 1, &[1, 2]).is_err());
     Ok(())
 }
