@@ -1647,8 +1647,8 @@ impl BucketOwnership {
                 Ok(LeaseCasOutcome::Applied { etag })
             }
             None => {
-                // Someone else wrote this record, so no peer may hear of the
-                // lease that this node believed to hold.
+                // The record is not the one that this node knows, so no peer
+                // may hear of the lease that it believed to hold.
                 *self.live.lease.lock().unwrap() = None;
                 Ok(LeaseCasOutcome::Rejected)
             }

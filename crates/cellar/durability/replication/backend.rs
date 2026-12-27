@@ -3899,7 +3899,7 @@ impl LtxRepl {
         use cellar_ltx::object_store::path::Path as ObjPath;
         use futures_util::StreamExt as _;
         use futures_util::TryStreamExt as _;
-        self.forget_deleted_tails(cell);
+        self.note_deleted(cell);
         // The files go before the first await. A root that restarts here while
         // the bucket still answers can open a facet below the same directory.
         let local = self.watch.join(cell);
@@ -3938,7 +3938,7 @@ impl LtxRepl {
             cell.contains("/facets/"),
             "source cleanup requires a facet subtree"
         );
-        self.forget_deleted_tails(cell);
+        self.note_deleted(cell);
         let base = ObjPath::from(format!("{}cells/{cell}", self.prefix));
         let listed = self
             .store
@@ -4023,12 +4023,14 @@ impl LtxRepl {
     /// kept tail would upload deleted rows again. Its live bucket watermark
     /// also stays in each shipped batch that carried those rows, and no fold
     /// will credit it now, so the deletion credits the ending's acknowledged
-    /// bound.
-    fn forget_deleted_tails(&self, cell: &str) {
+    /// bound. Answers the streams and epochs that had one.
+    fn forget_deleted_tails(&self, cell: &str) -> Vec<(String, u64)> {
         let below = format!("{cell}/");
+        let mut forgotten = Vec::new();
         self.dirty_tails.lock().unwrap().retain(|stream, epochs| {
             let deleted = stream == cell || stream.starts_with(&below);
             if deleted {
+                forgotten.extend(epochs.keys().map(|epoch| (stream.clone(), *epoch)));
                 for tail in epochs.values() {
                     let acked = tail
                         .acked_txid
@@ -4038,6 +4040,19 @@ impl LtxRepl {
             }
             !deleted
         });
+        forgotten
+    }
+
+    /// The rows of a deleted stream, and of every stream below it, count as
+    /// covered, also of one that is closed. So no bundle stays for them, and no
+    /// graceful stop leaves its log open.
+    fn note_deleted(&self, cell: &str) {
+        let tails = self.forget_deleted_tails(cell);
+        let mut covered = self.covered_by_cell.lock().unwrap();
+        covered.delete_below(cell);
+        for (stream, epoch) in tails {
+            covered.delete(&stream, epoch);
+        }
     }
 
     /// Whether a stream is resident: a stop that is retried after the stream
@@ -4069,9 +4084,9 @@ impl LtxRepl {
     /// position staged at the close bounds every row a capture can ship from
     /// this handle, so crediting it releases every such batch. No undrained
     /// tail is recorded, because a fold would upload the deleted rows again.
-    /// The rows also count as covered, so no bundle stays and no graceful stop
-    /// leaves its log open for them. [`Self::discard`] must not credit the same
-    /// way: a reset cell's acknowledged rows still need that fold.
+    /// The rows also count as covered: see [`Self::note_deleted`].
+    /// [`Self::discard`] must not credit the same way: a reset cell's
+    /// acknowledged rows still need that fold.
     pub(crate) fn delete_local(&self, cell: &str, epoch: u64) {
         let removed = self
             .cells
@@ -4092,7 +4107,7 @@ impl LtxRepl {
                 epoch, "deleted stream has no staged position; its shipped batches stay retained"
             ),
         }
-        self.note_covered(cell, epoch, u64::MAX);
+        self.covered_by_cell.lock().unwrap().delete(cell, epoch);
     }
 
     fn remove_local(&self, cell: &str, epoch: u64, preserve_local: bool) {

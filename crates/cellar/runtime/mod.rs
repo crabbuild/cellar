@@ -1705,9 +1705,9 @@ impl RuntimeManager {
         epoch: u64,
         mode: StopMode,
     ) -> anyhow::Result<()> {
-        // No facet opens once the stop begins; the facet loop below stops
-        // the streams this answers again, with any that opened before.
-        self.facets.stopping(cell, epoch);
+        // No facet opens once the stop begins. The facet loop below stops the
+        // streams that opened before, and those whose open already ran.
+        self.facets.begin_stop(cell, epoch);
         if let Some(engine) = crate::container::engine_if_ready() {
             // Only an idle eviction keeps the cell on this node, so only it
             // keeps the container: the next activation here reconnects.

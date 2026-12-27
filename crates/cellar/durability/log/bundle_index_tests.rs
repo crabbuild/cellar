@@ -622,6 +622,42 @@ async fn dead_leader_sweep_passes_over_a_renewed_record_only_once() -> anyhow::R
     .await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dead_leader_sweep_retries_its_own_failed_recovery_at_once() -> anyhow::Result<()> {
+    with_leased_log(60_000, async |manager, _| {
+        let node = "peer-test";
+        let key = lease_key(node);
+        let mut lease = tombstone(node, &manager.lineage);
+        lease.log = Some(crate::ownership_store::NodeLogWire {
+            state: "open".into(),
+            ..sealed_log()
+        });
+        let damaged = format!(
+            "log/{node}/{}/{}/bundle/e1-1.ltxb",
+            lease.lineage, lease.generation
+        );
+        manager.bucket.put(&damaged, vec![0]).await?;
+        manager
+            .bucket
+            .put(&key, serde_json::to_vec(&lease)?)
+            .await?;
+        let state = async || {
+            let read = read_node_record(&manager.bucket, node).await?;
+            let log = read.and_then(|(wire, _)| wire.log).context("no log")?;
+            anyhow::Ok(log.state)
+        };
+        manager.sweep_dead_leaders().await?;
+        anyhow::ensure!(state().await? == "recovering");
+        // The claim that this node just wrote must not pass for the renewal
+        // of a live one.
+        manager.bucket.delete(&damaged).await?;
+        manager.sweep_dead_leaders().await?;
+        anyhow::ensure!(state().await? == "sealed");
+        Ok(())
+    })
+    .await
+}
+
 #[test]
 fn saturation_retains_index_charges_until_gc() {
     let budget = WorkPool::new(512);

@@ -20,6 +20,9 @@ const BACKSTOP_MS: u64 = 1_500;
 /// A backstop that no test waits for.
 const NEVER_MS: u64 = 3_600_000;
 
+/// More than the socket of a slow follower holds.
+const LARGE: usize = 64 << 10;
+
 /// What stands behind one dial.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Follower {
@@ -33,8 +36,9 @@ enum Follower {
     Leaves(usize),
     /// It refuses every frame, as one with a full disk does.
     Refuses,
-    /// It needs this long for every frame, and its socket holds a few of them.
-    Slow(Duration),
+    /// It needs this long for each of so many frames, and reads no more. Its
+    /// socket holds a few small ones.
+    Slow(Duration, usize),
 }
 
 /// Followers that differ in where they stop.
@@ -82,7 +86,7 @@ impl LogTransport for Dials {
                 Follower::NeverReads => (64, 0),
                 Follower::Answers(count) | Follower::Leaves(count) => (1 << 20, count),
                 Follower::Refuses => (1 << 20, usize::MAX),
-                Follower::Slow(_) => (16 << 10, usize::MAX),
+                Follower::Slow(_, count) => (16 << 10, count),
             };
             let (near, mut far) = tokio::io::duplex(room);
             crate::asyncrt::try_spawn(async move {
@@ -90,7 +94,7 @@ impl LogTransport for Dials {
                     let Ok(Some(frame)) = read_frame(&mut far).await else {
                         return;
                     };
-                    if let Follower::Slow(pause) = follower {
+                    if let Follower::Slow(pause, _) = follower {
                         crate::asyncrt::sleep(pause).await;
                     }
                     let request = decode_append(&frame).unwrap();
@@ -123,6 +127,27 @@ struct Lane {
     jobs: mpsc::UnboundedSender<LaneJob>,
     task: crate::asyncrt::TaskHandle<()>,
     first: Vec<Round>,
+}
+
+impl Lane {
+    /// What the watch would do about the follower at this time.
+    fn verdict(&self, now: u64) -> Verdict {
+        let members = [FOLLOWER.to_string()];
+        let mut health = self.health.lock().unwrap();
+        health.verdict(&self.policy, FOLLOWER, &members, now)
+    }
+
+    /// Wait until the ledger knows that the follower owes something.
+    async fn indebted(&self, case: &str) -> anyhow::Result<()> {
+        let indebted = async {
+            while self.verdict(mono_ms() + self.policy.backstop_ms) != Verdict::Evict {
+                crate::asyncrt::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        soon(case, indebted).await?;
+        assert_eq!(self.verdict(mono_ms()), Verdict::Healthy, "{case}");
+        Ok(())
+    }
 }
 
 type Round = oneshot::Receiver<Option<(String, u64)>>;
@@ -260,12 +285,13 @@ async fn a_silent_follower_costs_its_rounds_one_limit_and_the_next_dial_none() -
 async fn a_slow_follower_that_keeps_answering_is_not_silent() -> anyhow::Result<()> {
     in_domain(async {
         let pause = Duration::from_millis(BACKSTOP_MS / 4);
-        let mut lane = lane(BACKSTOP_MS, HedgeMode::Fixed(0), &[Follower::Slow(pause)])?;
+        let follower = Follower::Slow(pause, usize::MAX);
+        let mut lane = lane(BACKSTOP_MS, HedgeMode::Fixed(0), &[follower])?;
         let mut rounds = std::mem::take(&mut lane.first);
         rounds.extend(submit(&lane.jobs, 4..=8));
         // The last frame does not fit into the socket before the follower has
         // read all the others, and that takes longer than one limit.
-        rounds.push(submit_one(&lane.jobs, 9, 64 << 10));
+        rounds.push(submit_one(&lane.jobs, 9, LARGE));
         confirmed("a slow follower", rounds, 1).await?;
         assert_eq!(lane.dials.count.load(Ordering::SeqCst), 1);
         drop(lane.jobs);
@@ -294,6 +320,25 @@ async fn a_stream_that_ends_is_dialed_again_only_for_work() -> anyhow::Result<()
             drop(lane.jobs);
             soon(&case, lane.task).await??;
         }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_replay_counts_each_answer_at_once() -> anyhow::Result<()> {
+    in_domain(async {
+        let stuck = Follower::Slow(Duration::from_millis(20), 2);
+        let followers = [Follower::Leaves(1), stuck];
+        let mut lane = lane(BACKSTOP_MS, HedgeMode::Fixed(0), &followers)?;
+        let last = submit_one(&lane.jobs, 4, LARGE);
+        // The replay brings three frames. The last one never fits, and that
+        // must not cost the two others what the follower holds of them.
+        confirmed("a replay", std::mem::take(&mut lane.first), 1).await?;
+        assert_eq!(soon("the last round", last).await??, None);
+        assert_eq!(lane.dials.count.load(Ordering::SeqCst), 2);
+        drop(lane.jobs);
+        soon("the lane", lane.task).await??;
         Ok(())
     })
     .await
@@ -345,22 +390,29 @@ async fn a_stop_ends_every_wait_for_a_silent_follower() -> anyhow::Result<()> {
 async fn a_dial_that_hangs_reaches_the_eviction_backstop() -> anyhow::Result<()> {
     in_domain(async {
         let lane = lane(NEVER_MS, HedgeMode::Fixed(0), &[Follower::NeverUpgrades])?;
-        let dialed = async {
-            while lane.dials.count.load(Ordering::SeqCst) == 0 {
-                crate::asyncrt::sleep(Duration::from_millis(1)).await;
-            }
-        };
-        soon("the dial", dialed).await?;
-        let verdict = |now| {
-            let members = [FOLLOWER.to_string()];
-            let mut health = lane.health.lock().unwrap();
-            health.verdict(&lane.policy, FOLLOWER, &members, now)
-        };
-        assert_eq!(verdict(mono_ms()), Verdict::Healthy);
-        let backstop = mono_ms() + lane.policy.backstop_ms;
-        assert_eq!(verdict(backstop), Verdict::Evict);
+        lane.indebted("the dial").await?;
         lane.stop.request_stop();
         soon("the lane", lane.task).await??;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_frame_that_nobody_reads_reaches_the_eviction_backstop() -> anyhow::Result<()> {
+    in_domain(async {
+        // The answers to the first rounds come during its write, or before it.
+        for during in [true, false] {
+            let case = format!("answers during the write: {during}");
+            let follower = Follower::Slow(Duration::from_millis(20), 3);
+            let mut lane = lane(NEVER_MS, HedgeMode::Fixed(0), &[follower])?;
+            let early = during.then(|| submit_one(&lane.jobs, 4, LARGE));
+            confirmed(&case, std::mem::take(&mut lane.first), 1).await?;
+            let _unread = early.unwrap_or_else(|| submit_one(&lane.jobs, 4, LARGE));
+            lane.indebted(&case).await?;
+            lane.stop.request_stop();
+            soon(&case, lane.task).await??;
+        }
         Ok(())
     })
     .await

@@ -303,6 +303,28 @@ async fn a_deleted_stream_counts_as_covered_until_it_opens_again() -> anyhow::Re
     .await
 }
 
+/// A facet that nobody opened in this epoch has only a tail, and its deletion
+/// takes the objects that told how far the bucket covers it.
+#[tokio::test]
+async fn a_closed_stream_counts_as_covered_once_it_is_deleted() -> anyhow::Result<()> {
+    in_domain(async {
+        for acknowledged in [0, 5] {
+            let cell = Fixture::start(NO_MERGE).await?;
+            stage(&cell.handle, &cell.writer, 1..=5);
+            cell.handle
+                .shipped_txid
+                .store(acknowledged, Ordering::SeqCst);
+            cell.node.discard(CELL, 1);
+            assert_eq!(cell.node.covered_txid(CELL, 1, 5).await, 0);
+            cell.node.delete_streams(CELL, 1).await?;
+            assert_eq!(cell.node.covered_txid(CELL, 1, 5).await, u64::MAX);
+            assert!(cell.node.all_tails_tiered());
+        }
+        Ok(())
+    })
+    .await
+}
+
 #[tokio::test]
 async fn a_cell_restarts_its_wal_long_before_it_truncates_it() -> anyhow::Result<()> {
     in_domain(async {
