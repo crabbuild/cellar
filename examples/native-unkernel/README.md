@@ -363,6 +363,14 @@ for cells in 1 2 4 8; do
 done
 ```
 
+Set `CELLAR_UNKERNEL_SOAK_SECONDS` with `CELLAR_UNKERNEL_GOVERNOR=1`
+and `CELLAR_UNKERNEL_TEMPLATES=1` to repeat complete cycles on the same host.
+The probe checks for unreturned capacity each cycle. The report includes
+the final cycle and first, last and maximum RSS after teardown.
+
+The `linux-soak` SDK workflow runs for at least 15 minutes. A local run accepts
+up to seven days. RSS includes memory retained by the host allocator.
+
 Each round boots one fresh 96 MiB guest per named cell, checks that `uname -s`
 returns `Linux`, then repeats that command in separate invocations. All cells
 run concurrently in each batch. Every guest is destroyed before the next round.

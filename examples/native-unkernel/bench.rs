@@ -17,7 +17,7 @@ use host::{Host, CLASS};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -26,7 +26,7 @@ const MEMORY_MIB: u32 = 96;
 struct Probe {
     adapter: Adapter,
     compute: Arc<Unkernel>,
-    template: OnceLock<Template>,
+    template: Mutex<Option<Template>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -51,13 +51,21 @@ impl Cell for Probe {
                 let (retained_bytes, boot_us) = if request.method == "PUT" {
                     let template = self.compute.prepare(&context, Job::new(["true"])).await?;
                     let size = template.retained_bytes();
-                    ensure!(self.template.set(template).is_ok(), "duplicate prepare");
+                    ensure!(
+                        self.template.lock().unwrap().replace(template).is_none(),
+                        "duplicate prepare"
+                    );
                     (Some(size), None)
                 } else {
-                    let template = self.template.get().context("template unavailable")?;
+                    let template = self
+                        .template
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .context("template unavailable")?;
                     let (result, startup) = self
                         .compute
-                        .run_prepared_timed(&context, template, Job::new(["uname", "-s"]))
+                        .run_prepared_timed(&context, &template, Job::new(["uname", "-s"]))
                         .await?;
                     ensure!(
                         result.exit_code == 0
@@ -82,7 +90,8 @@ impl Cell for Probe {
             };
             let call = async |op, input| session.execute(&context, op, input, &limits).await;
             if request.method == "DELETE" {
-                if let Some(template) = self.template.get() {
+                let prepared = self.template.lock().unwrap().take();
+                if let Some(template) = prepared {
                     template.invalidate();
                     ensure!(template.retained_bytes() == 0);
                 } else {
@@ -354,21 +363,73 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?;
     let templates = std::env::var_os("CELLAR_UNKERNEL_TEMPLATES").is_some();
+    let seconds = std::env::var("CELLAR_UNKERNEL_SOAK_SECONDS")
+        .ok()
+        .map(|s| s.parse::<u64>())
+        .transpose()?
+        .unwrap_or(0);
+    ensure!(seconds <= 7 * 86400, "soak duration exceeds one week");
+    ensure!(
+        seconds == 0 || (templates && provider.resource_usage().is_some()),
+        "soak requires templates and resource limits"
+    );
     let compute = provider.clone();
     let host_start = Instant::now();
-    let (host_us, results) = runtime.block_on(async {
+    let (host_us, results, soak) = runtime.block_on(async {
         let host = Host::start(directory.path().into(), cells, 20, move || {
             Arc::new(Probe {
                 adapter: adapter.clone(),
                 compute: compute.clone(),
-                template: OnceLock::new(),
+                template: Mutex::default(),
             })
         })
         .await?;
         let host_us = micros(host_start.elapsed());
-        let result = measure(&host, &provider, &names, rounds, repeats, entry, templates).await;
+        let result = async {
+            let start = Instant::now();
+            let mut cycles = 0u64;
+            let mut first_rss = 0;
+            let mut high_water = 0;
+            loop {
+                let report =
+                    measure(&host, &provider, &names, rounds, repeats, entry, templates).await?;
+                cycles += 1;
+                let settled = rss()?;
+                if cycles == 1 {
+                    first_rss = settled;
+                }
+                high_water = high_water.max(settled);
+                if let Some(u) = provider.resource_usage() {
+                    ensure!(
+                        u.guests == 0
+                            && u.memory_bytes == 0
+                            && u.vcpus == 0
+                            && u.checkpoint_bytes == 0
+                            && u.cpu_interruptions == 0
+                            && u.refusals == 0,
+                        "unreleased capacity after cycle {cycles}: {u:?}"
+                    );
+                }
+                ensure!(
+                    provider.active_guests() == 0 && provider.retained_template_bytes() == 0,
+                    "Linux resources remain after cycle {cycles}"
+                );
+                if seconds == 0 || (cycles >= 2 && start.elapsed() >= Duration::from_secs(seconds))
+                {
+                    let soak = (seconds > 0).then(|| {
+                        json!({
+                            "cycles":cycles,"elapsed_us":micros(start.elapsed()),
+                            "first_settled_rss":first_rss,"last_settled_rss":settled,
+                            "max_settled_rss":high_water,
+                        })
+                    });
+                    break Ok::<_, anyhow::Error>((host_us, report, soak));
+                }
+            }
+        }
+        .await;
         host.shutdown().await?;
-        result.map(|report| (host_us, report))
+        result
     })?;
     let usage = provider.resource_usage();
     if let Some(u) = usage {
@@ -383,7 +444,7 @@ fn main() -> Result<()> {
         ensure!(!templates || u.peak_checkpoint_bytes > 0);
     }
     let report = json!({
-        "governor":usage,
+        "governor":usage, "soak":soak,
         "cells":cells, "rounds":rounds, "warm_per_round":repeats,
         "host_start_us":host_us, "root":root,
         "rewrite_hit":rewrite_hit, "cache_hit":cache_hit, "guest_mib":MEMORY_MIB, "load_us":load_us, "compile_us": compile_us,

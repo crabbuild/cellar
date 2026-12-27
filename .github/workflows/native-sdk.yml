@@ -19,6 +19,7 @@ on:
           - qualification
           - checkpoint-transfer
           - linux-governor
+          - linux-soak
           - nightly
           - consumer-replay
           - clock-replay
@@ -98,12 +99,48 @@ jobs:
           docker pull debian:bookworm-slim
       - name: Package a local image and run its launcher offline
         run: |
+          digest=$(docker image inspect --format '{{ index .RepoDigests 0 }}' debian:bookworm-slim)
+          digest="${digest##*@}"
           python3 tools/qualification/unkernel/smoke_oci.py target/debug/examples/native-unkernel \
-            tools/qualification/unkernel/unkernel.wasm
+            tools/qualification/unkernel/unkernel.wasm --pull --image "docker.io/library/debian@$digest"
       - name: Build a Dockerfile, extract text and recover the durable receipt
         run: python3 examples/native-unkernel/pdf/smoke.py
       - name: Resume an authenticated Linux checkpoint in a fresh process
         run: python3 examples/native-unkernel/checkpoint_smoke.py
+  unkernel_soak:
+    if: inputs.mode == 'linux-soak' || inputs.mode == 'qualification'
+    name: Repeated native guest lifecycles and worker retirement
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build the governed host and offline process worker
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          python3 tools/qualification/unkernel/fetch.py
+          cargo build --locked -p cellar-container --features unkernel-wasmtime \
+            --example unkernel-bench --example unkernel-worker
+      - name: Check process retirement and repeated resident-host cycles
+        env:
+          CELLAR_UNKERNEL_TEMPLATES: "1"
+          CELLAR_UNKERNEL_GOVERNOR: "1"
+          CELLAR_UNKERNEL_SOAK_SECONDS: "900"
+        run: |
+          set -euo pipefail
+          export CELLAR_UNKERNEL_CACHE="$(mktemp -d)"
+          target/debug/examples/unkernel-worker "$PWD/tools/qualification/unkernel/unkernel.wasm" \
+            "$CELLAR_UNKERNEL_CACHE" 180 --self-test
+          target/debug/examples/unkernel-bench 4 3 10 > "$RUNNER_TEMP/soak.json"
+          jq -e '.soak.cycles >= 2 and .soak.elapsed_us >= 900000000 and
+            .results.prepared.startup_us.n == 12 and .results.warm.provider_us.n == 120 and
+            .governor.memory_bytes == 0 and .governor.guests == 0' "$RUNNER_TEMP/soak.json"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: unkernel-soak
+          path: ${{ runner.temp }}/soak.json
+          if-no-files-found: error
   unkernel_governor:
     if: inputs.mode == 'linux-governor' || inputs.mode == 'qualification'
     name: Native Linux resource pressure
@@ -205,6 +242,13 @@ jobs:
           target/debug/examples/workspace-test --ignored --exact workspaces::sandbox::sandbox_sdk_end_to_end |
             tee "$RUNNER_TEMP/sandbox-test.log"
           grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/sandbox-test.log"
+      - name: Verify SMP recovery and sparse volume restoration
+        shell: bash
+        run: |
+          set -euo pipefail
+          target/debug/examples/workspace-test --ignored --test-threads=1 --exact \
+            workspaces::workspace_smp multi_chunk_volume_survives_restart_and_restore | tee "$RUNNER_TEMP/volume-test.log"
+          grep -F 'test result: ok. 2 passed;' "$RUNNER_TEMP/volume-test.log"
       - name: Fork workspaces under load and recover incremental checkpoints
         shell: bash
         run: |

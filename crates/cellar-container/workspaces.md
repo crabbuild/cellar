@@ -86,6 +86,7 @@ For larger files, use `write_file_stream(path, length, receiver)` and
 `read_file_stream(path, maximum, sender)` with bounded Tokio channels of
 `Vec<u8>`. Pump the other end concurrently. Upload nonempty chunks up to
 1 MiB and drop all senders at EOF. Only the exact declared size commits.
+
 Downloads leave the generation unchanged. Discard partial results on error.
 The transfer cap is 256 MiB and guest filesystem capacity still applies.
 
@@ -167,7 +168,9 @@ the committed checkpoint until they diverge. Each guest gets private RAM.
 | Deletion | The last reference releases the stored data. Loaded templates remain valid until invalidated or dropped. |
 
 On Linux and macOS all CPUs and devices mark writes to 4 KiB pages.
-The boot CPU reads the shared map after the kernel parks its peers. Forks restore a private copy-on-write mapping and replay any
+The boot CPU reads the shared map after the kernel parks its peers.
+
+Forks restore a private copy-on-write mapping and replay any
 delta. With a resident base, capture reuses clean pages. Unavailable
 backing storage and expired bases can require a full scan. The serialized
 format stays independent of host memory mappings.

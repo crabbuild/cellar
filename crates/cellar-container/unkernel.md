@@ -127,11 +127,9 @@ in `unkernel_volumes`. A concurrent write or restore rejects a stale writer.
 A nonzero exit or interrupted command discards its private disk.
 
 Each 4 GiB disk defaults to 8 MiB of changed blocks including ext4 metadata.
-Use `Config::volume_limit_mib` for 1–256 MiB. Budget that working set in
-addition to guest RAM. SQLite stores only changed 4 KiB pages, grouped by
-1 MiB logical region. Up to 64 named snapshots per volume share unchanged
-regions. Publication and snapshot deletion reclaim unreferenced regions.
-Checksums cover each region and the ordered list of references.
+Set `Config::volume_limit_mib` to 1–256 MiB. Budget this separately from guest RAM.
+SQLite groups sparse pages into checksummed 1 MiB regions. Up to 64 snapshots
+per disk share regions. Publication and deletion reclaim unreferenced data.
 
 With `run_once`, the volume update and completion receipt share a transaction.
 A missing acknowledgement can still mean both committed. Check the receipt
@@ -259,26 +257,24 @@ A later failure or lost acknowledgement can leave the checkpoint unusable.
 
 ## Native images and HTTP
 
-Attach the verified Alpine or Debian [root disk](unkernel/wasm/block.rs) with
-`Image::with_distro` before sharing the kernel. The read-only EROFS bytes live
-in host memory once per image. Writes use a disposable guest overlay.
+Use `Image::with_distro` for a verified Alpine or Debian [root disk](unkernel/wasm/block.rs).
+Each guest writes to a disposable overlay. For custom images,
+`Image::with_rootfs(bytes, sha256)` checks a trusted lowercase digest,
+EROFS or ext4 magic and the `kwroot` label. Supply compatible userspace and init.
 
-For a prepared unkernel root, use `Image::with_rootfs(bytes, sha256)` with a
-trusted lowercase digest pinned separately. The host checks the digest,
-EROFS or ext4 magic and `kwroot` label. Supply compatible userspace and init.
+| Image source | `cellar image build` input |
+| --- | --- |
+| Trusted Dockerfile | Build context directory |
+| Local Linux ARM64 image | `--from IMAGE` |
+| Docker registry | `--pull --from REGISTRY/REPO@sha256:DIGEST` with optional `--verify-key FILE` for Cosign |
 
-Use `cellar image build` with a trusted Dockerfile or local Linux ARM64 image.
-For an explicit registry pull, pass `--pull --from REGISTRY/REPO@sha256:DIGEST`.
-Docker handles authentication and caches layers. Add `--verify-key FILE` to
-require Cosign verification of the pinned source before pulling it. The source
-signature does not cover the locally generated disk. Pin the disk separately.
-`cellar image inspect` checks the bundle offline. The [PDF example](../../examples/native-unkernel/README.md#extract-text-from-a-pdf)
+Docker handles registry credentials. Pin the generated disk separately.
+`cellar image inspect` verifies the bundle offline. The [PDF example](../../examples/native-unkernel/README.md#extract-text-from-a-pdf)
 loads it with `cellar::native_deploy::read_unkernel_root` and `Image::with_rootfs`.
 
-`Job::oci` calls the packaged launcher. For a non-root `USER`, the launcher
-changes ownership of staged files, clears supplementary groups and switches
-identity before running the command. Bootstrap and direct `Job::new` commands
-still run as guest root. Jobs require no registry connection or Docker daemon.
+`Job::oci` changes staged file ownership, clears supplementary groups and
+switches to the image's non-root `USER` when configured. Bootstrap and
+direct `Job::new` commands run as guest root.
 
 The host can grant fixed GET and POST endpoints to selected Wasmtime jobs.
 
@@ -393,19 +389,13 @@ async fn fetch(compute: &Unkernel, context: &Context) -> anyhow::Result<Vec<u8>>
 }
 ```
 
-Use `allow_tcp_v6` and `allow_udp_v6` for pinned IPv6 upstreams.
-`revoke_gateway(scope)` cancels live drivers and prevents reuse of that
-grant across the provider, including after a workspace restore. Reconfigure
-the provider to grant access again. Remote effects can outlive revocation.
+DHCP configures a private IPv4 link. Local DNS maps approved names to
+synthetic addresses without forwarding queries. Connections must match
+the address, transport and port. Use `allow_tcp_v6` or `allow_udp_v6` for
+pinned IPv6 upstreams. Avoid open proxies. Verify TLS inside Linux.
 
-Every job gets a private IPv4 link. DHCP sets the address, router and DNS.
-The local DNS server answers approved names with synthetic IPv4 addresses.
-It never forwards queries. Each connection must match a name's synthetic
-address, transport and port.
-
-Any protocol can use an approved socket. Choose
-trusted services, avoid open proxies and use a guest TLS client that verifies
-certificates. The gateway does not inspect URLs or terminate TLS.
+`revoke_gateway(scope)` cancels active drivers and blocks reuse on this
+provider, including after restore. Remote effects can survive revocation.
 
 | Limit | Default |
 | --- | --- |
