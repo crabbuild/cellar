@@ -3,6 +3,10 @@
 //! The host enforces the grant and owns the workspace head. The worker has
 //! just the one guest's sparse RAM, one command and an optional Ethernet port.
 use super::{exchange, link, wire, IsolatedWorker, Reply, Request};
+use crate::unkernel::{
+    governor::{Account, Lease},
+    Host,
+};
 use crate::{
     unkernel::{
         job::Mode, wasm::Checkpoint, CheckpointStats, CommandTimeout, Job, Network, Snapshot,
@@ -15,7 +19,37 @@ use cellar::{
     asyncrt,
     sdk::{containers::ExecOutput, Context},
 };
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{atomic::Ordering, Arc},
+    time::Duration,
+};
+
+pub(super) struct Reservation {
+    host: Arc<Host>,
+    _lease: Option<Arc<Lease>>,
+}
+
+impl Reservation {
+    fn new(provider: &Unkernel, account: Option<Account>) -> Result<Self> {
+        let host = provider.host.clone();
+        let lease = account.map(|a| a.admit_process()).transpose()?;
+        {
+            let mut slots = host.slots.lock().unwrap();
+            host.check_capacity(&mut slots)?;
+            host.processes.fetch_add(1, Ordering::Release);
+        }
+        Ok(Self {
+            host,
+            _lease: lease,
+        })
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.host.processes.fetch_sub(1, Ordering::Release);
+    }
+}
 
 impl Unkernel {
     /// Run a disposable command in a fresh child. For Job::gateway the
@@ -79,10 +113,10 @@ impl IsolatedWorker {
                 limit,
             },
         };
-        let (mut command, slot) = self.command()?;
+        let (mut command, mut slot) = self.command()?;
         command.arg("--session");
         let account = config.account(&id.scope);
-        let _lease = account.clone().map(|a| a.admit_process()).transpose()?;
+        slot._provider = Some(Reservation::new(provider, account.clone())?);
         let frame =
             asyncrt::try_blocking(move || wire::encode(&input, restore.as_deref()))?.await??;
         authority.before_effect(context).await?;

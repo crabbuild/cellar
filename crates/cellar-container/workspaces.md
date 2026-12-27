@@ -187,14 +187,36 @@ Each explicit template load counts toward the provider’s [template RAM limits]
 A refused load leaves the durable template intact.
 Cloning duplicates process state and secrets. Use trusted workloads.
 
+## Supervised process workers
+
+The [worker](../../examples/native-unkernel/worker.rs) starts a fresh process per buffered command.
+On Unix the parent forwards Ethernet frames through the cell's gateway.
+The child receives no host sockets, SQLite keys or grants.
+
+```rust
+let local = worker.run(&ctx, Job::new(["uname", "-s"])).await?;
+let fetch = Job::new(["wget", "-qO-", "http://worker.test/"]).gateway();
+let online = provider.run_isolated(&ctx, &worker, fetch).await?;
+let write = Job::new(["sh", "-ec", "echo saved >/tmp/value"]);
+let saved = workspace.run_isolated(&ctx, &worker, write).await?;
+```
+
+A durable command restores the latest committed generation and returns
+hibernated. Only zero exits can commit after an ownership check. External
+effects may survive failure. Avoid automatic retries.
+
+Use the base kernel, one vCPU and 96 MiB RAM. Provider calls count against
+both capacities. Streams, attached volumes and in-process CPU budgets are unsupported.
+
 ## Verify ownership transfer
 
-The [fleet test](tests/support/workspace_transfer.rs) isolates an owner from
-its store until its lease expires. The next owner restores a two-CPU VM,
-checks the guest file against the prior SQLite receipt and rejects a stale
-conditional write. The [transfer harness](../../tools/qualification/unkernel/workspace_transfer.py)
-copies a synthetic development store between hosts. It exercises sequential
-recovery. It does not simulate simultaneous cloud clients.
+The [fleet test](tests/support/workspace_transfer.rs) expires the owner's lease.
+Each successor sets placement from its RAM and CPU budgets, restores a managed
+sandbox and a two-CPU VM, then rejects stale writes.
+
+The [transfer harness](../../tools/qualification/unkernel/workspace_transfer.py)
+copies a synthetic development store between hosts for sequential recovery.
+Concurrent cloud clients require separate qualification.
 
 See the [runnable example](../../examples/native-unkernel/README.md#fork-and-recover-a-linux-workspace)
 and [runtime options](unkernel.md#virtual-cpus).

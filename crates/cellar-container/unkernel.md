@@ -444,6 +444,7 @@ cargo nextest run --locked -p cellar-container -p cellar-javascript \
 The [upstream SDK](https://github.com/pithings/unkernel) and Linux kernel are
 distributed separately. Review their distribution terms before packaging them.
 
-[IsolatedWorker](unkernel/worker.rs) runs buffered offline jobs in fresh
-processes with deadlines and separate capacity accounting. See the
+[IsolatedWorker](unkernel/worker/mod.rs) runs buffered jobs in fresh processes.
+Use `Unkernel::run_isolated` for gateway jobs or `Workspace::run_isolated`
+for durable state. The parent owns policy, accounting and publication. See the
 [worker example](../../examples/native-unkernel/README.md#prepare-a-cold-launch) for limits.

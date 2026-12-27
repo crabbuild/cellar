@@ -1,6 +1,8 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! Trusted, one-shot worker executable for IsolatedWorker.
+#![recursion_limit = "256"]
+
 mod host;
 
 use anyhow::{ensure, Context as _, Result};
@@ -93,12 +95,46 @@ impl Cell for Probe {
                     && stats.active_flows == 0,
                 "{stats:?}"
             );
-            provider.revoke_gateway(&ctx.identity().context("identity")?.scope)?;
+            // Wait for DHCP to prove the child booted before revoking access.
+            let interrupted = ws.run_isolated(
+                &ctx,
+                &self.0,
+                shell("echo interrupted >/tmp/id; sleep 60").gateway(),
+            );
+            let revoke = async {
+                while provider.network_stats(&ctx)?.leases == stats.leases {
+                    cellar::asyncrt::sleep(Duration::from_millis(5)).await;
+                }
+                ensure!(provider.active_guests() == 1);
+                let denied = provider.run(&ctx, shell("true")).await.unwrap_err();
+                ensure!(
+                    denied.downcast_ref()
+                        == Some(&cellar_container::unkernel::ResourceLimit::Guests),
+                    "{denied:#}"
+                );
+                provider.revoke_gateway(&ctx.identity().context("identity")?.scope)
+            };
+            let (stopped, revoked) = futures_util::future::join(
+                interrupted,
+                cellar::asyncrt::timeout(Duration::from_secs(45), revoke),
+            )
+            .await;
+            revoked??;
+            ensure!(stopped
+                .unwrap_err()
+                .downcast_ref::<cellar_container::Cancelled>()
+                .is_some_and(|e| !e.before_dispatch()));
+            ensure!(
+                provider.active_guests() == 0 && provider.network_stats(&ctx)?.active_flows == 0
+            );
+
             ensure!(ws
                 .run_isolated(&ctx, &self.0, shell(&fetch).gateway())
                 .await
                 .is_err());
             ensure!(ws.generation() == 3);
+            let out = ws.run(&ctx, shell("cat /tmp/id")).await?;
+            ensure!(out.exit_code == 0 && out.stdout == b"parent\n" && ws.generation() == 4);
             ws.delete(&ctx).await?;
             ensure!(
                 provider
@@ -179,6 +215,60 @@ fn restrict(seconds: u64) -> Result<()> {
     Ok(())
 }
 
+async fn probe(
+    worker: Arc<IsolatedWorker>,
+    image: Arc<Image>,
+    directory: tempfile::TempDir,
+    seconds: u64,
+) -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let scope = cellar::native::cell_id::Namespace::new(
+        CLASS,
+        format!("cells:v1:{}:{}:{CLASS}", host::NAME.len(), host::NAME),
+    )
+    .id_from_name("test")
+    .scope();
+    let policy =
+        Gateway::default().allow_tcp("worker.test", format!("127.0.0.1:{port}").parse()?)?;
+    let config = Config::wasmtime(CLASS, image, Ownership::LocalChecksAndExpiry)?
+        .limits(1, 96, Duration::from_secs(seconds))?
+        .allow_gateway(&scope, policy)?
+        .checkpoint_key([41; 32])
+        .resource_limits(RuntimeLimits::default().max_vcpus(2).total_memory_mib(512))?;
+    let provider = Arc::new(Unkernel::new(config));
+    let host = Host::start(directory.path().into(), 1, seconds * 10 + 10, move || {
+        Arc::new(Probe(worker.clone(), provider.clone(), port))
+    })
+    .await?;
+    let serve = async {
+        for _ in 0..2 {
+            let (mut socket, _) = listener.accept().await?;
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                ensure!(request.len() < 4096);
+                request.push(socket.read_u8().await?);
+            }
+            ensure!(request.starts_with(b"GET / HTTP/"));
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nready",
+                )
+                .await?;
+            socket.shutdown().await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let result = tokio::time::timeout(Duration::from_secs(seconds * 10 + 20), async {
+        tokio::try_join!(host.call("test", "POST", Default::default()), serve)
+    })
+    .await;
+    host.shutdown().await?;
+    ensure!(result??.0 == "passed");
+    Ok(())
+}
+
 #[allow(clippy::disallowed_methods)] // CLI startup outside an execution domain.
 fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
@@ -203,43 +293,7 @@ fn main() -> Result<()> {
             .worker_threads(2)
             .enable_all()
             .build()?
-            .block_on(async {
-                use tokio::io::{AsyncReadExt,AsyncWriteExt};
-                let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-                let port=listener.local_addr()?.port();
-                let scope=cellar::native::cell_id::Namespace::new(CLASS,
-                    format!("cells:v1:{}:{}:{CLASS}",host::NAME.len(),host::NAME))
-                    .id_from_name("test").scope();
-                let policy=Gateway::default().allow_tcp("worker.test", format!("127.0.0.1:{port}").parse()?)?;
-                let config=Config::wasmtime(CLASS,image,Ownership::LocalChecksAndExpiry)?
-                    .allow_gateway(&scope,policy)?.checkpoint_key([41;32])
-                    .resource_limits(RuntimeLimits::default().max_vcpus(1).total_memory_mib(512))?;
-                let provider=Arc::new(Unkernel::new(config));
-                let host = Host::start(directory.path().into(), 1, seconds * 8 + 10, move || {
-                    Arc::new(Probe(worker.clone(),provider.clone(),port))
-                })
-                .await?;
-                let serve=async {
-                    for _ in 0..2 {
-                        let (mut socket,_)=listener.accept().await?;
-                        let mut request=Vec::new();
-                        while !request.ends_with(b"\r\n\r\n"){
-                            ensure!(request.len()<4096);
-                            request.push(socket.read_u8().await?);
-                        }
-                        ensure!(request.starts_with(b"GET / HTTP/"));
-                        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nready").await?;
-                        socket.shutdown().await?;
-                    }
-                    Ok::<_,anyhow::Error>(())
-                };
-                let result=tokio::time::timeout(Duration::from_secs(seconds*8+20),async{
-                    tokio::try_join!(host.call("test","POST",Default::default()),serve)
-                }).await;
-                host.shutdown().await?;
-                ensure!(result??.0 == "passed");
-                Ok(())
-            });
+            .block_on(probe(worker, image, directory, seconds));
     }
     let session = flag.as_deref() == Some(std::ffi::OsStr::new("--session"));
     ensure!(flag.is_none() || session);

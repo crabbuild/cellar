@@ -88,6 +88,7 @@ pub(super) fn decode<T: serde::de::DeserializeOwned>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn worker_rejects_truncation_trailing_state_and_oversized_header() -> Result<()> {
         let frame = encode(&42u32, None)?;

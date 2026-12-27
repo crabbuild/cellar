@@ -59,9 +59,14 @@ pub struct IsolatedWorker {
     lifetime: Duration,
 }
 
+struct Permit {
+    _slot: OwnedSemaphorePermit,
+    _provider: Option<session::Reservation>,
+}
+
 struct Guard {
     process: Child,
-    _slot: OwnedSemaphorePermit,
+    _slot: Permit,
     _scratch: tempfile::TempDir,
 }
 
@@ -151,7 +156,7 @@ impl IsolatedWorker {
         reply.checked(limit)
     }
 
-    fn command(&self) -> Result<(Command, OwnedSemaphorePermit)> {
+    fn command(&self) -> Result<(Command, Permit)> {
         let slot = self
             .slots
             .clone()
@@ -166,7 +171,13 @@ impl IsolatedWorker {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        Ok((command, slot))
+        Ok((
+            command,
+            Permit {
+                _slot: slot,
+                _provider: None,
+            },
+        ))
     }
 
     /// Decode the private worker protocol for the companion executable.
@@ -184,7 +195,7 @@ impl IsolatedWorker {
 
 async fn exchange(
     mut command: Command,
-    slot: OwnedSemaphorePermit,
+    slot: Permit,
     frame: Vec<u8>,
     network: Option<super::Network>,
     limit: usize,

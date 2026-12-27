@@ -311,14 +311,13 @@ It creates no cell or guest. An eviction, compiler change or incompatible
 CPU can require another compilation. Linux RAM and writable files remain
 private to each boot.
 
-Run the [worker](worker.rs) in a separate process for offline jobs with
-buffered I/O. The parent enforces capacity, a deadline and cell ownership.
-The worker clears its environment, refuses network, volumes and streams,
-and runs under the same OS identity. Unix limits CPU time and disables core
-dumps. Use external OS isolation and memory limits for hostile workloads.
+Run the [worker](worker.rs) in a fresh process for buffered jobs.
+[Workspace commands](../../crates/cellar-container/workspaces.md) support
+durable recovery and host-controlled gateway access. Use trusted workloads
+and a private cache. Workers share the host OS identity. Unix limits CPU time
+and disables core dumps. Enforce stronger isolation and memory limits externally.
 
-Use trusted inputs and a
-private cache directory. To exercise its protocol and teardown, run
+Exercise the protocol, recovery and revocation checks with
 `unkernel-worker /absolute/path/to/unkernel.wasm /absolute/private/cache 180 --self-test`.
 
 ## Benchmark Linux startup
