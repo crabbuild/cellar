@@ -658,6 +658,8 @@ impl NativeCellFactory {
                     || (facet.is_some() && storage.resources().facet_factories.get().is_some())
                     || work.reason == "filesystem"
                     || work.reason == "outbox"
+                    || (work.reason == "cell-queue"
+                        && storage.resources().cell_queues.get().is_some())
                     || (work.reason == "stream-maintenance"
                         && self.class == crate::deploy::EVENT_STREAM_CLASS)
                     || (work.reason == "resource-reconciliation"
@@ -1223,13 +1225,30 @@ impl NativeCellFactory {
                 // completion retains its minimum.
                 if !matches!(
                     work.reason.as_str(),
-                    "queue" | "outbox" | "resource-reconciliation"
+                    "queue" | "cell-queue" | "outbox" | "resource-reconciliation"
                 ) {
                     storage.sync().await?;
                 }
                 if let Some(reason) = cellar_logic::work::Reason::parse(&work.reason) {
                     if let Some(installation) = storage.work_installation(reason)? {
                         let output = match reason {
+                            cellar_logic::work::Reason::CellQueue => {
+                                if let Some(job) =
+                                    crate::application::cell_queue::claim(&context, installation)
+                                        .await?
+                                {
+                                    let result = instance
+                                        .invoke(context, Invocation::CellQueue(job))?
+                                        .await?;
+                                    if let Some(context) = &sessions {
+                                        crate::application::websocket_shared::release(context)
+                                            .await?;
+                                    }
+                                    result
+                                } else {
+                                    Output::Done
+                                }
+                            }
                             cellar_logic::work::Reason::Outbox => {
                                 crate::application::outbox::dispatch(context, installation).await?
                             }

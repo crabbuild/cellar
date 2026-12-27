@@ -171,6 +171,14 @@ pub fn stream_cell() -> Result<CellId> {
 }
 
 /// The named probe that stateless handlers and command ingress both address.
+pub fn probe_for(config: &Config, name: &str) -> Result<CellHistory> {
+    let mut origin = probe(name)?;
+    if config.restored() {
+        origin.incarnation = config.history(Namespace::Probe)?.incarnation;
+    }
+    Ok(origin)
+}
+
 pub fn probe(name: &str) -> Result<CellHistory> {
     ensure!(matches!(name, "p0" | "p1"), "unknown probe cell");
     let scope = CellNamespace::new(PROBE, format!("cells:v1:{}:{SCRIPT}:{PROBE}", SCRIPT.len()));
@@ -207,6 +215,9 @@ fn label(bytes: &[u8]) -> Result<&str> {
 /// install at bind; until then a delivery is refused as unavailable and the
 /// outbox retries the same signed request.
 pub struct Effects {
+    primary: CellHistory,
+    pub callback: Arc<crate::queue_callback::Gate>,
+    pub queue_successor: bool,
     durability: Durability,
     occupancy: usize,
     selection: Selection,
@@ -221,6 +232,9 @@ pub struct Effects {
 impl Effects {
     pub fn new(config: &Config) -> Result<Arc<Self>> {
         Ok(Arc::new(Self {
+            primary: probe_for(config, "p0")?,
+            callback: Arc::default(),
+            queue_successor: config.queue_successor,
             durability: config.durability()?,
             occupancy: config.occupancy.context("events occupancy")?,
             selection: config.selection,
@@ -232,6 +246,16 @@ impl Effects {
         }))
     }
 
+    pub fn queue_class(&self) -> Result<Arc<RaftClass>> {
+        let registry = self
+            .registry
+            .lock()
+            .map_err(|_| anyhow::anyhow!("registry poisoned"))?
+            .clone()
+            .context("unadmitted registry")?;
+        Ok(registry.resolve_raft_class(Namespace::Probe.class())?)
+    }
+
     pub fn occupancy(&self) -> usize {
         self.occupancy
     }
@@ -239,7 +263,7 @@ impl Effects {
     /// Route the lane to this voter's handle for the receiving probe.
     pub fn install(&self, cells: &RaftCells) -> Result<()> {
         let sink = RaftNativeEffectSink::new(
-            vec![cells.cell(probe("p0")?)?],
+            vec![cells.cell(self.primary.clone())?],
             Duration::from_secs(5),
             60_000,
         )?;
@@ -318,6 +342,7 @@ impl Effects {
         let operation = match request.operation.as_str() {
             EMIT => EMIT,
             crate::event_log::APPEND => crate::event_log::APPEND,
+            crate::cell_queue::SUBMIT => crate::cell_queue::SUBMIT,
             _ => anyhow::bail!("unknown direct command"),
         };
         let (client, sequence) = request
@@ -339,7 +364,7 @@ impl Effects {
             .map_err(|_| anyhow::anyhow!("effect cells poisoned"))?
             .as_ref()
             .context("Raft cells are starting")?
-            .cell(probe("p0")?)?;
+            .cell(self.primary.clone())?;
         let receipt = cell
             .command(&cell.contract(operation)?, key.as_bytes().to_vec(), options)
             .await
@@ -389,6 +414,7 @@ impl RaftEffectSink for Effects {
 
 /// Add the storage operations and the self-addressed effect lane to the probe.
 pub fn register(mut class: RaftClass, effects: &Arc<Effects>) -> Result<RaftClass> {
+    class = crate::cell_queue::register(class)?;
     class = crate::event_log::register(class)?;
     for &operation in OPERATIONS.iter().chain(crate::streams::OPERATIONS) {
         class = class.json_cell_rpc(operation, digest(operation))?;
@@ -598,10 +624,12 @@ pub async fn respond(
         );
     }
     let result = match operation {
-        EMIT | crate::event_log::APPEND => match serde_json::from_slice::<Request>(body) {
-            Ok(request) => effects.command(&request).await,
-            Err(error) => Err(error.into()),
-        },
+        EMIT | crate::event_log::APPEND | crate::cell_queue::SUBMIT => {
+            match serde_json::from_slice::<Request>(body) {
+                Ok(request) => effects.command(&request).await,
+                Err(error) => Err(error.into()),
+            }
+        }
         // Redeploy evidence comes from this voter's own binding, not the probe's.
         VOTER => crate::streams::voter(context).await,
         _ => {

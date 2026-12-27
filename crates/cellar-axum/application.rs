@@ -108,6 +108,14 @@ impl Application for AxumApplication {
         })
     }
 
+    fn cell_queue_policy(
+        &self,
+        class: &str,
+        queue: &str,
+    ) -> Option<cellar::sdk::cell_queue::Policy> {
+        self.delegate.cell_queue_policy(class, queue)
+    }
+
     fn supports_cell(&self, class: &str) -> bool {
         self.delegate.supports_cell(class)
     }

@@ -17,7 +17,7 @@ use host::{Host, CLASS};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -26,7 +26,7 @@ const MEMORY_MIB: u32 = 96;
 struct Probe {
     adapter: Adapter,
     compute: Arc<Unkernel>,
-    template: OnceLock<Template>,
+    template: Mutex<Option<Template>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -51,13 +51,21 @@ impl Cell for Probe {
                 let (retained_bytes, boot_us) = if request.method == "PUT" {
                     let template = self.compute.prepare(&context, Job::new(["true"])).await?;
                     let size = template.retained_bytes();
-                    ensure!(self.template.set(template).is_ok(), "duplicate prepare");
+                    ensure!(
+                        self.template.lock().unwrap().replace(template).is_none(),
+                        "duplicate prepare"
+                    );
                     (Some(size), None)
                 } else {
-                    let template = self.template.get().context("template unavailable")?;
+                    let template = self
+                        .template
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .context("template unavailable")?;
                     let (result, startup) = self
                         .compute
-                        .run_prepared_timed(&context, template, Job::new(["uname", "-s"]))
+                        .run_prepared_timed(&context, &template, Job::new(["uname", "-s"]))
                         .await?;
                     ensure!(
                         result.exit_code == 0
@@ -82,7 +90,8 @@ impl Cell for Probe {
             };
             let call = async |op, input| session.execute(&context, op, input, &limits).await;
             if request.method == "DELETE" {
-                if let Some(template) = self.template.get() {
+                let prepared = self.template.lock().unwrap().take();
+                if let Some(template) = prepared {
                     template.invalidate();
                     ensure!(template.retained_bytes() == 0);
                 } else {
@@ -199,26 +208,53 @@ fn rss() -> Result<u64> {
     Ok(bytes)
 }
 
+#[derive(Serialize)]
+struct Settled {
+    cycle: u64,
+    elapsed_us: u64,
+    rss_bytes: u64,
+}
+
+// Run once after the last timed cycle, while the same host is still live.
+fn rss_after_trim() -> Result<Option<u64>> {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        // SAFETY: glibc synchronizes its arenas and accepts any padding size.
+        // A zero return means nothing was released, which is also a valid sample.
+        unsafe { libc::malloc_trim(0) };
+        rss().map(Some)
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    {
+        Ok(None)
+    }
+}
+
+// All cycles share the original process entry and first completed batch.
+struct Startup {
+    entry: Instant,
+    first_batch_us: Option<u64>,
+}
+
 async fn measure(
     host: &Host,
     provider: &Unkernel,
     names: &[String],
     rounds: usize,
     repeats: usize,
-    entry: Instant,
+    startup: &mut Startup,
     templates: bool,
 ) -> Result<Value> {
     let mut boot = Samples::default();
     let mut cold = Phase::default();
     let mut warm = Phase::default();
-    let mut first = None;
     let mut resident = Vec::new();
-    for round in 0..rounds {
+    for _ in 0..rounds {
         ensure!(provider.active_guests() == 0);
         let before = rss()?;
         wave(host, names, "POST", &mut cold, &mut boot).await?;
-        if round == 0 {
-            first = Some(micros(entry.elapsed()));
+        if startup.first_batch_us.is_none() {
+            startup.first_batch_us = Some(micros(startup.entry.elapsed()));
         }
         ensure!(provider.active_guests() == names.len());
         let ready = rss()?;
@@ -274,7 +310,7 @@ async fn measure(
     };
     let under = cold.request.0.iter().filter(|&&us| us < 1_000_000).count();
     Ok(json!({
-        "first_batch_from_main_us":first,
+        "first_batch_from_main_us":startup.first_batch_us,
         "boot_us":boot.summary()?,
         "cold_request_under_1s":under,
         "cold": cold.summary()?,
@@ -310,6 +346,7 @@ fn main() -> Result<()> {
         None => Image::compile(&bytes)?,
     };
     let cache_hit = image.cache_hit();
+    let rewrite_hit = image.rewrite_cache_hit();
     let compile_us = micros(start.elapsed());
     drop(bytes);
     let compiled = rss()?;
@@ -353,21 +390,100 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?;
     let templates = std::env::var_os("CELLAR_UNKERNEL_TEMPLATES").is_some();
+    let seconds = std::env::var("CELLAR_UNKERNEL_SOAK_SECONDS")
+        .ok()
+        .map(|s| s.parse::<u64>())
+        .transpose()?
+        .unwrap_or(0);
+    ensure!(seconds <= 7 * 86400, "soak duration exceeds one week");
+    ensure!(
+        seconds == 0 || (templates && provider.resource_usage().is_some()),
+        "soak requires templates and resource limits"
+    );
     let compute = provider.clone();
     let host_start = Instant::now();
-    let (host_us, results) = runtime.block_on(async {
-        let host = Host::start(directory.path().into(), cells, move || {
+    let (host_us, results, soak) = runtime.block_on(async {
+        let host = Host::start(directory.path().into(), cells, 20, move || {
             Arc::new(Probe {
                 adapter: adapter.clone(),
                 compute: compute.clone(),
-                template: OnceLock::new(),
+                template: Mutex::default(),
             })
         })
         .await?;
         let host_us = micros(host_start.elapsed());
-        let result = measure(&host, &provider, &names, rounds, repeats, entry, templates).await;
+        let result = async {
+            let start = Instant::now();
+            let mut startup = Startup {
+                entry,
+                first_batch_us: None,
+            };
+            let mut cycles = 0u64;
+            let mut first_rss = 0;
+            let mut high_water = 0;
+            let mut samples = Vec::new();
+            let mut next_minute = 0;
+            loop {
+                let report = measure(
+                    &host,
+                    &provider,
+                    &names,
+                    rounds,
+                    repeats,
+                    &mut startup,
+                    templates,
+                )
+                .await?;
+                cycles += 1;
+                let settled = rss()?;
+                if cycles == 1 {
+                    first_rss = settled;
+                }
+                high_water = high_water.max(settled);
+                if let Some(u) = provider.resource_usage() {
+                    ensure!(
+                        u.guests == 0
+                            && u.memory_bytes == 0
+                            && u.vcpus == 0
+                            && u.checkpoint_bytes == 0
+                            && u.cpu_interruptions == 0
+                            && u.refusals == 0,
+                        "unreleased capacity after cycle {cycles}: {u:?}"
+                    );
+                }
+                ensure!(
+                    provider.active_guests() == 0 && provider.retained_template_bytes() == 0,
+                    "Linux resources remain after cycle {cycles}"
+                );
+                if seconds == 0 {
+                    break Ok::<_, anyhow::Error>((host_us, report, None));
+                }
+                let elapsed = start.elapsed();
+                let done = cycles >= 2 && elapsed.as_secs() >= seconds;
+                let minute = elapsed.as_secs() / 60;
+                if minute >= next_minute || done {
+                    samples.push(Settled {
+                        cycle: cycles,
+                        elapsed_us: micros(elapsed),
+                        rss_bytes: settled,
+                    });
+                    next_minute = minute + 1;
+                }
+                if done {
+                    let trimmed = rss_after_trim()?;
+                    let soak = json!({
+                        "cycles":cycles,"elapsed_us":micros(elapsed),
+                        "first_settled_rss":first_rss,"last_settled_rss":settled,
+                        "max_settled_rss":high_water,
+                        "samples":samples,"rss_after_trim":trimmed,
+                    });
+                    break Ok((host_us, report, Some(soak)));
+                }
+            }
+        }
+        .await;
         host.shutdown().await?;
-        result.map(|report| (host_us, report))
+        result
     })?;
     let usage = provider.resource_usage();
     if let Some(u) = usage {
@@ -382,10 +498,10 @@ fn main() -> Result<()> {
         ensure!(!templates || u.peak_checkpoint_bytes > 0);
     }
     let report = json!({
-        "governor":usage,
+        "governor":usage, "soak":soak,
         "cells":cells, "rounds":rounds, "warm_per_round":repeats,
         "host_start_us":host_us, "root":root,
-        "cache_hit":cache_hit, "guest_mib":MEMORY_MIB, "load_us":load_us, "compile_us": compile_us,
+        "rewrite_hit":rewrite_hit, "cache_hit":cache_hit, "guest_mib":MEMORY_MIB, "load_us":load_us, "compile_us": compile_us,
         "baseline_rss_bytes":baseline, "compiled_rss_bytes":compiled, "results":results,
     });
     cellar::cli_output::Output::new(cellar::cli_output::Format::Text)

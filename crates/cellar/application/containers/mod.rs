@@ -7,6 +7,8 @@ mod native;
 mod outbound;
 mod port;
 mod session;
+mod telemetry;
+pub use telemetry::LinuxRuntimeLoad;
 mod values;
 pub use crate::application::container_bindings::{
     BindingCheckpoint, BindingIntent, BindingJournal, BindingLifecycleGuard, BindingObservation,

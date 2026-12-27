@@ -22,11 +22,7 @@ impl Session {
         let key = self.key(context)?;
         let config = &self.host.config;
         let pressure = config.account(&key.scope).and_then(|account| {
-            let image = match &config.runtime {
-                super::super::Runtime::Wasmtime(image) => image,
-                #[cfg(feature = "unkernel")]
-                super::super::Runtime::Node { .. } => return None,
-            };
+            let image = config.runtime.image()?;
             account.pressure(config.memory_mib, image.virtual_cpus())
         });
         use crate::unkernel::ResourceLimit;

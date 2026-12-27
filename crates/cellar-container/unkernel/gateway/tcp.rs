@@ -17,7 +17,7 @@ use smoltcp::{
     time::{Duration, Instant},
     wire::{IpCidr, IpListenEndpoint},
 };
-use std::{io, net::SocketAddrV4};
+use std::{io, net::SocketAddr};
 use tokio::{io::AsyncWriteExt, net::TcpStream};
 
 const BUFFER: usize = 16384;
@@ -215,7 +215,7 @@ impl<'a> Tcp<'a> {
     }
 }
 
-async fn connect(target: SocketAddrV4) -> io::Result<TcpStream> {
+async fn connect(target: SocketAddr) -> io::Result<TcpStream> {
     asyncrt::timeout(
         std::time::Duration::from_secs(5),
         TcpStream::connect(target),

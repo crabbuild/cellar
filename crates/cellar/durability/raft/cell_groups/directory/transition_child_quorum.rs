@@ -127,6 +127,37 @@ impl RangeDirectory {
         all_installations_current: bool,
     ) -> Result<Option<(LogPosition, TransitionJournal)>, CatalogError> {
         permit.check(self, plan)?;
+        self.resume_child_quorum(
+            plan,
+            history,
+            proof,
+            Some(permit),
+            all_installations_current,
+        )
+        .await
+    }
+
+    pub(crate) async fn record_unmanaged_child_quorum(
+        &self,
+        plan: &DirectoryMutation,
+        history: GroupHistory,
+        proof: TransferChildQuorum,
+    ) -> Result<TransitionJournal, CatalogError> {
+        self.unmanaged_birth()?;
+        self.resume_child_quorum(plan, history, Some(proof), None, true)
+            .await?
+            .map(|(_, journal)| journal)
+            .ok_or(CatalogError::Unconfirmed)
+    }
+
+    async fn resume_child_quorum(
+        &self,
+        plan: &DirectoryMutation,
+        history: GroupHistory,
+        proof: Option<TransferChildQuorum>,
+        permit: Option<&ManagedTransitionPermit>,
+        all_installations_current: bool,
+    ) -> Result<Option<(LogPosition, TransitionJournal)>, CatalogError> {
         let (_, children) = self.transition_routes(plan)?;
         let index = children
             .iter()
@@ -144,7 +175,7 @@ impl RangeDirectory {
                         .read_child_quorum_set(plan, digest, children.len())
                         .await?;
                     let proof = self.load_child_quorum(set.children[index]).await?;
-                    self.check_child_quorum(plan, &children[index], &proof, Some(permit))
+                    self.check_child_quorum(plan, &children[index], &proof, permit)
                         .await?;
                     return Ok((journal, Some(proof.marker.position()), None));
                 }
@@ -154,7 +185,7 @@ impl RangeDirectory {
                 if let Some(proof) = proof {
                     let proof = ChildQuorum::from(proof);
                     let digest = self
-                        .store_checked_child_quorum(plan, &children[index], &proof, Some(permit))
+                        .store_checked_child_quorum(plan, &children[index], &proof, permit)
                         .await?;
                     // Another ready leader can have supplied the original
                     // historical witness while this controller was observing.
@@ -170,8 +201,7 @@ impl RangeDirectory {
                         CatalogError::Corrupt("staged transfer child quorum digest")
                     })?;
                     let proof = self.load_child_quorum(digest).await?;
-                    self.check_child_quorum(plan, route, &proof, Some(permit))
-                        .await?;
+                    self.check_child_quorum(plan, route, &proof, permit).await?;
                     if slot == index {
                         position = Some(proof.marker.position());
                     }
@@ -189,7 +219,7 @@ impl RangeDirectory {
             return Ok(None);
         };
         let journal = if let Some(digest) = complete {
-            self.record_verified_child_quorums(plan, digest, Some(permit))
+            self.record_verified_child_quorums(plan, digest, permit)
                 .await?
         } else {
             journal

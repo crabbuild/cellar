@@ -26,7 +26,8 @@ impl Unkernel {
                 .host
                 .config
                 .gateways
-                .contains_key(&context.identity().context(Validation)?.scope);
+                .get(&context.identity().context(Validation)?.scope)
+                .is_some_and(|grant| !grant.revoked.is_cancelled());
         if !online && !provision {
             return Ok((None, None));
         }

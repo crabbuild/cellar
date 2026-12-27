@@ -119,7 +119,7 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         .enable_all()
         .build()?;
     let result = runtime.block_on(async {
-        let host = Host::start(directory, 1, move || {
+        let host = Host::start(directory, 1, 20, move || {
             Arc::new(Worker {
                 compute: compute.clone(),
                 save,

@@ -15,9 +15,12 @@ use std::{
 
 const HELP: &str = "cellar image build DOCKERFILE_OR_DIRECTORY --name NAME [OPTIONS]
 cellar image build --from LOCAL_IMAGE --name NAME [OPTIONS]
+cellar image build --pull --from REGISTRY/REPO@sha256:DIGEST --name NAME [OPTIONS]
 cellar image inspect NAME_OR_DIRECTORY [--json]
 
 Build a linux/arm64 unkernel root with Docker and Python 3.10+.
+  --pull               Pull a digest-pinned source using Docker registry settings
+  --verify-key FILE    Require a Cosign signature before pulling (requires --pull)
   --output DIRECTORY   New bundle directory (default .cellar/images/NAME)
   --size-mib N         ext4 disk size, 32 to 2048 (default 256)
   --builder IMAGE      Local builder containing mke2fs (default debian:bookworm-slim)
@@ -37,6 +40,8 @@ struct Manifest {
     filesystem: String,
     bytes: u64,
     sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    registry_source: Option<String>,
 }
 
 fn check_name(name: &str) -> Result<()> {
@@ -72,6 +77,9 @@ fn metadata(dir: &Path) -> Result<Manifest> {
         .read_to_end(&mut bytes)?;
     let image: Manifest = serde_json::from_slice(&bytes).context("invalid image.json")?;
     check_name(&image.name)?;
+    if let Some(reference) = &image.registry_source {
+        validate_reference(reference)?;
+    }
     ensure!(
         image.format == 1
             && image.platform == "linux/arm64"
@@ -170,10 +178,65 @@ fn build_dockerfile(input: &Path, work: &Path) -> Result<String> {
     Ok(image.to_owned())
 }
 
+fn validate_reference(reference: &str) -> Result<()> {
+    let (repo, digest) = reference
+        .split_once("@sha256:")
+        .context("expected a pinned registry digest")?;
+    let (registry, path) = repo
+        .split_once('/')
+        .context("expected registry and repository")?;
+    ensure!(
+        reference.len() <= 512
+            && !registry.starts_with('-')
+            && !registry.is_empty()
+            && (registry.contains('.') || registry.contains(':') || registry == "localhost")
+            && registry
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".:-".contains(&b))
+            && path.split('/').all(|part| !part.is_empty()
+                && part.as_bytes()[0].is_ascii_alphanumeric()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_.".contains(&b)))
+            && digest.len() == 64
+            && digest
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+        "expected REGISTRY/REPOSITORY@sha256:DIGEST"
+    );
+    Ok(())
+}
+
+fn pull_image(reference: &str, key: Option<&str>) -> Result<()> {
+    if let Some(key) = key {
+        let key = Path::new(key)
+            .canonicalize()
+            .context("locate Cosign public key")?;
+        ensure!(key.is_file(), "expected local Cosign public key");
+        let status = Command::new("cosign")
+            .args(["verify", "--key"])
+            .arg(key)
+            .arg(reference)
+            .stdout(Stdio::null())
+            .status()
+            .context("start Cosign verification")?;
+        ensure!(status.success(), "registry signature verification failed");
+    }
+    let status = Command::new("docker")
+        .args(["pull", "--platform", "linux/arm64", reference])
+        .stdout(Stdio::from(std::io::stderr()))
+        .status()
+        .context("start Docker registry pull")?;
+    ensure!(status.success(), "registry pull failed ({status})");
+    Ok(())
+}
+
 fn build(args: Vec<String>) -> Result<(PathBuf, Manifest)> {
     let mut name = None;
     let mut output = None;
     let mut from = None;
+    let mut pull = false;
+    let mut verification_key = None;
     let mut source = None;
     let mut size = None;
     let mut builder = None;
@@ -183,6 +246,12 @@ fn build(args: Vec<String>) -> Result<(PathBuf, Manifest)> {
             "--name" => &mut name,
             "--output" => &mut output,
             "--from" => &mut from,
+            "--verify-key" => &mut verification_key,
+            "--pull" => {
+                ensure!(!pull, "duplicate --pull");
+                pull = true;
+                continue;
+            }
             "--size-mib" => &mut size,
             "--builder" => &mut builder,
             _ if !arg.starts_with('-') => {
@@ -206,6 +275,17 @@ fn build(args: Vec<String>) -> Result<(PathBuf, Manifest)> {
         source.is_some() != from.is_some(),
         "supply a Dockerfile or --from LOCAL_IMAGE"
     );
+    ensure!(
+        verification_key.is_none() || pull,
+        "--verify-key requires --pull"
+    );
+    let registry_source = if pull {
+        let reference = from.as_ref().context("--pull requires --from")?;
+        validate_reference(reference)?;
+        Some(reference.clone())
+    } else {
+        None
+    };
     let size: u64 = size
         .as_deref()
         .unwrap_or("256")
@@ -226,6 +306,9 @@ fn build(args: Vec<String>) -> Result<(PathBuf, Manifest)> {
     let stage = tempfile::Builder::new()
         .prefix(".cellar-image-")
         .tempdir_in(parent)?;
+    if let Some(reference) = &registry_source {
+        pull_image(reference, verification_key.as_deref())?;
+    }
     let image = match source {
         Some(path) => build_dockerfile(Path::new(&path), stage.path())?,
         None => from.context("missing local image")?,
@@ -252,6 +335,7 @@ fn build(args: Vec<String>) -> Result<(PathBuf, Manifest)> {
         platform: "linux/arm64".into(),
         filesystem: "ext4".into(),
         bytes: size * MIB,
+        registry_source,
         sha256: String::from_utf8(result.stdout)?.trim().into(),
     };
     verify(stage.path(), &image)?;
@@ -322,9 +406,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn registry_sources_exclude_tags_credentials_and_flags() {
+        let pin = "a".repeat(64);
+        assert!(
+            validate_reference(&format!("registry.example:5000/team/app@sha256:{pin}")).is_ok()
+        );
+        for bad in [
+            "--config/repo",
+            "user@registry.example/repo",
+            "registry.example/repo:latest",
+            "registry.example/../app",
+            "registry.example//repo",
+            "https://registry.example/app",
+        ] {
+            assert!(validate_reference(&format!("{bad}@sha256:{pin}")).is_err());
+        }
+    }
+
+    #[test]
     fn rejects_invalid_build_arguments_before_starting_docker() {
         for args in [
             "build . --name ../bad",
+            "build . --pull --name bad",
+            "build --from example.org/repo:latest --pull --name bad",
+            "build --from repo --verify-key key --name bad",
+            "build --from repo --pull --pull --name bad",
             "build . --name pdf --name other",
             "build . --name pdf --size-mib 2049",
             "build . --name pdf --from debian",
@@ -349,6 +455,7 @@ mod tests {
             filesystem: "ext4".into(),
             bytes: 32 * MIB,
             sha256: "0".repeat(64),
+            registry_source: None,
         };
         fs::write(path.join(MANIFEST), serde_json::to_vec(&manifest)?)?;
         assert!(metadata(path).is_err());

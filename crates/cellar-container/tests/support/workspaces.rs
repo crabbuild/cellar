@@ -105,6 +105,13 @@ impl Cell for Fixture {
                         keep(ws);
                     } else {
                         ensure!(db.get_json("smp_online")? == Some(json!(output)));
+                        if cfg!(any(target_os = "linux", target_os = "macos")) {
+                            let stats = ws.last_checkpoint().context("missing SMP capture")?;
+                            ensure!(
+                                stats.reused_bytes > 0,
+                                "no clean SMP pages reused: {stats:?}"
+                            );
+                        }
                         ws.delete(&context).await?;
                     }
                 }

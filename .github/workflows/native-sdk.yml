@@ -20,6 +20,10 @@ on:
           - checkpoint-transfer
           - linux-governor
           - linux-sandbox
+          - linux-soak
+          - linux-release
+          - linux-release-soak
+          - linux-comparison
           - nightly
           - consumer-replay
           - clock-replay
@@ -79,7 +83,7 @@ jobs:
     if: github.event_name == 'schedule' || inputs.mode == 'nightly' || inputs.mode == 'qualification'
     uses: ./.github/workflows/ci.yml
   unkernel_images:
-    if: inputs.mode == 'qualification'
+    if: inputs.mode == 'qualification' || inputs.mode == 'linux-release'
     name: Native unkernel images and PDF extraction
     # The sample Dockerfile installs ARM64 packages at build time.
     runs-on: ubuntu-22.04-arm
@@ -99,14 +103,91 @@ jobs:
           docker pull debian:bookworm-slim
       - name: Package a local image and run its launcher offline
         run: |
+          digest=$(docker image inspect --format '{{ index .RepoDigests 0 }}' debian:bookworm-slim)
+          digest="${digest##*@}"
           python3 tools/qualification/unkernel/smoke_oci.py target/debug/examples/native-unkernel \
-            tools/qualification/unkernel/unkernel.wasm
+            tools/qualification/unkernel/unkernel.wasm --pull --image "docker.io/library/debian@$digest"
       - name: Build a Dockerfile, extract text and recover the durable receipt
         run: python3 examples/native-unkernel/pdf/smoke.py
       - name: Resume an authenticated Linux checkpoint in a fresh process
         run: python3 examples/native-unkernel/checkpoint_smoke.py
+  unkernel_comparison:
+    if: inputs.mode == 'linux-comparison' || inputs.mode == 'linux-release'
+    name: Paired release Linux sandbox workloads
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Compile the release host
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          python3 tools/qualification/unkernel/fetch.py
+          cargo build --release --locked -j2 -p cellar-container --features unkernel-wasmtime \
+            --example unkernel-compare
+      - name: Build the pinned reference separately and alternate workloads
+        run: |
+          set -euo pipefail
+          python3 tools/qualification/unkernel/compare.py --scratch "$(mktemp -d)" --rounds 20 \
+            > "$RUNNER_TEMP/paired.json"
+          jq -e '(.runs | keys) == ["cellar","wasmkernel"] and
+            all(.runs[]; length == 2 and all(.[]; (.samples | length) == 20 and .peak_rss_bytes > 0))' \
+            "$RUNNER_TEMP/paired.json"
+          jq '.summary' "$RUNNER_TEMP/paired.json"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: unkernel-paired-release
+          path: ${{ runner.temp }}/paired.json
+          if-no-files-found: error
+  unkernel_soak:
+    if: inputs.mode == 'linux-soak' || inputs.mode == 'qualification' || startsWith(inputs.mode, 'linux-release')
+    name: Repeated native guest lifecycles and worker retirement
+    runs-on: ubuntu-22.04
+    timeout-minutes: ${{ startsWith(inputs.mode, 'linux-release') && 330 || 120 }}
+    env:
+      SOAK_PROFILE: ${{ startsWith(inputs.mode, 'linux-release') && 'release' || 'debug' }}
+      CELLAR_UNKERNEL_SOAK_SECONDS: ${{ startsWith(inputs.mode, 'linux-release') && '7200' || '900' }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build the governed host and offline process worker
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          python3 tools/qualification/unkernel/fetch.py
+          profile=dev
+          if [ "$SOAK_PROFILE" = release ]; then profile=release; fi
+          cargo build --locked --profile "$profile" -j2 -p cellar-container --features unkernel-wasmtime \
+            --example unkernel-bench --example unkernel-worker
+      - name: Check process retirement and repeated resident-host cycles
+        env:
+          CELLAR_UNKERNEL_TEMPLATES: "1"
+          CELLAR_UNKERNEL_GOVERNOR: "1"
+        run: |
+          set -euo pipefail
+          export CELLAR_UNKERNEL_CACHE="$(mktemp -d)"
+          bin="target/$SOAK_PROFILE/examples"
+          "$bin/unkernel-worker" "$PWD/tools/qualification/unkernel/unkernel.wasm" \
+            "$CELLAR_UNKERNEL_CACHE" 180 --self-test
+          "$bin/unkernel-bench" 4 3 10 > "$RUNNER_TEMP/soak.json"
+          jq -e --argjson seconds "$CELLAR_UNKERNEL_SOAK_SECONDS" '
+            .soak.cycles >= 2 and .soak.elapsed_us >= ($seconds * 1000000) and
+            .soak.rss_after_trim > 0 and (.soak.samples | length) >= 2 and
+            .soak.samples[0].cycle == 1 and .soak.samples[0].rss_bytes == .soak.first_settled_rss and
+            .soak.samples[-1].cycle == .soak.cycles and .soak.samples[-1].rss_bytes == .soak.last_settled_rss and
+            .soak.samples[-1].elapsed_us == .soak.elapsed_us and
+            .cache_hit and .rewrite_hit and .soak.max_settled_rss > 0 and
+            .results.prepared.startup_us.n == 12 and .results.warm.provider_us.n == 120 and
+            .governor.memory_bytes == 0 and .governor.guests == 0 and
+            .governor.checkpoint_bytes == 0 and .governor.vcpus == 0' "$RUNNER_TEMP/soak.json"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: unkernel-soak
+          path: ${{ runner.temp }}/soak.json
+          if-no-files-found: error
   unkernel_sandbox:
-    if: inputs.mode == 'linux-sandbox' || inputs.mode == 'qualification'
+    if: inputs.mode == 'linux-sandbox' || inputs.mode == 'qualification' || inputs.mode == 'linux-release'
     name: Fleet-managed Linux sandboxes and CLI
     runs-on: ubuntu-22.04
     timeout-minutes: 75
@@ -131,7 +212,7 @@ jobs:
             | tee "$RUNNER_TEMP/managed-sandbox.log"
           grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/managed-sandbox.log"
   unkernel_warm_release:
-    if: inputs.mode == 'linux-sandbox' || inputs.mode == 'qualification'
+    if: inputs.mode == 'linux-sandbox' || inputs.mode == 'qualification' || inputs.mode == 'linux-release'
     name: Governed warm Linux commands (release)
     runs-on: ubuntu-22.04
     timeout-minutes: 90
@@ -166,7 +247,7 @@ jobs:
           name: governed-warm-release
           path: ${{ runner.temp }}/governed-warm.json
   unkernel_governor:
-    if: inputs.mode == 'linux-governor' || inputs.mode == 'qualification'
+    if: inputs.mode == 'linux-governor' || inputs.mode == 'qualification' || inputs.mode == 'linux-release'
     name: Native Linux resource pressure
     runs-on: ubuntu-22.04
     timeout-minutes: 60
@@ -206,7 +287,7 @@ jobs:
             workspaces::workspace_smp | tee "$RUNNER_TEMP/governor.log"
           grep -F 'test result: ok. 2 passed;' "$RUNNER_TEMP/governor.log"
   unkernel_gateway_macos:
-    if: inputs.mode == 'qualification'
+    if: inputs.mode == 'qualification' || inputs.mode == 'linux-release'
     name: Concurrent native Linux gateways on Apple silicon
     runs-on: macos-15
     timeout-minutes: 90
@@ -226,7 +307,7 @@ jobs:
             tee "$RUNNER_TEMP/gateway-load.log"
           grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/gateway-load.log"
   checkpoint_export:
-    if: inputs.mode == 'checkpoint-transfer' || inputs.mode == 'qualification'
+    if: inputs.mode == 'checkpoint-transfer' || inputs.mode == 'qualification' || inputs.mode == 'linux-release'
     name: Save Linux checkpoint and fence workspace owner (${{ matrix.arch }})
     strategy:
       fail-fast: false
@@ -266,6 +347,13 @@ jobs:
           target/debug/examples/workspace-test --ignored --exact workspaces::sandbox::sandbox_sdk_end_to_end |
             tee "$RUNNER_TEMP/sandbox-test.log"
           grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/sandbox-test.log"
+      - name: Verify SMP recovery and sparse volume restoration
+        shell: bash
+        run: |
+          set -euo pipefail
+          target/debug/examples/workspace-test --ignored --test-threads=1 --exact \
+            workspaces::workspace_smp multi_chunk_volume_survives_restart_and_restore | tee "$RUNNER_TEMP/volume-test.log"
+          grep -F 'test result: ok. 2 passed;' "$RUNNER_TEMP/volume-test.log"
       - name: Fork workspaces under load and recover incremental checkpoints
         shell: bash
         run: |

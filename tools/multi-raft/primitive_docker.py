@@ -237,6 +237,14 @@ class Docker:
         self.secrets = {"token": secrets.token_hex(32), "access": secrets.token_hex(10),
                         "secret": secrets.token_hex(32), "version_key": secrets.token_hex(32)}
         self.labels = ["--label", f"{LABEL}={ident}"]
+        self.recovery = None
+        self.replacement = None
+        if deployment.get("queue_disaster"):
+            from primitive_disaster import Recovery
+            self.recovery = Recovery(self)
+            if self.mode == "managed":
+                from primitive_recovery_host import Replacement
+                self.replacement = Replacement(self, getattr(self.lab, "replacement", None))
 
     def secret_values(self):
         return list(self.secrets.values())
@@ -272,6 +280,8 @@ class Docker:
         self.networks.append(self.storage_network)
 
     def storage_endpoint(self):
+        if getattr(self, "remote_store", None):
+            return self.remote_store
         return f"http://{self.storage_prefix}.2:9000"
 
     def attachments(self, suffix):
@@ -280,6 +290,7 @@ class Docker:
 
     def start_rustfs(self):
         port, = free_ports(1)
+        self.store_port = port
         name = f"cprim-{self.ident}-rustfs"
         self.containers["rustfs"] = self.lab.docker(
             "run", "--detach", "--name", name, *self.labels, "--label", f"{ROLE}=rustfs",
@@ -314,6 +325,12 @@ class Docker:
             config = slot_configuration(voter["slot"], self.mode, self.deployment, paths, store,
                                         self.address(voter["slot"], "ingress"), admin,
                                         [other["identity"] for other in voters])
+            if self.recovery:
+                self.recovery.configure(config, voter["slot"], voters)
+            if self.deployment.get("queue_movement"):
+                config["queue_movement"] = True
+            if self.deployment.get("queue_archive"):
+                config["queue_archive"] = True
             if self.deployment.get("case12"):
                 config["case12_peer"] = f"{self.prefix}.1"
             prefix = f"slot-{voter['slot']}"
@@ -335,6 +352,8 @@ class Docker:
         self.lab.run(f"mkdir -p {' '.join(shlex.quote(voter['disk'] + '/node') for voter in voters)} "
                      f"{shlex.quote(self.root + '/cli')} && chmod 700 {shlex.quote(self.root)}/*")
         self.voters = voters
+        if self.replacement:
+            self.replacement.stage(files, voters)
 
     def provision(self):
         """Declare the namespaces with the voter's `provision` mode, from the guest."""
@@ -433,15 +452,14 @@ class Docker:
         arguments += ["--data-dir", f"{disk}/node", "--listen", self.address(slot, "public"),
                       "--internal-listen", self.address(slot, "internal"), "--bucket", f"s3://{self.bucket}/run/node",
                       "--endpoint", self.storage_endpoint(), "--region", "us-east-1"]
-        voter["container"] = self.lab.docker(*arguments, environment=environment)
+        if self.recovery and (slot < INITIAL_VOTERS or self.mode == "managed"):
+            voter["container"] = self.recovery.create(voter, arguments, environment)
+        else:
+            voter["container"] = self.lab.docker(*arguments, environment=environment)
         self.containers[f"slot-{slot}"] = voter["container"]
 
-    def wait(self, voter, timeout, ready, restart_exits=True):
-        """Wait in the guest until the voter's ingress answers, or answers 200.
-
-        A container that exits first gets a retained restart: `docker start`
-        of the same container keeps its identity, disk and cgroup.
-        """
+    def probe(self, voter, timeout, ready):
+        """Wait for ingress in the guest, or sample once when timeout is zero."""
         # The binding diagnostics derive their exact first child from a fresh source.
         # Reading the public counter here would enroll that same named cell.
         standby = voter.get("role") == "standby"
@@ -470,20 +488,64 @@ while :; do
   [ "$(date +%s)" -lt "$deadline" ] || {{ echo timeout; exit 0; }}
   sleep 0.25
 done'''
+        return self.lab.run(f"TOKEN={self.secrets['token']}\nREADY={'1' if ready else ''}\n{script}\n",
+                            timeout=timeout + 60).strip()
+
+    def start_container(self, voter):
+        container = voter["container"]
+        if self.recovery and (voter["slot"] < INITIAL_VOTERS or self.mode == "managed"):
+            self.recovery.launcher.restart(container, lambda: self.lab.docker("start", container))
+        else:
+            self.lab.docker("start", container)
+
+    def restart_voter(self, voter):
+        """Retain the container, disk and identity across a bounded startup retry."""
+        slot = voter["slot"]
+        restarts = self.restarts.get(slot, 0)
+        require(restarts < RESTARTS, f"voter slot {slot} exited during startup")
+        self.restarts[slot] = restarts + 1
+        self.start_container(voter)
+
+    def wait(self, voter, timeout, ready, restart_exits=True):
         while True:
-            result = self.lab.run(f"TOKEN={self.secrets['token']}\nREADY={'1' if ready else ''}\n{script}\n",
-                                  timeout=timeout + 60).strip()
+            result = self.probe(voter, timeout, ready)
             if result == "exited":
                 require(restart_exits, f"Voter slot {voter['slot']} exited after controlled start")
-                restarts = self.restarts.get(voter["slot"], 0)
-                require(restarts < RESTARTS, f"voter slot {voter['slot']} exited during startup")
-                self.restarts[voter["slot"]] = restarts + 1
-                self.lab.docker("start", voter["container"])
+                self.restart_voter(voter)
                 continue
             require(result != "timeout", f"voter slot {voter['slot']} did not open its ingress")
             return
 
-    def identity(self, voter, voter_sha256, *, measuring=False):
+    def wait_events(self, voters, deadline):
+        """An activating voter needs its peers. Sample the whole initial roster before recovery."""
+        while True:
+            states = {v["slot"]: self.probe(v, 0, ready=True) for v in voters}
+            pending = [slot for slot, state in states.items() if state != "200"]
+            require(time.monotonic() < deadline, f"events voters did not become ready: {pending}")
+            if not pending:
+                return
+            exited = [v for v in voters if states[v["slot"]] == "exited"]
+            for voter in exited:
+                slot = voter["slot"]
+                require(self.restarts.get(slot, 0) < RESTARTS, f"voter slot {slot} exited during startup")
+
+            # A voter can close Raft on activation failure but remain alive
+            # joining the host. Its two peers then fail boot inspection. Only
+            # recycle that unready survivor if both peers already restarted,
+            # another boot failed and no voter is ready. Never touch standbys.
+            original = [v for v in voters if v["slot"] not in self.restarts]
+            if (len(pending) == INITIAL_VOTERS and exited and len(original) == 1
+                    and states[original[0]["slot"]] == "timeout"):
+                survivor = original[0]
+                require(deadline - time.monotonic() >= 75, "insufficient startup time for retained stop")
+                self.lab.docker("stop", "--time", "60", survivor["container"], timeout=75)
+                require(time.monotonic() < deadline, "events startup expired during retained stop")
+                self.restart_voter(survivor)
+            for voter in exited:
+                self.restart_voter(voter)
+            time.sleep(0.25)
+
+    def identity(self, voter, voter_sha256, *, measuring=False, retained_boot=False):
         """The slot's process record, from the guest's view of its cgroup."""
         container = voter["container"]
         pid = self.lab.docker("inspect", "--format", "{{.State.Pid}}", container)
@@ -511,16 +573,16 @@ for name in cpu.max memory.max memory.swap.max memory.current; do
     value=$(cat "/sys/fs/cgroup$cgroup/$name")
     printf '%s %s\n' "$name" "$value"
 done'''
-        measure_disk = voter.get("role") == "standby" and not measuring
+        measure_disk = retained_boot or (voter.get("role") == "standby" and not measuring)
         if measure_disk:
             script += f"\ndu --summarize --one-file-system --block-size=1 -- {shlex.quote(voter['disk'])}"
         lines = self.lab.run(script, timeout=30 if measure_disk else 900).splitlines()
         require(len(lines) == (6 if measure_disk else 5), f"Invalid slot {voter['slot']} resource measurement")
         if measure_disk:
             used, _, disk = lines.pop().partition("\t")
-            require(used.isdigit() and disk == voter["disk"], "Invalid standby disk measurement")
+            require(used.isdigit() and disk == voter["disk"], "Invalid voter disk measurement")
             require(self.lab.docker("inspect", "--format", "{{.State.Pid}}", container, timeout=15) == pid,
-                    "Standby process changed during capacity measurement")
+                    "Voter process changed during capacity measurement")
             voter["used_durable_bytes"] = int(used)
         cgroup, limits = lines[0], dict(line.split(" ", 1) for line in lines[1:])
         voter["limits"] = limits
@@ -542,9 +604,9 @@ done'''
         voter = self.voters[index]
         record = {"container": voter["container"], "cgroup": voter["process"]["cgroup"], **voter["limits"]}
         used_durable_bytes = 64 * 1024 * 1024
-        if voter.get("role") == "standby":
+        if voter.get("role") == "standby" or "used_durable_bytes" in voter:
             used_durable_bytes = voter.get("used_durable_bytes")
-            require(type(used_durable_bytes) is int, "Standby disk capacity was not measured")
+            require(type(used_durable_bytes) is int, "Voter disk capacity was not measured")
             record.update(disk=voter["disk"], used_durable_bytes=used_durable_bytes)
         quota, period = voter["limits"]["cpu.max"].split()
         body = json.dumps({
@@ -553,7 +615,8 @@ done'''
             "memory_swap_disabled": voter["limits"]["memory.swap.max"] == "0",
             "used_memory_bytes": int(voter["limits"]["memory.current"]), "used_durable_bytes": used_durable_bytes,
             "evidence_sha256": evidence(record), "evidence_reference": f"docker:{voter['container']}"})
-        path = f"{self.root}/cli/capacity-{index}.json"
+        suffix = "-retained" if voter.get("role") == "voter" and "used_durable_bytes" in voter else ""
+        path = f"{self.root}/cli/capacity-{index}{suffix}.json"
         self.lab.run(f"TOKEN={self.secrets['token']}\n"
                      f'curl -sf -m 90 --retry 5 --retry-all-errors --retry-delay 2 -o {shlex.quote(path)} '
                      f'-H "authorization: Bearer $TOKEN" '
@@ -563,13 +626,13 @@ done'''
 
     def observe_standby(self, voter, voter_sha256):
         """Measure the container before arming its daemon for a later Docker start."""
-        require(voter.get("role") == "standby" and voter["slot"] == INITIAL_VOTERS,
-                "Only the reserved fourth voter can enter standby measurement")
+        require(voter.get("role") == "standby" and (voter["slot"] == INITIAL_VOTERS or self.recovery and voter["slot"] in (4, 5)),
+                "Only a planned standby can enter standby measurement")
         container = voter["container"]
         flag = shlex.quote(f"{voter['disk']}/start-voter")
         ready = shlex.quote(f"{voter['disk']}/start-voter.measuring")
         self.lab.run(f"test ! -e {flag} && test ! -e {ready}")
-        self.lab.docker("start", container)
+        self.start_container(voter)
         try:
             self.lab.run(f'''deadline=$(( $(date +%s) + 10 ))
 while [ ! -f {ready} ]; do
@@ -585,10 +648,50 @@ done''', timeout=20)
         self.lab.run(f"test ! -e {ready} && umask 077 && touch {flag}")
         return process
 
+    def ordinary_queue(self, voter_sha256):
+        """One measured native process hosts the owner and optional Fleet witness."""
+        self.journal()
+        self.network()
+        store = self.start_rustfs()
+        disk = f"{self.root}/secrets/ordinary"
+        uid, gid = self.lab.run("id -u && id -g").split()
+        self.lab.run(f"mkdir -p -m 700 {shlex.quote(disk)}/tmp")
+        environment = {"CELLAR_QUEUE_BACKEND": self.deployment["backend"], "CELLAR_QUEUE_RUSTFS": "127.0.0.1:9000",
+                       "CELLAR_QUEUE_ACCESS": self.secrets["access"], "CELLAR_QUEUE_SECRET": self.secrets["secret"],
+                       "CELLAR_QUEUE_BUCKET": self.bucket, "TMPDIR": "/data/tmp"}
+        # Share only the disposable store's network namespace. The node
+        # harness requires loopback and never accepts an external endpoint.
+        binary = "/usr/local/bin/native_node"
+        container = self.lab.docker(
+            "run", "--detach", "--name", f"cprim-{self.ident}-ordinary", *self.labels,
+            "--label", f"{ROLE}=voter", "--label", f"{SLOT}=0", "--label", f"{SLOT_ROLE}=ordinary",
+            "--network", f"container:{self.containers['rustfs']}", "--restart", "no", "--cpus", "1",
+            "--memory", str(MEMORY_BYTES), "--memory-swap", str(MEMORY_BYTES), "--cap-drop", "ALL",
+            "--security-opt", "no-new-privileges", "--read-only", "--user", f"{uid}:{gid}",
+            "--mount", f"type=bind,src={disk},dst=/data", "--entrypoint", binary,
+            *(arg for key in environment for arg in ("--env", key)), self.image,
+            "node_cell_queue::ordinary_deployment", "--exact", "--ignored", "--test-threads=1",
+            environment=environment)
+        self.containers["ordinary"] = container
+        voter = {"slot": 0, "disk": disk, "container": container, "role": "ordinary"}
+        self.voters.append(voter)
+        require(self.lab.docker("exec", container, "sha256sum", "/proc/1/exe") == f"{voter_sha256}  /proc/1/exe",
+                "Running ordinary node differs from the staged executable")
+        process = self.identity(voter, voter_sha256)
+        endpoints = {"public": "", "command": "request", "observation": "response", "peer": ""}
+        slot = {"slot": 0, "role": "ordinary", "process": container, "endpoints": endpoints}
+        return [process], [slot], {"container": self.containers["rustfs"], **store,
+                                  "endpoint": "http://127.0.0.1:9000", "prefix": ""}
+
     def deploy(self, slots, voter_sha256, execution, timeout=600, *, initial_voters=3):
-        require(initial_voters == 3 and slots in (3, 4), "Expected three initial voters and at most one standby")
-        require(slots == initial_voters or self.mode == "managed",
-                "A fourth voter requires a managed standby")
+        if self.mode == "ordinary":
+            require(slots == 1 and self.deployment.get("backend") in ("fleet", "bucket")
+                    and self.deployment.get("target") == "events", "Invalid ordinary queue slot")
+            return self.ordinary_queue(voter_sha256)
+
+        require(initial_voters == 3 and (slots == 6 if self.recovery else slots in (3, 4)), "Invalid standby count")
+        require(slots == initial_voters or self.recovery or self.mode == "managed" or self.unmanaged_standby(),
+                "A fourth voter requires a managed standby or a static replacement plan")
         if slots > initial_voters and self.feature != "native":
             require_lab_capacity(self.lab, slots)
         self.journal()
@@ -596,38 +699,55 @@ done''', timeout=20)
         store = self.start_rustfs()
         self.configure(slots, store)
         self.provision()
+        if self.recovery and self.mode == "managed":
+            self.recovery.declare()
         initial = self.voters[:initial_voters]
         standby = self.voters[initial_voters:]
         for voter in initial:
             voter["role"] = "voter"
         for voter in standby:
             voter["role"] = "standby"
-        for voter in self.voters:
+        target = self.replacement.target if self.replacement else self
+        for voter in initial:
             self.create(voter)
         for voter in standby:
-            voter["process"] = self.observe_standby(voter, voter_sha256)
+            target.create(voter)
+            voter["voter_sha256"] = voter_sha256
+            voter["process"] = target.observe_standby(voter, voter_sha256)
         started = time.monotonic()
-        observe_boot = self.feature == "native" or self.mode == "managed"
+        events = self.deployment.get("target") == "events"
+        # Managed boots serialize fleet catalog updates. A fixed roster
+        # needs all its peers running before activation can make progress.
+        observe_boot = self.mode == "managed" or (self.feature == "native" and not events)
         for voter in initial:
-            self.lab.docker("start", voter["container"])
+            self.start_container(voter)
             if observe_boot:
                 self.wait(voter, max(60, timeout - (time.monotonic() - started)), ready=False)
         if observe_boot:
             for voter in initial:
                 voter["process"] = self.identity(voter, voter_sha256)
+        admitted_restarts = self.restarts.copy()
         if self.mode == "managed":
             self.operator = Operator(self.execute, self.put, f"http://{self.address(0, 'admin')}",
                                      self.secrets["token"])
             self.operator.provision([voter["identity"]["node"] for voter in initial], self.capacity,
                                     self.deployment.get("target", "sql"))
         compiled_guest = self.deployment.get("guest_storage_retry") or self.guest_binding_probe
-        if self.feature == "native" or self.runtime != "Node" or compiled_guest:
+        if events:
+            self.wait_events(initial, started + timeout)
+        elif self.feature == "native" or self.runtime != "Node" or compiled_guest:
             for voter in initial:
                 self.wait(voter, max(60, timeout - (time.monotonic() - started)), ready=True)
-        # A retained restart keeps the container, disk and cgroup; read the
-        # record again in case startup restarted a voter.
+        # Retained activation restarts preserve container identity but invalidate
+        # the boot-bound proof needed to reserve split and merge children.
         for voter in initial:
-            voter["process"] = self.identity(voter, voter_sha256)
+            slot = voter["slot"]
+            if (self.mode == "managed" and self.deployment.get("queue_movement")
+                    and self.restarts.get(slot, 0) > admitted_restarts.get(slot, 0)):
+                voter["process"] = self.identity(voter, voter_sha256, retained_boot=True)
+                self.operator.admit(slot, voter["identity"]["node"], self.capacity, retained_boot=True)
+            else:
+                voter["process"] = self.identity(voter, voter_sha256)
         processes = [voter["process"] for voter in self.voters]
         records = []
         native_command = self.feature == "native" or bool(standby)
@@ -645,6 +765,12 @@ done''', timeout=20)
                 "peer": self.address(slot, "internal")}})
         if self.mode == "managed":
             records[0]["endpoints"]["admin"] = f"http://{self.address(0, 'admin')}"
+        if self.replacement:
+            for record in records[3:]:
+                i = record["slot"]
+                ingress = self.replacement.endpoint(i, "ingress")
+                record["endpoints"].update(public=self.replacement.endpoint(i, "public"),
+                                           command=ingress, observation=ingress + "/observe")
         return processes, records, {"container": self.containers["rustfs"], **store}
 
     def control_error(self, error):
@@ -722,6 +848,9 @@ for clock do cat "$clock/offset-ms"; done
         require(re.fullmatch(r"[0-9a-f]{64}", process) is not None and voter["container"] == process,
                 "Invalid controlled container identity")
         require((action == "redeploy") == (selection is not None), "Only a redeploy selects a deployment")
+        if self.recovery:
+            require(action == "recover" and slot == 0, "Only the loss controller may act")
+            return self.recovery.restore(process)
         if action == "redeploy":
             return self.redeploy(voter, selection)
         if action == "clock-offset-voters":
@@ -766,6 +895,24 @@ cat offset-ms
                 voter["lease_probe_rewound"] = True
             return {"process": process, "offset_ms": offset}
         require(offset_ms is None, "Only a clock action can set an offset")
+        if action in ("store-down", "store-up"):
+            require(self.deployment.get("queue_archive") and state == "running", "No active archive fixture")
+            store = self.containers["rustfs"]
+            observed, current, raw = self.lab.docker("inspect", "--type", "container", "--format",
+                "{{.Id}} {{.State.Status}} {{json .Config.Labels}}", store, timeout=15).split(" ", 2)
+            tags = json.loads(raw)
+            require(observed == store and isinstance(tags, dict) and tags.get(LABEL) == self.ident
+                    and tags.get(ROLE) == "rustfs",
+                    "RustFS belongs to another execution")
+            down = action == "store-down"
+            require(current == ("running" if down else "exited"), "Unexpected RustFS state")
+            if down:
+                self.lab.docker("stop", "--time", "5", store, timeout=20)
+            else:
+                self.lab.docker("start", store, timeout=20)
+            status = self.lab.docker("inspect", "--format", "{{.State.Status}}", store, timeout=10)
+            require(status == ("exited" if down else "running"), "RustFS action unconfirmed")
+            return {"process": process, "store": store}
         if action == "wait-lease-expired":
             require(self.deployment.get("lease_expiry_probe") and self.lease_expiry is None
                     and voter.get("lease_probe_rewound") and not voter.get("may_be_paused")
@@ -773,14 +920,14 @@ cat offset-ms
             return self.wait_lease_expired(slot, process)
         if action == "start":
             require(state in ("created", "exited"), f"Slot {slot} is not stopped")
-            admitting = standby and not voter.get("admitted")
+            admitting = standby and not voter.get("admitted") and not self.unmanaged_standby()
             if admitting:
                 require(slot == INITIAL_VOTERS and self.operator is not None, "No managed standby was reserved")
             self.lab.docker("start", process, timeout=60)
             if standby:
                 # The start entrypoint execs the measured binary. Wait for its
                 # native ingress before identifying the now-running daemon.
-                self.wait(voter, 120, ready=admitting, restart_exits=False)
+                self.wait_standby(voter, admitting)
             record = self.identity(voter, voter["plan"]["voter_sha256"])
             require(record == voter["plan"], f"Slot {slot} started with different effective limits or identity")
             if admitting:
@@ -830,6 +977,8 @@ cat offset-ms
         voters = self.voters[:INITIAL_VOTERS]
         require(voter is voters[0] and self.deployment.get("target") == "events",
                 "A redeploy names slot 0 of an events deployment")
+        require((selection == "queue-successor") == bool(self.deployment.get("queue_redeploy")),
+                "Wrong successor for this deployment")
         containers = [other["container"] for other in voters]
         rows = self.lab.docker(
             "inspect", "--type", "container", "--format", "{{.Id}} {{.State.Status}} {{json .Config.Labels}}",
@@ -848,7 +997,8 @@ cat offset-ms
             code = int(self.lab.docker("wait", other["container"], timeout=20))
             require(code == 0, f"Slot {other['slot']} exited with {code} for a redeploy")
         for other in voters:
-            other["configuration"] = {**other["configuration"], "selection": selection}
+            override = ({"queue_successor": True} if selection == "queue-successor" else {"selection": selection})
+            other["configuration"] = {**other["configuration"], **override}
         self.lab.push(self.root, {
             f"slot-{other['slot']}/config.json": (json.dumps(other["configuration"], indent=2).encode(), 0o600)
             for other in voters})
@@ -882,6 +1032,28 @@ cat offset-ms
         require(reports == [expected], f"Slot {slot} lacks its exact joined node lease-expiry report")
         self.lease_expiry = {"slot": slot, "process": process, "exit_code": code, "report": expected}
         return {"process": process, "exit_code": code}
+
+    def unmanaged_standby(self):
+        return self.mode == "unmanaged" and (self.deployment.get("static_repair") or self.deployment.get("queue_movement"))
+
+    def wait_standby(self, voter, admitting):
+        if self.unmanaged_standby():
+            self.wait(voter, 120, ready=True, restart_exits=False)
+            return
+        if self.deployment.get("target") == "events":
+            # Catalog activation precedes public readiness. Once the new host
+            # roots its boot, each original can inspect it and grant its origin.
+            self.wait(voter, 120, ready=False, restart_exits=False)
+            for slot in range(INITIAL_VOTERS):
+                address = self.address(slot, "ingress")
+                proof = self.lab.run(f"TOKEN={self.secrets['token']}\n"
+                                     f'curl --noproxy \'*\' -sf -m 10 -H "authorization: Bearer $TOKEN" '
+                                     f"-X POST http://{address}/fixture/standby-origin", timeout=20)
+                require(json.loads(proof) == {"granted": True},
+                        f"Voter {slot} refused the standby boot origin")
+            if not admitting:
+                return
+        self.wait(voter, 120, ready=admitting, restart_exits=False)
 
     def admit_standby(self, voter, record):
         slot = voter["slot"]
@@ -946,6 +1118,10 @@ cat offset-ms
         beside the exits, and the execution's journal is closed last.
         """
         results, failures = {}, []
+        if self.replacement:
+            results.update(self.replacement.stop())
+            failures.extend(results.pop("teardown", []))
+            self.voters = self.voters[:INITIAL_VOTERS]
 
         def attempt(step, *args, **options):
             try:
@@ -959,6 +1135,8 @@ cat offset-ms
             results[voter["slot"]] = None
             if container is None:
                 continue
+            if voter.get("role") == "ordinary":
+                attempt(self.lab.docker, "wait", container, timeout=10)
             if voter.get("may_be_paused"):
                 state = attempt(self.lab.docker, "inspect", "--format", "{{.State.Status}}",
                                 container, timeout=15)
@@ -995,6 +1173,8 @@ cat offset-ms
                 with self.journal_path.open("a", encoding="utf-8") as journal:
                     for event in self.clock_events:
                         journal.write(json.dumps(event) + "\n")
+        if self.replacement:
+            self.replacement.join_journals()
         if failures:
             results["teardown"] = failures
         return results
@@ -1028,7 +1208,10 @@ def require_lab_capacity(lab, voter_slots):
             f"The lab needs {required_cpus} CPUs and {required_gib:g} GiB for {voter_slots} voters, RustFS, the test and the CLI")
 
 
-def image_binaries(feature, runtime, *, guest_storage_retry=False, voter_only=False):
+def image_binaries(feature, runtime, *, guest_storage_retry=False, voter_only=False, ordinary=False):
+    if ordinary:
+        require(feature == "native" and not voter_only and not guest_storage_retry, "Invalid ordinary voter")
+        return "/usr/local/bin", {**BINARIES, "voter": "native_node"}
     if voter_only:
         require(feature == "native" and not guest_storage_retry,
                 "The voter-only image is for native diagnostics")
@@ -1043,7 +1226,7 @@ def image_binaries(feature, runtime, *, guest_storage_retry=False, voter_only=Fa
 
 
 def preflight(lab, image, revision, manifest, *, voter_slots=3, feature="native", runtime="Node",
-              guest_storage_retry=False, voter_only=False, sql_child_reply=False, event_append_reply=False):
+              guest_storage_retry=False, voter_only=False, sql_child_reply=False, event_append_reply=False, ordinary=False):
     """Check the lab and the image before any resource exists.
 
     The lab is Linux with cgroup v2 and room for the live voters, RustFS, the test
@@ -1052,7 +1235,7 @@ def preflight(lab, image, revision, manifest, *, voter_slots=3, feature="native"
     Returns each role's executable digest inside the image.
     """
     binary_root, binaries = image_binaries(feature, runtime, guest_storage_retry=guest_storage_retry,
-                                           voter_only=voter_only)
+                                           voter_only=voter_only, ordinary=ordinary)
     require(not sql_child_reply or (feature != "native" and guest_storage_retry),
             "The SQL child reply probe requires compiled guest binaries")
     require(not event_append_reply or (feature == "native" and not voter_only),
@@ -1127,10 +1310,10 @@ def read_image_package(lab, image, package, members, limit):
 
 
 def stage_image(lab, image, report, guest_report, digests, *, feature="native", application=None, runtime="Node",
-                guest_storage_retry=False, voter_only=False, binary_dir=None):
+                guest_storage_retry=False, voter_only=False, binary_dir=None, ordinary=False):
     """Copy the image's executables under the host report and the guest mirror, checking each digest."""
     binary_root, binaries = image_binaries(feature, runtime, guest_storage_retry=guest_storage_retry,
-                                           voter_only=voter_only)
+                                           voter_only=voter_only, ordinary=ordinary)
     require(set(digests) == set(binaries), "The staged executable roles differ from preflight")
     if feature != "native":
         require(isinstance(application, str) and re.fullmatch(r"[0-9a-f]{64}", application)

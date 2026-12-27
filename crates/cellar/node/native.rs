@@ -78,12 +78,37 @@ pub struct NativeDaemon {
 /// [`NodeRaft`](crate::raft::hosting::NodeRaft) borrows instead, because a
 /// node's methods take `&self`. Keep the two receivers as they are.
 pub struct HostRaft {
+    recovery: Option<
+        Arc<
+            dyn crate::raft::hosting::DisasterFenceAuthority<
+                crate::raft::hosting::CellGroupDisasterFenceRequest,
+            >,
+        >,
+    >,
     host: NativeDaemon,
 }
 
 impl HostRaft {
     pub fn new(host: NativeDaemon) -> Self {
-        Self { host }
+        Self {
+            host,
+            recovery: None,
+        }
+    }
+
+    /// Resume a seeded, unmanaged recovery with an explicit infrastructure
+    /// verifier. The embedded startup checks the log mode, replica bindings
+    /// and archived evidence before issuing any activation authority.
+    pub fn with_recovery_authority(
+        mut self,
+        authority: Arc<
+            dyn crate::raft::hosting::DisasterFenceAuthority<
+                crate::raft::hosting::CellGroupDisasterFenceRequest,
+            >,
+        >,
+    ) -> Self {
+        self.recovery = Some(authority);
+        self
     }
 }
 
@@ -315,6 +340,7 @@ impl HostRaft {
             "Raft application script must not be empty"
         );
         self.host.raft = Some(super::native_raft::Startup {
+            recovery: self.recovery,
             script,
             prepare: Box::new(move |node| Box::pin(prepare(node))),
             bind: Box::new(move |cells| Box::pin(bind(cells))),

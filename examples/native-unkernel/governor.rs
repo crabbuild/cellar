@@ -224,7 +224,7 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?;
     let results = runtime.block_on(async {
-        let host = Host::start(directory.path().to_owned(), cells, move || {
+        let host = Host::start(directory.path().to_owned(), cells, 20, move || {
             Arc::new(Probe {
                 provider: shared.clone(),
                 expected,

@@ -7,8 +7,82 @@ use crate::raft::{
     fleet_catalog::{FleetCatalogError, ManagedParkPermit},
     transport::ParkDeliveryReceipt,
 };
+use cellar_logic::{
+    cell_group::MembershipRevision,
+    consensus::{LogIndex, LogPosition, ProposalId},
+};
 
 impl RaftGroupHandle {
+    /// Park the local leader of an unmanaged three-voter group. The caller
+    /// supplies the applied position and membership revision it observed.
+    /// A change of leader, route, configuration or applied root invalidates
+    /// admission. Success confirms delivery of the certificate to every voter
+    /// and returns the committed park position. A timeout is ambiguous.
+    pub async fn park_unmanaged(
+        &self,
+        proposal: ProposalId,
+        expected_applied: LogPosition,
+        expected_membership: LogIndex,
+        timeout: Duration,
+    ) -> Result<LogPosition, CellGroupControllerError> {
+        let core = &self.owner.handle.core;
+        if core.managed.is_some() {
+            return Err(startup::catalog_error(
+                CatalogError::ManagedAdmissionRequired,
+            ));
+        }
+        let (deadline, _memory) = self
+            .owner
+            .metadata_admission(timeout, 64 * 1024)
+            .map_err(startup::admission_error)?;
+        let selected = core.runtime.park_admission(self.history, deadline).await?;
+        if !selected.root().is_active()
+            || selected.membership().fleet_status().is_some()
+            || selected.configuration().voters.len() != 3
+            || selected.membership().revision() != expected_membership
+            || selected.root().position() != expected_applied
+            || selected.status().term != expected_applied.term
+            || selected.status().leader != Some(selected.replica().member.get())
+        {
+            return Err(RuntimeError::StaleCompletion.into());
+        }
+        self.require_unmanaged_selected_route(selected.root().route(), deadline)
+            .await?;
+        let generation = expected_applied
+            .index
+            .get()
+            .checked_add(1)
+            .ok_or(RuntimeError::Overloaded)?;
+        let membership = MembershipRevision::new(expected_membership.get())
+            .map_err(|_| RuntimeError::StaleCompletion)?;
+        drop(selected);
+        let owner = self.owner.internal_observer();
+        let domain = &owner.handle.domain;
+        let now = domain
+            .mono_ms()
+            .map_err(|_| CellGroupControllerError::Closed)?;
+        let request = ParkPrepareRequest {
+            proposal,
+            term: expected_applied.term,
+            membership,
+            expected_applied,
+            deadline_ms: deadline.min(now.saturating_add(MAX_PARK_NEGOTIATION_MS)),
+        };
+        let receipt = domain
+            .run(Box::pin(crate::asyncrt::timeout_at(
+                deadline,
+                Box::pin(
+                    owner.deliver_park(self.history, request, generation, |end| {
+                        self.control_live(end).map_err(Into::into)
+                    }),
+                ),
+            )))
+            .await
+            .map_err(|_| CellGroupControllerError::Closed)?
+            .map_err(|_| CellGroupControllerError::Runtime(RuntimeError::DeadlineExceeded))??;
+        Ok(receipt.cut().position())
+    }
+
     pub(crate) async fn observe_park_admission(
         &self,
         timeout: Duration,
@@ -145,11 +219,28 @@ impl RaftCells {
         let now = domain
             .mono_ms()
             .map_err(|_| CellGroupControllerError::Closed)?;
-        let mut end = deadline.min(now.saturating_add(MAX_PARK_NEGOTIATION_MS));
+        let end = deadline.min(now.saturating_add(MAX_PARK_NEGOTIATION_MS));
         let request = permit.prepare_request(end).map_err(park_catalog_error)?;
         let generation = permit.generation().map_err(park_catalog_error)?;
+        self.deliver_park(history, request, generation.get(), |end| {
+            self.startup_live(host, end)
+        })
+        .await
+    }
+
+    async fn deliver_park(
+        &self,
+        history: GroupHistory,
+        request: ParkPrepareRequest,
+        generation: u64,
+        check_live: impl Fn(u64) -> Result<(), CellGroupControllerError>,
+    ) -> Result<ParkDeliveryReceipt, CellGroupControllerError> {
+        let core = &self.handle.core;
+        let group = core.log.cell_group(&history).map_err(RuntimeError::from)?;
+        let domain = &self.handle.domain;
+        let mut end = request.deadline_ms;
         let cut = loop {
-            self.startup_live(host, end)?;
+            check_live(end)?;
             let (marker, parked) = {
                 let cache = group.read().map_err(RuntimeError::from)?;
                 (
@@ -161,13 +252,13 @@ impl RaftCells {
                 )
             };
             let applied = marker.position();
-            if !marker.is_active() || applied.index.get() > generation.get() {
+            if !marker.is_active() || applied.index.get() > generation {
                 return Err(RuntimeError::StaleCompletion.into());
             }
             if parked {
                 let cut = marker.park_cut().filter(|cut| {
                     cut.position() == applied
-                        && cut.generation() == generation.get()
+                        && cut.generation() == generation
                         && cut.position().term == request.term
                         && cut.membership_revision() == request.membership.get()
                 });
@@ -198,7 +289,7 @@ impl RaftCells {
             .collect_park_certificate(history, cut, end)
             .await
             .map_err(CellGroupControllerError::Transport)?;
-        self.startup_live(host, end)?;
+        check_live(end)?;
         core.transport
             .deliver_park_certificate(history, &selected, end)
             .await

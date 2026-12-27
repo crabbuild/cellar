@@ -14,7 +14,8 @@ records what it is about to do, waits until a majority stores the record, and th
 | --- | --- | --- | --- |
 | SQL, KV, files | All data | Nothing | Nothing changes |
 | Alarm, cron | Due time, claim, attempts | The running callback | An unfinished callback runs again |
-| Queue | Messages, leases, attempts | The running consumer | An unfinished batch is delivered again |
+| Cell queue | Messages, leases, retries, dead letters | The running handler | Unsettled leases expire and jobs retry |
+| Shared queue | Messages, leases, attempts | The running consumer | An unfinished batch is delivered again |
 | Stream | Events, source positions, subscriptions, leases | Nothing | Consumers continue from their checkpoints |
 | Outbox, inbox | Events, receipts | One delivery | The same signed event is sent again, and the receiver recognizes it |
 | Workflow | Finished steps and their results | The running step | The history replays, and only the unfinished step runs again |
@@ -122,6 +123,7 @@ registry
 | --- | --- |
 | HTTP requests and RPC | `cell_fetch`, `cell_rpc`, `json_cell_rpc` |
 | Alarms | `durable_callbacks` |
+| [Cell queues](../../08-asynchronous-work.md#cell-queues) | `cell_queue` on the class. Automatic queues enable durable callbacks |
 | WebSockets, then SSE | `cell_websockets` after `cell_fetch` and `durable_callbacks`, then `cell_sse` |
 | Files, facets | `filesystem`, `facet_class` |
 | Containers | `container_adapter`, with a provider that refuses old leaders |

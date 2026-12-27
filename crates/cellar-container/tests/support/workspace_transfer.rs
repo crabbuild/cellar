@@ -45,6 +45,15 @@ pub(super) async fn invoke(context: &Context, app: &Fixture, step: &str) -> Resu
         (current, generation, format!("{from}/{old}/{generation}"))
     };
     ensure!(ws.generation() == generation && !ws.resident());
+    // After booting on a new owner, abandon a changed machine before
+    // publication. A subsequent recovery must see the same committed image.
+    let abandoned = ws
+        .run(
+            context,
+            shell("echo abandoned >/tmp/base; touch /tmp/stale; exit 23"),
+        )
+        .await?;
+    ensure!(abandoned.exit_code == 23 && ws.generation() == generation && !ws.resident());
     let next = generation + 1;
     let script = format!(
         "test ! -e /tmp/stale; test $(cat /tmp/base) = seed; cat /sys/devices/system/cpu/online; \
@@ -109,6 +118,15 @@ async fn phase(
     let directory = tempfile::tempdir()?;
     let bucket = Bucket::open_dev(path)?;
     let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
+    // Independent store handles model delayed conditional writes by clients
+    // that were disconnected from the authority during takeover.
+    let stale_clients = if prior.is_some() {
+        (0..4)
+            .map(|_| Bucket::open_dev(path))
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
     let previous = match prior {
         Some(node) => Some(domain.run(owner(&bucket, node)).await??),
         None => None,
@@ -128,7 +146,20 @@ async fn phase(
             ensure!(current.0 == key && current.2 != token && current.3 > epoch);
             // Replay the former owner's exact conditional write against the
             // successor's store. A transport error is not proof of fencing.
-            ensure!(bucket.put_cas(&key, bytes, Some(&token)).await?.is_none());
+            ensure!(bucket
+                .put_cas(&key, bytes.clone(), Some(&token))
+                .await?
+                .is_none());
+            let late = futures_util::future::join_all(
+                stale_clients
+                    .iter()
+                    .map(|client| client.put_cas(&key, bytes.clone(), Some(&token))),
+            )
+            .await;
+            ensure!(late.len() == 4);
+            for attempt in late {
+                ensure!(attempt?.is_none(), "accepted a late owner");
+            }
             ensure!(owner(&bucket, name).await? == current);
         }
         Ok::<_, anyhow::Error>(current.3)

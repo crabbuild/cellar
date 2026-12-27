@@ -1,7 +1,9 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! Disposable one-node fleet driven by tools/perf/s3bench.mjs.
-use super::{call, client, graph, inputs, ready, stopped, Account, Executor};
+use super::{
+    call, client, graph, inputs, ready, stopped, use_remote_store_lease, Account, Executor,
+};
 use anyhow::{ensure, Result};
 use cellar::bucket::{Bucket, StaticCredentials};
 use cellar::sdk::*;
@@ -65,10 +67,7 @@ async fn measure_phase() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let core = Executor::new("s3bench-core")?;
     let (mut config, services) = inputs(&phase, directory.path(), &core, Some(bucket), 0).await?;
-    // Use the fleet default for a remote store. The native fixture otherwise
-    // uses a one-second lease to accelerate its local expiry tests.
-    config.actor.lease_ttl_ms = 10_000;
-    config.startup.recovery_retry_backoff = Duration::from_millis(config.actor.lease_ttl_ms);
+    use_remote_store_lease(&mut config);
     if phase == "idle-return" {
         config.actor.core.idle_evict_ms = Some(100);
     }

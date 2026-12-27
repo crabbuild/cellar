@@ -16,7 +16,7 @@ REQUEST_BYTES = 4096
 CLOCK_OFFSET_LIMIT_MS = 86_400_000
 # Deployments a redeploy may select. Each names definitions the voter
 # declared before its first admission, so the class schema is unchanged.
-SELECTIONS = ("successor",)
+SELECTIONS = ("successor", "queue-successor")
 
 
 class LocalMailbox:

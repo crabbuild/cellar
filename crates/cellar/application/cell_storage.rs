@@ -96,7 +96,7 @@ pub const MAX_PAGE_ROWS: usize = 256;
 
 #[derive(Clone)]
 pub(crate) struct View {
-    storage: Storage,
+    pub(super) storage: Storage,
     native_invocation: Option<Weak<crate::host_io::IoContext>>,
 }
 

@@ -39,6 +39,7 @@ pub(super) struct Driver<'a> {
 
 impl<'a> Driver<'a> {
     pub(super) fn attach(grant: &'a Grant, network: &Network, online: bool) -> Result<Self> {
+        anyhow::ensure!(!grant.revoked.is_cancelled(), crate::Validation);
         let wake = Arc::new(Notify::new());
         let mut link = Link::new(network.attach_router(wake.clone())?);
         let tcp = tcp::Tcp::new(&mut link)?;
@@ -66,8 +67,10 @@ impl<'a> Driver<'a> {
         job: impl Future<Output = Result<T>>,
         check: impl Fn() -> Result<()>,
     ) -> Result<T> {
+        let revoke = self.grant.revoked.clone();
         asyncrt::select_biased! {
             "stop egress as soon as the guest job completes";
+            _ = revoke.cancelled() => Err(crate::Cancelled { before_dispatch: false }.into()),
             result = job => result,
             result = self.serve(context,check) => result,
         }

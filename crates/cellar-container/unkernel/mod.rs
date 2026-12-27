@@ -41,7 +41,11 @@ mod volume;
 #[cfg(feature = "unkernel-wasmtime")]
 mod wasm;
 #[cfg(feature = "unkernel-wasmtime")]
+mod worker;
+#[cfg(feature = "unkernel-wasmtime")]
 mod workspace;
+#[cfg(feature = "unkernel-wasmtime")]
+pub use worker::IsolatedWorker;
 #[cfg(feature = "unkernel-wasmtime")]
 pub use workspace::{CheckpointStats, Sandbox, SandboxManager, Workspace, WorkspaceFenced};
 
@@ -80,6 +84,17 @@ enum Runtime {
     Wasmtime(Arc<Image>),
 }
 
+#[cfg(feature = "unkernel-wasmtime")]
+impl Runtime {
+    fn image(&self) -> Option<&Image> {
+        match self {
+            Self::Wasmtime(image) => Some(image),
+            #[cfg(feature = "unkernel")]
+            Self::Node { .. } => None,
+        }
+    }
+}
+
 // Keep GET-only receipt digests stable. A POST grant is a distinct JSON object.
 #[cfg(feature = "unkernel-wasmtime")]
 #[derive(Clone, serde::Serialize)]
@@ -108,6 +123,10 @@ pub struct Config {
     template_memory: Arc<template_memory::Budget>,
     #[cfg(feature = "unkernel-wasmtime")]
     governor: Option<Arc<governor::Governor>>,
+    #[cfg(feature = "unkernel-wasmtime")]
+    volume_mib: usize,
+    #[cfg(feature = "unkernel-wasmtime")]
+    retention: Option<workspace::Retention>,
     memory_mib: u32,
     max_guests: usize,
     lifetime: Duration,
@@ -172,6 +191,10 @@ impl Config {
             template_memory: Arc::new(template_memory::Budget::new(usize::MAX, usize::MAX)),
             #[cfg(feature = "unkernel-wasmtime")]
             governor: None,
+            #[cfg(feature = "unkernel-wasmtime")]
+            volume_mib: 8,
+            #[cfg(feature = "unkernel-wasmtime")]
+            retention: None,
             memory_mib: 96,
             max_guests: 4,
             lifetime: Duration::from_secs(600),
@@ -253,6 +276,15 @@ impl Config {
             self.routes.insert(name.to_owned(), endpoint).is_none(),
             "duplicate egress alias"
         );
+        Ok(self)
+    }
+
+    /// Maximum materialized 4 KiB blocks per durable data disk, measured
+    /// in MiB. Defaults to 8. This working set is additional to guest RAM.
+    #[cfg(feature = "unkernel-wasmtime")]
+    pub fn volume_limit_mib(mut self, mib: usize) -> Result<Self> {
+        ensure!((1..=wasm::MAX_VOLUME_MIB).contains(&mib), Validation);
+        self.volume_mib = mib;
         Ok(self)
     }
 

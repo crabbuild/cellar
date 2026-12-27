@@ -5,6 +5,7 @@
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Reason {
+    CellQueue,
     Outbox,
     StreamMaintenance,
     ResourceReconciliation,
@@ -15,6 +16,7 @@ pub enum Reason {
 impl Reason {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::CellQueue => "cell-queue",
             Self::Outbox => "outbox",
             Self::StreamMaintenance => "stream-maintenance",
             Self::ResourceReconciliation => "resource-reconciliation",
@@ -25,6 +27,7 @@ impl Reason {
 
     pub fn parse(value: &str) -> Option<Self> {
         match value {
+            "cell-queue" => Some(Self::CellQueue),
             "outbox" => Some(Self::Outbox),
             "stream-maintenance" => Some(Self::StreamMaintenance),
             "resource-reconciliation" => Some(Self::ResourceReconciliation),

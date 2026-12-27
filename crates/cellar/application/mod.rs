@@ -17,6 +17,7 @@ pub mod assets;
 pub mod blob;
 pub mod cache;
 pub(crate) mod cell_bindings;
+pub mod cell_queue;
 pub mod cell_storage;
 pub mod cell_workflow;
 pub mod cells;
@@ -140,6 +141,8 @@ pub enum Invocation {
         args: RpcData,
     },
     Queue(QueueBatch),
+    /// A leased job owned by this root cell. Settle its receipt in a transaction.
+    CellQueue(cell_queue::Delivery),
     Scheduled(cron::Scheduled),
     Alarm {
         scheduled_ms: i64,
@@ -218,6 +221,11 @@ pub trait Application: Send + Sync + 'static {
 
     /// Explicit compiled capability for a root-cell filesystem.
     fn filesystem_policy(&self, _class: &str) -> Option<filesystem::Policy> {
+        None
+    }
+
+    /// Policy of a named queue in the root cell's own database.
+    fn cell_queue_policy(&self, _class: &str, _queue: &str) -> Option<cell_queue::Policy> {
         None
     }
 
@@ -311,6 +319,7 @@ pub struct Registry {
     entrypoints: HashMap<String, Handler>,
     cells: HashMap<String, Factory>,
     filesystems: HashMap<String, filesystem::Policy>,
+    cell_queues: HashMap<String, cell_queue::Policies>,
     event_logs: HashMap<String, event_log::Policy>,
     cell_storage: HashMap<String, cell_storage::Capabilities>,
     raft_classes: HashMap<String, Arc<consensus::RaftClass>>,
@@ -339,6 +348,7 @@ impl Registry {
             entrypoints: HashMap::new(),
             cells: HashMap::new(),
             filesystems: HashMap::new(),
+            cell_queues: HashMap::new(),
             event_logs: HashMap::new(),
             cell_storage: HashMap::new(),
             raft_classes: HashMap::new(),
@@ -534,6 +544,26 @@ impl Registry {
             "duplicate filesystem capability"
         );
         self.filesystems.insert(class, policy);
+        Ok(self)
+    }
+
+    /// Declare a bounded queue for each root cell of this native class.
+    pub fn cell_queue(
+        mut self,
+        class: impl Into<String>,
+        name: impl Into<String>,
+        policy: cell_queue::Policy,
+    ) -> Result<Self> {
+        let class = class.into();
+        anyhow::ensure!(
+            self.cells.contains_key(&class),
+            "queue class must be registered first"
+        );
+        cell_queue::register(
+            self.cell_queues.entry(class).or_default(),
+            name.into(),
+            policy,
+        )?;
         Ok(self)
     }
 
@@ -1022,6 +1052,10 @@ impl Application for Registry {
 
     fn filesystem_policy(&self, class: &str) -> Option<filesystem::Policy> {
         self.filesystems.get(class).copied()
+    }
+
+    fn cell_queue_policy(&self, class: &str, queue: &str) -> Option<cell_queue::Policy> {
+        self.cell_queues.get(class)?.get(queue).copied()
     }
 
     fn event_log_policy(&self, class: &str) -> Option<event_log::Policy> {

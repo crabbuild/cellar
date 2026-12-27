@@ -50,7 +50,8 @@ async fn main() -> Result<()> {
             .workspace_idle_timeout(Duration::from_secs(20))?,
     );
     let signer = Arc::new(PeerProbeSigner::generate());
-    let mut actor = deployment::actor(&signer);
+    let handler_seconds = 60;
+    let mut actor = deployment::actor(&signer, handler_seconds);
     provider.configure_sandbox_placement(&mut actor, 384)?;
     let applications = CompiledApplications::default().register(NAME, "v1", move || {
         let expected = expected.clone();
@@ -100,8 +101,7 @@ async fn main() -> Result<()> {
         directory,
     );
     config.maintenance.rebalance = false;
-    config.runtime.handler_budget = Duration::from_secs(60);
-    config.actor.core.operation_deadline_ms = Some(70_000);
+    config.runtime.handler_budget = Duration::from_secs(handler_seconds);
     let mut key = [0; 32];
     rand::rngs::OsRng.try_fill_bytes(&mut key)?;
     let executor = tokio::runtime::Handle::current();

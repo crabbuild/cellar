@@ -928,8 +928,9 @@ sha256sum /data/large",
                 "{out:?}"
             );
             let (_, rows, _) = db.sql(
-                "SELECT min(generation),max(generation),max(length(image)),sum(length(image))
-                 FROM unkernel_volumes WHERE name='large' AND snapshot=''",
+                "SELECT min(generation),max(generation),max(length(c.data)),sum(length(c.data))
+                 FROM unkernel_volumes v JOIN unkernel_volume_chunks c ON c.digest=v.image
+                 WHERE name='large' AND snapshot='' ",
                 &[],
             )?;
             ensure!(
@@ -940,7 +941,16 @@ sha256sum /data/large",
                 "wrong disk chunks after {phase}: {rows:?}"
             );
             if phase == "large-seed" {
+                let allocation = || -> Result<_> {
+                    let (_, rows, _) = db.sql(
+                        "SELECT COUNT(*),SUM(length(data)) FROM unkernel_volume_chunks",
+                        &[],
+                    )?;
+                    Ok(rows)
+                };
+                let before = allocation()?;
                 Unkernel::snapshot_volume(context, "large", "saved").await?;
+                ensure!(allocation()? == before, "snapshot duplicated region data");
             } else {
                 let out = provider
                     .run(
@@ -1208,6 +1218,7 @@ async fn verified_linux_distributions() -> Result<()> {
         if name == "alpine" {
             let cold = Image::compile_cached(&kernel, cache.path())?;
             ensure!(!cold.cache_hit());
+            ensure!(!cold.rewrite_cache_hit());
             ensure!(Image::compile_cached(b"invalid kernel", cache.path()).is_err());
             let custom = cold.with_rootfs(
                 disk.clone(),
@@ -1226,6 +1237,10 @@ async fn verified_linux_distributions() -> Result<()> {
         }
         let image = Image::compile_cached(&kernel, cache.path())?.with_distro(distro, disk)?;
         ensure!(image.cache_hit(), "expected cached kernel for {name}");
+        ensure!(
+            image.rewrite_cache_hit(),
+            "expected cached rewrite for {name}"
+        );
         let config = Config::wasmtime("Counter", Arc::new(image), Ownership::LocalChecksAndExpiry)?;
         exercise(
             &tempfile::tempdir()?,

@@ -8,7 +8,7 @@ use cellar::asyncrt;
 use std::sync::{Arc, Mutex};
 use wasmtime::SharedMemory;
 
-const MAX_WAIT_NS: i64 = 10_000_000;
+pub(super) const MAX_WAIT_NS: i64 = 10_000_000;
 
 type Worker = (u32, asyncrt::TaskHandle<Result<()>>);
 
@@ -47,51 +47,4 @@ impl Workers {
         }
         joined
     }
-}
-
-// Epoch interrupts cannot wake Wasmtime inside memory.atomic.wait32. The
-// pinned SMP kernel drops the return code and rechecks its condition (idle,
-// IPI and snapshot rendezvous). Bound each such sleep, preserving shorter
-// deadlines. Leave the one-time memory initializer untouched. A private
-// scratch global belongs to each Store and never crosses a suspension.
-pub(super) fn interruptible_body(
-    body: wasmparser::FunctionBody<'_>,
-    scratch: u32,
-    code: &mut wasm_encoder::CodeSection,
-) -> Result<()> {
-    use wasm_encoder::{Encode, Instruction::*};
-    use wasmparser::Operator;
-    let original = body.as_bytes();
-    if !original.windows(2).any(|pair| pair == [0xfe, 1]) {
-        code.raw(original);
-        return Ok(());
-    }
-    let mut reader = body.get_operators_reader()?;
-    let mut rewritten = Vec::new();
-    let mut start = 0;
-    while !reader.eof() {
-        let at = (reader.original_position() - body.range().start) as usize;
-        if let Operator::MemoryAtomicWait32 { .. } = reader.read()? {
-            ensure!(
-                matches!(reader.read()?, Operator::Drop),
-                "unexpected SMP wait"
-            );
-            rewritten.extend_from_slice(&original[start..at]);
-            for op in [
-                GlobalSet(scratch),
-                GlobalGet(scratch),
-                I64Const(MAX_WAIT_NS),
-                GlobalGet(scratch),
-                I64Const(MAX_WAIT_NS),
-                I64LtU,
-                Select,
-            ] {
-                op.encode(&mut rewritten);
-            }
-            start = at;
-        }
-    }
-    rewritten.extend_from_slice(&original[start..]);
-    code.raw(&rewritten);
-    Ok(())
 }

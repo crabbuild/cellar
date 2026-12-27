@@ -31,6 +31,7 @@ serde_json.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 v8 = { workspace = true, optional = true }
 [dev-dependencies]
+cellar-logic.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 cellar-axum.workspace = true
@@ -58,6 +59,11 @@ required-features = ["embed"]
 [[bin]]
 name = "cellar-node-example"
 path = "../../examples/node/main.rs"
+required-features = ["node"]
+
+[[example]]
+name = "cellar-primitive-node-cell-queue"
+path = "../../examples/primitive-guest-storage/node_cell_queue.rs"
 required-features = ["node"]
 
 [[example]]

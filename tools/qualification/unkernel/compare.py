@@ -1,0 +1,113 @@
+# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+"""Run independently built Linux hosts in alternating order. No network in guests."""
+
+import argparse
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = Path(__file__).resolve().parent
+REVISION = "2f9781eb6bd635484e8c192a362b398fe7aaef22"
+SET = "kernels-d972500-d7.1-wkcpu.2-vdso.2-fence.1"
+DIGESTS = {
+    "smp.wasm": "ffa97f46e8530b18dd949fd2c2df3ae2519d7ed8e3f4673e2ed754f82998db6c",
+    "alpine.erofs": "ec3c3a141b4b0be202b526b9217a7bc2c9cedce99a7ee0764b6913629375ab3c",
+    "SHA256SUMS": "61d4410086bd5d5dbeedbb6fc24f4e8c94adc419e73f2e46eda2c6f746441cd2",
+}
+METRICS = ("warm_us", "prepared_uname_close_us", "fork_handle_us",
+           "fork_write_save_us", "reopen_read_save_us")
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def reference(root):
+    if not root.exists():
+        subprocess.run(["git", "clone", "--no-checkout",
+                        "https://github.com/Aditya1404Sal/wasmkernel.git", root], check=True)
+        subprocess.run(["git", "checkout", "--detach", REVISION], cwd=root, check=True)
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    if head != REVISION:
+        raise ValueError("unexpected WasmKernel revision")
+    subprocess.run(["git", "diff", "--quiet", "HEAD", "--"], cwd=root, check=True)
+    fixture = root / "fixture"
+    fixture.mkdir(exist_ok=True)
+    for name, expected in DIGESTS.items():
+        target = fixture / name
+        if not target.exists():
+            url = f"https://github.com/Aditya1404Sal/wasmkernel/releases/download/{SET}/{name}"
+            subprocess.run(["curl", "--fail", "--location", "--retry", "2",
+                            "--output", target, url], check=True)
+        if digest(target) != expected:
+            raise ValueError(f"unexpected digest for {name}")
+    example = root / "crates/wasmkernel-sandbox/examples/cellar_reference.rs"
+    example.parent.mkdir(exist_ok=True)
+    example.write_bytes((HERE / "reference.rs").read_bytes())
+    subprocess.run(["cargo", "+1.98.1", "build", "--release", "--locked", "-j1",
+                    "-p", "wasmkernel-sandbox", "--example", "cellar_reference"],
+                   cwd=root, check=True)
+    return root / "target/release/examples/cellar_reference", fixture
+
+
+def measure(binary, kernel, directory, rounds, cpus):
+    directory.mkdir()
+    start = time.monotonic()
+    with tempfile.TemporaryFile(dir=directory) as output:
+        with subprocess.Popen([binary, kernel, directory, str(rounds), str(cpus)],
+                              stdout=output) as process:
+            _, status, stats = os.wait4(process.pid, 0)
+            process.returncode = os.waitstatus_to_exitcode(status)
+            if process.returncode:
+                raise subprocess.CalledProcessError(process.returncode, process.args)
+        elapsed = time.monotonic() - start
+        output.seek(0)
+        rows = json.load(output)
+    if (len(rows) != rounds or any(len(row) != len(METRICS) or
+            any(type(v) is not int or v < 0 for v in row) or row[2] > row[3] for row in rows)):
+        raise ValueError("invalid benchmark samples")
+    return dict(seconds=elapsed, cpu_seconds=stats.ru_utime + stats.ru_stime,
+                peak_rss_bytes=stats.ru_maxrss * (1 if sys.platform == "darwin" else 1024),
+                samples=rows)
+
+
+def summarize(runs):
+    rows = [row for run in runs for row in run["samples"]]
+    return {name: {f"p{p}": sorted(values)[math.ceil(len(rows) * p / 100) - 1]
+                   for p in (50, 95, 99)} for name, values in zip(METRICS, zip(*rows))}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--scratch", type=Path, required=True, help="private benchmark directory")
+    parser.add_argument("--cellar", type=Path, default=Path("target/release/examples/unkernel-compare"))
+    parser.add_argument("--cpus", type=int, choices=range(1, 17), default=1)
+    parser.add_argument("--rounds", type=int, choices=range(1, 101), default=10)
+    args = parser.parse_args()
+    root = args.scratch.resolve()
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    kernel = HERE / "unkernel.wasm"
+    binaries = {"cellar": (args.cellar.resolve(strict=True), kernel),
+                "wasmkernel": reference(root / "wk")}
+    runs = {name: [] for name in binaries}
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
+        for i, name in enumerate(["cellar", "wasmkernel", "wasmkernel", "cellar"]):
+            runs[name].append(measure(*binaries[name], Path(tmp) / str(i), args.rounds, args.cpus))
+    print(json.dumps(dict(host=platform.platform(), cpus=args.cpus, memory_mib=256,
+                          reference=REVISION, reference_set=SET, kernel_sha256=digest(kernel),
+                          binaries={k: digest(v[0]) for k, v in binaries.items()},
+                          metrics=METRICS, runs=runs,
+                          summary={name: summarize(data) for name, data in runs.items()}),
+                     indent=2))
+
+
+if __name__ == "__main__":
+    main()

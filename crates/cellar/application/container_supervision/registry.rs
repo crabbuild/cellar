@@ -264,6 +264,14 @@ impl Application for Supervised {
         self.application.filesystem_policy(class)
     }
 
+    fn cell_queue_policy(
+        &self,
+        class: &str,
+        queue: &str,
+    ) -> Option<crate::application::cell_queue::Policy> {
+        self.application.cell_queue_policy(class, queue)
+    }
+
     fn event_log_policy(&self, class: &str) -> Option<crate::application::event_log::Policy> {
         self.application.event_log_policy(class)
     }

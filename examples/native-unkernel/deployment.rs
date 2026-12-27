@@ -10,7 +10,7 @@ use cellar::{
 pub const NAME: &str = "native-unkernel";
 pub const CLASS: &str = "JobLog";
 
-pub(super) fn actor(signer: &PeerProbeSigner) -> ActorOptions {
+pub(super) fn actor(signer: &PeerProbeSigner, handler_seconds: u64) -> ActorOptions {
     ActorOptions {
         core: ActorPolicy {
             max_resident: 64,
@@ -22,7 +22,7 @@ pub(super) fn actor(signer: &PeerProbeSigner) -> ActorOptions {
             ownership_on_evict: OwnershipOnEvict::Sticky,
             require_node_lease: true,
             peer_protocol: cellar::peer_auth::PROTOCOL_VERSION,
-            operation_deadline_ms: Some(30_000),
+            operation_deadline_ms: Some((handler_seconds + 10) * 1000),
             owner_log_recovery_backoff_ms: 50,
             owner_log_recovery_attempts: 3,
             alarm_resident_ms: 100,

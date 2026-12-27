@@ -138,6 +138,35 @@ pub(super) async fn observe(
     .await
 }
 
+/// Replay a held quorum publication into a private SQLite image. The ledger
+/// and the internal queue must agree at the exact same recovered manifest.
+pub async fn restore_queue(
+    domain: &ExecutionDomain,
+    config: &Config,
+    service: &RaftCells,
+    cell: &CellId,
+) -> Result<serde_json::Value> {
+    ensure!(config.queue_archive);
+    let path = config
+        .token
+        .parent()
+        .context("private voter disk")?
+        .join("queue-replay");
+    let target = ArchiveCell {
+        namespace: Namespace::Probe,
+        path: &path,
+        cell,
+        selection: Publication::QuorumCut,
+    };
+    restore_cell(domain, config, service, target, |cut,_,image,db| {
+        let remaining:i64 = db.query_row("SELECT COUNT(*) FROM __sys_cell_queue",[],|row|row.get(0))?;
+        let mut query = db.prepare("SELECT path,command,attempts FROM queue_audit ORDER BY path")?;
+        let results = query.query_map([],|row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(serde_json::json!({"index":cut.position().index.get(),"image":image,"remaining":remaining,"rows":results}))
+    }).await
+}
+
 struct ArchiveCell<'a> {
     namespace: Namespace,
     path: &'a Path,
@@ -273,7 +302,62 @@ async fn restore_cell<T: Send + 'static>(
     verified
 }
 
-async fn acquire_hold(
+/// Sync the one-shot identity before publishing any part of a fresh
+/// archive binding. A previous attempt cannot be replaced after ambiguity.
+pub(super) async fn persist_binding(
+    domain: &ExecutionDomain,
+    path: PathBuf,
+    bytes: &[u8],
+) -> Result<()> {
+    let bytes = bytes.to_owned();
+    domain
+        .blocking(move || -> Result<()> {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            std::fs::File::open(path.parent().context("binding intent parent")?)?.sync_all()?;
+            Ok(())
+        })?
+        .await?
+}
+
+/// A Raft commit can lead its RustFS publication. Release a proven
+/// predecessor before allocating a new hold. Never replace an ambiguous
+/// allocation or treat an unrelated error as publication lag.
+pub(super) async fn wait_for_hold(
+    domain: &ExecutionDomain,
+    registry: &CellGroupArchiveRegistry,
+    path: &Path,
+    accepts: impl Fn(&CellGroupArchiveHold) -> bool,
+) -> Result<CellGroupArchiveHold> {
+    let journal = path.join("intent");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        match acquire_hold(domain, registry, path, &journal).await {
+            Ok(hold) if accepts(&hold) => return Ok(hold),
+            Ok(hold) => {
+                registry.release(domain, &hold).await?;
+                remove_intent(domain, journal.clone()).await?;
+            }
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<CellGroupArchiveError>(),
+                    Some(CellGroupArchiveError::Unconfirmed)
+                ) => {}
+            Err(error) => return Err(error),
+        }
+        ensure!(
+            tokio::time::Instant::now() < deadline,
+            "expected archive publication did not arrive"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    }
+}
+
+pub(super) async fn acquire_hold(
     domain: &ExecutionDomain,
     registry: &CellGroupArchiveRegistry,
     path: &Path,
@@ -370,7 +454,7 @@ async fn remove_intent(domain: &ExecutionDomain, journal: PathBuf) -> Result<()>
         .await?
 }
 
-fn read_services() -> ReadServices {
+pub(super) fn read_services() -> ReadServices {
     ReadServices {
         now_unix_millis: Arc::new(cellar::asyncrt::wall_ms),
         fill_random: Arc::new(|bytes| {
@@ -379,14 +463,14 @@ fn read_services() -> ReadServices {
     }
 }
 
-fn cache_limits() -> CacheLimits {
+pub(super) fn cache_limits() -> CacheLimits {
     CacheLimits {
         max_cached_bytes: EXTENT_BYTES,
         max_cached_extents: 1,
     }
 }
 
-async fn receiver(
+pub(super) async fn receiver(
     domain: &ExecutionDomain,
     base: &Path,
     route: GroupRoute,
@@ -396,6 +480,20 @@ async fn receiver(
     ScratchPool,
     tempfile::TempDir,
 )> {
+    let (store, scratch, private) = transfer_store(domain, base, route, layout).await?;
+    let bounds = limits(crate::configuration::Target::Sql);
+    let receiver =
+        CellGroupCheckpointPool::new(bounds.checkpoints.context("missing checkpoint limits")?)?
+            .receive_archive(store, scratch.clone(), private.path().to_owned())?;
+    Ok((receiver, scratch, private))
+}
+
+pub(super) async fn transfer_store(
+    domain: &ExecutionDomain,
+    base: &Path,
+    route: GroupRoute,
+    layout: RaftImageStorage,
+) -> Result<(CellGroupArchiveStore, ScratchPool, tempfile::TempDir)> {
     let base = base.to_owned();
     let bounds = limits(crate::configuration::Target::Sql);
     domain
@@ -443,11 +541,7 @@ async fn receiver(
                 bounds.entries,
                 bounds.max_effect_rows,
             )?;
-            let receiver = CellGroupCheckpointPool::new(
-                bounds.checkpoints.context("missing checkpoint limits")?,
-            )?
-            .receive_archive(store, scratch.clone(), path.to_owned())?;
-            Ok((receiver, scratch, private))
+            Ok((store, scratch, private))
         })?
         .await?
 }

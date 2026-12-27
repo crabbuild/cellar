@@ -34,11 +34,18 @@ pub(super) enum Action {
     /// Stop the three voters, select their declared successor deployment and
     /// start them together.
     RedeploySuccessor,
+    RedeployQueue,
+    StoreDown,
+    StoreUp,
+    Recover,
 }
 
 impl Action {
     fn fields(self) -> (&'static str, Option<i64>) {
         match self {
+            Self::StoreDown => ("store-down", None),
+            Self::Recover => ("recover", None),
+            Self::StoreUp => ("store-up", None),
             Self::Kill => ("kill", None),
             Self::Stop => ("stop", None),
             Self::Start => ("start", None),
@@ -49,18 +56,22 @@ impl Action {
             Self::WaitLeaseExpired => ("wait-lease-expired", None),
             Self::ClockOffset(offset) => ("clock-offset", Some(offset)),
             Self::VoterClockOffset(offset) => ("clock-offset-voters", Some(offset)),
-            Self::RedeploySuccessor => ("redeploy", None),
+            Self::RedeploySuccessor | Self::RedeployQueue => ("redeploy", None),
         }
     }
 
     /// The deployment a redeploy selects, from the runner's closed set.
     fn selection(self) -> Option<&'static str> {
-        matches!(self, Self::RedeploySuccessor).then_some("successor")
+        match self {
+            Self::RedeploySuccessor => Some("successor"),
+            Self::RedeployQueue => Some("queue-successor"),
+            _ => None,
+        }
     }
 
     fn timeout(self) -> Duration {
         match self {
-            Self::RedeploySuccessor => REDEPLOY_TIMEOUT,
+            Self::RedeploySuccessor | Self::RedeployQueue | Self::Recover => REDEPLOY_TIMEOUT,
             _ => ACTION_TIMEOUT,
         }
     }
@@ -90,6 +101,7 @@ struct Reply {
 #[serde(deny_unknown_fields)]
 pub(super) struct ActionResult {
     pub process: String,
+    pub store: Option<String>,
     pub exit_code: Option<i32>,
     pub offset_ms: Option<i64>,
     pub capacity: Option<serde_json::Value>,

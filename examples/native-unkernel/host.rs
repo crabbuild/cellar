@@ -24,6 +24,7 @@ impl Host {
     pub async fn start(
         directory: PathBuf,
         capacity: usize,
+        handler_seconds: u64,
         create: impl Fn() -> Arc<dyn Cell> + Send + Sync + 'static,
     ) -> Result<Self> {
         let create = Arc::new(create);
@@ -51,7 +52,7 @@ impl Host {
         let internal_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let internal_address = internal_listener.local_addr()?;
         let signer = Arc::new(PeerProbeSigner::generate());
-        let actor = deployment::actor(&signer);
+        let actor = deployment::actor(&signer, handler_seconds);
         let mut config = NodeConfig::new(
             ActorIdentity {
                 node: NAME.into(),
@@ -62,7 +63,7 @@ impl Host {
             directory,
         );
         config.maintenance.rebalance = false;
-        config.runtime.handler_budget = Duration::from_secs(20);
+        config.runtime.handler_budget = Duration::from_secs(handler_seconds);
         config.expose_errors = true;
         let mut key = [0; 32];
         rand::rngs::OsRng.try_fill_bytes(&mut key)?;
