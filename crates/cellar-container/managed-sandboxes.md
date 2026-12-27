@@ -58,6 +58,18 @@ handler returns 409 for a stale epoch or a missing workspace.
 Only cell state is fenced. External effects cannot be rolled back.
 Never replay a command automatically after losing a reply.
 
+## Run cooperating processes
+
+`Sandbox::run_parallel` runs one to eight buffered offline jobs in the same
+guest. The first job can stage files and carry a cancellation signal. All
+commands share the filesystem. One failed exit rolls back the entire group.
+Results follow input order.
+
+`Sandbox::run_tcp` pairs an offline command with one binary exchange over
+guest loopback. The successful readiness handshake carries the request.
+The caller chooses the exact reply length. The guest port stays private.
+Request and response are each limited to 1 MiB.
+
 ## Try the CLI
 
 The [loopback server](../../examples/native-unkernel/sandbox.rs) runs trusted
