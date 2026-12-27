@@ -28,6 +28,51 @@ export function CopyButton({ value }: { value: string }) {
 }
 export function ArticleTools() {
   useEffect(() => {
+    // The static document makes scrolling regions keyboard reachable.
+    // Remove extra tab stops when the content fits, including after resize.
+    const regions = ".table-wrap, .symbol-filter > ul";
+    const observer = new ResizeObserver((entries) => {
+      for (const { target } of entries) {
+        const box = target.closest<HTMLElement>(regions)!;
+        const fits =
+          box.clientWidth > 0 &&
+          box.scrollWidth <= box.clientWidth &&
+          box.scrollHeight <= box.clientHeight;
+        box.tabIndex = fits ? -1 : 0;
+      }
+    });
+    document
+      .querySelectorAll(regions + ", .table-wrap > table")
+      .forEach((element) => observer.observe(element));
+    // WebKit doesn't reliably scroll a focused overflow region with arrows.
+    // Leave modified keys and keyboard events on links inside the table alone.
+    function scrollRegion(event: KeyboardEvent) {
+      const box = event.target;
+      if (
+        !(box instanceof HTMLElement) ||
+        !box.matches(regions) ||
+        event.defaultPrevented ||
+        event.ctrlKey ||
+        event.altKey ||
+        event.shiftKey ||
+        event.metaKey
+      )
+        return;
+      if (
+        (event.key === "ArrowRight" || event.key === "ArrowLeft") &&
+        box.scrollWidth > box.clientWidth
+      ) {
+        event.preventDefault();
+        box.scrollLeft += event.key === "ArrowRight" ? 48 : -48;
+      }
+      if (
+        (event.key === "ArrowDown" || event.key === "ArrowUp") &&
+        box.scrollHeight > box.clientHeight
+      ) {
+        event.preventDefault();
+        box.scrollTop += event.key === "ArrowDown" ? 48 : -48;
+      }
+    }
     document
       .querySelectorAll<HTMLButtonElement>(".reading-expand")
       .forEach((button) => {
@@ -80,8 +125,11 @@ export function ArticleTools() {
         dialog.showModal();
       }
     }
+    document.addEventListener("keydown", scrollRegion);
     document.addEventListener("click", onClick);
     return () => {
+      observer.disconnect();
+      document.removeEventListener("keydown", scrollRegion);
       document.removeEventListener("click", onClick);
       for (const input of filters) input.removeEventListener("input", filter);
     };

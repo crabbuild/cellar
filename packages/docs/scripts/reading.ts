@@ -131,14 +131,12 @@ function inventory(p: Element) {
     ariaLabel: "Filter " + kind,
     hidden: true,
   };
-  const group = disclosure(label, [
-    filter,
-    element("output", []),
-    element(
-      "ul",
-      entries.map((n) => element("li", [n])),
-    ),
-  ]);
+  const list = element(
+    "ul",
+    entries.map((n) => element("li", [n])),
+  );
+  list.properties = { tabIndex: 0, ariaLabel: kind };
+  const group = disclosure(label, [filter, element("output", []), list]);
   group.properties.className = ["reading-more", "symbol-filter"];
   return group;
 }

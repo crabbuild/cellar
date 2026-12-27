@@ -33,6 +33,13 @@ for (const route of routes) {
     errors.add("A section heading starts inside collapsed content " + route);
   if ($(".guide-topic > summary :is(a,button,select,input,textarea)").length)
     errors.add("Interactive element inside a topic toggle " + route);
+  $('input[type="checkbox"]').each((_, checkbox) => {
+    if (
+      !$(checkbox).attr("aria-label")?.trim() &&
+      !$(checkbox).closest("label").length
+    )
+      errors.add("Missing checklist label " + route);
+  });
   $(".article-content p").each((_, paragraph) => {
     const words = $(paragraph).text().trim().split(/\s+/).length;
     longestParagraph = Math.max(longestParagraph, words);
@@ -107,9 +114,14 @@ const tabCount = tabs.size;
 for (const file of readdirSync("out/search")) {
   if (!/-\d+\.json$/.test(file)) continue;
   const records = JSON.parse(readFileSync(join("out/search", file), "utf8"));
-  for (const { url } of records)
+  for (const { url } of records) {
+    const { pathname, hash } = new URL(url, origin);
+    const targets = ids.get(pathname);
+    if (!targets || (hash && !targets.has(decodeURIComponent(hash.slice(1)))))
+      errors.add("Broken search destination " + url);
     if (url.includes("#example-code-") && !tabs.delete(url))
       errors.add("Missing or duplicate search destination " + url);
+  }
 }
 for (const url of tabs) errors.add("Unindexed example " + url);
 const reachable = new Set(["/"]);

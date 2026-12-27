@@ -920,6 +920,9 @@ td {
   padding: 18px 20px;
   font-size: 16px;
 }
+.article-content pre code {
+  font-size: inherit;
+}
 .dark .shiki,
 .dark .shiki span {
   color: var(--shiki-dark) !important;
@@ -1689,7 +1692,7 @@ td {
     display: none;
   }
   .source-example pre {
-    font-size: 13px;
+    font-size: 14px;
     padding: 14px;
   }
   .source-example .codebar {

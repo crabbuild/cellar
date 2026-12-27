@@ -306,6 +306,25 @@ test("mobile navigation and search fallback", async ({ page }) => {
   await page.getByText("Browse the directory").click();
   await expect(page.getByRole("dialog")).toBeHidden();
   await expect(page.locator("h1")).toHaveText("Cellar documentation");
+  await expect(page.locator(".directory")).toBeVisible();
+  await expect(page).toHaveURL(/\/docs\/#all-pages$/);
+});
+test("keyboard users can scroll a wide reference table when it overflows", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 360, height: 800 });
+  await page.goto("/docs/build/transactions/#guide");
+  const table = page.locator(".table-wrap:visible").first();
+  await expect(table).toHaveAttribute("tabindex", "0");
+  await table.focus();
+  await page.keyboard.press("ArrowRight");
+  await expect
+    .poll(() => table.evaluate((el) => el.scrollLeft))
+    .toBeGreaterThan(0);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await expect(table).toHaveAttribute("tabindex", "-1");
+  await page.setViewportSize({ width: 360, height: 800 });
+  await expect(table).toHaveAttribute("tabindex", "0");
 });
 test("separate experimental designs from decision records", async ({
   page,
@@ -407,6 +426,15 @@ test("filter the SDK index and expand a long reference table", async ({
   await page.locator("#shared-group-contract").click();
   const group = page.locator(".symbol-filter").first();
   await group.locator("summary").click();
+  const symbols = group.getByRole("list", { name: "SDK symbols" });
+  await expect(symbols).toHaveAttribute("tabindex", "0");
+  await group.getByRole("searchbox").focus();
+  await page.keyboard.press("Tab");
+  await expect(symbols).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await expect
+    .poll(() => symbols.evaluate((list) => list.scrollTop))
+    .toBeGreaterThan(0);
   await group.getByRole("searchbox").fill("container_provider_authority");
   await expect(group.locator("li:visible").first()).toContainText(
     "container_provider_authority",

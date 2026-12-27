@@ -111,10 +111,11 @@ npm run test:ui
 npm run check:browser
 ```
 
-Export checks cover routes, visuals, IDs, fragment destinations, local assets,
-metadata and size limits. The browser sweep checks every default page fits in
-three 360 × 800 phone screens. It opens every view, checks horizontal overflow,
-tries the second step of each explorer and decodes all illustrations.
+Export checks cover routes, visuals, IDs, search and fragment destinations,
+local assets, metadata and size limits. The browser sweep checks every default
+page fits in three 360 × 800 phone screens. It opens every view, checks
+horizontal overflow, runs axe on the expanded content, tries the second step
+of each explorer and decodes all illustrations.
 
 The cross-browser suite covers the labs, search, keyboard access, copy buttons,
 theme, redirects and representative automated accessibility scans. Use the

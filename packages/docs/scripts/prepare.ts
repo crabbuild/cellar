@@ -49,8 +49,13 @@ for (const dir of [".generated", "public/library", "public/search"]) {
 }
 const write = (file: string, data: unknown) =>
   writeFileSync(file, JSON.stringify(data));
+const highlighting = {
+  themes: { light: "github-light", dark: "github-dark-default" },
+  // GitHub Light's orange has only 3.49:1 contrast on white.
+  colorReplacements: { "github-light": { "#e36209": "#a84408" } },
+} as const;
 const highlighter = await createHighlighter({
-  themes: ["github-dark-default", "github-light"],
+  themes: Object.values(highlighting.themes),
   langs: [
     "rust",
     "bash",
@@ -275,8 +280,15 @@ async function processPage(e: Entry) {
     terms: "",
   };
   body.push(part);
-  visit(tree, "element", (node) => {
+  visit(tree, "element", (node, _index, parent) => {
     const attr = node.properties;
+    if (
+      node.tagName === "input" &&
+      attr.type === "checkbox" &&
+      parent?.type === "element" &&
+      parent.tagName === "li"
+    )
+      attr.ariaLabel = toString(parent).trim();
     if (node.tagName === "a" && typeof attr.href === "string")
       attr.href = target(attr.href, e);
     if (node.tagName === "img" && typeof attr.src === "string") {
@@ -408,7 +420,7 @@ async function processPage(e: Entry) {
           code.length < 15000
             ? highlighter.codeToHtml(code, {
                 lang: language,
-                themes: { light: "github-light", dark: "github-dark-default" },
+                ...highlighting,
               })
             : '<pre tabindex="0"><code>' + encoded + "</code></pre>";
         const block =
@@ -430,7 +442,8 @@ async function processPage(e: Entry) {
     .replace(
       /<table(?: data-rows="(\d+)")?>[\s\S]*?<\/table>/g,
       (table, rows) => {
-        const block = '<div class="table-wrap">' + table + "</div>";
+        const block =
+          '<div class="table-wrap" tabindex="0">' + table + "</div>";
         return rows ? expandable(block, rows + " rows") : block;
       },
     );
@@ -450,7 +463,7 @@ async function processPage(e: Entry) {
       ...item,
       html: highlighter.codeToHtml(code, {
         lang: item.language,
-        themes: { light: "github-light", dark: "github-dark-default" },
+        ...highlighting,
       }),
     };
   });

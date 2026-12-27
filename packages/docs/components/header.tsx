@@ -126,9 +126,9 @@ function SearchBox({ close }: { close: () => void }) {
         ) : !state.entries ? (
           <p>
             Search could not load.{" "}
-            <Link prefetch={false} href="/docs/" onClick={close}>
+            <a href={href("") + "#all-pages"} onClick={close}>
               Browse the directory
-            </Link>
+            </a>
           </p>
         ) : !query.trim() ? (
           presets.map((term) => (

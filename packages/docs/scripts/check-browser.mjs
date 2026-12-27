@@ -1,6 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 import { readFileSync } from "node:fs";
 import { chromium, expect } from "@playwright/test";
+import { AxeBuilder } from "@axe-core/playwright";
 import { href } from "../lib/model.ts";
 
 const { pages } = JSON.parse(
@@ -11,10 +12,11 @@ const browser = await chromium.launch();
 const failures = [];
 let checkedViews = 0;
 async function check(routes) {
-  const page = await browser.newPage({
+  const context = await browser.newContext({
     baseURL: "http://127.0.0.1:8787",
     viewport: { width: 360, height: 800 },
   });
+  const page = await context.newPage();
   page.on("pageerror", (error) =>
     failures.push(page.url() + " " + error.message),
   );
@@ -55,6 +57,16 @@ async function check(routes) {
           await page.evaluate(() => document.documentElement.scrollWidth),
           view,
         ).toBeLessThanOrEqual(360);
+        const expand = pane.locator(".reading-choice");
+        if (await expand.count()) await expand.click();
+        const { violations } = await new AxeBuilder({ page })
+          .include('[data-view][data-active="true"]')
+          .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
+          .analyze();
+        for (const { id, nodes } of violations)
+          failures.push(
+            path + "#" + view + " " + id + " " + nodes[0].target.join(" "),
+          );
         checkedViews++;
         const explorers = pane.locator('[data-visual="explorer"]');
         for (const visual of await explorers.all()) {
@@ -76,7 +88,7 @@ async function check(routes) {
       failures.push(path + " " + error.message.slice(0, 350));
     }
   }
-  await page.close();
+  await context.close();
 }
 try {
   await Promise.all(
