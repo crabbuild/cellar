@@ -14,6 +14,8 @@ mod host;
 #[cfg(feature = "unkernel-hvf")]
 mod hvf;
 mod idle;
+mod input;
+pub(super) use input::Input;
 mod kernel;
 mod memory;
 pub(super) use memory::Memory;
@@ -45,6 +47,7 @@ use tty::{Env, Process};
 #[derive(Clone, Default)]
 pub(super) struct Boot {
     pub disk: Option<Disk>,
+    pub input: Option<Input>,
     pub network: Option<super::Network>,
     pub restore: Option<Arc<Checkpoint>>,
     pub prepared: bool,
@@ -116,7 +119,10 @@ impl Guest {
         stop: CancellationToken,
         exit: watch::Sender<Option<i64>>,
     ) -> Result<Self> {
-        let (client, bus) = vsock::Bus::new();
+        let (client, mut bus) = vsock::Bus::new();
+        if let Some(input) = boot.input.clone() {
+            bus.mount(input);
+        }
         let (started, main) = oneshot::channel::<Arc<Process>>();
         let lifetime = config.lifetime;
         let mib = config.memory_mib;

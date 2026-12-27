@@ -351,6 +351,37 @@ impl Cell for Root {
                     large_volume(&self.0, &context, phase).await?;
                 }
                 #[cfg(feature = "unkernel-wasmtime")]
+                "mount-input" => {
+                    use sha2::{Digest, Sha256};
+                    let data = vec![7u8; (2 << 20) + 1];
+                    let digest = format!("{:x}  /mnt/input/binary\n", Sha256::digest(&data));
+                    let script="test ! -e /mnt/input/other; test \"$(ls /mnt/input)\" = binary; \
+                        if echo change > /mnt/input/binary 2>/dev/null; then exit 7; fi; sha256sum /mnt/input/binary";
+                    let input = |bytes: Vec<u8>| {
+                        Job::new(["sh", "-ec", script])
+                            .read_only_inputs([("binary".into(), bytes.into())])
+                    };
+                    let JobState::Completed(out) =
+                        self.0.run_once(&context, "immutable", input(data)?).await?
+                    else {
+                        anyhow::bail!("missing immutable input receipt");
+                    };
+                    ensure!(
+                        out.exit_code == 0 && out.stdout == digest.as_bytes(),
+                        "{out:?}"
+                    );
+                    ensure!(self
+                        .0
+                        .run_once(&context, "immutable", input(vec![8])?)
+                        .await
+                        .is_err());
+                    let clean = self
+                        .0
+                        .run(&context, Job::new(["test", "!", "-e", "/mnt/input/binary"]))
+                        .await?;
+                    ensure!(clean.exit_code == 0);
+                }
+                #[cfg(feature = "unkernel-wasmtime")]
                 phase @ ("volume-seed" | "volume-reopen") => {
                     let job = Job::new([
                         "sh",
@@ -1043,6 +1074,7 @@ async fn embedded_wasmtime_without_node() -> Result<()> {
     ensure!(Config::wasmtime("Counter", image.clone(), Ownership::RequireProviderFence).is_err());
     let config = || Config::wasmtime("Counter", image.clone(), Ownership::LocalChecksAndExpiry);
     let directory = tempfile::tempdir()?;
+    exercise(&directory, config()?, 1, 120, &[("mount-input", 0)]).await?;
     exercise(&directory, config()?, 1, 120, &[("volume-seed", 0)]).await?;
     exercise(
         &directory,
