@@ -1,7 +1,98 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 use super::*;
-use cellar_container::unkernel::{CommandTimeout, OutputChunk};
+use cellar_container::unkernel::{
+    CommandTimeout, GuestProcess, GuestTcp, ManagedSession, OutputChunk,
+};
+
+struct Sdk(Arc<Fixture>);
+
+impl Application for Sdk {
+    fn supports_cell(&self, class: &str) -> bool {
+        self.0.supports_cell(class)
+    }
+
+    fn create_cell(&self, _: Context, _: &CellIdentity) -> Result<Arc<dyn Cell>> {
+        Ok(Arc::new(Activation {
+            fixture: self.0.clone(),
+            connection: Mutex::default(),
+        }))
+    }
+
+    fn invoke(self: Arc<Self>, ctx: Context, event: Invocation) -> HandlerFuture<Output> {
+        Application::invoke(self.0.clone(), ctx, event)
+    }
+}
+
+// Hold only the process, stream and private VM between two fetches. Neither
+// the event Context nor its provider authority may escape the first fetch.
+struct Activation {
+    fixture: Arc<Fixture>,
+    connection: Mutex<Option<(ManagedSession, GuestProcess, GuestTcp)>>,
+}
+
+impl Cell for Activation {
+    fn invoke(self: Arc<Self>, ctx: Context, event: Invocation) -> HandlerFuture<Output> {
+        Box::pin(async move {
+            let phase = match &event {
+                Invocation::Fetch(request) => request.url.rsplit('/').next(),
+                _ => None,
+            };
+            match phase {
+                Some("sdk-connect") => {
+                    let live = self
+                        .fixture
+                        .provider
+                        .sandbox(&ctx, "persistent")
+                        .await?
+                        .session(Duration::from_secs(8))
+                        .await?;
+                    let process = live
+                        .spawn(&ctx, ["timeout", "30", "nc", "-l", "-p", "7071"])
+                        .await?;
+                    let mut stream = live.connect_tcp(&ctx, 7071).await?;
+                    stream.write_all(&ctx, b"first").await?;
+                    *self.connection.lock().unwrap() = Some((live, process, stream));
+                }
+                Some("sdk-continue") => {
+                    let (live, process, mut stream) = self
+                        .connection
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .context("session lost between fetches")?;
+                    ensure!(!live.quiescent());
+                    stream.write_all(&ctx, b"-second").await?;
+                    let mut data = Vec::new();
+                    while data.len() < 12 {
+                        let chunk = process.stdout(&ctx).await?;
+                        ensure!(!chunk.is_empty());
+                        data.extend(chunk);
+                    }
+                    ensure!(data == b"first-second");
+                    process.write_stdin(&ctx, b"ack").await?;
+                    let mut ack = Vec::new();
+                    while ack.len() < 3 {
+                        let chunk = stream.read_chunk(&ctx).await?;
+                        ensure!(!chunk.is_empty());
+                        ack.extend(chunk);
+                    }
+                    ensure!(ack == b"ack");
+                    stream.shutdown_write(&ctx).await?;
+                    ensure!(stream.write_all(&ctx, b"late").await.is_err());
+                    stream.close();
+                    ensure!(process.wait(&ctx).await? == 0);
+                    ensure!(live.quiescent());
+                    live.abort().await?;
+                }
+                _ => return Cell::invoke(self.fixture.clone(), ctx, event).await,
+            }
+            Ok(Output::Http(
+                http::Response::from_json(&json!(true))?.into_http(&ctx)?,
+            ))
+        })
+    }
+}
 
 pub(super) async fn invoke(provider: &Unkernel, ctx: &Context, phase: &str) -> Result<()> {
     let bytes = vec![0, 255, 10, 0];
@@ -260,7 +351,14 @@ async fn sandbox_sdk_end_to_end() -> Result<()> {
     let image = image()?;
     let directory = tempfile::tempdir()?;
     for phases in [
-        &["sdk-stream", "sdk-errors", "sdk-file", "sdk-batch"][..],
+        &[
+            "sdk-stream",
+            "sdk-errors",
+            "sdk-file",
+            "sdk-batch",
+            "sdk-connect",
+            "sdk-continue",
+        ][..],
         &["sdk-restart", "sdk-disposable"],
     ] {
         let provider = provider(image.clone(), Duration::from_secs(15))?;
@@ -268,12 +366,15 @@ async fn sandbox_sdk_end_to_end() -> Result<()> {
             provider: provider.clone(),
             held: Arc::default(),
         };
-        let (node, address) =
-            native::start_configured(directory.path(), Arc::new(fixture), |config, _, _| {
+        let (node, address) = native::start_configured(
+            directory.path(),
+            Arc::new(Sdk(Arc::new(fixture))),
+            |config, _, _| {
                 config.runtime.handler_budget = Duration::from_secs(60);
                 config.actor.core.operation_deadline_ms = Some(70_000);
-            })
-            .await?;
+            },
+        )
+        .await?;
         let result = async {
             for phase in phases {
                 step(&address, phase).await?;

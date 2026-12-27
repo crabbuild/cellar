@@ -33,6 +33,7 @@ struct Live {
 // Dropping a pending operation can leave an unknown amount of input
 // consumed. Never reuse its VM or commit an ambiguous partial operation.
 struct Attempt<'a>(Option<&'a Run>);
+
 impl Drop for Attempt<'_> {
     fn drop(&mut self) {
         if let Some(run) = self.0.take() {
