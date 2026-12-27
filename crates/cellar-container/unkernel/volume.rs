@@ -3,7 +3,7 @@
 //! Volume publication is a generation-checked SQLite write in the owning cell.
 use super::{
     wasm::{Disk, Profile, MAX_VOLUME_MIB},
-    Unkernel,
+    Config, ResourceLimit, Unkernel,
 };
 use crate::Validation;
 use anyhow::{ensure, Context as _, Result};
@@ -177,7 +177,54 @@ fn replace(tx: &TransactionStorage, name: &str, expected: Option<i64>, disk: Dis
     reclaim(db)
 }
 
+/// Committed payload for one named data disk in the calling cell.
+/// Counts distinct regions once across the live disk and its snapshots.
+/// SQLite indexes, manifests and WAL overhead are outside this measure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VolumeUsage {
+    pub generation: i64,
+    pub snapshots: u64,
+    pub retained_bytes: u64,
+}
+
+fn usage(db: &Storage, name: &str) -> Result<Option<VolumeUsage>> {
+    let (_, rows, _) = db.sql(
+        "WITH refs AS (SELECT DISTINCT image FROM unkernel_volumes WHERE name=?1 AND part>0)
+         SELECT v.generation,
+                (SELECT count(*) FROM unkernel_volumes
+                  WHERE name=?1 AND snapshot<>'' AND part=0),
+                (SELECT coalesce(sum(length(c.data)),0) FROM refs
+                  JOIN unkernel_volume_chunks c ON c.digest=refs.image),
+                (SELECT count(*) FROM refs LEFT JOIN unkernel_volume_chunks c
+                  ON c.digest=refs.image WHERE c.digest IS NULL)
+         FROM unkernel_volumes v WHERE v.name=?1 AND v.snapshot='' AND v.part=0",
+        &[name.into()],
+    )?;
+    rows.first()
+        .map(|row| {
+            ensure!(row[3] == 0, "missing retained volume region");
+            Ok(VolumeUsage {
+                generation: row[0].as_i64().context("invalid volume generation")?,
+                snapshots: row[1].as_u64().context("invalid snapshot count")?,
+                retained_bytes: row[2].as_u64().context("invalid retained bytes")?,
+            })
+        })
+        .transpose()
+}
+
+impl Config {
+    /// Optional per-volume quota on distinct persisted region payloads, including
+    /// snapshots. Checked atomically when a job publishes. A refusal rolls back
+    /// this disk update but cannot reverse the command's external effects.
+    pub fn volume_retention_mib(mut self, mib: u64) -> Result<Self> {
+        ensure!(mib > 0, Validation);
+        self.volume_retained_bytes = Some(mib.checked_mul(1 << 20).context(Validation)?);
+        Ok(self)
+    }
+}
+
 pub(super) struct Volume {
+    retained_bytes: Option<u64>,
     name: String,
     generation: i64,
     pub disk: Disk,
@@ -187,14 +234,16 @@ impl Volume {
     pub(super) fn load(
         context: &Context,
         name: &str,
-        limit: usize,
+        config: &Config,
         profile: Profile,
     ) -> Result<Self> {
         let db = open(context, name)?;
+        let limit = config.volume_mib;
         let (generation, disk) =
             read(&db, name, "", limit)?.unwrap_or_else(|| (0, Disk::new(limit, profile)));
         ensure!(disk.profile == profile, "volume base image mismatch");
         Ok(Self {
+            retained_bytes: config.volume_retained_bytes,
             name: name.into(),
             generation,
             disk,
@@ -202,11 +251,24 @@ impl Volume {
     }
 
     pub(super) fn publish(self, tx: &TransactionStorage) -> Result<()> {
-        replace(tx, &self.name, Some(self.generation), self.disk)
+        replace(tx, &self.name, Some(self.generation), self.disk)?;
+        if let Some(limit) = self.retained_bytes {
+            let stored = usage(tx.storage(), &self.name)?.context("missing published volume")?;
+            ensure!(
+                stored.retained_bytes <= limit,
+                ResourceLimit::VolumeRetention
+            );
+        }
+        Ok(())
     }
 }
 
 impl Unkernel {
+    /// Inspect committed storage without booting Linux or reading the disk contents.
+    pub fn volume_usage(context: &Context, name: &str) -> Result<Option<VolumeUsage>> {
+        usage(&open(context, name)?, name)
+    }
+
     /// Pin the committed regions. Each volume retains up to 64 immutable snapshots.
     pub async fn snapshot_volume(context: &Context, name: &str, snapshot: &str) -> Result<()> {
         validate(snapshot)?;
@@ -222,13 +284,16 @@ impl Unkernel {
                 count[0][0].as_i64().is_some_and(|n| n < SNAPSHOTS),
                 "volume snapshot limit reached"
             );
-            let (_, rows, _) = db.sql(
+            let mut insert = db.sql_cursor(
                 "INSERT INTO unkernel_volumes
                  SELECT name,?,generation,part,image FROM unkernel_volumes
-                 WHERE name=? AND snapshot='' RETURNING part",
+                 WHERE name=? AND snapshot=''",
                 &[snapshot.into(), name.into()],
             )?;
-            ensure!(!rows.is_empty(), "missing volume");
+            ensure!(
+                insert.next_raw()?.is_none() && insert.rows_written() > 0,
+                "missing volume"
+            );
             Ok(())
         })?;
         db.sync().await
@@ -253,11 +318,15 @@ impl Unkernel {
         let db = open(context, name)?;
         db.transaction_sync(|tx| {
             let db = tx.storage();
-            let (_, rows, _) = db.sql(
-                "DELETE FROM unkernel_volumes WHERE name=? AND snapshot=? RETURNING generation",
+            let mut delete = db.sql_cursor(
+                "DELETE FROM unkernel_volumes WHERE name=? AND snapshot=?",
                 &[name.into(), snapshot.into()],
             )?;
-            ensure!(!rows.is_empty(), "missing volume snapshot");
+            ensure!(
+                delete.next_raw()?.is_none() && delete.rows_written() > 0,
+                "missing volume snapshot"
+            );
+            drop(delete);
             reclaim(db)
         })?;
         db.sync().await

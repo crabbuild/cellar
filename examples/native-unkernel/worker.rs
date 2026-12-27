@@ -271,6 +271,7 @@ async fn probe(
     image: Arc<Image>,
     directory: tempfile::TempDir,
     seconds: u64,
+    memory: u32,
 ) -> Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -284,7 +285,6 @@ async fn probe(
     let policy =
         Gateway::default().allow_tcp("worker.test", format!("127.0.0.1:{port}").parse()?)?;
     let cpus = image.virtual_cpus();
-    let memory = if cpus == 1 { 96 } else { 256 };
     let limited = Arc::new(Unkernel::new(
         Config::wasmtime(CLASS, image.clone(), Ownership::LocalChecksAndExpiry)?
             .limits(1, memory, Duration::from_secs(seconds))?
@@ -300,7 +300,7 @@ async fn probe(
         .resource_limits(
             RuntimeLimits::default()
                 .max_vcpus((cpus as usize).max(2))
-                .total_memory_mib(1024)
+                .total_memory_mib((memory as usize * 3).max(1024))
                 .cpu_time_per_guest(Duration::from_secs(seconds))
                 .cpu_time_per_second(Duration::from_secs(4)),
         )?;
@@ -311,6 +311,7 @@ async fn probe(
                 worker: worker.clone(),
                 provider: provider.clone(),
                 cpus,
+                memory,
                 port,
             }) as Arc<dyn Cell>;
         }
@@ -365,7 +366,10 @@ fn main() -> Result<()> {
         .as_deref()
         .and_then(|value| value.to_str())
         .context("missing mode")?;
-    if matches!(mode, "--self-test" | "--profile-test" | "--confined-test") {
+    if matches!(
+        mode,
+        "--self-test" | "--profile-test" | "--confined-test" | "--transfer-test"
+    ) {
         let cpus = if mode == "--self-test" {
             1
         } else {
@@ -387,6 +391,11 @@ fn main() -> Result<()> {
             &cache,
             cpus,
         )?);
+        let memory = match mode {
+            "--self-test" => 96,
+            "--transfer-test" => 1024,
+            _ => 256,
+        };
         let worker = Arc::new(
             IsolatedWorker::new(
                 CLASS,
@@ -396,14 +405,14 @@ fn main() -> Result<()> {
                 1,
                 Duration::from_secs(seconds),
             )?
-            .with_profile(cpus, if cpus == 1 { 96 } else { 256 })?,
+            .with_profile(cpus, memory)?,
         );
         let directory = tempfile::tempdir()?;
         return tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()?
-            .block_on(probe(worker, image, directory, seconds));
+            .block_on(probe(worker, image, directory, seconds, memory));
     }
     ensure!(args.next().is_none());
     if mode == "--confined-session" {

@@ -127,8 +127,8 @@ impl IsolatedWorker {
     }
 
     /// Select a worker profile matching the provider. Defaults to one CPU
-    /// and 96 MiB. Up to 16 CPUs and 256 MiB are supported. Profiles above
-    /// eight CPUs need 256 MiB. The parent reserves all CPUs before spawn.
+    /// and 96 MiB. Up to 16 CPUs and 1 GiB are supported. Profiles above
+    /// eight CPUs need at least 256 MiB. The parent reserves all CPUs before spawn.
     pub fn with_profile(mut self, cpus: u32, memory_mib: u32) -> Result<Self> {
         self.profile = wire::Profile::new(cpus, memory_mib)?;
         Ok(self)

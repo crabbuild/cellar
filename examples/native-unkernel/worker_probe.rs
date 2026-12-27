@@ -6,10 +6,13 @@ use super::*;
 use cellar_container::unkernel::OutputChunk;
 use tokio::sync::mpsc;
 
+const FILE: &str = "/tmp/binary";
+
 pub(super) struct Parallel {
     pub worker: Arc<IsolatedWorker>,
     pub provider: Arc<Unkernel>,
     pub cpus: u32,
+    pub memory: u32,
     pub port: u16,
 }
 
@@ -67,18 +70,28 @@ impl Parallel {
         ensure!(result.exit_code == 0 && result.stdout.is_empty() && result.stderr.is_empty());
         ensure!(provider.network_stats(ctx)?.tcp_connections == 1);
 
-        const SIZE: usize = 2 << 20;
-        const FILE: &str = "/tmp/binary";
+        let size = if self.memory == 1024 {
+            256 << 20
+        } else {
+            2 << 20
+        };
+        let chunk = size / 256;
         let mut sandbox = provider.sandbox(ctx, "parallel").await?;
+        let (_, oversized) = mpsc::channel(1);
+        ensure!(sandbox
+            .write_file_stream_isolated(worker, FILE, (256 << 20) + 1, oversized)
+            .await
+            .is_err());
+        ensure!(sandbox.generation() == 0 && provider.active_guests() == 0);
         let (tx, rx) = mpsc::channel(1);
         let produce = async move {
-            for i in 0..32u8 {
-                tx.send(vec![i; SIZE / 32]).await?;
+            for i in 0..=u8::MAX {
+                tx.send(vec![i; chunk]).await?;
             }
             Ok::<_, anyhow::Error>(())
         };
         futures_util::future::try_join(
-            sandbox.write_file_stream_isolated(worker, FILE, SIZE, rx),
+            sandbox.write_file_stream_isolated(worker, FILE, size, rx),
             produce,
         )
         .await?;
@@ -96,7 +109,7 @@ impl Parallel {
         let (tx, rx) = mpsc::channel(1);
         drop(rx);
         ensure!(sandbox
-            .read_file_stream_isolated(worker, FILE, SIZE, tx)
+            .read_file_stream_isolated(worker, FILE, size, tx)
             .await
             .is_err());
         ensure!(sandbox.generation() == 1 && provider.active_guests() == 0);
@@ -107,15 +120,15 @@ impl Parallel {
             let mut offset = 0;
             while let Some(bytes) = rx.recv().await {
                 for byte in bytes {
-                    ensure!(byte as usize == offset / (SIZE / 32));
+                    ensure!(byte as usize == offset / chunk);
                     offset += 1;
                 }
             }
-            ensure!(offset == SIZE);
+            ensure!(offset == size);
             Ok::<_, anyhow::Error>(())
         };
         futures_util::future::try_join(
-            sandbox.read_file_stream_isolated(worker, FILE, SIZE, tx),
+            sandbox.read_file_stream_isolated(worker, FILE, size, tx),
             consume,
         )
         .await?;
@@ -131,10 +144,11 @@ impl Parallel {
         ensure!(out.exit_code == 0 && out.stdout == format!("0-{}\n", self.cpus - 1).as_bytes());
         ensure!(ws.generation() == 2 && !ws.resident());
         ws.delete(ctx).await?;
+        cellar::note!("streamed and restored {size} bytes on {} CPUs", self.cpus);
         let usage = provider.resource_usage().context("missing accounting")?;
         ensure!(
             usage.peak_vcpus == self.cpus as usize
-                && usage.peak_memory_bytes >= 256 << 20
+                && usage.peak_memory_bytes >= (self.memory as usize) << 20
                 && usage.guests == 0
                 && usage.vcpus == 0
                 && usage.memory_bytes == 0

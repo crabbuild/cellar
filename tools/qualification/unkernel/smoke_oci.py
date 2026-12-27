@@ -11,7 +11,27 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[3]
 
 
-def check(cli, binary, kernel, image, builder, parent, pull=False, alpine=None):
+# Exercise a dynamic interpreter, its native SQLite extension and a real
+# file-backed transaction. Run twice to check that the overlay is disposable.
+ORDERS = """
+import csv, io, os, sqlite3, sys
+path = '/tmp/orders.sqlite'
+if os.path.exists(path):
+    raise RuntimeError('unexpected state from a previous guest')
+db = sqlite3.connect(path)
+db.execute('create table orders (sku text, quantity integer)')
+db.executemany('insert into orders values (?,?)', csv.reader(io.StringIO(sys.argv[1])))
+db.commit()
+db.close()
+db = sqlite3.connect(path)
+for sku, count in db.execute('select sku, sum(quantity) from orders group by sku order by sku'):
+    print(sku, count)
+db.close()
+"""
+
+
+def check(cli, binary, kernel, image, builder, parent, pull=False, alpine=None,
+          ubuntu=None, python_image=None):
     with tempfile.TemporaryDirectory(dir=parent) as directory:
         root = Path(directory).resolve()
         rejected = root / "unpinned"
@@ -22,20 +42,27 @@ def check(cli, binary, kernel, image, builder, parent, pull=False, alpine=None):
         )
         if not refused.returncode or b"pinned registry digest" not in refused.stderr or rejected.exists():
             raise RuntimeError("mutable registry reference was not rejected before publication")
-        bundle = root / "debian"
-        built = json.loads(subprocess.check_output(
-            [cli, "image", "build", *(["--pull"] if pull else []), "--from", image, "--builder", builder, "--name", "debian",
-             "--size-mib", "128", "--output", bundle, "--json"],
-            cwd=root, timeout=600,
-        ))
-        if pull and built.get("registry_source") != image:
-            raise RuntimeError("registry digest missing from published manifest")
         offline = {**os.environ, "PATH": str(root)}
-        inspected = json.loads(subprocess.check_output(
-            [cli, "image", "inspect", bundle, "--json"], cwd=root, env=offline, timeout=120,
-        ))
-        if built != inspected or Path(built["rootfs"]) != bundle / "root.ext4":
-            raise RuntimeError(f"unexpected Debian bundle: {built!r}, {inspected!r}")
+
+        def package(name, reference, mib):
+            bundle = root / name
+            built = json.loads(subprocess.check_output(
+                [cli, "image", "build", *(["--pull"] if pull else []), "--from", reference,
+                 "--builder", builder, "--name", name, "--size-mib", str(mib),
+                 "--output", bundle, "--json"], cwd=root, timeout=600,
+            ))
+            inspected = json.loads(subprocess.check_output(
+                [cli, "image", "inspect", bundle, "--json"], cwd=root, env=offline, timeout=120,
+            ))
+            if (built != inspected or Path(built["rootfs"]) != bundle / "root.ext4"
+                    or built["platform"] != "linux/arm64" or built["bytes"] != mib << 20
+                    or (pull and built.get("registry_source") != reference)):
+                raise RuntimeError(f"unexpected {name} image manifest")
+            print("oci_image", json.dumps({k: built.get(k) for k in
+                                          ("name", "platform", "registry_source", "sha256")}))
+            return built
+
+        built = package("debian", image, 128)
         args = [binary.resolve(), "oci", "run", "data", kernel.resolve(),
                 built["rootfs"], built["sha256"]]
         literal = 'a b; "$thing"'
@@ -93,26 +120,33 @@ def check(cli, binary, kernel, image, builder, parent, pull=False, alpine=None):
             if result != [expected]:
                 raise RuntimeError(f"unexpected named user or entrypoint output: {result!r}")
 
-        if alpine:
-            bundle = root / "alpine"
-            built = json.loads(subprocess.check_output(
-                [cli, "image", "build", *(["--pull"] if pull else []), "--from", alpine,
-                 "--name", "alpine", "--output", bundle, "--builder", builder, "--size-mib", "64",
-                 "--json"], cwd=root, timeout=600,
-            ))
-            inspected = json.loads(subprocess.check_output(
-                [cli, "image", "inspect", bundle, "--json"], cwd=root, env=offline, timeout=120,
-            ))
-            if inspected != built or (pull and built.get("registry_source") != alpine):
-                raise RuntimeError("Alpine image identity mismatch")
+        for distro, reference, mib in [("alpine", alpine, 64), ("ubuntu", ubuntu, 192)]:
+            if not reference:
+                continue
+            built = package(distro, reference, mib)
             result = json.loads(subprocess.check_output(
-                [binary.resolve(), "oci", "run", "alpine-data", kernel.resolve(), built["rootfs"],
-                 built["sha256"], "/bin/sh", "-ec", '. /etc/os-release; echo "$ID"; uname -m'],
+                [binary.resolve(), "oci", "run", distro + "-data", kernel.resolve(),
+                 built["rootfs"], built["sha256"], "/bin/sh", "-ec",
+                 '. /etc/os-release; echo "$ID"; uname -m; printf abc | sha256sum'],
                 cwd=root, env=offline, timeout=180,
             ))
-            expected["stdout"] = "alpine\naarch64\n"
+            expected["stdout"] = (f"{distro}\naarch64\n"
+                                  "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  -\n")
             if result != [expected]:
-                raise RuntimeError(f"unexpected Alpine output: {result!r}")
+                raise RuntimeError(f"unexpected {distro} output: {result!r}")
+
+        if python_image:
+            built = package("orders", python_image, 256)
+            for run in ("initial", "clean"):
+                result = json.loads(subprocess.check_output(
+                    [binary.resolve(), "oci", "run", "orders-" + run, kernel.resolve(),
+                     built["rootfs"], built["sha256"], "/usr/local/bin/python3", "-I",
+                     "-c", ORDERS, 'coffee,3\n"tea, green",4\ncoffee,2\n'],
+                    cwd=root, env=offline, timeout=240,
+                ))
+                expected["stdout"] = "coffee 5\ntea, green 4\n"
+                if result != [expected]:
+                    raise RuntimeError(f"unexpected Python SQLite output: {result!r}")
 
 
 if __name__ == "__main__":
@@ -123,8 +157,11 @@ if __name__ == "__main__":
     parser.add_argument("--pull", action="store_true")
     parser.add_argument("--image", default="debian:bookworm-slim")
     parser.add_argument("--alpine", help="also run this Alpine reference")
+    parser.add_argument("--ubuntu", help="also run this Ubuntu reference")
+    parser.add_argument("--python-image", help="run a Python and SQLite workload twice")
     parser.add_argument("--builder", default="debian:bookworm-slim")
     parser.add_argument("--scratch", type=Path)
     args = parser.parse_args()
-    check(args.cli.resolve(), args.binary, args.kernel, args.image, args.builder, args.scratch, args.pull, args.alpine)
+    check(args.cli.resolve(), args.binary, args.kernel, args.image, args.builder, args.scratch,
+          args.pull, args.alpine, args.ubuntu, args.python_image)
     print("OCI image identity, user and launcher checks passed.")

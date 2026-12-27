@@ -566,7 +566,7 @@ impl Unkernel {
                 super::volume::Volume::load(
                     context,
                     name,
-                    self.host.config.volume_mib,
+                    &self.host.config,
                     self.host
                         .config
                         .runtime

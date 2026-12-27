@@ -14,12 +14,12 @@ fn sustained_managed_isolation_and_rollback() -> Result<()> {
 
 async fn exercise(image: Arc<Image>, core: tokio::runtime::Handle) -> Result<()> {
     let directory = tempfile::tempdir()?;
-    let provider = governed(image, 2)?;
+    let provider = governed(image, 2, None)?;
     let bucket = Bucket::open_dev(&directory.path().join("fleet.sqlite"))?;
     let (node, url) = start_weighted(
         &directory.path().join("host"),
         "sandbox-load",
-        application(provider.clone())?,
+        application(provider.clone(), None, false)?,
         bucket,
         core,
         Some((&provider, 2)),

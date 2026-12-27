@@ -20,6 +20,7 @@ on:
           - checkpoint-transfer
           - linux-governor
           - linux-scale
+          - linux-coverage
           - linux-sandbox
           - linux-soak
           - linux-release
@@ -84,7 +85,7 @@ jobs:
     if: github.event_name == 'schedule' || inputs.mode == 'nightly' || inputs.mode == 'qualification'
     uses: ./.github/workflows/ci.yml
   unkernel_images:
-    if: inputs.mode == 'qualification' || inputs.mode == 'linux-release'
+    if: inputs.mode == 'qualification' || inputs.mode == 'linux-release' || inputs.mode == 'linux-coverage'
     name: Native unkernel images and PDF extraction
     # The sample Dockerfile installs ARM64 packages at build time.
     runs-on: ubuntu-22.04-arm
@@ -103,14 +104,28 @@ jobs:
           python3 tools/qualification/unkernel/fetch.py
           docker pull debian:bookworm-slim
           docker pull alpine:3.22
-      - name: Package a local image and run its launcher offline
+          docker pull ubuntu:24.04
+          docker pull python:3.12-slim-bookworm
+      - name: Package digest-pinned ARM64 distributions and run Python with SQLite offline
+        shell: bash
         run: |
-          digest=$(docker image inspect --format '{{ index .RepoDigests 0 }}' debian:bookworm-slim)
-          digest="${digest##*@}"
-          alpine=$(docker image inspect --format '{{ index .RepoDigests 0 }}' alpine:3.22)
+          set -euo pipefail
+          pinned_image() {
+            local digest
+            digest=$(docker image inspect --format '{{ index .RepoDigests 0 }}' "$1")
+            printf 'docker.io/library/%s@%s' "${1%%:*}" "${digest##*@}"
+          }
           python3 tools/qualification/unkernel/smoke_oci.py target/debug/examples/native-unkernel \
-            tools/qualification/unkernel/unkernel.wasm --pull --image "docker.io/library/debian@$digest" \
-            --alpine "docker.io/library/alpine@${alpine##*@}"
+            tools/qualification/unkernel/unkernel.wasm --pull --image "$(pinned_image debian:bookworm-slim)" \
+            --alpine "$(pinned_image alpine:3.22)" --ubuntu "$(pinned_image ubuntu:24.04)" \
+            --python-image "$(pinned_image python:3.12-slim-bookworm)" | tee "$RUNNER_TEMP/oci.log"
+          sed -n 's/^oci_image //p' "$RUNNER_TEMP/oci.log" > "$RUNNER_TEMP/oci-images.jsonl"
+          jq -se 'length == 4 and all(.platform == "linux/arm64")' "$RUNNER_TEMP/oci-images.jsonl"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: linux-oci-images
+          path: ${{ runner.temp }}/oci-images.jsonl
+          if-no-files-found: error
       - name: Build a Dockerfile, extract text and recover the durable receipt
         run: python3 examples/native-unkernel/pdf/smoke.py
       - name: Resume an authenticated Linux checkpoint in a fresh process
@@ -226,7 +241,7 @@ jobs:
           path: ${{ runner.temp }}/soak.json
           if-no-files-found: error
   unkernel_sandbox:
-    if: inputs.mode == 'linux-sandbox' || inputs.mode == 'qualification' || inputs.mode == 'linux-release'
+    if: inputs.mode == 'linux-sandbox' || inputs.mode == 'qualification' || inputs.mode == 'linux-release' || inputs.mode == 'linux-coverage'
     name: Fleet-managed Linux sandboxes and CLI
     env:
       CELLAR_COMPONENT_PROBE: target/debug/examples/unkernel-component
@@ -256,12 +271,15 @@ jobs:
           cargo test --locked -p cellar-container --features unkernel-wasmtime --test unkernel -- \
             --ignored --exact multi_chunk_volume_survives_restart_and_restore | tee "$RUNNER_TEMP/volumes.log"
           grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/volumes.log"
-      - name: Recover a sandbox on a surviving fleet node
+      - name: Recover through an isolated worker on the surviving fleet node
         env:
+          CELLAR_LINUX_TEST_WORKER: ${{ github.workspace }}/target/debug/examples/unkernel-worker
+          CELLAR_LINUX_TEST_CACHE: ${{ runner.temp }}/fleet-worker-cache
           CELLAR_LINUX_LEASE_STORE: ${{ runner.temp }}/linux-leases.sqlite
         shell: bash
         run: |
           set -euo pipefail
+          mkdir -m 700 "$CELLAR_LINUX_TEST_CACHE"
           cargo test --locked -p cellar-container --features unkernel-wasmtime --test unkernel -- \
             --ignored --nocapture --exact workspaces::managed::managed_sandbox_recovers_after_fencing_and_reclaims_idle_capacity 2>&1 \
             | tee "$RUNNER_TEMP/managed-sandbox.log"
@@ -302,7 +320,17 @@ jobs:
             fleets: [{id:"main",name:"Linux",environment:"Test",local_store:"linux-leases.sqlite"}],
             users: [{id:"reader",token_env:"CELLAR_LINUX_CONSOLE_TOKEN",grants:{main:["metadata_read"]}}]
           }' > "$CELLAR_LINUX_DASHBOARD"
-          npm run test:ui -- --grep 'Linux node'
+          npm run test:ui -- --workers=1 --grep 'Linux node'
+      - name: Save numeric lease observations
+        shell: bash
+        run: |
+          sed -n 's/.*linux-console-sample //p' "$RUNNER_TEMP/managed-sandbox.log" > "$RUNNER_TEMP/lease-counters.jsonl"
+          jq -se 'length == 2 and .[1].sandbox_fenced == 4 and .[1].sandbox_nonzero == 1' "$RUNNER_TEMP/lease-counters.jsonl"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: linux-lease-counters
+          path: ${{ runner.temp }}/lease-counters.jsonl
+          if-no-files-found: error
   unkernel_warm_release:
     if: inputs.mode == 'linux-sandbox' || inputs.mode == 'qualification' || inputs.mode == 'linux-release'
     name: Governed warm Linux commands (release)
@@ -339,10 +367,10 @@ jobs:
           name: governed-warm-release
           path: ${{ runner.temp }}/governed-warm.json
   unkernel_scale:
-    if: inputs.mode == 'linux-scale' || inputs.mode == 'linux-release' || inputs.mode == 'qualification'
+    if: inputs.mode == 'linux-scale' || inputs.mode == 'linux-release' || inputs.mode == 'qualification' || inputs.mode == 'linux-coverage'
     name: Linux worker, scale and failure campaign
     runs-on: ubuntu-22.04
-    timeout-minutes: 150
+    timeout-minutes: 210
     steps:
       - uses: actions/checkout@v6
         with:
@@ -367,22 +395,37 @@ jobs:
               "$cache" 240 --profile-test "$cpus"
             echo "passed supervised CPU count $cpus, live pipes, 2 MiB file, recovery and release"
           done
+      - name: Stream 256 MiB across isolated processes and recover the committed file
+        run: |
+          target/debug/examples/unkernel-worker "$PWD/tools/qualification/unkernel/unkernel.wasm" \
+            "$(mktemp -d)" 600 --transfer-test 2
       - name: Check guest scale, stream boundaries, snapshot recovery and revocation
         shell: bash
         run: |
           set -euo pipefail
+          export CELLAR_UNKERNEL_TEST_DISK="$RUNNER_TEMP/pressure.kw"
+          python3 tools/qualification/unkernel/data_disk.py 32 "$CELLAR_UNKERNEL_TEST_DISK"
           cargo test --locked -p cellar-container --features unkernel-wasmtime --test unkernel -- \
             --ignored --exact --test-threads=1 --nocapture \
+            workspaces::scale::pressure::retained_regions_under_pressure \
+            gateway_resume::pressure::sustained_gateway \
             workspaces::scale::parallel_guests workspaces::scale::large_io \
             workspaces::workspace_restart_forks_idle_pressure_fencing_and_templates \
             workspaces::incremental::workspace_forks_under_load gateway_resume::gateway_mixed_load \
             2>&1 | tee "$RUNNER_TEMP/scale.log"
-          grep -F 'test result: ok. 5 passed;' "$RUNNER_TEMP/scale.log"
+          grep -F 'test result: ok. 7 passed;' "$RUNNER_TEMP/scale.log"
+          sed -n 's/.*volume_rotation //p' "$RUNNER_TEMP/scale.log" > "$RUNNER_TEMP/volume-rotation.json"
+          jq -se 'length == 1 and .[0].seconds >= 60 and .[0].writes >= 16 and .[0].bytes > 0' "$RUNNER_TEMP/volume-rotation.json"
+          sed -n 's/.*gateway_load //p' "$RUNNER_TEMP/scale.log" > "$RUNNER_TEMP/gateway.jsonl"
+          jq -se 'length == 2 and all(.connections >= 128 and .udp_exchanges >= 32 and .seconds >= 60 and .verified_bytes >= 33554432)' "$RUNNER_TEMP/gateway.jsonl"
       - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: linux-scale
-          path: ${{ runner.temp }}/scale.log
+          path: |
+            ${{ runner.temp }}/scale.log
+            ${{ runner.temp }}/gateway.jsonl
+            ${{ runner.temp }}/volume-rotation.json
           if-no-files-found: warn
   unkernel_governor:
     if: inputs.mode == 'linux-governor' || inputs.mode == 'qualification' || inputs.mode == 'linux-release'

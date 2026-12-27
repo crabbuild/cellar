@@ -312,11 +312,10 @@ export CELLAR_UNKERNEL_CACHE="$(mktemp -d)"
 An eviction, compiler change or incompatible CPU can require recompilation.
 Linux RAM and writable files remain private to each boot.
 
-The [worker](worker.rs) supports [streaming and recovery](../../crates/cellar-container/workspaces.md#supervised-process-workers).
-Use trusted jobs and a private cache. Test the process and gateway with
-`unkernel-worker /absolute/path/to/unkernel.wasm /absolute/private/cache 180 --self-test`.
-Use `--profile-test 4` for four CPUs or `--confined-test 2` with the
-[Linux launcher](../../crates/cellar-container/managed-sandboxes.md#confine-a-linux-worker).
+Use the [worker](worker.rs) for [streaming and recovery](../../crates/cellar-container/workspaces.md#supervised-process-workers) with trusted jobs.
+Run `unkernel-worker /absolute/path/to/unkernel.wasm /absolute/private/cache 180 --self-test`.
+Try `--profile-test 4` or `--confined-test 2` with the [Linux launcher](../../crates/cellar-container/managed-sandboxes.md#confine-a-linux-worker).
+For a 256 MiB round trip with 1 GiB of guest RAM, use `600 --transfer-test 2`.
 
 ## Benchmark Linux startup
 
@@ -379,6 +378,7 @@ unused pages once and records
 | SDK workflow mode | Minimum duration | Coverage |
 | --- | --- | --- |
 | `linux-soak` | 15 minutes | Worker retirement, cache reuse and repeated guest lifecycles |
+| `linux-coverage` | Workload dependent | Scale tests, managed worker recovery, dashboard leases and ARM64 image compatibility |
 | `linux-scale` | Workload dependent | Worker revocation, SMP forks, disk restore, large streams and gateway stress |
 | `linux-release-soak` | 2 hours | The release soak and memory samples alone |
 | `linux-release` | 2 hours | Release build soak plus a paired benchmark, resource pressure, macOS gateways, OCI, PDF and bidirectional Linux ARM64 and x86-64 recovery |

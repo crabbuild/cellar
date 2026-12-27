@@ -8,6 +8,9 @@ use tokio::{
     net::{TcpListener, UdpSocket},
 };
 
+#[path = "gateway_pressure.rs"]
+mod pressure;
+
 fn shell(script: &str) -> Job {
     Job::new(["sh", "-ec", script])
 }
@@ -31,6 +34,7 @@ pub(super) async fn invoke(root: &Root, context: &Context, phase: &str) -> Resul
         Ok(())
     };
     match action {
+        "pressure" => return Box::pin(pressure::invoke(provider, context, tcp, udp)).await,
         "template" => {
             let template = provider
                 .prepare(context, shell(&format!("{fetch} > /tmp/base")).gateway())

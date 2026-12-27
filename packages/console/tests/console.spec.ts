@@ -200,6 +200,13 @@ test(linuxCase, async ({ page }) => {
     bytes_read: 6 << 20,
     bytes_reused: 10 << 20,
     capture_us: 50000,
+    sandbox_in_flight: 0,
+    sandbox_finished: 8,
+    sandbox_elapsed_us: 80000,
+    sandbox_nonzero: 0,
+    sandbox_fenced: 0,
+    sandbox_errors: 1,
+    sandbox_dropped: 0,
   }
   const retired = {
     ...active,
@@ -207,6 +214,9 @@ test(linuxCase, async ({ page }) => {
     vcpus: 0,
     memory_bytes: 0,
     checkpoint_bytes: 0,
+    sandbox_nonzero: 1,
+    sandbox_fenced: 4,
+    sandbox_errors: 0,
   }
   // The SDK job also reads the leases through the authenticated dashboard.
   // Ordinary console CI exercises nonzero refusals and missing telemetry.
@@ -220,6 +230,9 @@ test(linuxCase, async ({ page }) => {
   expect(samples).toHaveLength(2)
   expect(samples.map((s) => s.guests)).toEqual([1, 0])
   expect(samples[1].memory_bytes).toBe(0)
+  expect(samples[1].sandbox_nonzero).toBe(1)
+  expect(samples[1].sandbox_fenced).toBe(4)
+  expect(samples[1].sandbox_errors).toBe(0)
   const node = nodes[0]
   let load: typeof active | undefined
   if (!log)
@@ -257,6 +270,19 @@ test(linuxCase, async ({ page }) => {
     else await refresh()
     await expect(value("Linux guests / vCPUs")).toHaveText(
       sample.guests + " / " + sample.vcpus
+    )
+    await expect(value("Sandbox calls in flight / finished")).toHaveText(
+      sample.sandbox_in_flight + " / " + sample.sandbox_finished
+    )
+    await expect(value("Mean sandbox call time")).toHaveText(
+      (sample.sandbox_elapsed_us / sample.sandbox_finished / 1000).toFixed(1) +
+        " ms"
+    )
+    await expect(value("Nonzero exits / fenced or missing")).toHaveText(
+      sample.sandbox_nonzero + " / " + sample.sandbox_fenced
+    )
+    await expect(value("Sandbox errors / dropped calls")).toHaveText(
+      sample.sandbox_errors + " / " + sample.sandbox_dropped
     )
     await expect(value("Linux reserved memory")).toHaveText(
       formatted(sample.memory_bytes)

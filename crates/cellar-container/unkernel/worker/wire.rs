@@ -31,7 +31,7 @@ impl Profile {
             9..=16 => 256,
             _ => anyhow::bail!(Validation),
         };
-        ensure!((minimum..=256).contains(&mib), Validation);
+        ensure!((minimum..=1024).contains(&mib), Validation);
         Ok(Self { cpus, mib })
     }
 
@@ -136,10 +136,11 @@ mod tests {
 
     #[test]
     fn invalid_profiles_fail_before_reserving_a_frame() {
-        for (cpus, mib) in [(0, 96), (17, 256), (4, 64), (16, 96), (1, 257)] {
+        for (cpus, mib) in [(0, 96), (17, 256), (4, 64), (16, 96), (1, 1025)] {
             assert!(Profile::new(cpus, mib).is_err());
         }
         assert!(Profile::new(16, 256).is_ok());
+        assert_eq!(Profile::new(2, 1024).unwrap().ram(), 1 << 30);
     }
 
     #[test]

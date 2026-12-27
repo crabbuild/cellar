@@ -6,6 +6,9 @@ use super::*;
 use cellar_container::unkernel::RuntimeLimits;
 use tokio::sync::mpsc;
 
+#[path = "volume_pressure.rs"]
+mod pressure;
+
 const MIB: usize = 1 << 20;
 const FILE: usize = 256 * MIB;
 const TIMEOUT: Duration = Duration::from_secs(600);
@@ -18,7 +21,8 @@ async fn restart_pair(image: Arc<Image>, mib: u32, phase: &str) -> Result<()> {
             Config::wasmtime("Counter", image.clone(), Ownership::LocalChecksAndExpiry)?
                 .limits(1, mib, TIMEOUT)?
                 .checkpoint_key([91; 32])
-                .volume_limit_mib(256)?
+                .volume_limit_mib(512)?
+                .volume_retention_mib(384)?
                 .resource_limits(
                     RuntimeLimits::default()
                         .max_vcpus(cores)
@@ -82,6 +86,8 @@ pub(super) async fn invoke(ctx: &Context, provider: &Unkernel, phase: &str) -> R
     match kind {
         "stream" => transfer_file(ctx, provider, write).await,
         "disk" => disk(ctx, provider, write).await,
+        "pressure" => pressure::exercise(ctx, provider, write).await,
+        "rotation" => pressure::rotation(ctx, provider, write).await,
         _ => parallel(ctx, provider, kind.parse()?, write).await,
     }
 }
@@ -119,11 +125,69 @@ done"#,
             ensure!(stats.reused_bytes > 0, "{stats:?}");
         }
         child.hibernate(ctx).await?;
+        for round in 0..3 {
+            let mark = format!("test ! -e /tmp/local; echo {round} > /tmp/wave");
+            command(&mut parent, ctx, &mark).await?;
+            parent.hibernate(ctx).await?;
+            let names: Vec<_> = (0..4).map(|i| format!("fork-{round}-{i}")).collect();
+            let refs: Vec<_> = names.iter().map(String::as_str).collect();
+            let children = parent.fork_many(ctx, &refs).await?;
+            ensure!(children.len() == 4);
+            for (id, mut fork) in children.into_iter().enumerate() {
+                let write = format!(
+                    r#"{script}
+test "$(cat /tmp/wave)" = {round}
+test ! -e /tmp/local
+echo {id} >/tmp/local"#
+                );
+                command(&mut fork, ctx, &write).await?;
+                let stats = fork.last_checkpoint().context("missing fork checkpoint")?;
+                ensure!(stats.read_bytes > 0 && stats.read_bytes + stats.reused_bytes <= 256 * MIB);
+                if cfg!(any(target_os = "linux", target_os = "macos")) {
+                    ensure!(stats.reused_bytes > 0, "{stats:?}");
+                }
+                let rejected = fork
+                    .run(ctx, shell("echo discarded > /tmp/local; exit 17"))
+                    .await?;
+                ensure!(rejected.exit_code == 17 && fork.generation() == 2);
+                fork.hibernate(ctx).await?;
+            }
+        }
+        ensure!(parent.generation() == 4);
+        let metrics = provider.runtime_load().context("no fork metrics")?;
+        ensure!(metrics.forks == 13 && metrics.commits == 17, "{metrics:?}");
     } else {
+        for round in 0..3 {
+            for id in 0..4 {
+                let mut fork = provider
+                    .workspace(ctx, &format!("fork-{round}-{id}"))
+                    .await?;
+                ensure!(fork.generation() == 2);
+                let verify = format!("{}\ncat /tmp/wave /tmp/local", script);
+                ensure!(
+                    command(&mut fork, ctx, &verify).await?
+                        == format!("{round}\n{id}\n").as_bytes()
+                );
+                fork.delete(ctx).await?;
+            }
+        }
         for (name, expected) in [("parallel", "0"), ("sibling", "child")] {
             let mut ws = provider.workspace(ctx, name).await?;
             ensure!(command(&mut ws, ctx, "cat /tmp/job-0").await? == expected.as_bytes());
             command(&mut ws, ctx, &script).await?;
+            ensure!(
+                command(
+                    &mut ws,
+                    ctx,
+                    "test ! -e /tmp/local; if test -e /tmp/wave; then cat /tmp/wave; fi"
+                )
+                .await?
+                    == if name == "parallel" {
+                        b"2\n".as_slice()
+                    } else {
+                        b"".as_slice()
+                    }
+            );
             ws.delete(ctx).await?;
         }
     }

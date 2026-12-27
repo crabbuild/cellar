@@ -41,6 +41,8 @@ pub use template_memory::TemplateMemoryLimit;
 #[cfg(feature = "unkernel-wasmtime")]
 mod volume;
 #[cfg(feature = "unkernel-wasmtime")]
+pub use volume::VolumeUsage;
+#[cfg(feature = "unkernel-wasmtime")]
 mod wasm;
 #[cfg(feature = "unkernel-wasmtime")]
 mod worker;
@@ -128,6 +130,8 @@ pub struct Config {
     #[cfg(feature = "unkernel-wasmtime")]
     volume_mib: usize,
     #[cfg(feature = "unkernel-wasmtime")]
+    volume_retained_bytes: Option<u64>,
+    #[cfg(feature = "unkernel-wasmtime")]
     retention: Option<workspace::Retention>,
     memory_mib: u32,
     max_guests: usize,
@@ -195,6 +199,8 @@ impl Config {
             governor: None,
             #[cfg(feature = "unkernel-wasmtime")]
             volume_mib: 8,
+            #[cfg(feature = "unkernel-wasmtime")]
+            volume_retained_bytes: None,
             #[cfg(feature = "unkernel-wasmtime")]
             retention: None,
             memory_mib: 96,
@@ -282,7 +288,7 @@ impl Config {
     }
 
     /// Maximum materialized 4 KiB blocks per durable data disk, measured
-    /// in MiB. Defaults to 8. This working set is additional to guest RAM.
+    /// in MiB (1–512). Defaults to 8. This working set is additional to guest RAM.
     #[cfg(feature = "unkernel-wasmtime")]
     pub fn volume_limit_mib(mut self, mib: usize) -> Result<Self> {
         ensure!((1..=wasm::MAX_VOLUME_MIB).contains(&mib), Validation);

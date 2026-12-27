@@ -192,7 +192,7 @@ Cloning duplicates process state and secrets. Use trusted workloads.
 The [worker](../../examples/native-unkernel/worker.rs) starts a fresh process
 per command. Match `worker.with_profile(cpus, memory_mib)?` to the provider's
 base image. The default is one vCPU and 96 MiB. The maximum is 16 vCPUs and
-256 MiB. Attached volumes and custom roots require embedded execution.
+1 GiB. Budget for the checkpoint and private pipe buffers separately. Attached volumes and custom roots require embedded execution.
 
 ```rust,no_run
 use cellar::sdk::Context;
