@@ -1,0 +1,130 @@
+// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+//! Paired offline workloads. See tools/qualification/unkernel/compare.py.
+mod host;
+
+use anyhow::{ensure, Context as _, Result};
+use cellar::sdk::{http::Response, Cell, Context, HandlerFuture, Invocation, Output};
+use cellar_container::{
+    unkernel::{Config, Image, Job, Unkernel},
+    Adapter, Limits, Operation, Ownership,
+};
+use host::{Host, CLASS};
+use serde_json::json;
+use std::{path::PathBuf, sync::Arc, time::Duration};
+
+struct Comparison {
+    runtime: Arc<Unkernel>,
+    adapter: Adapter,
+    rounds: usize,
+}
+
+fn check(out: cellar::sdk::containers::ExecOutput, expected: &[u8]) -> Result<()> {
+    ensure!(
+        out.exit_code == 0 && out.stdout == expected && out.stderr.is_empty(),
+        "unexpected guest response {out:?}"
+    );
+    Ok(())
+}
+
+impl Cell for Comparison {
+    fn invoke(self: Arc<Self>, ctx: Context, event: Invocation) -> HandlerFuture<Output> {
+        Box::pin(async move {
+            if !matches!(event, Invocation::Fetch(_)) {
+                return Ok(Output::Done);
+            }
+            let session = self.adapter.session();
+            let limits = Limits {
+                max_body_bytes: 4096,
+            };
+            let call = async |op, input| session.execute(&ctx, op, input, &limits).await;
+            call(Operation::Start, json!({"options":{}})).await?;
+            let command = json!({"options":{"cmd":["uname","-s"]},"max_bytes":64});
+            let mut warm = Vec::new();
+            for _ in 0..self.rounds {
+                let start = cellar::asyncrt::instant();
+                let result = call(Operation::ExecOutput, command.clone()).await?;
+                warm.push(start.elapsed().as_micros());
+                ensure!(result == json!({"stdout":"TGludXgK","stderr":"","exit_code":0}));
+            }
+            call(Operation::Destroy, json!({})).await?;
+            let template = self.runtime.prepare(&ctx, Job::new(["true"])).await?;
+            let shell = |script| Job::new(["sh", "-ec", script]);
+            let mut parent = self.runtime.create_workspace(&ctx, "parent").await?;
+            check(parent.run(&ctx, shell("echo parent >/tmp/id")).await?, b"")?;
+            let mut samples = Vec::new();
+            for warm_us in warm {
+                let start = cellar::asyncrt::instant();
+                check(
+                    self.runtime
+                        .run_prepared(&ctx, &template, Job::new(["uname", "-s"]))
+                        .await?,
+                    b"Linux\n",
+                )?;
+                let prepared = start.elapsed().as_micros();
+                let start = cellar::asyncrt::instant();
+                let mut child = parent.fork(&ctx, "child").await?;
+                let handle = start.elapsed().as_micros();
+                check(
+                    child
+                        .run(&ctx, shell("cat /tmp/id && echo child >/tmp/id"))
+                        .await?,
+                    b"parent\n",
+                )?;
+                let fork_commit = start.elapsed().as_micros();
+                child.hibernate(&ctx).await?;
+                drop(child);
+                let start = cellar::asyncrt::instant();
+                let mut saved = self.runtime.workspace(&ctx, "child").await?;
+                check(saved.run(&ctx, shell("cat /tmp/id")).await?, b"child\n")?;
+                let restore_commit = start.elapsed().as_micros();
+                saved.delete(&ctx).await?;
+                check(parent.run(&ctx, shell("cat /tmp/id")).await?, b"parent\n")?;
+                samples.push([warm_us, prepared, handle, fork_commit, restore_commit]);
+            }
+            parent.delete(&ctx).await?;
+            template.invalidate();
+            ensure!(
+                self.runtime.active_guests() == 0 && self.runtime.retained_template_bytes() == 0
+            );
+            Ok(Output::Http(
+                Response::from_json(&samples)?.into_http(&ctx)?,
+            ))
+        })
+    }
+}
+
+#[allow(clippy::disallowed_methods)] // CLI setup before starting the host.
+fn main() -> Result<()> {
+    let mut args = std::env::args().skip(1);
+    let kernel = std::fs::read(args.next().context("kernel")?)?;
+    let directory = PathBuf::from(args.next().context("scratch")?);
+    let rounds: usize = args.next().context("rounds")?.parse()?;
+    let cpus = args.next().context("cpus")?.parse()?;
+    ensure!((1..=100).contains(&rounds));
+    let image = Image::compile_cached_with_cpus(&kernel, &directory.join("cache"), cpus)?;
+    let config = Config::wasmtime(CLASS, Arc::new(image), Ownership::LocalChecksAndExpiry)?
+        .limits(2, 256, Duration::from_secs(300))?
+        .checkpoint_key([42; 32]);
+    let runtime = Arc::new(Unkernel::new(config));
+    let result = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let host = Host::start(directory.join("cell"), 1, move || {
+                Arc::new(Comparison {
+                    runtime: runtime.clone(),
+                    adapter: Adapter::new(runtime.clone()),
+                    rounds,
+                })
+            })
+            .await?;
+            let result = host.call("compare", "POST", Default::default()).await;
+            host.shutdown().await?;
+            result
+        })?;
+    cellar::cli_output::Output::new(cellar::cli_output::Format::Text)
+        .line(format_args!("{result}"))?;
+    Ok(())
+}
