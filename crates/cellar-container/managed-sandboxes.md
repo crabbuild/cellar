@@ -2,6 +2,26 @@
 
 # Managed Linux sandboxes
 
+## Confine a Linux worker
+
+Install the [namespace launcher](../../examples/native-unkernel/confined.rs)
+beside the trusted worker binary in an operator-owned directory. Pass the
+absolute path of `unkernel-confined` as the executable to
+`IsolatedWorker::new`. Each invocation requires Linux user namespaces and
+`/usr/bin/bwrap`. No host compiler cache is mounted.
+
+```sh
+cargo build --locked -p cellar-container --features unkernel-wasmtime --example unkernel-worker --example unkernel-confined
+target/debug/examples/unkernel-confined "$PWD/tools/qualification/unkernel/unkernel.wasm" "$(mktemp -d)" 180 --self-test
+```
+
+The launcher grants read-only access to the two executables, kernel and
+system libraries. Scratch space lives in a private tmpfs. Set external
+cgroup limits for memory and process counts. This example requires
+trusted workloads and independent isolation review before wider use.
+
+## Manage a workspace
+
 Install one [SandboxManager](unkernel/workspace/manager.rs) per cell activation.
 Share one governed Wasmtime provider on each node. Authenticate the caller,
 authorize the target cell and route the request through its namespace.
