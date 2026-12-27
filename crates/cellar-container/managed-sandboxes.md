@@ -22,13 +22,19 @@ async fn inspect(manager: &SandboxManager, ctx: &Context) -> anyhow::Result<Repl
 
 On dedicated nodes call `provider.configure_sandbox_placement(&mut config.actor, 256)?`
 before startup. The second argument reserves 256 MiB for checkpoints in the
-placement estimate. Fleet weights reflect guest count, remaining RAM and
-vCPU capacity. The [governor](resource-governor.md) checks live usage at boot.
+placement estimate. The resident-cell limit and rebalance weight use the
+smallest of available guest slots, RAM slots, vCPU slots and the configured
+resident limit. This estimates one guest per resident cell. Additional forks
+share that cell.
+
+The [governor](resource-governor.md) checks live usage at boot.
 Only committed, idle guests can be reclaimed to admit another guest.
 
 After lease loss the next request to the promoted owner opens the committed
 SQLite head. Linux resumes lazily. Inspecting a missing name fails.
-Use `expected_epoch` to reject requests based on an old owner.
+Use `expected_epoch` to reject requests based on an old owner. The HTTP
+handler returns 409 for a stale epoch or a missing workspace.
+
 Only cell state is fenced. External effects cannot be rolled back.
 Never replay a command automatically after losing a reply.
 

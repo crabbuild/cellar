@@ -135,22 +135,36 @@ impl cellar::sdk::Cell for SandboxManager {
             let Invocation::Fetch(request) = event else {
                 return Ok(Output::Done);
             };
-            ensure!(request.method == "POST", "sandbox operations require POST");
+            if request.method != "POST" {
+                let headers = vec![("allow".to_owned(), "POST".to_owned())];
+                return Ok(Output::Http(
+                    Response::empty(405, headers).into_http(&context)?,
+                ));
+            }
             let mut body = context.take_body(request.body)?;
             let mut bytes = Vec::new();
             while let Some(chunk) = body.next().await {
                 let chunk = chunk.map_err(anyhow::Error::msg)?;
-                ensure!(
-                    chunk.len() <= MAX_MESSAGE - bytes.len(),
-                    "oversized sandbox request"
-                );
+                if chunk.len() > MAX_MESSAGE - bytes.len() {
+                    return Ok(Output::Http(
+                        Response::empty(413, Vec::new()).into_http(&context)?,
+                    ));
+                }
                 bytes.extend_from_slice(&chunk);
             }
-            let command = serde_json::from_slice(&bytes)?;
-            let reply = self.execute(&context, command).await?;
-            Ok(Output::Http(
-                Response::from_json(&reply)?.into_http(&context)?,
-            ))
+            let Ok(command) = serde_json::from_slice(&bytes) else {
+                return Ok(Output::Http(
+                    Response::empty(400, Vec::new()).into_http(&context)?,
+                ));
+            };
+            let response = match self.execute(&context, command).await {
+                Ok(reply) => Response::from_json(&reply)?,
+                Err(error) if error.is::<WorkspaceFenced>() => {
+                    Response::new(409, WorkspaceFenced.to_string(), Vec::new())
+                }
+                Err(error) => return Err(error),
+            };
+            Ok(Output::Http(response.into_http(&context)?))
         })
     }
 }

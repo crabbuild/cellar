@@ -161,9 +161,10 @@ impl Config {
 }
 
 impl Unkernel {
-    /// Set the existing fleet placement weight for a dedicated sandbox
-    /// node. Reserve checkpoint headroom before computing guest density.
-    /// Actual boots still require atomic admission against live usage.
+    /// Size a dedicated sandbox node for one active guest per resident cell.
+    /// Bound initial placement and rebalance weight without raising the
+    /// operator's resident limit. The governor admits each actual guest
+    /// against live usage, including extra workspaces within a single cell.
     pub fn configure_sandbox_placement(
         &self,
         actor: &mut cellar::sdk::ActorOptions,
@@ -186,6 +187,7 @@ impl Unkernel {
             .ok_or(Validation)?;
         let capacity = config
             .max_guests
+            .min(actor.core.max_resident)
             .min(available / ram)
             .min(limits.vcpus.ok_or(Validation)? / cpus);
         ensure!(
@@ -195,6 +197,7 @@ impl Unkernel {
             Validation
         );
         actor.placement_weight = u64::try_from(capacity)?;
+        actor.core.max_resident = capacity;
         Ok(capacity)
     }
 

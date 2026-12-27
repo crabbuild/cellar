@@ -93,60 +93,152 @@ fn managed_sandbox_recovers_after_fencing_and_reclaims_idle_capacity() -> Result
         .enable_all()
         .build()?;
     let image = image()?;
-    host.block_on(async {
-        let directory=tempfile::tempdir()?;
-        let bucket=Bucket::open_dev(&directory.path().join("fleet.sqlite"))?;
-        let (isolated,fault)=store_outage::Outage::wrap(&bucket)?;
-        let first=governed(image.clone(),1)?;
-        let (node,url)=start_weighted(&directory.path().join("old"),"sandbox-old",application(first.clone())?,isolated,core.handle().clone(),Some((&first,1))).await?;
-        let client=Client::new(url)?;
-        let original=client.call("project",None,Command::Create).await?;
-        ensure!(original.generation==0);
-        let epoch=Some(original.epoch);
-        let data=[0,255,1,10];
-        let saved=client.call("project",epoch,Command::Upload{path:"/tmp/item".into(),base64:STANDARD.encode(data)}).await?;
-        ensure!(saved.resident && saved.generation==1);
-        let child=client.call("project",epoch,Command::Fork{destination:"branch".into()}).await?;
-        ensure!(child.name=="branch" && !child.resident);
-        let result=client.call("branch",epoch,exec("echo branch >/tmp/item")).await?;
-        ensure!(result.resident && result.generation>child.generation);
-        // Four configured guest slots, but just one worker. Booting the fork
-        // must reclaim the parked parent without discarding its SQLite head.
-        let parent=client.call("project",epoch,Command::Inspect).await?;
-        ensure!(!parent.resident && parent.generation==1);
-        let usage=first.resource_usage().unwrap();
-        ensure!(usage.peak_vcpus==1 && usage.refusals==0 && usage.guests==1,"{usage:?}");
-        let next=governed(image,2)?;
-        let (survivor,url)=start_weighted(&directory.path().join("new"),"sandbox-new",application(next.clone())?,bucket,core.handle().clone(),Some((&next,2))).await?;
-        let client=Client::new(url)?;
-        let check=async {
-            fault.isolate();
-            let outcome=tokio::time::timeout(Duration::from_secs(40),node.run_until(std::future::pending())).await??;
-            ensure!(matches!(outcome,NodeOutcome::Fenced{reason:FenceReason::NodeLeaseExpired,..}),"{outcome:?}");
-            ensure!(fault.refused()>0 && first.active_guests()==0);
-            let recovered=client.call("project",None,Command::Inspect).await?;
-            ensure!(recovered.epoch>original.epoch && recovered.generation==1);
-            let stale=client.call("project",epoch,exec("touch /tmp/stale")).await.unwrap_err();
-            ensure!(stale.to_string().contains("ownership changed"),"{stale:#}");
-            ensure!(next.active_guests()==0);
-            let current=Some(recovered.epoch);
-            let restored=client.call("project",current,Command::Download{path:"/tmp/item".into()}).await?;
-            ensure!(matches!(restored.result,Outcome::File{base64} if STANDARD.decode(&base64)? == data));
-            let tested=client.call("project",current,exec("test ! -e /tmp/stale; uname -s")).await?;
-            ensure!(tested.generation==2 && matches!(tested.result,Outcome::Executed{exit_code:0,stdout_base64,..} if stdout_base64=="TGludXgK"));
-            let fork=client.call("branch",current,Command::Download{path:"/tmp/item".into()}).await?;
-            ensure!(matches!(fork.result,Outcome::File{base64} if STANDARD.decode(&base64)? == b"branch\n"));
-            for name in ["project","branch"]{
-                client.call(name,current,Command::Destroy).await?;
-                ensure!(client.call(name,current,Command::Inspect).await.is_err());
-            }
-            ensure!(next.resource_usage().unwrap().memory_bytes==0);
-            Ok::<_,anyhow::Error>(())
-        }.await;
-        let shutdown=close(survivor).await;
-        check?;
-        shutdown?;
-        ensure!(fault.is_isolated());
-        Ok(())
-    })
+    host.block_on(exercise_fleet(image, core.handle().clone()))
+}
+
+async fn exercise_fleet(image: Arc<Image>, core: tokio::runtime::Handle) -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let bucket = Bucket::open_dev(&directory.path().join("fleet.sqlite"))?;
+    let (isolated, fault) = store_outage::Outage::wrap(&bucket)?;
+    let first = governed(image.clone(), 1)?;
+    let (node, url) = start_weighted(
+        &directory.path().join("old"),
+        "sandbox-old",
+        application(first.clone())?,
+        isolated,
+        core.clone(),
+        Some((&first, 1)),
+    )
+    .await?;
+    let client = Client::new(url)?;
+    let original = client.call("project", None, Command::Create).await?;
+    ensure!(original.generation == 0);
+    let epoch = Some(original.epoch);
+    let data = [0, 255, 1, 10];
+    let saved = client
+        .call(
+            "project",
+            epoch,
+            Command::Upload {
+                path: "/tmp/item".into(),
+                base64: STANDARD.encode(data),
+            },
+        )
+        .await?;
+    ensure!(saved.resident && saved.generation == 1);
+    let child = client
+        .call(
+            "project",
+            epoch,
+            Command::Fork {
+                destination: "branch".into(),
+            },
+        )
+        .await?;
+    ensure!(child.name == "branch" && !child.resident);
+    let result = client
+        .call("branch", epoch, exec("echo branch >/tmp/item"))
+        .await?;
+    ensure!(result.resident && result.generation > child.generation);
+    // Four configured guest slots, but just one worker. Booting the fork
+    // must reclaim the parked parent without discarding its SQLite head.
+    let parent = client.call("project", epoch, Command::Inspect).await?;
+    ensure!(!parent.resident && parent.generation == 1);
+    let usage = first.resource_usage().unwrap();
+    ensure!(
+        usage.peak_vcpus == 1 && usage.refusals == 0 && usage.guests == 1,
+        "{usage:?}"
+    );
+    let next = governed(image, 2)?;
+    let (survivor, url) = start_weighted(
+        &directory.path().join("new"),
+        "sandbox-new",
+        application(next.clone())?,
+        bucket,
+        core.clone(),
+        Some((&next, 2)),
+    )
+    .await?;
+    let client = Client::new(url)?;
+    let check = async {
+        fault.isolate();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(40),
+            node.run_until(std::future::pending()),
+        )
+        .await??;
+        ensure!(
+            matches!(
+                outcome,
+                NodeOutcome::Fenced {
+                    reason: FenceReason::NodeLeaseExpired,
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+        ensure!(fault.refused() > 0 && first.active_guests() == 0);
+        verify_recovery(&client, &next, original.epoch, &data).await
+    }
+    .await;
+    let shutdown = close(survivor).await;
+    check?;
+    shutdown?;
+    ensure!(fault.is_isolated());
+    Ok(())
+}
+
+async fn verify_recovery(
+    client: &Client,
+    next: &Unkernel,
+    previous: u64,
+    data: &[u8],
+) -> Result<()> {
+    let recovered = client.call("project", None, Command::Inspect).await?;
+    ensure!(recovered.epoch > previous && recovered.generation == 1);
+    let stale = client
+        .call("project", Some(previous), exec("touch /tmp/stale"))
+        .await
+        .unwrap_err();
+    let rejection = stale.to_string();
+    ensure!(
+        rejection.starts_with("409") && rejection.contains("ownership changed"),
+        "{stale:#}"
+    );
+    ensure!(next.active_guests() == 0);
+    let current = Some(recovered.epoch);
+    let download = || Command::Download {
+        path: "/tmp/item".into(),
+    };
+    let restored = client.call("project", current, download()).await?;
+    ensure!(
+        matches!(restored.result, Outcome::File { base64 } if STANDARD.decode(&base64)? == data)
+    );
+    let tested = client
+        .call("project", current, exec("test ! -e /tmp/stale; uname -s"))
+        .await?;
+    ensure!(tested.generation == 2);
+    let Outcome::Executed {
+        exit_code,
+        stdout_base64,
+        ..
+    } = tested.result
+    else {
+        anyhow::bail!("missing execution result");
+    };
+    ensure!(exit_code == 0 && STANDARD.decode(stdout_base64)? == b"Linux\n");
+    let fork = client.call("branch", current, download()).await?;
+    ensure!(
+        matches!(fork.result, Outcome::File { base64 } if STANDARD.decode(&base64)? == b"branch\n")
+    );
+    for name in ["project", "branch"] {
+        client.call(name, current, Command::Destroy).await?;
+        let error = client
+            .call(name, current, Command::Inspect)
+            .await
+            .unwrap_err();
+        ensure!(error.to_string().starts_with("409"), "{error:#}");
+    }
+    ensure!(next.resource_usage().unwrap().memory_bytes == 0);
+    Ok(())
 }
