@@ -91,6 +91,24 @@ async fn inspect(url: &str, token: &str) -> anyhow::Result<Reply> {
 }
 ```
 
+## Delegate execution to a WebAssembly component
+
+Enable `unkernel-component` to link the [execute import](unkernel/commands.wit)
+with [Commands](unkernel/component.rs). The embedder selects the cell endpoint,
+workspace, owner epoch and attempt limit. Only argv and the result cross the
+component boundary. An import can execute any command in that workspace.
+Keep separate workloads in separate workspaces.
+
+The [probe](../../examples/native-unkernel/component.rs) uses a
+[component](../../examples/native-unkernel/component.wat) to run `uname -s`,
+check the Linux output and try a second call after exhausting its budget.
+
+```sh
+cargo build --locked -p cellar-main -p cellar-container --features cellar-container/unkernel-component-probe \
+  --bin cellar --example unkernel-sandbox --example unkernel-component
+CELLAR_COMPONENT_PROBE=target/debug/examples/unkernel-component python3 examples/native-unkernel/sandbox_smoke.py
+```
+
 ## Run on a private Kubernetes cluster
 
 Use one replica with a CSI volume supporting ReadWriteOncePod. The

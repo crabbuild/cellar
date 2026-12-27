@@ -7,6 +7,8 @@
 )]
 #[cfg(feature = "unkernel-wasmtime")]
 mod command;
+#[cfg(feature = "unkernel-component")]
+pub mod component;
 #[cfg(feature = "unkernel-wasmtime")]
 pub use command::{CommandTimeout, OutputChunk};
 mod durable;
