@@ -13,6 +13,8 @@ use host::{Host, CLASS};
 use serde_json::json;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
+const WORKLOADS: [&str; 3] = ["head -c 65536 /dev/zero >/tmp/bench && [ \"$(wc -c </tmp/bench)\" -eq 65536 ] && echo ok", "sha256sum /tmp/bench | grep -q ^de2f256064a0af797747c2b97505dc0b9f3df0de4f489eac731c23ae9ca9cc31 && echo ok", "gzip -c /tmp/bench >/tmp/bench.gz && gzip -dc /tmp/bench.gz >/tmp/unpacked && cmp /tmp/bench /tmp/unpacked && echo ok"];
+
 struct Comparison {
     runtime: Arc<Unkernel>,
     adapter: Adapter,
@@ -52,8 +54,20 @@ impl Cell for Comparison {
                 ensure!(result == json!({"stdout":"TGludXgK","stderr":"","exit_code":0}));
                 let start = cellar::asyncrt::instant();
                 let result = call(Operation::ExecOutput, arithmetic.clone()).await?;
-                warm.push((uname, start.elapsed().as_micros()));
+                let shell = start.elapsed().as_micros();
                 ensure!(result == json!({"stdout":"MTAwMAo=","stderr":"","exit_code":0}));
+                let mut times = [0; 3];
+                for (time, script) in times.iter_mut().zip(WORKLOADS) {
+                    let command = json!({"options":{"cmd":["sh","-ec",script]},"max_bytes":64});
+                    let start = cellar::asyncrt::instant();
+                    let out = call(Operation::ExecOutput, command).await?;
+                    *time = start.elapsed().as_micros();
+                    ensure!(
+                        out == json!({"stdout":"b2sK","stderr":"","exit_code":0}),
+                        "failed {script}: {out}"
+                    );
+                }
+                warm.push((uname, shell, times));
             }
             call(Operation::Destroy, json!({})).await?;
             let template = self.runtime.prepare(&ctx, Job::new(["true"])).await?;
@@ -61,7 +75,7 @@ impl Cell for Comparison {
             let mut parent = self.runtime.create_workspace(&ctx, "parent").await?;
             check(parent.run(&ctx, shell("echo parent >/tmp/id")).await?, b"")?;
             let mut samples = Vec::new();
-            for (warm_us, shell_us) in warm {
+            for (warm_us, shell_us, [file, hash, compression]) in warm {
                 let start = cellar::asyncrt::instant();
                 check(
                     self.runtime
@@ -95,6 +109,9 @@ impl Cell for Comparison {
                     fork_commit,
                     restore_commit,
                     shell_us,
+                    file,
+                    hash,
+                    compression,
                 ]);
             }
             parent.delete(&ctx).await?;
