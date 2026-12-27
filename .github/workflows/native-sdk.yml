@@ -220,6 +220,15 @@ jobs:
             --bin cellar --example unkernel-sandbox
       - name: Run the client against two host processes in sequence
         run: python3 examples/native-unkernel/sandbox_smoke.py
+      - name: Check sparse 32 GiB volume persistence, rollback and template mismatch
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CELLAR_UNKERNEL_TEST_DISK="$RUNNER_TEMP/large.kw"
+          python3 tools/qualification/unkernel/data_disk.py 32 "$CELLAR_UNKERNEL_TEST_DISK"
+          cargo test --locked -p cellar-container --features unkernel-wasmtime --test unkernel -- \
+            --ignored --exact multi_chunk_volume_survives_restart_and_restore | tee "$RUNNER_TEMP/volumes.log"
+          grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/volumes.log"
       - name: Recover a sandbox on a surviving fleet node
         shell: bash
         run: |

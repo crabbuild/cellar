@@ -364,6 +364,9 @@ impl Unkernel {
                     hash.update(b"\xffcpus");
                     hash.update(image.virtual_cpus().to_le_bytes());
                 }
+                if job.volume.is_some() {
+                    hash.update(image.disk_profile().encode());
+                }
                 image.root_id()
             }
         };
@@ -505,7 +508,19 @@ impl Unkernel {
         let volume = job
             .volume
             .as_deref()
-            .map(|name| super::volume::Volume::load(context, name, self.host.config.volume_mib))
+            .map(|name| {
+                super::volume::Volume::load(
+                    context,
+                    name,
+                    self.host.config.volume_mib,
+                    self.host
+                        .config
+                        .runtime
+                        .image()
+                        .context(Validation)?
+                        .disk_profile(),
+                )
+            })
             .transpose()?;
         #[cfg(feature = "unkernel-wasmtime")]
         let (gateway_network, gateway) = self.private_link(context, job.gateway, setup)?;
