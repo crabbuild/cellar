@@ -168,6 +168,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          cargo test --locked -p cellar-container --features unkernel-wasmtime --lib -- \
+            --exact unkernel::wasm::memory::tracking_tests::dirty_and_full_captures_agree_across_cow_siblings_and_reuse |
+            tee "$RUNNER_TEMP/memory-tracking.log"
+          grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/memory-tracking.log"
           target/debug/examples/workspace-test --ignored --exact workspaces::incremental::workspace_forks_under_load --nocapture |
             tee "$RUNNER_TEMP/workspace-load.log"
           grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/workspace-load.log"

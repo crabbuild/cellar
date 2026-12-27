@@ -199,6 +199,7 @@ impl Workspace {
         }
         authority.before_effect(context).await?;
         self.head.check(db)?;
+        let start = asyncrt::instant();
         let snapshot = guest
             .run
             .get()
@@ -207,7 +208,13 @@ impl Workspace {
             .checkpoint()
             .await?;
         authority.check(context)?;
-        let commit = checkpoint::seal(&self.provider.host.config, context, snapshot, base).await?;
+        let stats = super::CheckpointStats {
+            capture: start.elapsed(),
+            read_bytes: snapshot.memory.read_bytes,
+            reused_bytes: snapshot.memory.reused_bytes,
+        };
+        let commit =
+            checkpoint::seal(&self.provider.host.config, context, snapshot, stats, base).await?;
         Ok((output, Some(commit)))
     }
 }

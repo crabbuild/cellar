@@ -24,7 +24,8 @@ pub(in crate::unkernel) struct Base {
 }
 
 impl Base {
-    fn new(id: String, state: Checkpoint, bytes: &[u8]) -> Arc<Self> {
+    fn new(id: String, mut state: Checkpoint, bytes: &[u8]) -> Arc<Self> {
+        state.memory.freeze();
         Arc::new(Self {
             id,
             state: Arc::new(state),
@@ -53,6 +54,7 @@ pub(super) struct Commit {
     pub artifact: String,
     pub base: Arc<Base>,
     pub bytes: Vec<u8>,
+    pub stats: super::CheckpointStats,
 }
 
 pub(super) async fn load(
@@ -75,7 +77,9 @@ pub(super) async fn load(
         asyncrt::try_blocking(move || {
             let digest = digest(&SHA256, &bytes);
             let len = bytes.len();
-            let state = Arc::new(codec.open(bytes)?);
+            let mut state = codec.open(bytes)?;
+            state.memory.freeze();
+            let state = Arc::new(state);
             Ok::<_, anyhow::Error>(Arc::new(Base {
                 id,
                 digest,
@@ -102,6 +106,7 @@ pub(super) async fn seal(
     config: &Config,
     context: &Context,
     state: Checkpoint,
+    stats: super::CheckpointStats,
     base: Option<Arc<Base>>,
 ) -> Result<Commit> {
     let artifact = store::id()?;
@@ -123,6 +128,7 @@ pub(super) async fn seal(
                     .seal(&change, nonces[..12].try_into()?)?;
                 if bytes.len() <= store::CHUNK && bytes.len() < base.bytes {
                     return Ok(Commit {
+                        stats,
                         artifact,
                         bytes,
                         base,
@@ -135,6 +141,7 @@ pub(super) async fn seal(
         let bytes = codec.seal(&state, nonces[12..].try_into()?)?;
         let base = Base::new(artifact.clone(), state, &bytes);
         Ok(Commit {
+            stats,
             artifact,
             bytes,
             base,

@@ -154,10 +154,20 @@ the committed checkpoint until they diverge. Each guest gets private RAM.
 
 | Event | Storage and memory |
 | --- | --- |
-| Small write | Capture scans RAM. One authenticated delta records changed and cleared 4 KiB pages against the immutable base. |
+| Small write | One authenticated delta records changed and cleared 4 KiB pages against the immutable base. |
 | Large write | High churn, a delta over 1 MiB or no usable base triggers a new full checkpoint. Budget for full copies in SQLite and replicas. |
 | Recovery | Read one base and at most one delta. A resident VM can retain up to 64 MiB of sparse base pages for reuse across forks. |
 | Deletion | The last reference releases the stored data. Loaded templates remain valid until invalidated or dropped. |
+
+On Linux and macOS the single-CPU kernel tracks guest and device writes in
+4 KiB pages. Forks restore a private copy-on-write mapping and replay any
+delta. With a resident base, capture reuses clean pages. SMP, unavailable
+backing storage and expired bases can require a full scan. The serialized
+format stays independent of host memory mappings.
+
+Use `last_checkpoint()` on a workspace or sandbox for the most recent
+acknowledged capture time, bytes read and nonzero bytes reused. Capture time
+excludes encoding and storage sync. See the [load test](tests/support/incremental.rs).
 
 Each explicit template load counts toward the provider’s [template RAM limits](unkernel.md#prepared-linux-templates).
 A refused load leaves the durable template intact.

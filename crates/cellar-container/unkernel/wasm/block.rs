@@ -1,7 +1,8 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! Pinned kwblk interface for the optional EROFS root and writable data disk.
-use super::host::{get, put};
+use super::dirty::write as write_tracked;
+use super::host::get;
 use anyhow::{ensure, Result};
 use sha2::{Digest, Sha256};
 use wasmtime::SharedMemory;
@@ -73,17 +74,27 @@ impl Device<'_> {
     }
 }
 
-pub(super) fn info(memory: &SharedMemory, addr: usize, disk: Device<'_>) -> Result<i32> {
+pub(super) fn info(
+    memory: &SharedMemory,
+    addr: usize,
+    disk: Device<'_>,
+    flags: Option<&SharedMemory>,
+) -> Result<i32> {
     let mut data = [0; 16];
     data[..8].copy_from_slice(&disk.size().to_le_bytes());
     data[8..12].copy_from_slice(&u32::from(matches!(disk, Device::Root(_))).to_le_bytes());
     data[12..].copy_from_slice(&512u32.to_le_bytes());
-    put(memory, addr, &data)?;
+    write_tracked(memory, flags, addr, &data)?;
     Ok(0)
 }
 
 // Requests complete inline. Validate every scatter segment before any writes.
-pub(super) fn submit(memory: &SharedMemory, addr: usize, disk: Device<'_>) -> Result<i32> {
+pub(super) fn submit(
+    memory: &SharedMemory,
+    addr: usize,
+    disk: Device<'_>,
+    flags: Option<&SharedMemory>,
+) -> Result<i32> {
     let header = get::<32>(memory, addr)?;
     let write = match u32::from_le_bytes(header[4..8].try_into()?) {
         0 => false,
@@ -119,7 +130,9 @@ pub(super) fn submit(memory: &SharedMemory, addr: usize, disk: Device<'_>) -> Re
     let mut offset = usize::try_from(sector * 512)?;
     for (target, len) in segments {
         match disk {
-            Device::Root(bytes) => put(memory, target, &bytes[offset..offset + len])?,
+            Device::Root(bytes) => {
+                write_tracked(memory, flags, target, &bytes[offset..offset + len])?
+            }
             Device::Data(data) => {
                 for start in (0..len).step_by(4096) {
                     let size = (len - start).min(4096);
@@ -130,7 +143,7 @@ pub(super) fn submit(memory: &SharedMemory, addr: usize, disk: Device<'_>) -> Re
                     };
                     data.transfer(offset + start, &mut bytes, write)?;
                     if !write {
-                        put(memory, target + start, &bytes)?;
+                        write_tracked(memory, flags, target + start, &bytes)?;
                     }
                 }
             }
@@ -142,6 +155,7 @@ pub(super) fn submit(memory: &SharedMemory, addr: usize, disk: Device<'_>) -> Re
 
 #[cfg(test)]
 mod tests {
+    use super::super::host::put;
     use super::*;
     use wasmtime::{Config, Engine, MemoryType};
 
@@ -171,7 +185,7 @@ mod tests {
         let engine = Engine::new(Config::new().wasm_threads(true).shared_memory(true))?;
         let m = SharedMemory::new(&engine, MemoryType::shared(1, 1)?)?;
         let disk: Vec<u8> = (0..1024).map(|i| (i / 2) as u8).collect();
-        info(&m, 128, Device::Root(&disk))?;
+        info(&m, 128, Device::Root(&disk), None)?;
         ensure!(
             u64::from_le_bytes(get(&m, 128)?) == 1024 && u32::from_le_bytes(get(&m, 136)?) == 1
         );
@@ -181,16 +195,16 @@ mod tests {
         {
             put(&m, i * 8, &word.to_le_bytes())?;
         }
-        ensure!(submit(&m, 0, Device::Root(&disk))? == 0);
+        ensure!(submit(&m, 0, Device::Root(&disk), None)? == 0);
         ensure!(get::<100>(&m, 1024)? == disk[512..612]);
         ensure!(get::<412>(&m, 2048)? == disk[612..]);
         put(&m, 40, &513u64.to_le_bytes())?;
-        ensure!(submit(&m, 0, Device::Root(&disk))? == -5);
+        ensure!(submit(&m, 0, Device::Root(&disk), None)? == -5);
         put(&m, 8, &u64::MAX.to_le_bytes())?;
-        ensure!(submit(&m, 0, Device::Root(&disk))? == -5);
+        ensure!(submit(&m, 0, Device::Root(&disk), None)? == -5);
         put(&m, 4, &1u32.to_le_bytes())?;
-        ensure!(submit(&m, 0, Device::Root(&disk))? == -30);
-        ensure!(submit(&m, usize::MAX, Device::Root(&disk)).is_err());
+        ensure!(submit(&m, 0, Device::Root(&disk), None)? == -30);
+        ensure!(submit(&m, usize::MAX, Device::Root(&disk), None).is_err());
         Ok(())
     }
 }

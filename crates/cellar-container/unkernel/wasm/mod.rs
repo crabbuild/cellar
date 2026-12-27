@@ -2,7 +2,9 @@
 
 mod block;
 mod bundle;
+mod cow;
 mod cpu;
+mod dirty;
 mod disk;
 pub(super) use disk::{Disk, MAX_IMAGE};
 mod egress;

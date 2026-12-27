@@ -36,6 +36,19 @@ impl std::fmt::Display for WorkspaceFenced {
 
 impl std::error::Error for WorkspaceFenced {}
 
+/// Local measurements for a successful workspace command. Byte counts
+/// exclude tracking metadata, the free map and compressed storage.
+#[derive(Debug, Clone, Copy)]
+pub struct CheckpointStats {
+    /// Time from requesting a parked guest to receiving the captured state.
+    /// Excludes encoding and SQLite publication.
+    pub capture: Duration,
+    /// Guest page bytes read during capture, including newly zeroed pages.
+    pub read_bytes: usize,
+    /// Nonzero bytes reused directly from the immutable checkpoint backing.
+    pub reused_bytes: usize,
+}
+
 /// One exclusive claim on a named Linux workspace. Retain the handle on the
 /// owning cell for warm reuse. Dropping it releases the VM, keeping SQLite.
 #[doc = include_str!("../../workspaces.md")]
@@ -45,6 +58,7 @@ pub struct Workspace {
     domain: Weak<dyn Send + Sync>,
     head: Head,
     warm: Option<Arc<JobGuest>>,
+    stats: Option<CheckpointStats>,
     base: Weak<Base>,
 }
 
@@ -102,6 +116,7 @@ impl Unkernel {
             domain: Arc::downgrade(&asyncrt::services()) as Weak<dyn Send + Sync>,
             head,
             warm: None,
+            stats: None,
             base: Weak::new(),
         })
     }
@@ -111,6 +126,12 @@ impl Workspace {
     /// Last generation acknowledged through this handle. This is not an ownership check.
     pub fn generation(&self) -> i64 {
         self.head.generation
+    }
+
+    /// Last checkpoint acknowledged through this handle. Newly claimed and
+    /// forked handles have no local measurements.
+    pub fn last_checkpoint(&self) -> Option<CheckpointStats> {
+        self.stats
     }
 
     /// Local observation only. A running guest may expire immediately.
@@ -203,6 +224,7 @@ impl Workspace {
         db.sync().await?;
         authority.check(context)?;
         self.head.artifact = commit.artifact;
+        self.stats = Some(commit.stats);
         self.base = Weak::new();
         self.head.generation += 1;
         if online {
@@ -271,6 +293,7 @@ impl Workspace {
                 identity: self.identity.clone(),
                 head,
                 warm: None,
+                stats: None,
                 base: self.base.clone(),
             });
         }

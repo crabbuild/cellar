@@ -93,6 +93,7 @@ impl Image {
         let mut config = Config::new();
         config
             .shared_memory(true)
+            .wasm_multi_memory(true)
             .wasm_threads(true)
             .epoch_interruption(true)
             .cranelift_opt_level(wasmtime::OptLevel::None);
@@ -142,28 +143,48 @@ impl Image {
                         }
                         RoundtripReencoder.parse_import(&mut imports, imp)?;
                     }
+                    if cpus == 1 {
+                        let pages = u64::from(super::dirty::PAGES);
+                        imports.import(
+                            "cellar",
+                            "dirty",
+                            wasm_encoder::MemoryType {
+                                minimum: 1,
+                                maximum: Some(pages),
+                                shared: true,
+                                memory64: false,
+                                page_size_log2: None,
+                            },
+                        );
+                    }
                     module.section(&imports);
                 }
-                Payload::GlobalSection(section) if cpus > 1 => {
+                Payload::GlobalSection(section) => {
                     use wasm_encoder::{ConstExpr, GlobalSection, GlobalType, ValType};
                     scratch = section.count();
                     let mut globals = GlobalSection::new();
                     RoundtripReencoder.parse_global_section(&mut globals, section)?;
-                    globals.global(
-                        GlobalType {
-                            val_type: ValType::I64,
-                            mutable: true,
-                            shared: false,
-                        },
-                        &ConstExpr::i64_const(0),
-                    );
+                    if cpus == 1 {
+                        super::dirty::globals(&mut globals);
+                    } else {
+                        globals.global(
+                            GlobalType {
+                                val_type: ValType::I64,
+                                mutable: true,
+                                shared: false,
+                            },
+                            &ConstExpr::i64_const(0),
+                        );
+                    }
                     module.section(&globals);
                 }
-                Payload::CodeSectionStart { count, .. } if cpus > 1 => functions = count,
-                Payload::CodeSectionEntry(body) if cpus > 1 => {
+                Payload::CodeSectionStart { count, .. } => functions = count,
+                Payload::CodeSectionEntry(body) => {
                     // The first function initializes the shared memory before
                     // any secondary CPU starts.
-                    if code.is_empty() {
+                    if cpus == 1 {
+                        super::dirty::instrument(body, scratch, &mut code)?;
+                    } else if code.is_empty() {
                         code.raw(body.as_bytes());
                     } else {
                         super::cpu::interruptible_body(body, scratch, &mut code)?;
@@ -266,13 +287,24 @@ impl Image {
     ) -> Result<()> {
         let memory = SharedMemory::new(&self.engine, MemoryType::shared(mib * 16, mib * 16)?)?;
         let mut host = Host::new(bus, stop.clone(), self.initrd.clone());
+        if self.cpus == 1 {
+            let pages = mib.div_ceil(256);
+            host.dirty = Some(SharedMemory::new(
+                &self.engine,
+                MemoryType::shared(pages, pages)?,
+            )?);
+        }
         host.disk = self.root.as_ref().map(|(_, disk)| disk.clone());
         host.port = boot.network.map(|net| net.attach()).transpose()?;
         host.data = boot.disk.map(|disk| super::disk::Data {
             disk,
             template: self.template.clone(),
         });
-        host.initialize(&memory, &self.initial)?;
+        // The pinned single-CPU initializer only zeroes BSS. A restore
+        // replaces the whole image, including data and all zero holes.
+        if boot.restore.is_none() || self.cpus > 1 {
+            host.initialize(&memory, &self.initial)?;
+        }
         self.schedule(memory, host, boot.restore, None, Some(workers))
     }
 
@@ -286,6 +318,7 @@ impl Image {
     ) -> Result<()> {
         let stop = host.stop.clone();
         let resume = restore.is_some();
+        let dirty = host.dirty.clone();
         let state = Arc::new(Mutex::new(State {
             host,
             regs: [Val::I64(0); 4],
@@ -296,6 +329,9 @@ impl Image {
         let mut linker = Linker::<Shared>::new(&self.engine);
         let store = Store::new(&self.engine, state.clone());
         linker.define(&store, "env", "memory", memory.clone())?;
+        if let Some(flags) = dirty {
+            linker.define(&store, "cellar", "dirty", flags)?;
+        }
         let registers = if self.cpus > 1 {
             &REGISTERS[..]
         } else {
@@ -402,6 +438,7 @@ impl Image {
                 name,
                 "wasm_switch_to"
                     | "memory"
+                    | "dirty"
                     | "wasm_stack_drop"
                     | "wasm_cpu_start"
                     | "wasm_cpu_count"
@@ -552,24 +589,36 @@ fn task<'a>(
                 .context("missing IRQ address")?
                 .get(&mut store);
             state.lock().unwrap().host.irq = irq.unwrap_i64() as usize;
-            linux
-                .get_typed_func::<(), ()>(&mut store, "initialize")?
-                .call_async(&mut store, ())
-                .await?;
+            let fresh_restore = restore.is_some() && registers.len() == 2;
+            if !fresh_restore {
+                linux
+                    .get_typed_func::<(), ()>(&mut store, "initialize")?
+                    .call_async(&mut store, ())
+                    .await?;
+            }
             let entry = if let Some((memory, saved)) = restore {
-                let initialized = match linux
-                    .get_global(&mut store, "_end")
-                    .map(|g| g.get(&mut store))
-                {
-                    Some(Val::I64(end)) => end as usize,
-                    Some(Val::I32(end)) => end as usize,
-                    _ => memory.data_size(),
+                let initialized = if fresh_restore {
+                    0
+                } else {
+                    match linux
+                        .get_global(&mut store, "_end")
+                        .map(|g| g.get(&mut store))
+                    {
+                        Some(Val::I64(end)) => end as usize,
+                        Some(Val::I32(end)) => end as usize,
+                        _ => memory.data_size(),
+                    }
                 };
-                state
-                    .lock()
-                    .unwrap()
-                    .host
-                    .restore(&memory, &saved, initialized)?;
+                // SAFETY: no Linux continuation has started. This engine
+                // uses fixed Wasmtime mmap-backed shared memory, and the
+                // multi-CPU path never remaps it.
+                unsafe {
+                    state
+                        .lock()
+                        .unwrap()
+                        .host
+                        .restore(&memory, &saved, initialized)?;
+                }
                 "kw_resume"
             } else {
                 "_start"
