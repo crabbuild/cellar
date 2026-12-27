@@ -118,7 +118,16 @@ impl SandboxManager {
             Prepared::Exec(job) => {
                 let job = *job;
                 let job = if self.gateway { job.gateway() } else { job };
-                let output = sandbox.run_on(self.worker.as_deref(), job).await?;
+                let outcome = sandbox.run_on(self.worker.as_deref(), job).await;
+                if self.gateway {
+                    // Count denied and failed jobs too. Preserve the original
+                    // error on failure, including a stale owner refusal.
+                    let summary = self.provider.flush_network_stats(context).await;
+                    if outcome.is_ok() {
+                        summary?;
+                    }
+                }
+                let output = outcome?;
                 reply.result = Outcome::Executed {
                     exit_code: output.exit_code,
                     stdout_base64: STANDARD.encode(output.stdout),
