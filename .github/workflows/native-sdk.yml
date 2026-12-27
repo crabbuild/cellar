@@ -189,6 +189,8 @@ jobs:
   unkernel_sandbox:
     if: inputs.mode == 'linux-sandbox' || inputs.mode == 'qualification' || inputs.mode == 'linux-release'
     name: Fleet-managed Linux sandboxes and CLI
+    env:
+      CELLAR_COMPONENT_PROBE: target/debug/examples/unkernel-component
     runs-on: ubuntu-22.04
     timeout-minutes: 75
     steps:
@@ -199,11 +201,9 @@ jobs:
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal
           python3 tools/qualification/unkernel/fetch.py
-          cargo build --locked -p cellar-main -p cellar-container --features cellar-container/unkernel-component-probe \
-            --bin cellar --example unkernel-sandbox --example unkernel-component
-      - name: Run the component and client against two host processes in sequence
-        env:
-          CELLAR_COMPONENT_PROBE: target/debug/examples/unkernel-component
+          cargo build --locked -p cellar-main -p cellar-container --features cellar-container/unkernel-component-probe --example unkernel-component \
+            --bin cellar --example unkernel-sandbox
+      - name: Run the client against two host processes in sequence
         run: python3 examples/native-unkernel/sandbox_smoke.py
       - name: Recover a sandbox on a surviving fleet node
         shell: bash
