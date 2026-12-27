@@ -134,7 +134,8 @@ jobs:
   unkernel_hvf:
     if: inputs.mode == 'linux-hvf'
     name: Apple Silicon hardware execution and durable forks
-    runs-on: macos-15
+    # Only this manual hardware campaign can target an operator-selected runner.
+    runs-on: ${{ vars.CELLAR_HVF_RUNNER || 'macos-15' }}
     timeout-minutes: 100
     steps:
       - uses: actions/checkout@v6
@@ -142,12 +143,15 @@ jobs:
           persist-credentials: false
       - name: Check hardware availability and compile the native probe
         run: |
-          test "$(uname -m)" = arm64
+          test "$(uname -s)" = Darwin && test "$(uname -m)" = arm64 || exit 1
           rustup toolchain install "$RUST_VERSION" --profile minimal
           cargo build --release --locked -j2 -p cellar-container --features unkernel-hvf --example unkernel-hvf
       - name: Require hardware exits, interruption, recovery and cache reuse
         run: |
-          test "$(sysctl -n kern.hv_support)" = 1
+          test "$(sysctl -n kern.hv_support)" = 1 || {
+            echo "::error::Set CELLAR_HVF_RUNNER to an approved Apple Silicon runner with Hypervisor.framework access"
+            exit 1
+          }
           python3 tools/qualification/unkernel/hvf.py target/release/examples/unkernel-hvf --rounds 20 > "$RUNNER_TEMP/hvf.json"
       - uses: actions/upload-artifact@v6
         with:
