@@ -375,10 +375,17 @@ unused pages once and records
 | SDK workflow mode | Minimum duration | Coverage |
 | --- | --- | --- |
 | `linux-soak` | 15 minutes | Worker retirement, cache reuse and repeated guest lifecycles |
+| `linux-scale` | Workload dependent | Worker revocation, SMP forks, disk restore, large streams and gateway stress |
 | `linux-release-soak` | 2 hours | The release soak and memory samples alone |
 | `linux-release` | 2 hours | Release build soak plus a paired benchmark, resource pressure, macOS gateways, OCI, PDF and bidirectional Linux ARM64 and x86-64 recovery |
 
-Local runs accept up to seven days. RSS includes memory retained by the host allocator.
+For a full day in one release process, choose a settled RSS growth budget
+and a new output directory. The [soak harness](../../tools/qualification/unkernel/soak.py)
+compares the median during hour two with the last hour, including allocator retention.
+
+```sh
+python3 tools/qualification/unkernel/soak.py target/release/examples/unkernel-bench ~/Workspace/soak --max-growth-mib 64
+```
 
 Each round boots one fresh 96 MiB guest per named cell, checks that `uname -s`
 returns `Linux`, then repeats that command in separate invocations. All cells
