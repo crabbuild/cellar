@@ -36,6 +36,7 @@ impl Run {
     pub async fn spawn(
         config: &Config,
         id: String,
+        #[cfg(feature = "unkernel-wasmtime")] scope: &str,
         #[cfg(feature = "unkernel-wasmtime")] boot: super::wasm::Boot,
     ) -> Result<Arc<Self>> {
         let (exit, observed) = watch::channel(None);
@@ -49,6 +50,7 @@ impl Run {
             Runtime::Wasmtime(image) => Driver::Wasmtime(Box::new(super::wasm::Guest::boot(
                 config,
                 image.clone(),
+                config.account(scope),
                 boot,
                 stop.clone(),
                 exit,
@@ -101,6 +103,10 @@ impl Run {
     pub async fn wait(&self) -> Result<i64> {
         let mut exit = self.exit.clone();
         let code = *exit.wait_for(Option::is_some).await?;
+        #[cfg(feature = "unkernel-wasmtime")]
+        if let Ok(guest) = self.wasm() {
+            guest.check_cpu()?;
+        }
         code.filter(|value| *value >= 0)
             .context("unkernel guest lost")
     }
@@ -137,6 +143,10 @@ impl Run {
         };
         if let Some(guard) = guard {
             guard.disarm();
+        }
+        #[cfg(feature = "unkernel-wasmtime")]
+        if let Ok(guest) = self.wasm() {
+            guest.check_cpu()?;
         }
         result.with_context(|| format!("unkernel failed to execute {}", op.name()))
     }
