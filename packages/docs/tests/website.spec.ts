@@ -719,3 +719,37 @@ test("directory pages survive reload and filters always start from page one", as
   await directory.getByText("Reset").click();
   await expect(links.first()).toHaveText(first!);
 });
+
+test("small diagrams can be read, enlarged, panned and fitted by keyboard", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 320, height: 700 });
+  await page.goto("/docs/primitives/rpc/");
+  const figure = page.locator(".guide-figure");
+  const lines = figure.getByRole("list");
+  await expect(lines).toBeVisible();
+  await expect(lines).toContainText("Caller → Router");
+  await figure.getByRole("button", { name: "Show diagram" }).click();
+  await expect(figure.locator("img")).toBeVisible();
+  await figure.getByRole("button", { name: "Read as text" }).click();
+  await expect(lines).toBeVisible();
+  const enlarge = figure.getByRole("link", { name: /Enlarge diagram/ });
+  await enlarge.focus();
+  await page.keyboard.press("Enter");
+  const viewer = page.getByRole("dialog");
+  const region = viewer.getByRole("region");
+  await expect(viewer.getByRole("img")).toBeVisible();
+  await viewer.getByRole("button", { name: "Zoom in" }).click();
+  await expect(viewer.getByRole("status")).toHaveText("175%");
+  await region.focus();
+  await page.keyboard.press("ArrowRight");
+  await expect
+    .poll(() => region.evaluate((el) => el.scrollLeft))
+    .toBeGreaterThan(0);
+  await viewer.getByRole("button", { name: "Fit" }).click();
+  await expect
+    .poll(() => region.evaluate((el) => el.scrollWidth - el.clientWidth))
+    .toBeLessThanOrEqual(1);
+  await page.keyboard.press("Escape");
+  await expect(enlarge).toBeFocused();
+});

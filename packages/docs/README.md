@@ -51,11 +51,17 @@ port 3000. Restart it after changes to imported guides or the content inventory.
 - [prepare.ts](scripts/prepare.ts) imports GitHub-flavored Markdown, resolves
   links, renders code and Mermaid, and generates article data and search
   indexes. Fumadocs resolves routes and provides the theme and page outline.
-  The site uses typed React components for interactive diagrams. Search loads
+- Put the task in the opening paragraph of a local guide, the action in a
+  primitive definition or [the route introduction](content/introductions.ts)
+  for an imported page. The directory and search use the same copy. Search loads
   titles and symbols on demand, then full text for the chosen section.
 - Register concept simulations in [visuals.tsx](components/visuals.tsx) or add
   an accessible, zoomable SVG in [diagrams.ts](content/diagrams.ts).
-  Use [the explorer](components/explorer.tsx) and
+- [The renderer](scripts/diagrams.ts) derives a text alternative from the
+  graph or sequence. For custom SVGs, write a title and description that
+  explain the decision. Narrow figures open in text mode when labels would
+  shrink below 12 pixels.
+- Use [the explorer](components/explorer.tsx) and
   [the offline flow definitions](../../tools/docs/build.py) for lifecycle
   diagrams with failure branches. Keep failure assumptions visible.
 
@@ -112,10 +118,13 @@ npm run check:browser
 ```
 
 Export checks cover routes, visuals, IDs, search and fragment destinations,
-local assets, metadata and size limits. The browser sweep checks every default
-page fits in three 360 × 800 phone screens. It opens every view, checks
+local assets, metadata and size limits.
+
+The browser sweep limits each default page to three 360 × 800 phone screens.
+It opens every view, checks
 horizontal overflow, runs axe on the expanded content, tries the second step
-of each explorer and decodes all illustrations.
+of each explorer, decodes all illustrations and switches every diagram
+between its visual and text views.
 
 The cross-browser suite covers the labs, search, keyboard access, copy buttons,
 theme, redirects and representative automated accessibility scans. Use the

@@ -1,6 +1,8 @@
 # Cells, namespaces and fleets
 
-A cell puts one business object's behavior next to its durable SQLite state. For a cart, this could be the line items, applied discounts and checkout receipt.
+Send the same request to two names in one namespace and watch their counters change independently.
+
+A cart cell can keep line items, applied discounts and a checkout receipt together.
 
 ## Find a cell
 

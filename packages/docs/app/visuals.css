@@ -85,9 +85,6 @@
 .dark .replica-check {
   stroke: var(--check-light);
 }
-.dark .guide-figure [data-zoom] {
-  filter: invert(1) hue-rotate(180deg);
-}
 .map-row {
   font-size: 21px;
 }
@@ -140,11 +137,15 @@
     font-size: 16px;
   }
   .map-row {
-    font-size: 24px;
+    font:
+      650 27px Source,
+      sans-serif;
   }
   .group-id,
   .group-result {
-    font-size: 20px;
+    font:
+      620 27px Source,
+      sans-serif;
   }
   .map-legend {
     font:
@@ -316,17 +317,6 @@
   }
 }
 
-.guide-figure [data-zoom] {
-  display: block;
-  background: #f6f8fc;
-  cursor: zoom-in;
-}
-.guide-figure img {
-  width: 100%;
-  height: auto;
-  max-height: 510px;
-  object-fit: contain;
-}
 .guide-figure details,
 .record-map details {
   font-size: 16px;
@@ -410,5 +400,15 @@
     font-size: 14px;
     padding: 6px;
     gap: 5px;
+  }
+}
+
+@media (max-width: 375px) {
+  .flow-picture,
+  .concept .lab-body > svg,
+  .archive-chart {
+    font:
+      600 22px Source,
+      sans-serif;
   }
 }

@@ -1,6 +1,5 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
-import Image from "next/image";
-import { ZoomIn } from "lucide-react";
+import { ChevronDown } from "lucide-react";
 import type { Article, Heading, Scene } from "@/lib/model";
 import {
   Alarm,
@@ -39,19 +38,8 @@ export function GuideFigure({
 }) {
   return (
     <figure data-visual="guide-figure" className="lab guide-figure">
-      <figcaption className="lab-head">
-        {figure.caption}
-        <ZoomIn aria-hidden size={17} />
-      </figcaption>
-      <a href={figure.src} data-zoom aria-haspopup="dialog">
-        <Image
-          unoptimized
-          src={figure.src}
-          alt={figure.alt}
-          width={600}
-          height={320}
-        />
-      </a>
+      <figcaption className="lab-head">{figure.caption}</figcaption>
+      <div dangerouslySetInnerHTML={{ __html: figure.html }} />
       <details>
         <summary>{scene.name}</summary>
         {scene.steps.map(({ label, description, url }, i) => (
@@ -67,13 +55,7 @@ export function GuideFigure({
 
 // Engineering records have independent topics. Keep the source hierarchy
 // and the text previews without implying an execution order.
-export function RecordMap({
-  scene,
-  headings,
-}: {
-  scene: Scene;
-  headings: Heading[];
-}) {
+export function RecordMap({ headings }: { headings: Heading[] }) {
   const groups = headings
     .filter((h) => h.depth === 2)
     .map((heading) => {
@@ -81,14 +63,7 @@ export function RecordMap({
       const children = [];
       for (let i = index + 1; i < headings.length && headings[i].depth > 2; i++)
         children.push(headings[i]);
-      const url = "#" + heading.id;
-      const step = scene.steps.find((s) => s.url === url);
-      return {
-        url,
-        label: heading.title,
-        description: step?.description,
-        children,
-      };
+      return { ...heading, children };
     });
   return (
     <section
@@ -96,12 +71,19 @@ export function RecordMap({
       className="lab record-map"
       aria-label="Section map"
     >
-      <div className="lab-head">Browse sections</div>
-      {groups.map(({ url, label, description, children }) => (
-        <details key={url}>
-          <summary>{label}</summary>
-          {description && <p>{description}</p>}
-          <a href={url}>Read section →</a>
+      <div className="lab-head">
+        In this guide <small>{groups.length} sections</small>
+      </div>
+      {groups.map(({ id, title, preview, children }) => (
+        <details key={id}>
+          <summary>
+            {title}
+            <ChevronDown aria-hidden size={16} />
+          </summary>
+          {preview && <p>{preview}</p>}
+          <a href={"#" + id} aria-label={"Read section · " + title}>
+            Read section →
+          </a>
           {children.length > 0 && (
             <ul>
               {children.map((h) => (

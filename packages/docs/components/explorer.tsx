@@ -8,14 +8,8 @@ import {
   ArrowRight,
   ArrowLeft,
   AlertTriangle,
-  Check,
-  Database,
-  Waypoints,
   RotateCcw,
   ArrowUpRight,
-  ListTree,
-  Code2,
-  FileCheck,
 } from "lucide-react";
 import { TOCProvider } from "fumadocs-ui/components/toc";
 import { TOCItem, TOCItems } from "fumadocs-ui/components/toc/default";
@@ -26,7 +20,6 @@ export function Explorer({ scene }: { scene: Scene }) {
   const [index, setIndex] = useState(0),
     [error, fail] = useState(false);
   const step = error && scene.failure ? scene.failure : scene.steps[index];
-  const icons = [ListTree, Code2, FileCheck, Database, Waypoints, Check];
   const direct =
     scene.steps.length === 3 && !scene.failure && !scene.steps[0].url;
   useEffect(() => {
@@ -85,7 +78,6 @@ export function Explorer({ scene }: { scene: Scene }) {
               ))}
             </svg>
             {scene.steps.map((s, i) => {
-              const Icon = icons[i % icons.length];
               return (
                 <InteractiveButton
                   id={"step-" + i}
@@ -94,8 +86,8 @@ export function Explorer({ scene }: { scene: Scene }) {
                   aria-pressed={index === i}
                   onClick={() => select(i)}
                 >
-                  <span className="flow-node">
-                    <Icon size={18} />
+                  <span aria-hidden="true" className="flow-node">
+                    {i + 1}
                   </span>
                   <span className="step-title">{s.label}</span>
                 </InteractiveButton>
@@ -120,14 +112,14 @@ export function Explorer({ scene }: { scene: Scene }) {
             </a>
           )}
         </div>
-        {scene.failure && (
-          <div className="row flow-buttons">
-            <InteractiveButton
-              disabled={index === 0}
-              onClick={() => select(index - 1)}
-            >
-              <ArrowLeft size={15} /> Back
-            </InteractiveButton>
+        <div className="row flow-buttons">
+          <InteractiveButton
+            disabled={index === 0}
+            onClick={() => select(index - 1)}
+          >
+            <ArrowLeft size={15} /> Back
+          </InteractiveButton>
+          {scene.failure && (
             <InteractiveButton
               className="failure"
               aria-pressed={error}
@@ -139,22 +131,22 @@ export function Explorer({ scene }: { scene: Scene }) {
               <AlertTriangle size={15} />
               {error ? "Normal path" : "Failure path"}
             </InteractiveButton>
-            <InteractiveButton
-              onClick={() => select((index + 1) % scene.steps.length)}
-            >
-              {index + 1 === scene.steps.length ? (
-                <>
-                  <RotateCcw size={15} />
-                  Reset
-                </>
-              ) : (
-                <>
-                  Next <ArrowRight size={15} />
-                </>
-              )}
-            </InteractiveButton>
-          </div>
-        )}
+          )}
+          <InteractiveButton
+            onClick={() => select((index + 1) % scene.steps.length)}
+          >
+            {index + 1 === scene.steps.length ? (
+              <>
+                <RotateCcw size={15} />
+                Reset
+              </>
+            ) : (
+              <>
+                Next <ArrowRight size={15} />
+              </>
+            )}
+          </InteractiveButton>
+        </div>
       </div>
     </section>
   );

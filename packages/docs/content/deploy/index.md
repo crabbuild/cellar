@@ -1,6 +1,6 @@
 # Deploy
 
-A release connects a verified application artifact to a particular storage history and set of owners.
+Choose a host and a topology, then roll out a verified executable against the intended storage history.
 
 ## Inspect a candidate locally
 

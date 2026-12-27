@@ -1,6 +1,8 @@
 # Architecture
 
-The control plane coordinates placement and ownership. The serving path routes work to the current owner, executes the operation and checks the required proof before replying.
+Trace where a request runs, who owns its cell and what the host must prove before replying.
+
+The serving path routes work to the current owner, executes the operation and checks the required proof before replying.
 
 ## From business key to fleet
 

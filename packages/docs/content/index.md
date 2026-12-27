@@ -1,6 +1,6 @@
 # Cellar documentation
 
-Cellar is a Rust framework for building distributed applications from cells, each with its own name, logic and SQLite database.
+Cellar is a Rust framework for distributed applications. Each named cell runs your logic against its own SQLite database.
 
 ## How an order survives a failure
 

@@ -1,6 +1,8 @@
 # Bucket durability
 
-On a bucket-backed node, the response waits for object storage to cover the required write position. A local SQLite commit alone leaves the output gate closed.
+A bucket-backed node waits until object storage covers the write. Move the upload forward to see when it can reply.
+
+A local SQLite commit alone leaves the output gate closed.
 
 ## From a page to a proof
 

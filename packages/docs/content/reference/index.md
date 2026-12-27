@@ -1,6 +1,6 @@
 # Reference
 
-Start with the contract that owns the behavior you are trying to explain.
+Look up an SDK method, a node setting or a command and jump to the code that defines it.
 
 ## Resolve a project setting
 

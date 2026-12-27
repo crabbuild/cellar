@@ -11,6 +11,7 @@ const routes = ["/", ...pages.map((page) => href(page.slug))];
 const browser = await chromium.launch();
 const failures = [];
 let checkedViews = 0;
+let checkedDiagrams = 0;
 async function check(routes) {
   const context = await browser.newContext({
     baseURL: "http://127.0.0.1:8787",
@@ -46,6 +47,10 @@ async function check(routes) {
         .locator("[data-view]")
         .evaluateAll((items) => items.map((item) => item.dataset.view));
       expect(views.length).toBeGreaterThan(0);
+      const illustrations = await page
+        .locator('img[src^="/library/"][src$=".svg"]')
+        .count();
+      let visited = 0;
       for (const view of views) {
         const pane = page.locator('[data-view="' + view + '"]');
         if (!(await pane.isVisible())) {
@@ -68,6 +73,40 @@ async function check(routes) {
             path + "#" + view + " " + id + " " + nodes[0].target.join(" "),
           );
         checkedViews++;
+        // Check every placement, including figures in previously collapsed
+        // topics. Exercise both visual and text forms, then restore the default.
+        const placements = await pane
+          .locator(".diagram")
+          .evaluateAll((figures) => {
+            for (const figure of figures) {
+              const image = figure.querySelector("img");
+              const lines = figure.querySelector(".diagram-lines");
+              const button = figure.querySelector("[data-switch]");
+              const visible = (node) => node.getBoundingClientRect().height > 0;
+              const check = () => {
+                if (visible(image) === visible(lines) || !visible(button))
+                  throw Error("Expected one readable mode for " + image.src);
+              };
+              check();
+              if (visible(image)) {
+                const fit = Math.min(
+                  image.clientWidth / Number(image.getAttribute("width")),
+                  image.clientHeight / Number(image.getAttribute("height")),
+                );
+                if (fit * Number(figure.dataset.minFont) < 11.9)
+                  throw Error("Unreadable default labels in " + image.src);
+              }
+              const initial = visible(lines);
+              button.click();
+              check();
+              if (initial === visible(lines))
+                throw Error("Cannot switch " + image.src);
+              button.click();
+              check();
+            }
+            return figures.length;
+          });
+        visited += placements;
         const explorers = pane.locator('[data-visual="explorer"]');
         for (const visual of await explorers.all()) {
           const second = visual.locator("#step-1");
@@ -84,6 +123,8 @@ async function check(routes) {
           view,
         ).toBeLessThanOrEqual(360);
       }
+      expect(visited).toBe(illustrations);
+      checkedDiagrams += visited;
     } catch (error) {
       failures.push(path + " " + error.message.slice(0, 350));
     }
@@ -102,7 +143,9 @@ console.log(
     routes.length +
     " mobile pages and " +
     checkedViews +
-    " views in Chromium.",
+    " views, including " +
+    checkedDiagrams +
+    " diagram placements in Chromium.",
 );
 if (failures.length) {
   console.error(failures.slice(0, 25).join("\n"));

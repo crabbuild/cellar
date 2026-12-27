@@ -18,6 +18,7 @@ const assets = new Set();
 let max = 0;
 let longestParagraph = 0;
 const sizes = new Map();
+const diagrams = new Set();
 for (const route of routes) {
   const file = join("out", route, "index.html");
   if (!existsSync(file)) {
@@ -29,6 +30,23 @@ for (const route of routes) {
     errors.add("Local home directory in " + route);
   const $ = load(html);
   children.set(route, new Set());
+  $('img[src^="/library/"][src$=".svg"]').each((_, element) => {
+    const img = $(element);
+    const src = img.attr("src");
+    const alt = img.attr("alt")?.trim();
+    const figure = img.closest(".diagram");
+    if (
+      !alt ||
+      /^Diagram of /i.test(alt) ||
+      !(Number(img.attr("width")) > 0) ||
+      !(Number(img.attr("height")) > 0) ||
+      figure.find("[data-zoom]").attr("href") !== src ||
+      !figure.find("[data-switch]").length ||
+      !figure.find('[role="listitem"]').text().trim()
+    )
+      errors.add("Incomplete illustration " + src + " on " + route);
+    diagrams.add(src);
+  });
   if ($(".reading-more :is(h1,h2,h3,h4,h5,h6)[id]").length)
     errors.add("A section heading starts inside collapsed content " + route);
   if ($(".guide-topic > summary :is(a,button,select,input,textarea)").length)
@@ -140,12 +158,27 @@ for (const file of readdirSync("out", { recursive: true }))
     /\.(log|pem|env|sqlite|map)$/.test(file)
   )
     errors.add("Unexpected output " + file);
+for (const file of readdirSync("out/library").filter((name) =>
+  name.endsWith(".svg"),
+)) {
+  const path = "/library/" + file;
+  const $ = load(readFileSync(join("out", path), "utf8"), { xml: true });
+  if (
+    !diagrams.has(path) ||
+    !$("svg > title").text().trim() ||
+    !$("svg > desc").text().trim() ||
+    $("script, foreignObject").length
+  )
+    errors.add("Unused or incomplete SVG " + path);
+}
 const search = gzipSync(readFileSync("out/search/index.json")).length;
 console.log(
   routes.length +
     " pages, " +
     tabCount +
     " searchable code tabs, " +
+    diagrams.size +
+    " diagrams, " +
     anchors.length +
     " fragment links, " +
     assets.size +

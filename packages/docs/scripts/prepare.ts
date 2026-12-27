@@ -18,7 +18,7 @@ import stringify from "rehype-stringify";
 import { visit } from "unist-util-visit";
 import { toString } from "hast-util-to-string";
 import { createHighlighter } from "shiki";
-import { renderMermaidSVG } from "beautiful-mermaid";
+import { describe, flowSource, layout, render, reader } from "./diagrams.ts";
 import { formatReading, groupTopics, expandable } from "./reading.ts";
 import { quickstarts } from "./quickstarts.ts";
 import { panels } from "./code.ts";
@@ -26,6 +26,7 @@ import { diagrams } from "../content/diagrams.ts";
 import { tours, recipes } from "../content/paths.ts";
 import {
   entries,
+  flows,
   root,
   sha,
   sources,
@@ -79,6 +80,7 @@ const processor = unified()
   .use(rehype)
   .use(slug)
   .use(stringify);
+const illustrations = new Map<string, ReturnType<typeof describe>>();
 const copied = new Map<string, string>();
 const search: SearchEntry[] = [];
 const details: Record<string, SearchEntry[]> = {};
@@ -93,15 +95,19 @@ function asset(name: string) {
   )
     throw Error("Unexpected image " + name);
   const data = readFileSync(join(root, name));
-  writeFileSync(
-    "public" + dest,
-    name.endsWith(".svg")
-      ? data
+  if (name.endsWith(".svg")) {
+    const flow = name.match(/^docs\/diagrams\/(\w+)-flow\.svg$/)?.[1];
+    const scene = flow && flows[flow];
+    const source = scene
+      ? render(flowSource(scene))
+      : data
           .toString()
           .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "")
-          .replace(/\s(?:on\w+|(?:xlink:)?href)="(?!#)[^"]*"/gi, "")
-      : data,
-  );
+          .replace(/\s(?:on\w+|(?:xlink:)?href)="(?!#)[^"]*"/gi, "");
+    const image = describe(source, scene ? scene.name : name);
+    illustrations.set(dest, image);
+    writeFileSync("public" + dest, image.svg);
+  } else writeFileSync("public" + dest, data);
   copied.set(name, dest);
   return dest;
 }
@@ -224,23 +230,12 @@ function graph(
     throw Error("Add an illustration for " + e.slug);
   return { name: "Key points", steps: highlights };
 }
-function draw(code: string, slug: string) {
+function draw(code: string, title: string, alt?: string) {
   const name = createHash("sha256").update(code).digest("hex").slice(0, 16);
-  const img = renderMermaidSVG(code, {
-    bg: "#f6f8fc",
-    fg: "#14243a",
-    accent: "#284fcc",
-    border: "#86a7ee",
-    surface: "#ebf1ff",
-    line: "#597ccc",
-    muted: "#354d72",
-    padding: 18,
-    layerSpacing: 24,
-  }).replace(/@import url\([^)]+\);/g, "");
-  if (/<script|\son\w+=|<foreignObject/i.test(img))
-    throw Error("Unsupported SVG " + slug);
-  writeFileSync("public/library/" + name + ".svg", img);
-  return "/library/" + name + ".svg";
+  const src = "/library/" + name + ".svg";
+  const image = layout(code, title);
+  writeFileSync("public" + src, image.svg);
+  return reader(src, image, alt);
 }
 async function processPage(e: Entry) {
   const headings: Heading[] = [],
@@ -270,6 +265,9 @@ async function processPage(e: Entry) {
   }
   const tokens: string[] = [e.slug.split("/").pop()!, ...(e.tags ?? [])];
   let current: Heading | undefined;
+  let section: Heading | undefined;
+  let caption = e.title;
+  const captions: string[] = [];
   let foundTitle = false;
   const body: SearchEntry[] = [];
   let part: SearchEntry = {
@@ -282,6 +280,12 @@ async function processPage(e: Entry) {
   body.push(part);
   visit(tree, "element", (node, _index, parent) => {
     const attr = node.properties;
+    if (
+      node.tagName === "code" &&
+      Array.isArray(attr.className) &&
+      attr.className.includes("language-mermaid")
+    )
+      captions.push(caption);
     if (
       node.tagName === "input" &&
       attr.type === "checkbox" &&
@@ -306,6 +310,8 @@ async function processPage(e: Entry) {
       if (node.tagName === "h1") node.tagName = "h2";
       const title = toString(node);
       current = { id: String(attr.id), title, depth: Number(node.tagName[1]) };
+      caption = e.title + " · " + title;
+      section = current.depth === 2 ? current : undefined;
       if (current.depth <= 3) headings.push(current);
       tokens.push(title);
       part = {
@@ -336,6 +342,16 @@ async function processPage(e: Entry) {
           label: brief(cells[0], 54),
           description: brief(cells.slice(1).join(" · ")),
         });
+    }
+    // A table cell or a command on its own is a misleading section preview.
+    // Keep the heading link when the source has no short opening sentence.
+    if (section && node.tagName === "p" && parent?.type === "root") {
+      const text = toString(node).replace(/\s+/g, " ").trim();
+      if (text) {
+        const sentence = text.match(/^[A-Z0-9].{15,169}?[.!?](?=\s|$)/)?.[0];
+        if (sentence) section.preview = sentence;
+        section = undefined;
+      }
     }
     if (node.tagName === "p" && paragraphs.length < 5) {
       const value = toString(node).trim();
@@ -380,6 +396,10 @@ async function processPage(e: Entry) {
   groupTopics(tree);
   const html = processor
     .stringify(tree)
+    .replace(/<img [^>]*src="([^"]+)"[^>]*>/g, (tag, src) => {
+      const image = illustrations.get(src);
+      return image ? reader(src, image) : tag;
+    })
     .replace(
       /<pre><code(?: class="language-([^"]+)")?>([\s\S]*?)<\/code><\/pre>/g,
       (_, lang: string, encoded: string) => {
@@ -392,13 +412,10 @@ async function processPage(e: Entry) {
           .replaceAll("&amp;", "&")
           .trimEnd();
         if (lang === "mermaid") {
-          const src = draw(code, e.slug);
           return (
-            '<figure><img loading="lazy" src="' +
-            src +
-            '" alt="Diagram of ' +
-            e.title.replaceAll('"', "&quot;") +
-            '"><details><summary>Diagram source</summary><pre><code>' +
+            "<figure>" +
+            draw(code, captions.shift() ?? e.title) +
+            "<details><summary>Diagram source</summary><pre><code>" +
             encoded +
             "</code></pre></details></figure>"
           );
@@ -436,10 +453,6 @@ async function processPage(e: Entry) {
       },
     )
     .replace(
-      /<img [^>]*src="([^"]+)"[^>]*>/g,
-      '<a href="$1" data-zoom aria-haspopup="dialog">$&</a>',
-    )
-    .replace(
       /<table(?: data-rows="(\d+)")?>[\s\S]*?<\/table>/g,
       (table, rows) => {
         const block =
@@ -448,6 +461,15 @@ async function processPage(e: Entry) {
       },
     );
   const scene = graph(e, steps, rows, paragraphs);
+  if (scene.name === "Section explorer") {
+    for (const step of scene.steps) {
+      const heading = headings.find((h) => step.url === "#" + h.id);
+      if (heading) {
+        step.label = heading.title;
+        step.description = heading.preview ?? "";
+      }
+    }
+  }
   const samples = panels(e, sha).map(({ code, ...item }, index) => {
     if (!tracked.has(item.path)) throw Error("Untracked example " + item.path);
     const symbols = code.match(/\b[a-zA-Z_]\w+(?=\()/g) ?? [];
@@ -482,7 +504,7 @@ async function processPage(e: Entry) {
   const diagram = diagrams[e.slug];
   if (diagram) {
     const [caption, alt, code] = diagram;
-    article.figure = { caption, alt, src: draw(code, e.slug) };
+    article.figure = { caption, html: draw(code, caption, alt) };
   }
   write(
     ".generated/" + (e.slug.replaceAll("/", "__") || "index") + ".json",

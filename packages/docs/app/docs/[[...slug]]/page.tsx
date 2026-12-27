@@ -222,16 +222,14 @@ export default async function Docs({ params }: Props) {
     <ModePicker />
   ) : null;
   const record =
-    (section === "design" || section === "reference") &&
-    !landing &&
-    scene.name === "Section explorer";
+    !visual && !figure && !landing && scene.name === "Section explorer";
   const walkthrough = (
     <div id="walkthrough">
       {visual ??
         (figure ? (
           <GuideFigure scene={scene} figure={figure} />
         ) : record ? (
-          <RecordMap scene={scene} headings={headings} />
+          <RecordMap headings={headings} />
         ) : (
           <Explorer scene={scene} />
         ))}
@@ -332,11 +330,15 @@ export default async function Docs({ params }: Props) {
   }
   const status = section === "design" && !landing && (
     <aside className="notice">
-      Engineering record · Read this in its original scope. Check{" "}
+      <strong>
+        {item.kind === "Decision"
+          ? "Architecture decision"
+          : item.kind + " design"}
+      </strong>
+      {" · "}
       <Link prefetch={false} href="/docs/operate/readiness/">
-        release gates
-      </Link>{" "}
-      for qualification.
+        Check release gates
+      </Link>
     </aside>
   );
   const original = source && !source.startsWith("packages/docs/");
@@ -440,10 +442,10 @@ export default async function Docs({ params }: Props) {
       </article>
       <aside className="doc-outline">
         {toc.length > 0 && (
-          <>
+          <div className="outline-topics">
             <strong>On this page</strong>
             <Outline headings={toc} />
-          </>
+          </div>
         )}
         <div className="shortcuts">
           <strong>Explore</strong>

@@ -1,6 +1,8 @@
 # Get started
 
-Start with one compiled host, two named cells and a restart. The development project keeps its own local state and needs no cloud account.
+Run two counters on one host and check what each remembers after a restart.
+
+The development project keeps its own local state and needs no cloud account.
 
 ## Make the first request
 

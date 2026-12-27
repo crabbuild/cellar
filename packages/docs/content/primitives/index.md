@@ -1,6 +1,6 @@
 # Primitives
 
-Choose a building block by asking where a change must commit and who will resume unfinished work.
+Pick a building block by what needs to commit together and who should resume unfinished work.
 
 ## Match the operation to the boundary
 

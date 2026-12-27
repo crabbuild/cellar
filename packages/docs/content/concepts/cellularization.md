@@ -1,6 +1,8 @@
 # Cellularization
 
-Split an application into named units of state and work called cells. Each cell enforces a business rule locally. Independent cells can run on different machines, and callers keep using the same names when placement changes.
+Draw a boundary around the data that changes together, then place the resulting cells across a fleet.
+
+Each cell enforces a business rule locally. Independent cells can run on different machines, and callers keep using the same names when placement changes.
 
 ## Choose the unit of change
 

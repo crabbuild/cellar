@@ -1,6 +1,6 @@
 # JavaScript and TypeScript
 
-Choose the optional JavaScript adapter to run TypeScript or JavaScript business logic in a compiled host.
+Choose embedded V8 or a Node.js process for your handler and see how it calls back into the host.
 
 ## Choose a backend
 

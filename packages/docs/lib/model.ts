@@ -38,7 +38,12 @@ export type Scene = {
   failure?: Step;
   failAt?: number;
 };
-export type Heading = { id: string; title: string; depth: number };
+export type Heading = {
+  id: string;
+  title: string;
+  depth: number;
+  preview?: string;
+};
 export type CodePanel = {
   label: string;
   path: string;
@@ -55,7 +60,7 @@ export type Quickstart = {
 };
 export type Article = {
   quickstarts?: Quickstart[];
-  figure?: { src: string; caption: string; alt: string };
+  figure?: { caption: string; html: string };
   panels: CodePanel[];
   html: string;
   headings: Heading[];

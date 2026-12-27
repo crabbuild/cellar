@@ -1,0 +1,130 @@
+// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+"use client";
+import { useEffect, useRef, useState } from "react";
+import { Minus, Plus, X } from "lucide-react";
+
+// Both the Markdown and the guided figures are static HTML. One observer
+// and one viewer serve the entire article, including collapsed topics.
+function setMode(figure: HTMLElement, text: boolean) {
+  figure.dataset.mode = text ? "text" : "image";
+  figure.querySelector("[data-switch]")!.textContent = text
+    ? "Show diagram"
+    : "Read as text";
+}
+
+export function DiagramViewer() {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const viewport = useRef<HTMLDivElement>(null);
+  const [scale, setScale] = useState(1.5);
+  useEffect(() => {
+    const modal = dialog.current!;
+    const area = viewport.current!;
+    const resize = new ResizeObserver((entries) => {
+      for (const { target, contentRect } of entries) {
+        if (
+          !(target instanceof HTMLElement) ||
+          !contentRect.width ||
+          target.dataset.chosen
+        )
+          continue;
+        const image = target.querySelector("img")!;
+        const fit = Math.min(
+          contentRect.width / Number(image.getAttribute("width")),
+          510 / Number(image.getAttribute("height")),
+        );
+        setMode(target, fit * Number(target.dataset.minFont) < 12);
+      }
+    });
+    for (const figure of document.querySelectorAll<HTMLElement>(".diagram")) {
+      figure.querySelector<HTMLButtonElement>("[data-switch]")!.hidden = false;
+      resize.observe(figure);
+    }
+    function click(event: MouseEvent) {
+      if (!(event.target instanceof Element)) return;
+      const toggle = event.target.closest("[data-switch]");
+      if (toggle) {
+        const figure = toggle.closest<HTMLElement>(".diagram")!;
+        figure.dataset.chosen = "true";
+        setMode(figure, figure.dataset.mode !== "text");
+        return;
+      }
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)
+        return;
+      const image = event.target.closest("[data-zoom]")?.querySelector("img");
+      if (!image) return;
+      event.preventDefault();
+      const copy = image.cloneNode() as HTMLImageElement;
+      copy.loading = "eager";
+      copy.style.setProperty("--size", image.getAttribute("width") + "px");
+      area.replaceChildren(copy);
+      modal.showModal();
+      area.scrollTo(0, 0);
+      setScale(1.5);
+    }
+    document.addEventListener("click", click);
+    return () => {
+      resize.disconnect();
+      document.removeEventListener("click", click);
+    };
+  }, []);
+
+  function fit() {
+    const area = viewport.current!;
+    const image = area.querySelector("img")!;
+    setScale(
+      Math.min(
+        area.clientWidth / Number(image.getAttribute("width")),
+        area.clientHeight / Number(image.getAttribute("height")),
+        4,
+      ),
+    );
+  }
+  return (
+    <dialog
+      aria-label="Expanded illustration"
+      id="zoom"
+      ref={dialog}
+      onClick={(event) => {
+        if (event.target === event.currentTarget) dialog.current?.close();
+      }}
+    >
+      <div className="zoom-tools">
+        <button
+          type="button"
+          aria-label="Zoom out"
+          disabled={scale <= 0.25}
+          onClick={() => setScale(Math.max(0.25, scale - 0.25))}
+        >
+          <Minus size={18} />
+        </button>
+        <output>{Math.round(scale * 100)}%</output>
+        <button
+          type="button"
+          aria-label="Zoom in"
+          disabled={scale >= 4}
+          onClick={() => setScale(Math.min(4, scale + 0.25))}
+        >
+          <Plus size={18} />
+        </button>
+        <button type="button" onClick={fit}>
+          Fit
+        </button>
+        <button
+          type="button"
+          aria-label="Close"
+          onClick={() => dialog.current?.close()}
+        >
+          <X size={20} />
+        </button>
+      </div>
+      <div
+        className="zoom-area"
+        role="region"
+        aria-label="Diagram"
+        tabIndex={0}
+        ref={viewport}
+        style={{ "--scale": scale } as React.CSSProperties}
+      />
+    </dialog>
+  );
+}

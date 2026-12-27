@@ -1,5 +1,6 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 "use client";
+import { DiagramViewer } from "./diagram-viewer";
 import { InteractiveButton } from "./interactive";
 import { Copy, Check, ListCollapse } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -30,7 +31,8 @@ export function ArticleTools() {
   useEffect(() => {
     // The static document makes scrolling regions keyboard reachable.
     // Remove extra tab stops when the content fits, including after resize.
-    const regions = ".table-wrap, .symbol-filter > ul";
+    const regions =
+      ".table-wrap, .symbol-filter > ul, .diagram-lines, .zoom-area";
     const observer = new ResizeObserver((entries) => {
       for (const { target } of entries) {
         const box = target.closest<HTMLElement>(regions)!;
@@ -117,13 +119,6 @@ export function ArticleTools() {
           btn.textContent = "Copy";
         }, 2000);
       }
-      const image = e.target.closest("[data-zoom]")?.querySelector("img");
-      if (image && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
-        e.preventDefault();
-        const dialog = document.querySelector<HTMLDialogElement>("#zoom")!;
-        dialog.querySelector("div")!.replaceChildren(image.cloneNode());
-        dialog.showModal();
-      }
     }
     document.addEventListener("keydown", scrollRegion);
     document.addEventListener("click", onClick);
@@ -134,16 +129,7 @@ export function ArticleTools() {
       for (const input of filters) input.removeEventListener("input", filter);
     };
   }, []);
-  return (
-    <dialog
-      aria-label="Expanded illustration"
-      id="zoom"
-      onClick={(e) => e.currentTarget.close()}
-    >
-      <InteractiveButton>Close ×</InteractiveButton>
-      <div />
-    </dialog>
-  );
+  return <DiagramViewer />;
 }
 
 export function ReadingChoice() {

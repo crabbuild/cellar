@@ -1,6 +1,8 @@
 # Fleet durability
 
-A Fleet owner can use durable follower log proof before the write appears in object storage. The exact replica policy and disk placement determine what failures the deployment can tolerate.
+See how a Fleet owner can prove a write from durable follower logs while the bucket upload is still pending.
+
+The exact replica policy and disk placement determine what failures the deployment can tolerate.
 
 ## Follow a write
 

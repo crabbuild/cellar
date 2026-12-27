@@ -1,6 +1,8 @@
 # Local development storage
 
-Use the local store to test names, isolation and persistence across process restarts without provisioning a bucket. It lives on the development machine.
+Restart a local counter to see what stays on disk and what a second machine would need to recover it.
+
+The local store lives on the development machine.
 
 ## Run a restart check
 

@@ -1,6 +1,6 @@
 # Build
 
-Design a mutation that remains safe when a client sends the same request twice.
+Build a handler that returns the original result when a client repeats a command.
 
 ## Reproduce a lost response
 

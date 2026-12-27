@@ -7,7 +7,7 @@ export default function Missing() {
       <Unplug size={54} data-visual="missing" />
       <h1>Page not found</h1>
       <p>
-        Check the address, open search or return to the{" "}
+        Search for a method or guide, or browse the{" "}
         <Link prefetch={false} className="text-link" href="/docs/">
           documentation index
         </Link>

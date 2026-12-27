@@ -1,6 +1,8 @@
 # Choose a durability model
 
-What must survive before a write can succeed? Start with the host and storage path. For Raft, choose how much proof the caller needs for each command.
+Choose the evidence a host must collect before telling a caller its write succeeded.
+
+For Raft, choose how much proof the caller needs for each command.
 
 | Path | Before a successful write response | A failure to plan for |
 | --- | --- | --- |

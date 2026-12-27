@@ -1,6 +1,8 @@
 # From checkout to a running node
 
-Walk through a native release in an isolated staging environment. Start with the counter and a test store. Keep the current executable and its configuration until the new version has passed acceptance.
+Take a native build through staging, start a node and check that it can serve requests.
+
+Start with the counter and a test store. Keep the current executable and its configuration until the new version has passed acceptance.
 
 ## Prepare the candidate
 

@@ -1,6 +1,6 @@
 # Operate
 
-Start an incident review with one request and identify the last point for which you have evidence.
+Trace one request through logs, health checks and storage evidence to decide how to recover service.
 
 ## Triage a write that timed out
 

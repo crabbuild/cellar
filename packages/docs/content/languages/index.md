@@ -1,6 +1,8 @@
 # Languages and runtimes
 
-Choose where your handlers run. The native host owns routing, activation, state and output proof across these application models.
+Compare native Rust handlers with trusted Python and JavaScript code hosted by Cellar.
+
+The native host owns routing, activation, state and output proof across these application models.
 
 | Path | Packaging boundary | Best starting point |
 | --- | --- | --- |

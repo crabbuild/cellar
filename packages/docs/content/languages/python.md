@@ -1,6 +1,6 @@
 # Python with CPython
 
-Embed trusted Python code in the Rust host when application logic depends on the Python ecosystem.
+Run trusted Python inside the native host and use the current invocation to reach cell state.
 
 ## Build a handler
 

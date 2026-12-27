@@ -395,10 +395,12 @@
   }
   .write-trace .write-state text,
   .write-trace .return-label {
-    font-size: 18px;
+    font:
+      550 21px Source,
+      sans-serif;
   }
   .write-trace text {
-    font-size: 20px;
+    font-size: 22px;
   }
   .directory .dir-grid {
     gap: 0;
@@ -466,5 +468,105 @@
   }
   .filters {
     gap: 8px;
+  }
+}
+
+/* Let the central section map own navigation while it is visible. */
+@media screen and (scripting: enabled) {
+  article:has([data-active="true"] .record-map) + .doc-outline .outline-topics {
+    display: none;
+  }
+  article:has([data-active="true"] .record-map) + .doc-outline .shortcuts {
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+}
+.record-map details {
+  padding: 0 18px 12px;
+}
+.record-map details:not([open]) {
+  padding-bottom: 0;
+}
+.record-map summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 48px;
+  padding-block: 10px;
+  list-style: none;
+}
+.record-map summary::-webkit-details-marker {
+  display: none;
+}
+.record-map summary svg {
+  flex: none;
+  color: var(--muted);
+}
+.record-map details[open] {
+  background: var(--panel);
+}
+.record-map details[open] svg {
+  transform: rotate(180deg);
+}
+.record-map details p {
+  margin-top: 0;
+}
+.record-map details a {
+  display: inline-block;
+  padding-block: 6px;
+}
+.flow-node {
+  font: 600 16px var(--mono);
+}
+.flow button {
+  min-height: 44px;
+}
+.docs-shell h1,
+.hero h1 {
+  text-wrap: balance;
+}
+.summary {
+  text-wrap: pretty;
+  max-width: 62ch;
+}
+@media (max-width: 800px), (pointer: coarse) {
+  .bar .icon,
+  .bar .search-btn {
+    min-height: 44px;
+    min-width: 44px;
+  }
+  .mobile-toc a,
+  .mobile-toc summary,
+  .doc-source a,
+  .view-links a,
+  .codebar button,
+  .source-tabs button,
+  .source-example .codebar a,
+  .reading-choice,
+  .reading-more summary,
+  .reading-expand,
+  .flow-buttons button,
+  .lab button,
+  .map-title button,
+  .map-servers button,
+  .write-stages button,
+  .mini-choice button,
+  .directory-pages button,
+  .reset-demo,
+  .filters button,
+  .demo-switch,
+  .guide-figure summary,
+  .article-content figure summary {
+    min-height: 44px;
+    align-content: center;
+  }
+  .codebar button,
+  .lab button {
+    min-width: 44px;
+  }
+  .bar .icon {
+    padding-inline: 0;
   }
 }

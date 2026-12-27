@@ -40,6 +40,7 @@
   --shadow: 0 12px 38px #243f730d;
 }
 .dark {
+  color-scheme: dark;
   --paper: #0e192b;
   --ink: #eef5ff;
   --muted: #afc1dd;
@@ -250,7 +251,7 @@ kbd {
   border-color: var(--blue);
 }
 kbd {
-  font-size: 11px;
+  font-size: 13px;
   margin-left: 18px;
   border: 1px solid var(--line);
   background: var(--paper);
@@ -464,7 +465,9 @@ body:has(dialog[open]) {
   overflow: visible;
 }
 .schematic-label {
-  font: 14px var(--mono);
+  font:
+    600 19px Source,
+    sans-serif;
   fill: var(--ink);
 }
 .signal {
@@ -491,7 +494,7 @@ body:has(dialog[open]) {
 }
 .cell-scene small {
   color: var(--blue);
-  font: 11px/1.5 var(--mono);
+  font: 13px/1.5 var(--mono);
 }
 .cell-scene strong,
 .cell-scene span {
@@ -928,21 +931,6 @@ td {
   color: var(--shiki-dark) !important;
   background-color: var(--shiki-dark-bg) !important;
 }
-#zoom {
-  max-width: 96vw;
-  width: fit-content;
-  max-height: 94dvh;
-  margin: auto;
-  padding: 10px;
-}
-#zoom button {
-  display: block;
-  margin: 0 0 8px auto;
-}
-#zoom img {
-  max-width: none;
-  min-width: min(80vw, 950px);
-}
 .doc-source {
   margin-top: 48px;
   font-size: 15px;
@@ -986,10 +974,7 @@ td {
   margin: 0 0 7px;
 }
 .dir-grid p {
-  display: -webkit-box;
-  -webkit-line-clamp: 3;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
+  overflow-wrap: anywhere;
   font-size: 15px;
 }
 .dir-grid small {
@@ -1087,10 +1072,7 @@ td {
   color: var(--muted);
 }
 .step-title {
-  display: -webkit-box;
-  -webkit-line-clamp: 3;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
+  overflow-wrap: anywhere;
 }
 .flow-node {
   display: grid;
@@ -1443,7 +1425,9 @@ td {
     gap: 6px;
   }
   .schematic-label {
-    font-size: 19px;
+    font:
+      600 26px Source,
+      sans-serif;
   }
   .cell-scene {
     margin: 30px -5% 0;
@@ -1964,10 +1948,6 @@ td {
   }
 }
 @media (max-width: 620px) {
-  .write-stages button,
-  .write-stages button:last-child {
-    font-size: 11px;
-  }
   .model-options {
     gap: 10px;
   }
@@ -2133,13 +2113,16 @@ article .home-model p {
   .routing-demo svg text {
     font-family: Source, sans-serif;
     font-weight: 600;
-    font-size: 17px;
+    font-size: 21px;
   }
   .routing-demo svg g[letter-spacing] text {
-    font-size: 14px;
+    font-size: 21px;
+    letter-spacing: 0;
   }
   .proof-demo figure > svg text {
-    font-size: 17px;
+    font:
+      550 21px Source,
+      sans-serif;
   }
 }
 
@@ -2257,7 +2240,9 @@ article .home-model p {
   }
   .write-stages button,
   .write-stages button:last-child {
-    font-size: clamp(10px, 2.8vw, 12px);
+    font:
+      580 13px/1.4 Source,
+      sans-serif;
   }
   .cell-scene .row {
     flex-direction: column;

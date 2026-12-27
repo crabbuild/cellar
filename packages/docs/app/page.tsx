@@ -76,12 +76,11 @@ export default function Home() {
               <ArrowUpRight size={14} />
             </Link>
             <h1>
-              Build at scale, <em>cell by cell.</em>
+              One database <em>per cell.</em>
             </h1>
             <p>
-              Give each account, room or job its own SQLite database. Cellar
-              routes requests, replicates writes and recovers state for your
-              Rust application.
+              Model each account, room or job as a named cell in Rust. Cellar
+              routes requests to its owner and keeps its SQLite state durable.
             </p>
             <div className="row ctas">
               <Link

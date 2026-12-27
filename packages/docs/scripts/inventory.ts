@@ -11,6 +11,7 @@ import {
 } from "../lib/model.ts";
 import { walkthrough } from "../content/exercises.ts";
 import { signature } from "./signatures.ts";
+import { introductions } from "../content/introductions.ts";
 import { primitives } from "../content/primitives.ts";
 
 export const root = resolve("../..");
@@ -52,19 +53,9 @@ function add(
     md.match(/^# (.+)/m)?.[1] ??
     sections[section]
   ).replaceAll("`", "");
-  const paragraph =
-    md
-      .split(/\n\s*\n/)
-      .find((s) => /^[A-Za-z]/.test(s) && !s.startsWith("Status:")) ?? "";
-  const summary =
-    options.summary ??
-    paragraph
-      .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
-      .replace(/[`*]/g, "")
-      .replace(/\s+/g, " ")
-      .replace(/^Purpose: /, "")
-      .split(/(?<=\.) /)[0]
-      .slice(0, 220);
+  const summary = options.summary ?? introductions[slug];
+  if (!summary || summary.length > 160 || !/[.!?]$/.test(summary))
+    throw Error("Write a short introduction for " + slug);
   entries.push({ ...options, slug, section, md, title, summary });
   if (options.source) sources.set(options.source, slug);
 }
@@ -131,7 +122,6 @@ for (const doc of catalog.documents) {
     title,
     kind,
     group,
-    summary: doc.summary,
     scene: flows[flowPages[slug]],
   });
 }
@@ -139,7 +129,9 @@ for (const p of readdirSync("content", { recursive: true, encoding: "utf8" })
   .filter((p) => p.endsWith(".md"))
   .sort()) {
   const slug = p === "index.md" ? "" : strip(p).replace(/\/index$/, "");
-  add(slug, { source: "packages/docs/content/" + p, kind: "Guide" });
+  const source = "packages/docs/content/" + p;
+  const md = read(source);
+  add(slug, { source, md, kind: "Guide", summary: md.split("\n\n")[1].trim() });
 }
 for (const [id, scene] of Object.entries(flows)) {
   const guide = Object.keys(flowPages).find((s) => flowPages[s] === id)!;
@@ -158,7 +150,6 @@ for (const [id, scene] of Object.entries(flows)) {
     ")";
   add("architecture/" + id + "-flow", {
     title: scene.name,
-    summary: scene.steps[0].description,
     kind: "Interactive flow",
     scene,
     md,
@@ -247,8 +238,6 @@ for (const p of [...tracked].sort()) {
 add("examples", {
   source: "examples/README.md",
   title: "Example library",
-  summary:
-    "Find a working application by task, runtime or infrastructure. Each recipe includes the source and its own setup instructions.",
 });
 for (const [slug, p] of Object.entries({
   "languages/typescript": "packages/cellar-sdk/README.md",
@@ -360,4 +349,6 @@ for (const entry of inventory)
 for (const section of Object.keys(sections))
   if (!used.has(section))
     throw Error("Missing collection guide for " + section);
+for (const slug of Object.keys(introductions))
+  if (!used.has(slug)) throw Error("Stale introduction for " + slug);
 export { entries };

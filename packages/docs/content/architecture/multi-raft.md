@@ -1,6 +1,8 @@
 # Multi-Raft architecture
 
-Multi-Raft is an experimental way to replicate cells across independent groups of servers. A physical node can participate in many Raft groups. Each group orders its own history. Multiple logical cells can share that history while keeping separate SQLite databases, versions and command receipts.
+Explore the experimental design that splits a fleet into independent Raft groups. Take a node offline to test quorum.
+
+A physical node can participate in many Raft groups. Each group orders its own history. Multiple logical cells can share that history while keeping separate SQLite databases, versions and command receipts.
 
 ## Follow a named command
 

@@ -1,6 +1,6 @@
 # Contribute
 
-Begin a change by describing what a caller can observe before and after it.
+Describe the behavior a caller will observe, find the owning component and choose a test for the change.
 
 ## Turn a failure into a test
 

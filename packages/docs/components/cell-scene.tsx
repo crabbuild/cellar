@@ -81,7 +81,7 @@ function Stack({
                   x="24"
                   y="34"
                   textAnchor="middle"
-                  fontSize="29"
+                  fontSize="37"
                   fontWeight="700"
                   fill={active ? "white" : "#4975d9"}
                 >

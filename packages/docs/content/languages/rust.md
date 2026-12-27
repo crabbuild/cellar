@@ -1,6 +1,6 @@
 # Native Rust
 
-Use the Rust SDK to define handlers and ship a compiled application with its own factories.
+Define a handler, register its factory and package both in a native executable.
 
 ## Register an application
 

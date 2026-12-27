@@ -1,6 +1,6 @@
 # Quorum durability
 
-Use Quorum when a Raft command may return after commit and durable image publication, while archive coverage catches up separately.
+A Raft write can return after commit and durable image publication while the archive catches up.
 
 ## What two of three means
 

@@ -1,5 +1,7 @@
 # Core concepts
 
+Learn how a business name identifies a cell, how it gets an owner and how long a handler can run.
+
 Start with [cellularization](cellularization.md). Identify what must change together, then give each independent instance of that rule a stable name.
 
 ## Model a cart

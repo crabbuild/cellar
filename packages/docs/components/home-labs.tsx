@@ -151,8 +151,8 @@ export function IdentityDemo({ inGuide = false }: { inGuide?: boolean }) {
               <path
                 d={
                   i === 2
-                    ? "M178 207H205V194H220"
-                    : "M178 " +
+                    ? "M191 207H205V194H220"
+                    : "M191 " +
                       (65 + 54 * i) +
                       "H194Q204 " +
                       (65 + 54 * i) +
@@ -165,16 +165,16 @@ export function IdentityDemo({ inGuide = false }: { inGuide?: boolean }) {
                 strokeWidth="2"
               />
               <rect
-                x="14"
+                x="5"
                 y={i === 2 ? 187 : 45 + 54 * i}
-                width="164"
+                width="186"
                 height="40"
                 rx="6"
                 stroke={binding === i ? "var(--blue)" : "var(--line)"}
                 fill={binding === i ? "var(--soft)" : "var(--paper)"}
               />
               <text
-                x="96"
+                x="98"
                 y={i === 2 ? 212 : 70 + 54 * i}
                 textAnchor="middle"
                 fontSize="15"
@@ -232,7 +232,7 @@ export function IdentityDemo({ inGuide = false }: { inGuide?: boolean }) {
           })}
           <path
             d={
-              "M178 " +
+              "M191 " +
               [65, 119, 207][binding] +
               "H204V" +
               (active < 2 ? 91 : 194) +

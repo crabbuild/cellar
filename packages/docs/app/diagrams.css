@@ -1,0 +1,162 @@
+/* Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. */
+.diagram {
+  position: relative;
+  display: block;
+  background: var(--shade);
+  color: var(--ink);
+  font:
+    500 16px/1.4 Source,
+    sans-serif;
+}
+.article-content .diagram {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  margin-block: 16px 8px;
+}
+.diagram [data-zoom] {
+  display: block;
+  min-height: 44px;
+  padding-top: 44px;
+  cursor: zoom-in;
+}
+.diagram-open,
+.diagram [data-switch] {
+  position: absolute;
+  top: 0;
+  padding-inline: 14px;
+  height: 44px;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--blue);
+}
+.diagram-open {
+  right: 0;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.diagram [data-switch] {
+  left: 0;
+}
+.diagram [data-switch]:hover,
+.diagram [data-zoom]:hover .diagram-open {
+  text-decoration: underline;
+}
+.diagram [data-zoom] img {
+  width: 100%;
+  height: auto;
+  max-height: 510px;
+  object-fit: contain;
+  margin: 0;
+}
+.diagram-lines {
+  display: block;
+  overflow-wrap: anywhere;
+  padding: 4px 18px 16px;
+}
+.diagram-lines [role="listitem"] {
+  display: flex;
+  gap: 14px;
+  position: relative;
+  padding-block: 6px;
+  font-weight: 600;
+}
+.diagram-lines [role="listitem"]::before {
+  content: "";
+  flex: 0 0 10px;
+  height: 10px;
+  margin-top: 6px;
+  background: var(--paper);
+  border: 2px solid var(--blue);
+  border-radius: 50%;
+}
+.diagram-lines [role="listitem"]:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  top: 22px;
+  bottom: -12px;
+  left: 4px;
+  width: 2px;
+  background: var(--dot);
+}
+.diagram-detail {
+  display: block;
+  color: var(--muted);
+  font-weight: 450;
+}
+@media screen and (scripting: enabled) {
+  .diagram-lines {
+    max-height: min(50dvh, 410px);
+    overflow: auto;
+  }
+  .diagram:not([data-mode="text"]) .diagram-lines,
+  .diagram[data-mode="text"] img {
+    display: none;
+  }
+}
+#zoom {
+  margin: auto;
+  width: min(96vw, 1500px);
+  max-width: none;
+  height: 92dvh;
+  max-height: none;
+  padding: 0;
+}
+#zoom[open] {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+}
+.zoom-tools {
+  display: flex;
+  align-items: center;
+  padding: 4px;
+  border-bottom: 1px solid var(--line);
+}
+.zoom-tools button {
+  min-width: 44px;
+  min-height: 44px;
+  display: grid;
+  place-items: center;
+  color: var(--blue);
+  border-radius: 9px;
+  font-size: 16px;
+}
+.zoom-tools button:last-child {
+  margin-left: auto;
+}
+.zoom-tools button:hover {
+  background: var(--soft);
+}
+.zoom-tools output {
+  font: 500 14px var(--mono);
+  text-align: center;
+  min-width: 5ch;
+}
+.zoom-area {
+  min-width: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--shade);
+  display: flex;
+}
+.zoom-area:focus-visible,
+.diagram-lines:focus-visible,
+.diagram [data-zoom]:focus-visible {
+  outline-offset: -3px;
+}
+.zoom-area img {
+  flex: none;
+  margin: auto;
+  width: calc(var(--scale) * var(--size));
+  max-width: none;
+  height: auto;
+}
+@media print {
+  .diagram-open,
+  .diagram button {
+    display: none;
+  }
+  .diagram [data-zoom] {
+    padding: 0;
+  }
+}
