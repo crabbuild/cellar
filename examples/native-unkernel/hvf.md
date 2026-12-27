@@ -13,8 +13,11 @@ cargo build --locked -p cellar-container --features unkernel-hvf --example unker
 python3 tools/qualification/unkernel/hvf.py target/debug/examples/unkernel-hvf
 ```
 
-The [probe](hvf.rs) requires hardware syscall exits from two successive guests.
-It signs a private copy for testing. `Image::compile_hvf` requires the set R
+The [probe](hvf.rs) interrupts a busy loop, then requires hardware syscall exits
+from two successive guests and times each boot, command and retirement.
+It signs a private copy for testing.
+
+`Image::compile_hvf` requires the set R
 `smp.wasm` digest and refuses unsupported hosts. Use the portable image for
 templates, volumes and durable workspaces. Hardware writes bypass Wasm
 dirty tracking, so this profile rejects checkpoint capture and restore.

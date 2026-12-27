@@ -31,7 +31,7 @@ pub struct Image {
     cpus: u32,
     hardware: bool,
     #[cfg(feature = "unkernel-hvf")]
-    native_syscalls: Arc<std::sync::atomic::AtomicU64>,
+    native: Arc<super::hvf::Control>,
     engine: Engine,
     kernel: Module,
     initrd: Arc<[u8]>,
@@ -107,7 +107,8 @@ impl Image {
     /// Cumulative hardware syscall exits from completed guests of this image.
     #[cfg(feature = "unkernel-hvf")]
     pub fn native_syscalls(&self) -> u64 {
-        self.native_syscalls
+        self.native
+            .syscalls
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
@@ -297,7 +298,7 @@ impl Image {
             cpus,
             hardware,
             #[cfg(feature = "unkernel-hvf")]
-            native_syscalls: Arc::default(),
+            native: Arc::default(),
             engine,
             kernel,
             initrd: initrd.context("missing unkernel initramfs")?,
@@ -335,6 +336,10 @@ impl Image {
     }
 
     pub(super) fn interrupt(&self) {
+        #[cfg(feature = "unkernel-hvf")]
+        if self.hardware {
+            self.native.interrupt();
+        }
         self.engine.increment_epoch();
     }
 
@@ -399,10 +404,7 @@ impl Image {
         }
         #[cfg(feature = "unkernel-hvf")]
         let _native = if self.hardware {
-            Some(super::hvf::enter(
-                memory.clone(),
-                self.native_syscalls.clone(),
-            )?)
+            Some(super::hvf::enter(memory.clone(), self.native.clone())?)
         } else {
             None
         };

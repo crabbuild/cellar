@@ -10,11 +10,25 @@ use std::{
     rc::Rc,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc,
+        Arc, Mutex,
     },
 };
-use wasmkernel_lane::{contract, Lane, LaneCpu, LaneOptions, RUN_FATAL};
+use wasmkernel_lane::{contract, Kicker, Lane, LaneCpu, LaneOptions, RUN_FATAL};
 use wasmtime::{SharedMemory, Val};
+
+#[derive(Default)]
+pub(super) struct Control {
+    pub syscalls: AtomicU64,
+    active: Mutex<Option<Kicker>>,
+}
+
+impl Control {
+    pub fn interrupt(&self) {
+        if let Some(handle) = self.active.lock().unwrap().as_ref() {
+            handle.kick(0);
+        }
+    }
+}
 
 // Field order is significant. Destroy the thread-affine CPU, then its VM,
 // before releasing the last handle to the Wasmtime mapping.
@@ -22,7 +36,7 @@ struct Machine {
     cpu: Option<LaneCpu>,
     lane: Arc<Lane>,
     _memory: SharedMemory,
-    syscalls: Arc<AtomicU64>,
+    control: Arc<Control>,
 }
 
 thread_local! {
@@ -37,13 +51,14 @@ impl Drop for Guard {
         CURRENT.with(|slot| {
             if let Some(machine) = slot.take() {
                 let exits = machine.lane.stats().exits_syscall;
-                machine.syscalls.fetch_add(exits, Ordering::Release);
+                machine.control.active.lock().unwrap().take();
+                machine.control.syscalls.fetch_add(exits, Ordering::Release);
             }
         });
     }
 }
 
-pub(super) fn enter(memory: SharedMemory, syscalls: Arc<AtomicU64>) -> Result<Guard> {
+pub(super) fn enter(memory: SharedMemory, control: Arc<Control>) -> Result<Guard> {
     CURRENT.with(|slot| {
         ensure!(slot.borrow().is_none(), "nested native guest");
         let len = memory.data_size();
@@ -57,11 +72,12 @@ pub(super) fn enter(memory: SharedMemory, syscalls: Arc<AtomicU64>) -> Result<Gu
         // one vCPU, no host-backed checkpoint remaps and no retained slices.
         let lane = unsafe { Lane::open(base, len, 1, LaneOptions::default()) }
             .map_err(|reason| anyhow::anyhow!("cannot open native guest: {reason}"))?;
+        *control.active.lock().unwrap() = Some(lane.kicker());
         slot.replace(Some(Machine {
             cpu: None,
             lane,
             _memory: memory,
-            syscalls,
+            control,
         }));
         Ok(Guard(PhantomData))
     })

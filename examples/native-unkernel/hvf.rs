@@ -5,7 +5,7 @@ mod host;
 use anyhow::{ensure, Context as _, Result};
 use cellar::sdk::{http::Response, Cell, Context, HandlerFuture, Invocation, Output};
 use cellar_container::{
-    unkernel::{Config, Image, Job, Unkernel},
+    unkernel::{CommandTimeout, Config, Image, Job, Unkernel},
     Ownership,
 };
 use host::{Host, CLASS};
@@ -21,9 +21,21 @@ impl Cell for Probe {
                 return Ok(Output::Done);
             }
             let mut exits = Vec::new();
+            let mut elapsed = Vec::new();
+            let busy =
+                Job::new(["sh", "-ec", "while :; do :; done"]).timeout(Duration::from_secs(2));
+            let error = self.0.run(&ctx, busy).await.unwrap_err();
+            ensure!(
+                error.is::<CommandTimeout>() && self.0.active_guests() == 0,
+                "failed to retire timed-out native guest: {error:#}"
+            );
             for _ in 0..2 {
+                let before = cellar::asyncrt::instant();
                 let start = self.1.native_syscalls();
-                let output = self.0.run(&ctx,Job::new(["sh","-ec","test ! -e /tmp/prior; echo x >/tmp/prior; uname -s; i=0; while [ $i -lt 1000 ]; do i=$((i+1)); done; echo $i"])).await?;
+                let script = "test ! -e /tmp/prior; echo x >/tmp/prior; uname -s; \
+                              i=0; while [ $i -lt 1000 ]; do i=$((i+1)); done; echo $i";
+                let output = self.0.run(&ctx, Job::new(["sh", "-ec", script])).await?;
+                elapsed.push(before.elapsed().as_micros());
                 ensure!(
                     output.exit_code == 0
                         && output.stdout == b"Linux\n1000\n"
@@ -38,8 +50,10 @@ impl Cell for Probe {
                 exits.push(n);
             }
             Ok(Output::Http(
-                Response::from_json(&json!({"engine":"hvf","syscall_exits":exits}))?
-                    .into_http(&ctx)?,
+                Response::from_json(
+                    &json!({"engine":"hvf","syscall_exits":exits,"boot_run_retire_us":elapsed}),
+                )?
+                .into_http(&ctx)?,
             ))
         })
     }
