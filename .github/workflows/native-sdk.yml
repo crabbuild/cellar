@@ -435,11 +435,12 @@ jobs:
             --ignored --exact --test-threads=1 --nocapture \
             workspaces::scale::pressure::retained_regions_under_pressure \
             gateway_resume::pressure::sustained_gateway \
+            workspaces::scale::extended_volume \
             workspaces::scale::parallel_guests workspaces::scale::large_io \
             workspaces::workspace_restart_forks_idle_pressure_fencing_and_templates \
             workspaces::incremental::workspace_forks_under_load gateway_resume::gateway_mixed_load \
             2>&1 | tee "$RUNNER_TEMP/scale.log"
-          grep -F 'test result: ok. 7 passed;' "$RUNNER_TEMP/scale.log"
+          grep -F 'test result: ok. 8 passed;' "$RUNNER_TEMP/scale.log"
           sed -n 's/.*volume_rotation //p' "$RUNNER_TEMP/scale.log" > "$RUNNER_TEMP/volume-rotation.json"
           jq -se 'length == 1 and .[0].seconds >= 60 and .[0].writes >= 16 and .[0].bytes > 0' "$RUNNER_TEMP/volume-rotation.json"
           sed -n 's/.*gateway_load //p' "$RUNNER_TEMP/scale.log" > "$RUNNER_TEMP/gateway.jsonl"
