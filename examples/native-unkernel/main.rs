@@ -376,7 +376,7 @@ fn main() -> Result<()> {
         .build()?;
     let records = runtime.block_on(async {
         let method = if compute.is_some() { "POST" } else { "GET" };
-        let host = Host::start(directory, 1, move || {
+        let host = Host::start(directory, 1, 20, move || {
             Arc::new(JobLog {
                 compute: compute.clone(),
                 receipt: receipt.clone(),

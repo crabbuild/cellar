@@ -104,7 +104,7 @@ fn main() -> Result<()> {
             .enable_all()
             .build()?
             .block_on(async {
-                let host = Host::start(directory.path().into(), 1, move || {
+                let host = Host::start(directory.path().into(), 1, seconds * 2 + 10, move || {
                     Arc::new(Probe(worker.clone()))
                 })
                 .await?;
@@ -131,7 +131,7 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?
         .block_on(async {
-            let host = Host::start(directory.path().into(), 1, move || {
+            let host = Host::start(directory.path().into(), 1, seconds, move || {
                 Arc::new(Worker(runtime.clone(), job.clone()))
             })
             .await?;

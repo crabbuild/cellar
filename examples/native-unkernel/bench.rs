@@ -357,7 +357,7 @@ fn main() -> Result<()> {
     let compute = provider.clone();
     let host_start = Instant::now();
     let (host_us, results) = runtime.block_on(async {
-        let host = Host::start(directory.path().into(), cells, move || {
+        let host = Host::start(directory.path().into(), cells, 20, move || {
             Arc::new(Probe {
                 adapter: adapter.clone(),
                 compute: compute.clone(),
