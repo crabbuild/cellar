@@ -9,13 +9,14 @@ import math
 import os
 from pathlib import Path
 import platform
+import statistics
 import subprocess
 import sys
 import tempfile
 import time
 
 HERE = Path(__file__).resolve().parent
-REVISION = "2f9781eb6bd635484e8c192a362b398fe7aaef22"
+REVISION = "a408422b3b9c9a128c008f52723acf18e94e69fa"
 SET = "kernels-d972500-d7.1-wkcpu.2-vdso.2-fence.1"
 DIGESTS = {
     "smp.wasm": "ffa97f46e8530b18dd949fd2c2df3ae2519d7ed8e3f4673e2ed754f82998db6c",
@@ -23,7 +24,7 @@ DIGESTS = {
     "SHA256SUMS": "61d4410086bd5d5dbeedbb6fc24f4e8c94adc419e73f2e46eda2c6f746441cd2",
 }
 METRICS = ("warm_us", "prepared_uname_close_us", "fork_handle_us",
-           "fork_write_save_us", "reopen_read_save_us")
+           "fork_write_save_us", "reopen_read_save_us", "shell_loop_us")
 
 
 def digest(path):
@@ -51,7 +52,11 @@ def reference(root):
             raise ValueError(f"unexpected digest for {name}")
     example = root / "crates/wasmkernel-sandbox/examples/cellar_reference.rs"
     example.parent.mkdir(exist_ok=True)
-    example.write_bytes((HERE / "reference.rs").read_bytes())
+    source = (HERE / "reference.rs").read_bytes()
+    if example.is_symlink():
+        raise ValueError("unexpected symlink at reference adapter path")
+    if not example.exists() or example.read_bytes() != source:
+        example.write_bytes(source)
     subprocess.run(["cargo", "+1.98.1", "build", "--release", "--locked", "-j1",
                     "-p", "wasmkernel-sandbox", "--example", "cellar_reference"],
                    cwd=root, check=True)
@@ -71,8 +76,10 @@ def measure(binary, kernel, directory, rounds, cpus):
         elapsed = time.monotonic() - start
         output.seek(0)
         rows = json.load(output)
-    if (len(rows) != rounds or any(len(row) != len(METRICS) or
-            any(type(v) is not int or v < 0 for v in row) or row[2] > row[3] for row in rows)):
+    if (not isinstance(rows, list) or len(rows) != rounds or
+            any(not isinstance(row, list) or len(row) != len(METRICS) or
+                any(type(v) is not int or v < 0 for v in row) or row[2] > row[3]
+                for row in rows)):
         raise ValueError("invalid benchmark samples")
     return dict(seconds=elapsed, cpu_seconds=stats.ru_utime + stats.ru_stime,
                 peak_rss_bytes=stats.ru_maxrss * (1 if sys.platform == "darwin" else 1024),
@@ -81,8 +88,11 @@ def measure(binary, kernel, directory, rounds, cpus):
 
 def summarize(runs):
     rows = [row for run in runs for row in run["samples"]]
-    return {name: {f"p{p}": sorted(values)[math.ceil(len(rows) * p / 100) - 1]
+    latencies = {name: {f"p{p}": sorted(values)[math.ceil(len(rows) * p / 100) - 1]
                    for p in (50, 95, 99)} for name, values in zip(METRICS, zip(*rows))}
+    return dict(latencies, observations=len(rows),
+                mean_peak_mib=statistics.mean(run["peak_rss_bytes"] for run in runs) / 2**20,
+                mean_cpu_seconds=statistics.mean(run["cpu_seconds"] for run in runs))
 
 
 def main():
