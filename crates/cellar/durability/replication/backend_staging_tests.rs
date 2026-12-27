@@ -262,8 +262,8 @@ async fn a_bundle_goes_on_behind_a_merge_that_overtakes_it() -> anyhow::Result<(
     .await
 }
 
-/// A deleted facet can return under the same name and epoch, and its new cuts
-/// then take the names of the old ones.
+/// A stream can start again at the same epoch, and its new cuts then take the
+/// names of the old ones.
 #[tokio::test]
 async fn work_that_outlives_a_cell_leaves_its_successor_alone() -> anyhow::Result<()> {
     in_domain(async {

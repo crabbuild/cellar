@@ -16,6 +16,7 @@ fn retained(table: &str) -> bool {
         table,
         "__sys_cell_metadata"
             | "__sys_cell_facet_names"
+            | facet_incarnations::TABLE
             | "__sys_cell_wake"
             | "__sys_cell_alarm"
             | "__sys_work"

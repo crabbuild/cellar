@@ -7,11 +7,12 @@
 use super::concurrency::{CallTask, Cancellation};
 use super::*;
 use crate::host_facets::{self, FacetHost, FacetStart};
-use crate::host_gates::{await_egress_gate, egress_gate_request};
+use crate::host_gates::{await_egress_gate, egress_gate_request, EgressGate};
 use crate::http_streams::RequestBodyGuard;
+use crate::storage::{facet_incarnations, StorageIdentity};
 use cellar_native::clone::{encode, Object, StructuredValue, Value};
 use futures_util::FutureExt;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Weak;
 use tokio::sync::watch;
 
@@ -187,9 +188,14 @@ struct Starting {
 
 struct Record {
     storage_name: String,
+    /// What the latest deletion of the name recorded, if it was ever deleted.
+    incarnation: Option<String>,
     name: String,
     owner: String,
     aborted: Mutex<Option<Arc<StructuredValue>>>,
+    /// Set with `aborted`, for the host, which must not open this record's
+    /// database once its replacement can.
+    closed: Arc<AtomicBool>,
     starting: Mutex<Starting>,
     barrier: Option<Completion<()>>,
 }
@@ -389,6 +395,19 @@ fn inherited_id(context: &Context) -> Result<StructuredValue> {
 }
 
 impl Record {
+    /// Where the host keeps this facet: the parent and the name below it. A
+    /// recreated facet lives in its incarnation, one level below its name, so
+    /// one prefix still covers every database that the name ever had.
+    fn place(&self, mut parent: StorageIdentity) -> (StorageIdentity, String) {
+        match &self.incarnation {
+            Some(incarnation) => {
+                parent.facet_path.push(self.storage_name.clone());
+                (parent, incarnation.clone())
+            }
+            None => (parent, self.storage_name.clone()),
+        }
+    }
+
     fn check(&self) -> Result<()> {
         if let Some(reason) = self.aborted.lock().unwrap().clone() {
             return Err(AbortError { reason }.into());
@@ -493,7 +512,10 @@ impl Facets {
         self.lifecycle(context, name, reason, false)
     }
 
-    /// Retire the live facet and delete its durable subtree.
+    /// Retire the live facet and delete its durable subtree. The deletion is
+    /// durable before any of it goes, so a facet is never left with a part of
+    /// its rows, and a later facet of the same name starts empty. Call it
+    /// outside a storage transaction, which could still roll back.
     pub fn delete(&self, context: &Context, name: &str) -> HandlerFuture<()> {
         self.lifecycle(
             context,
@@ -538,6 +560,7 @@ impl State {
             });
         }
         let storage_name = self.storage_name(context, &name)?;
+        let incarnation = facet_incarnations::current(&self.scope, &storage_name)?;
         if context.facet().is_none() {
             context.storage()?.tx(|tx| {
                 tx.system_sql(
@@ -550,9 +573,11 @@ impl State {
         entries.next += 1;
         let record = Arc::new(Record {
             storage_name,
+            incarnation,
             name: name.clone(),
             owner: format!("{}:{}", self.owner, entries.next),
             aborted: Mutex::new(None),
+            closed: Arc::default(),
             starting: Mutex::new(Starting {
                 callback: Some(callback),
                 completion: None,
@@ -567,6 +592,30 @@ impl State {
             state: self.clone(),
             record,
         })
+    }
+
+    /// Record a deletion in the parent, and answer the gate that proves it.
+    ///
+    /// Without a replicated stream nothing of a deleted facet can come back,
+    /// so the name keeps its database and no proof is needed.
+    fn record_deletion(
+        &self,
+        context: &Context,
+        parent: &StorageIdentity,
+        storage_name: &str,
+    ) -> Result<Option<EgressGate>> {
+        if !host_facets::has_replicated_facets(parent) {
+            return Ok(None);
+        }
+        // Answers for the event's authority over the parent's storage.
+        context.storage()?.scope()?;
+        facet_incarnations::replace(&self.scope, storage_name)?;
+        let gate = egress_gate_request(&context.io, cellar_logic::Channel::CellRpc);
+        anyhow::ensure!(
+            !matches!(gate, EgressGate::NoCell),
+            "facets.delete: no running cell event can prove the deletion"
+        );
+        Ok(Some(gate))
     }
 
     fn lifecycle(
@@ -589,10 +638,17 @@ impl State {
             // This event already holds the worker turn. Retain its executor
             // through host work without reserving another request admission.
             let pin = owner.retain_worker();
+            // A refused write leaves the facet as it is.
+            let recorded = if delete {
+                self.record_deletion(context, &parent, &storage_name)?
+            } else {
+                None
+            };
             let mut entries = self.entries.lock().unwrap();
             let record = entries.running.remove(name);
             if let Some(record) = &record {
                 *record.aborted.lock().unwrap() = Some(Arc::new(reason));
+                record.closed.store(true, Ordering::Release);
             }
             let previous = entries
                 .barriers
@@ -617,6 +673,7 @@ impl State {
                 completion,
                 serial,
                 storage_name,
+                recorded,
             ))
         })();
         let (
@@ -630,6 +687,7 @@ impl State {
             completion,
             serial,
             storage_name,
+            recorded,
         ) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => return Box::pin(async move { Err(error) }),
@@ -648,18 +706,19 @@ impl State {
                     if let Some(starting) = starting {
                         if let Ok(started) = starting.wait().await {
                             let host = started.class.host(&slot)?;
+                            let (place, name) = record.place(parent.clone());
                             let scope = host_facets::facet_scope(
                                 &started.class.name,
                                 &scope,
                                 &record.owner,
-                                &record.storage_name,
+                                &name,
                             );
-                            let mut path = parent.facet_path.clone();
-                            path.push(record.storage_name.clone());
+                            let mut path = place.facet_path;
+                            path.push(name);
                             host_facets::abort_facet(
                                 host,
                                 scope,
-                                Some((parent.root_scope.clone(), parent.epoch, path)),
+                                Some((place.root_scope, place.epoch, path)),
                             )
                             .await
                             .map_err(anyhow::Error::msg)?;
@@ -667,6 +726,11 @@ impl State {
                     }
                 }
                 if delete {
+                    if let Some(recorded) = recorded {
+                        await_egress_gate(recorded)
+                            .await
+                            .map_err(anyhow::Error::msg)?;
+                    }
                     delete_native_facet(owner, authority, parent, storage_name.clone()).await?;
                 }
                 Ok::<(), anyhow::Error>(())
@@ -700,7 +764,7 @@ impl State {
 pub(crate) async fn delete_native_facet(
     owner: Arc<crate::pool::Slot>,
     authority: Arc<super::Activation>,
-    parent: crate::storage::StorageIdentity,
+    parent: StorageIdentity,
     name: String,
 ) -> Result<()> {
     let deletion = owner
@@ -780,6 +844,7 @@ impl FleetFacet {
             let parent = crate::storage::storage_identity(&facet.state.scope)?
                 .ok_or_else(|| anyhow!("facet parent storage has retired"))?;
             let host = started.class.host(&facet.state.slot)?;
+            let (parent, name) = facet.record.place(parent);
             let prepared = host_facets::prepare_native_facet(
                 host,
                 FacetStart {
@@ -787,10 +852,11 @@ impl FleetFacet {
                     class_name: started.class.name.clone(),
                     parent_scope: facet.state.scope.clone(),
                     owner: facet.record.owner.clone(),
-                    name: facet.record.storage_name.clone(),
+                    name,
                     id_sc: started.id.clone(),
                     props_sc: (*started.class.props).clone(),
                     parent,
+                    closed: facet.record.closed.clone(),
                 },
                 authority,
             );
@@ -843,6 +909,7 @@ impl FleetFacet {
             let parent = crate::storage::storage_identity(&facet.state.scope)?
                 .ok_or_else(|| anyhow!("facet parent storage has retired"))?;
             let host = started.class.host(&facet.state.slot)?;
+            let (parent, name) = facet.record.place(parent);
             let prepared = host_facets::prepare_native_facet(
                 host,
                 FacetStart {
@@ -850,10 +917,11 @@ impl FleetFacet {
                     class_name: started.class.name.clone(),
                     parent_scope: facet.state.scope.clone(),
                     owner: facet.record.owner.clone(),
-                    name: facet.record.storage_name.clone(),
+                    name,
                     id_sc: started.id.clone(),
                     props_sc: (*started.class.props).clone(),
                     parent,
+                    closed: facet.record.closed.clone(),
                 },
                 authority,
             );

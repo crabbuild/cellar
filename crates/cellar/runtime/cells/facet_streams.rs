@@ -164,10 +164,42 @@ impl FacetStreams {
         Ok((path, restored))
     }
 
+    /// The lock that serializes a resident root's opens and deletions.
+    fn opening(&self, root: &str, epoch: u64) -> anyhow::Result<Arc<tokio::sync::Mutex<()>>> {
+        self.0
+            .lock()
+            .expect("facet streams poisoned")
+            .get(root)
+            .filter(|entry| entry.epoch == epoch && !entry.stopping)
+            .map(|entry| entry.opening.clone())
+            .ok_or_else(|| anyhow!("{root} epoch {epoch} is not resident"))
+    }
+
+    /// Take the resident streams at and below `facet` out of their root.
+    fn take(&self, root: &str, epoch: u64, facet: &str) -> anyhow::Result<Vec<String>> {
+        let below = format!("{facet}/");
+        let mut roots = self.0.lock().expect("facet streams poisoned");
+        let entry = roots
+            .get_mut(root)
+            .filter(|entry| entry.epoch == epoch && !entry.stopping)
+            .ok_or_else(|| anyhow!("{root} epoch {epoch} is not resident"))?;
+        let doomed: Vec<String> = entry
+            .streams
+            .iter()
+            .filter(|stream| *stream == facet || stream.starts_with(&below))
+            .cloned()
+            .collect();
+        for stream in &doomed {
+            entry.streams.remove(stream);
+        }
+        Ok(doomed)
+    }
+
     /// Delete a facet's stream and every stream below it, resident or not,
     /// locally and in the bucket. `local` is the facet's local directory.
-    /// Only the root's resident owner deletes: a delete that runs after the
-    /// root moved would remove what the new owner writes.
+    /// Only the root's resident owner deletes, and it leaves the objects of
+    /// later epochs, which a new owner writes if the root moves meanwhile. An
+    /// open that already began finishes first, so its stream goes as well.
     pub(crate) async fn delete(
         &self,
         replication: Option<&Replication>,
@@ -176,31 +208,16 @@ impl FacetStreams {
         epoch: u64,
         names: &[String],
     ) -> anyhow::Result<()> {
+        let opening = self.opening(root, epoch)?;
+        let _opening = opening.lock().await;
         let facet = crate::engine_api::facet_cell(root, names);
-        let below = format!("{facet}/");
-        let doomed: Vec<String> = {
-            let mut roots = self.0.lock().expect("facet streams poisoned");
-            let entry = roots
-                .get_mut(root)
-                .filter(|entry| entry.epoch == epoch && !entry.stopping)
-                .ok_or_else(|| anyhow!("{root} epoch {epoch} is not resident"))?;
-            let doomed: Vec<String> = entry
-                .streams
-                .iter()
-                .filter(|stream| **stream == facet || stream.starts_with(&below))
-                .cloned()
-                .collect();
-            for stream in &doomed {
-                entry.streams.remove(stream);
-            }
-            doomed
-        };
+        let doomed = self.take(root, epoch, &facet)?;
         match replication {
             Some(replication) => {
                 for stream in &doomed {
                     replication.ltx().delete_local(stream, epoch);
                 }
-                replication.ltx().delete_streams(&facet).await
+                replication.ltx().delete_streams(&facet, epoch).await
             }
             None => {
                 let local = local(&facet);
@@ -228,40 +245,16 @@ impl FacetStreams {
             !names.is_empty(),
             "facet cleanup cannot delete its root stream"
         );
-        let opening = self
-            .0
-            .lock()
-            .expect("facet streams poisoned")
-            .get(root)
-            .filter(|entry| entry.epoch == epoch && !entry.stopping)
-            .map(|entry| entry.opening.clone())
-            .ok_or_else(|| anyhow!("{root} epoch {epoch} is not resident"))?;
+        let opening = self.opening(root, epoch)?;
         let _opening = opening.lock().await;
         let facet = crate::engine_api::facet_cell(root, names);
-        let below = format!("{facet}/");
-        let doomed = {
-            let mut roots = self.0.lock().expect("facet streams poisoned");
-            let entry = roots
-                .get_mut(root)
-                .filter(|entry| entry.epoch == epoch && !entry.stopping)
-                .ok_or_else(|| anyhow!("{root} epoch {epoch} is not resident"))?;
-            let doomed = entry
-                .streams
-                .iter()
-                .filter(|stream| **stream == facet || stream.starts_with(&below))
-                .cloned()
-                .collect::<Vec<_>>();
-            for stream in &doomed {
-                entry.streams.remove(stream);
-            }
-            doomed
-        };
+        let doomed = self.take(root, epoch, &facet)?;
         match replication {
             Some(replication) => {
                 for stream in &doomed {
                     replication.ltx().delete_local(stream, epoch);
                 }
-                replication.ltx().delete_streams_batch(&facet).await
+                replication.ltx().delete_streams_batch(&facet, epoch).await
             }
             None => {
                 let filesystem = crate::asyncrt::fs();

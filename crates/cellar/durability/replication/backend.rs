@@ -889,7 +889,8 @@ struct Cell {
     replica: Mutex<Option<Replica<SharedObjectStoreClient>>>,
     /// The cuts that `replica` publishes, for a reader that must not hold up its
     /// next capture. The folder is this cell's while `replica` is open. After a
-    /// close, a recreated facet can number its own cuts from 1 in the same one.
+    /// close, an activation at the same epoch can number its own cuts from 1 in
+    /// the same one.
     staged: cellar_ltx::db::StagedCuts,
     // A checkpoint can stage another LTX after a final capture releases the
     // replica mutex for upload. Reload must retain only that uploaded position.
@@ -1223,6 +1224,25 @@ pub(crate) async fn read_retired_mark(
         Err(cellar_ltx::object_store::Error::NotFound { .. }) => Ok(None),
         Err(error) => Err(error.into()),
     }
+}
+
+/// Whether an object below the stream subtree at `base` belongs to an epoch
+/// after `epoch`. Another owner of the root wrote it, so a deletion that
+/// outlives its own ownership must leave it.
+fn written_after(
+    base: &cellar_ltx::object_store::path::Path,
+    location: &cellar_ltx::object_store::path::Path,
+    epoch: u64,
+) -> bool {
+    let Some(mut parts) = location.prefix_match(base) else {
+        return false;
+    };
+    // Any number of `facets/<name>` pairs, then `ltx/e<epoch>`.
+    parts.any(|part| part.as_ref() == "ltx")
+        && parts
+            .next()
+            .and_then(|part| part.as_ref().strip_prefix('e')?.parse::<u64>().ok())
+            .is_some_and(|written| written > epoch)
 }
 
 /// The most superseded epochs one owner pass summarizes and deletes. A cell
@@ -3843,17 +3863,27 @@ impl LtxRepl {
 
     /// Remove a stream and every stream nested below it, in the bucket and
     /// locally: `ctx.facets.delete()` of a facet and its descendants. The
-    /// caller has removed their resident handles with [`Self::delete_local`].
-    pub(crate) async fn delete_streams(&self, cell: &str) -> anyhow::Result<()> {
+    /// caller owns `epoch` and has removed their resident handles with
+    /// [`Self::delete_local`].
+    pub(crate) async fn delete_streams(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
         use cellar_ltx::object_store::path::Path as ObjPath;
         use futures_util::StreamExt as _;
         use futures_util::TryStreamExt as _;
         self.forget_deleted_tails(cell);
+        // The files go before the first await. A root that restarts here while
+        // the bucket still answers can open a facet below the same directory.
+        let local = self.watch.join(cell);
+        if self.ltx_host.filesystem().metadata(&local).is_ok() {
+            self.ltx_host.remove_dir_all(&local)?;
+        }
         let base = ObjPath::from(format!("{}cells/{cell}", self.prefix));
         let locations: Vec<_> = self
             .store
             .list(Some(&base))
             .map_ok(|meta| meta.location)
+            .try_filter(|location| {
+                futures_util::future::ready(!written_after(&base, location, epoch))
+            })
             .try_collect()
             .await?;
         let mut deleted = self
@@ -3862,16 +3892,16 @@ impl LtxRepl {
         while let Some(result) = deleted.next().await {
             result?;
         }
-        let local = self.watch.join(cell);
-        if self.ltx_host.filesystem().metadata(&local).is_ok() {
-            self.ltx_host.remove_dir_all(&local)?;
-        }
         Ok(())
     }
 
     /// Delete at most 100 replica objects from exactly one facet subtree.
     /// Source cleanup persists the name until an empty tail is observed.
-    pub(crate) async fn delete_streams_batch(&self, cell: &str) -> anyhow::Result<bool> {
+    pub(crate) async fn delete_streams_batch(
+        &self,
+        cell: &str,
+        epoch: u64,
+    ) -> anyhow::Result<bool> {
         use cellar_ltx::object_store::path::Path as ObjPath;
         use futures_util::{StreamExt as _, TryStreamExt as _};
         anyhow::ensure!(
@@ -3883,8 +3913,11 @@ impl LtxRepl {
         let listed = self
             .store
             .list(Some(&base))
-            .take(101)
             .map_ok(|meta| meta.location)
+            .try_filter(|location| {
+                futures_util::future::ready(!written_after(&base, location, epoch))
+            })
+            .take(101)
             .try_collect::<Vec<_>>()
             .await?;
         let complete = listed.len() <= 100;
@@ -3957,10 +3990,10 @@ impl LtxRepl {
 
     /// Drop the undrained tails of a deleted stream and every stream below it.
     /// A tail names rows that the next activation folds into the bucket, so a
-    /// kept tail restores deleted rows into a recreated facet of the same
-    /// name. Its live bucket watermark also stays in each shipped batch that
-    /// carried those rows, and no fold will credit it now, so the deletion
-    /// credits the ending's acknowledged bound.
+    /// kept tail would upload deleted rows again. Its live bucket watermark
+    /// also stays in each shipped batch that carried those rows, and no fold
+    /// will credit it now, so the deletion credits the ending's acknowledged
+    /// bound.
     fn forget_deleted_tails(&self, cell: &str) {
         let below = format!("{cell}/");
         self.dirty_tails.lock().unwrap().retain(|stream, epochs| {
@@ -4005,9 +4038,9 @@ impl LtxRepl {
     /// and every later batch until the next epoch (denoland/celld#246). The
     /// position staged at the close bounds every row a capture can ship from
     /// this handle, so crediting it releases every such batch. No undrained
-    /// tail is recorded, because a fold would restore the deleted rows into a
-    /// recreated facet. [`Self::discard`] must not credit the same way: a reset
-    /// cell's acknowledged rows still need that fold.
+    /// tail is recorded, because a fold would upload the deleted rows again.
+    /// [`Self::discard`] must not credit the same way: a reset cell's
+    /// acknowledged rows still need that fold.
     pub(crate) fn delete_local(&self, cell: &str, epoch: u64) {
         let removed = self
             .cells
@@ -6798,7 +6831,7 @@ mod source_facet_cleanup_tests {
                     (0, Some(5), false),
                     (0, None, true),
                 ] {
-                    assert_eq!(backend.delete_streams_batch(&facet).await?, complete);
+                    assert_eq!(backend.delete_streams_batch(&facet, 1).await?, complete);
                     let objects = store.list(Some(&prefix)).try_collect::<Vec<_>>().await?;
                     assert_eq!(objects.len(), remaining);
                     if let Some(count) = local_files {
@@ -6822,8 +6855,61 @@ mod source_facet_cleanup_tests {
                         );
                     }
                 }
-                assert!(backend.delete_streams_batch(&facet).await?);
-                assert!(backend.delete_streams_batch(root).await.is_err());
+                assert!(backend.delete_streams_batch(&facet, 1).await?);
+                assert!(backend.delete_streams_batch(root, 1).await.is_err());
+                Ok::<_, anyhow::Error>(())
+            })
+            .await?;
+        domain.shutdown().await;
+        result
+    }
+
+    /// An owner can stall between the check of its residency and the end of a
+    /// deletion, and another node then owns the root and writes to the facet.
+    #[tokio::test]
+    async fn a_deletion_leaves_what_a_later_owner_wrote() -> anyhow::Result<()> {
+        let domain = crate::asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+        let result = domain
+            .run(async {
+                use cellar_ltx::object_store::path::Path as ObjPath;
+                let directory = tempfile::tempdir()?;
+                let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+                // The name of a cell can look like an epoch of its own.
+                let facet = format!("Account:ltx/facets/{}", "a".repeat(32));
+                let nested = format!("{facet}/facets/{}", "b".repeat(32));
+                let object = |stream: &str, epoch: u64| format!("cells/{stream}/ltx/e{epoch}/0/1");
+                let backend = LtxRepl::start(
+                    directory.path(),
+                    ReplicaStorage::new(store.clone(), ReplicaStorageOptions::default())?,
+                    ReplicationOptions {
+                        flush_interval: Duration::ZERO,
+                        compaction: None,
+                        ..Default::default()
+                    },
+                )?;
+                let prefix = ObjPath::from(format!("cells/{facet}"));
+                for batch in [false, true] {
+                    for stream in [&facet, &nested] {
+                        for epoch in [1, 9, 10, 11] {
+                            let path = ObjPath::from(object(stream, epoch));
+                            store.put(&path, b"row".as_slice().into()).await?;
+                        }
+                    }
+                    if batch {
+                        assert!(backend.delete_streams_batch(&facet, 10).await?);
+                    } else {
+                        backend.delete_streams(&facet, 10).await?;
+                    }
+                    let mut left: Vec<_> = store
+                        .list(Some(&prefix))
+                        .map_ok(|meta| meta.location)
+                        .try_collect()
+                        .await?;
+                    left.sort();
+                    let mut expected = [&facet, &nested].map(|stream| object(stream, 11));
+                    expected.sort();
+                    assert_eq!(left, expected.map(ObjPath::from), "batch: {batch}");
+                }
                 Ok::<_, anyhow::Error>(())
             })
             .await?;

@@ -20,6 +20,8 @@ mod node_fixture;
 use node_fixture::*;
 #[path = "support/node_events.rs"]
 mod node_events;
+#[path = "support/node_facets.rs"]
+mod node_facets;
 #[path = "support/node_filesystem.rs"]
 mod node_filesystem;
 #[path = "support/node_filesystem_capacity.rs"]

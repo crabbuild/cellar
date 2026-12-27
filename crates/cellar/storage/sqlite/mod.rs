@@ -51,6 +51,7 @@ pub(crate) mod container_outbound;
 mod erase;
 pub(crate) mod event_log;
 mod event_schema;
+pub(crate) mod facet_incarnations;
 pub(crate) mod filesystem;
 #[cfg(test)]
 mod identity_tests;
@@ -180,6 +181,7 @@ enum StorageBacking {
         root_path: String,
         root_scope: String,
         facet_path: Vec<String>,
+        facet_depth: usize,
         /// Unique to this opening of the facet within the process. A facet
         /// that its root reopens, even at the same scope and epoch after a
         /// generation swap, is a new actor and takes a new value.
@@ -194,7 +196,11 @@ enum StorageBacking {
 pub(crate) struct StorageIdentity {
     pub root_path: String,
     pub root_scope: String,
+    /// The elements that lead from the root to this facet's stream.
     pub facet_path: Vec<String>,
+    /// The facets on that path. A recreated facet is one facet of two
+    /// elements: its name and its incarnation.
+    pub facet_depth: usize,
     pub epoch: u64,
     /// A facet has a replication stream of its own whenever its root has one.
     pub replicated: bool,
@@ -1212,7 +1218,7 @@ fn storage_identity_with_sample(
 ) -> Option<StorageIdentity> {
     dbs(|databases| {
         databases.borrow().get(scope).map(|cell| {
-            let (root_path, root_scope, facet_path, root_position, root_observed) =
+            let (root_path, root_scope, facet_path, facet_depth, root_position, root_observed) =
                 match &cell.backing {
                     StorageBacking::File {
                         path,
@@ -1222,6 +1228,7 @@ fn storage_identity_with_sample(
                         path.clone(),
                         root_scope.clone(),
                         facet_path.clone(),
+                        0,
                         sample.unwrap_or(0),
                         observed,
                     ),
@@ -1229,6 +1236,7 @@ fn storage_identity_with_sample(
                         root_path,
                         root_scope,
                         facet_path,
+                        facet_depth,
                         root_position,
                         root_observed,
                         ..
@@ -1236,6 +1244,7 @@ fn storage_identity_with_sample(
                         root_path.clone(),
                         root_scope.clone(),
                         facet_path.clone(),
+                        *facet_depth,
                         *root_position,
                         *root_observed,
                     ),
@@ -1244,6 +1253,7 @@ fn storage_identity_with_sample(
                 root_path,
                 root_scope,
                 facet_path,
+                facet_depth,
                 epoch: cell.epoch,
                 replicated: cell.replicated,
                 root_position,
@@ -1373,7 +1383,7 @@ pub(crate) fn open_embedded(
     path: &std::path::Path,
     sqlite_vec: bool,
 ) -> anyhow::Result<()> {
-    anyhow::ensure!(parent.facet_path.len() < 3, "Facet nesting depth limit exceeded. The maximum depth including the root Durable Object is 4.");
+    anyhow::ensure!(parent.facet_depth < 3, "Facet nesting depth limit exceeded. The maximum depth including the root Durable Object is 4.");
     let mut facet_path = parent.facet_path.clone();
     facet_path.push(name.to_string());
     let stream = crate::engine_api::facet_cell(&parent.root_scope, &facet_path);
@@ -1401,6 +1411,7 @@ pub(crate) fn open_embedded(
             root_path: parent.root_path.clone(),
             root_scope: parent.root_scope.clone(),
             facet_path,
+            facet_depth: parent.facet_depth + 1,
             root_position: parent.root_position,
             root_observed: parent.root_observed,
         },
@@ -4587,6 +4598,7 @@ pub fn delete_all_with_alarm(scope: &str, delete_alarm: bool) -> anyhow::Result<
                         table.as_str(),
                         "__sys_cell_metadata"
                             | "__sys_cell_facet_names"
+                            | facet_incarnations::TABLE
                             | "__sys_cell_wake"
                             | "__sys_cell_alarm"
                             | "__sys_work"
