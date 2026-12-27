@@ -26,6 +26,14 @@ use wasmtime::{
 pub(in crate::unkernel) const HASH: &str =
     "462be42ae29e3b0797dbb49fd55bf1a092d8b7f31c4dcd781c42038edd52d61b";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Profile {
+    Portable,
+    Serial,
+    #[cfg(feature = "unkernel-hvf")]
+    Hardware,
+}
+
 /// A compile-once, shareable unkernel image. Each boot allocates private RAM.
 pub struct Image {
     cpus: u32,
@@ -48,14 +56,14 @@ impl Image {
     /// Validate the upstream binary and compile it before accepting invocations.
     /// This is CPU-intensive synchronous host setup.
     pub fn compile(bytes: &[u8]) -> Result<Self> {
-        Self::load(bytes, None, 1, false)
+        Self::load(bytes, None, 1, Profile::Portable)
     }
 
     /// Reuse Wasmtime's compiled native code across process restarts.
     /// Supply a dedicated, absolute, private directory controlled by the host.
     /// Cached code must be as trusted as the application executable.
     pub fn compile_cached(bytes: &[u8], directory: &std::path::Path) -> Result<Self> {
-        Self::load(bytes, Some(directory), 1, false)
+        Self::load(bytes, Some(directory), 1, Profile::Portable)
     }
 
     /// Whether this image was loaded from Wasmtime's compiled module cache.
@@ -71,7 +79,7 @@ impl Image {
     /// Compile the pinned Linux image for 1–16 CPUs. More than one CPU uses
     /// the SMP kernel embedded in the upstream bundle.
     pub fn compile_with_cpus(bytes: &[u8], cpus: u32) -> Result<Self> {
-        Self::load(bytes, None, cpus, false)
+        Self::load(bytes, None, cpus, Profile::Portable)
     }
 
     /// Compile a CPU profile with a private host-owned Wasmtime cache.
@@ -81,7 +89,19 @@ impl Image {
         directory: &std::path::Path,
         cpus: u32,
     ) -> Result<Self> {
-        Self::load(bytes, Some(directory), cpus, false)
+        Self::load(bytes, Some(directory), cpus, Profile::Portable)
+    }
+
+    /// Optimize the portable kernel for recurring CPU-intensive work. Wasmtime
+    /// compiles functions serially on a cache miss. The first load can take
+    /// longer. Use a trusted private directory as for `compile_cached`.
+    /// This does not limit parallel execution of guest tasks after compilation.
+    pub fn compile_cached_serial(
+        bytes: &[u8],
+        directory: &std::path::Path,
+        cpus: u32,
+    ) -> Result<Self> {
+        Self::load(bytes, Some(directory), cpus, Profile::Serial)
     }
 
     /// Number of virtual CPUs required by this image.
@@ -98,7 +118,7 @@ impl Image {
     /// the native CPU cannot start, including when another VM owns the process.
     #[cfg(feature = "unkernel-hvf")]
     pub fn compile_hvf(bytes: &[u8]) -> Result<Self> {
-        Self::load(bytes, None, 1, true)
+        Self::load(bytes, None, 1, Profile::Hardware)
     }
 
     /// Reuse the hardware kernel's compiled code across process restarts.
@@ -106,7 +126,7 @@ impl Image {
     /// Each load still verifies and rewrites the original set R kernel.
     #[cfg(feature = "unkernel-hvf")]
     pub fn compile_hvf_cached(bytes: &[u8], directory: &std::path::Path) -> Result<Self> {
-        Self::load(bytes, Some(directory), 1, true)
+        Self::load(bytes, Some(directory), 1, Profile::Hardware)
     }
 
     /// Cumulative hardware syscall exits from completed guests of this image.
@@ -121,8 +141,13 @@ impl Image {
         bytes: &[u8],
         directory: Option<&std::path::Path>,
         cpus: u32,
-        hardware: bool,
+        profile: Profile,
     ) -> Result<Self> {
+        #[cfg(feature = "unkernel-hvf")]
+        let hardware = profile == Profile::Hardware;
+        #[cfg(not(feature = "unkernel-hvf"))]
+        let hardware = false;
+
         const SET_R: &str = "ffa97f46e8530b18dd949fd2c2df3ae2519d7ed8e3f4673e2ed754f82998db6c";
         let expected = if hardware { SET_R } else { HASH };
         ensure!(
@@ -150,8 +175,14 @@ impl Image {
             .shared_memory(true)
             .wasm_multi_memory(true)
             .wasm_threads(true)
-            .epoch_interruption(true)
-            .cranelift_opt_level(wasmtime::OptLevel::None);
+            .epoch_interruption(true);
+        if profile == Profile::Serial {
+            config
+                .parallel_compilation(false)
+                .cranelift_opt_level(wasmtime::OptLevel::Speed);
+        } else {
+            config.cranelift_opt_level(wasmtime::OptLevel::None);
+        }
         let cache = if let Some(path) = directory {
             ensure!(
                 path.is_absolute(),
@@ -162,8 +193,14 @@ impl Image {
             // Give it a subtree so it never collects Cellar's rewrite files.
             // The first compression runs on the launch path. Leave heavier
             // recompression to Wasmtime's background cache worker.
+            let subtree = match profile {
+                Profile::Portable => "wasmtime",
+                Profile::Serial => "wasmtime-serial",
+                #[cfg(feature = "unkernel-hvf")]
+                Profile::Hardware => "wasmtime-hvf",
+            };
             settings
-                .with_directory(path.join(if hardware { "wasmtime-hvf" } else { "wasmtime" }))
+                .with_directory(path.join(subtree))
                 .with_baseline_compression_level(1);
             Some(wasmtime::Cache::new(settings)?)
         } else {

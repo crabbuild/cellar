@@ -117,7 +117,21 @@ fn main() -> Result<()> {
     let rounds: usize = args.next().context("rounds")?.parse()?;
     let cpus = args.next().context("cpus")?.parse()?;
     ensure!((1..=100).contains(&rounds));
-    let image = Image::compile_cached_with_cpus(&kernel, &directory.join("cache"), cpus)?;
+    let profile = args.next();
+    let cache = match &profile {
+        None => directory.join("cache"),
+        Some(_) => PathBuf::from(args.next().context("private compiler cache")?),
+    };
+    ensure!(args.next().is_none(), "unexpected arguments");
+    let start = std::time::Instant::now();
+    let image = match profile.as_deref() {
+        Some("serial") => Image::compile_cached_serial(&kernel, &cache, cpus)?,
+        None | Some("portable") => Image::compile_cached_with_cpus(&kernel, &cache, cpus)?,
+        _ => anyhow::bail!("unknown compiler profile"),
+    };
+    let compile_us = start.elapsed().as_micros();
+    let cache_hit = image.cache_hit();
+    let rewrite_hit = image.rewrite_cache_hit();
     let config = Config::wasmtime(CLASS, Arc::new(image), Ownership::LocalChecksAndExpiry)?
         .limits(2, 256, Duration::from_secs(300))?
         .checkpoint_key([42; 32]);
@@ -139,6 +153,12 @@ fn main() -> Result<()> {
             host.shutdown().await?;
             result
         })?;
+    let result = if let Some(profile) = profile {
+        json!({"profile":profile, "compile_us":compile_us, "cache_hit":cache_hit,
+               "rewrite_hit":rewrite_hit, "samples":result})
+    } else {
+        result
+    };
     cellar::cli_output::Output::new(cellar::cli_output::Format::Text)
         .line(format_args!("{result}"))?;
     Ok(())
