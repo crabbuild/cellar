@@ -215,10 +215,19 @@ fn direct_group_markers_match_the_serialized_wire_shape() {
             "next_due_unix_millis": due,
         })
     };
+    // Deadline values must fit the signed SQLite clock. Invalid values
+    // must fail validation before either serializer is used.
+    for due in [i64::MAX as u64 + 1, u64::MAX] {
+        let mut invalid = genesis.clone();
+        invalid["index"] = 9.into();
+        invalid["term"] = 2.into();
+        invalid["root"] = page(Some(due));
+        assert!(serde_json::from_value::<GroupManifest>(invalid).is_err());
+    }
     let changes = [
         serde_json::json!({}),
         serde_json::json!({"root": page(None)}),
-        serde_json::json!({"root": page(Some(u64::MAX))}),
+        serde_json::json!({"root": page(Some(i64::MAX as u64))}),
         serde_json::json!({
             "lower": {"bound": "Key", "cell": "a \"b\" \\"}, "upper": {"bound": "Key", "cell": "é🦀"},
         }),
