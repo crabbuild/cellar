@@ -125,6 +125,7 @@ jobs:
           probe=target/debug/examples/unkernel-governor
           "$probe" 4 4 5 control
           "$probe" 4 4 5 memory
+          "$probe" 4 4 3 rate
           for cells in 8 16 32 64; do
             "$probe" "$cells" 4 3 memory
             "$probe" "$cells" 4 3 vcpu

@@ -25,6 +25,7 @@ pub struct RuntimeLimits {
     vcpus: Option<usize>,
     cell_vcpus: Option<usize>,
     cpu: Option<Duration>,
+    rate: Option<Duration>,
 }
 
 impl RuntimeLimits {
@@ -62,6 +63,14 @@ impl RuntimeLimits {
     /// Maximum concurrent virtual CPU workers in one cell scope.
     pub fn max_vcpus_per_cell(mut self, cpus: usize) -> Self {
         self.cell_vcpus = Some(cpus);
+        self
+    }
+
+    /// Provider-wide worker CPU budget replenished continuously, with a
+    /// burst allowance of one second's budget. For example 1500 ms allows
+    /// 1.5 CPU cores on average. An over-budget sample interrupts its guest.
+    pub fn cpu_time_per_second(mut self, duration: Duration) -> Self {
+        self.rate = Some(duration);
         self
     }
 
@@ -111,11 +120,14 @@ pub struct ResourceUsage {
     pub peak_checkpoint_bytes: usize,
     pub refusals: u64,
     pub cpu_interruptions: u64,
+    /// Sum of worker CPU samples when CPU metering is enabled.
+    pub sampled_cpu_ns: u64,
 }
 
 #[derive(Default)]
 struct State {
     usage: ResourceUsage,
+    bucket: Option<meter::Bucket>,
     cells: HashMap<Arc<str>, Allocation>,
 }
 
@@ -180,7 +192,7 @@ impl Governor {
         {
             ensure!(n != 0, Validation);
         }
-        if let Some(cpu) = limits.cpu {
+        for cpu in [limits.cpu, limits.rate].into_iter().flatten() {
             ensure!(
                 !cpu.is_zero() && u64::try_from(cpu.as_nanos()).is_ok(),
                 Validation

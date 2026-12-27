@@ -9,7 +9,7 @@ use cellar::sdk::{
     http::Response, memory::resident_bytes, Cell, Context, HandlerFuture, Invocation, Output,
 };
 use cellar_container::{
-    unkernel::{Config, Image, ResourceLimit, RuntimeLimits, Unkernel},
+    unkernel::{Config, Image, Job, ResourceLimit, RuntimeLimits, Unkernel},
     Adapter, Limits, Operation, Ownership,
 };
 use futures_util::future::join_all;
@@ -23,7 +23,7 @@ use std::{
 const RAM: usize = 96;
 
 struct Probe {
-    adapter: Adapter,
+    provider: Arc<Unkernel>,
     expected: Option<ResourceLimit>,
 }
 
@@ -33,12 +33,17 @@ impl Cell for Probe {
             let Invocation::Fetch(req) = event else {
                 return Ok(Output::Done);
             };
-            let session = self.adapter.session();
+            let session = Adapter::new(self.provider.clone()).session();
             let limits = Limits {
                 max_body_bytes: 4096,
             };
             let call = async |op, input| session.execute(&context, op, input, &limits).await;
-            let admitted = if req.method == "DELETE" {
+            let admitted = if self.expected == Some(ResourceLimit::CpuTime) {
+                let job = Job::new(["sh", "-ec", "while :; do :; done"]);
+                let error = self.provider.run(&context, job).await.unwrap_err();
+                ensure!(error.downcast_ref() == self.expected.as_ref(), "{error:#}");
+                false
+            } else if req.method == "DELETE" {
                 call(Operation::Destroy, json!({})).await?;
                 false
             } else {
@@ -87,6 +92,7 @@ async fn measure(
     slots: usize,
     rounds: usize,
 ) -> Result<Value> {
+    let rate = slots == 0;
     let names: Vec<_> = (0..cells).map(|i| format!("governor-{i}")).collect();
     let mut accepted = Vec::new();
     let mut refused = Vec::new();
@@ -142,8 +148,21 @@ async fn measure(
             ensure!(
                 u.guests == 0 && u.vcpus == 0 && u.memory_bytes == 0 && u.checkpoint_bytes == 0
             );
-            ensure!(u.refusals == refused.len() as u64 && u.cpu_interruptions == 0);
+            if rate {
+                ensure!(
+                    u.refusals == 0
+                        && u.cpu_interruptions == refused.len() as u64
+                        && u.sampled_cpu_ns > 0
+                );
+            } else {
+                ensure!(u.refusals == refused.len() as u64 && u.cpu_interruptions == 0);
+            }
         }
+    }
+    if rate {
+        return Ok(
+            json!({"interrupted":summary(refused), "batch":summary(batches), "usage":provider.resource_usage()}),
+        );
     }
     Ok(
         json!({"boot_and_uname":summary(accepted),"refused":summary(refused),
@@ -154,7 +173,7 @@ async fn measure(
 #[allow(clippy::disallowed_methods)] // CLI arguments and local image loading.
 fn main() -> Result<()> {
     const USAGE: &str =
-        "usage: unkernel-governor [cells 1..64] [slots 1..8] [rounds 1..100] [memory|vcpu|control]";
+        "usage: unkernel-governor [cells 1..64] [slots 1..8] [rounds 1..100] [memory|vcpu|rate|control]";
     let mut args = std::env::args().skip(1);
     let cells: usize = args.next().unwrap_or_else(|| "8".into()).parse()?;
     let slots: usize = args
@@ -179,6 +198,10 @@ fn main() -> Result<()> {
             Some(ResourceLimit::Memory),
         ),
         "vcpu" => (limits.max_vcpus(slots), Some(ResourceLimit::VirtualCpus)),
+        "rate" if slots == cells => (
+            RuntimeLimits::default().cpu_time_per_second(Duration::from_millis(250)),
+            Some(ResourceLimit::CpuTime),
+        ),
         "control" if slots == cells => (limits, None),
         _ => anyhow::bail!(USAGE),
     };
@@ -194,7 +217,7 @@ fn main() -> Result<()> {
         config = config.resource_limits(limits)?;
     }
     let provider = Arc::new(Unkernel::new(config));
-    let adapter = Adapter::new(provider.clone());
+    let shared = provider.clone();
     let directory = tempfile::tempdir()?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
@@ -203,12 +226,17 @@ fn main() -> Result<()> {
     let results = runtime.block_on(async {
         let host = Host::start(directory.path().to_owned(), cells, move || {
             Arc::new(Probe {
-                adapter: adapter.clone(),
+                provider: shared.clone(),
                 expected,
             })
         })
         .await?;
-        let measured = measure(&host, &provider, cells, slots, rounds).await;
+        let live = if expected == Some(ResourceLimit::CpuTime) {
+            0
+        } else {
+            slots
+        };
+        let measured = measure(&host, &provider, cells, live, rounds).await;
         host.shutdown().await?;
         measured
     })?;

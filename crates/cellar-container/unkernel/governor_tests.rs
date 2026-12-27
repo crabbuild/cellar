@@ -19,6 +19,7 @@ fn rejects_invalid_limits() {
         RuntimeLimits::default().max_guests_per_cell(0),
         RuntimeLimits::default().max_vcpus(0),
         RuntimeLimits::default().max_vcpus_per_cell(0),
+        RuntimeLimits::default().cpu_time_per_second(Duration::ZERO),
         RuntimeLimits::default().cpu_time_per_guest(Duration::ZERO),
         RuntimeLimits::default().cpu_time_per_guest(Duration::MAX),
     ] {

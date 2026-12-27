@@ -247,7 +247,9 @@ impl Guest {
     }
 
     pub(super) async fn checkpoint(&self) -> Result<Checkpoint> {
-        self.client.checkpoint().await
+        let result = self.client.checkpoint().await;
+        self.check_cpu()?;
+        result
     }
 
     pub fn retire(&self, session: u64) {

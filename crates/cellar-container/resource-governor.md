@@ -27,6 +27,7 @@ fn provider() -> anyhow::Result<Unkernel> {
             .max_guests_per_cell(2)
             .max_vcpus(4)
             .max_vcpus_per_cell(2)
+            .cpu_time_per_second(std::time::Duration::from_millis(1500))
             .cpu_time_per_guest(std::time::Duration::from_secs(10)))?;
     Ok(Unkernel::new(config))
 }
@@ -35,7 +36,12 @@ fn provider() -> anyhow::Result<Unkernel> {
 On Linux and macOS, the CPU timer samples worker thread CPU time across
 all vCPUs, including boot. A resident VM shares its budget across commands.
 Sleeping waits use the separate wall lifetime. Sampling can overshoot.
-Concurrent vCPU limits bound worker counts, not CPU percentages.
+Concurrent vCPU limits bound worker counts.
+
+The provider replenishes its shared CPU allowance continuously. The example
+permits an average of 1.5 cores with a burst of 1.5 CPU seconds. The guest
+whose sample exceeds either CPU budget stops. Other guests retain their
+individual budgets. The shared allowance survives guest retirement.
 
 Inspect current reservations, peaks, refusals and interruptions with
 `Unkernel::resource_usage()`. Downcast errors to `ResourceLimit`. A CPU
