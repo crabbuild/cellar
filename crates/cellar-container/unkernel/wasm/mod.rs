@@ -242,7 +242,9 @@ impl Guest {
         // Use one guest shell for the root check and identity setup. The
         // explicit exit covers both sides of the check's AND list under sh -e.
         let script = if self.verify_root {
-            format!("{ROOT_CHECK} || exit 90\n{SEED}")
+            // Drain the seed on rejection too. Otherwise a fast exit can
+            // close the socket before the caller sees the root-check status.
+            format!("{ROOT_CHECK} || {{ \"$0\" cat >/dev/null; exit 90; }}\n{SEED}")
         } else {
             SEED.to_owned()
         };
