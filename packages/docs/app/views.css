@@ -533,6 +533,7 @@
 }
 @media (max-width: 800px), (pointer: coarse) {
   .bar .icon,
+  .cell-scene .icon,
   .bar .search-btn {
     min-height: 44px;
     min-width: 44px;
@@ -557,11 +558,19 @@
   .reset-demo,
   .filters button,
   .demo-switch,
+  .map-outcome button,
+  .demo-title button,
+  .request-line .button,
+  .request-line select,
+  .quick-command .copy,
   .guide-figure summary,
   .article-content figure summary {
     min-height: 44px;
     align-content: center;
   }
+  .source-tabs button,
+  .directory-pages button,
+  .mini-choice button,
   .codebar button,
   .lab button {
     min-width: 44px;
