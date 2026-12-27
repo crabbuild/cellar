@@ -107,7 +107,10 @@ impl Invocations {
         let reports = self.reports.clone();
         self.tasks
             .start(&shared.domain, request, move |request| async move {
-                let work = drive(request, runtime, sql, owner, progress, transport);
+                // Tasks already pins this enclosing future. Borrow the large
+                // invocation in place so report and catch_unwind don't each
+                // move it through the worker stack in debug builds.
+                let work = std::pin::pin!(drive(request, runtime, sql, owner, progress, transport));
                 if let Some(report) = report(work).await {
                     // The controller keeps its receiver until it joins this task.
                     let _ = reports.send(report);
