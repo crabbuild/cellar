@@ -20,6 +20,7 @@ on:
           - checkpoint-transfer
           - linux-governor
           - linux-scale
+          - linux-kvm
           - linux-coverage
           - linux-sandbox
           - linux-soak
@@ -84,6 +85,38 @@ jobs:
   checks:
     if: github.event_name == 'schedule' || inputs.mode == 'nightly' || inputs.mode == 'qualification'
     uses: ./.github/workflows/ci.yml
+  kvm_loops:
+    if: inputs.mode == 'linux-kvm'
+    name: Linux ARM64 KVM loop qualification
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build and check the native decoder
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          cargo test --locked -p cellar-container --features unkernel-kvm --lib wasm::kvm::
+          cargo build --locked -p cellar-container --features unkernel-kvm --example unkernel-kvm
+      - name: Require KVM MMIO exits and a checked Linux process result
+        run: |
+          test -c /dev/kvm && test -r /dev/kvm && test -w /dev/kvm || {
+            echo "::error::Runner requires user access to Linux ARM64 /dev/kvm"
+            exit 1
+          }
+          cargo test --locked -p cellar-container --features unkernel-kvm --lib repeated_native_exits -- --ignored
+          cd tools/qualification/unkernel
+          gcc -nostdlib -static -o "$RUNNER_TEMP/sum" sum.S
+          python3 - <<'PYTHON'
+          import hashlib, pathlib, urllib.request
+          from hvf import KERNEL, SHA256
+          data = urllib.request.urlopen(KERNEL, timeout=90).read()
+          if hashlib.sha256(data).hexdigest() != SHA256:
+              raise ValueError("set R kernel mismatch")
+          pathlib.Path("smp.wasm").write_bytes(data)
+          PYTHON
+          timeout 330 "$GITHUB_WORKSPACE/target/debug/examples/unkernel-kvm" smp.wasm "$RUNNER_TEMP/sum"
   unkernel_images:
     if: inputs.mode == 'qualification' || inputs.mode == 'linux-release' || inputs.mode == 'linux-coverage'
     name: Native unkernel images and PDF extraction

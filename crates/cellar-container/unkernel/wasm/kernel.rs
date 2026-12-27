@@ -32,6 +32,8 @@ enum Profile {
     Serial,
     #[cfg(feature = "unkernel-hvf")]
     Hardware,
+    #[cfg(feature = "unkernel-kvm")]
+    KvmLoops,
 }
 
 /// A compile-once, shareable unkernel image. Each boot allocates private RAM.
@@ -40,6 +42,8 @@ pub struct Image {
     hardware: bool,
     #[cfg(feature = "unkernel-hvf")]
     native: Arc<super::hvf::Control>,
+    #[cfg(feature = "unkernel-kvm")]
+    iterations: Option<Arc<std::sync::atomic::AtomicU64>>,
     engine: Engine,
     kernel: Module,
     initrd: Arc<[u8]>,
@@ -113,6 +117,38 @@ impl Image {
         self.hardware
     }
 
+    /// Compile the pinned set R kernel for experimental counted-loop offload.
+    /// Requires Linux ARM64 and /dev/kvm. All other guest instructions are
+    /// single-stepped by the kernel. Only use for qualification workloads.
+    #[cfg(feature = "unkernel-kvm")]
+    pub fn compile_kvm_loops(bytes: &[u8]) -> Result<Self> {
+        ensure!(
+            cfg!(all(target_os = "linux", target_arch = "aarch64")),
+            "KVM loops require Linux ARM64"
+        );
+        Self::load(bytes, None, 1, Profile::KvmLoops)
+    }
+
+    /// Successful hardware loop iterations across all guests of this image.
+    #[cfg(feature = "unkernel-kvm")]
+    pub fn kvm_iterations(&self) -> u64 {
+        self.iterations
+            .as_ref()
+            .map_or(0, |n| n.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    #[cfg(any(feature = "unkernel-hvf", feature = "unkernel-kvm"))]
+    pub(in crate::unkernel) fn is_kvm(&self) -> bool {
+        #[cfg(feature = "unkernel-kvm")]
+        {
+            self.iterations.is_some()
+        }
+        #[cfg(not(feature = "unkernel-kvm"))]
+        {
+            false
+        }
+    }
+
     /// Compile the digest-pinned set R SMP kernel for one disposable Apple
     /// Silicon guest. Requires the hypervisor entitlement. Boot fails when
     /// the native CPU cannot start, including when another VM owns the process.
@@ -143,23 +179,16 @@ impl Image {
         cpus: u32,
         profile: Profile,
     ) -> Result<Self> {
-        #[cfg(feature = "unkernel-hvf")]
-        let hardware = profile == Profile::Hardware;
-        #[cfg(not(feature = "unkernel-hvf"))]
-        let hardware = false;
-
+        let hardware = !matches!(profile, Profile::Portable | Profile::Serial);
         const SET_R: &str = "ffa97f46e8530b18dd949fd2c2df3ae2519d7ed8e3f4673e2ed754f82998db6c";
         let expected = if hardware { SET_R } else { HASH };
         ensure!(
             hex::encode(Sha256::digest(bytes)) == expected,
             "expected the pinned unkernel.wasm ({expected})"
         );
-        ensure!(
-            !hardware || (cfg!(feature = "unkernel-hvf") && cpus == 1),
-            "invalid hardware CPU profile"
-        );
+        ensure!(!hardware || cpus == 1, "invalid hardware CPU profile");
         #[cfg(feature = "unkernel-hvf")]
-        if hardware {
+        if profile == Profile::Hardware {
             if let Some(reason) = wasmkernel_lane::Lane::no_backend() {
                 anyhow::bail!("native guest execution unavailable: {reason}");
             }
@@ -198,6 +227,8 @@ impl Image {
                 Profile::Serial => "wasmtime-serial",
                 #[cfg(feature = "unkernel-hvf")]
                 Profile::Hardware => "wasmtime-hvf",
+                #[cfg(feature = "unkernel-kvm")]
+                Profile::KvmLoops => "wasmtime-kvm-loops",
             };
             settings
                 .with_directory(path.join(subtree))
@@ -350,6 +381,8 @@ impl Image {
             hardware,
             #[cfg(feature = "unkernel-hvf")]
             native: Arc::default(),
+            #[cfg(feature = "unkernel-kvm")]
+            iterations: (profile == Profile::KvmLoops).then(Arc::default),
             engine,
             kernel,
             initrd: initrd.context("missing unkernel initramfs")?,
@@ -408,7 +441,7 @@ impl Image {
 
     pub(super) fn interrupt(&self) {
         #[cfg(feature = "unkernel-hvf")]
-        if self.hardware {
+        if self.hardware && !self.is_kvm() {
             self.native.interrupt();
         }
         self.engine.increment_epoch();
@@ -474,11 +507,18 @@ impl Image {
             linker.define(&store, "cellar", "dirty", flags)?;
         }
         #[cfg(feature = "unkernel-hvf")]
-        let _native = if self.hardware {
+        let _native = if self.hardware && !self.is_kvm() {
             Some(super::hvf::enter(memory.clone(), self.native.clone())?)
         } else {
             None
         };
+        #[cfg(feature = "unkernel-kvm")]
+        let kvm = self
+            .iterations
+            .clone()
+            .map(super::kvm::Machine::open)
+            .transpose()?
+            .map(|v| Arc::new(Mutex::new(v)));
         let registers = if self.cpus > 1 || self.hardware {
             &REGISTERS[..]
         } else {
@@ -595,7 +635,9 @@ impl Image {
             }
             let ty = imp.ty().unwrap_func().clone();
             let wide = matches!(ty.results().next(), Some(ValType::I64));
-            #[cfg(feature = "unkernel-hvf")]
+            #[cfg(feature = "unkernel-kvm")]
+            let loops = kvm.clone();
+            #[cfg(any(feature = "unkernel-hvf", feature = "unkernel-kvm"))]
             let native = self.hardware
                 && (imp.module() == wasmkernel_lane::contract::IMPORT_MODULE
                     || name == wasmkernel_lane::contract::PROBE);
@@ -604,14 +646,18 @@ impl Image {
             linker.func_new(imp.module(), name, ty, move |c, args, result| {
                 let mut state = c.data().lock().unwrap();
                 let host = &mut state.host;
-                #[cfg(feature = "unkernel-hvf")]
-                let answer = if native {
-                    super::hvf::call(host, &op, args)
-                } else {
+                let mut dispatch = || {
+                    #[cfg(feature = "unkernel-kvm")]
+                    if let Some(machine) = loops.as_ref().filter(|_| native) {
+                        return machine.lock().unwrap().call(host, &memory, &op, args);
+                    }
+                    #[cfg(feature = "unkernel-hvf")]
+                    if native {
+                        return super::hvf::call(host, &op, args);
+                    }
                     host.call(&op, &memory, args)
                 };
-                #[cfg(not(feature = "unkernel-hvf"))]
-                let answer = host.call(&op, &memory, args);
+                let answer = dispatch();
                 let n = answer.map_err(|e| wasmtime::format_err!("{op}: {e:#}"))?;
                 if !result.is_empty() {
                     result[0] = if wide {
