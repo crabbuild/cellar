@@ -40,6 +40,7 @@ impl Commands {
             destroy: false,
         })
     }
+
     /// Grant file operations, inspection and hibernation on this workspace.
     pub fn with_lifecycle(mut self) -> Self {
         self.lifecycle = true;

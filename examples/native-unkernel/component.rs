@@ -29,7 +29,10 @@ async fn main() -> Result<()> {
     let component = Component::new(&engine, include_str!("component.wat"))?;
     let mut linker = Linker::new(&engine);
     LinuxCommands::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
-    let commands = Commands::new(client.clone(), name.clone(), head.epoch, 4)?.with_lifecycle();
+    let fork = "component-copy".to_owned();
+    let commands = Commands::new(client.clone(), name.clone(), head.epoch, 8)?
+        .with_lifecycle()
+        .with_fork(fork.clone())?;
     let mut store = Store::new(&engine, commands);
     let instance = linker.instantiate_async(&mut store, &component).await?;
     let run = instance.get_typed_func::<(), (i32,)>(&mut store, "probe")?;
@@ -41,12 +44,14 @@ async fn main() -> Result<()> {
         run.call_async(&mut store, ()).await? == (0,),
         "budget was not enforced"
     );
-    client
-        .execute(&Request {
-            name,
-            expected_epoch: Some(head.epoch),
-            command: Command::Destroy,
-        })
-        .await?;
+    for name in [fork, name] {
+        client
+            .execute(&Request {
+                name,
+                expected_epoch: Some(head.epoch),
+                command: Command::Destroy,
+            })
+            .await?;
+    }
     Ok(())
 }
