@@ -1,0 +1,105 @@
+# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+"""Drive the installed CLI against a private native host and restart the process."""
+
+import argparse
+import base64
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import secrets
+import selectors
+import signal
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+@contextmanager
+def serve(host, directory, env):
+    with subprocess.Popen(
+        [host, directory], cwd=ROOT, stdout=subprocess.PIPE, text=True, env=env
+    ) as process:
+        try:
+            with selectors.DefaultSelector() as poller:
+                poller.register(process.stdout, selectors.EVENT_READ)
+                if not poller.select(600):
+                    raise TimeoutError("sandbox host did not start")
+            url = process.stdout.readline().strip()
+            if not url.startswith("http://127.0.0.1:"):
+                raise RuntimeError(f"expected loopback endpoint, got {url!r}")
+            yield url
+        finally:
+            if process.poll() is None:
+                process.send_signal(signal.SIGINT)
+            try:
+                process.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+                raise
+            if process.returncode:
+                raise RuntimeError(f"sandbox host exited with {process.returncode}")
+
+
+def run(cli, host, root):
+    cache = root / "cache"
+    cache.mkdir(mode=0o700)
+    token = secrets.token_hex(32)
+    env = dict(os.environ, CELLAR_SANDBOX_TOKEN=token)
+    env.pop("CELLAR_SANDBOX_KEY", None)
+    node = dict(env, CELLAR_SANDBOX_KEY=secrets.token_hex(32), CELLAR_UNKERNEL_CACHE=str(cache))
+    directory = root / "cells"
+    data = bytes(range(256)) * 384
+    source = root / "source"
+    source.write_bytes(data)
+
+    def call(*args, refused=False, authorized=True):
+        result = subprocess.run(
+            [cli, "sandbox", "--endpoint", url, *args], cwd=ROOT,
+            capture_output=True, text=True, timeout=100,
+            env=env if authorized else dict(env, CELLAR_SANDBOX_TOKEN="wrong"),
+        )
+        if refused:
+            if result.returncode == 0:
+                raise AssertionError(f"unexpected success for {args}")
+            return None
+        if result.returncode:
+            raise RuntimeError(f"{args}: {result.stderr}")
+        return json.loads(result.stdout)
+
+    with serve(host, directory, node) as url:
+        call("create", "main", authorized=False, refused=True)
+        first = call("create", "main")
+        assert first["generation"] == 0
+        call("create", "main", refused=True)
+        call("--epoch", str(first["epoch"] + 1), "destroy", "main", refused=True)
+        assert call("upload", "main", source, "/tmp/item")["generation"] == 1
+        child = call("fork", "main", "branch")
+        assert child["name"] == "branch"
+        output = call("exec", "branch", "--", "sh", "-ec", "echo changed >/tmp/item; uname -s")
+        assert output["result"]["exit_code"] == 0
+        assert base64.b64decode(output["result"]["stdout_base64"]) == b"Linux\n"
+        assert not call("hibernate", "main")["resident"]
+    with serve(host, directory, node) as url:
+        assert call("inspect", "main")["generation"] == 1
+        for name, expected in [("main", data), ("branch", b"changed\n")]:
+            target = root / name
+            assert call("download", name, "/tmp/item", target)["bytes"] == len(expected)
+            assert target.read_bytes() == expected
+            call("download", name, "/tmp/item", source, refused=True)
+            assert source.read_bytes() == data
+            deleted = call("destroy", name)
+            assert deleted["result"]["kind"] == "destroyed"
+            call("inspect", name, refused=True)
+    print("sandbox CLI passed authorization, epoch, binary transfer, fork, execution, restart and destroy")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--cli", type=Path, default=ROOT / "target/debug/cellar")
+    parser.add_argument("--host", type=Path, default=ROOT / "target/debug/examples/unkernel-sandbox")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as temp:
+        run(args.cli.resolve(), args.host.resolve(), Path(temp).resolve())

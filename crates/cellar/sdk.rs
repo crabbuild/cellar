@@ -167,6 +167,7 @@ pub use crate::application::filesystem::FilesystemLimits;
 pub use crate::application::limits::{
     BlobLimits, CellLimits, KvLimits, SqlLimits, SqliteLimits, WorkflowLimits,
 };
+pub use crate::application::linux_sandbox;
 pub use crate::application::*;
 pub use crate::assets::{AssetCache, AssetCacheOptions, AssetResolver, FallbackSource};
 #[cfg(not(cellar_internal_tests))]

@@ -11,6 +11,9 @@ workspace → successful command → cell SQLite → next owner
                                       └──────→ reusable template
 ```
 
+For automatic recovery, resource-aware node weights and the sandbox CLI, see
+[managed sandboxes](managed-sandboxes.md).
+
 ## Create, fork and recover
 
 Configure the same secret random `Config::checkpoint_key`, pinned kernel,

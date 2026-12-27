@@ -13,8 +13,8 @@ use serde_json::{json, Value};
 /// A named durable Linux sandbox bound to one cell event. Drop to release
 /// the guest, or retain the underlying workspace on the cell for warm reuse.
 pub struct Sandbox<'a> {
-    context: &'a Context,
-    workspace: Workspace,
+    pub(super) context: &'a Context,
+    pub(super) workspace: Workspace,
 }
 
 impl Unkernel {

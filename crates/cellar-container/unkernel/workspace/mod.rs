@@ -5,6 +5,8 @@
 mod checkpoint;
 pub(super) use checkpoint::Base;
 mod machine;
+mod manager;
+pub use manager::SandboxManager;
 mod sandbox;
 pub use sandbox::Sandbox;
 mod store;
