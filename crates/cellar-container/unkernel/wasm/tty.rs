@@ -192,7 +192,7 @@ pub(super) async fn output(
     Ok(result)
 }
 
-pub(super) struct Process {
+pub(in crate::unkernel) struct Process {
     pub pid: u32,
     pub tty: bool,
     writer: Writer,
@@ -204,7 +204,12 @@ pub(super) struct Process {
 }
 
 impl Process {
-    pub async fn spawn(client: &Client, base: &Env, opts: &Value, main: bool) -> Result<Self> {
+    pub(super) async fn spawn(
+        client: &Client,
+        base: &Env,
+        opts: &Value,
+        main: bool,
+    ) -> Result<Self> {
         let (mut stream, pid) = launch(client, base, opts).await?;
         let writer = stream.writer();
         let (stdout, out) = mpsc::channel(8);

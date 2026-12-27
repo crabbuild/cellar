@@ -221,6 +221,16 @@ impl Workspace {
         }
         authority.before_effect(context).await?;
         self.head.check(db)?;
+        Ok((output, Some(self.capture(context, &guest, base).await?)))
+    }
+
+    pub(super) async fn capture(
+        &self,
+        context: &Context,
+        guest: &JobGuest,
+        base: Option<Arc<Base>>,
+    ) -> Result<Commit> {
+        let authority = context.container_provider_authority()?;
         let start = asyncrt::instant();
         let snapshot = guest
             .run
@@ -235,8 +245,6 @@ impl Workspace {
             read_bytes: snapshot.memory.read_bytes,
             reused_bytes: snapshot.memory.reused_bytes,
         };
-        let commit =
-            checkpoint::seal(&self.provider.host.config, context, snapshot, stats, base).await?;
-        Ok((output, Some(commit)))
+        checkpoint::seal(&self.provider.host.config, context, snapshot, stats, base).await
     }
 }
