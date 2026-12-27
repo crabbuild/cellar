@@ -9,10 +9,20 @@ const NAME: &str = "project";
 #[test]
 #[ignore = "requires the pinned kernel and a three-minute fleet run"]
 fn sustained_managed_isolation_and_rollback() -> Result<()> {
-    with_runtimes(exercise)
+    with_runtimes(exercise::<3>)
 }
 
-async fn exercise(image: Arc<Image>, core: tokio::runtime::Handle) -> Result<()> {
+#[test]
+#[ignore = "release qualification with at least 10,000 managed operations"]
+fn managed_release_isolation_and_rollback() -> Result<()> {
+    // Two cells issue four requests per wave. Setup and teardown are extra.
+    with_runtimes(exercise::<1250>)
+}
+
+async fn exercise<const MIN_WAVES: u64>(
+    image: Arc<Image>,
+    core: tokio::runtime::Handle,
+) -> Result<()> {
     let directory = tempfile::tempdir()?;
     let provider = governed(image, 2, None)?;
     let bucket = Bucket::open_dev(&directory.path().join("fleet.sqlite"))?;
@@ -25,7 +35,7 @@ async fn exercise(image: Arc<Image>, core: tokio::runtime::Handle) -> Result<()>
         Some((&provider, 2)),
     )
     .await?;
-    let result = drive(&url, &provider).await;
+    let result = drive(&url, &provider, MIN_WAVES).await;
     let shutdown = close(node).await;
     let waves = result?;
     shutdown?;
@@ -60,14 +70,14 @@ async fn exercise(image: Arc<Image>, core: tokio::runtime::Handle) -> Result<()>
     Ok(())
 }
 
-async fn drive(url: &str, provider: &Unkernel) -> Result<u64> {
+async fn drive(url: &str, provider: &Unkernel, min_waves: u64) -> Result<u64> {
     let a = Client::new(url.into())?;
     let b = Client::new(format!("{url}/other"))?;
     let (left, right) = tokio::join!(initialize(&a, "left"), initialize(&b, "right"));
     let (left, right) = (left?, right?);
     let start = std::time::Instant::now();
     let mut waves = 0;
-    while waves < 3 || start.elapsed() < Duration::from_secs(180) {
+    while waves < min_waves || start.elapsed() < Duration::from_secs(180) {
         let (x, y) = tokio::join!(
             wave(&a, "left", left, waves),
             wave(&b, "right", right, waves)

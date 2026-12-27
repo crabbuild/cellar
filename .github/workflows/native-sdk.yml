@@ -21,6 +21,7 @@ on:
           - linux-governor
           - linux-scale
           - linux-coverage
+          - linux-contracts
           - linux-sandbox
           - linux-soak
           - linux-release
@@ -427,6 +428,56 @@ jobs:
             ${{ runner.temp }}/gateway.jsonl
             ${{ runner.temp }}/volume-rotation.json
           if-no-files-found: warn
+  linux_contracts:
+    if: inputs.mode == 'linux-contracts' || inputs.mode == 'linux-release'
+    name: Managed Linux release contracts (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: aarch64, runner: ubuntu-22.04-arm }
+          - { arch: x86_64, runner: ubuntu-22.04 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Verify architecture and build the native sandbox contracts
+        run: |
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          python3 tools/qualification/unkernel/fetch.py
+          cargo test --release --locked -j2 -p cellar-container --features unkernel-wasmtime --test unkernel --no-run
+      - name: Check embedded files, managed handles and loopback gateway policy
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --release --locked -j2 -p cellar-container --features unkernel-wasmtime --test unkernel -- \
+            --ignored --exact --test-threads=1 embedded_wasmtime_without_node \
+            gateway_dhcp_dns_tcp_udp_and_cell_policy workspaces::sandbox::sandbox_sdk_end_to_end \
+            | tee "$RUNNER_TEMP/contracts.log"
+          grep -F 'test result: ok. 3 passed;' "$RUNNER_TEMP/contracts.log"
+      - name: Require 10,000 managed operations with generation checks and rollback
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --release --locked -j2 -p cellar-container --features unkernel-wasmtime --test unkernel -- \
+            --ignored --exact --nocapture workspaces::managed::load::managed_release_isolation_and_rollback \
+            2>&1 | tee "$RUNNER_TEMP/managed.log"
+          grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/managed.log"
+          sed -n 's/.*managed_load //p' "$RUNNER_TEMP/managed.log" > "$RUNNER_TEMP/managed.json"
+          jq -se 'length == 1 and .[0].waves >= 1250 and .[0].load.sandbox_finished >= 10006 and
+            .[0].load.sandbox_in_flight == 0 and .[0].usage.guests == 0' "$RUNNER_TEMP/managed.json"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: managed-contracts-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/contracts.log
+            ${{ runner.temp }}/managed.log
+            ${{ runner.temp }}/managed.json
+          if-no-files-found: error
   unkernel_governor:
     if: inputs.mode == 'linux-governor' || inputs.mode == 'qualification' || inputs.mode == 'linux-release'
     name: Native Linux resource pressure
