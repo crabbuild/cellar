@@ -14,19 +14,23 @@
 mod application;
 mod binding_capacity;
 mod case12;
+mod cell_queue;
 mod container_outbound;
 mod container_port;
 mod event_log;
 mod events;
 mod ingress;
 mod kv;
+mod queue_callback;
+mod queue_movement;
 mod replacement_diagnostic;
 mod sql;
+mod static_repair;
 mod storage_retry;
 mod streams;
 
 use anyhow::{Context as _, Result};
-use cellar::raft::hosting::HostRaft;
+use cellar::raft::hosting::{CatalogError, FleetCatalogError, HostRaft};
 use cellar::sdk::{
     containers::{ContainerAdapter, ContainerOutboundProtocol},
     ExecutionDomain, Host,
@@ -35,25 +39,78 @@ use cellar_primitive_coverage::{configuration, managed, queue, replacement, unma
 use configuration::{Config, Mode, Target, SCRIPT, VERSION};
 use std::{
     path::PathBuf,
+    process::ExitCode,
     sync::{Arc, Mutex},
 };
 
 #[global_allocator]
 static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-fn main() -> Result<()> {
+fn main() -> Result<ExitCode> {
     let mut arguments = std::env::args_os().skip(1);
-    if arguments
-        .next()
-        .is_some_and(|argument| argument == "provision")
+    let action = arguments.next();
+    if let Some(command @ ("queue-seed" | "queue-publish")) =
+        action.as_deref().and_then(|value| value.to_str())
     {
+        let path = PathBuf::from(arguments.next().context("missing private directory")?);
+        anyhow::ensure!(arguments.next().is_none() && path.is_absolute());
+        let config = Config::from_env()?;
+        let plans = serde_json::from_slice(&std::fs::read(path.join("restore.json"))?)?;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            let domain = ExecutionDomain::new(runtime.handle().clone());
+            let result = domain
+                .run(Box::pin(
+                    cellar_primitive_coverage::queue_disaster::restore(
+                        &config,
+                        &domain,
+                        &path.join("node"),
+                        plans,
+                        command == "queue-publish",
+                    ),
+                ))
+                .await;
+            domain.shutdown().await;
+            result?
+        })?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if action.is_some_and(|argument| argument == "provision") {
         let directory = arguments
             .next()
             .context("provision needs a private directory")?;
         anyhow::ensure!(arguments.next().is_none(), "provision takes one directory");
-        return provision(PathBuf::from(directory));
+        provision(PathBuf::from(directory))?;
+        return Ok(ExitCode::SUCCESS);
     }
-    serve()
+    let config = Config::from_env()?;
+    let replacement = config.mode == Mode::Managed && config.restored();
+    match serve(config) {
+        Ok(()) => Ok(ExitCode::SUCCESS),
+        Err(error) if replacement && unconfirmed_catalog(&error) => {
+            // The launcher may restart only the same retained container
+            // during bootstrap. Fencing and corruption stay terminal.
+            eprintln!("managed recovery catalog unconfirmed: {error:#}");
+            Ok(ExitCode::from(75))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn unconfirmed_catalog(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<FleetCatalogError>(),
+        Some(FleetCatalogError::Unconfirmed)
+    ) || match error.downcast_ref::<CatalogError>() {
+        Some(CatalogError::Unconfirmed) => true,
+        Some(CatalogError::FleetAuthority(inner)) => {
+            matches!(**inner, FleetCatalogError::Unconfirmed)
+        }
+        _ => false,
+    }
 }
 
 /// Create the deployment's namespaces once, before any voter starts.
@@ -116,8 +173,8 @@ fn provision(directory: PathBuf) -> Result<()> {
     })
 }
 
-fn serve() -> Result<()> {
-    let config = Arc::new(Config::from_env()?);
+fn serve(config: Config) -> Result<()> {
+    let config = Arc::new(config);
     let token: Arc<str> = config.token()?.into();
     let observed =
         (config.target == Target::Queue).then(|| Arc::new(queue::Observations::default()));
@@ -255,6 +312,13 @@ fn serve() -> Result<()> {
                     .lock()
                     .map_err(|_| anyhow::anyhow!("startup state poisoned"))?
                     .clone();
+                if config.queue_movement || config.queue_disaster.is_some() {
+                    ingress
+                        .movement
+                        .lock()
+                        .await
+                        .configure(declarations.clone());
+                }
                 if let Some(admin) = &config.admin {
                     let mut operator =
                         managed::operator(&config, admin, &domain, &service, &declarations).await?;
@@ -281,6 +345,20 @@ fn serve() -> Result<()> {
                     }
                     serve(admin.listen, operator)?;
                 }
+                if config.restored() {
+                    let ready = config
+                        .token
+                        .parent()
+                        .context("recovery path")?
+                        .join("released");
+                    tokio::time::timeout(std::time::Duration::from_secs(300), async {
+                        while !tokio::fs::try_exists(&ready).await? {
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        }
+                        Ok::<_, anyhow::Error>(())
+                    })
+                    .await??;
+                }
                 managed::start(&config, &domain, &service).await?;
             }
             *ingress
@@ -290,7 +368,17 @@ fn serve() -> Result<()> {
             Ok(())
         }
     };
-    let result = HostRaft::new(host)
+    let mut host = HostRaft::new(host);
+    if let Some(setup) = config
+        .queue_disaster
+        .as_ref()
+        .filter(|d| d.replacement && config.mode == Mode::Unmanaged)
+    {
+        host = host.with_recovery_authority(Arc::new(
+            cellar::raft::hosting::CellGroupPermanentFenceAuthority::new(setup.public)?,
+        ));
+    }
+    let result = host
         .raft_cells_with_startup(SCRIPT, prepare, bind)?
         .run_until(std::future::pending());
     let _ = stop.send(true);

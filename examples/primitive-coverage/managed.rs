@@ -129,7 +129,12 @@ pub async fn provision_namespaces(
                 );
             }
             let capability = RaftManagedHostOptions::capability_digest(&registered)?;
-            for (index, voter) in (0u8..).zip(&config.voters) {
+            let additional = config
+                .queue_disaster
+                .as_ref()
+                .map(|d| d.additional.as_slice())
+                .unwrap_or_default();
+            for (index, voter) in (0u8..).zip(config.voters.iter().chain(additional)) {
                 let snapshot = fleet.read(TIMEOUT).await?;
                 fleet
                     .register_node(
@@ -138,7 +143,19 @@ pub async fn provision_namespaces(
                         &FleetNodeSpec {
                             node: NodeId::new(id(&voter.node)?)?,
                             disk: DiskLineage::new(id(&voter.disk)?)?,
-                            physical_host: physical_host()?,
+                            physical_host: match &config.queue_disaster {
+                                Some(setup) => {
+                                    let hosts = setup
+                                        .hosts
+                                        .as_ref()
+                                        .context("missing recovery engine identities")?;
+                                    ensure!(hosts[0] != hosts[1], "recovery engine reused");
+                                    IncarnationId::new(id(
+                                        &hosts[usize::from(index >= INITIAL_VOTERS as u8)]
+                                    )?)?
+                                }
+                                None => physical_host()?,
+                            },
                             label: voter.label.clone(),
                             server_name: "localhost".into(),
                             capability_digest: capability,
@@ -147,6 +164,18 @@ pub async fn provision_namespaces(
                         STARTUP,
                     )
                     .await?;
+            }
+            if config.queue_disaster.is_some() {
+                let inventory =
+                    crate::managed_disaster::describe(config, &domain, &registered).await?;
+                let file = config
+                    .token
+                    .parent()
+                    .context("deployment")?
+                    .join("inventory.json");
+                domain
+                    .blocking(move || std::fs::write(file, inventory.to_string()))?
+                    .await??;
             }
             Ok::<_, anyhow::Error>(())
         })
@@ -194,7 +223,7 @@ pub async fn prepare_namespaces(
         data: tokio::net::TcpListener::bind(peer.data_address).await?,
         query: tokio::net::TcpListener::bind(peer.query_address).await?,
     };
-    let shared = limits(config.target);
+    let shared = node_limits(&config);
     let mut log = ReplicaLogOptions::new(
         native.data_dir.join("raft"),
         peer.node,
@@ -203,6 +232,11 @@ pub async fn prepare_namespaces(
         crate::configuration::log_mode(&native.data_dir),
     );
     log.max_groups = shared.controller.max_groups;
+    if config.queue_archive {
+        // Make physical segment rotation observable on a three-job workload.
+        log.target_file_bytes = 4096;
+        log.purge_threshold_bytes = 8192;
+    }
     let mut host = RaftHostOptions {
         max_groups: shared.controller.max_groups,
         max_input_bytes: shared.dispatch.max_input_bytes,
@@ -228,8 +262,9 @@ pub async fn prepare_namespaces(
         region: "local".into(),
         zone: format!("slot-{}", config.slot),
         group_capacity: u32::try_from(host.max_groups)?,
+        // Sealing reserves the children while their parents still occupy disk.
         byte_capacity: bytes_per_group
-            .checked_mul(u64::try_from(declarations.len())?)
+            .checked_mul(u64::try_from(host.max_groups)?)
             .context("placement capacity overflow")?,
         bytes_per_group,
         leader_capacity: u32::try_from(host.max_groups)?,
@@ -268,6 +303,19 @@ pub async fn prepare_namespaces(
         versions: config.versions()?,
     };
     Ok((cells, declarations))
+}
+
+pub fn node_limits(config: &Config) -> cellar::raft::hosting::CellGroupNodeLimits {
+    let mut shared = limits(config.target);
+    if config.queue_movement {
+        // Two children can coexist with their sealed parents until retirement.
+        shared.controller.max_groups += 3;
+        shared.directory.max_groups = 4;
+        if let Some(checkpoints) = &mut shared.checkpoints {
+            checkpoints.max_sources += 3;
+        }
+    }
+    shared
 }
 
 async fn inspect(service: &RaftCells, node: NodeId, revision: u64) -> Result<RaftHostObservation> {
@@ -392,7 +440,7 @@ pub async fn operator(
 pub async fn start(config: &Config, domain: &ExecutionDomain, service: &RaftCells) -> Result<()> {
     // The standby roots a host boot without starting an initial replica.
     // Joining either group requires its own fleet membership authorization.
-    if !config.is_standby() {
+    if !config.is_standby() && !config.restored() {
         start_first_groups(config, service).await?;
     }
     // Origin grants are host policy, independent of group membership. The

@@ -16,6 +16,22 @@ import unittest.mock
 import primitive_coverage as coverage
 
 
+def cell_queue_records(symbols, command, config):
+    result = f'["{command}","{config["path"]}"]'
+    done = f'["{command}",[1,2,1,1],"{command}"]'
+    peer = done if config["occupancy"] == 2 else "null"
+    state = f'[{done},[0,0,0],{peer}]'
+    rows = []
+    for symbol in symbols:
+        write = symbol.endswith(("::enqueue", "::enqueue_at", "::enqueue_json", "::pop", "::ack", "::retry",
+                                 "::dead_letter", "::discard_dead_letter", "::redrive"))
+        outcome = {"outcome": "committed" if write else "observed", "error_code": None,
+                   "result_sha256": coverage.sha(result.encode()), "state_sha256": coverage.sha(state.encode())}
+        rows.append({"symbol": symbol, "identity": f"{command}/{symbol}", "proof": config["minimum"],
+                     "duplicate_commits": 0, "expected": outcome, "observed": dict(outcome)})
+    return rows
+
+
 def activity_records(symbols, command, config):
     path = config["path"]
     seq = 4 + ("sdk", "native", "axum").index(path)
@@ -905,12 +921,25 @@ class CoverageTests(unittest.TestCase):
                     "id": ident, "role": role, "source_revision": cls.revision, "feature": feature,
                     "artifact": cls.put(f"bin/{ident}", data),
                 }
+        for feature, sources in coverage.CELL_QUEUE_APPS.items():
+            ident = f"{feature}-cell-queue"
+            # Use the same synthetic SDK bytes as the Node storage package.
+            files = {name: path.encode() for name, path in sources.items()}
+            cls.inputs.extend({"path": path, "sha256": coverage.sha(files[name])}
+                              for name, path in sources.items() if path not in coverage.NODE_STORAGE_FILES.values())
+            package = coverage.pack_storage(files, list(sources), feature)
+            cls.binaries[ident] = {"application": {
+                "id": ident, "role": "application", "source_revision": cls.revision, "feature": feature,
+                "artifact": cls.put(f"bin/{ident}", package),
+            }}
         cls.test_sha = cls.binaries["native"]["test"]["artifact"]["sha256"]
         cls.runs = []
         cls.payload = cls.put("payload.bin", b"known restored bytes")
         cls.metadata = cls.put("metadata.json", b'{"content-type":"text/plain"}')
         for index, (cell, (entry, scenario, case, config, faults)) in enumerate(cls.expected.items()):
             binaries = cls.binaries[config["feature"]]
+            if entry["id"] == "cell-queue" and config["feature"] in coverage.CELL_QUEUE_APPS:
+                binaries = {**binaries, **cls.binaries[config["feature"] + "-cell-queue"]}
             process_ids = [f"{n:064x}" for n in range(1, 5 if scenario == "leader" else 6)]
             range_b_voters = process_ids[:3] if scenario == "leader" else process_ids[2:]
             guest_archive = coverage.guest_archive_retry_profile(entry["id"], scenario, config)
@@ -983,7 +1012,7 @@ class CoverageTests(unittest.TestCase):
                 symbol, kind = replay
                 if sql_child:
                     command = f"named-child/{sql_child['client']}/{sql_child['sequence']}"
-                elif event_retry and entry["id"] in coverage.ACTIVITY_ENTRIES:
+                elif event_retry and entry["id"] in coverage.ACTIVITY_ENTRIES | {"cell-queue"}:
                     command = f"{index + 1:032x}:1"
                 else:
                     command = "cells/one/original" if guest_archive else f"lost-write-{index}"
@@ -1027,6 +1056,8 @@ class CoverageTests(unittest.TestCase):
                 observations["events"] = ordered
             if event_retry and entry["id"] in coverage.ACTIVITY_ENTRIES:
                 records = activity_records(entry["symbols"], command, config)
+            if event_retry and entry["id"] == "cell-queue":
+                records = cell_queue_records(entry["symbols"], command, config)
             if event_retry and entry["id"] == "event-stream":
                 events = observations["events"]
                 events.append({"sequence": len(events) + 1, "kind": "successor-selected",
@@ -1173,6 +1204,14 @@ class CoverageTests(unittest.TestCase):
                 if scenario == "closure":
                     ledger["payloads"][0].update(identity=original, payload_proof="s3",
                                                 expected_metadata_sha256=cls.metadata["sha256"], metadata=cls.metadata)
+            queue_restart = entry["id"] == "cell-queue" and scenario in ("redeploy", "due-work")
+            if queue_restart:
+                observations["processes"] = observations["processes"][:3]
+                for group in observations["groups"]:
+                    group["voters"] = process_ids[:3]
+                for cut in observations["events"]:
+                    if cut["kind"] in ("undeployed", "redeployed", "leader-killed"):
+                        cut["subjects"] = process_ids[:1] if cut["kind"] == "leader-killed" else process_ids[:3]
             test = binaries["test"]["artifact"]["path"]
             events = [docker_event("container", "create", process_ids[0],
                                    **{coverage.ROLE_LABEL: "voter", coverage.EXECUTION_LABEL: "synthetic"})]
@@ -1192,6 +1231,10 @@ class CoverageTests(unittest.TestCase):
                 elif kind == "voter-replaced":
                     events.append(docker_event("container", "start", event["subjects"][1],
                                                **{coverage.SLOT_ROLE_LABEL: "standby"}))
+                elif queue_restart and kind in ("undeployed", "redeployed"):
+                    for subject in event["subjects"]:
+                        events.append(docker_event("container", "die", subject, exitCode="0")
+                                      if kind == "undeployed" else docker_event("container", "start", subject))
                 elif kind in coverage.JOURNAL_RULES:
                     for subject in event["subjects"]:
                         for event_type, action, attribute, values in coverage.JOURNAL_RULES[kind][0]:
@@ -2147,6 +2190,22 @@ class RunCheckTests(unittest.TestCase):
         with self.assertRaisesRegex(coverage.CoverageError, "separate probe, source and dead-letter"):
             coverage.check_queue_groups(observations, entry, "retry", config)
 
+    def test_cell_queue_requires_receipt_delivery_history_and_sibling(self):
+        symbols = [coverage.EVENT_REPLAYS["cell-queue"], "cellar::sdk::cell_queue::CellQueue::stats"]
+        entry = {"id": "cell-queue", "symbols": symbols}
+        config = {"path": "native", "minimum": "s3", "occupancy": 2}
+        command = "c" * 32 + ":1"
+        rows = cell_queue_records(symbols, command, config)
+        coverage.check_cell_queue_replay(rows, entry, command, config)
+        for change in ({"path": "axum"}, {"minimum": "quorum"}, {"occupancy": 1}):
+            with self.assertRaisesRegex(ValueError, "Wrong cell queue"):
+                coverage.check_cell_queue_replay(rows, entry, command, {**config, **change})
+        with self.assertRaisesRegex(ValueError, "Incomplete cell queue"):
+            coverage.check_cell_queue_replay(rows[:1], entry, command, config)
+        rows[0]["observed"]["state_sha256"] = "1" * 64
+        with self.assertRaisesRegex(ValueError, "Wrong cell queue"):
+            coverage.check_cell_queue_replay(rows, entry, command, config)
+
     def test_event_retry_needs_its_own_stream_groups_and_one_replayed_command(self):
         for entry_id, symbol in coverage.EVENT_REPLAYS.items():
             records = [{"symbol": symbol, "identity": f"c:1/{symbol}", "observed": {"outcome": "committed"}}]
@@ -2154,11 +2213,12 @@ class RunCheckTests(unittest.TestCase):
                            "events": [{"kind": kind, "subjects": ["c:1"]}
                                       for kind in ("commit-reply-lost", "same-id-reconciled")]}
             entry, config = {"id": entry_id}, {"backend": "cell-group-raft"}
-            if entry_id in coverage.ACTIVITY_ENTRIES:
+            if entry_id in coverage.ACTIVITY_ENTRIES | {"cell-queue"}:
                 config.update(path="sdk", minimum="quorum", occupancy=1)
                 entry["symbols"] = [symbol]
                 command = "c" * 32 + ":1"
-                records = activity_records(entry["symbols"], command, config)
+                make_records = cell_queue_records if entry_id == "cell-queue" else activity_records
+                records = make_records(entry["symbols"], command, config)
                 for event in observation["events"]:
                     event["subjects"] = [command]
 

@@ -203,6 +203,16 @@ pub trait FamilyDriver: Send {
         Box::pin(async { Ok(()) })
     }
 
+    fn lifecycle<'a>(
+        &'a mut self,
+        _scenario: &'a str,
+        _plan: &'a evidence::Plan,
+        _deployment: &'a Deployment,
+        _faults: &'a mut Faults,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { anyhow::bail!("no lifecycle driver for this entry") })
+    }
+
     fn clock<'a>(
         &'a mut self,
         _plan: &'a evidence::Plan,
@@ -267,6 +277,7 @@ fn inventory_paths(entry: &str) -> Result<Vec<Path>> {
 }
 
 /// One voter slot of the deployment, as the runner's plan names it.
+#[derive(Clone)]
 pub struct Slot {
     pub index: usize,
     pub process: String,
@@ -314,6 +325,20 @@ pub struct ObservedGroup {
 }
 
 impl Deployment {
+    pub(super) fn restored(&self) -> Result<Self> {
+        ensure!(self.slots.len() == 6 && self.operator.is_none());
+        Ok(Deployment {
+            slots: self.slots[3..].to_vec(),
+            token: self.token.clone(),
+            client: self.client.clone(),
+            configuration: self.configuration.clone(),
+            execution: self.execution.clone(),
+            operator: None,
+            standby: None,
+            admin: None,
+        })
+    }
+
     pub async fn enroll_probes(&self, timeout: Duration) -> Result<()> {
         let cells = self.configuration.occupancy;
         ensure!((1..=2).contains(&cells), "occupancy {cells} is not served");
@@ -339,9 +364,14 @@ impl Deployment {
                 .header("x-creation-id", hex::encode([creation; 16]))
                 .header("x-command-timeout-ms", timeout.as_millis().to_string())
                 .send()
-                .await?;
-            if response.status() == 200 {
-                return Ok(());
+                .await;
+            match response {
+                Ok(reply) if reply.status() == 200 => return Ok(()),
+                Ok(_) => (),
+                // No connection was established. Keep the same creation ID
+                // and bounded attempt count while the next peer comes up.
+                Err(error) if error.is_connect() && attempt < 29 => (),
+                Err(error) => return Err(error.into()),
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
@@ -358,7 +388,18 @@ impl Deployment {
         let mut slots: Vec<_> = plan.slots.iter().map(Slot::from).collect();
         slots.sort_by_key(|slot| slot.index);
         ensure!(
-            slots.len() == (if leader { 4 } else { 3 })
+            slots.len()
+                == (if execution
+                    .cells()
+                    .first()
+                    .is_some_and(|c| c.context().scenario == "disaster")
+                {
+                    6
+                } else if leader {
+                    4
+                } else {
+                    3
+                })
                 && slots.iter().enumerate().all(|(n, slot)| slot.index == n)
                 && plan
                     .slots
@@ -790,7 +831,21 @@ pub(super) async fn run_execution(
     );
     let scenario = execution.cells()[0].context().scenario.clone();
     ensure!(
-        matches!(scenario.as_str(), "retry" | "leader" | "clock")
+        (matches!(scenario.as_str(), "retry" | "leader" | "clock")
+            || (matches!(
+                scenario.as_str(),
+                "bounds"
+                    | "compatibility"
+                    | "callback"
+                    | "nested"
+                    | "shutdown"
+                    | "redeploy"
+                    | "movement"
+                    | "disaster"
+                    | "due-work"
+                    | "archive"
+            ) && entries.len() == 1
+                && entries.contains("cell-queue")))
             && execution
                 .cells()
                 .iter()
@@ -812,7 +867,8 @@ pub(super) async fn run_execution(
     let use_operator = entries.contains("kv-operator-revisions")
         || entries.contains("queue")
         || entries.contains("event-catalog");
-    let deployment = Deployment::open(&execution, leader, use_operator).await?;
+    let deployment =
+        Deployment::open(&execution, leader || scenario == "movement", use_operator).await?;
     let mut faults = Faults::default();
     for driver in &mut drivers {
         driver.prepare(&deployment).await?;
@@ -821,6 +877,7 @@ pub(super) async fn run_execution(
     let namespaces: &[&str] = if entries.contains("queue") {
         &["probe", "queue", "dlq"]
     } else if entries.contains("outbox-inbox")
+        || entries.contains("cell-queue")
         || entries.contains("cell-kv-sql")
         || entries.contains("cell-storage")
         || entries.contains("cell-event-log")
@@ -850,6 +907,23 @@ pub(super) async fn run_execution(
             &mut faults,
         )
         .await?
+    } else if matches!(
+        scenario.as_str(),
+        "callback"
+            | "nested"
+            | "shutdown"
+            | "redeploy"
+            | "due-work"
+            | "archive"
+            | "movement"
+            | "disaster"
+    ) {
+        for driver in &mut drivers {
+            driver
+                .lifecycle(&scenario, execution.plan(), &deployment, &mut faults)
+                .await?;
+        }
+        Vec::new()
     } else if scenario == "clock" {
         for driver in &mut drivers {
             driver

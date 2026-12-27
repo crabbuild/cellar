@@ -947,10 +947,15 @@ impl NativeWorker {
                 }
                 crate::application::container_supervision::recover(&context)?;
                 crate::application::sandbox_catalog::maintenance::recover(&context)?;
-                if let Some(installation) = work {
+                if let Some(installation) =
+                    work.filter(|item| item.reason != cellar_logic::work::Reason::CellQueue)
+                {
                     let context = context.clone();
                     return Ok(Box::pin(async move {
                         match installation.reason {
+                            cellar_logic::work::Reason::CellQueue => {
+                                anyhow::bail!("cell queue requires a business cell")
+                            }
                             cellar_logic::work::Reason::SandboxCleanup => {
                                 crate::application::sandbox_catalog::maintenance::maintain(
                                     context,
@@ -1085,7 +1090,24 @@ impl NativeWorker {
                         };
                         let context = context.clone();
                         Ok(Box::pin(async move {
+                            let invocation = if let Some(installation) = work {
+                                let Some(job) =
+                                    crate::application::cell_queue::claim(&context, installation)
+                                        .await?
+                                else {
+                                    return Ok(Output::Done);
+                                };
+                                Invocation::CellQueue(job)
+                            } else {
+                                invocation
+                            };
                             let output = cell.invoke(context, invocation).await?;
+                            if work.is_some() {
+                                anyhow::ensure!(
+                                    matches!(output, Output::Done),
+                                    "cell queue handler must return Done"
+                                );
+                            }
                             Ok(entered.finish(output)?)
                         }))
                     }

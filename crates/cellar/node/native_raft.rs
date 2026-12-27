@@ -33,6 +33,13 @@ type Prepare =
 type Bind = Box<dyn FnOnce(RaftCells) -> BoxFuture<'static, anyhow::Result<()>> + Send>;
 
 pub(super) struct Startup {
+    pub recovery: Option<
+        Arc<
+            dyn crate::raft::hosting::DisasterFenceAuthority<
+                crate::raft::hosting::CellGroupDisasterFenceRequest,
+            >,
+        >,
+    >,
     pub script: String,
     pub prepare: Prepare,
     pub bind: Bind,
@@ -114,7 +121,7 @@ impl Startup {
         .start(
             prepared.config,
             RaftCellsServices {
-                recovery: None,
+                recovery: self.recovery,
                 listeners: prepared.listeners,
                 tls: prepared.tls,
                 store: prepared.store,

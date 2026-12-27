@@ -518,6 +518,7 @@ dependencies = [
  "cellar-axum",
  "cellar-container",
  "cellar-guest",
+ "cellar-logic",
  "cellar-main",
  "cellar-primitive-coverage",
  "fastwebsockets",

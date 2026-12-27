@@ -9,6 +9,7 @@ or in steps that survive a crash.
 | --- | --- | --- | --- |
 | Wake one cell at a chosen time | [Alarm](#alarms) | At least once | [alarm](../examples/alarm/README.md) |
 | Run on a calendar | [Cron schedule](#cron-schedules) | At least once per occurrence | [cron](../examples/cron/README.md) |
+| Enqueue with a cell write | [Cell queue](#cell-queues) | Manual pop or leased delivery in that cell | [SDK](../crates/cellar/application/cell_queue.rs) |
 | Hand jobs to a consumer, in any order | [Queue](#queues) | At least once per message | [queues](../examples/queues/README.md) |
 | Run a process that waits, retries and compensates | [Workflow](#workflows) | At least once per step, until its result is saved | [workflow](../examples/workflow/README.md) |
 | Publish ordered facts that consumers can replay | [Event stream](#event-streams) | At least once, in order for each source | [durable-streams](../examples/durable-streams/README.md) |
@@ -103,6 +104,59 @@ Invocation::Scheduled(event) => {
 | After downtime | One overdue occurrence runs, then the calendar resumes. Other missed occurrences are not replayed. |
 | New version or schedule | Drops a pending retry of the old one. |
 | Weekdays | `1` is Sunday and `7` is Saturday. `0` is refused, so prefer names such as `MON-FRI`. |
+
+## Cell queues
+
+Use a cell queue when the same cell owns the job and its result. Register a named
+queue after the root class with `registry.cell_queue("Order", "jobs", policy)?`.
+For Quorum use `class.cell_queue("jobs", policy)?` before `Registry::raft_cell`.
+Names and policies are part of the Raft class digest.
+
+Automatic delivery requires a work schema that accepts the `cell-queue` wake
+reason. Start with a fresh database if using an older development schema.
+
+With `cellar::sdk::cell_queue::Policy::default()`, the cell gets an automatic
+callback. Enqueue the job and change state in the same transaction.
+
+```rust
+context.storage()?.tx(|tx| {
+    tx.put_json("status", &serde_json::json!("confirmed"))?;
+    tx.queue("jobs")?.enqueue(b"issue-invoice")?;
+    Ok(())
+})?;
+```
+
+Handle `Invocation::CellQueue` in the owning cell. Commit the result and the
+acknowledgement together.
+
+```rust
+Invocation::CellQueue(job) => {
+    context.storage()?.tx(|tx| {
+        tx.put_json("invoiced", &serde_json::json!(true))?;
+        tx.queue(&job.queue)?.ack(&job.receipt)?;
+        Ok(())
+    })?;
+    Ok(Output::Done)
+}
+```
+
+- Fleet, Bucket and Quorum use the cell's usual proof. Each claim and its retry
+  deadline are durable before the handler runs. If the lease expires while
+  waiting for that proof, the attempt still counts. The runtime skips the
+  handler and uses the recorded retry deadline. The application alarm stays free.
+- **Acknowledge explicitly.** Returning `Done` leaves an unacknowledged job leased.
+  After 30 seconds by default, an expired lease permits redelivery and the old
+  receipt is refused. Use `retry(&job.receipt, delay_ms)` to reschedule sooner or
+  later. Use the stable `job.message.id` to deduplicate external effects.
+- After five attempts by default, an unsettled job becomes a dead letter.
+  Inspect `stats()` and `oldest_dead_letter()`, then use `redrive(id)` or
+  `discard_dead_letter(id)` in a transaction. Dead letters count toward capacity.
+- For manual consumption set `automatic: false`. Call `tx.queue("jobs")?.pop()?`
+  in the transaction that applies the job. Rollback restores the message.
+- `enqueue_at(body, unix_ms)` delays visibility. Eligible jobs are selected by
+  deadline then insertion order. Completion order can differ.
+- Drain queues before clearing cell storage, removing a declaration or changing
+  delivery mode. Use a shared queue for work that another cell should process.
 
 ## Queues
 

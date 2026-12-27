@@ -41,6 +41,7 @@ pub(crate) use command::{ActiveCommand, CommandDatabase};
 pub use command::{CommandInputs, CommandTransaction};
 pub(crate) mod raft_facets;
 pub use raft_facets::FacetDatabase;
+pub(crate) mod cell_queue;
 pub(crate) mod cell_workflow;
 mod console;
 pub(crate) mod container_bindings;
@@ -1063,6 +1064,7 @@ fn finish_open(
     schema(&c)?;
     filesystem::validate_existing(&c)?;
     event_log::validate_existing(&c)?;
+    cell_queue::validate_existing(&c)?;
     cell_workflow::validate_existing(&c)?;
     if replicated_wake {
         wake_record::initialize(&c, scope, epoch)?;
@@ -4558,6 +4560,7 @@ pub fn delete_all_with_alarm(scope: &str, delete_alarm: bool) -> anyhow::Result<
     }
     let result = with_application_storage_write(scope, |c| -> anyhow::Result<()> {
         filesystem::check_clear(c)?;
+        cell_queue::check_clear(c)?;
         let has_outbox: bool = c.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='__sys_outbox')",
             [],

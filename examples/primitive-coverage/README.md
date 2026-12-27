@@ -90,7 +90,19 @@ namespaces of their own, with a Raft group each:
 | `sql` | `DB0`, `DB1` | [sql.rs](sql.rs) |
 | `kv` | `KV0`, `KV1` | [kv.rs](kv.rs) |
 | `queue` | Two queues and their dead-letter queues | [queue.rs](queue.rs) |
-| `events` | Event streams and signed effects between cells | [events.rs](events.rs), [streams.rs](streams.rs) |
+| `events` | Root cell queues, event streams and signed effects between cells | [cell_queue.rs](cell_queue.rs), [events.rs](events.rs), [streams.rs](streams.rs) |
+
+Use `--entry cell-queue --scenario retry` for the root queue. The caller loses
+the reply after enqueue commits, then repeats the same command on another voter.
+A linearizable query checks the original receipt, attempt sequence, completed
+business write and empty queues. With two cells, the test reuses the command
+ID in the other cell with a different payload.
+
+The [callback fixture](queue_callback.rs) stops a command between a committed
+checkpoint and the final transaction. The runner can cancel the request or
+kill its owner, then compare the recovered state and receipt. The archive
+driver stops the execution's RustFS container and checks the queue and
+business ledger in a separately replayed SQLite image.
 
 A second listener belongs to the test. It creates cells, reports the state of each Raft
 group and moves leadership. [`ingress.rs`](ingress.rs) lists its routes.

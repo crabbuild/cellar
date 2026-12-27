@@ -1,6 +1,6 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Case 14's managed RF3 fault schedule. The runner owns the processes and
+//! Case 14's RF3 fault schedule. The runner owns the processes and
 //! the group and family APIs independently report the effects of each fault.
 #![allow(clippy::disallowed_methods)] // Runner polling is outside the voters' execution domains.
 
@@ -32,7 +32,8 @@ pub(super) struct Group {
     pub(super) term: u64,
     ready: bool,
     pub(super) applied: u64,
-    committed: u64,
+    pub(super) membership_revision: u64,
+    pub(super) committed: u64,
     cells: u64,
 }
 
@@ -192,6 +193,41 @@ pub(super) async fn membership(
     })
 }
 
+async fn replace_static(d: &Deployment, group: &Group) -> Result<(MembershipCut, MembershipCut)> {
+    let namespace = &group.namespace;
+    select_leader(d, INITIAL, namespace, SURVIVOR).await?;
+    let before = membership(d, SURVIVOR, group, INITIAL).await?;
+    let mut request = json!({"operation":identity()?,"revision":before.revision});
+    let endpoint = |slot: usize, action: &str| {
+        format!(
+            "{}/fixture/static-repair/{namespace}/{action}",
+            d.slots[slot].command
+        )
+    };
+    let (status, seed) = d.post(&endpoint(SURVIVOR, "begin"), &request).await?;
+    ensure!(
+        status == 200,
+        "{namespace} learner admission: {status} {seed}"
+    );
+    let started = seed["started"].as_u64().context("missing learner start")?;
+    ensure!(started > before.revision);
+    request["seed"] = seed;
+    let (status, installed) = d.post(&endpoint(JOINED, "install"), &request).await?;
+    ensure!(
+        status == 200 && installed["installed"] == started,
+        "{namespace} learner seed: {status} {installed}"
+    );
+    let (status, completed) = d.post(&endpoint(SURVIVOR, "finish"), &request).await?;
+    ensure!(
+        status == 200 && completed["completed"] == started,
+        "{namespace} learner promotion: {status} {completed}"
+    );
+    select_leader(d, RECOVERED, namespace, JOINED).await?;
+    let after = membership(d, JOINED, group, RECOVERED).await?;
+    ensure!(after.revision > started && after.index > before.index && after.term > before.term);
+    Ok((before, after))
+}
+
 async fn replace(
     deployment: &Deployment,
     group: &Group,
@@ -295,7 +331,8 @@ pub(super) async fn run(
     let (status, observation) = deployment
         .get(&deployment.slots[SURVIVOR].observation)
         .await?;
-    ensure!(status == 200 && deployment.configuration.namespace == "managed");
+    let managed = deployment.configuration.namespace == "managed";
+    ensure!(status == 200 && (managed || deployment.configuration.namespace == "unmanaged"));
     let groups = observation["groups"].as_array().context("initial groups")?;
     let mut leaders = Vec::new();
     for group in groups {
@@ -394,15 +431,20 @@ pub(super) async fn run(
     faults.physical("follower-caught-up", &[&deployment.slots[FOLLOWER]]);
 
     let standby = lab.action(Action::Start, JOINED as u64).await?;
-    let capacity = standby.capacity.context("standby capacity")?;
-    let admin = standby.admin.context("fleet operator address")?;
+    let admission = standby.capacity.zip(standby.admin);
     let (status, standby) = deployment
         .get(&deployment.slots[JOINED].observation)
         .await?;
     ensure!(status == 200 && standby["groups"] == json!([]));
     let mut replaced = Vec::new();
     for group in &leaders {
-        replaced.push(replace(deployment, group, &admin, &capacity).await?);
+        if managed {
+            let (capacity, admin) = admission.as_ref().context("missing standby admission")?;
+            replaced.push(replace(deployment, group, admin, capacity).await?);
+        } else {
+            ensure!(admission.is_none());
+            replaced.push(replace_static(deployment, group).await?);
+        }
     }
     faults.physical(
         "voter-replaced",
@@ -428,17 +470,20 @@ pub(super) async fn run(
     }
     // The replacement is also a stateless request origin. Membership
     // alone cannot authorize it to forward to the remaining voters.
-    for slot in [SURVIVOR, FOLLOWER] {
-        let (status, reply) = deployment
-            .post(
-                &format!("{}/fixture/standby-origin", deployment.slots[slot].command),
-                &Value::Null,
-            )
-            .await?;
-        ensure!(
-            status == 200 && reply["granted"] == true,
-            "voter {slot} did not grant the restarted standby origin: {status} {reply}"
-        );
+    // Static rosters declared the fourth origin at provisioning.
+    if managed {
+        for slot in [SURVIVOR, FOLLOWER] {
+            let (status, reply) = deployment
+                .post(
+                    &format!("{}/fixture/standby-origin", deployment.slots[slot].command),
+                    &Value::Null,
+                )
+                .await?;
+            ensure!(
+                status == 200 && reply["granted"] == true,
+                "voter {slot} did not grant the restarted standby origin: {status} {reply}"
+            );
+        }
     }
     faults.physical("retained-restart", &[&deployment.slots[JOINED]]);
     phase(

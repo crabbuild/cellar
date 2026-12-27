@@ -887,6 +887,22 @@ async fn exercise_park_admission(
 ) -> Result<()> {
     let seed = seed_cells(&cluster.hosts, cluster.history).await?;
     let replica = leader(&cluster.hosts, cluster.history).await?;
+    // Even an exact leader observation cannot replace a fleet reservation.
+    let group = RaftCellsOperator::new(&cluster.hosts[replica]).group(cluster.history)?;
+    let selected = group.observe(TIMEOUT).await?;
+    let refused = group
+        .park_unmanaged(
+            ProposalId::new([240; 16])?,
+            selected.status.applied,
+            selected.membership_revision,
+            TIMEOUT,
+        )
+        .await;
+    ensure!(matches!(
+        refused,
+        Err(cellar::raft::hosting::CellGroupControllerError::Catalog(error))
+            if matches!(&*error, cellar::raft::verification::CatalogError::ManagedAdmissionRequired)
+    ));
     let handle = cluster.hosts[replica].cell(seed.cells[0].clone())?;
     let command = handle.contract("Held")?;
     let producer = tokio::spawn(async move {

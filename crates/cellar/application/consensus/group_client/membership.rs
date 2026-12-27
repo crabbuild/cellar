@@ -280,7 +280,7 @@ impl RaftGroupHandle {
             .await
             .map_err(Refused)?;
         if matches!(change, Change::UnmanagedRepair(_)) {
-            self.require_unmanaged_repair_route(observed.root().route(), deadline)
+            self.require_unmanaged_selected_route(observed.root().route(), deadline)
                 .await
                 .map_err(Refused)?;
         }

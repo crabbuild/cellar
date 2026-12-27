@@ -150,6 +150,7 @@ mod startup;
 mod stop;
 mod transition;
 mod unmanaged_repair;
+mod unmanaged_transfer;
 pub use membership::CellGroupControlError;
 pub(crate) use services::{ControlServiceCompletion, ControlServiceKind, ControlServiceLease};
 pub use startup::CellGroupStartupError;

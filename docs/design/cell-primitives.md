@@ -31,6 +31,7 @@ These share the cell's SQLite database, so one transaction covers them all.
 | Primitive | Start with | Read | Code |
 | --- | --- | --- | --- |
 | Keys, JSON and SQL | `context.storage()` | [Storage guide](../06-storage-transactions.md) | [storage](../../crates/cellar/application/storage/mod.rs) |
+| Cell queue | `tx.queue("jobs")` | [Cell queues](../08-asynchronous-work.md#cell-queues) | [cell_queue.rs](../../crates/cellar/application/cell_queue.rs) |
 | Alarm | `storage.set_alarm` | [Alarms](../08-asynchronous-work.md#alarms) | [alarm.rs](../../crates/cellar-logic/alarm.rs) |
 | Files | `context.fs()` | [Filesystem](filesystem.md) | [filesystem](../../crates/cellar/application/filesystem/mod.rs) |
 | Event log | `context.event_log()` | [Event log](../06-storage-transactions.md#per-cell-event-log) | [event_log.rs](../../crates/cellar/application/event_log.rs) |
@@ -111,12 +112,12 @@ and Cellar delivers it to the stream after the commit.
 
 - `context.wait_until` is not a durable primitive. A crash loses its work, so use an
   alarm, a queue or a workflow for anything that must finish.
-- Files, the event log and process checkpoints need an opt-in when you register the
+- Cell queues, files, the event log and process checkpoints need an opt-in when you register the
   class.
-- A facet has no files, event log, process checkpoints or container. Use those from
+- A facet has no cell queues, files, event log, process checkpoints or container. Use those from
   its root cell.
-- There is no job queue inside a cell. Keep a table of jobs and arm one alarm for the
-  earliest, or send to a [queue](../08-asynchronous-work.md#queues).
+- A cell queue runs in the owning cell. Use a [shared queue](../08-asynchronous-work.md#queues)
+  when consumers should run separately.
 - Classes hosted on Raft groups reach the same primitives through `RaftClass`, with
   their own commit path and limits. See
   [primitives on shared groups](multi-raft/primitives.md).

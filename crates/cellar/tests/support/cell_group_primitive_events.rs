@@ -19,6 +19,7 @@ use std::collections::BTreeMap;
 
 /// The probe's effect command, which commits a payload and its lane row.
 pub const EFFECT: &str = "effects-emit";
+pub const SUBMIT: &str = "cell-queue-submit";
 pub const APPEND: &str = "log-append";
 
 /// One probe request with its original identity, replayable unchanged.
@@ -35,9 +36,16 @@ impl Call {
     /// `fields` beside the path and operation.
     pub fn new(path: Path, operation: &'static str, fields: Value) -> Result<Self> {
         let identity = format!("{}:1", identity()?);
-        let retry_until = u64::try_from(cellar::asyncrt::wall_ms())? + 120_000;
+        // Keep the original receipt live through deferred delivery,
+        // recovery of three namespaces and same-ID reconciliation.
+        let window = if operation == SUBMIT {
+            540_000
+        } else {
+            120_000
+        };
+        let retry_until = u64::try_from(cellar::asyncrt::wall_ms())? + window;
         let mut body = json!({"path": path.name(), "operation": operation});
-        if matches!(operation, EFFECT | APPEND) {
+        if matches!(operation, EFFECT | APPEND | SUBMIT) {
             body["command"] = json!(identity);
             body["retry_until_ms"] = json!(retry_until);
         }
@@ -84,7 +92,9 @@ impl Call {
         slot: usize,
         payload: &str,
     ) -> Result<Value> {
-        ensure!(self.operation == APPEND && deployment.configuration.occupancy == 2);
+        ensure!(
+            matches!(self.operation, APPEND | SUBMIT) && deployment.configuration.occupancy == 2
+        );
         self.send_to(
             deployment,
             &deployment.slots[slot].command,
@@ -103,7 +113,7 @@ impl Call {
         path: Path,
         payload: Option<&str>,
     ) -> Result<Value> {
-        let direct = matches!(self.operation, EFFECT | APPEND);
+        let direct = matches!(self.operation, EFFECT | APPEND | SUBMIT);
         let request = match path {
             Path::Sdk => {
                 let operation = if direct {
@@ -117,7 +127,7 @@ impl Call {
                     .header("x-command-id", &self.identity)
                     .header("x-retry-until-ms", self.retry_until.to_string())
                     .header("x-command-timeout-ms", "30000");
-                // Both direct commands take the payload itself.
+                // Direct commands take the payload itself.
                 if direct {
                     request.body(payload.unwrap_or(self.payload()?).to_owned())
                 } else {

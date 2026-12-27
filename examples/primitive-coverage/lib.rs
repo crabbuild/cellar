@@ -14,8 +14,12 @@ mod guest_sql_receipt;
 #[cfg(feature = "qualification-sql-reply-loss")]
 mod guest_sql_reply_loss;
 mod guest_storage_archive;
+pub use guest_storage_archive::restore_queue;
 pub mod guest_storage_observe;
 pub mod managed;
+pub mod managed_disaster;
 pub mod queue;
+pub mod queue_disaster;
 pub mod replacement;
+pub mod static_movement;
 pub mod unmanaged;
