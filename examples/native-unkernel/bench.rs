@@ -208,26 +208,31 @@ fn rss() -> Result<u64> {
     Ok(bytes)
 }
 
+// All cycles share the original process entry and first completed batch.
+struct Startup {
+    entry: Instant,
+    first_batch_us: Option<u64>,
+}
+
 async fn measure(
     host: &Host,
     provider: &Unkernel,
     names: &[String],
     rounds: usize,
     repeats: usize,
-    entry: Instant,
+    startup: &mut Startup,
     templates: bool,
 ) -> Result<Value> {
     let mut boot = Samples::default();
     let mut cold = Phase::default();
     let mut warm = Phase::default();
-    let mut first = None;
     let mut resident = Vec::new();
-    for round in 0..rounds {
+    for _ in 0..rounds {
         ensure!(provider.active_guests() == 0);
         let before = rss()?;
         wave(host, names, "POST", &mut cold, &mut boot).await?;
-        if round == 0 {
-            first = Some(micros(entry.elapsed()));
+        if startup.first_batch_us.is_none() {
+            startup.first_batch_us = Some(micros(startup.entry.elapsed()));
         }
         ensure!(provider.active_guests() == names.len());
         let ready = rss()?;
@@ -283,7 +288,7 @@ async fn measure(
     };
     let under = cold.request.0.iter().filter(|&&us| us < 1_000_000).count();
     Ok(json!({
-        "first_batch_from_main_us":first,
+        "first_batch_from_main_us":startup.first_batch_us,
         "boot_us":boot.summary()?,
         "cold_request_under_1s":under,
         "cold": cold.summary()?,
@@ -387,12 +392,24 @@ fn main() -> Result<()> {
         let host_us = micros(host_start.elapsed());
         let result = async {
             let start = Instant::now();
+            let mut startup = Startup {
+                entry,
+                first_batch_us: None,
+            };
             let mut cycles = 0u64;
             let mut first_rss = 0;
             let mut high_water = 0;
             loop {
-                let report =
-                    measure(&host, &provider, &names, rounds, repeats, entry, templates).await?;
+                let report = measure(
+                    &host,
+                    &provider,
+                    &names,
+                    rounds,
+                    repeats,
+                    &mut startup,
+                    templates,
+                )
+                .await?;
                 cycles += 1;
                 let settled = rss()?;
                 if cycles == 1 {
