@@ -5,7 +5,12 @@ use crate::unkernel::wasm::dirty;
 use wasmtime::{Config, Engine, Linker, MemoryType, Module, Store};
 
 // Run actual Wasm stores and bulk operations through the kernel rewriter.
-fn write_guest(engine: &Engine, ram: &SharedMemory, flags: &SharedMemory) -> Result<()> {
+fn write_guest(
+    paired: bool,
+    engine: &Engine,
+    ram: &SharedMemory,
+    flags: &SharedMemory,
+) -> Result<()> {
     use wasm_encoder::{
         CodeSection, ExportKind, ExportSection, Function, ImportSection, Instruction::*, MemArg,
         MemArgTarget, TypeSection,
@@ -82,7 +87,7 @@ fn write_guest(engine: &Engine, ram: &SharedMemory, flags: &SharedMemory) -> Res
     let mut code = CodeSection::new();
     let raw = f.into_raw_body();
     let body = wasmparser::FunctionBody::new(wasmparser::BinaryReader::new(&raw, 0));
-    dirty::instrument(body, 0, &mut code)?;
+    dirty::instrument(body, 0, paired, &mut code)?;
     module.section(&code);
     let module = Module::new(engine, module.finish())?;
     let mut store = Store::new(engine, ());
@@ -170,7 +175,7 @@ fn dirty_and_full_captures_agree_across_cow_siblings_and_reuse() -> Result<()> {
         base.restore(&a, 0, Some(&fa), &mut ta)?;
         base.restore(&b, 0, Some(&fb), &mut tb)?;
     }
-    write_guest(&engine, &a, &fa)?;
+    write_guest(false, &engine, &a, &fa)?;
     dirty::write(&a, Some(&fa), 9 * PAGE - 2, &[21; 5])?;
     assert_eq!(
         host::read(&fa, 0, 12)?,
@@ -230,5 +235,27 @@ fn capture_needs_only_one_backing_and_releases_partial_reservations() -> Result<
     );
     drop(saved);
     Pages::new(Some(account)).grow(1 << 20)?;
+    Ok(())
+}
+
+#[test]
+fn paired_store_marks_cover_unaligned_writes_and_preserve_neighbors() -> Result<()> {
+    let engine = Engine::new(
+        Config::new()
+            .shared_memory(true)
+            .wasm_threads(true)
+            .wasm_multi_memory(true),
+    )?;
+    let ram = SharedMemory::new(&engine, MemoryType::shared(1, 1)?)?;
+    let flags = SharedMemory::new(&engine, MemoryType::shared(1, 1)?)?;
+    let mut tracker = Tracker::default();
+    let base = compare(&mut tracker, &ram, &flags, &[], 0)?;
+    write_guest(true, &engine, &ram, &flags)?;
+    assert_eq!(
+        host::read(&flags, 0, 12)?,
+        [1, 1, 0, 1, 0, 1, 1, 0, 0, 0, 1, 1]
+    );
+    let changed = compare(&mut tracker, &ram, &flags, &[], 0)?;
+    assert_ne!(base, changed);
     Ok(())
 }

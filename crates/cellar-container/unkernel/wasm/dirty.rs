@@ -17,6 +17,7 @@ const SHIFT: i32 = 12;
 pub(super) fn instrument(
     body: wasmparser::FunctionBody<'_>,
     params: u32,
+    paired: bool,
     code: &mut wasm_encoder::CodeSection,
 ) -> Result<()> {
     let original = body.as_bytes();
@@ -197,7 +198,13 @@ pub(super) fn instrument(
         LocalSet(slot).encode(&mut out);
         let last = (1 << arg.max_align) - 1;
         // Unaligned stores can span a page even with a natural alignment hint.
-        for extra in [0, last].into_iter().take(if last == 0 { 1 } else { 2 }) {
+        // The second byte is always one, never clearing a previous mark.
+        // At most two 4 KiB pages can be touched by a scalar store.
+        let pair = paired && last != 0;
+        for extra in [0, last]
+            .into_iter()
+            .take(if pair || last == 0 { 1 } else { 2 })
+        {
             if extra == 0 {
                 LocalTee(addr).encode(&mut out);
             } else {
@@ -208,18 +215,20 @@ pub(super) fn instrument(
                 I32Const(offset).encode(&mut out);
                 I32Add.encode(&mut out);
             }
-            for op in [
-                I32Const(SHIFT),
-                I32ShrU,
-                I32Const(1),
-                I32Store8(MemArg {
-                    align: 0,
-                    offset: 0,
-                    target: MemArgTarget::Memory(1),
-                    ordering: None,
-                }),
-            ] {
-                op.encode(&mut out);
+            let flag = MemArg {
+                align: 0,
+                offset: 0,
+                target: MemArgTarget::Memory(1),
+                ordering: None,
+            };
+            I32Const(SHIFT).encode(&mut out);
+            I32ShrU.encode(&mut out);
+            if pair {
+                I32Const(0x0101).encode(&mut out);
+                I32Store16(flag).encode(&mut out);
+            } else {
+                I32Const(1).encode(&mut out);
+                I32Store8(flag).encode(&mut out);
             }
         }
         LocalGet(addr).encode(&mut out);
