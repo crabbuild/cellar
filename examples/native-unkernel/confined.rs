@@ -125,6 +125,11 @@ fn main() -> Result<()> {
                 "--setenv",
                 "TMPDIR",
                 "/tmp",
+                // The cache starts empty. Limit Wasmtime compilation fan-out
+                // independently of the host's advertised logical CPU count.
+                "--setenv",
+                "RAYON_NUM_THREADS",
+                "2",
                 "--ro-bind",
                 "/usr/lib",
                 "/usr/lib",
