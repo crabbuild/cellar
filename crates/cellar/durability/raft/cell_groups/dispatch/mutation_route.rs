@@ -136,6 +136,11 @@ pub(in crate::raft::cell_groups) async fn mutation_peer(
             {
                 return Err(MutationSelectionError::StalePlacement);
             }
+            runtime.admit().map_err(CellDispatchError::runtime)?;
+            if let Some(advice) = group.leader_advice.current() {
+                let local = advice.leader == group.identity().member;
+                return Ok((!local).then_some(advice.leader));
+            }
             runtime
                 .routing_status(route.history, session.deadline_ms())
                 .await

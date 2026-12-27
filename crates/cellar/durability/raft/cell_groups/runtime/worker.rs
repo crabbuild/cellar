@@ -52,6 +52,14 @@ fn wakes_parked_group(command: &Command, term: u64) -> bool {
     }
 }
 
+/// Send a message without a hand-over. A snapshot stays with the consumer of
+/// the events, which streams the checkpoint behind it.
+fn sent_to_peer(peers: &PeerSenderSlot, event: &CellGroupRuntimeEvent) -> bool {
+    matches!(&event.effect, Ok(CellGroupEffect::Message(message))
+        if message.get_msg_type() != ::raft::prelude::MessageType::MsgSnapshot)
+        && peers.get().is_some_and(|peers| peers.send(event))
+}
+
 fn append_demand(command: &Command) -> bool {
     match command {
         Command::Submit(..) | Command::Propose(_) | Command::ProposeAtTerm(..) => true,
@@ -293,7 +301,7 @@ impl Group {
         let mut index = 0;
         while index < self.applied.len() {
             let (position, notice) = &self.applied[index];
-            let authority = if parked || notice.reply.is_closed() {
+            let authority = if parked || notice.then.is_closed() {
                 Err(RuntimeError::StaleCompletion)
             } else {
                 self.owner.applied_authority(*position, &notice.cell)
@@ -304,7 +312,7 @@ impl Group {
             }
             let (_, notice) = self.applied.swap_remove(index);
             if let Ok(Some(authority)) = authority {
-                let _ = notice.reply.send(authority);
+                notice.then.applied(authority);
             }
         }
     }
@@ -564,6 +572,7 @@ pub(super) struct Worker {
     roster_revision: u64,
     order: VecDeque<GroupHistory>,
     writes: VecDeque<GroupHistory>,
+    peers: PeerSenderSlot,
     events: mpsc::Sender<CellGroupRuntimeEvent>,
     outbox: VecDeque<CellGroupRuntimeEvent>,
     output: Arc<Budget>,
@@ -597,6 +606,7 @@ impl Worker {
         options: RaftRuntimeOptions,
         domain: crate::asyncrt::DomainToken,
         events: mpsc::Sender<CellGroupRuntimeEvent>,
+        peers: PeerSenderSlot,
     ) -> Self {
         let performance = log.performance();
         Self {
@@ -613,6 +623,7 @@ impl Worker {
             roster_revision: 0,
             order: VecDeque::new(),
             writes: VecDeque::new(),
+            peers,
             events,
             outbox: VecDeque::new(),
             inflight: None,
@@ -640,9 +651,15 @@ impl Worker {
             self.ticking.remove(&history);
             self.park_deadlines.remove(&history);
             self.commit_deadlines.remove(&history);
-        } else if let Some(due) = group.owner.commit_news_due() {
-            // A deadline stays when a later write has announced the commit.
-            self.commit_deadlines.set(history, Some(due));
+        } else {
+            if let Some(due) = group.owner.commit_news_due() {
+                // A deadline stays when a later write has announced the commit.
+                self.commit_deadlines.set(history, Some(due));
+            }
+            // A retiring group refuses new work, including to route it.
+            if !group.retiring {
+                group.owner.share_state();
+            }
         }
         if let Some(tx) = &group.apply_progress {
             match group.owner.apply_progress() {
@@ -1700,11 +1717,16 @@ impl Worker {
                     if let Ok(CellGroupEffect::Apply(work)) = &mut pending {
                         work.ticket.admission = Some(permit.clone());
                     }
-                    self.outbox.push_back(CellGroupRuntimeEvent {
+                    let event = CellGroupRuntimeEvent {
                         group: history,
                         effect: pending,
                         _permit: permit,
-                    });
+                    };
+                    // The consumer of the events tells Raft about a message
+                    // that could not be sent, so it gets every refused one.
+                    if !sent_to_peer(&self.peers, &event) {
+                        self.outbox.push_back(event);
+                    }
                     made = true;
                 } else {
                     group.pending = Some(pending);
@@ -2325,5 +2347,47 @@ impl Worker {
         let operation = self.operation()?;
         self.log.persist_cells(operation, Vec::new()).await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ::raft::prelude::{Message, MessageType};
+    use cellar_logic::consensus::{ClusterId, GroupId, IncarnationId, NamespaceId};
+
+    struct Peers;
+
+    impl PeerSender for Peers {
+        fn send(&self, _: &CellGroupRuntimeEvent) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a_snapshot_and_a_failure_stay_with_the_events() {
+        let budget = Budget::new(1, 1);
+        let permit = Arc::new(budget.acquire(1).unwrap());
+        let event = |effect| CellGroupRuntimeEvent {
+            group: GroupHistory {
+                cluster: ClusterId::new([1; 16]).unwrap(),
+                namespace: NamespaceId::new([2; 16]).unwrap(),
+                group: GroupId::new([3; 16]).unwrap(),
+                incarnation: IncarnationId::new([4; 16]).unwrap(),
+            },
+            effect,
+            _permit: permit.clone(),
+        };
+        let message = |kind| {
+            let mut message = Message::default();
+            message.set_msg_type(kind);
+            event(Ok(CellGroupEffect::Message(message)))
+        };
+        let peers = PeerSenderSlot::default();
+        assert!(!sent_to_peer(&peers, &message(MessageType::MsgAppend)));
+        assert!(peers.set(Box::new(Peers)).is_ok());
+        assert!(sent_to_peer(&peers, &message(MessageType::MsgAppend)));
+        assert!(!sent_to_peer(&peers, &message(MessageType::MsgSnapshot)));
+        assert!(!sent_to_peer(&peers, &event(Err(RuntimeError::Closed))));
     }
 }

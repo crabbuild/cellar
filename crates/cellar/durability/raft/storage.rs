@@ -1625,6 +1625,8 @@ impl Worker {
                 ),
             ),
             consensus_claimed: Arc::new(AtomicBool::new(false)),
+            leadership: Arc::default(),
+            leader_advice: Arc::default(),
             defers_images: Arc::new(AtomicBool::new(false)),
             scratch_directory: self.options.directory.clone(),
             snapshot_scratch: self.snapshot_scratch.clone(),

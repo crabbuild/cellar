@@ -145,6 +145,7 @@ pub(super) enum Reservation {
     Progress {
         _lane: Arc<tokio::sync::OwnedSemaphorePermit>,
     },
+    Settlement,
 }
 
 impl From<WorkerReservation> for Reservation {
@@ -155,6 +156,7 @@ impl From<WorkerReservation> for Reservation {
                 drop(_queue);
                 Self::Progress { _lane }
             }
+            WorkerReservation::Settlement => Self::Settlement,
         }
     }
 }
@@ -267,6 +269,7 @@ impl Cells {
             .pending
             .get_mut(cell)
             .ok_or(ExecutionError::Uncertain)?;
+        pending.observe_hand_off()?;
         let (settlement, retirement, park_group) = match action {
             Action::Finish(authority) => {
                 let group = authority.route().history;
@@ -375,7 +378,10 @@ impl Cells {
             if self.detached.available_permits() == 0 {
                 break;
             }
-            if !pending.submitted || pending.scratch.is_some() {
+            if pending.scratch.is_some()
+                || pending.observe_hand_off().is_err()
+                || !pending.submitted
+            {
                 continue;
             }
             let (Some(captured), Producer::Command(executor)) =

@@ -124,9 +124,32 @@ struct ProductionDomainOwner {
     closed: AtomicBool,
     resources_closed: AtomicBool,
     closed_notice: tokio::sync::Notify,
+    /// The last application task ended, or cleanup ended with none left.
     tasks_done: tokio::sync::Notify,
     next_task: AtomicU64,
-    tasks: Mutex<HashMap<u64, TrackedTask>>,
+    tasks: Mutex<TrackedTasks>,
+}
+
+#[derive(Default)]
+struct TrackedTasks {
+    by_id: HashMap<u64, TrackedTask>,
+    /// Tasks that are not cleanup.
+    application: usize,
+}
+
+impl TrackedTasks {
+    fn insert(&mut self, id: u64, task: TrackedTask) {
+        self.application += usize::from(!task.cleanup);
+        self.by_id.insert(id, task);
+    }
+
+    /// Whether a join may now find what it waits for.
+    fn remove(&mut self, id: u64) -> bool {
+        if let Some(task) = self.by_id.remove(&id) {
+            self.application -= usize::from(!task.cleanup);
+        }
+        self.application == 0
+    }
 }
 
 struct TrackedTask {
@@ -145,7 +168,7 @@ impl ProductionDomainOwner {
             closed_notice: tokio::sync::Notify::new(),
             tasks_done: tokio::sync::Notify::new(),
             next_task: AtomicU64::new(1),
-            tasks: Mutex::new(HashMap::new()),
+            tasks: Mutex::default(),
         }
     }
 
@@ -159,6 +182,7 @@ impl ProductionDomainOwner {
                 return;
             }
             tasks
+                .by_id
                 .values()
                 .filter(|task| !task.cleanup)
                 .filter_map(|task| task.abort.clone())
@@ -204,7 +228,7 @@ impl ProductionDomainOwner {
     fn publish_task(&self, id: u64, abort: tokio::task::AbortHandle, cleanup: bool) {
         let cancel = {
             let mut tasks = self.tasks.lock().unwrap();
-            if let Some(task) = tasks.get_mut(&id) {
+            if let Some(task) = tasks.by_id.get_mut(&id) {
                 task.abort = Some(abort.clone());
             }
             !cleanup && self.closed.load(Ordering::Acquire)
@@ -312,8 +336,10 @@ struct TaskRegistration {
 impl Drop for TaskRegistration {
     fn drop(&mut self) {
         if let Some(owner) = self.owner.upgrade() {
-            owner.tasks.lock().unwrap().remove(&self.id);
-            owner.tasks_done.notify_waiters();
+            let done = owner.tasks.lock().unwrap().remove(self.id);
+            if done {
+                owner.tasks_done.notify_waiters();
+            }
         }
     }
 }
@@ -530,7 +556,7 @@ impl ExecutionDomain {
             tokio::pin!(done);
             done.as_mut().enable();
             if self.inner.owner.resources_closed.load(Ordering::Acquire)
-                && self.inner.owner.tasks.lock().unwrap().is_empty()
+                && self.inner.owner.tasks.lock().unwrap().by_id.is_empty()
             {
                 return;
             }
@@ -610,13 +636,7 @@ impl DomainToken {
             let done = owner.tasks_done.notified();
             tokio::pin!(done);
             done.as_mut().enable();
-            if !owner
-                .tasks
-                .lock()
-                .unwrap()
-                .values()
-                .any(|task| !task.cleanup)
-            {
+            if owner.tasks.lock().unwrap().application == 0 {
                 return;
             }
             done.await;

@@ -11,7 +11,7 @@ use crate::raft::cell_groups::{
     PendingCellCommand,
 };
 use cellar_logic::consensus::CommandId;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{oneshot, watch};
 
 enum Invocation {
     Ready(Box<CellCommandInvocation>),
@@ -149,8 +149,7 @@ impl CellGroupController {
             .ok_or_else(|| error(command, false, RuntimeError::Overloaded))?;
         let (reply, receiver) = oneshot::channel();
         shared
-            .requests
-            .try_send(requests::Request::Command(Box::new(Request {
+            .start(invocations::Request::Command(Box::new(Request {
                 invocation: Invocation::Pending(Box::new(pending)),
                 options,
                 reply,
@@ -161,16 +160,7 @@ impl CellGroupController {
                     binding_turn: None,
                 }),
             })))
-            .map_err(|e| {
-                error(
-                    command,
-                    false,
-                    match e {
-                        mpsc::error::TrySendError::Closed(_) => RuntimeError::Closed,
-                        mpsc::error::TrySendError::Full(_) => RuntimeError::Overloaded,
-                    },
-                )
-            })?;
+            .map_err(|_| error(command, false, RuntimeError::Closed))?;
         Ok(CellCommandCall {
             inner: calls::Call {
                 receiver,
@@ -246,8 +236,7 @@ pub(super) fn admit_with_binding_turn(
     };
     let (reply, receiver) = oneshot::channel();
     shared
-        .requests
-        .try_send(requests::Request::Command(Box::new(Request {
+        .start(invocations::Request::Command(Box::new(Request {
             invocation: Invocation::Ready(Box::new(invocation)),
             options,
             reply,
@@ -258,21 +247,15 @@ pub(super) fn admit_with_binding_turn(
                 binding_turn,
             }),
         })))
-        .map_err(|e| {
-            let (request, reason) = match e {
-                mpsc::error::TrySendError::Closed(request) => (request, RuntimeError::Closed),
-                mpsc::error::TrySendError::Full(request) => (request, RuntimeError::Overloaded),
-            };
-            CellCommandAdmissionError {
-                error: error(command, false, reason),
-                invocation: match request {
-                    requests::Request::Command(request) => match request.invocation {
-                        Invocation::Ready(invocation) => invocation,
-                        Invocation::Pending(_) => unreachable!("ready command admission envelope"),
-                    },
-                    _ => unreachable!("command admission envelope"),
+        .map_err(|request| CellCommandAdmissionError {
+            error: error(command, false, RuntimeError::Closed),
+            invocation: match request {
+                invocations::Request::Command(request) => match request.invocation {
+                    Invocation::Ready(invocation) => invocation,
+                    Invocation::Pending(_) => unreachable!("ready command admission envelope"),
                 },
-            }
+                _ => unreachable!("command admission envelope"),
+            },
         })?;
     Ok(CellCommandCall {
         inner: calls::Call {

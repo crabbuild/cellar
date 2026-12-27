@@ -556,6 +556,20 @@ async fn parked_voter_closes_before_wake_and_requires_fresh_apply() -> anyhow::R
     exercise_park(true).await
 }
 
+/// The advice in the group's shared state. It is what the group's owner says,
+/// which finishes any earlier turn before it answers.
+async fn advised_leader(
+    runtime: &crate::raft::cell_groups::CellGroupRuntime,
+    log: &ReplicaLog,
+    history: GroupHistory,
+) -> anyhow::Result<Option<(MemberId, Term)>> {
+    let deadline = log.domain().mono_ms()? + 10_000;
+    let (_, owner) = runtime.query_observation(history, deadline).await?;
+    let shared = log.cell_group(&history)?.leader_advice.current();
+    assert_eq!(shared, owner);
+    Ok(shared.map(|advice| (advice.leader, Term::new(advice.term))))
+}
+
 async fn exercise_park(enter_park: bool) -> anyhow::Result<()> {
     use crate::raft::{
         cell_groups::{
@@ -646,6 +660,12 @@ async fn exercise_park(enter_park: bool) -> anyhow::Result<()> {
     runtime.attach(permit, genesis).await?;
     runtime.campaign(history).await?;
 
+    // Only a leader that may execute, and has applied all that it committed,
+    // lends its fence to other threads.
+    let leading = || -> anyhow::Result<Option<Term>> {
+        let group = log.cell_group(&history)?;
+        Ok(group.leadership.current().map(|(_, term)| term))
+    };
     let mut cut = None;
     let mut parked_certificate = None;
     for phase in ["election", "park", "resume"] {
@@ -658,6 +678,7 @@ async fn exercise_park(enter_park: bool) -> anyhow::Result<()> {
             .context("expected committed apply")?;
         let work = event.retain_apply().context("apply effect")?;
         drop(event);
+        assert_eq!(leading()?, None, "{phase} is committed and not applied");
         if phase == "resume" {
             assert!(work.entry.data.is_empty());
             assert!(!runtime.status(history).await?.ready);
@@ -698,6 +719,11 @@ async fn exercise_park(enter_park: bool) -> anyhow::Result<()> {
         };
         let selected = manifest.park_cut().cloned();
         let status = runtime.status(history).await?;
+        assert_eq!(leading()?, status.ready.then_some(status.term));
+        assert_eq!(
+            advised_leader(&runtime, &log, history).await?,
+            status.ready.then_some((member, status.term))
+        );
         match phase {
             "election" => {
                 assert!(status.ready);
@@ -726,6 +752,8 @@ async fn exercise_park(enter_park: bool) -> anyhow::Result<()> {
                 assert_eq!(duplicate.deadline_ms, request.deadline_ms);
                 assert!(prepared.next_due_unix_millis.is_none());
                 assert!(!runtime.status(history).await?.ready);
+                assert_eq!(leading()?, None);
+                assert_eq!(advised_leader(&runtime, &log, history).await?, None);
                 cut = Some((request, prepared.proposal.position));
             }
             "park" => {
@@ -780,6 +808,7 @@ async fn exercise_park(enter_park: bool) -> anyhow::Result<()> {
                 );
                 if enter_park {
                     runtime.enter_park(history, certificate.clone()).await?;
+                    assert_eq!(advised_leader(&runtime, &log, history).await?, None);
                     assert!(group
                         .read()?
                         .local_park
@@ -826,6 +855,10 @@ async fn exercise_park(enter_park: bool) -> anyhow::Result<()> {
             }
         }
     }
+    let group = log.cell_group(&history)?;
+    assert!(group.leader_advice.current().is_some());
+    runtime.quarantine(history).await?;
+    assert!(group.leader_advice.current().is_none(), "a failed owner");
     runtime.close().await?;
     log.close().await?;
     domain.shutdown().await;

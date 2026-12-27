@@ -159,6 +159,7 @@ pub use runtime::{
     CellGroupAdmissionUsage, CellGroupRuntime, CellGroupRuntimeEvent, CellGroupRuntimeEvents,
     CellGroupRuntimeUsage,
 };
+pub(crate) use runtime::{OnApplied, PeerSender};
 
 pub use manifest::{
     CellImageGeometry, CellManifestLeaf, EffectSummary, ManifestError, ManifestLimits,

@@ -35,7 +35,7 @@ use protobuf::Message as _;
 use sha2::{Digest, Sha256};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, OnceLock,
 };
 use tokio::sync::{mpsc, oneshot, Notify};
 
@@ -107,12 +107,30 @@ impl CellGroupRuntimeEvent {
     }
 }
 
-/// Answered when a submitted entry applies under the same leadership, with the
-/// authority a reconciliation request would then return. Dropped once that
-/// answer can no longer come, so the submitter asks for itself.
+/// Carries messages to a group's peers from the consensus worker's own turn, so
+/// that an append or its acknowledgement waits for no other task.
+pub(crate) trait PeerSender: Send + Sync {
+    /// Takes the message, or leaves it to the consumer of the runtime's events.
+    /// This runs on the worker that drives every group, so it must not block.
+    fn send(&self, event: &CellGroupRuntimeEvent) -> bool;
+}
+
+type PeerSenderSlot = Arc<OnceLock<Box<dyn PeerSender>>>;
+
+/// Takes over a submitted entry when it applies under the same leadership.
+/// Dropped once that can no longer happen, so that the submitter asks for itself.
+pub(crate) trait OnApplied: Send {
+    /// Whether nobody waits for this entry any more.
+    fn is_closed(&self) -> bool;
+
+    /// Receives the authority that a reconciliation request would then return.
+    /// This runs in the group's own turn, so it must not block.
+    fn applied(self: Box<Self>, authority: CellReconciliationAuthority);
+}
+
 struct AppliedNotice {
     cell: CellHistory,
-    reply: oneshot::Sender<CellReconciliationAuthority>,
+    then: Box<dyn OnApplied>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,6 +228,7 @@ struct Handle {
     snapshot_hints: Arc<Budget>,
     read_pins: Arc<Budget>,
     transport_claimed: AtomicBool,
+    peers: PeerSenderSlot,
     closing: Arc<AtomicBool>,
     terminal: Arc<Terminal>,
     stop: Arc<Notify>,
@@ -374,6 +393,15 @@ impl CellGroupRuntime {
         Ok(TransportClaim(self.inner.clone()))
     }
 
+    /// Send ordinary messages through `peers` from now on. The events still
+    /// carry the messages that it leaves, snapshots and everything else.
+    pub(crate) fn send_through(&self, peers: Box<dyn PeerSender>) -> Result<(), RuntimeError> {
+        self.inner
+            .peers
+            .set(peers)
+            .map_err(|_| RuntimeError::AlreadyAttached)
+    }
+
     pub(crate) fn uses_domain(&self, domain: &crate::asyncrt::DomainToken) -> bool {
         self.inner.domain.same_owner(domain)
     }
@@ -393,25 +421,16 @@ impl CellGroupRuntime {
         self.submit_with(prepared, retained, None).await
     }
 
-    /// Submit, and also receive the reconciliation authority once the accepted
-    /// entry applies. The receiver closes without a value when this group can
-    /// no longer provide it; the outcome itself is unaffected.
+    /// Submit, and hand the accepted entry to `then` once it applies.
     pub(crate) async fn submit_observed(
         &self,
         prepared: crate::raft::execution::CellPreparedCommand,
         retained: Option<Arc<dyn Send + Sync>>,
         cell: CellHistory,
-    ) -> Result<
-        (
-            crate::raft::execution::CellSubmissionOutcome,
-            oneshot::Receiver<CellReconciliationAuthority>,
-        ),
-        RuntimeError,
-    > {
-        let (reply, applied) = oneshot::channel();
-        let notice = AppliedNotice { cell, reply };
-        let outcome = self.submit_with(prepared, retained, Some(notice)).await?;
-        Ok((outcome, applied))
+        then: Box<dyn OnApplied>,
+    ) -> Result<crate::raft::execution::CellSubmissionOutcome, RuntimeError> {
+        self.submit_with(prepared, retained, Some(AppliedNotice { cell, then }))
+            .await
     }
 
     async fn submit_with(
@@ -455,6 +474,7 @@ impl CellGroupRuntime {
         let closing = Arc::new(AtomicBool::new(false));
         let terminal = Arc::new(Terminal::new());
         let stop = Arc::new(Notify::new());
+        let peers = PeerSenderSlot::default();
         let (ready, wait) = oneshot::channel();
         let handle = Self {
             inner: Arc::new(Handle {
@@ -467,6 +487,7 @@ impl CellGroupRuntime {
                 options: options.clone(),
                 requests: sender,
                 transport_claimed: AtomicBool::new(false),
+                peers: peers.clone(),
                 closing: closing.clone(),
                 terminal: terminal.clone(),
                 stop: stop.clone(),
@@ -485,7 +506,7 @@ impl CellGroupRuntime {
                     }
                 }
                 let _closed = Closed(closing.clone(), terminal.clone());
-                let mut worker = worker::Worker::new(log, options, worker_domain, events);
+                let mut worker = worker::Worker::new(log, options, worker_domain, events, peers);
                 if ready.send(()).is_err() {
                     lease.release();
                     return;
@@ -917,6 +938,26 @@ impl CellGroupRuntime {
         {
             Response::Execution(authority) => Ok(*authority),
             _ => Err(RuntimeError::Protocol("execution authority reply".into())),
+        }
+    }
+
+    /// The authority that a command prepares under. The group's shared state
+    /// can issue it in most cases; the worker decides, and explains, the rest.
+    pub(crate) async fn command_authority(
+        &self,
+        history: GroupHistory,
+        cell: cellar_logic::cell_group::CellHistory,
+    ) -> Result<CellExecutionAuthority, RuntimeError> {
+        self.admit()?;
+        let observed = self
+            .inner
+            .log
+            .cell_group(&history)
+            .ok()
+            .and_then(|group| CellExecutionAuthority::observe(group, &cell));
+        match observed {
+            Some(authority) => Ok(authority),
+            None => self.independent_cell_authority(history, cell).await,
         }
     }
 
@@ -1529,6 +1570,34 @@ impl CellGroupRuntime {
     > {
         self.routing_observation_in(history, deadline, true, true)
             .await
+    }
+
+    /// The leader that a mutation should go to, with its advice. The group's
+    /// owner answers only when it shares none, since it may then have to wake a
+    /// parked group or start a retained election.
+    pub(crate) async fn mutation_leader(
+        &self,
+        history: GroupHistory,
+        deadline: u64,
+    ) -> Result<
+        (
+            Option<u64>,
+            Option<crate::raft::leader_advice::LeaderAdvice>,
+        ),
+        RuntimeError,
+    > {
+        self.admit()?;
+        let shared = self
+            .inner
+            .log
+            .cell_group(&history)
+            .ok()
+            .and_then(|group| group.leader_advice.current());
+        if let Some(advice) = shared {
+            return Ok((Some(advice.leader.get()), Some(advice)));
+        }
+        let (status, advice) = self.routing_observation(history, deadline).await?;
+        Ok((status.leader, advice))
     }
 
     /// Explicitly stale advice must not wake a parked group or start a retained
