@@ -83,6 +83,22 @@ impl Cell for Probe {
                     .sampled_cpu_ns
                     > 0
             );
+            for (script, code) in [
+                ("echo retained >/data/id", 0),
+                ("echo discard >/data/id; exit 7", 7),
+                ("test $(cat /data/id) = retained", 0),
+            ] {
+                let out = provider
+                    .run_isolated(&ctx, &self.0, shell(script).volume("private"))
+                    .await?;
+                ensure!(out.exit_code == code, "{out:?}");
+            }
+            ensure!(
+                Unkernel::volume_usage(&ctx, "private")?
+                    .context("missing worker volume")?
+                    .generation
+                    == 2
+            );
             let mut ws = provider.create_workspace(&ctx, "session").await?;
             let out = ws
                 .run_isolated(&ctx, &self.0, shell("echo parent >/tmp/id"))
@@ -414,6 +430,17 @@ fn main() -> Result<()> {
             .build()?
             .block_on(probe(worker, image, directory, seconds, memory));
     }
+    let root = args
+        .next()
+        .map(|path| -> Result<_> {
+            let id = args
+                .next()
+                .context("missing root identity")?
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("invalid identity"))?;
+            Ok((PathBuf::from(path), id))
+        })
+        .transpose()?;
     ensure!(args.next().is_none());
     if mode == "--confined-session" {
         #[cfg(all(
@@ -433,6 +460,24 @@ fn main() -> Result<()> {
     restrict(seconds)?;
     let (cpus, memory, bytes) = IsolatedWorker::read_session(std::io::stdin().lock())?;
     let image = Image::compile_cached_with_cpus(&std::fs::read(kernel)?, &cache, cpus)?;
+    let image = if let Some((path, id)) = root {
+        use cellar_container::unkernel::Distro;
+        ensure!(
+            path.is_absolute()
+                && (mode != "--confined-session" || path == std::path::Path::new("/root-image"))
+        );
+        let bytes = std::fs::read(path)?;
+        match id.as_str() {
+            "alpine" => image.with_distro(Distro::Alpine, bytes)?,
+            "debian" => image.with_distro(Distro::Debian, bytes)?,
+            _ => image.with_rootfs(
+                bytes,
+                id.strip_prefix("kwroot:").context("unknown worker root")?,
+            )?,
+        }
+    } else {
+        image
+    };
     let config = Config::wasmtime(CLASS, Arc::new(image), Ownership::LocalChecksAndExpiry)?
         .limits(1, memory, Duration::from_secs(seconds))?;
     let runtime = Arc::new(Unkernel::new(config));

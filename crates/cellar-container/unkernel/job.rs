@@ -301,6 +301,7 @@ pub(super) enum Mode {
     Prepared(Arc<Snapshot>),
     #[cfg(feature = "unkernel-wasmtime")]
     Worker {
+        disk: Option<super::wasm::Disk>,
         restore: Option<Snapshot>,
         link: Option<super::Network>,
         durable: bool,
@@ -577,6 +578,13 @@ impl Unkernel {
             })
             .transpose()?;
         #[cfg(feature = "unkernel-wasmtime")]
+        let disk = match &mode {
+            Mode::Worker { disk, .. } => disk.clone(),
+            _ => volume.as_ref().map(|v| v.disk.clone()),
+        };
+        #[cfg(feature = "unkernel-wasmtime")]
+        let mounted_disk = disk.is_some();
+        #[cfg(feature = "unkernel-wasmtime")]
         let (gateway_network, gateway) = match &mode {
             Mode::Worker { link, .. } => (link.clone(), None),
             _ => self.private_link(context, job.gateway, setup)?,
@@ -591,7 +599,7 @@ impl Unkernel {
             #[cfg(feature = "unkernel-wasmtime")]
             boot: super::wasm::Boot {
                 input: job.input.clone(),
-                disk: volume.as_ref().map(|v| v.disk.clone()),
+                disk,
                 restore,
                 // A template is already supervised by its setup job. Keep
                 // the default long-lived entrypoint out of the snapshot.
@@ -648,7 +656,7 @@ impl Unkernel {
                 );
             }
             #[cfg(feature = "unkernel-wasmtime")]
-            if volume.is_some() {
+            if mounted_disk {
                 let check = "grep -q ' /data ext4 ' /proc/mounts";
                 let mounted = call(
                     Operation::ExecOutput,
@@ -686,7 +694,7 @@ impl Unkernel {
             #[cfg(not(feature = "unkernel-wasmtime"))]
             let out = execute.await?;
             #[cfg(feature = "unkernel-wasmtime")]
-            if volume.is_some() && out["exit_code"] == 0 {
+            if mounted_disk && out["exit_code"] == 0 {
                 let flushed = call(
                     Operation::ExecOutput,
                     json!({"options":{"cmd":["sh","-ec","sync; umount /data"]},"max_bytes":4096}),
