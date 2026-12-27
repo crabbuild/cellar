@@ -89,6 +89,7 @@ impl Image {
             unsafe extern "C" {
                 // mach_init.h defines mach_task_self() as this process port.
                 static mut mach_task_self_: libc::mach_port_t;
+
                 fn mach_vm_copy(task: u32, source: u64, size: u64, dest: u64) -> i32;
             }
             // SAFETY: both mappings cover len bytes. Mach copies into this
