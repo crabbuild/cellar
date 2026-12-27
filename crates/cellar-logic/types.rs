@@ -818,6 +818,12 @@ pub enum Event {
         now_ms: u64,
         result: Result<Option<NodeLeaseRecord>, Failure>,
     },
+    /// The answer to `Effect::RefreshNodeLease`.
+    NodeLeaseRefreshed {
+        op: OpId,
+        now_ms: u64,
+        result: Result<Option<NodeLeaseRecord>, Failure>,
+    },
     CapacityPeersRead {
         op: OpId,
         now_ms: u64,
@@ -931,6 +937,14 @@ pub enum Event {
         /// Exact dispatched placement sample for an epoch-zero candidate.
         /// This travels with the request independently of the route cache.
         capacity_sample_ms: Option<u64>,
+    },
+    /// A peer refused a call without a word on who owns the cell. Look for the
+    /// owner again if this route has outlived the lease copy that it was
+    /// resolved with, so that a wrong one ends without a lookup for each call.
+    DoubtRemote {
+        cell: CellId,
+        node: NodeId,
+        epoch: Epoch,
     },
     NodeFenced,
     /// The node is shutting down: release every resident cell and wait for a
@@ -1119,6 +1133,11 @@ pub enum Effect {
     ReadNodeLease {
         op: OpId,
         cell: CellId,
+        owner: NodeId,
+    },
+    /// Read a lease again while its last copy is still good. No cell waits.
+    RefreshNodeLease {
+        op: OpId,
         owner: NodeId,
     },
     /// The takeover interlock, as a core decision (lease-fold): the dead

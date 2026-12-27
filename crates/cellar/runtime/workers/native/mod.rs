@@ -99,6 +99,7 @@ struct Start {
     scope: Option<String>,
     trace: Option<crate::telemetry::TraceContext>,
     alarm: Option<AlarmClaim>,
+    alarms: Option<crate::runtime::AlarmReporter>,
     work: Option<cellar_logic::work::Installation>,
     limits: Option<ResourceLimits>,
     tail: Option<TailReportState>,
@@ -597,6 +598,7 @@ impl NativeWorker {
             io_context_ops: HashSet::new(),
             unrefed_ops: HashSet::new(),
             alarm: None,
+            alarms: None,
             started: Instant::now(),
             trace: context.trace,
             failure: None,
@@ -685,6 +687,7 @@ impl NativeWorker {
             scope: None,
             trace,
             alarm: None,
+            alarms: None,
             limits,
             tail,
         })
@@ -703,6 +706,7 @@ impl NativeWorker {
             scope,
             trace,
             alarm,
+            alarms,
             work,
             limits,
             tail,
@@ -1149,6 +1153,7 @@ impl NativeWorker {
             .unwrap()
             .incoming_abort = incoming_abort;
         entry.alarm = alarm;
+        entry.alarms = alarms;
         entry.tail_report = tail;
         let ops = self.poll(&mut entry);
         (Some(entry), ops)
@@ -1158,6 +1163,7 @@ impl NativeWorker {
         &mut self,
         job: CellJob,
         trace: Option<crate::telemetry::TraceContext>,
+        alarms: Option<crate::runtime::AlarmReporter>,
     ) -> (Option<InFlight>, Vec<Op>) {
         let _installed = self.cells.install();
         let scope = job.scope().to_string();
@@ -1349,6 +1355,7 @@ impl NativeWorker {
             scope: Some(scope),
             trace,
             alarm,
+            alarms,
             limits: None,
             tail: None,
         })
@@ -1844,6 +1851,7 @@ fn settle(entry: &mut InFlight, state: &EventState, result: Result<Output>) {
         }
     };
     entry.completed_cell_event = entry.scope.is_some();
+    entry.report_alarms();
     let gates = entry.context.take_arm_gates();
     entry.gated_reply = match (
         entry.reply.take().expect("native handler has a reply"),
@@ -1914,11 +1922,31 @@ pub(crate) fn take_body(context: &Context, stream: u64) -> Result<HttpChunkStrea
     guard.take_stream(stream).map_err(anyhow::Error::msg)
 }
 
-pub(crate) fn queue_alarm_wait(context: &Context, at_ms: i64) -> HandlerFuture<()> {
+/// Arm the alarm of a queue, which computes its next deadline after every step.
+///
+/// Each installation writes an object of its own to the bucket. An alarm that
+/// serves the deadline therefore stays, and the event only waits for its entry.
+pub(crate) fn queue_alarm(context: &Context, at_ms: i64, now: i64) -> Result<()> {
+    let storage = context.storage()?;
+    storage.get_alarm()?;
+    let scope = &context.identity().expect("checked cell storage").scope;
+    if storage::alarm_serves(scope, at_ms, now)? {
+        refresh_wake_gate(scope)
+    } else {
+        storage.set_alarm(at_ms)
+    }
+}
+
+/// Like [`queue_alarm`], but wait here until the wake entry is in the bucket.
+pub(crate) fn queue_alarm_wait(context: &Context, at_ms: i64, now: i64) -> HandlerFuture<()> {
     let prepared: Result<_> = (|| {
         context.storage()?.get_alarm()?;
         let scope = &context.identity().expect("checked cell storage").scope;
-        let committed = storage::set_alarm(scope, at_ms)?;
+        let committed = if storage::alarm_serves(scope, at_ms, now)? {
+            Some(at_ms)
+        } else {
+            storage::set_alarm(scope, at_ms)?
+        };
         Ok(committed
             .filter(|at| *at >= 0)
             .and_then(|at| launch_arm_gate(scope, observe_alarm(scope, Some(at)))))
@@ -2440,10 +2468,6 @@ impl crate::worker::WorkerBackend for NativeWorker {
         let _ = crate::host_gates::abandon_context_input_gates(&entry.context);
     }
 
-    fn turn_abandon_input_gates(&mut self, entry: &InFlight) {
-        let _ = crate::host_gates::abandon_context_input_gates(&entry.context);
-    }
-
     fn turn_deliver(
         &mut self,
         entry: &mut InFlight,
@@ -2500,8 +2524,9 @@ impl crate::worker::WorkerBackend for NativeWorker {
         &mut self,
         job: CellJob,
         trace: Option<crate::telemetry::TraceContext>,
+        alarms: Option<crate::runtime::AlarmReporter>,
     ) -> (Option<InFlight>, Vec<Op>) {
-        self.begin_cell(job, trace)
+        self.begin_cell(job, trace, alarms)
     }
 
     fn turn_poll(&mut self, entry: &mut InFlight) -> Vec<Op> {

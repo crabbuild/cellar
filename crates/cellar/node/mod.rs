@@ -54,6 +54,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::{mpsc, oneshot, watch};
 
+mod accept;
 #[cfg(test)]
 mod capacity_tests;
 mod catalog_operator;
@@ -130,12 +131,6 @@ pub struct NodeRaftService {
 /// continues after this bound, so durability and resident activity still use
 /// the complete shutdown grace.
 const CONNECTION_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
-
-/// Retry a failed shutdown accept quickly enough to keep peer and health
-/// traffic available, then reduce repeated error work while the listener is
-/// unavailable. The complete shutdown deadline still bounds every retry.
-const SHUTDOWN_ACCEPT_RETRY_INITIAL: std::time::Duration = std::time::Duration::from_millis(10);
-const SHUTDOWN_ACCEPT_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The lossy stdout writer's flush handle. Every exit path uses
 /// `std::process::exit`, which skips destructors — but the last lines before
@@ -543,6 +538,22 @@ enum RemoteRetryOutcome {
     Cancelled,
 }
 
+/// Brings a route into doubt when it is dropped, unless the route was taken out.
+struct RouteDoubt<'a> {
+    app: &'a AppHandle,
+    /// The cell, the node, and the epoch.
+    route: Option<(&'a str, &'a str, u64)>,
+}
+
+impl Drop for RouteDoubt<'_> {
+    fn drop(&mut self) {
+        if let Some((scope, node, epoch)) = self.route {
+            self.app
+                .doubt_remote(scope.to_string(), node.to_string(), epoch);
+        }
+    }
+}
+
 /// Keep the one-retry transport policy, but do not spend that retry on an
 /// ownership generation which a reachable peer already rejected.
 ///
@@ -636,25 +647,73 @@ impl RemoteRouteRetry {
             surface,
             "a peer attempt changed the remote route retry state"
         );
-        let outcome = match action {
-            RemoteRetryAction::Stop => RemoteRetryOutcome::Stop,
-            RemoteRetryAction::Redispatch => RemoteRetryOutcome::Ready,
-            RemoteRetryAction::WaitForOwner => self.wait(cancel).await,
-        };
+        match action {
+            RemoteRetryAction::Stop => {
+                drop(self.discard(app, scope));
+                RemoteRetryOutcome::Stop
+            }
+            RemoteRetryAction::Redispatch => {
+                self.invalidate(app, scope).await;
+                RemoteRetryOutcome::Ready
+            }
+            RemoteRetryAction::WaitForOwner => self.wait_for_owner(app, scope, cancel).await,
+        }
+    }
+
+    async fn invalidate(&self, app: &AppHandle, scope: &str) {
+        let _ = self.discard(app, scope).await;
+    }
+
+    /// Give the owner time to change. The route goes before the wait, because
+    /// the caller can leave during it, and once more after it, because another
+    /// call can have found the same owner meanwhile.
+    async fn wait_for_owner(
+        &mut self,
+        app: &AppHandle,
+        scope: &str,
+        cancel: Option<&mut oneshot::Receiver<()>>,
+    ) -> RemoteRetryOutcome {
+        drop(self.discard(app, scope));
+        let outcome = self.wait(cancel).await;
         if outcome == RemoteRetryOutcome::Ready {
             self.invalidate(app, scope).await;
-        } else {
-            let (node, epoch, sample) = self.generation.as_ref().expect("an observed remote route");
-            drop(app.queue_remote_invalidation(scope.to_string(), node.clone(), *epoch, *sample));
         }
         outcome
     }
 
-    async fn invalidate(&self, app: &AppHandle, scope: &str) {
+    /// Wait for the peer's answer to a call on the observed route. The route
+    /// comes into doubt if the caller leaves before it, or if a peer can give it
+    /// before it looks who owns the cell. Every other failure is for `retry`.
+    async fn answer<B>(
+        &self,
+        app: &AppHandle,
+        scope: &str,
+        call: impl std::future::Future<Output = anyhow::Result<Response<B>>>,
+    ) -> anyhow::Result<Response<B>> {
+        let (node, epoch, _) = self.generation.as_ref().expect("an observed remote route");
+        let route = Some((scope, node.as_str(), *epoch));
+        let mut doubt = RouteDoubt { app, route };
+        let answer = call.await;
+        let open = answer.as_ref().is_ok_and(|answer| {
+            let early = [
+                StatusCode::SERVICE_UNAVAILABLE,
+                StatusCode::TOO_MANY_REQUESTS,
+                StatusCode::GATEWAY_TIMEOUT,
+            ];
+            early.contains(&answer.status()) && !is_stale_route(answer.headers())
+        });
+        if !open {
+            doubt.route = None;
+        }
+        answer
+    }
+
+    /// Discard the observed route. Every failure that no retry follows must do
+    /// this too: the route holds for as long as its owner lives, so the next
+    /// call would fail on it again.
+    fn discard(&self, app: &AppHandle, scope: &str) -> oneshot::Receiver<()> {
         let (node, epoch, sample) = self.generation.as_ref().expect("an observed remote route");
-        let _ = app
-            .queue_remote_invalidation(scope.to_string(), node.clone(), *epoch, *sample)
-            .await;
+        app.queue_remote_invalidation(scope.to_string(), node.clone(), *epoch, *sample)
     }
 
     async fn wait(&mut self, cancel: Option<&mut oneshot::Receiver<()>>) -> RemoteRetryOutcome {
@@ -1411,11 +1470,8 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                 } else {
                     cancel.as_mut()
                 };
-                match dispatcher.wait(cancel).await {
-                    RemoteRetryOutcome::Ready => {
-                        dispatcher.invalidate(&app, scope).await;
-                        continue;
-                    }
+                match dispatcher.wait_for_owner(&app, scope, cancel).await {
+                    RemoteRetryOutcome::Ready => continue,
                     RemoteRetryOutcome::Cancelled => {
                         break Err(anyhow::anyhow!("Durable Object call cancelled"));
                     }
@@ -1455,21 +1511,24 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                         scope.clone(),
                         request_id,
                     );
-                    let response = peer_tunnel::fetch(
-                        &peer_tunnel::Peer {
-                            http: &app.peer_http,
-                            auth: &app.peer_auth,
-                            addr: &addr,
-                            node: &node,
-                        },
+                    let peer = peer_tunnel::Peer {
+                        http: &app.peer_http,
+                        auth: &app.peer_auth,
+                        addr: &addr,
+                        node: &node,
+                    };
+                    let sending = peer_tunnel::fetch(
+                        &peer,
                         &control,
                         url.clone(),
                         method.clone(),
                         headers.clone(),
                         attempt_body,
-                    )
-                    .await
-                    .map_err(|error| owner_unreachable(scope, &addr, error))?;
+                    );
+                    let response = dispatcher
+                        .answer(&app, scope, sending)
+                        .await
+                        .map_err(|error| owner_unreachable(scope, &addr, error))?;
                     // Only after the tunnel has taken the stream: `disarm`
                     // releases the guard's registry claim, and a claim that
                     // drops to zero deletes the entry, so disarming before
@@ -1477,11 +1536,7 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                     // An error above keeps the guard armed so an untaken
                     // stream is still cleaned up.
                     body_guard.disarm();
-                    if response
-                        .headers()
-                        .get(STALE_ROUTE_HEADER)
-                        .is_some_and(|value| value == STALE_ROUTE_VALUE)
-                    {
+                    if is_stale_route(response.headers()) {
                         abort.disarm();
                         return Err(owner_unreachable(
                             scope,
@@ -1609,6 +1664,7 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                     // unread suffix as a new request, so fail this attempt
                     // instead of manufacturing a truncated body.
                     if streamed_attempt {
+                        drop(dispatcher.discard(&app, scope));
                         break Err(error);
                     }
                     // Epoch zero is a candidate, not an owner. A peer refusal
@@ -1730,8 +1786,11 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
             },
         };
         loop {
+            let native_placement = authority
+                .as_ref()
+                .and_then(crate::runtime::RpcAuthority::native_placement);
             let routed = app
-                .rpc_request(scope.clone(), false, authority.as_ref())
+                .rpc_request(scope.clone(), false, native_placement)
                 .await;
             let Routed { request, route } = routed.map_err(|error| {
                 let failure = if error == RequestError::CapacityExhausted
@@ -1803,11 +1862,8 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
                 } => (node, addr, epoch, peer_protocol, capacity_sample_ms),
             };
             if dispatcher.observe(&node, epoch, capacity_sample_ms) {
-                match dispatcher.wait(None).await {
-                    RemoteRetryOutcome::Ready => {
-                        dispatcher.invalidate(&app, &scope).await;
-                        continue;
-                    }
+                match dispatcher.wait_for_owner(&app, &scope, None).await {
+                    RemoteRetryOutcome::Ready => continue,
                     RemoteRetryOutcome::Stop => {
                         return Err(if event_call {
                             event_failure::annotate(
@@ -1826,6 +1882,7 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
                 }
             }
             if peer_protocol != peer_auth::PROTOCOL_VERSION {
+                drop(dispatcher.discard(&app, &scope));
                 let failure =
                     anyhow::anyhow!("peer {node} speaks incompatible protocol {peer_protocol}");
                 return Err(if event_call {
@@ -1862,6 +1919,7 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
                     peer_tunnel::RpcControl {
                         reservation: reservation.as_ref(),
                         request_id,
+                        capacity_handoff: epoch == 0,
                         authority: authority.as_ref(),
                         deadline_ms,
                     },
@@ -1869,18 +1927,13 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
                 if let Some(budget) = &budget {
                     budget.submitted();
                 }
-                let response = sending.await;
+                let response = dispatcher.answer(&app, &scope, sending).await;
                 // Classify failures before response decoding. An explicit stale
                 // owner ran nothing; a failed or truncated reply after execution
                 // remains ambiguous and cannot justify another RPC invocation.
                 let attempt = match &response {
                     Err(error) => Some(classify_remote_attempt(error)),
-                    Ok(response)
-                        if response
-                            .headers()
-                            .get(STALE_ROUTE_HEADER)
-                            .is_some_and(|value| value == STALE_ROUTE_VALUE) =>
-                    {
+                    Ok(response) if is_stale_route(response.headers()) => {
                         Some(cellar_logic::routing::Attempt::NotOwner)
                     }
                     Ok(_) => None,
@@ -2701,28 +2754,41 @@ pub(crate) async fn dispatch_forwarded_fetch(
         Ok(Routed {
             route: Route::Remote { .. },
             ..
-        }) => {
-            let mut stale = response(StatusCode::CONFLICT, "stale route");
-            stale.headers_mut().insert(
-                hyper::header::HeaderName::from_static(STALE_ROUTE_HEADER),
-                hyper::header::HeaderValue::from_static(STALE_ROUTE_VALUE),
-            );
-            stale
-        }
+        }) => stale_route(response(StatusCode::CONFLICT, "stale route")),
         Err(RequestError::CapacityExhausted) => {
-            let mut stale = response(StatusCode::CONFLICT, "capacity exhausted");
-            stale.headers_mut().insert(
-                hyper::header::HeaderName::from_static(STALE_ROUTE_HEADER),
-                hyper::header::HeaderValue::from_static(STALE_ROUTE_VALUE),
-            );
-            stale
+            stale_route(response(StatusCode::CONFLICT, "capacity exhausted"))
         }
-        Err(error) => response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            format!("route failed: {error:?}"),
-        ),
+        Err(error) => {
+            let refusal = response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("route failed: {error:?}"),
+            );
+            if error == RequestError::NodeUnavailable {
+                stale_route(refusal)
+            } else {
+                refusal
+            }
+        }
     };
     ForwardedFetchOutcome::Reply(peer_response(result))
+}
+
+/// Mark the answer of a node that did not run the call because the cell is not
+/// its own. The caller then looks up the owner again. A node that is about to
+/// stop says the same of a cell it gave up: its lease, and with it the caller's
+/// route, can outlast that by minutes.
+fn stale_route(mut reply: HttpReply) -> HttpReply {
+    reply.headers_mut().insert(
+        hyper::header::HeaderName::from_static(STALE_ROUTE_HEADER),
+        hyper::header::HeaderValue::from_static(STALE_ROUTE_VALUE),
+    );
+    reply
+}
+
+fn is_stale_route(headers: &hyper::HeaderMap) -> bool {
+    headers
+        .get(STALE_ROUTE_HEADER)
+        .is_some_and(|value| value == STALE_ROUTE_VALUE)
 }
 
 async fn internal_abort(request: Request<Incoming>, app: AppHandle, path: String) -> HttpReply {
@@ -2795,6 +2861,7 @@ async fn internal_abort(request: Request<Incoming>, app: AppHandle, path: String
 pub(crate) async fn dispatch_forwarded_rpc(
     app: AppHandle,
     mut invocation: crate::runtime::RpcInvocation,
+    capacity_handoff: bool,
 ) -> HttpReply {
     let scope = invocation.cell.clone();
     let deadline_ms = invocation.deadline_ms;
@@ -2841,8 +2908,16 @@ pub(crate) async fn dispatch_forwarded_rpc(
             Ok(None) => {}
             _ => return peer_response(response(StatusCode::GONE, "sandbox has been retired")),
         }
+        let native_placement = invocation
+            .authority
+            .as_ref()
+            .and_then(crate::runtime::RpcAuthority::native_placement);
         let routed = app
-            .rpc_request(scope.clone(), true, invocation.authority.as_ref())
+            .rpc_request(
+                scope.clone(),
+                capacity_handoff || native_placement.is_some(),
+                native_placement,
+            )
             .await;
         let result = match routed {
             Ok(Routed {
@@ -2872,12 +2947,8 @@ pub(crate) async fn dispatch_forwarded_rpc(
                 route: Route::Remote { .. },
                 ..
             }) => {
-                let mut stale = response(StatusCode::CONFLICT, "stale route");
-                stale.headers_mut().insert(
-                    hyper::header::HeaderName::from_static(STALE_ROUTE_HEADER),
-                    hyper::header::HeaderValue::from_static(STALE_ROUTE_VALUE),
-                );
-                return peer_response(stale);
+                let stale = response(StatusCode::CONFLICT, "stale route");
+                return peer_response(stale_route(stale));
             }
             Err(error) => {
                 let mut refusal = peer_response(response(
@@ -2890,11 +2961,11 @@ pub(crate) async fn dispatch_forwarded_rpc(
                         event_failure::route_code(error),
                     )),
                 );
-                if error == RequestError::CapacityExhausted {
-                    refusal.headers_mut().insert(
-                        hyper::header::HeaderName::from_static(STALE_ROUTE_HEADER),
-                        hyper::header::HeaderValue::from_static(STALE_ROUTE_VALUE),
-                    );
+                if matches!(
+                    error,
+                    RequestError::CapacityExhausted | RequestError::NodeUnavailable
+                ) {
+                    refusal = stale_route(refusal);
                 }
                 return refusal;
             }
@@ -3897,32 +3968,36 @@ async fn handle_internal(
             } else {
                 let cell = cell.to_string();
                 match app.request(cell.clone()).await {
-                Ok(Routed {
-                    request,
-                    route: Route::Local,
-                }) => {
-                    let _activity = app.activity(request, cell.clone());
-                    response(
-                        StatusCode::OK,
-                        format!("{{\"route\":\"local\",\"cell\":{cell:?}}}"),
+                    Ok(Routed {
+                        request,
+                        route: Route::Local,
+                    }) => {
+                        let _activity = app.activity(request, cell.clone());
+                        response(
+                            StatusCode::OK,
+                            format!("{{\"route\":\"local\",\"cell\":{cell:?}}}"),
+                        )
+                    }
+                    Ok(Routed {
+                        route:
+                            Route::Remote {
+                                node,
+                                addr,
+                                epoch,
+                                peer_protocol,
+                                ..
+                            },
+                        ..
+                    }) => {
+                        // The caller goes there itself, so no refusal is heard here.
+                        app.doubt_remote(cell, node.clone(), epoch);
+                        response(
+                        StatusCode::TEMPORARY_REDIRECT,
+                        format!(
+                            "{{\"route\":\"remote\",\"node\":{node:?},\"addr\":{addr:?},\"epoch\":{epoch},\"peer_protocol\":{peer_protocol}}}"
+                        ),
                     )
-                }
-                Ok(Routed {
-                    route:
-                        Route::Remote {
-                            node,
-                            addr,
-                            epoch,
-                            peer_protocol,
-                            ..
-                        },
-                    ..
-                }) => response(
-                    StatusCode::TEMPORARY_REDIRECT,
-                    format!(
-                        "{{\"route\":\"remote\",\"node\":{node:?},\"addr\":{addr:?},\"epoch\":{epoch},\"peer_protocol\":{peer_protocol}}}"
-                    ),
-                ),
+                    }
                     Err(error) => response(
                         StatusCode::SERVICE_UNAVAILABLE,
                         format!("{{\"error\":\"{error:?}\"}}"),
@@ -4019,7 +4094,8 @@ fn spawn_shutdown_acceptor(
     // Forced closure can race this supervisor poll. Refuse task admission and
     // drop the captured listener instead of panicking or detaching unowned work.
     let task = crate::asyncrt::try_spawn(async move {
-        let mut retry_delay = SHUTDOWN_ACCEPT_RETRY_INITIAL;
+        // The complete shutdown deadline still bounds every retry.
+        let mut retry_delay = accept::RETRY_INITIAL;
         let mut recovering = false;
         #[cfg(all(test, cellar_internal_tests))]
         let mut connect_after_failure_for_test = false;
@@ -4072,7 +4148,7 @@ fn spawn_shutdown_acceptor(
                         return;
                     }
                     let _ = wait_until_received.await;
-                    retry_delay = SHUTDOWN_ACCEPT_RETRY_INITIAL;
+                    retry_delay = accept::RETRY_INITIAL;
                     recovering = false;
                 }
                 Err(error) => {
@@ -4091,7 +4167,7 @@ fn spawn_shutdown_acceptor(
                     }
                     recovering = true;
                     tokio::time::sleep(retry_delay).await;
-                    retry_delay = retry_delay.saturating_mul(2).min(SHUTDOWN_ACCEPT_RETRY_MAX);
+                    retry_delay = retry_delay.saturating_mul(2).min(accept::RETRY_MAX);
                 }
             }
         }
@@ -4191,13 +4267,14 @@ async fn recover_with_follower_listener(
     let (drain_tx, drain_rx) = watch::channel(false);
     let (shutdown_tx, _shutdown_rx) = mpsc::unbounded_channel();
     let mut connections: FuturesUnordered<ConnectionFuture> = FuturesUnordered::new();
+    let mut acceptor = accept::Acceptor::new(HttpSurface::Recovery);
     tokio::pin!(recovery);
     let result = loop {
         crate::asyncrt::select! {
             result = &mut recovery => break result,
-            accepted = listener.accept() => {
+            accepted = acceptor.accept(|| listener.accept()) => {
                 match accepted {
-                    Ok((stream, _)) => connections.push(serve_http_connection(
+                    Ok(stream) => connections.push(serve_http_connection(
                         stream,
                         HttpSurface::Recovery,
                         app.clone(),
@@ -4677,9 +4754,9 @@ async fn async_main(
     let alarm_tx = tx.clone();
     let alarm_observer: crate::runtime::AlarmObserver = Arc::new(move |cell, alarm| {
         let _ = alarm_tx.send(Message::AlarmObserved {
+            covered: crate::wake_entry::covered(&cell, alarm),
             cell,
             alarm,
-            covered: false,
         });
     });
     let (fence_tx, mut fence_rx) = mpsc::unbounded_channel();

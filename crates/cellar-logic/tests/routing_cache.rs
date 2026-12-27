@@ -481,6 +481,271 @@ fn live_remote_routes_reuse_authority_and_evict_the_least_recently_used_record()
     assert_eq!(state.cached_routes(), 2);
 }
 
+/// A node whose cells two requests reach, on a clock that the test moves.
+struct Peer {
+    state: State,
+    next: u64,
+}
+
+impl Peer {
+    fn new() -> Self {
+        Self {
+            state: State::new("front", config()),
+            next: 1,
+        }
+    }
+
+    fn lease(expires_ms: u64, generation: &str) -> NodeLeaseRecord {
+        NodeLeaseRecord {
+            lineage: Some("disk".into()),
+            node: "peer".into(),
+            addr: "peer:8081".into(),
+            expires_ms,
+            peer_protocol: 1,
+            generation: generation.into(),
+            log_state: None,
+            etag: "lease".into(),
+        }
+    }
+
+    fn ask(&mut self, cell: &str, at_ms: u64) -> Vec<Effect> {
+        self.next += 1;
+        let effects = on_event(
+            &mut self.state,
+            Event::RequestAt {
+                request: self.next,
+                cell: cell.into(),
+                now_mono_ms: at_ms,
+            },
+        );
+        self.state.validate().unwrap();
+        effects
+    }
+
+    /// Ask for a cell that needs the owner record. Returns whether it also
+    /// needed the owner's lease, which then runs until `expires_ms`.
+    fn resolve(&mut self, cell: &str, at_ms: u64, expires_ms: u64, generation: &str) -> bool {
+        let op = self
+            .ask(cell, at_ms)
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::ReadOwner { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("this route must be resolved");
+        let mut effects = on_event(
+            &mut self.state,
+            Event::OwnerRead {
+                op,
+                now_ms: at_ms,
+                result: Ok(Some(OwnerRecord {
+                    lineage: Some("disk".into()),
+                    node: Some("peer".into()),
+                    epoch: 7,
+                    etag: "owner".into(),
+                })),
+            },
+        );
+        let read = effects.iter().find_map(|effect| match effect {
+            Effect::ReadNodeLease { op, .. } => Some(*op),
+            _ => None,
+        });
+        if let Some(op) = read {
+            effects = on_event(
+                &mut self.state,
+                Event::NodeLeaseRead {
+                    op,
+                    now_ms: at_ms,
+                    result: Ok(Some(Self::lease(expires_ms, generation))),
+                },
+            );
+        }
+        assert!(routed(&effects));
+        self.state.validate().unwrap();
+        read.is_some()
+    }
+
+    /// Ask for a cell whose route still holds. Returns the lease refresh that
+    /// the request set off, if it did.
+    fn reuse(&mut self, cell: &str, at_ms: u64) -> Option<u64> {
+        let effects = self.ask(cell, at_ms);
+        assert!(routed(&effects), "{cell} at {at_ms}: {effects:?}");
+        assert!(!effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::ReadOwner { .. })));
+        effects.iter().find_map(|effect| match effect {
+            Effect::RefreshNodeLease { op, owner } => {
+                assert_eq!(owner, "peer");
+                Some(*op)
+            }
+            _ => None,
+        })
+    }
+
+    fn refreshed(&mut self, op: u64, at_ms: u64, answer: Result<NodeLeaseRecord, Failure>) {
+        let effects = on_event(
+            &mut self.state,
+            Event::NodeLeaseRefreshed {
+                op,
+                now_ms: at_ms,
+                result: answer.map(Some),
+            },
+        );
+        assert!(effects.is_empty());
+        self.state.validate().unwrap();
+    }
+}
+
+fn routed(effects: &[Effect]) -> bool {
+    effects.iter().any(|effect| {
+        matches!(
+            effect,
+            Effect::Complete {
+                result: Ok(Route::Remote { epoch: 7, .. }),
+                ..
+            }
+        )
+    })
+}
+
+#[test]
+fn routes_last_as_long_as_the_newest_copy_of_their_owners_lease() {
+    let mut peer = Peer::new();
+    assert!(peer.resolve("Account:a", 0, 10_000, "first"));
+    assert!(!peer.resolve("Account:b", 1_000, 0, "first"));
+
+    // One request asks for a newer copy, halfway through the first.
+    assert_eq!(peer.reuse("Account:a", 4_999), None);
+    let refresh = peer.reuse("Account:a", 5_000).unwrap();
+    assert_eq!(peer.reuse("Account:b", 5_001), None);
+    peer.refreshed(refresh, 5_002, Ok(Peer::lease(15_000, "first")));
+
+    // It serves the cells that nobody called meanwhile, too.
+    assert_eq!(peer.reuse("Account:b", 9_998), None);
+    let refresh = peer.reuse("Account:b", 14_000).unwrap();
+    assert_eq!(peer.reuse("Account:a", 14_997), None);
+
+    // The copy ran out before a newer one arrived.
+    assert!(peer.resolve("Account:a", 15_000, 25_000, "first"));
+    peer.refreshed(refresh, 15_001, Ok(Peer::lease(99_000, "first")));
+    assert_eq!(peer.reuse("Account:b", 19_000), None);
+    assert!(peer.resolve("Account:b", 25_000, 35_000, "first"));
+}
+
+#[test]
+fn a_failed_refresh_leaves_the_copy_and_comes_back_later() {
+    let mut peer = Peer::new();
+    peer.resolve("Account:a", 0, 10_000, "first");
+    let refresh = peer.reuse("Account:a", 6_000).unwrap();
+    assert_eq!(peer.reuse("Account:a", 6_500), None);
+    peer.refreshed(refresh, 6_500, Err(Failure::Definite));
+    assert_eq!(peer.reuse("Account:a", 7_499), None);
+    let refresh = peer.reuse("Account:a", 7_500).unwrap();
+    assert_eq!(peer.reuse("Account:a", 9_998), None);
+    peer.refreshed(refresh, 9_999, Ok(Peer::lease(19_000, "first")));
+    assert_eq!(peer.reuse("Account:a", 11_000), None);
+}
+
+#[test]
+fn another_process_of_the_owner_does_not_prolong_its_routes() {
+    let mut peer = Peer::new();
+    peer.resolve("Account:a", 0, 10_000, "first");
+    peer.resolve("Account:b", 0, 0, "first");
+    let refresh = peer.reuse("Account:a", 5_000).unwrap();
+    peer.refreshed(refresh, 5_001, Ok(Peer::lease(15_000, "second")));
+    assert_eq!(peer.reuse("Account:a", 5_002), None);
+    // The new lease itself needs no second read.
+    assert!(!peer.resolve("Account:a", 10_000, 0, "second"));
+    assert!(!peer.resolve("Account:b", 10_002, 0, "second"));
+}
+
+#[test]
+fn a_stale_route_does_not_end_the_others_of_that_owner() {
+    let mut peer = Peer::new();
+    peer.resolve("Account:a", 0, 10_000, "first");
+    peer.resolve("Account:b", 0, 0, "first");
+    let refresh = peer.reuse("Account:a", 9_000).unwrap();
+    peer.refreshed(refresh, 9_001, Ok(Peer::lease(19_000, "first")));
+    on_event(
+        &mut peer.state,
+        Event::InvalidateRemote {
+            cell: "Account:a".into(),
+            node: "peer".into(),
+            epoch: 7,
+            capacity_sample_ms: None,
+        },
+    );
+    assert_eq!(peer.reuse("Account:b", 12_000), None);
+    // The cell itself trusts neither record.
+    assert!(peer.resolve("Account:a", 12_001, 19_000, "first"));
+    assert_eq!(peer.reuse("Account:b", 12_002), None);
+}
+
+#[test]
+fn a_doubted_route_outlives_no_more_than_its_first_lease_copy() {
+    let mut peer = Peer::new();
+    peer.resolve("Account:a", 0, 10_000, "first");
+    peer.resolve("Account:b", 0, 0, "first");
+    let refresh = peer.reuse("Account:a", 9_000).unwrap();
+    peer.refreshed(refresh, 9_001, Ok(Peer::lease(19_000, "first")));
+    let doubt = |peer: &mut Peer, epoch| {
+        let event = Event::DoubtRemote {
+            cell: "Account:a".into(),
+            node: "peer".into(),
+            epoch,
+        };
+        assert!(on_event(&mut peer.state, event).is_empty());
+        peer.state.validate().unwrap();
+    };
+    // A peer in trouble refuses many calls. They need no lookup each.
+    doubt(&mut peer, 7);
+    assert_eq!(peer.reuse("Account:a", 9_002), None);
+    assert_eq!(peer.reuse("Account:a", 10_000), None);
+    doubt(&mut peer, 6);
+    assert_eq!(peer.reuse("Account:a", 10_001), None);
+    doubt(&mut peer, 7);
+    assert!(!peer.resolve("Account:a", 10_002, 0, "first"));
+    doubt(&mut peer, 7);
+    assert_eq!(peer.reuse("Account:a", 10_003), None);
+    assert_eq!(peer.reuse("Account:b", 10_004), None);
+}
+
+#[test]
+fn a_placement_looks_past_a_route_that_still_holds() {
+    let mut peer = Peer::new();
+    peer.resolve("Account:a", 0, 10_000, "first");
+    assert_eq!(peer.reuse("Account:a", 1_000), None);
+    // The owner gave the cell up, and another node chose this one for it.
+    let effects = on_event(
+        &mut peer.state,
+        Event::CapacityRequestAt {
+            request: 100,
+            cell: "Account:a".into(),
+            now_mono_ms: 1_001,
+        },
+    );
+    let lookup = effects.iter().find_map(|effect| match effect {
+        Effect::ReadOwner { op, .. } => Some(*op),
+        _ => None,
+    });
+    let effects = on_event(
+        &mut peer.state,
+        Event::OwnerRead {
+            op: lookup.unwrap_or_else(|| panic!("no ownership lookup: {effects:?}")),
+            now_ms: 1_001,
+            result: Ok(Some(OwnerRecord {
+                lineage: Some("disk".into()),
+                node: None,
+                epoch: 7,
+                etag: "released".into(),
+            })),
+        },
+    );
+    let claims = |effect: &Effect| matches!(effect, Effect::CasOwner { epoch: 8, .. });
+    assert!(effects.iter().any(claims), "{effects:?}");
+    peer.state.validate().unwrap();
+}
+
 #[test]
 fn disabling_routing_history_preserves_inflight_and_queued_requests() {
     let mut limits = config();

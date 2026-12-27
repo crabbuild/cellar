@@ -721,3 +721,82 @@ async fn actual_exit_and_fence_reports_survive_domain_closure() -> anyhow::Resul
     }
     Ok(())
 }
+
+// Each dispatch blocks its thread until the other one has started. Polled by
+// one task, the first would hold the second back until its wait ran out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dispatches_do_not_wait_for_each_other_in_the_driver() -> anyhow::Result<()> {
+    let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
+    let (first, first_started) = std::sync::mpsc::channel();
+    let (second, second_started) = std::sync::mpsc::channel();
+    let (report, mut met) = mpsc::unbounded_channel();
+    let meet = |started: std::sync::mpsc::Sender<()>, other: std::sync::mpsc::Receiver<()>| {
+        let report = report.clone();
+        async move {
+            let _ = started.send(());
+            let _ = report.send(other.recv_timeout(Duration::from_secs(5)).is_ok());
+        }
+    };
+    let (a, b) = (meet(first, second_started), meet(second, first_started));
+    domain
+        .run(async {
+            let mut calls = FuturesUnordered::from_iter([on_runtime(a), on_runtime(b)]);
+            while calls.next().await.is_some() {}
+        })
+        .await?;
+    assert_eq!(
+        (met.recv().await, met.recv().await),
+        (Some(true), Some(true))
+    );
+    domain.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dispatch_ends_with_its_wait_and_reports_its_panic() -> anyhow::Result<()> {
+    struct Held(mpsc::UnboundedSender<()>);
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+    let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
+    let (released, mut release) = mpsc::unbounded_channel();
+    let hold = |held: Held| async move {
+        let _held = held;
+        std::future::pending::<()>().await;
+    };
+
+    // A driver that stops waiting cancels the dispatch and frees what it held.
+    let (entered, entry) = oneshot::channel();
+    let held = Held(released.clone());
+    let wait = domain
+        .run(async {
+            on_runtime(async move {
+                let _ = entered.send(());
+                hold(held).await
+            })
+        })
+        .await?;
+    entry.await?;
+    assert!(release.try_recv().is_err());
+    drop(wait);
+    tokio::time::timeout(Duration::from_secs(5), release.recv()).await?;
+
+    // A panic stops the driver, as it did when the driver polled the dispatch.
+    let wait = domain
+        .run(async { on_runtime(async { panic!("broken dispatch") }) })
+        .await?;
+    let failure = tokio::spawn(wait).await.unwrap_err();
+    assert!(failure.is_panic());
+
+    // A closed domain cancels the dispatch and refuses new ones. Neither is a
+    // panic, and neither can hang the drain.
+    let held = Held(released.clone());
+    let wait = domain.run(async { on_runtime(hold(held)) }).await?;
+    domain.shutdown().await;
+    tokio::time::timeout(Duration::from_secs(5), wait).await?;
+    tokio::time::timeout(Duration::from_secs(5), release.recv()).await?;
+    Ok(())
+}

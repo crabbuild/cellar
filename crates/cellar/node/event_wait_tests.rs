@@ -467,3 +467,73 @@ async fn ambiguous_attempt_discards_its_route_without_replay_or_cleanup_wait() -
     domain.shutdown().await;
     result
 }
+
+#[tokio::test]
+async fn a_call_that_ends_without_word_on_the_owner_brings_its_route_into_doubt() -> Result<()> {
+    use super::super::{response, stale_route, HttpReply, StatusCode};
+    use crate::actor::Message;
+    let domain = crate::asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let result = domain
+        .run(async {
+            let (app, mut messages) = app()?;
+            let mut route = super::super::RemoteRouteRetry::new(1000);
+            assert!(!route.observe("old-node", 7, None));
+            let mut doubted = |answer: Option<Result<HttpReply>>| {
+                let call = async {
+                    match answer {
+                        Some(answer) => answer,
+                        None => std::future::pending().await,
+                    }
+                };
+                let _ = route.answer(&app, "Order:a", call).now_or_never();
+                match messages.try_recv() {
+                    Ok(Message::DoubtRemote { epoch: 7, .. }) => true,
+                    Ok(_) => panic!("the call ended with more than a doubt"),
+                    Err(_) => false,
+                }
+            };
+            assert!(doubted(None), "the caller left before the answer");
+            let reply = |status| response(status, "");
+            for early in [
+                StatusCode::SERVICE_UNAVAILABLE,
+                StatusCode::TOO_MANY_REQUESTS,
+                StatusCode::GATEWAY_TIMEOUT,
+            ] {
+                assert!(doubted(Some(Ok(reply(early)))), "{early}");
+                // This one is for the retry policy, which discards the route.
+                assert!(!doubted(Some(Ok(stale_route(reply(early))))), "{early}");
+            }
+            for late in [StatusCode::OK, StatusCode::INTERNAL_SERVER_ERROR] {
+                assert!(!doubted(Some(Ok(reply(late)))), "{late}");
+            }
+            assert!(!doubted(Some(Err(anyhow::anyhow!("no connection")))));
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?;
+    domain.shutdown().await;
+    result
+}
+
+#[tokio::test]
+async fn a_caller_that_leaves_while_it_waits_for_another_owner_leaves_no_route() -> Result<()> {
+    let domain = crate::asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let result = domain
+        .run(async {
+            let (app, mut messages) = app()?;
+            let mut route = super::super::RemoteRouteRetry::new(1000);
+            assert!(!route.observe("old-node", 7, None));
+            let refused = cellar_logic::routing::Attempt::NotOwner;
+            let retry = route.retry(&app, "Order:a", refused, None, Some("rpc"));
+            let ended = futures_util::FutureExt::now_or_never(retry);
+            assert!(ended.is_none(), "the owner got no time to change");
+            let discarded = messages.try_recv()?;
+            assert!(matches!(
+                discarded,
+                crate::actor::Message::InvalidateRemote { epoch: 7, .. }
+            ));
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?;
+    domain.shutdown().await;
+    result
+}

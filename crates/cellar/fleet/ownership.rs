@@ -1350,16 +1350,19 @@ impl BucketOwnership {
         guard: CasGuard,
         epoch: u64,
     ) -> anyhow::Result<CasOutcome> {
-        self.cas_owner_classified(cell, guard, epoch)
+        self.claim_owner(cell, guard, epoch, std::future::ready(Ok(())))
             .await
             .map_err(LeaseCasError::into_error)
     }
 
-    pub(crate) async fn cas_owner_classified(
+    /// Claim a cell, unless `admitted` refuses that. The owner record stays as
+    /// it is until this answer is known.
+    pub(crate) async fn claim_owner(
         &self,
         cell: &str,
         guard: CasGuard,
         epoch: u64,
+        admitted: impl std::future::Future<Output = anyhow::Result<()>>,
     ) -> Result<CasOutcome, LeaseCasError> {
         // A release can now skip the decoder's node-name check.
         crate::machine::validate_node_name(&self.node).map_err(LeaseCasError::NotCommitted)?;
@@ -1394,16 +1397,20 @@ impl BucketOwnership {
                 // Placement can delay the claim long after the initial read.
                 // Reject before creating epoch one if history appeared. The
                 // actor rereads the owner to follow a winner or refuse loss.
-                if self
-                    .has_cell_history(cell)
-                    .await
-                    .map_err(LeaseCasError::NotCommitted)?
-                {
+                // Neither question needs the other's answer, so ask at once.
+                let ((), history) =
+                    futures_util::future::try_join(admitted, self.has_cell_history(cell))
+                        .await
+                        .map_err(LeaseCasError::NotCommitted)?;
+                if history {
                     return Ok(CasOutcome::Rejected);
                 }
                 None
             }
-            CasGuard::Match(etag) => Some(etag.as_str()),
+            CasGuard::Match(etag) => {
+                admitted.await.map_err(LeaseCasError::NotCommitted)?;
+                Some(etag.as_str())
+            }
         };
         match self
             .bucket

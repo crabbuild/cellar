@@ -278,14 +278,21 @@ impl Ownership {
         }
     }
 
-    async fn cas_owner(
+    /// Claim a cell, unless `admitted` refuses that.
+    async fn claim_owner(
         &self,
         cell: &str,
         guard: CasGuard,
         epoch: u64,
+        admitted: impl std::future::Future<Output = anyhow::Result<()>>,
     ) -> Result<CasOutcome, Failure> {
+        let refused = |error: anyhow::Error| {
+            eprintln!("cellar ownership claim refused for {cell}: {error:#}");
+            Failure::Definite
+        };
         match self {
             Self::Memory(memory) => {
+                admitted.await.map_err(refused)?;
                 let mut memory = memory.lock().await;
                 let allowed = match guard {
                     CasGuard::Absent => !memory.owners.contains_key(cell),
@@ -315,13 +322,10 @@ impl Ownership {
                 })
             }
             Self::Bucket(bucket) => bucket
-                .cas_owner_classified(cell, guard, epoch)
+                .claim_owner(cell, guard, epoch, admitted)
                 .await
                 .map_err(|error| match error {
-                    LeaseCasError::NotCommitted(error) => {
-                        eprintln!("cellar ownership claim refused before write: {error:#}");
-                        Failure::Definite
-                    }
+                    LeaseCasError::NotCommitted(error) => refused(error),
                     LeaseCasError::Ambiguous(error) => {
                         eprintln!("cellar ownership CAS ambiguous: {error:#}");
                         Failure::Ambiguous
@@ -575,6 +579,11 @@ pub enum Message {
         epoch: u64,
         capacity_sample_ms: Option<u64>,
         reply: oneshot::Sender<()>,
+    },
+    DoubtRemote {
+        cell: String,
+        node: String,
+        epoch: u64,
     },
     OwnedCells {
         after: Option<String>,
@@ -1396,16 +1405,10 @@ impl AppHandle {
         &self,
         cell: String,
         capacity_handoff: bool,
-        authority: Option<&crate::runtime::RpcAuthority>,
+        native_container: Option<NativePlacement>,
     ) -> Result<Routed, RequestError> {
-        let placement = authority.and_then(crate::runtime::RpcAuthority::native_placement);
-        self.request_with_mode(
-            cell,
-            capacity_handoff && placement.is_some(),
-            None,
-            placement,
-        )
-        .await
+        self.request_with_mode(cell, capacity_handoff, None, native_container)
+            .await
     }
 
     pub async fn capacity_request(&self, cell: String) -> Result<Routed, RequestError> {
@@ -1838,6 +1841,10 @@ impl AppHandle {
         receive
     }
 
+    pub(crate) fn doubt_remote(&self, cell: String, node: String, epoch: u64) {
+        let _ = self.tx.send(Message::DoubtRemote { cell, node, epoch });
+    }
+
     pub async fn owned_cells(
         &self,
         after: Option<String>,
@@ -1918,6 +1925,13 @@ impl AppHandle {
                     .into_iter()
                     .map(|(cell, generation)| (cell, serde_json::Value::from(generation)))
                     .collect::<serde_json::Map<_, _>>(),
+            });
+            // Calls between cells that this node has in flight. It refuses more
+            // of them at the limits of its runtime policy.
+            let services = runtime.host_services();
+            state["rpc"] = serde_json::json!({
+                "outbound": services.outbound_rpc_usage(),
+                "inbound": services.inbound_rpc_usage(),
             });
         }
         state.to_string()
@@ -2460,19 +2474,25 @@ impl Actor {
         let Some(host) = self.host.clone() else {
             return;
         };
+        let Some(mut maintenance) = crate::wake_entry::schedule_maintenance(&cell, alarm) else {
+            return;
+        };
         let ownership = self.ownership.clone();
         let node = self.state.node().to_string();
         let deadline = std::time::Duration::from_millis(self.operation_deadline_ms);
         let Ok(task) = crate::asyncrt::try_spawn(async move {
-            match crate::asyncrt::timeout(
-                deadline,
-                crate::wake_entry::maintain_wake_entry(&cell, alarm, &host, &ownership, &node),
-            )
-            .await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => tracing::warn!(%cell, %error, "wake maintenance deferred"),
-                Err(_) => tracing::warn!(%cell, "wake maintenance timed out; a later scan retries"),
+            while let Some(alarm) = maintenance.next().await {
+                // Boxed, so that the many tasks that only wait stay small.
+                let work = Box::pin(crate::wake_entry::maintain_wake_entry(
+                    &cell, alarm, &host, &ownership, &node, deadline,
+                ));
+                if let Err(error) = work.await {
+                    tracing::warn!(%cell, %error, "wake maintenance deferred");
+                    maintenance.retry();
+                }
+            }
+            if let Some(epoch) = maintenance.given_up {
+                crate::wake_entry::forget_wake_entry(&cell, epoch);
             }
         }) else {
             // Closing the actor's owner refuses maintenance, just as it
@@ -3407,6 +3427,9 @@ impl Actor {
                 );
                 let _ = reply.send(());
             }
+            Message::DoubtRemote { cell, node, epoch } => {
+                self.drive(Event::DoubtRemote { cell, node, epoch }, out);
+            }
             Message::OwnedCells {
                 after,
                 limit,
@@ -3689,6 +3712,17 @@ impl Actor {
                     )
                 });
             }
+            Effect::RefreshNodeLease { op, owner } => {
+                let ownership = self.ownership.clone();
+                out.spawn_scoped(async move {
+                    let result = ownership.read_node_lease(&owner).await;
+                    CompletedEffect::plain(Event::NodeLeaseRefreshed {
+                        op,
+                        now_ms: now_ms(),
+                        result,
+                    })
+                });
+            }
             Effect::RecoverNodeLog {
                 lineage,
                 op,
@@ -3767,17 +3801,13 @@ impl Actor {
                 let timing_cell = cell.clone();
                 out.spawn_scoped(async move {
                     let started = crate::asyncrt::mono_ms();
-                    let admitted = match &host {
-                        Some(host) => host.admit_claim(&cell).await,
-                        None => Ok(()),
-                    };
-                    let result = match admitted {
-                        Ok(()) => ownership.cas_owner(&cell, guard, epoch).await,
-                        Err(error) => {
-                            eprintln!("cellar ownership claim refused for {cell}: {error:#}");
-                            Err(Failure::Definite)
+                    let admitted = async {
+                        match &host {
+                            Some(host) => host.admit_claim(&cell).await,
+                            None => Ok(()),
                         }
                     };
+                    let result = ownership.claim_owner(&cell, guard, epoch, admitted).await;
                     CompletedEffect::timed(
                         Event::OwnerCasCompleted { op, result },
                         timing_cell,
@@ -3803,6 +3833,10 @@ impl Actor {
                 let ownership = self.ownership.clone();
                 out.spawn_scoped(async move {
                     let result = ownership.release_owner(&cell, epoch).await;
+                    if matches!(result, Ok(CasOutcome::Applied)) {
+                        // The next owner stores entries of its own epoch.
+                        crate::wake_entry::forget_wake_entry(&cell, epoch);
+                    }
                     CompletedEffect::plain(Event::OwnerReleased { op, result })
                 });
             }
@@ -4230,8 +4264,13 @@ impl Actor {
                     // The drain keeps it off the core, which owns the lease timers.
                     // `spawn_detached` only keeps the seeded DST schedule stable
                     // (see `StepOutput::spawn_detached`).
+                    // The core gives up on the whole eviction at the deadline.
+                    let limit = std::time::Duration::from_millis(self.operation_deadline_ms / 3);
                     out.spawn_detached(async move {
-                        let proved = runtime.ensure_durable(&cell, epoch, revocable).await;
+                        let (proved, ()) = futures_util::join!(
+                            runtime.ensure_durable(&cell, epoch, revocable),
+                            crate::wake_entry::finish_maintenance(&cell, limit),
+                        );
                         let result = proved.map_err(|error| {
                             eprintln!(
                                 "cellar durability proof failed for {cell} epoch {epoch}: {error:#}"
@@ -4434,7 +4473,7 @@ impl Actor {
                         // A fenced cell's wake entry belongs to whoever takes the
                         // cell over; a retained local belief would collide with
                         // the new owner's arm/consume traffic on the same key.
-                        crate::wake_entry::forget_wake_entry(&cell);
+                        crate::wake_entry::forget_wake_entry(&cell, epoch);
                     }
                     // Keep the persistence decision whole. A cleanup still has
                     // authority, so it makes the closed image a proved local
@@ -4563,7 +4602,7 @@ impl Actor {
                             // longer this node's to track, and a stale local
                             // belief would collide with the owner's own
                             // arm/consume traffic on the same key.
-                            crate::wake_entry::forget_wake_entry(&cell);
+                            crate::wake_entry::forget_wake_entry(&cell, *epoch);
                         }
                         Ok(Route::Local) => {
                             self.finish_route(&cell, "resident_after_wait", "", None);

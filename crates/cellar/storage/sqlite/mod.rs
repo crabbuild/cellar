@@ -2757,7 +2757,7 @@ struct SqlStepped {
 }
 
 /// Step a prepared statement to completion, keeping at most `keep` rows and
-/// charging kept bytes against `budget`. The caller finalizes the statement
+/// charging kept bytes against `budget`. The caller releases the statement
 /// on every path. `Some(keep)` explicitly truncates (`first()` keeps one);
 /// `None` materializes the full result and refuses overflow of the host budget.
 /// Only the separately authorized read path can stop after its first retained
@@ -2773,7 +2773,6 @@ unsafe fn sql_step_to_done(
     let reject_overflow = keep.is_none();
     let row_limit = console::row_limit();
     let keep = keep.unwrap_or(row_limit);
-    let column_count = rusqlite::ffi::sqlite3_column_count(statement);
     let mut stepped = SqlStepped {
         rows: Vec::new(),
         rows_read: 0,
@@ -2802,6 +2801,8 @@ unsafe fn sql_step_to_done(
                     }
                     continue;
                 }
+                // The first step can compile a cached program again.
+                let column_count = rusqlite::ffi::sqlite3_column_count(statement);
                 let mut row = Vec::with_capacity(column_count as usize);
                 let mut row_bytes = 0usize;
                 let mut row_over = false;
@@ -2843,11 +2844,12 @@ unsafe fn sql_step_to_done(
     }
 }
 
+/// The rows this run read. Clears the program's scan counter for its next run.
 unsafe fn sql_rows_read(statement: *mut rusqlite::ffi::sqlite3_stmt, emitted: u64) -> u64 {
     let full_scan_steps = rusqlite::ffi::sqlite3_stmt_status(
         statement,
         rusqlite::ffi::SQLITE_STMTSTATUS_FULLSCAN_STEP,
-        0,
+        1,
     ) as u64;
     let scanned = full_scan_steps.saturating_add(u64::from(full_scan_steps > 0));
     emitted.max(scanned)
@@ -3008,56 +3010,48 @@ unsafe fn sql_run_prepared(
     for value in params {
         binds.push(sql_bind_value(value)?);
     }
-    let source =
-        CString::new(sql).map_err(|error| sql_error(format!("invalid SQL text: {error}")))?;
     let database = connection.handle();
     let started_in_transaction = rusqlite::ffi::sqlite3_get_autocommit(database) == 0;
     let changes_before = total_changes_for_handle(database);
-    let schema_before = sql_schema_version(connection);
-    let mut statement = std::ptr::null_mut();
-    let mut tail = std::ptr::null();
-    let prepare =
-        rusqlite::ffi::sqlite3_prepare_v2(database, source.as_ptr(), -1, &mut statement, &mut tail);
-    if prepare != rusqlite::ffi::SQLITE_OK {
-        if !statement.is_null() {
-            rusqlite::ffi::sqlite3_finalize(statement);
-        }
-        return Err(sql_error(sql_sqlite_failure(
-            scope,
-            database,
-            started_in_transaction,
-            prepare,
-        )));
-    }
-    if statement.is_null() {
-        return Err(sql_error("No SQL statements detected."));
-    }
-    if sql_tail_has_statement(database, tail) {
-        rusqlite::ffi::sqlite3_finalize(statement);
-        return Err(sql_error(
-            "A prepared SQL statement must contain only one statement.",
-        ));
-    }
+    // Only a statement outside the cache can change the schema.
+    let schema_before = (!eager_sql::eligible(scope, sql)).then(|| sql_schema_version(connection));
+    let checkout = eager_sql::Checkout::take(scope, database, sql).map_err(|refusal| {
+        sql_error(match refusal {
+            eager_sql::Refusal::Text(error) => format!("invalid SQL text: {error}"),
+            eager_sql::Refusal::Sqlite(code) => {
+                sql_sqlite_failure(scope, database, started_in_transaction, code)
+            }
+            eager_sql::Refusal::Empty => "No SQL statements detected.".into(),
+            eager_sql::Refusal::Batch => {
+                "A prepared SQL statement must contain only one statement.".into()
+            }
+        })
+    })?;
+    let statement = checkout.statement();
     let expected = rusqlite::ffi::sqlite3_bind_parameter_count(statement) as usize;
     if expected != binds.len() {
-        rusqlite::ffi::sqlite3_finalize(statement);
         return Err(sql_error(
             "Wrong number of parameter bindings for SQL query.",
         ));
     }
     for (offset, value) in binds.iter().enumerate() {
         if let Err(code) = bind_cursor_value(statement, offset as i32 + 1, value) {
-            let failure = sql_sqlite_failure(scope, database, started_in_transaction, code);
-            rusqlite::ffi::sqlite3_finalize(statement);
-            return Err(sql_error(failure));
+            return Err(sql_error(sql_sqlite_failure(
+                scope,
+                database,
+                started_in_transaction,
+                code,
+            )));
         }
     }
     let readonly = rusqlite::ffi::sqlite3_stmt_readonly(statement) != 0;
-    let columns = sql_cursor_columns(statement);
-    if READ_ONLY_SQL.with(std::cell::Cell::get) && (!readonly || columns.is_empty()) {
-        rusqlite::ffi::sqlite3_finalize(statement);
+    if READ_ONLY_SQL.with(std::cell::Cell::get)
+        && (!readonly || rusqlite::ffi::sqlite3_column_count(statement) == 0)
+    {
         return Err(sql_error("read-only SQL requires a query"));
     }
+    // A cached program still counts the scans of its earlier runs.
+    sql_rows_read(statement, 0);
     let stepped = sql_step_to_done(
         scope,
         database,
@@ -3065,13 +3059,13 @@ unsafe fn sql_run_prepared(
         started_in_transaction,
         keep,
         budget,
-    );
-    let rows_read = stepped
-        .as_ref()
-        .ok()
-        .map(|stepped| sql_rows_read(statement, stepped.rows_read));
-    rusqlite::ffi::sqlite3_finalize(statement);
-    let stepped = stepped.map_err(sql_error)?;
+    )
+    .map_err(sql_error)?;
+    let rows_read = sql_rows_read(statement, stepped.rows_read);
+    // Not before the first step: SQLite compiles a cached `SELECT *` again
+    // after a schema change.
+    let columns = sql_cursor_columns(statement);
+    checkout.recycle();
     if let Some(over) = stepped.over {
         return Err(sql_error(over));
     }
@@ -3081,14 +3075,15 @@ unsafe fn sql_run_prepared(
     } else {
         (connection.last_insert_rowid(), connection.changes())
     };
-    let changed_db =
-        !readonly && (rows_written > 0 || sql_schema_version(connection) != schema_before);
+    let changed_db = !readonly
+        && (rows_written > 0
+            || schema_before.is_some_and(|before| sql_schema_version(connection) != before));
     Ok(SqlPreparedResult {
         columns,
         rows: stepped.rows,
         meta: SqlMeta {
             duration: started.elapsed().as_secs_f64() * 1000.0,
-            rows_read: rows_read.unwrap_or(stepped.rows_read),
+            rows_read,
             rows_written,
             last_row_id,
             changes,
@@ -3286,7 +3281,7 @@ fn sql_run_request(
                     .max_result_bytes
                     .min(immutable::result_limit().unwrap_or(usize::MAX));
                 // SAFETY: this live connection outlives the helper, which
-                // finalizes its statement on every path. The read authorizer
+                // releases its statement on every path. The read authorizer
                 // remains installed for preparation, tail checks and stepping.
                 let result = unsafe {
                     sql_run_prepared(
@@ -3317,7 +3312,7 @@ fn sql_run_request(
                 as_user_sql(|| {
                     let mut budget = crate::application::limits::current().sql.max_result_bytes;
                     // SAFETY: the connection lives in DBS until close(), and
-                    // the helper finalizes its statement on every path.
+                    // the helper releases its statement on every path.
                     unsafe {
                         sql_run_prepared(scope, connection, sql, params, keep, &mut budget, started)
                     }
@@ -4676,6 +4671,14 @@ pub fn get_alarm(scope: &str) -> Option<i64> {
     } else {
         alarm.map(|(at_ms, _)| at_ms)
     }
+}
+
+/// Whether the installed alarm fires in time for `deadline`, which is not
+/// before `now`. An alarm that is firing or has failed serves no other deadline.
+pub(crate) fn alarm_serves(scope: &str, deadline: i64, now: i64) -> anyhow::Result<bool> {
+    Ok(get_alarm(scope).is_some()
+        && alarm_counters(scope)?
+            .is_some_and(|alarm| alarm.retry == 0 && alarm.due_ms.max(now) == deadline))
 }
 
 pub fn delete_alarm(scope: &str) -> anyhow::Result<()> {

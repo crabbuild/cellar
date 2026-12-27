@@ -166,9 +166,11 @@ where
     W: tokio::io::AsyncWrite + Unpin,
 {
     use tokio::io::AsyncWriteExt;
-    io.write_all(&u32::try_from(payload.len())?.to_le_bytes())
+    let header = u32::try_from(payload.len())?.to_le_bytes();
+    // One write for both. Sent apart, they are two packets, and each of them
+    // can wake the reader.
+    io.write_all_buf(&mut bytes::Buf::chain(&header[..], payload))
         .await?;
-    io.write_all(payload).await?;
     io.flush().await?;
     Ok(())
 }
@@ -225,7 +227,7 @@ pub async fn serve_log_stream<IO>(mut io: IO, store: Arc<FollowerStore>) -> anyh
 where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut buf: Vec<u8> = Vec::new();
     // A delivered frame for another fragment or beyond this commit's byte
     // budget opens the next batch without being dropped or reordered.
@@ -298,9 +300,14 @@ where
         let entries = batch.entry_count();
         let answers = store.append_batch(batch).await;
         let append_done = mono_us();
+        let mut replies = Vec::new();
         for resp in &answers {
-            write_frame(&mut io, &serde_json::to_vec(resp)?).await?;
+            let reply = serde_json::to_vec(resp)?;
+            replies.extend_from_slice(&u32::try_from(reply.len())?.to_le_bytes());
+            replies.extend_from_slice(&reply);
         }
+        io.write_all(&replies).await?;
+        io.flush().await?;
         let ack_done = mono_us();
         info!(
             event = "log_serve_cycle",
@@ -1612,6 +1619,9 @@ pub struct FollowerStore {
     /// holds only the guard, so it never waits for upkeep.
     upkeep_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     upkeep_due: tokio::sync::Notify,
+    /// The buffer that a full journal file is read back into, kept for the next
+    /// one. A new buffer of that size costs a page fault for every page.
+    journal_image: Mutex<Vec<u8>>,
     /// From then on, every append publishes its own end.
     upkeep_stopped: std::sync::atomic::AtomicBool,
     tail_transfers: Arc<tokio::sync::Semaphore>,
@@ -1662,6 +1672,7 @@ impl FollowerStore {
             guards: Mutex::new(HashMap::new()),
             upkeep_locks: Mutex::new(HashMap::new()),
             upkeep_due: tokio::sync::Notify::new(),
+            journal_image: Mutex::default(),
             upkeep_stopped: std::sync::atomic::AtomicBool::new(false),
             tail_transfers: Arc::new(tokio::sync::Semaphore::new(2)),
             synced_namespaces: Mutex::new(std::collections::BTreeSet::new()),
@@ -2432,7 +2443,8 @@ impl FollowerStore {
             sealed_to: state.sealed_to,
         };
         let dir = self.dir(&leader);
-        if self.filesystem.create_dir_all(&dir).is_err() {
+        // An open journal already has its files in this folder.
+        if settled.is_some() && self.filesystem.create_dir_all(&dir).is_err() {
             return refusals(frames.len(), state);
         }
         // The accepted prefix of every frame in the burst persists as ONE

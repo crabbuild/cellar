@@ -173,6 +173,7 @@ async fn invoke(
                     order: None,
                 },
                 None,
+                None,
             )
         })
         .await;
@@ -190,8 +191,7 @@ async fn call(slot: &Arc<Slot>, scope: &str) -> Result<Vec<u8>> {
         );
     }
     let response = receive.await??;
-    slot.turn(|worker| worker.turn_abandon_input_gates(&entry))
-        .await;
+    crate::host_gates::abandon_context_input_gates(&entry.context);
     entry.abandon();
     Ok(response.body)
 }
@@ -593,8 +593,7 @@ pub(crate) async fn check_native_facet_lifecycles() -> Result<()> {
     assert_eq!(observed.pending_drops.load(Ordering::SeqCst), 1);
     drop(ops);
     drop(more);
-    slot.turn(|worker| worker.turn_abandon_input_gates(&pending))
-        .await;
+    crate::host_gates::abandon_context_input_gates(&pending.context);
     pending.abandon();
     crate::host_facets::release_root_facets(root, 7, crate::host_facets::RootRelease::Stop)
         .await

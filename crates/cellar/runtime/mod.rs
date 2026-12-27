@@ -643,9 +643,10 @@ struct AdmittedCellRequest {
     permit: CellRequestPermit,
 }
 
-/// How a turn's alarm move reaches the host. `drive_cell` calls it with
-/// what `take_alarm_moves` drained; it caches the value on the cell's
-/// handle and forwards a real change to the observer.
+/// How a turn's alarm move reaches the host. The turn calls it with what
+/// `take_alarm_moves` drained, so that reports keep the order of the commits;
+/// it caches the value on the cell's handle and forwards a real change to the
+/// observer.
 #[doc(hidden)]
 pub type AlarmReporter = Arc<dyn Fn(String, cellar_logic::wake::AlarmSnapshot) + Send + Sync>;
 
@@ -659,8 +660,9 @@ pub type AlarmReporter = Arc<dyn Fn(String, cellar_logic::wake::AlarmSnapshot) +
 /// with the cache: a stale end-of-request read cannot land *after* a
 /// fresher report and unarm an alarm the core just learned about — the
 /// core overwrites on observation and deletes the wake entry on `None`,
-/// so that ordering loses the alarm outright. The observer only sends on
-/// an unbounded channel, so holding the lock across it cannot block.
+/// so that ordering loses the alarm outright. The observer sends on an
+/// unbounded channel and looks up one entry under the wake flusher's lock,
+/// whose holders never take this one, so it cannot block for long.
 fn alarm_reporter(cells: &Arc<Mutex<CellRegistry>>, observe: &AlarmObserver) -> AlarmReporter {
     let cells_ = cells.clone();
     let observe_ = observe.clone();
@@ -1340,6 +1342,7 @@ impl RuntimeManager {
                     path.display()
                 ));
             }
+            self.retirements.restored(cell, spec.epoch);
             return Ok(cellar_logic::RestoreOutcome {
                 restored,
                 alarm: self.restored_alarm(cell, &path, vfs.as_deref()).await,
@@ -1514,7 +1517,7 @@ impl RuntimeManager {
         epoch: u64,
         fresh: bool,
     ) -> anyhow::Result<(cellar_logic::isolate::HeapId, GenerationId)> {
-        self.retirements.admit(&cell).await?;
+        self.retirements.admit_start(&cell, epoch).await?;
         let db_path = self.db_path(&cell, epoch);
         let class = cell
             .split_once(':')
@@ -2045,6 +2048,15 @@ impl RuntimeManager {
             .map(|handle| handle.alarm)
             .unwrap_or_else(|| cellar_logic::wake::AlarmSnapshot::without_wake(None));
         f(alarm)
+    }
+
+    /// Repeat the report of an armed alarm, in order with all others.
+    pub(crate) fn report_alarm(&self, cell: &str) {
+        self.with_alarm_snapshot(cell, |alarm| {
+            if alarm.at_ms().is_some() {
+                (self.alarm_observer)(cell.to_string(), alarm);
+            }
+        });
     }
 
     pub fn fire_alarm(
@@ -3589,14 +3601,13 @@ async fn drive_worker_on_cell(affiliation: crate::pool::Affiliation, job: crate:
 /// not be scheduled until the request ended, and the request cannot end
 /// until the alarm fires. The blocking run loop hid this by polling
 /// `get_alarm` between turns and firing a due alarm inline; with events as
-/// entries, the host has to be told as soon as the arming turn returns.
-fn report_alarm_moves(
-    report: &Option<AlarmReporter>,
-    moves: Vec<(String, cellar_logic::wake::AlarmSnapshot)>,
-) {
+/// entries, the arming turn has to tell the host itself. It does so before it
+/// ends: afterwards the next turn of the cell could report first, and the
+/// older report would leave the host with an alarm that is gone.
+fn report_alarm_moves(report: &Option<AlarmReporter>, worker: &mut Worker) {
     if let Some(report) = report {
-        for (scope, at_ms) in moves {
-            report(scope, at_ms);
+        for (scope, alarm) in worker.take_alarm_moves() {
+            report(scope, alarm);
         }
     }
 }
@@ -3950,7 +3961,7 @@ async fn drive_cell_inner(
         Some(CellJob::WsMessage { started, .. }) => started.take(),
         _ => None,
     };
-    let (begun, started, moves) = loop {
+    let (begun, started) = loop {
         let mut waiting = None;
         let mut cancelled_before_begin = false;
         let taken = {
@@ -3961,8 +3972,9 @@ async fn drive_cell_inner(
                     pending = Some(job);
                     return None;
                 }
-                let (begun, started) = worker.turn_begin_cell(job, trace);
-                Some((begun, started, worker.take_alarm_moves()))
+                let begun = worker.turn_begin_cell(job, trace, report.clone());
+                report_alarm_moves(&report, worker);
+                Some(begun)
             });
             match &rpc_cancellation {
                 Some(cancellation) => {
@@ -4031,7 +4043,6 @@ async fn drive_cell_inner(
         order.delivered();
     }
     drop(order);
-    report_alarm_moves(&report, moves);
     // Nothing is in flight; the reply already carries the error.
     let Some(mut entry) = begun else {
         drop(started);
@@ -4055,26 +4066,28 @@ async fn drive_cell_inner(
     }
 
     while !entry.finished() {
-        let (started, moves) = match wake_with_cross_entry_gate(&mut ops, &mut entry, budget).await
-        {
+        // A turn may have armed an alarm that this very request is waiting on,
+        // so the host hears of it in the turn and not when the request ends.
+        let started = match wake_with_cross_entry_gate(&mut ops, &mut entry, budget).await {
             Wake::Op(op, result) => {
                 slot.turn(|worker| {
                     let started = worker.turn_deliver(&mut entry, op, result);
-                    (started, worker.take_alarm_moves())
+                    report_alarm_moves(&report, worker);
+                    started
                 })
                 .await
             }
             Wake::GatedReply(completion) => {
                 entry.finish_gated_reply(completion);
-                (Vec::new(), Vec::new())
+                Vec::new()
             }
             Wake::CancelGatedReply => {
                 entry.cancel_gated_reply();
-                (Vec::new(), Vec::new())
+                Vec::new()
             }
             Wake::CrossEntryGateChanged => {
                 entry.finish_cross_entry_gates();
-                (Vec::new(), Vec::new())
+                Vec::new()
             }
             Wake::Cancelled { shutdown } => {
                 let cancelled = slot
@@ -4084,7 +4097,8 @@ async fn drive_cell_inner(
                         } else {
                             worker.turn_cancel(&mut entry)
                         };
-                        (started, worker.take_alarm_moves())
+                        report_alarm_moves(&report, worker);
+                        started
                     })
                     .await;
                 entry.cancel_gated_reply();
@@ -4098,7 +4112,7 @@ async fn drive_cell_inner(
                     .await;
                 #[cfg(cellar_internal_tests)]
                 notify_gated_failure_for_test(&mut entry, &mut test_observers.gated_failure);
-                (Vec::new(), Vec::new())
+                Vec::new()
             }
             Wake::Idle => {
                 entry.stuck();
@@ -4106,19 +4120,21 @@ async fn drive_cell_inner(
                     .await;
                 #[cfg(cellar_internal_tests)]
                 notify_gated_failure_for_test(&mut entry, &mut test_observers.gated_failure);
-                (Vec::new(), Vec::new())
+                Vec::new()
             }
             Wake::PendingEventIdle => {
                 slot.turn(|worker| {
                     let started = worker.turn_cancel_pending_events(&mut entry);
-                    (started, worker.take_alarm_moves())
+                    report_alarm_moves(&report, worker);
+                    started
                 })
                 .await
             }
             Wake::Poll => {
                 slot.turn(|worker| {
                     let started = worker.turn_poll(&mut entry);
-                    (started, worker.take_alarm_moves())
+                    report_alarm_moves(&report, worker);
+                    started
                 })
                 .await
             }
@@ -4136,10 +4152,6 @@ async fn drive_cell_inner(
             drop(started);
             abort_ops(&mut ops, &mut entry);
         }
-        // A turn that ran JS may have armed an alarm this very request is
-        // waiting on, so the host hears about it now rather than when the
-        // request ends.
-        report_alarm_moves(&report, moves);
     }
 
     // An alarm that ended without running JS again still owes its outcome —
@@ -4148,14 +4160,13 @@ async fn drive_cell_inner(
     // recording it is storage only the isolate can reach.
     let mut alarm_write = Ok(None);
     if entry.owes_alarm() {
-        let (moves, write) = slot
+        alarm_write = slot
             .turn(|worker| {
                 let write = worker.turn_finish_alarm(&mut entry);
-                (worker.take_alarm_moves(), write)
+                report_alarm_moves(&report, worker);
+                write
             })
             .await;
-        report_alarm_moves(&report, moves);
-        alarm_write = write;
     }
     if let (Some(ids), Some((name, cell, started, start_unix))) = (recording, span_seed) {
         let kind = if name == "cellar.cell_fetch" {
@@ -4173,8 +4184,9 @@ async fn drive_cell_inner(
         span.parent_remote = parent.map(|_| false);
         crate::telemetry::record(span);
     }
-    slot.turn(|worker| worker.turn_abandon_input_gates(&entry))
-        .await;
+    // The gates have their own lock. Taking a turn to release them would make
+    // every event wait for its isolate twice.
+    crate::host_gates::abandon_context_input_gates(&entry.context);
     entry.abandon();
     alarm_write
 }

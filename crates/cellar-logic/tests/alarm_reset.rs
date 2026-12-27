@@ -12,10 +12,14 @@ use cellar_logic::{
 const CELL: &str = "__Queue:reset";
 
 fn resident() -> State {
+    resident_among(8)
+}
+
+fn resident_among(max_resident: usize) -> State {
     let mut state = State::new(
         "owner",
         Config {
-            max_resident: 8,
+            max_resident,
             max_cached_routes: 8,
             max_activations: 8,
             max_evictions: 4,
@@ -473,6 +477,93 @@ fn a_later_alarm_waits_for_its_own_wake_entry() {
 
     on_event(&mut state, observation(3, true));
     assert!(state.drain_pins().is_empty());
+}
+
+#[test]
+fn an_alarm_asks_for_a_wake_entry_until_it_has_its_own() {
+    let mut state = resident();
+    let mut asks = |sequence, covered| {
+        let observation = Event::AlarmObserved {
+            cell: CELL.into(),
+            alarm: installation(sequence, 50_000),
+            covered,
+            now_ms: 1_000,
+            now_mono_ms: 1_000,
+        };
+        let effects = on_event(&mut state, observation);
+        let asked = |effect: &Effect| matches!(effect, Effect::ReconcileWakeEntry { .. });
+        effects.iter().any(asked)
+    };
+    assert!(asks(1, false));
+    // The upkeep found no runtime, and the restarted one repeats its report.
+    assert!(asks(1, false));
+    assert!(!asks(1, true));
+    assert!(!asks(1, false), "a late report cannot revoke the entry");
+    assert!(asks(2, false));
+}
+
+#[test]
+fn a_cold_start_on_a_full_node_goes_on_once_an_alarm_is_covered() {
+    let mut state = resident_among(1);
+    let observation = |covered| Event::AlarmObserved {
+        cell: CELL.into(),
+        alarm: installation(1, 50_000),
+        covered,
+        now_ms: 1_000,
+        now_mono_ms: 1_000,
+    };
+    on_event(&mut state, observation(false));
+    on_event(&mut state, Event::ActivityFinished { request: 1 });
+    let cold = Event::Request {
+        request: 2,
+        cell: "Order:cold".into(),
+    };
+    let lookup = on_event(&mut state, cold);
+    let op = lookup.iter().find_map(|effect| match effect {
+        Effect::ReadOwner { op, .. } => Some(*op),
+        _ => None,
+    });
+    let unowned = Event::OwnerRead {
+        op: op.unwrap(),
+        now_ms: 1_000,
+        result: Ok(None),
+    };
+    let leaves = |effects: &[Effect]| {
+        let leaves = |effect: &Effect| matches!(effect, Effect::EnsureDurable { .. });
+        effects.iter().any(leaves)
+    };
+    let effects = on_event(&mut state, unowned);
+    assert_eq!(state.phase("Order:cold"), Some(&Phase::WaitingCapacity));
+    assert!(!leaves(&effects), "{effects:?}");
+    let effects = on_event(&mut state, observation(true));
+    assert!(leaves(&effects), "{effects:?}");
+    state.validate().unwrap();
+}
+
+#[test]
+fn only_news_of_an_alarm_rescues_a_cell_from_eviction() {
+    for (sequence, stays) in [(1, false), (2, true)] {
+        let mut state = resident();
+        let observation = |sequence| Event::AlarmObserved {
+            cell: CELL.into(),
+            alarm: installation(sequence, 50_000),
+            covered: true,
+            now_ms: 1_000,
+            now_mono_ms: 1_000,
+        };
+        on_event(&mut state, observation(1));
+        on_event(&mut state, Event::ActivityFinished { request: 1 });
+        let evicted = on_event(&mut state, Event::Evict { cell: CELL.into() });
+        assert!(
+            matches!(state.phase(CELL), Some(Phase::EnsuringDurability { .. })),
+            "{evicted:?}"
+        );
+        // The node repeats a report when it has looked after the wake entry.
+        on_event(&mut state, observation(sequence));
+        state.validate().unwrap();
+        let resident = matches!(state.phase(CELL), Some(Phase::Resident { .. }));
+        assert_eq!(resident, stays, "report of installation {sequence}");
+    }
 }
 
 #[test]

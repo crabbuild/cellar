@@ -6,8 +6,9 @@
 //! Immutable alarm discovery publications and restart-safe reclamation.
 //!
 //! SQLite assigns each installation a writer epoch and sequence. A foreground
-//! PUT proves discovery before acknowledgment. Background work proves SQLite
-//! replication and ownership before it advances a monotone retirement record.
+//! PUT proves discovery before acknowledgment, unless an entry in the bucket
+//! already finds the alarm in time. Background work proves SQLite replication
+//! and ownership before it advances a monotone retirement record.
 //! Paginated, repeated LIST passes reclaim older objects, including mutations
 //! whose caller stopped waiting before their remote effect.
 use crate::bucket::Bucket;
@@ -21,6 +22,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::time::Duration;
 use tracing::warn;
+
+mod maintenance;
+pub(crate) use maintenance::{Maintenance, Schedule};
 
 /// Scan the due wake buckets: used by the boot-time orphan scan and the
 /// periodic waker tick.
@@ -353,6 +357,9 @@ pub(crate) trait AlarmHost: Sync {
         epoch: u64,
         position: u64,
     ) -> impl std::future::Future<Output = anyhow::Result<(u64, cellar_logic::ProofSource)>> + Send + 'a;
+
+    /// Tell the core again about an armed alarm, with the coverage it has now.
+    fn report_alarm(&self, cell: &str);
 }
 
 impl AlarmHost for crate::cell_host::CellHost {
@@ -368,6 +375,10 @@ impl AlarmHost for crate::cell_host::CellHost {
     ) -> impl std::future::Future<Output = anyhow::Result<(u64, cellar_logic::ProofSource)>> + Send + 'a
     {
         self.await_durable(cell, epoch, position)
+    }
+
+    fn report_alarm(&self, cell: &str) {
+        self.report_alarm(cell);
     }
 }
 
@@ -473,18 +484,18 @@ impl WakeFlusher {
             id: source.id,
             at_ms: alarm.at_ms(),
         });
-        let previous = publish_retirement(bucket, cell, &proof).await?;
+        // These names leave the cache before the record that retires them can be
+        // seen, so no later alarm rests on one. An alarm that already does keeps
+        // them all: its own maintenance follows and covers this one too.
+        let retired = self.core.lock().unwrap().retire(cell, proof.0);
+        let Some(retired) = retired else {
+            return Ok(());
+        };
+        let mut obsolete = BTreeSet::from_iter(retired);
         // Normal churn must not wait behind the fleet's bounded LIST cursor.
         // The same durable proof authorizes these exact immutable names. This
         // advisory batch can be lost or cancelled without blocking later arms.
-        let mut obsolete: BTreeSet<_> = self
-            .core
-            .lock()
-            .unwrap()
-            .take_retired(cell, proof.0)
-            .into_iter()
-            .collect();
-        if let Some(previous) = previous {
+        if let Some(previous) = publish_retirement(bucket, cell, &proof).await? {
             if let Some(at_ms) = previous.at_ms.filter(|_| proof.0.retires(previous.id)) {
                 obsolete.insert(cellar_logic::wake::entry_key(at_ms, cell, previous.id));
             }
@@ -504,9 +515,18 @@ impl WakeFlusher {
         self.core.lock().unwrap().covered(cell, alarm)
     }
 
-    pub fn forget(&self, cell: &str) {
-        self.core.lock().unwrap().forget(cell);
-        self.settled.lock().unwrap().remove(cell);
+    /// Whether the bucket already holds an entry that finds this alarm in time.
+    /// The entry then stays until the alarm has one of its own.
+    pub(crate) fn rely(&self, cell: &str, alarm: AlarmSnapshot) -> bool {
+        self.core.lock().unwrap().rely(cell, alarm)
+    }
+
+    pub fn forget(&self, cell: &str, epoch: u64) {
+        self.core.lock().unwrap().forget(cell, epoch);
+        let mut settled = self.settled.lock().unwrap();
+        if settled.get(cell).is_some_and(|id| id.epoch <= epoch) {
+            settled.remove(cell);
+        }
     }
 
     // Reuse a retired name at the actual PUT boundary, so the independent

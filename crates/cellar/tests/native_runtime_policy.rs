@@ -5,7 +5,7 @@
 #[path = "support/html.rs"]
 mod fixture;
 use anyhow::{ensure, Result};
-use cellar::engine_api::{HttpResponse, RuntimeFetch};
+use cellar::engine_api::{HttpResponse, RuntimeFetch, RuntimeOptions};
 use cellar::generation::Generation;
 use cellar::runtime::{RuntimeManager, StatelessRuntime};
 use cellar::sdk::{
@@ -13,6 +13,7 @@ use cellar::sdk::{
     RuntimePolicy,
 };
 use cellar::worker_config::WorkerConfig;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
 use tokio::sync::{mpsc, Semaphore};
 
@@ -44,9 +45,19 @@ fn handler(signals: Arc<Signals>, event: Invocation) -> HandlerFuture<Output> {
 
 struct WaitingCell(Arc<Signals>);
 
+/// Too far away to fire during a test.
+const ALARM_MS: i64 = 4_000_000_000_000;
+
 impl Cell for WaitingCell {
-    fn invoke(self: Arc<Self>, _: Context, event: Invocation) -> HandlerFuture<Output> {
-        handler(self.0.clone(), event)
+    fn invoke(self: Arc<Self>, context: Context, event: Invocation) -> HandlerFuture<Output> {
+        let arms = matches!(&event, Invocation::Fetch(request) if request.url.ends_with("/alarm"));
+        let answer = handler(self.0.clone(), event);
+        Box::pin(async move {
+            if arms {
+                context.storage()?.set_alarm(ALARM_MS)?;
+            }
+            answer.await
+        })
     }
 }
 
@@ -203,11 +214,22 @@ async fn domain_shutdown_joins_an_active_synchronous_turn() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn sqlite_turn_keeps_host_timers_running() -> Result<()> {
+    host_timer_runs_during_a_sqlite_turn().await
+}
+
+// The turn wakes the timer's task on its own worker, where an idle worker
+// cannot take it over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sqlite_turn_keeps_host_timers_running_beside_an_idle_worker() -> Result<()> {
+    host_timer_runs_during_a_sqlite_turn().await
+}
+
 // A SQLite busy wait in a synchronous turn must not strand the host timer
 // that releases the writer. The external thread has a fallback so a regression
 // fails boundedly instead of deadlocking the test runner.
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn sqlite_turn_keeps_host_timers_running() -> Result<()> {
+async fn host_timer_runs_during_a_sqlite_turn() -> Result<()> {
     let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
     let (signals, _) = signals();
     let runtime = stateless(&domain, signals).await?;
@@ -350,12 +372,12 @@ async fn separate_hosts_enforce_worker_admission_and_handler_budgets() -> Result
 async fn cells(
     domain: &ExecutionDomain,
     signals: Arc<Signals>,
-    path: std::path::PathBuf,
+    options: RuntimeOptions,
 ) -> Result<RuntimeManager> {
     domain
         .run(async move {
             for cell in ["Waiting:one", "Waiting:two"] {
-                std::fs::create_dir_all(path.join(cell).join("ltx/e1"))?;
+                std::fs::create_dir_all(options.data_dir.join(cell).join("ltx/e1"))?;
             }
             let generation = Generation::build_native(
                 1,
@@ -366,7 +388,7 @@ async fn cells(
                     Arc::new(registry(signals)?) as Arc<dyn Application>,
                 )]),
             )?;
-            RuntimeManager::start(generation, fixture::runtime_options(path))
+            RuntimeManager::start(generation, options)
         })
         .await?
 }
@@ -402,8 +424,10 @@ async fn separate_hosts_enforce_cell_admission_and_cells_per_worker() -> Result<
     let (signals_a, mut started_a) = signals();
     let (signals_b, mut started_b) = signals();
     let directory = tempfile::tempdir()?;
-    let runtime_a = cells(&first, signals_a.clone(), directory.path().join("a")).await?;
-    let runtime_b = cells(&second, signals_b.clone(), directory.path().join("b")).await?;
+    let [options_a, options_b] =
+        ["a", "b"].map(|name| fixture::runtime_options(directory.path().join(name)));
+    let runtime_a = cells(&first, signals_a.clone(), options_a).await?;
+    let runtime_b = cells(&second, signals_b.clone(), options_b).await?;
     for (domain, runtime, share_worker) in
         [(&first, &runtime_a, false), (&second, &runtime_b, true)]
     {
@@ -447,6 +471,39 @@ async fn separate_hosts_enforce_cell_admission_and_cells_per_worker() -> Result<
     }
     first.shutdown().await;
     second.shutdown().await;
+    Ok(())
+}
+
+// A caller may act on its answer at once: wait for the alarm, or send the next
+// event. The host must not be behind it then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_hears_of_an_alarm_before_its_caller_is_answered() -> Result<()> {
+    let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
+    let directory = tempfile::tempdir()?;
+    let heard = Arc::new(AtomicI64::new(0));
+    let observed = heard.clone();
+    let options = RuntimeOptions {
+        alarm_observer: Arc::new(move |_, alarm| {
+            // An answer that does not wait for the host arrives meanwhile.
+            std::thread::sleep(Duration::from_millis(50));
+            observed.store(alarm.at_ms().unwrap_or(0), Ordering::SeqCst);
+        }),
+        ..fixture::runtime_options(directory.path().into())
+    };
+    let runtime = cells(&domain, signals().0, options).await?;
+    domain
+        .run(async {
+            runtime.start_cell("Waiting:one".into(), 1, false).await?;
+            runtime.publish_cell("Waiting:one", 1)?;
+            let answer = runtime
+                .fetch_cell("Waiting:one".into(), None, request("alarm"), None)
+                .await?;
+            assert_eq!(answer.status, 200);
+            assert_eq!(heard.load(Ordering::SeqCst), ALARM_MS);
+            runtime.swap_out_cell("Waiting:one", 1).await
+        })
+        .await??;
+    domain.shutdown().await;
     Ok(())
 }
 
