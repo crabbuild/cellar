@@ -1,7 +1,50 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Protected placement, with a deployment limit of 256 nodes.
+//! Which nodes follow an owner: in an ordinary fleet those with the fewest
+//! owners, under a protected profile those that its hard constraints allow,
+//! with a deployment limit of 256 nodes.
 use crate::log_tier::FollowerPolicy;
+
+/// One node that an owner in an ordinary fleet could stream to.
+#[derive(Clone, Copy, Debug)]
+pub struct Follower<'a> {
+    pub name: &'a str,
+    /// It failed this owner a short while ago.
+    pub doubtful: bool,
+    /// How many other owners stream to it.
+    pub owners: usize,
+}
+
+/// Choose the nodes that the fewest other owners stream to, so that no node
+/// has to store the writes of a large part of the fleet.
+///
+/// The fair share of a node is `target` owners, and nodes below it are equal.
+/// Equals are taken in the order of a hash ring after the owner: owners that
+/// choose at the same moment see the same counts, and would otherwise all pick
+/// the same nodes. A doubtful node comes last, yet it is better than none.
+pub fn spread<'a>(owner: &str, mut nodes: Vec<Follower<'a>>, target: usize) -> Vec<&'a str> {
+    let start = position(owner);
+    nodes.sort_by_key(|node| {
+        (
+            node.doubtful,
+            node.owners.max(target.saturating_sub(1)),
+            position(node.name).wrapping_sub(start),
+            node.name,
+        )
+    });
+    nodes.truncate(target);
+    nodes.into_iter().map(|node| node.name).collect()
+}
+
+/// Every node of one build puts a name at the same place. Builds may differ,
+/// because the place only spreads load.
+fn position(name: &str) -> u64 {
+    use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+
+    let mut hasher = DefaultHasher::new();
+    name.hash(&mut hasher);
+    hasher.finish()
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Candidate<'a> {

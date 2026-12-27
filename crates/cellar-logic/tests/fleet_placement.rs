@@ -1,9 +1,11 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 use cellar_logic::{
-    fleet_placement::{select, Candidate},
+    fleet_placement::{select, spread, Candidate, Follower},
+    log_evict::{EvictionPolicy, FollowerHealth},
     log_tier::FollowerPolicy,
 };
+use std::collections::BTreeMap;
 
 fn peer(name: &str) -> Candidate<'_> {
     Candidate {
@@ -204,4 +206,141 @@ fn retirement_rechecks_each_dependency_through_terminal_cas() {
         Err(Block::Exclusion)
     );
     assert_eq!(advance(Excluded, 0, true, true, true), Ok(Removable));
+}
+
+/// A fleet in which each owner knows what the others published.
+#[derive(Default)]
+struct Fleet {
+    followers: BTreeMap<String, Vec<String>>,
+}
+
+impl Fleet {
+    fn owners(&self, node: &str, except: &str) -> usize {
+        self.followers
+            .iter()
+            .filter(|(owner, followers)| *owner != except && followers.iter().any(|f| f == node))
+            .count()
+    }
+
+    /// All `choosing` nodes decide from the same published state.
+    fn choose(&mut self, choosing: &[String]) {
+        let chosen = choosing
+            .iter()
+            .map(|owner| {
+                let nodes = self
+                    .followers
+                    .keys()
+                    .filter(|name| *name != owner)
+                    .map(|name| Follower {
+                        name,
+                        doubtful: false,
+                        owners: self.owners(name, owner),
+                    })
+                    .collect();
+                let followers = spread(owner, nodes, 2).into_iter().map(str::to_owned);
+                (owner.clone(), followers.collect())
+            })
+            .collect::<Vec<(_, Vec<_>)>>();
+        self.followers.extend(chosen);
+    }
+
+    fn join(&mut self, names: &[String]) {
+        for name in names {
+            self.followers.insert(name.clone(), Vec::new());
+        }
+        self.choose(names);
+    }
+
+    /// Nodes stop at once, and every owner that lost one repairs at once.
+    fn stop(&mut self, names: &[String]) {
+        for name in names {
+            self.followers.remove(name);
+        }
+        let short = self
+            .followers
+            .iter()
+            .filter(|(_, followers)| followers.iter().any(|f| names.contains(f)))
+            .map(|(owner, _)| owner.clone())
+            .collect::<Vec<_>>();
+        self.choose(&short);
+    }
+
+    /// The most owners that stream to one node.
+    fn busiest(&self) -> usize {
+        self.followers
+            .keys()
+            .map(|node| self.owners(node, ""))
+            .max()
+            .unwrap_or(0)
+    }
+}
+
+fn names(count: usize) -> Vec<String> {
+    (0..count).map(|index| format!("node-{index}")).collect()
+}
+
+#[test]
+fn nodes_that_start_together_follow_two_owners_each() {
+    for count in [3, 4, 10, 100] {
+        let mut fleet = Fleet::default();
+        fleet.join(&names(count));
+        assert!(fleet
+            .followers
+            .iter()
+            .all(|(owner, followers)| followers.len() == 2 && fleet.owners(owner, "") == 2));
+    }
+}
+
+#[test]
+fn no_node_follows_a_large_part_of_the_fleet() {
+    let names = names(100);
+    let mut fleet = Fleet::default();
+    for name in &names {
+        fleet.join(std::slice::from_ref(name));
+        // The first two nodes had fewer than two others to choose from.
+        let short = fleet
+            .followers
+            .iter()
+            .filter(|(_, followers)| followers.len() < 2)
+            .map(|(owner, _)| owner.clone())
+            .collect::<Vec<_>>();
+        fleet.choose(&short);
+    }
+    assert!(fleet.busiest() <= 3, "{}", fleet.busiest());
+    // A rolling restart, one node at a time.
+    for name in &names {
+        fleet.stop(std::slice::from_ref(name));
+        fleet.join(std::slice::from_ref(name));
+    }
+    assert!(fleet.busiest() <= 4, "{}", fleet.busiest());
+    // Every third node stops at the same moment, as when a zone is lost.
+    fleet.stop(&names.iter().step_by(3).cloned().collect::<Vec<_>>());
+    assert!(fleet.busiest() <= 8, "{}", fleet.busiest());
+}
+
+#[test]
+fn a_follower_that_failed_is_the_last_choice_but_still_one() {
+    let policy = EvictionPolicy::default();
+    let mut health = FollowerHealth::default();
+    health.append_failed(&policy, "a", 1_000);
+    health.evicted(&policy, "b", 1_000);
+    let choose = |names: &[&'static str], now_ms| {
+        let nodes = names.iter().map(|name| Follower {
+            name,
+            doubtful: health.doubtful(name, now_ms),
+            // Busy nodes, so that only the doubt can put them first.
+            owners: if ["a", "b"].contains(name) { 0 } else { 9 },
+        });
+        let mut chosen = spread("owner", nodes.collect(), 2);
+        chosen.sort_unstable();
+        chosen
+    };
+    assert_eq!(choose(&["a", "b", "c", "d"], 2_000), ["c", "d"]);
+    assert_eq!(choose(&["a", "b"], 2_000), ["a", "b"]);
+    assert_eq!(choose(&["a"], 2_000), ["a"]);
+    // The doubt ends by itself, and a new ensemble does not end it.
+    health.reset();
+    assert!(health.doubtful("a", 1_000 + policy.quarantine_ms - 1));
+    assert!(!health.doubtful("a", 1_000 + policy.quarantine_ms));
+    assert!(!health.quarantined("a", 2_000));
 }

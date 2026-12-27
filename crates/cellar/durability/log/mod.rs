@@ -75,6 +75,7 @@ mod recovery_bundles;
 mod recovery_members;
 mod recovery_progress;
 mod recovery_rows;
+mod recruitment;
 mod reply_reader;
 mod startup_retry;
 #[cfg(test)]
@@ -3530,7 +3531,14 @@ fn resolve_append(
                 .append_incapable(policy, &member.node, done);
             None
         }
-        AppendSend::Answered(_) | AppendSend::Failed(_) => None,
+        AppendSend::Failed(_) => {
+            health
+                .lock()
+                .unwrap()
+                .append_failed(policy, &member.node, done);
+            None
+        }
+        AppendSend::Answered(_) => None,
     };
     // One health sample per POST. A short or wrong-epoch answer cannot
     // confirm the combined append. Each original round still needs its
@@ -6708,22 +6716,17 @@ impl NodeLogManager {
                 })
                 .collect()
         } else {
-            peers
-                .into_iter()
-                .filter(|peer| peer.node != self.node && peer.expires_ms > now)
-                // Only a follower that cannot serve appends at all sits out a
-                // term. A gray one is recruitable again at once, because the
-                // latency rule can judge it again and the swap rate cap is what
-                // bounds flapping.
-                .filter(|peer| !self.health.lock().unwrap().quarantined(&peer.node, mono))
-                // Replication factor and the in-sync floor are separate numbers:
-                // recruit to the target, serve on one.
-                .take(self.followers.target())
-                .map(|peer| Member {
-                    node: peer.node,
-                    addr: peer.addr,
-                })
-                .collect()
+            // Replication factor and the in-sync floor are separate numbers:
+            // recruit to the target, serve on one.
+            let health = self.health.lock().unwrap();
+            recruitment::choose(
+                &self.node,
+                &peers,
+                &health,
+                now,
+                mono,
+                self.followers.target(),
+            )
         };
         // Peer discovery is intentionally outside the transition guard.
         // Recheck the lifecycle after that await, then keep the snapshot,

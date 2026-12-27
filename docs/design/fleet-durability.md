@@ -242,7 +242,7 @@ for a single command with `Context::fleet_command`.
 | Concern | Source |
 | --- | --- |
 | Follower counts, confirmation and sealing rules | [log_tier.rs](../../crates/cellar-logic/log_tier.rs) |
-| Slow-follower removal | [log_evict.rs](../../crates/cellar-logic/log_evict.rs) |
+| Choice and removal of followers | [recruitment.rs](../../crates/cellar/durability/log/recruitment.rs), [log_evict.rs](../../crates/cellar-logic/log_evict.rs) |
 | Output gate | [output_gate.rs](../../crates/cellar-logic/output_gate.rs) |
 | Log shipping, maintenance and recovery | [durability/log](../../crates/cellar/durability/log/mod.rs) |
 | Log options and environment variables | [options.rs](../../crates/cellar/durability/log/options.rs) |

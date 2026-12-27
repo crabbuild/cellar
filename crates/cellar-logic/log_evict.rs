@@ -158,17 +158,20 @@ impl MemberHealth {
 
 /// The tracker for one ensemble's followers. Survives shipper swaps on the
 /// executor side; `reset` starts a fresh ensemble's bookkeeping while the
-/// quarantine ledger persists across it.
+/// quarantine and doubt ledgers persist across it.
 #[derive(Clone, Debug, Default)]
 pub struct FollowerHealth {
     members: BTreeMap<NodeId, MemberHealth>,
     quarantined_until: BTreeMap<NodeId, u64>,
+    /// Members that failed an append or were evicted, and until when a
+    /// rebuild prefers other nodes to them.
+    doubted_until: BTreeMap<NodeId, u64>,
     last_swap_ms: Option<u64>,
 }
 
 impl FollowerHealth {
-    /// A new ensemble: drop the members' windows, keep the quarantine
-    /// ledger — it is exactly the memory that stops flapping.
+    /// A new ensemble: drop the members' windows, keep the quarantine and
+    /// doubt ledgers — they are exactly the memory that stops flapping.
     pub fn reset(&mut self) {
         self.members.clear();
     }
@@ -299,10 +302,37 @@ impl FollowerHealth {
     /// is the cost being avoided, rather than pre-judging which member is
     /// fit. Incapability still quarantines: see `append_incapable`, whose
     /// member cannot be judged by the latency rule at all.
+    ///
+    /// The member is only doubted, which costs a fleet without a spare
+    /// nothing: see `doubtful`.
     pub fn evicted(&mut self, policy: &EvictionPolicy, member: &str, now_ms: u64) {
-        let _ = policy;
+        self.doubt(policy, member, now_ms);
         self.members.remove(member);
         self.last_swap_ms = Some(now_ms);
+    }
+
+    /// An append to `member` failed, which ends its ensemble. The lease of a
+    /// node that died looks live for some seconds more, and a rebuild that
+    /// took the same node again would only fail again.
+    pub fn append_failed(&mut self, policy: &EvictionPolicy, member: &str, now_ms: u64) {
+        self.doubt(policy, member, now_ms);
+    }
+
+    fn doubt(&mut self, policy: &EvictionPolicy, member: &str, now_ms: u64) {
+        self.doubted_until.retain(|_, until| *until > now_ms);
+        self.doubted_until.insert(
+            member.to_string(),
+            now_ms.saturating_add(policy.quarantine_ms),
+        );
+    }
+
+    /// Should a rebuild prefer other nodes to this one? Unlike a quarantine
+    /// this excludes nobody: a small fleet has no spare, and a follower that
+    /// was slow once is better than none.
+    pub fn doubtful(&self, candidate: &str, now_ms: u64) -> bool {
+        self.doubted_until
+            .get(candidate)
+            .is_some_and(|until| *until > now_ms)
     }
 
     /// The member answered an append with a protocol-level rejection a
