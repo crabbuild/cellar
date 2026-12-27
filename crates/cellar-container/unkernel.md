@@ -22,17 +22,14 @@ execute Linux commands and retrieve their results from SQLite after a restart.
 
 ## Configure the host
 
-For an embedded Rust host, enable `cellar-container/unkernel-wasmtime` (Rust 1.98+).
-Fetch the [pinned kernel](../../tools/qualification/unkernel/fetch.py) once at
-packaging time. Supply its bytes from a file or `include_bytes!`. Cellar verifies
-the digest and compiles the image synchronously. Share it before serving requests.
-Native execution requires no Node.js, JavaScript SDK or Docker installation.
+Enable `cellar-container/unkernel-wasmtime` (Rust 1.98+). Fetch the [pinned kernel](../../tools/qualification/unkernel/fetch.py)
+at packaging time. Supply its bytes from a file or `include_bytes!`. Compile once
+and share the image. The native host runs without Node.js or Docker.
 
-For faster restarts, use `Image::compile_cached(&bytes, directory)` with an
-absolute, private directory. Treat cached native code like the host executable.
-Keep the directory out of guest and tenant control. The host still verifies
-the kernel on every load. The cache also stores checksummed rewritten Wasm keyed by the kernel, CPU
-profile and rewriting code. Guest data is never written to this cache.
+Use `Image::compile_cached(&bytes, directory)` with a private absolute path.
+Protect it like executable code. Cellar verifies the kernel on each load.
+The cache holds compiled code and checksummed Wasm keyed by kernel, CPU
+profile and rewriter. It excludes guest data.
 
 This example uses `anyhow` and reads `unkernel.wasm` from the working directory.
 Keep the provider in your application and pass the cell context to each job.
@@ -428,16 +425,13 @@ helper grants and live session checkpoints cannot use this gateway.
 
 ## Run the qualification
 
-Run the embedded host from the repository root without Node.js.
-
 ```sh
 python3 tools/qualification/unkernel/fetch.py --distros
 cargo nextest run --locked -p cellar-container --features unkernel-wasmtime \
   --test unkernel --run-ignored all --test-threads=1
 ```
 
-To also test both providers with a JavaScript Durable Object, add Node.js to
-`PATH` and run the following commands after fetching the kernel.
+For JavaScript Durable Objects, add Node.js to `PATH` after fetching the kernel.
 
 ```sh
 npm ci --prefix tools/qualification/unkernel --ignore-scripts
@@ -449,12 +443,6 @@ cargo nextest run --locked -p cellar-container -p cellar-javascript \
 The [upstream SDK](https://github.com/pithings/unkernel) and Linux kernel are
 distributed separately. Review their distribution terms before packaging them.
 
-For buffered offline jobs, build the [worker](../../examples/native-unkernel/worker.rs)
-with `cargo build --locked -p cellar-container --features unkernel-wasmtime --example unkernel-worker`.
-Use [IsolatedWorker](unkernel/worker.rs) with absolute paths to the executable,
-pinned kernel and trusted cache. Each call launches a fresh process, clears the
-inherited environment and imposes a wall deadline. Unix workers also cap CPU
-seconds and disable core dumps. Network, volumes and streaming are refused.
-The process runs as the host user. Use OS isolation and external memory limits
-before considering untrusted inputs. The worker does not use the embedded
-provider's resource ledger.
+[IsolatedWorker](unkernel/worker.rs) runs buffered offline jobs in fresh
+processes with deadlines and separate capacity accounting. See the
+[worker example](../../examples/native-unkernel/README.md#prepare-a-cold-launch) for limits.
