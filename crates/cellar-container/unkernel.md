@@ -31,7 +31,8 @@ Native execution requires no Node.js, JavaScript SDK or Docker installation.
 For faster restarts, use `Image::compile_cached(&bytes, directory)` with an
 absolute, private directory. Treat cached native code like the host executable.
 Keep the directory out of guest and tenant control. The host still verifies
-the kernel on every load. Only compiled code is reused across guests.
+the kernel on every load. The cache also stores checksummed rewritten Wasm keyed by the kernel, CPU
+profile and rewriting code. Guest data is never written to this cache.
 
 This example uses `anyhow` and reads `unkernel.wasm` from the working directory.
 Keep the provider in your application and pass the cell context to each job.
