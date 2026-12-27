@@ -76,7 +76,13 @@ curl -sS -X POST http://127.0.0.1:9876/counters/alpha
 | Decide when to stop, and whether to exit | Drains, stops and reports what finished |
 
 Use a multi-threaded runtime for the host. SQLite work is synchronous, and on a
-current-thread runtime it would also hold up timers.
+current-thread runtime it would also hold up timers. The core runtime needs one worker
+only. More of them add wake-ups to each request.
+
+When such work lasts longer than a few milliseconds, one of Cellar's own `cellar-relief`
+threads takes the worker over. For a moment it can run your tasks too, but it has a
+default stack and skips the thread hooks of your runtime. If your tasks depend on
+either, give the node a runtime of its own.
 
 ## Join a fleet
 

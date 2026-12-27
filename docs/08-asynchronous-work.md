@@ -70,7 +70,7 @@ Invocation::Alarm { .. } => {
 
 | Concern | Behavior |
 | --- | --- |
-| Durability | On a bucket-backed host, the response waits until the wake is stored. An acknowledged alarm survives eviction, restart and owner loss. |
+| Durability | On a bucket-backed host, the response waits until the bucket holds a wake that is due in time. A stored wake also serves later alarms. An acknowledged alarm survives eviction, restart and owner loss. |
 | Time | Never before the deadline. Later when the owner is busy or recovering. |
 | Settlement | `Ok` consumes the alarm. An alarm that the handler sets or deletes takes priority. |
 | Retry | An error or a panic retries with [backoff](../crates/cellar-logic/alarm.rs). After six failed retries the alarm is deleted, so keep the job itself in cell state. |

@@ -27,6 +27,7 @@ one owner at a time.
 | --- | --- | --- |
 | Application requests | `CELLAR_MAX_REQUESTS`, unlimited when unset | 503, `Worker refused: node is at its stateless request limit` |
 | Requests in one cell | `CELLAR_MAX_CELL_REQUESTS` | 503 with `Retry-After` and `x-cellar-overload: cell` |
+| Calls to cells, SQL and KV | `CELLAR_MAX_OUTBOUND_RPC_REQUESTS`, `CELLAR_MAX_INBOUND_RPC_REQUESTS` and their byte budgets | The call fails with `ResourceExhausted` |
 | Cold starts at once | `CELLAR_ACTIVATIONS` | Cold cells queue |
 | Cells in memory | `CELLAR_MAX_RESIDENT_CELLS`, unlimited when unset | A new cell starts on a node with room, or waits until an idle cell leaves |
 | Memory | `CELLAR_MAX_RSS_MB`, 80% of memory when unset | The node takes no new cells and gives up idle ones |
@@ -38,9 +39,16 @@ one owner at a time.
 - A slot stays taken until background work ends, not only until the reply leaves.
 - An embedded host sets the same limits with `RuntimePolicy` and `ActorPolicy`. See
   [configuration](11-configuration.md).
+- An embedded host must also raise its open file limit itself. Allow eight files for
+  each cell in memory, and one for each client and each call to or from another node.
+  Without them, new cells fail to start and new connections wait.
 
 Plan disk space for three things: the databases of cells in memory, the local
 copies of idle cells, and the follower logs that this node keeps for its peers.
+
+Each cell that writes also holds about 2 MiB of write-ahead log, and one small file for
+each recent change until 256 of them are merged. Check that the file system has enough
+inodes for them.
 
 ## See what limits you
 
@@ -49,7 +57,7 @@ Ask the node, on its internal listener:
 ```sh
 curl -s http://10.0.1.11:8081/state | jq '{
   owned_cells, occupied, activation_waiting, capacity_waiting,
-  shedding, in_use_bytes, output_proofs
+  shedding, in_use_bytes, output_proofs, rpc
 }'
 ```
 
@@ -61,6 +69,7 @@ curl -s http://10.0.1.11:8081/state | jq '{
 | `output_proofs.elapsed_us` grows faster than `started` | Durability proofs | Check followers and the object store. See [fleet durability](design/fleet-durability.md) |
 | Clients get 503 with `Worker refused` | Application requests | Shorten handlers, then raise `CELLAR_MAX_REQUESTS` |
 | Clients get `x-cellar-overload: cell` | One busy cell | [Split the cell](#relieve-a-hot-cell) |
+| Calls fail with `ResourceExhausted` | [Calls in flight](11-configuration.md#runtime), or their bytes. `rpc` shows both | Add a node, or raise the count and the byte budget together |
 | Clients get `x-cellar-overload: application` | The [Python or JavaScript runtime](design/language-runtimes.md) | Raise that runtime's own limits |
 
 `output_proofs` counts waits since the node started. Read it twice and compare the

@@ -150,7 +150,7 @@ curl -s http://10.0.1.11:8081/state \
 | --- | --- | --- |
 | `activeRequestCount` above zero | A request or background task still runs | Shorten it, or raise `CELLAR_SHUTDOWN_TOTAL_MS` |
 | `alarmFiring` is true | An alarm handler still runs | Wait for it to finish |
-| `alarm_uncovered` | The alarm has no durable wake-up record that a successor can use | Check the object store. A node without a bucket must use Preserve |
+| `alarm_uncovered` | The alarm has no durable wake-up record of its own yet. This is normal for a few seconds after an alarm moves | If it stays, check the object store. A node without a bucket must use Preserve |
 | Nothing pinned, and cells remain | No node can take them | Start a node, or check that the others are ready |
 
 Never delete application work to finish a drain.
