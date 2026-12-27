@@ -1471,8 +1471,8 @@ async fn gateway_dhcp_dns_tcp_udp_and_cell_policy() -> Result<()> {
     );
     let scope = ns.id_from_name("alice").scope();
     let policy = Gateway::default()
-        .allow_tcp("web.test", format!("127.0.0.1:{tcp}").parse()?)?
-        .allow_udp("echo.test", format!("127.0.0.1:{udp}").parse()?)?;
+        .allow_tcp_dns("web.test", "localhost", tcp, &["127.0.0.1".parse()?])?
+        .allow_udp_dns("echo.test", "localhost", udp, &["127.0.0.1".parse()?])?;
     let sink = UdpSocket::bind("127.0.0.1:0").await?;
     let port = sink.local_addr()?.port();
     let limited = Gateway::default()
