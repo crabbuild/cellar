@@ -361,10 +361,8 @@ Private segments have no default internet route. A host attaching a custom
 
 ## Policy-controlled internet gateway
 
-Use a [Gateway](unkernel/gateway/mod.rs) to give one named cell access to
-specific services. Configure the provider with the canonical scope returned
-by `namespace.id_from_name("worker").scope()`. The host selects the IPs.
-The job opts in without supplying a destination policy.
+Grant a [Gateway](unkernel/gateway/mod.rs) to `namespace.id_from_name("worker").scope()`.
+The host selects the IPs. Each job opts in.
 
 ```rust,no_run
 use cellar::sdk::Context;
@@ -389,10 +387,13 @@ async fn fetch(compute: &Unkernel, context: &Context) -> anyhow::Result<Vec<u8>>
 }
 ```
 
-DHCP configures a private IPv4 link. Local DNS maps approved names to
-synthetic addresses without forwarding queries. Connections must match
-the address, transport and port. Use `allow_tcp_v6` or `allow_udp_v6` for
-pinned IPv6 upstreams. Avoid open proxies. Verify TLS inside Linux.
+DHCP sets up IPv4. Guest DNS answers locally. Routes require a matching IP,
+transport and port. Use `allow_tcp_v6` or `allow_udp_v6` for IPv6 upstreams.
+Verify TLS in Linux. Avoid open proxies.
+
+For rotating IPs use `allow_tcp_dns(alias, hostname, port, &ips)` or `allow_udp_dns`.
+Each new flow requires an allowed IP in the host resolver's answer.
+Existing sockets stay pinned. Use a trusted resolver.
 
 `revoke_gateway(scope)` cancels active drivers and blocks reuse on this
 provider, including after restore. Remote effects can survive revocation.
