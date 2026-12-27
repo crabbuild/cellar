@@ -392,3 +392,19 @@ Latencies use nearest-rank percentiles in microseconds. Throughput counts comple
 commands over timed batches. Compare the first batch with subsequent requests to
 decide where to compile the image. Resident memory samples can change with OS
 pressure and allocator reuse. They do not measure peak memory or a guest RAM limit.
+
+Compare local single-host execution against a pinned WasmKernel checkout
+using [the paired harness](../../tools/qualification/unkernel/compare.py).
+Use a new private scratch directory on the build volume. The script downloads
+and builds the reference separately. Each host runs twice, alternating order.
+
+```sh
+cargo build --release --locked -j1 -p cellar-container --features unkernel-wasmtime --example unkernel-compare
+python3 tools/qualification/unkernel/compare.py --scratch "$HOME/Workspace/cellar-comparison" --rounds 10
+```
+
+Both use one CPU by default, 256 MiB, offline commands and fresh state.
+The kernel builds and persistence guarantees differ. Compare time through
+a verified child command and save, including lazy restoration. Handle latency
+alone omits work. Peak RSS and CPU time cover the process including startup.
+Cellar saves on successful commands. The reference calls save explicitly.
