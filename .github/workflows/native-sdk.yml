@@ -21,6 +21,7 @@ on:
           - linux-governor
           - linux-soak
           - linux-release
+          - linux-release-soak
           - linux-comparison
           - nightly
           - consumer-replay
@@ -139,13 +140,13 @@ jobs:
           path: ${{ runner.temp }}/paired.json
           if-no-files-found: error
   unkernel_soak:
-    if: inputs.mode == 'linux-soak' || inputs.mode == 'qualification' || inputs.mode == 'linux-release'
+    if: inputs.mode == 'linux-soak' || inputs.mode == 'qualification' || startsWith(inputs.mode, 'linux-release')
     name: Repeated native guest lifecycles and worker retirement
     runs-on: ubuntu-22.04
-    timeout-minutes: ${{ inputs.mode == 'linux-release' && 330 || 120 }}
+    timeout-minutes: ${{ startsWith(inputs.mode, 'linux-release') && 330 || 120 }}
     env:
-      SOAK_PROFILE: ${{ inputs.mode == 'linux-release' && 'release' || 'debug' }}
-      CELLAR_UNKERNEL_SOAK_SECONDS: ${{ inputs.mode == 'linux-release' && '7200' || '900' }}
+      SOAK_PROFILE: ${{ startsWith(inputs.mode, 'linux-release') && 'release' || 'debug' }}
+      CELLAR_UNKERNEL_SOAK_SECONDS: ${{ startsWith(inputs.mode, 'linux-release') && '7200' || '900' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -171,6 +172,10 @@ jobs:
           "$bin/unkernel-bench" 4 3 10 > "$RUNNER_TEMP/soak.json"
           jq -e --argjson seconds "$CELLAR_UNKERNEL_SOAK_SECONDS" '
             .soak.cycles >= 2 and .soak.elapsed_us >= ($seconds * 1000000) and
+            .soak.rss_after_trim > 0 and (.soak.samples | length) >= 2 and
+            .soak.samples[0].cycle == 1 and .soak.samples[0].rss_bytes == .soak.first_settled_rss and
+            .soak.samples[-1].cycle == .soak.cycles and .soak.samples[-1].rss_bytes == .soak.last_settled_rss and
+            .soak.samples[-1].elapsed_us == .soak.elapsed_us and
             .cache_hit and .rewrite_hit and .soak.max_settled_rss > 0 and
             .results.prepared.startup_us.n == 12 and .results.warm.provider_us.n == 120 and
             .governor.memory_bytes == 0 and .governor.guests == 0 and

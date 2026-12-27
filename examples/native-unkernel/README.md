@@ -366,11 +366,17 @@ done
 Set `CELLAR_UNKERNEL_SOAK_SECONDS` with `CELLAR_UNKERNEL_GOVERNOR=1`
 and `CELLAR_UNKERNEL_TEMPLATES=1` to repeat complete cycles on the same host.
 The probe checks for unreturned capacity each cycle. The report includes
-the final cycle and first, last and maximum RSS after teardown.
+the final cycle, first, last and maximum RSS after teardown, and a sample
+at the first completed cycle of each minute.
+
+After timing ends, the Linux glibc benchmark asks the allocator to release
+unused pages once and records
+`rss_after_trim` with the host still running. Other platforms report null.
 
 | SDK workflow mode | Minimum duration | Coverage |
 | --- | --- | --- |
 | `linux-soak` | 15 minutes | Worker retirement, cache reuse and repeated guest lifecycles |
+| `linux-release-soak` | 2 hours | The release soak and memory samples alone |
 | `linux-release` | 2 hours | Release build soak plus a paired benchmark, resource pressure, macOS gateways, OCI, PDF and bidirectional Linux ARM64 and x86-64 recovery |
 
 Local runs accept up to seven days. RSS includes memory retained by the host allocator.

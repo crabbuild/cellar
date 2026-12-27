@@ -208,6 +208,28 @@ fn rss() -> Result<u64> {
     Ok(bytes)
 }
 
+#[derive(Serialize)]
+struct Settled {
+    cycle: u64,
+    elapsed_us: u64,
+    rss_bytes: u64,
+}
+
+// Run once after the last timed cycle, while the same host is still live.
+fn rss_after_trim() -> Result<Option<u64>> {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        // SAFETY: glibc synchronizes its arenas and accepts any padding size.
+        // A zero return means nothing was released, which is also a valid sample.
+        unsafe { libc::malloc_trim(0) };
+        rss().map(Some)
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    {
+        Ok(None)
+    }
+}
+
 // All cycles share the original process entry and first completed batch.
 struct Startup {
     entry: Instant,
@@ -399,6 +421,8 @@ fn main() -> Result<()> {
             let mut cycles = 0u64;
             let mut first_rss = 0;
             let mut high_water = 0;
+            let mut samples = Vec::new();
+            let mut next_minute = 0;
             loop {
                 let report = measure(
                     &host,
@@ -431,16 +455,29 @@ fn main() -> Result<()> {
                     provider.active_guests() == 0 && provider.retained_template_bytes() == 0,
                     "Linux resources remain after cycle {cycles}"
                 );
-                if seconds == 0 || (cycles >= 2 && start.elapsed() >= Duration::from_secs(seconds))
-                {
-                    let soak = (seconds > 0).then(|| {
-                        json!({
-                            "cycles":cycles,"elapsed_us":micros(start.elapsed()),
-                            "first_settled_rss":first_rss,"last_settled_rss":settled,
-                            "max_settled_rss":high_water,
-                        })
+                if seconds == 0 {
+                    break Ok::<_, anyhow::Error>((host_us, report, None));
+                }
+                let elapsed = start.elapsed();
+                let done = cycles >= 2 && elapsed.as_secs() >= seconds;
+                let minute = elapsed.as_secs() / 60;
+                if minute >= next_minute || done {
+                    samples.push(Settled {
+                        cycle: cycles,
+                        elapsed_us: micros(elapsed),
+                        rss_bytes: settled,
                     });
-                    break Ok::<_, anyhow::Error>((host_us, report, soak));
+                    next_minute = minute + 1;
+                }
+                if done {
+                    let trimmed = rss_after_trim()?;
+                    let soak = json!({
+                        "cycles":cycles,"elapsed_us":micros(elapsed),
+                        "first_settled_rss":first_rss,"last_settled_rss":settled,
+                        "max_settled_rss":high_water,
+                        "samples":samples,"rss_after_trim":trimmed,
+                    });
+                    break Ok((host_us, report, Some(soak)));
                 }
             }
         }
