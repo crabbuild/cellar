@@ -76,7 +76,22 @@ const nodes = [
   },
 }))
 
-test.beforeEach(async ({ page }) => {
+const linuxCase =
+  "Linux node observations follow workspace pressure and retirement"
+const leaseLog = process.env.CELLAR_LINUX_LEASE_LOG
+
+test.beforeEach(async ({ page }, info) => {
+  if (leaseLog && info.title === linuxCase) {
+    const token = process.env.CELLAR_LINUX_CONSOLE_TOKEN
+    if (!token) throw new Error("Missing test dashboard token")
+    await page.goto("/")
+    await page.getByLabel("Dashboard access token").fill(token)
+    await page.getByRole("button", { name: "Connect to fleet console" }).click()
+    await expect(
+      page.getByRole("heading", { name: "Fleet overview", exact: true })
+    ).toBeVisible()
+    return
+  }
   await page.route("**/api/v1/**", async (route) => {
     const path = new URL(route.request().url()).pathname
     let data: unknown
@@ -172,9 +187,7 @@ test("overview, cells and node deep links stay inside the selected fleet", async
   ).toBeVisible()
 })
 
-test("Linux node observations follow workspace pressure and retirement", async ({
-  page,
-}) => {
+test(linuxCase, async ({ page }) => {
   const active = {
     guests: 1,
     vcpus: 1,
@@ -195,9 +208,9 @@ test("Linux node observations follow workspace pressure and retirement", async (
     memory_bytes: 0,
     checkpoint_bytes: 0,
   }
-  // The SDK qualification job replays only the counters emitted from
-  // actual node leases. Ordinary console CI also covers nonzero refusals.
-  const log = process.env.CELLAR_LINUX_LEASE_LOG
+  // The SDK job also reads the leases through the authenticated dashboard.
+  // Ordinary console CI exercises nonzero refusals and missing telemetry.
+  const log = leaseLog
   const samples: (typeof active)[] = log
     ? readFileSync(log, "utf8")
         .split("\n")
@@ -209,22 +222,37 @@ test("Linux node observations follow workspace pressure and retirement", async (
   expect(samples[1].memory_bytes).toBe(0)
   const node = nodes[0]
   let load: typeof active | undefined
-  await page.route("**/api/v1/fleets/main/nodes/node-vancouver-01", (route) =>
-    route.fulfill({
-      json: { ...node, load: { ...node.load, linux_runtime: load } },
-    })
-  )
+  if (!log)
+    await page.route("**/api/v1/fleets/main/nodes/node-vancouver-01", (route) =>
+      route.fulfill({
+        json: { ...node, load: { ...node.load, linux_runtime: load } },
+      })
+    )
   const value = (name: string) =>
     page
       .getByText(name, { exact: true })
       .locator("xpath=following-sibling::dd[1]")
   const formatted = (n: number) =>
-    n === 0 ? "0 B" : (n / (1 << 20)).toFixed(1) + " MiB"
+    n < 1024
+      ? n + " B"
+      : n < 1 << 20
+        ? (n / 1024).toFixed(1) + " KiB"
+        : (n / (1 << 20)).toFixed(1) + " MiB"
   const refresh = () =>
     page.getByRole("button", { name: "Refresh", exact: true }).first().click()
   for (const [index, sample] of samples.entries()) {
     load = sample
-    if (index === 0)
+    if (log) {
+      if (index > 0) await page.goBack()
+      const id = index === 0 ? "sandbox-old" : "sandbox-new"
+      const reply = page.waitForResponse(
+        (r) => new URL(r.url()).pathname === "/api/v1/fleets/main/nodes/" + id
+      )
+      await page.getByRole("link", { name: id }).click()
+      const response = await reply
+      expect(response.status()).toBe(200)
+      expect((await response.json()).load.linux_runtime).toEqual(sample)
+    } else if (index === 0)
       await page.getByRole("link", { name: /node-vancouver-01/ }).click()
     else await refresh()
     await expect(value("Linux guests / vCPUs")).toHaveText(
@@ -249,6 +277,7 @@ test("Linux node observations follow workspace pressure and retirement", async (
       (sample.capture_us / sample.commits / 1000).toFixed(1) + " ms"
     )
   }
+  if (log) return
   load = { ...retired, commits: 0, capture_us: 0 }
   await refresh()
   await expect(value("Mean capture")).toHaveText("—")

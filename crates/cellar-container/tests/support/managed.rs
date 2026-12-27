@@ -118,6 +118,13 @@ async fn observe_load(bucket: &Bucket, node: &str, guests: u64) -> Result<()> {
                                 && (guests != 0
                                     || (load.memory_bytes == 0 && load.checkpoint_bytes == 0))
                             {
+                                // The dashboard reads two real lease records from a private
+                                // test bucket. Never copy workspace data into that bucket.
+                                if let Some(file) = std::env::var_os("CELLAR_LINUX_LEASE_STORE") {
+                                    Bucket::open_dev(Path::new(&file))?
+                                        .put(&key, bytes)
+                                        .await?;
+                                }
                                 return Ok::<_, anyhow::Error>(load);
                             }
                         }

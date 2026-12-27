@@ -205,9 +205,12 @@ jobs:
           python3 tools/qualification/unkernel/fetch.py
           cargo build --locked -p cellar-main -p cellar-container --features cellar-container/unkernel-wasmtime \
             --bin cellar --example unkernel-sandbox
+          cargo build --locked -p cellar-admin --bin cellar-dashboard
       - name: Run the client against two host processes in sequence
         run: python3 examples/native-unkernel/sandbox_smoke.py
       - name: Recover a sandbox on a surviving fleet node
+        env:
+          CELLAR_LINUX_LEASE_STORE: ${{ runner.temp }}/linux-leases.sqlite
         shell: bash
         run: |
           set -euo pipefail
@@ -223,7 +226,17 @@ jobs:
         run: |
           npm ci
           npx playwright install --with-deps chromium
-          CELLAR_LINUX_LEASE_LOG="$RUNNER_TEMP/managed-sandbox.log" npm run test:ui -- --grep 'Linux node'
+          npm run build
+          export CELLAR_LINUX_LEASE_LOG="$RUNNER_TEMP/managed-sandbox.log"
+          export CELLAR_LINUX_DASHBOARD="$RUNNER_TEMP/linux-dashboard.json"
+          export CELLAR_LINUX_CONSOLE_TOKEN="$(openssl rand -hex 32)"
+          jq -n --arg assets "$PWD/dist" '{
+            listen: "127.0.0.1:4174", assets: $assets, audit: "audit.sqlite",
+            origins: ["http://127.0.0.1:4174"],
+            fleets: [{id:"main",name:"Linux",environment:"Test",local_store:"linux-leases.sqlite"}],
+            users: [{id:"reader",token_env:"CELLAR_LINUX_CONSOLE_TOKEN",grants:{main:["metadata_read"]}}]
+          }' > "$CELLAR_LINUX_DASHBOARD"
+          npm run test:ui -- --grep 'Linux node'
   unkernel_warm_release:
     if: inputs.mode == 'linux-sandbox' || inputs.mode == 'qualification' || inputs.mode == 'linux-release'
     name: Governed warm Linux commands (release)
