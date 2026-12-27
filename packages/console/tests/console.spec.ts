@@ -1,5 +1,6 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
+import { readFileSync } from "node:fs"
 import { test, expect } from "@playwright/test"
 
 const now = Date.now()
@@ -75,7 +76,22 @@ const nodes = [
   },
 }))
 
-test.beforeEach(async ({ page }) => {
+const linuxCase =
+  "Linux node observations follow workspace pressure and retirement"
+const leaseLog = process.env.CELLAR_LINUX_LEASE_LOG
+
+test.beforeEach(async ({ page }, info) => {
+  if (leaseLog && info.title === linuxCase) {
+    const token = process.env.CELLAR_LINUX_CONSOLE_TOKEN
+    if (!token) throw new Error("Missing test dashboard token")
+    await page.goto("/")
+    await page.getByLabel("Dashboard access token").fill(token)
+    await page.getByRole("button", { name: "Connect to fleet console" }).click()
+    await expect(
+      page.getByRole("heading", { name: "Fleet overview", exact: true })
+    ).toBeVisible()
+    return
+  }
   await page.route("**/api/v1/**", async (route) => {
     const path = new URL(route.request().url()).pathname
     let data: unknown
@@ -169,6 +185,134 @@ test("overview, cells and node deep links stay inside the selected fleet", async
   await expect(
     page.getByRole("button", { name: "Run signed probe" })
   ).toBeVisible()
+})
+
+test(linuxCase, async ({ page }) => {
+  const active = {
+    guests: 1,
+    vcpus: 1,
+    memory_bytes: 112 << 20,
+    checkpoint_bytes: 16 << 20,
+    refusals: 3,
+    cpu_interruptions: 2,
+    commits: 4,
+    forks: 1,
+    bytes_read: 6 << 20,
+    bytes_reused: 10 << 20,
+    capture_us: 50000,
+    sandbox_in_flight: 0,
+    sandbox_finished: 8,
+    sandbox_elapsed_us: 80000,
+    sandbox_nonzero: 0,
+    sandbox_fenced: 0,
+    sandbox_errors: 1,
+    sandbox_dropped: 0,
+  }
+  const retired = {
+    ...active,
+    guests: 0,
+    vcpus: 0,
+    memory_bytes: 0,
+    checkpoint_bytes: 0,
+    sandbox_nonzero: 1,
+    sandbox_fenced: 4,
+    sandbox_errors: 0,
+  }
+  // The SDK job also reads the leases through the authenticated dashboard.
+  // Ordinary console CI exercises nonzero refusals and missing telemetry.
+  const log = leaseLog
+  const samples: (typeof active)[] = log
+    ? readFileSync(log, "utf8")
+        .split("\n")
+        .filter((line) => line.includes("linux-console-sample "))
+        .map((line) => JSON.parse(line.split("linux-console-sample ")[1]))
+    : [active, retired]
+  expect(samples).toHaveLength(2)
+  expect(samples.map((s) => s.guests)).toEqual([1, 0])
+  expect(samples[1].memory_bytes).toBe(0)
+  expect(samples[1].sandbox_nonzero).toBe(1)
+  expect(samples[1].sandbox_fenced).toBe(4)
+  expect(samples[1].sandbox_errors).toBe(0)
+  const node = nodes[0]
+  let load: typeof active | undefined
+  if (!log)
+    await page.route("**/api/v1/fleets/main/nodes/node-vancouver-01", (route) =>
+      route.fulfill({
+        json: { ...node, load: { ...node.load, linux_runtime: load } },
+      })
+    )
+  const value = (name: string) =>
+    page
+      .getByText(name, { exact: true })
+      .locator("xpath=following-sibling::dd[1]")
+  const formatted = (n: number) =>
+    n < 1024
+      ? n + " B"
+      : n < 1 << 20
+        ? (n / 1024).toFixed(1) + " KiB"
+        : (n / (1 << 20)).toFixed(1) + " MiB"
+  const refresh = () =>
+    page.getByRole("button", { name: "Refresh", exact: true }).first().click()
+  for (const [index, sample] of samples.entries()) {
+    load = sample
+    if (log) {
+      if (index > 0) await page.goBack()
+      const id = index === 0 ? "sandbox-old" : "sandbox-new"
+      const reply = page.waitForResponse(
+        (r) => new URL(r.url()).pathname === "/api/v1/fleets/main/nodes/" + id
+      )
+      await page.getByRole("link", { name: id }).click()
+      const response = await reply
+      expect(response.status()).toBe(200)
+      expect((await response.json()).load.linux_runtime).toEqual(sample)
+    } else if (index === 0)
+      await page.getByRole("link", { name: /node-vancouver-01/ }).click()
+    else await refresh()
+    await expect(value("Linux guests / vCPUs")).toHaveText(
+      sample.guests + " / " + sample.vcpus
+    )
+    await expect(value("Sandbox calls in flight / finished")).toHaveText(
+      sample.sandbox_in_flight + " / " + sample.sandbox_finished
+    )
+    await expect(value("Mean sandbox call time")).toHaveText(
+      (sample.sandbox_elapsed_us / sample.sandbox_finished / 1000).toFixed(1) +
+        " ms"
+    )
+    await expect(value("Nonzero exits / fenced or missing")).toHaveText(
+      sample.sandbox_nonzero + " / " + sample.sandbox_fenced
+    )
+    await expect(value("Sandbox errors / dropped calls")).toHaveText(
+      sample.sandbox_errors + " / " + sample.sandbox_dropped
+    )
+    await expect(value("Linux reserved memory")).toHaveText(
+      formatted(sample.memory_bytes)
+    )
+    await expect(value("Of which checkpoints")).toHaveText(
+      formatted(sample.checkpoint_bytes)
+    )
+    await expect(value("Refusals / CPU stops")).toHaveText(
+      sample.refusals + " / " + sample.cpu_interruptions
+    )
+    await expect(value("Workspace commits / forks")).toHaveText(
+      sample.commits + " / " + sample.forks
+    )
+    await expect(value("RAM read / reused")).toHaveText(
+      formatted(sample.bytes_read) + " / " + formatted(sample.bytes_reused)
+    )
+    await expect(value("Mean capture")).toHaveText(
+      (sample.capture_us / sample.commits / 1000).toFixed(1) + " ms"
+    )
+  }
+  if (log) return
+  load = { ...retired, commits: 0, capture_us: 0 }
+  await refresh()
+  await expect(value("Mean capture")).toHaveText("—")
+  load = undefined
+  await refresh()
+  await expect(page.getByText("Memory · RSS", { exact: true })).toBeVisible()
+  await expect(
+    page.getByText("Linux guests / vCPUs", { exact: true })
+  ).toHaveCount(0)
 })
 
 test("node details separate sandbox failures from nonzero exits", async ({

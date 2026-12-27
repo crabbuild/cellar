@@ -7,7 +7,7 @@ mod deployment;
 use anyhow::{ensure, Context as _, Result};
 use cellar::sdk::*;
 use cellar_container::{
-    unkernel::{Config, Image, RuntimeLimits, SandboxManager, Unkernel},
+    unkernel::{Config, Image, IsolatedWorker, RuntimeLimits, SandboxManager, Unkernel},
     Ownership,
 };
 use deployment::{CLASS, NAME};
@@ -49,13 +49,28 @@ async fn main() -> Result<()> {
     let kernel_path = std::env::var_os("CELLAR_SANDBOX_KERNEL")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("tools/qualification/unkernel/unkernel.wasm"));
-    let kernel = std::fs::read(kernel_path)?;
+    let kernel_path = kernel_path.canonicalize()?;
+    let kernel = std::fs::read(&kernel_path)?;
     let port = std::env::var_os("CELLAR_SANDBOX_PORT")
         .map(|s| s.to_string_lossy().parse::<u16>())
         .transpose()?
         .unwrap_or(0);
-    let image = match std::env::var_os("CELLAR_UNKERNEL_CACHE") {
-        Some(path) => Image::compile_cached(&kernel, std::path::Path::new(&path))?,
+    let cache = std::env::var_os("CELLAR_UNKERNEL_CACHE").map(PathBuf::from);
+    let worker = match std::env::var_os("CELLAR_SANDBOX_WORKER") {
+        Some(executable) => Some(Arc::new(IsolatedWorker::new(
+            CLASS,
+            PathBuf::from(executable),
+            kernel_path,
+            cache
+                .clone()
+                .context("set CELLAR_UNKERNEL_CACHE for supervised workers")?,
+            4,
+            Duration::from_secs(45),
+        )?)),
+        None => None,
+    };
+    let image = match cache {
+        Some(path) => Image::compile_cached(&kernel, &path)?,
         None => Image::compile(&kernel)?,
     };
     let limits = RuntimeLimits::default()
@@ -78,6 +93,7 @@ async fn main() -> Result<()> {
     let applications = CompiledApplications::default().register(NAME, "v1", move || {
         let expected = expected.clone();
         let provider = provider.clone();
+        let worker = worker.clone();
         let app = Registry::new(move |context, event| {
             let expected = expected.clone();
             Box::pin(async move {
@@ -106,7 +122,11 @@ async fn main() -> Result<()> {
             })
         })
         .cell(CLASS, move |_, _| {
-            Ok(Arc::new(SandboxManager::new(provider.clone())))
+            let manager = match &worker {
+                Some(worker) => SandboxManager::isolated(provider.clone(), worker.clone())?,
+                None => SandboxManager::new(provider.clone()),
+            };
+            Ok(Arc::new(manager))
         })?;
         Ok(Arc::new(app))
     })?;

@@ -38,10 +38,15 @@ fn provider() -> anyhow::Result<Unkernel> {
 }
 ```
 
-On Linux and macOS, the CPU timer samples worker thread CPU time across
-all vCPUs, including boot. A resident VM shares its budget across commands.
-Sleeping waits use the separate wall lifetime. Sampling can overshoot.
-Concurrent vCPU limits bound worker counts.
+| Execution mode | CPU accounting on Linux and macOS |
+| --- | --- |
+| Embedded | All vCPU threads from boot through retirement |
+| [Supervised](unkernel/worker/cpu/mod.rs) | Entire child process, with a final check before accepting output |
+| Standalone `IsolatedWorker::run` | No provider governor |
+
+A resident VM shares its budget across commands. Sleeping waits use the
+separate wall lifetime. Sampling can overshoot. Concurrent vCPU limits
+bound worker counts.
 
 The provider replenishes its shared CPU allowance continuously. The example
 permits an average of 1.5 cores with a burst of 1.5 CPU seconds. The guest

@@ -5,12 +5,16 @@
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use cellar::sdk::linux_sandbox::{Command, Outcome, Reply, Request as Action};
-use cellar_container::unkernel::{RuntimeLimits, SandboxManager};
+use cellar_container::unkernel::{Gateway, IsolatedWorker, RuntimeLimits, SandboxManager};
 
 #[path = "managed_load.rs"]
 mod load;
 
-fn application(provider: Unkernel) -> Result<Arc<dyn Application>> {
+fn application(
+    provider: Unkernel,
+    worker: Option<Arc<IsolatedWorker>>,
+    online: bool,
+) -> Result<Arc<dyn Application>> {
     let app = Registry::new(|context, event| {
         Box::pin(async move {
             let Invocation::Fetch(request) = event else {
@@ -26,12 +30,20 @@ fn application(provider: Unkernel) -> Result<Arc<dyn Application>> {
         })
     })
     .cell("Counter", move |_, _| {
-        Ok(Arc::new(SandboxManager::new(provider.clone())))
+        let manager = match &worker {
+            Some(worker) => SandboxManager::isolated(provider.clone(), worker.clone())?,
+            None => SandboxManager::new(provider.clone()),
+        };
+        Ok(Arc::new(if online {
+            manager.with_gateway()
+        } else {
+            manager
+        }))
     })?;
     Ok(Arc::new(app))
 }
 
-fn governed(image: Arc<Image>, slots: usize) -> Result<Unkernel> {
+fn governed(image: Arc<Image>, slots: usize, gateway: Option<Gateway>) -> Result<Unkernel> {
     let config = Config::wasmtime("Counter", image, Ownership::LocalChecksAndExpiry)?
         .limits(4, 96, Duration::from_secs(180))?
         .workspace_idle_timeout(Duration::from_secs(90))?
@@ -42,6 +54,19 @@ fn governed(image: Arc<Image>, slots: usize) -> Result<Unkernel> {
                 .checkpoint_memory_mib(256)
                 .max_vcpus(slots),
         )?;
+    let config = if let Some(policy) = gateway {
+        let ns = cellar::native::cell_id::Namespace::new(
+            "Counter",
+            format!(
+                "cells:v1:{}:{}:Counter",
+                native::SCRIPT.len(),
+                native::SCRIPT
+            ),
+        );
+        config.allow_gateway(&ns.id_from_name("managed").scope(), policy)?
+    } else {
+        config
+    };
     Ok(Unkernel::new(config))
 }
 
@@ -106,19 +131,90 @@ fn with_runtimes(
         .worker_threads(4)
         .enable_all()
         .build()?;
-    let image = image()?;
+    let image = if let Some(cache) = std::env::var_os("CELLAR_LINUX_TEST_CACHE") {
+        Arc::new(Image::compile_cached(
+            &std::fs::read(kernel_path())?,
+            Path::new(&cache),
+        )?)
+    } else {
+        image()?
+    };
     host.block_on(exercise(image, core.handle().clone()))
+}
+
+fn kernel_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/qualification/unkernel/unkernel.wasm")
+}
+
+// Observe a real lease publication, including the provider registry and wire
+// serialization. Only counters leave the fixture, never lease credentials.
+async fn observe_load(bucket: &Bucket, node: &str, guests: u64, provider: &Unkernel) -> Result<()> {
+    use cellar::sdk::containers::LinuxRuntimeLoad;
+    let expected = provider
+        .runtime_load()
+        .context("missing runtime telemetry")?;
+    ensure!(expected.sandbox_finished > 0 && expected.sandbox_in_flight == 0);
+    let observer = ExecutionDomain::new(tokio::runtime::Handle::current());
+    let sample = observer
+        .run(async {
+            let key = format!("nodes/{node}.json");
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    if let Some((bytes, _)) = bucket.get(&key).await? {
+                        let lease: Value = serde_json::from_slice(&bytes)?;
+                        if let Some(value) = lease["load"].get("linux_runtime") {
+                            let load: LinuxRuntimeLoad = serde_json::from_value(value.clone())?;
+                            if load.sandbox_finished == expected.sandbox_finished
+                                && load.sandbox_in_flight == 0
+                                && load.sandbox_fenced == expected.sandbox_fenced
+                                && load.sandbox_nonzero == expected.sandbox_nonzero
+                                && load.sandbox_errors == expected.sandbox_errors
+                                && load.sandbox_elapsed_us == expected.sandbox_elapsed_us
+                                && load.guests == guests
+                                && load.vcpus == guests
+                                && load.commits >= 2
+                                && load.forks >= 1
+                                && load.bytes_read > 0
+                                && (guests != 0
+                                    || (load.memory_bytes == 0 && load.checkpoint_bytes == 0))
+                            {
+                                // The dashboard reads two real lease records from a private
+                                // test bucket. Never copy workspace data into that bucket.
+                                if let Some(file) = std::env::var_os("CELLAR_LINUX_LEASE_STORE") {
+                                    Bucket::open_dev(Path::new(&file))?.put(&key, bytes).await?;
+                                }
+                                return Ok::<_, anyhow::Error>(load);
+                            }
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .context("Linux metrics were absent or stale in lease")?
+        })
+        .await;
+    observer.shutdown().await;
+    let load = sample??;
+    ensure!(load.memory_bytes >= guests * (96 << 20));
+    cellar::note!("linux-console-sample {}", serde_json::to_string(&load)?);
+    Ok(())
 }
 
 async fn exercise_fleet(image: Arc<Image>, core: tokio::runtime::Handle) -> Result<()> {
     let directory = tempfile::tempdir()?;
     let bucket = Bucket::open_dev(&directory.path().join("fleet.sqlite"))?;
     let (isolated, fault) = store_outage::Outage::wrap(&bucket)?;
-    let first = governed(image.clone(), 1)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let std::net::SocketAddr::V4(addr) = listener.local_addr()? else {
+        anyhow::bail!("expected loopback v4");
+    };
+    let policy = Gateway::default().allow_tcp("lease.test", addr)?;
+    let first = governed(image.clone(), 1, Some(policy.clone()))?;
     let (node, url) = start_weighted(
         &directory.path().join("old"),
         "sandbox-old",
-        application(first.clone())?,
+        application(first.clone(), None, false)?,
         isolated,
         core.clone(),
         Some((&first, 1)),
@@ -178,12 +274,33 @@ async fn exercise_fleet(image: Arc<Image>, core: tokio::runtime::Handle) -> Resu
         usage.peak_vcpus == 1 && usage.refusals == 0 && usage.guests == 1,
         "{usage:?}"
     );
-    let next = governed(image, 2)?;
+    observe_load(&bucket, "sandbox-old", 1, &first).await?;
+    let next = governed(image, 2, Some(policy))?;
+    // CI requires a real supervised child on the successor. Warm the private
+    // module cache before running inside the fleet's operation deadline.
+    let worker = if let Some(path) = std::env::var_os("CELLAR_LINUX_TEST_WORKER") {
+        Some(Arc::new(IsolatedWorker::new(
+            "Counter",
+            path.into(),
+            kernel_path(),
+            std::env::var_os("CELLAR_LINUX_TEST_CACHE")
+                .context("missing test cache")?
+                .into(),
+            1,
+            Duration::from_secs(60),
+        )?))
+    } else {
+        ensure!(
+            std::env::var_os("CELLAR_LINUX_LEASE_STORE").is_none(),
+            "dashboard qualification requires a worker"
+        );
+        None
+    };
     let (survivor, url) = start_weighted(
         &directory.path().join("new"),
         "sandbox-new",
-        application(next.clone())?,
-        bucket,
+        application(next.clone(), worker, true)?,
+        bucket.clone(),
         core.clone(),
         Some((&next, 2)),
     )
@@ -207,7 +324,34 @@ async fn exercise_fleet(image: Arc<Image>, core: tokio::runtime::Handle) -> Resu
             "{outcome:?}"
         );
         ensure!(fault.refused() > 0 && first.active_guests() == 0);
-        verify_recovery(&client, &next, original.epoch, &data).await
+        // Process telemetry aggregates live providers. Release the fenced one
+        // so it cannot satisfy any of the successor's publication assertions.
+        drop(first);
+        let serve = async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut stream, _) = listener.accept().await?;
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                ensure!(request.len() < 4096);
+                request.push(stream.read_u8().await?);
+            }
+            ensure!(request.starts_with(b"GET /proof HTTP/"));
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nsuccessor",
+                )
+                .await?;
+            stream.shutdown().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::time::timeout(Duration::from_secs(240), async {
+            tokio::try_join!(
+                verify_recovery(&client, &next, original.epoch, &data, addr.port()),
+                serve
+            )
+        })
+        .await??;
+        observe_load(&bucket, "sandbox-new", 0, &next).await
     }
     .await;
     let shutdown = close(survivor).await;
@@ -222,6 +366,7 @@ async fn verify_recovery(
     next: &Unkernel,
     previous: u64,
     data: &[u8],
+    port: u16,
 ) -> Result<()> {
     let recovered = client.call("project", None, Command::Inspect).await?;
     ensure!(recovered.epoch > previous && recovered.generation == 1);
@@ -260,7 +405,42 @@ async fn verify_recovery(
     ensure!(
         matches!(fork.result, Outcome::File { base64 } if STANDARD.decode(&base64)? == b"branch\n")
     );
-    for name in ["project", "branch"] {
+    let fork = client
+        .call(
+            "project",
+            current,
+            Command::Fork {
+                destination: "proof".into(),
+            },
+        )
+        .await?;
+    ensure!(fork.generation == 1 && !fork.resident);
+    let fetch = format!("wget -T 10 -qO /tmp/item http://lease.test:{port}/proof");
+    let fetched = client.call("proof", current, exec(&fetch)).await?;
+    ensure!(
+        matches!(fetched.result, Outcome::Executed { exit_code: 0, .. })
+            && fetched.generation == 2
+            && !fetched.resident
+    );
+    let failed = client
+        .call("proof", current, exec("echo lost >/tmp/item; exit 7"))
+        .await?;
+    ensure!(
+        matches!(failed.result, Outcome::Executed { exit_code: 7, .. })
+            && failed.generation == 2
+            && !failed.resident
+    );
+    for (name, expected) in [("proof", b"successor".as_slice()), ("project", data)] {
+        let read = client.call(name, current, download()).await?;
+        ensure!(read.generation == 2);
+        if std::env::var_os("CELLAR_LINUX_TEST_WORKER").is_some() {
+            ensure!(!read.resident);
+        }
+        ensure!(
+            matches!(read.result, Outcome::File{base64} if STANDARD.decode(&base64)? == expected)
+        );
+    }
+    for name in ["project", "branch", "proof"] {
         client.call(name, current, Command::Destroy).await?;
         let error = client
             .call(name, current, Command::Inspect)
@@ -268,6 +448,17 @@ async fn verify_recovery(
             .unwrap_err();
         ensure!(error.to_string().starts_with("409"), "{error:#}");
     }
-    ensure!(next.resource_usage().unwrap().memory_bytes == 0);
+    let usage = next.resource_usage().unwrap();
+    ensure!(usage.memory_bytes == 0 && usage.guests == 0 && usage.vcpus == 0);
+    let load = next.runtime_load().unwrap();
+    ensure!(
+        load.commits == 2
+            && load.forks == 1
+            && load.sandbox_fenced == 4
+            && load.sandbox_nonzero == 1
+            && load.sandbox_errors == 0
+            && load.sandbox_dropped == 0,
+        "{load:?}"
+    );
     Ok(())
 }

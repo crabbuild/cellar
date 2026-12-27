@@ -77,9 +77,7 @@ pub(super) async fn load(
         asyncrt::try_blocking(move || {
             let digest = digest(&SHA256, &bytes);
             let len = bytes.len();
-            let mut state = codec.open(bytes)?;
-            state.memory.freeze()?;
-            let state = Arc::new(state);
+            let state = Arc::new(codec.open_base(bytes)?);
             Ok::<_, anyhow::Error>(Arc::new(Base {
                 id,
                 digest,

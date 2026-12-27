@@ -12,8 +12,14 @@ mod managed;
 #[path = "incremental.rs"]
 mod incremental;
 
+#[path = "scale.rs"]
+mod scale;
+
 #[path = "sandbox.rs"]
 mod sandbox;
+
+#[path = "fork_transfer.rs"]
+mod fork_transfer;
 
 #[path = "workspace_transfer.rs"]
 mod transfer;
@@ -76,6 +82,9 @@ impl Cell for Fixture {
             };
             let keep = |ws| *self.held.lock().unwrap() = Some(ws);
             match request.url.rsplit('/').next().unwrap() {
+                phase if phase.starts_with("scale-") => {
+                    Box::pin(scale::invoke(&context, provider, phase)).await?;
+                }
                 phase if phase.starts_with("inc-") => {
                     Box::pin(incremental::invoke(&context, provider, phase)).await?;
                 }
@@ -387,9 +396,11 @@ fn provider(image: Arc<Image>, idle: Duration) -> Result<Unkernel> {
 }
 
 async fn step(address: &str, path: &str) -> Result<()> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(80))
-        .build()?;
+    step_with_timeout(address, path, Duration::from_secs(80)).await
+}
+
+async fn step_with_timeout(address: &str, path: &str, timeout: Duration) -> Result<()> {
+    let client = reqwest::Client::builder().timeout(timeout).build()?;
     let response = client.get(format!("{address}/{path}")).send().await?;
     let status = response.status();
     let body = response.text().await?;

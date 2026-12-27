@@ -41,6 +41,8 @@ pub use template_memory::TemplateMemoryLimit;
 #[cfg(feature = "unkernel-wasmtime")]
 mod volume;
 #[cfg(feature = "unkernel-wasmtime")]
+pub use volume::VolumeUsage;
+#[cfg(feature = "unkernel-wasmtime")]
 mod wasm;
 #[cfg(feature = "unkernel-wasmtime")]
 mod worker;
@@ -128,6 +130,8 @@ pub struct Config {
     #[cfg(feature = "unkernel-wasmtime")]
     volume_mib: usize,
     #[cfg(feature = "unkernel-wasmtime")]
+    volume_retained_bytes: Option<u64>,
+    #[cfg(feature = "unkernel-wasmtime")]
     retention: Option<workspace::Retention>,
     memory_mib: u32,
     max_guests: usize,
@@ -195,6 +199,8 @@ impl Config {
             governor: None,
             #[cfg(feature = "unkernel-wasmtime")]
             volume_mib: 8,
+            #[cfg(feature = "unkernel-wasmtime")]
+            volume_retained_bytes: None,
             #[cfg(feature = "unkernel-wasmtime")]
             retention: None,
             memory_mib: 96,
@@ -282,7 +288,7 @@ impl Config {
     }
 
     /// Maximum materialized 4 KiB blocks per durable data disk, measured
-    /// in MiB. Defaults to 8. This working set is additional to guest RAM.
+    /// in MiB (1–512). Defaults to 8. This working set is additional to guest RAM.
     #[cfg(feature = "unkernel-wasmtime")]
     pub fn volume_limit_mib(mut self, mib: usize) -> Result<Self> {
         ensure!((1..=wasm::MAX_VOLUME_MIB).contains(&mib), Validation);
@@ -336,7 +342,26 @@ struct Key {
 struct Host {
     config: Config,
     slots: Mutex<HashMap<Key, Arc<Slot>>>,
+    processes: std::sync::atomic::AtomicUsize,
     next: AtomicU64,
+}
+
+impl Host {
+    // Embedded boots and supervised children share the same admission lock.
+    // A retiring child decrements the count only after it has been reaped.
+    fn check_capacity(&self, slots: &mut HashMap<Key, Arc<Slot>>) -> Result<()> {
+        slots.retain(|_, slot| {
+            Arc::strong_count(slot) > 1 || slot.current().is_some_and(|r| r.live())
+        });
+        if slots.len() + self.processes.load(Ordering::Acquire) >= self.config.max_guests {
+            #[cfg(feature = "unkernel-wasmtime")]
+            if let Some(governor) = &self.config.governor {
+                return Err(governor.guests_full().into());
+            }
+            return Err(Validation.into());
+        }
+        Ok(())
+    }
 }
 
 /// A process-local provider. Share one instance across invocations of the configured class.
@@ -353,6 +378,7 @@ impl Unkernel {
             host: Arc::new(Host {
                 config,
                 slots: Mutex::default(),
+                processes: Default::default(),
                 next: AtomicU64::new(1),
             }),
         }
@@ -367,6 +393,7 @@ impl Unkernel {
             .values()
             .filter(|s| s.current().is_some_and(|r| r.live()))
             .count()
+            + self.host.processes.load(Ordering::Acquire)
     }
 }
 
@@ -489,16 +516,7 @@ impl Session {
         if !create || slots.contains_key(&key) {
             return Ok(slots.get(&key).cloned());
         }
-        slots.retain(|_, slot| {
-            Arc::strong_count(slot) > 1 || slot.current().is_some_and(|r| r.live())
-        });
-        if slots.len() >= self.host.config.max_guests {
-            #[cfg(feature = "unkernel-wasmtime")]
-            if let Some(governor) = &self.host.config.governor {
-                return Err(governor.guests_full().into());
-            }
-            return Err(Validation.into());
-        }
+        self.host.check_capacity(&mut slots)?;
         let domain = Arc::downgrade(&asyncrt::services());
         let slot = Arc::new(Slot {
             #[cfg(feature = "unkernel-wasmtime")]

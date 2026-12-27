@@ -8,6 +8,9 @@ use tokio::{
     net::{TcpListener, UdpSocket},
 };
 
+#[path = "gateway_pressure.rs"]
+mod pressure;
+
 fn shell(script: &str) -> Job {
     Job::new(["sh", "-ec", script])
 }
@@ -31,6 +34,7 @@ pub(super) async fn invoke(root: &Root, context: &Context, phase: &str) -> Resul
         Ok(())
     };
     match action {
+        "pressure" => return Box::pin(pressure::invoke(provider, context, tcp, udp)).await,
         "template" => {
             let template = provider
                 .prepare(context, shell(&format!("{fetch} > /tmp/base")).gateway())
@@ -224,7 +228,7 @@ fn kernel() -> Result<Arc<Image>> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires the pinned unkernel kernel"]
 async fn gateway_templates_and_durable_workspaces() -> Result<()> {
-    exercise_gateway(kernel()?).await
+    exercise_gateway(kernel()?, false).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -232,14 +236,32 @@ async fn gateway_templates_and_durable_workspaces() -> Result<()> {
 async fn gateway_under_load() -> Result<()> {
     let image = kernel()?;
     // Share only the compiled image. Both instances must drain on failure.
-    let (left, right) = tokio::join!(exercise_gateway(image.clone()), exercise_gateway(image));
+    let (left, right) = tokio::join!(
+        exercise_gateway(image.clone(), false),
+        exercise_gateway(image, false)
+    );
     left?;
     right
 }
 
-async fn exercise_gateway(image: Arc<Image>) -> Result<()> {
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let datagrams = UdpSocket::bind("127.0.0.1:0").await?;
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "release scale, IPv4 and IPv6 loopback and pinned kernel"]
+async fn gateway_mixed_load() -> Result<()> {
+    let image = kernel()?;
+    for round in 1..=3 {
+        let jobs = (0..4).map(|i| exercise_gateway(image.clone(), i % 2 == 1));
+        for result in futures_util::future::join_all(jobs).await {
+            result?;
+        }
+        eprintln!("completed 4 independent gateway lifecycles in round {round}");
+    }
+    Ok(())
+}
+
+async fn exercise_gateway(image: Arc<Image>, ipv6: bool) -> Result<()> {
+    let bind = if ipv6 { "[::1]:0" } else { "127.0.0.1:0" };
+    let listener = TcpListener::bind(bind).await?;
+    let datagrams = UdpSocket::bind(bind).await?;
     let tcp = listener.local_addr()?.port();
     let udp = datagrams.local_addr()?.port();
     let ns = cellar::native::cell_id::Namespace::new(
@@ -280,11 +302,15 @@ async fn exercise_gateway(image: Arc<Image>) -> Result<()> {
     };
     let run = async {
         let directory = tempfile::tempdir()?;
-        let policy =
-            Gateway::default().allow_udp("echo.test", format!("127.0.0.1:{udp}").parse()?)?;
-        let both = policy
-            .clone()
-            .allow_tcp("mirror.test", format!("127.0.0.1:{tcp}").parse()?)?;
+        use std::net::SocketAddr;
+        let policy = match datagrams.local_addr()? {
+            SocketAddr::V4(addr) => Gateway::default().allow_udp("echo.test", addr)?,
+            SocketAddr::V6(addr) => Gateway::default().allow_udp_v6("echo.test", addr)?,
+        };
+        let both = match listener.local_addr()? {
+            SocketAddr::V4(addr) => policy.clone().allow_tcp("mirror.test", addr)?,
+            SocketAddr::V6(addr) => policy.clone().allow_tcp_v6("mirror.test", addr)?,
+        };
         for (policy, phases) in [
             (Some(both), &["template", "clone", "setup", "attach"][..]),
             (

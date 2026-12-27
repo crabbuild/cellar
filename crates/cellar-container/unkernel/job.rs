@@ -299,11 +299,19 @@ pub(super) enum Mode {
     Restore(Snapshot),
     #[cfg(feature = "unkernel-wasmtime")]
     Prepared(Arc<Snapshot>),
+    #[cfg(feature = "unkernel-wasmtime")]
+    Worker {
+        restore: Option<Snapshot>,
+        link: Option<super::Network>,
+        durable: bool,
+    },
 }
 
 pub(super) struct Completion {
     #[cfg(feature = "unkernel-wasmtime")]
     pub(super) startup: Option<std::time::Duration>,
+    #[cfg(feature = "unkernel-wasmtime")]
+    pub(super) capture: std::time::Duration,
     #[cfg(feature = "unkernel-wasmtime")]
     pub(super) snapshot: Option<Snapshot>,
     pub output: ExecOutput,
@@ -481,7 +489,12 @@ impl Unkernel {
         #[cfg(not(feature = "unkernel-wasmtime"))]
         let _ = mode;
         #[cfg(feature = "unkernel-wasmtime")]
-        let capture = matches!(mode, Mode::Capture | Mode::Prepare);
+        let worker = matches!(mode, Mode::Worker { .. });
+        #[cfg(feature = "unkernel-wasmtime")]
+        let capture = matches!(
+            mode,
+            Mode::Capture | Mode::Prepare | Mode::Worker { durable: true, .. }
+        );
         #[cfg(feature = "unkernel-wasmtime")]
         let setup = matches!(mode, Mode::Prepare);
         #[cfg(feature = "unkernel-wasmtime")]
@@ -498,7 +511,7 @@ impl Unkernel {
                     && job.input.is_none()
                     && job.grants.is_empty()
                     && job.network.is_none()
-                    && (!job.gateway || setup || prepared),
+                    && (!job.gateway || setup || prepared || worker),
                 Validation
             );
         }
@@ -506,6 +519,7 @@ impl Unkernel {
         let restored = match &mode {
             Mode::Prepared(snapshot) => Some(snapshot.as_ref()),
             Mode::Restore(snapshot) => Some(snapshot),
+            Mode::Worker { restore, .. } => restore.as_ref(),
             Mode::Fresh | Mode::Capture | Mode::Prepare => None,
         };
         #[cfg(feature = "unkernel-wasmtime")]
@@ -524,6 +538,8 @@ impl Unkernel {
         };
         #[cfg(feature = "unkernel-wasmtime")]
         let mut snapshot = None;
+        #[cfg(feature = "unkernel-wasmtime")]
+        let mut capture_time = std::time::Duration::ZERO;
 
         ensure!(
             context
@@ -550,7 +566,7 @@ impl Unkernel {
                 super::volume::Volume::load(
                     context,
                     name,
-                    self.host.config.volume_mib,
+                    &self.host.config,
                     self.host
                         .config
                         .runtime
@@ -561,9 +577,12 @@ impl Unkernel {
             })
             .transpose()?;
         #[cfg(feature = "unkernel-wasmtime")]
-        let (gateway_network, gateway) = self.private_link(context, job.gateway, setup)?;
+        let (gateway_network, gateway) = match &mode {
+            Mode::Worker { link, .. } => (link.clone(), None),
+            _ => self.private_link(context, job.gateway, setup)?,
+        };
         #[cfg(feature = "unkernel-wasmtime")]
-        let private_link = gateway.is_some();
+        let private_link = gateway_network.is_some();
         let guest = Arc::new(JobGuest {
             slot: OnceLock::new(),
             run: OnceLock::new(),
@@ -576,7 +595,7 @@ impl Unkernel {
                 restore,
                 // A template is already supervised by its setup job. Keep
                 // the default long-lived entrypoint out of the snapshot.
-                prepared: setup || prepared,
+                prepared: setup || prepared || worker,
                 network: job
                     .network
                     .as_ref()
@@ -604,7 +623,7 @@ impl Unkernel {
             }
             #[cfg(feature = "unkernel-wasmtime")]
             if private_link {
-                super::gateway::ready(&session, context, prepared, job.gateway).await?;
+                super::gateway::ready(&session, context, restored.is_some(), job.gateway).await?;
             } else if job.network.is_some() {
                 let check = "test -e /sys/class/net/eth0";
                 let cmd = ["sh", "-ec", check];
@@ -687,12 +706,13 @@ impl Unkernel {
                 Some(driver) => Box::pin(driver.run(context, execute)).await,
                 None => execute.await,
             }?;
-            if setup && job.gateway {
+            if (setup || (worker && capture)) && job.gateway {
                 super::gateway::down(&session, context).await?;
             }
-            if capture {
+            if capture && (!worker || output.exit_code == 0) {
                 let authority = context.container_provider_authority()?;
                 authority.before_effect(context).await?;
+                let start = cellar::asyncrt::instant();
                 let saved = guest
                     .run
                     .get()
@@ -701,6 +721,7 @@ impl Unkernel {
                     .checkpoint()
                     .await?;
                 authority.check(context)?;
+                capture_time = start.elapsed();
                 snapshot = Some(Snapshot::bind(self, context, saved)?);
             }
             Ok::<_, anyhow::Error>(output)
@@ -730,6 +751,8 @@ impl Unkernel {
         Ok(Completion {
             #[cfg(feature = "unkernel-wasmtime")]
             startup,
+            #[cfg(feature = "unkernel-wasmtime")]
+            capture: capture_time,
             #[cfg(feature = "unkernel-wasmtime")]
             snapshot,
             #[cfg(feature = "unkernel-wasmtime")]

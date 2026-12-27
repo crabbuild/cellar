@@ -15,10 +15,11 @@ cargo build --locked -p cellar-container --features unkernel-wasmtime --example 
 target/debug/examples/unkernel-confined "$PWD/tools/qualification/unkernel/unkernel.wasm" "$(mktemp -d)" 180 --self-test
 ```
 
-The launcher grants read-only access to the two executables, kernel and
-system libraries. Scratch space lives in a private tmpfs. Set external
-cgroup limits for memory and process counts. This example requires
-trusted workloads and independent isolation review before wider use.
+The launcher mounts the executables, kernel and libraries read-only.
+On ARM64 and x86-64 the worker installs a [syscall filter](../../examples/native-unkernel/worker_os.rs).
+Networked jobs share a private Ethernet socket directory with the parent.
+Use trusted workloads and external cgroup limits for CPU, RAM and process counts.
+Independent isolation review remains necessary.
 
 ## Manage a workspace
 
@@ -47,8 +48,21 @@ smallest of available guest slots, RAM slots, vCPU slots and the configured
 resident limit. This estimates one guest per resident cell. Additional forks
 share that cell.
 
-The [governor](resource-governor.md) checks live usage at boot.
-Only committed, idle guests can be reclaimed to admit another guest.
+| Manager | Guest lifecycle |
+| --- | --- |
+| `SandboxManager::new(provider)` | Reuse a warm guest until hibernation |
+| `SandboxManager::isolated(provider, worker)?` | Fresh child per command or transfer, no fallback on failure |
+
+Share one `Arc<IsolatedWorker>` across cells. Use a matching [CPU and RAM profile](workspaces.md#supervised-process-workers).
+The cell keeps its checkpoint key and publishes writes in SQLite.
+Downloads preserve the generation.
+
+Execution defaults to offline. Use `manager.with_gateway()` to require the
+cell's [current grant](unkernel/gateway/mod.rs) for every exec.
+Transfers stay offline.
+
+The [governor](resource-governor.md) admits guests at boot and can
+reclaim committed idle guests.
 
 After lease loss the next request to the promoted owner opens the committed
 SQLite head. Linux resumes lazily. Inspecting a missing name fails.
@@ -79,10 +93,17 @@ Fetch the pinned kernel first, then run from the repository root.
 
 ```sh
 python3 tools/qualification/unkernel/fetch.py
-cargo build --locked -p cellar-main -p cellar-container --features cellar-container/unkernel-wasmtime --bin cellar --example unkernel-sandbox
+cargo build --locked -p cellar-main -p cellar-container --features cellar-container/unkernel-wasmtime --bin cellar --example unkernel-sandbox --example unkernel-worker
 export CELLAR_SANDBOX_TOKEN="$(openssl rand -hex 32)"
 export CELLAR_SANDBOX_KEY="$(openssl rand -hex 32)"
 target/debug/examples/unkernel-sandbox ./sandbox-data
+```
+
+For supervised execution, set these before starting the loopback server.
+
+```sh
+export CELLAR_UNKERNEL_CACHE="$(mktemp -d)"
+export CELLAR_SANDBOX_WORKER="$PWD/target/debug/examples/unkernel-worker"
 ```
 
 Use the printed URL as `URL`. The CLI accepts numeric loopback HTTP or HTTPS

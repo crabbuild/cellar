@@ -79,7 +79,7 @@ impl Cpu {
         Ok(())
     }
 
-    fn debit(&self, elapsed: u64, account: &Account) -> bool {
+    pub(in crate::unkernel) fn debit(&self, elapsed: u64, account: &Account) -> bool {
         let rate = account.host.limits.rate;
         let at = rate.map(|_| cellar::asyncrt::instant());
         // The provider lock serializes charges from every scheduler. Only

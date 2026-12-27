@@ -36,7 +36,12 @@ impl Session {
         );
         let victim = {
             let slots = self.host.slots.lock().unwrap();
-            let full = slots.len() >= config.max_guests
+            let full = slots.len()
+                + self
+                    .host
+                    .processes
+                    .load(std::sync::atomic::Ordering::Acquire)
+                >= config.max_guests
                 && !slots.values().any(|slot| {
                     Arc::strong_count(slot) == 1 && slot.current().is_none_or(|r| !r.live())
                 });
