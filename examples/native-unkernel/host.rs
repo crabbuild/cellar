@@ -27,6 +27,7 @@ impl Host {
     pub async fn start(
         directory: PathBuf,
         capacity: usize,
+        handler_seconds: u64,
         create: impl Fn() -> Arc<dyn Cell> + Send + Sync + 'static,
     ) -> Result<Self> {
         let create = Arc::new(create);
@@ -65,7 +66,7 @@ impl Host {
                 ownership_on_evict: OwnershipOnEvict::Sticky,
                 require_node_lease: true,
                 peer_protocol: cellar::peer_auth::PROTOCOL_VERSION,
-                operation_deadline_ms: Some(30_000),
+                operation_deadline_ms: Some((handler_seconds + 10) * 1000),
                 owner_log_recovery_backoff_ms: 50,
                 owner_log_recovery_attempts: 3,
                 alarm_resident_ms: 100,
@@ -87,7 +88,7 @@ impl Host {
             directory,
         );
         config.maintenance.rebalance = false;
-        config.runtime.handler_budget = Duration::from_secs(20);
+        config.runtime.handler_budget = Duration::from_secs(handler_seconds);
         config.expose_errors = true;
         let mut key = [0; 32];
         rand::rngs::OsRng.try_fill_bytes(&mut key)?;

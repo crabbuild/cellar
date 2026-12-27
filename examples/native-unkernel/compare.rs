@@ -112,7 +112,7 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?
         .block_on(async {
-            let host = Host::start(directory.join("cell"), 1, move || {
+            let host = Host::start(directory.join("cell"), 1, 300, move || {
                 Arc::new(Comparison {
                     runtime: runtime.clone(),
                     adapter: Adapter::new(runtime.clone()),

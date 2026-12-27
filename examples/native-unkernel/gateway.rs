@@ -76,7 +76,7 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?;
     let report = runtime.block_on(async {
-        let host = Host::start(directory.path().into(), 1, move || {
+        let host = Host::start(directory.path().into(), 1, 20, move || {
             Arc::new(Fetch(compute.clone()))
         })
         .await?;
