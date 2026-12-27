@@ -636,7 +636,7 @@ body:has(dialog[open]) {
   min-height: 90vh;
 }
 .sidebar,
-.outline {
+.doc-outline {
   height: calc(100dvh - 72px);
   position: sticky;
   top: 71px;
@@ -650,7 +650,7 @@ body:has(dialog[open]) {
   padding-right: 22px;
 }
 .side-links,
-.outline {
+.doc-outline {
   font-size: 15px;
   line-height: 1.35;
 }
@@ -685,8 +685,8 @@ body:has(dialog[open]) {
 }
 .sub-links a:hover,
 .sub-links [aria-current="page"],
-.outline a:hover,
-.outline [data-active="true"] {
+.doc-outline a:hover,
+.doc-outline [data-active="true"] {
   color: var(--blue);
 }
 .sub-links [aria-current="page"] {
@@ -697,19 +697,19 @@ body:has(dialog[open]) {
   padding-top: 7px;
   color: var(--muted);
 }
-.outline {
+.doc-outline {
   padding-top: 50px;
   color: var(--muted);
   font-size: 14px;
   overflow-wrap: anywhere;
 }
-.outline strong {
+.doc-outline strong {
   display: block;
   font-weight: 630;
   color: var(--ink);
   margin-bottom: 14px;
 }
-.outline a {
+.doc-outline a {
   display: block;
   font-size: 14px;
   line-height: 1.42;
@@ -1311,7 +1311,7 @@ td {
   line-height: 1.45;
 }
 @media (max-width: 1160px) {
-  .outline {
+  .doc-outline {
     display: none;
   }
   .docs-shell {
@@ -1656,7 +1656,7 @@ td {
 .source-example [data-expanded="false"] pre {
   max-height: 310px;
 }
-.source-example [data-wrap="true"] pre {
+.article-content [data-wrap="true"] pre {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
@@ -1673,20 +1673,6 @@ td {
   font-size: 16px;
   color: var(--muted);
   margin: 12px 0;
-}
-.article-links {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px 20px;
-  margin-top: 10px;
-  font-size: 15px;
-}
-.article-links a {
-  color: var(--blue);
-  font-weight: 600;
-}
-.article-links a:hover {
-  text-decoration: underline;
 }
 #walkthrough {
   scroll-margin-top: 100px;
@@ -1713,7 +1699,6 @@ td {
 
 /* Interactive diagrams and the home walkthrough */
 .write-stages,
-.home-jumps,
 .diagram-bar,
 .routing-demo figcaption,
 .reset-demo,
@@ -1756,27 +1741,6 @@ td {
 .write-stages button[aria-pressed="true"]::before,
 .write-stages button:hover::before {
   background: var(--blue);
-}
-.home-jumps {
-  justify-content: space-between;
-  gap: 10px;
-  padding: 19px 0;
-  border-bottom: 1px solid var(--line);
-}
-.home-jumps a {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  font-weight: 600;
-  font-size: 16px;
-  padding: 4px;
-}
-.home-jumps svg {
-  transform: rotate(90deg);
-  color: var(--blue);
-}
-.home-jumps a:hover {
-  color: var(--blue);
 }
 .start-panel {
   padding: 62px 0;
@@ -1992,23 +1956,11 @@ td {
   .proof-demo {
     grid-template-columns: minmax(0, 1fr);
   }
-  .home-jumps {
-    display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    max-width: 660px;
-  }
   .proof-demo {
     padding: 46px 0;
   }
 }
 @media (max-width: 620px) {
-  .home-jumps {
-    grid-template-columns: repeat(2, 1fr);
-    gap: 4px 15px;
-  }
-  .home-jumps a {
-    justify-content: space-between;
-  }
   .write-stages button,
   .write-stages button:last-child {
     font-size: 11px;

@@ -57,6 +57,14 @@ jobs:
           trap 'kill "$preview" || true' EXIT
           curl --retry 10 --retry-delay 1 --retry-connrefused --fail --silent --show-error http://127.0.0.1:8787/ -o /dev/null
           npm run check:browser
+      - name: Package verified static assets
+        run: tar -czf "$RUNNER_TEMP/cellar-docs-$GITHUB_SHA.tar.gz" out wrangler.jsonc
+      - uses: actions/upload-artifact@v6
+        with:
+          name: cellar-docs-${{ github.sha }}
+          path: ${{ runner.temp }}/cellar-docs-${{ github.sha }}.tar.gz
+          if-no-files-found: error
+          retention-days: 7
       - uses: actions/upload-artifact@v6
         if: failure()
         with:

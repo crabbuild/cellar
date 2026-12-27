@@ -19,7 +19,7 @@ import { visit } from "unist-util-visit";
 import { toString } from "hast-util-to-string";
 import { createHighlighter } from "shiki";
 import { renderMermaidSVG } from "beautiful-mermaid";
-import { formatReading, expandable } from "./reading.ts";
+import { formatReading, groupTopics, expandable } from "./reading.ts";
 import { quickstarts } from "./quickstarts.ts";
 import { panels } from "./code.ts";
 import { diagrams } from "../content/diagrams.ts";
@@ -365,6 +365,7 @@ async function processPage(e: Entry) {
       tokens.push(toString(node));
   });
   formatReading(tree);
+  groupTopics(tree);
   const html = processor
     .stringify(tree)
     .replace(
@@ -411,7 +412,9 @@ async function processPage(e: Entry) {
               })
             : '<pre tabindex="0"><code>' + encoded + "</code></pre>";
         const block =
-          '<div class="code"><div class="codebar"><span>' +
+          '<div class="code" data-wrap="' +
+          (language === "bash") +
+          '"><div class="codebar"><span>' +
           language.replace(/[^a-z0-9+-]/gi, "") +
           '</span><button type="button" data-copy>Copy</button></div>' +
           syntax +

@@ -8,6 +8,7 @@ import { repo } from "@/lib/model";
 import "./styles.css";
 import "./visuals.css";
 import "./quickstart.css";
+import "./views.css";
 
 export const metadata: Metadata = {
   metadataBase: new URL(origin),

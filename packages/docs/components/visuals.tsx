@@ -74,24 +74,33 @@ export function RecordMap({
   scene: Scene;
   headings: Heading[];
 }) {
-  const groups = scene.steps.map((step) => {
-    const index = headings.findIndex((h) => "#" + h.id === step.url);
-    const children = [];
-    for (let i = index + 1; i < headings.length && headings[i].depth > 2; i++)
-      children.push(headings[i]);
-    return { ...step, children };
-  });
+  const groups = headings
+    .filter((h) => h.depth === 2)
+    .map((heading) => {
+      const index = headings.indexOf(heading);
+      const children = [];
+      for (let i = index + 1; i < headings.length && headings[i].depth > 2; i++)
+        children.push(headings[i]);
+      const url = "#" + heading.id;
+      const step = scene.steps.find((s) => s.url === url);
+      return {
+        url,
+        label: heading.title,
+        description: step?.description,
+        children,
+      };
+    });
   return (
     <section
       data-visual="record-map"
       className="lab record-map"
       aria-label="Section map"
     >
-      <div className="lab-head">Explore this record</div>
+      <div className="lab-head">Browse sections</div>
       {groups.map(({ url, label, description, children }) => (
         <details key={url}>
           <summary>{label}</summary>
-          <p>{description}</p>
+          {description && <p>{description}</p>}
           <a href={url}>Read section →</a>
           {children.length > 0 && (
             <ul>

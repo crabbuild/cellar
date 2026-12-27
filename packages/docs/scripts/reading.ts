@@ -223,3 +223,42 @@ export function expandable(content: string, label: string) {
     "</span><span>Collapse</span></button></div>"
   );
 }
+
+// A topic starts at an actual top-level heading, never at a heading inside
+// a quote or code example. Preserve the indexed headings and permalinks.
+export function groupTopics(tree: Root) {
+  const heading = (node: Root["children"][number]) =>
+    node.type === "element" && node.tagName === "h2";
+  if (tree.children.filter(heading).length < 2) return;
+  let topic: Element | undefined;
+  const children = tree.children;
+  tree.children = [];
+  for (const child of children) {
+    if (child.type === "doctype" || child.type === "mdxjsEsm") {
+      tree.children.push(child);
+    } else if (child.type === "element" && heading(child)) {
+      // Give a short introduction a worked example. If it already contains
+      // a diagram, commands or a table, start with the topic list instead.
+      const first =
+        !topic &&
+        !tree.children.some(
+          (n) => n.type === "element" && !["span", "p"].includes(n.tagName),
+        );
+      topic = element("details", [element("summary", [child])], "guide-topic");
+      // A link inside a summary creates nested interactive controls.
+      const last = child.children.at(-1);
+      if (
+        last?.type === "element" &&
+        last.tagName === "a" &&
+        last.properties.href === "#" + child.properties.id
+      ) {
+        child.children.pop();
+        topic.children.push(last);
+      }
+      topic.properties.open = first;
+      tree.children.push(topic);
+    } else if (topic) {
+      topic.children.push(child);
+    } else tree.children.push(child);
+  }
+}

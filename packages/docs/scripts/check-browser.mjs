@@ -9,6 +9,7 @@ const { pages } = JSON.parse(
 const routes = ["/", ...pages.map((page) => href(page.slug))];
 const browser = await chromium.launch();
 const failures = [];
+let checkedViews = 0;
 async function check(routes) {
   const page = await browser.newPage({
     baseURL: "http://127.0.0.1:8787",
@@ -22,6 +23,7 @@ async function check(routes) {
     try {
       const response = await page.goto(path);
       expect(response.status()).toBe(200);
+      await expect(page.locator(".search-btn")).toBeEnabled();
       const visual = page.locator("main [data-visual]").first();
       await expect(visual).toBeVisible();
       await page.evaluate(async () => {
@@ -33,19 +35,43 @@ async function check(routes) {
           }),
         );
       });
-      if ((await visual.getAttribute("data-visual")) === "explorer") {
-        const second = visual.locator("#step-1");
-        await expect(async () => {
-          await second.click();
-          await expect(second).toHaveAttribute("aria-pressed", "true", {
-            timeout: 450,
-          });
-        }).toPass({ timeout: 4000 });
-        await expect(visual.locator(".step-description p")).toHaveText(/\S/);
-      }
+      // A default visit should fit within three phone screens. Long
+      // references, source listings and complete records remain opt-in.
       expect(
-        await page.evaluate(() => document.documentElement.scrollWidth),
-      ).toBeLessThanOrEqual(360);
+        await page.evaluate(() => document.documentElement.scrollHeight),
+      ).toBeLessThanOrEqual(3 * 800);
+      const views = await page
+        .locator("[data-view]")
+        .evaluateAll((items) => items.map((item) => item.dataset.view));
+      expect(views.length).toBeGreaterThan(0);
+      for (const view of views) {
+        const pane = page.locator('[data-view="' + view + '"]');
+        if (!(await pane.isVisible())) {
+          await page.locator('.view-links a[href="#' + view + '"]').click();
+        }
+        await expect(pane).toBeVisible();
+        await expect(page.locator("[data-view]:visible")).toHaveCount(1);
+        expect(
+          await page.evaluate(() => document.documentElement.scrollWidth),
+          view,
+        ).toBeLessThanOrEqual(360);
+        checkedViews++;
+        const explorers = pane.locator('[data-visual="explorer"]');
+        for (const visual of await explorers.all()) {
+          const second = visual.locator("#step-1");
+          await expect(async () => {
+            await second.click();
+            await expect(second).toHaveAttribute("aria-pressed", "true", {
+              timeout: 450,
+            });
+          }).toPass({ timeout: 4000 });
+          await expect(visual.locator(".step-description p")).toHaveText(/\S/);
+        }
+        expect(
+          await page.evaluate(() => document.documentElement.scrollWidth),
+          view,
+        ).toBeLessThanOrEqual(360);
+      }
     } catch (error) {
       failures.push(path + " " + error.message.slice(0, 350));
     }
@@ -59,7 +85,13 @@ try {
 } finally {
   await browser.close();
 }
-console.log("Reviewed " + routes.length + " mobile pages in Chromium.");
+console.log(
+  "Reviewed " +
+    routes.length +
+    " mobile pages and " +
+    checkedViews +
+    " views in Chromium.",
+);
 if (failures.length) {
   console.error(failures.slice(0, 25).join("\n"));
   throw Error(failures.length + " browser failures");

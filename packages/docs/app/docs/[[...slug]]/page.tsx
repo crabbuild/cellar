@@ -27,6 +27,8 @@ import { Directory, Explorer, Outline } from "@/components/explorer";
 import { RaftLab, StorageLab, ModePicker } from "@/components/labs";
 import { SourceExample } from "@/components/source-example";
 import { GuideFigure, RecordMap, simulations } from "@/components/visuals";
+import { Views, type View } from "@/components/views";
+import { CounterDemo, WritePath } from "@/components/counter";
 import { Quickstarts } from "@/components/quickstart";
 import { ReplicationSketch } from "@/components/fleet-map";
 import { CellScene } from "@/components/cell-scene";
@@ -173,20 +175,14 @@ export default async function Docs({ params }: Props) {
   const prev = siblings[index - 1],
     next = siblings[index + 1];
   const landing = slug === section;
-  const introduction = landing && source?.startsWith("packages/docs/");
-  const article = html && (
-    <div
-      className="article-content"
-      dangerouslySetInnerHTML={{ __html: html }}
-    />
-  );
   const directory = section
     ? siblings
     : opening.map((s) => pages.find((i) => i.slug === s)!);
   const mode = slug.split("/")[1];
   const toc = quickstarts
     ? [
-        { title: "Quickstart", id: "quickstart", depth: 2 },
+        { title: "Try a counter", id: "try-counter", depth: 2 },
+        { title: "Run locally", id: "quickstart", depth: 2 },
         { title: "Inside the counter", id: "inside-the-counter", depth: 2 },
         ...headings,
         { title: "Guides", id: "guides", depth: 2 },
@@ -242,11 +238,98 @@ export default async function Docs({ params }: Props) {
       {visual && scene.failure && <Explorer scene={scene} />}
     </div>
   );
-  const showFirst =
-    !!Simulation ||
-    !!figure ||
-    slug === "architecture/multi-raft" ||
-    slug === "examples/multi-tenant";
+  const views: View[] = [];
+  if (quickstarts) {
+    views.push(
+      {
+        id: "try-counter",
+        icon: "Play",
+        label: "Try it",
+        content: <CounterDemo />,
+      },
+      {
+        id: "quickstart",
+        icon: "Terminal",
+        label: "Run locally",
+        content: <Quickstarts choices={quickstarts} />,
+      },
+    );
+  }
+  if (slug === "architecture" || slug === "architecture/overview") {
+    views.push({
+      id: "trace-write",
+      icon: "Route",
+      label: "Write path",
+      content: <WritePath />,
+    });
+  }
+  if (landing && !visual) {
+    views.push({
+      id: "all-pages",
+      icon: "Library",
+      label: quickstarts ? "Guides" : "Directory",
+      content: (
+        <div id="all-pages">
+          {quickstarts && (
+            <h2 id="guides" className="intro-heading">
+              Guides
+            </h2>
+          )}
+          <Directory items={directory} filters={directory.length > 15} />
+          {quickstarts && walkthrough}
+        </div>
+      ),
+    });
+  }
+  if (!quickstarts) {
+    views.push({
+      id: "walkthrough",
+      icon: visual ? "Play" : "Boxes",
+      label: visual
+        ? "Try it"
+        : figure
+          ? "Diagram"
+          : record
+            ? "Section map"
+            : "Walkthrough",
+      content: walkthrough,
+    });
+  }
+  if (panels.length) {
+    views.push({
+      id: "example-code",
+      icon: "Braces",
+      label: "Code",
+      content: (
+        <>
+          {quickstarts && (
+            <h2 id="inside-the-counter" className="intro-heading">
+              Inside the counter
+            </h2>
+          )}
+          <SourceExample panels={panels} />
+        </>
+      ),
+    });
+  }
+  if (html) {
+    views.push({
+      id: "guide",
+      icon: "BookOpen",
+      label: quickstarts ? "Case study" : "Guide",
+      content: (
+        <div id="guide">
+          {/class="(guide-topic|reading-(more|block))/.test(html) && (
+            <ReadingChoice key={slug} />
+          )}
+          <div
+            className="article-content"
+            dangerouslySetInnerHTML={{ __html: html }}
+          />
+        </div>
+      ),
+    });
+  }
   const status = section === "design" && !landing && (
     <aside className="notice">
       Engineering record · Read this in its original scope. Check{" "}
@@ -301,10 +384,7 @@ export default async function Docs({ params }: Props) {
           <div className="meta-tags">{item.tags.join(" · ")}</div>
         )}
         {status}
-        {/class="reading-(more|block)/.test(html) && (
-          <ReadingChoice key={slug} />
-        )}
-        {toc.length > 0 && (
+        {!quickstarts && toc.length > 0 && (
           <details className="mobile-toc">
             <summary>On this page</summary>
             {toc.map((h) => (
@@ -314,61 +394,11 @@ export default async function Docs({ params }: Props) {
             ))}
           </details>
         )}
-        {quickstarts ? (
-          <>
-            <Quickstarts choices={quickstarts} />
-            <h2 id="inside-the-counter" className="intro-heading">
-              Inside the counter
-            </h2>
-            <SourceExample panels={panels} />
-          </>
-        ) : (
-          panels.length > 0 && (
-            <>
-              <nav className="article-links" aria-label="Jump to content">
-                <a href="#example-code">Code example</a>
-                <a href="#walkthrough">
-                  {visual
-                    ? "Try the simulation"
-                    : figure
-                      ? "View diagram"
-                      : record
-                        ? "Section map"
-                        : "Visual walkthrough"}
-                </a>
-                {landing && !visual ? (
-                  <a href="#all-pages">Browse all pages</a>
-                ) : (
-                  headings[0] && (
-                    <a href={"#" + headings[0].id}>
-                      {section === "primitives" ? "How it works" : "Read guide"}
-                    </a>
-                  )
-                )}
-                {section === "primitives" && !landing && (
-                  <a href="#try-it-locally">Try it locally</a>
-                )}
-              </nav>
-              {!showFirst && <SourceExample panels={panels} />}
-            </>
-          )
-        )}
-        {!quickstarts && walkthrough}
-        {showFirst && panels.length > 0 && <SourceExample panels={panels} />}
-        {introduction && article}
-        {landing && !visual && (
-          <div id="all-pages">
-            {quickstarts && (
-              <>
-                <h2 id="guides" className="intro-heading">
-                  Guides
-                </h2>
-                {walkthrough}
-              </>
-            )}
-            <Directory items={directory} filters={directory.length > 15} />
-          </div>
-        )}
+        <Views
+          key={slug}
+          views={views}
+          exercise={section === "primitives" && !landing}
+        />
         {section === "durability" && (
           <nav className="mode-links" aria-label="Write models">
             {modes.map((m) => (
@@ -382,7 +412,6 @@ export default async function Docs({ params }: Props) {
             ))}
           </nav>
         )}
-        {!introduction && article}
         {original && (
           <div className="doc-source">
             <a href={repo + "/blob/" + sha + "/" + source}>
@@ -409,7 +438,7 @@ export default async function Docs({ params }: Props) {
         </div>
         <ArticleTools />
       </article>
-      <aside className="outline">
+      <aside className="doc-outline">
         {toc.length > 0 && (
           <>
             <strong>On this page</strong>

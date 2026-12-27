@@ -188,7 +188,7 @@
   .quick-steps li {
     padding-left: 23px;
   }
-  .quick-command {
+  .quick-steps .quick-command {
     margin-left: -15px;
   }
   .quick-command pre {

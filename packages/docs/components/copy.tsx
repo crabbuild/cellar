@@ -106,7 +106,9 @@ export function ReadingChoice() {
       aria-pressed={full}
       onClick={() => {
         document
-          .querySelectorAll<HTMLDetailsElement>("article .reading-more")
+          .querySelectorAll<HTMLDetailsElement>(
+            "article .reading-more, article .guide-topic",
+          )
           .forEach((group) => {
             group.open = !full;
           });

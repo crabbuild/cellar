@@ -31,6 +31,8 @@ for (const route of routes) {
   children.set(route, new Set());
   if ($(".reading-more :is(h1,h2,h3,h4,h5,h6)[id]").length)
     errors.add("A section heading starts inside collapsed content " + route);
+  if ($(".guide-topic > summary :is(a,button,select,input,textarea)").length)
+    errors.add("Interactive element inside a topic toggle " + route);
   $(".article-content p").each((_, paragraph) => {
     const words = $(paragraph).text().trim().split(/\s+/).length;
     longestParagraph = Math.max(longestParagraph, words);

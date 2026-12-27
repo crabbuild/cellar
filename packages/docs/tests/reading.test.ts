@@ -8,7 +8,7 @@ import rehype from "remark-rehype";
 import slug from "rehype-slug";
 import stringify from "rehype-stringify";
 import { load } from "cheerio";
-import { formatReading } from "../scripts/reading.ts";
+import { formatReading, groupTopics } from "../scripts/reading.ts";
 
 const processor = unified()
   .use(parse)
@@ -47,4 +47,30 @@ test("a long numbered list resumes at the right number and preserves nested entr
   assert.equal($("details > ol").attr("start"), "10");
   assert.equal($("ol > li").length, 15);
   assert.equal($("details ol ul li").text(), "subtask");
+});
+
+test("a section keeps its headings, details and link outside the toggle", () => {
+  const tree = processor.runSync(
+    processor.parse("Intro\n\n## One\n\nText\n\n### Example\n\n## Two\n\nEnd"),
+  );
+  const first = tree.children.find(
+    (n) => n.type === "element" && n.tagName === "h2",
+  );
+  assert(first?.type === "element");
+  first.children.push({
+    type: "element",
+    tagName: "a",
+    properties: { href: "#one" },
+    children: [{ type: "text", value: "#" }],
+  });
+  formatReading(tree);
+  groupTopics(tree);
+  const $ = load(processor.stringify(tree));
+  assert.equal($("body > p").text(), "Intro");
+  assert.equal($(".guide-topic").length, 2);
+  assert.equal($(".guide-topic[open] #example").length, 1);
+  assert.equal($(".guide-topic > summary #one").text(), "One");
+  assert.equal($(".guide-topic > summary a").length, 0);
+  assert.equal($(".guide-topic > a").attr("href"), "#one");
+  assert.equal($(".guide-topic:not([open]) p").text(), "End");
 });

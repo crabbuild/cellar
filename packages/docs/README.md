@@ -67,11 +67,20 @@ can be enlarged. Keep paths and labels short enough for a phone.
 
 [Reading layout](scripts/reading.ts) runs after indexing. It splits long
 paragraphs at sentence boundaries, groups extra detail, and adds filters to
-long SDK and source inventories. Leave essential caveats beside the relevant
-step and give separate tasks their own headings. Headings stay visible in
-compact view. Check the text and links with details expanded too.
+long SDK and source inventories.
+
+Give each task a second-level heading and
+keep essential caveats beside the relevant step. The [reader](components/views.tsx)
+opens the view and topic addressed by a fragment. Keep every fragment in the
+static document so links still work with scripting disabled.
 
 ### Simulations
+
+The [counter](components/counter.tsx) models GET and POST for two independent
+names in browser memory. Reloading resets both. Follow the same request in
+the [write diagram](http://127.0.0.1:8787/docs/architecture/) to compare a
+failed proof with a lost reply. Use the local quickstart to exercise the
+real handler.
 
 The [homepage map](components/fleet-map.tsx) shows overlapping, fixed three-voter groups.
 Each switch models a new command after election and catch-up with valid authority.
@@ -103,8 +112,9 @@ npm run check:browser
 ```
 
 Export checks cover routes, visuals, IDs, fragment destinations, local assets,
-metadata and size limits. The browser sweep visits every page in Chromium at
-360 px, opens the second step of each explorer and decodes all illustrations.
+metadata and size limits. The browser sweep checks every default page fits in
+three 360 × 800 phone screens. It opens every view, checks horizontal overflow,
+tries the second step of each explorer and decodes all illustrations.
 
 The cross-browser suite covers the labs, search, keyboard access, copy buttons,
 theme, redirects and representative automated accessibility scans. Use the
@@ -120,8 +130,16 @@ zone before the first release. If the hostname changes, set `SITE_ORIGIN` to
 the new HTTPS origin without a trailing slash for both build and export checks,
 and update the production route.
 
-Run `npx wrangler deploy --dry-run --env production` to validate packaging
-locally.
+Validate packaging locally.
+
+```sh
+npx wrangler deploy --dry-run --env production
+```
+
+The [website workflow](../../.github/workflows/docs-website.yml) archives the
+tested `out/` and `wrangler.jsonc` for seven days. Pull requests use a test
+merge revision. For release, run the workflow on the reviewed revision and
+match the archive name and source links to that commit.
 
 For an authorized release, use a reviewed, clean build from the
 intended commit and run `npx wrangler deploy --env production` with the

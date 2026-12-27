@@ -160,6 +160,8 @@ export function Explorer({ scene }: { scene: Scene }) {
   );
 }
 
+const pageSize = 8;
+
 export function Directory({
   items,
   filters = false,
@@ -169,7 +171,8 @@ export function Directory({
 }) {
   const [q, setQuery] = useState(""),
     [tag, choose] = useState(""),
-    [group, select] = useState("");
+    [group, select] = useState(""),
+    [page, goTo] = useState(1);
   const ready = useInteractive();
   const records = items[0]?.section === "design";
   const tagsFor = (item: Item) =>
@@ -184,12 +187,15 @@ export function Directory({
       setQuery(query.get("q") || "");
       choose(query.get("tag") || "");
       select(query.get("group") || "");
+      const number = Number(query.get("page"));
+      goTo(Number.isSafeInteger(number) && number > 0 ? number : 1);
     };
-    if (filters) restore();
+    restore();
     window.addEventListener("popstate", restore);
     return () => window.removeEventListener("popstate", restore);
-  }, [filters]);
-  function update(query: string, filter: string, topic: string) {
+  }, []);
+  function update(query: string, filter: string, topic: string, number = 1) {
+    goTo(number);
     setQuery(query);
     choose(filter);
     select(topic);
@@ -197,13 +203,16 @@ export function Directory({
     if (query) params.set("q", query);
     if (filter) params.set("tag", filter);
     if (topic) params.set("group", topic);
-    history.replaceState(
-      null,
-      "",
-      location.pathname + (params.size ? "?" + params : ""),
-    );
+    if (number > 1) params.set("page", String(number));
+    const url =
+      location.pathname + (params.size ? "?" + params : "") + location.hash;
+    history.replaceState(null, "", url);
   }
-  const shown = items.filter(
+  // Keep each topic together across page boundaries, including when filtered.
+  const ordered = Object.values(
+    Object.groupBy(items, (i) => i.group || "Featured"),
+  ).flatMap((list) => list ?? []);
+  const shown = ordered.filter(
     (i) =>
       (!tag || tagsFor(i).includes(tag)) &&
       (!group || i.group === group) &&
@@ -212,7 +221,15 @@ export function Directory({
         .toLowerCase()
         .includes(q.toLowerCase()),
   );
-  const byGroup = Object.groupBy(shown, (i) => i.group || "Featured");
+  const pages = Math.ceil(shown.length / pageSize);
+  const current = Math.min(page, pages || 1);
+  const start = (current - 1) * pageSize;
+  // Static HTML includes every destination for crawlers and no-script readers.
+  const visible = ready ? shown.slice(start, start + pageSize) : shown;
+  const byGroup = Object.groupBy(visible, (i) => i.group || "Featured");
+  function turn(number: number) {
+    update(q, tag, group, number);
+  }
   return (
     <section
       className="directory"
@@ -260,11 +277,35 @@ export function Directory({
           <InteractiveButton onClick={() => update("", "", "")}>
             Reset
           </InteractiveButton>
-          <small role="status">{shown.length} pages</small>
+          {pages <= 1 && <small role="status">{shown.length} pages</small>}
         </div>
       )}
       {!shown.length && (
         <p>No matching pages. Reset the filters to see the full list.</p>
+      )}
+      {pages > 1 && ready && (
+        <div className="directory-pages">
+          <span role="status">
+            {start + 1}–{start + visible.length} of {shown.length}
+          </span>
+          <InteractiveButton
+            disabled={current === 1}
+            onClick={() => turn(current - 1)}
+            aria-label="Previous results"
+          >
+            <ArrowLeft size={16} />
+          </InteractiveButton>
+          <span>
+            {current} / {pages}
+          </span>
+          <InteractiveButton
+            disabled={current === pages}
+            onClick={() => turn(current + 1)}
+            aria-label="Next results"
+          >
+            <ArrowRight size={16} />
+          </InteractiveButton>
+        </div>
       )}
       {Object.entries(byGroup).map(([name, list]) => (
         <div key={name}>

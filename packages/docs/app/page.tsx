@@ -17,6 +17,7 @@ import { href } from "@/lib/model";
 import { getArticle } from "@/lib/source";
 import { SourceExample } from "@/components/source-example";
 import { ArticleTools } from "@/components/copy";
+import { Views } from "@/components/views";
 import { IntroCode } from "@/components/intro-code";
 export const metadata = { alternates: { canonical: "/" } };
 const paths = [
@@ -60,14 +61,6 @@ const examples = [
   ["event-stream", "Events"],
   ["filesystem", "Files"],
 ];
-const jumps = [
-  ["use-cases", "Use cases"],
-  ["cells", "Cell identity"],
-  ["quickstart", "Quickstart"],
-  ["handlers", "Languages"],
-  ["durability", "Durability"],
-  ["recipes", "Primitives"],
-];
 export default function Home() {
   return (
     <main id="main">
@@ -86,10 +79,9 @@ export default function Home() {
               Build at scale, <em>cell by cell.</em>
             </h1>
             <p>
-              Cellar is an open-source Rust framework and control plane for
-              large-scale distributed applications. You define cells around your
-              business rules. Cellar handles placement, routing, replication and
-              recovery.
+              Give each account, room or job its own SQLite database. Cellar
+              routes requests, replicates writes and recovers state for your
+              Rust application.
             </p>
             <div className="row ctas">
               <Link
@@ -107,104 +99,138 @@ export default function Home() {
           <FleetMap />
         </div>
       </div>
-      <nav className="wrap home-jumps" aria-label="Explore this page">
-        {jumps.map(([id, title]) => (
-          <a key={id} href={"#" + id}>
-            {title}
-            <ArrowRight size={14} />
-          </a>
-        ))}
-      </nav>
-      <UseCases />
-      <IdentityDemo />
-      <section className="wrap start-panel" id="quickstart">
-        <div>
-          <span className="eyebrow">Quickstart</span>
-          <h2>
-            What survives
-            <br />a restart?
-          </h2>
-          <p>
-            Run a local counter. Write once, restart the process and read the
-            same name. The count should still be there.
-          </p>
-          <Link
-            prefetch={false}
-            className="text-link"
-            href="/docs/start/quickstart/"
-          >
-            Open the walkthrough <ArrowRight size={16} />
-          </Link>
-        </div>
-        <IntroCode />
-      </section>
-      <section className="wrap start-panel" id="handlers">
-        <div>
-          <span className="eyebrow">Inside a cell</span>
-          <h2>Two writes arrive at once.</h2>
-          <p>
-            Both requests read 12. How do you keep one increment from
-            overwriting the other? Compare a Rust transaction with checked
-            writes in Python and TypeScript.
-          </p>
-          <Link prefetch={false} className="text-link" href="/docs/languages/">
-            Compare the handlers <ArrowRight size={16} />
-          </Link>
-        </div>
-        <SourceExample panels={getArticle("languages").panels} />
-        <ArticleTools />
-      </section>
-      <ReplicationDemo />
-      <section className="wrap start-panel" id="recipes">
-        <div>
-          <span className="eyebrow">Primitive examples</span>
-          <h2>Work that outlives a request.</h2>
-          <p>
-            Schedule a wake-up, queue a job or publish an event. Explore the SDK
-            through working examples.
-          </p>
-          <Link prefetch={false} className="text-link" href="/docs/primitives/">
-            Browse all primitives <ArrowRight size={16} />
-          </Link>
-        </div>
-        <SourceExample
-          anchor="recipe"
-          panels={examples.map(([id, label]) => ({
-            ...getArticle("primitives/" + id).panels[0],
-            label,
-          }))}
-          guides={examples.map(
-            ([id]) => href("primitives/" + id) + "#try-it-locally",
-          )}
-        />
-      </section>
-      <section className="wrap library" id="guides">
-        <h2>Is Cellar a good fit?</h2>
-        <p className="fit-summary">
-          Cellar works best when each account, room or job can enforce its own
-          rules. Independent cells can run on different servers. A transaction
-          stays within one cell, so changes across cells need coordination.{" "}
-          <Link
-            prefetch={false}
-            href="/docs/concepts/modeling/"
-            className="text-link"
-          >
-            Model your application <ArrowRight size={15} />
-          </Link>
-        </p>
-        <div className="tiles">
-          {paths.map(([url, name, text, Icon]) => (
-            <a href={href(url)} key={name}>
-              <Icon />
-              <h3>
-                {name}
-                <ArrowUpRight size={17} />
-              </h3>
-              <p>{text}</p>
-            </a>
-          ))}
-        </div>
-      </section>
+      <Views
+        home
+        views={[
+          { id: "use-cases", label: "Use cases", content: <UseCases /> },
+          { id: "cells", label: "Cell identity", content: <IdentityDemo /> },
+          {
+            id: "quickstart",
+            label: "Quickstart",
+            content: (
+              <section className="wrap start-panel" id="quickstart">
+                <div>
+                  <span className="eyebrow">Quickstart</span>
+                  <h2>
+                    What survives
+                    <br />a restart?
+                  </h2>
+                  <p>
+                    Run a local counter. Write once, restart the process and
+                    read the same name. The count should still be there.
+                  </p>
+                  <Link
+                    prefetch={false}
+                    className="text-link"
+                    href="/docs/start/quickstart/"
+                  >
+                    Open the walkthrough <ArrowRight size={16} />
+                  </Link>
+                </div>
+                <IntroCode />
+              </section>
+            ),
+          },
+          {
+            id: "handlers",
+            label: "Languages",
+            content: (
+              <section className="wrap start-panel" id="handlers">
+                <div>
+                  <span className="eyebrow">Inside a cell</span>
+                  <h2>Two writes arrive at once.</h2>
+                  <p>
+                    Both requests read 12. How do you keep one increment from
+                    overwriting the other? Compare a Rust transaction with
+                    checked writes in Python and TypeScript.
+                  </p>
+                  <Link
+                    prefetch={false}
+                    className="text-link"
+                    href="/docs/languages/"
+                  >
+                    Compare the handlers <ArrowRight size={16} />
+                  </Link>
+                </div>
+                <SourceExample panels={getArticle("languages").panels} />
+              </section>
+            ),
+          },
+          {
+            id: "durability",
+            label: "Durability",
+            content: <ReplicationDemo />,
+          },
+          {
+            id: "recipes",
+            label: "Primitives",
+            content: (
+              <section className="wrap start-panel" id="recipes">
+                <div>
+                  <span className="eyebrow">Primitive examples</span>
+                  <h2>Work that outlives a request.</h2>
+                  <p>
+                    Schedule a wake-up, queue a job or publish an event. Explore
+                    the SDK through working examples.
+                  </p>
+                  <Link
+                    prefetch={false}
+                    className="text-link"
+                    href="/docs/primitives/"
+                  >
+                    Browse all primitives <ArrowRight size={16} />
+                  </Link>
+                </div>
+                <SourceExample
+                  anchor="recipe"
+                  panels={examples.map(([id, label]) => ({
+                    ...getArticle("primitives/" + id).panels[0],
+                    label,
+                  }))}
+                  guides={examples.map(
+                    ([id]) => href("primitives/" + id) + "#try-it-locally",
+                  )}
+                />
+              </section>
+            ),
+          },
+          {
+            id: "guides",
+            label: "Guides",
+            content: (
+              <section className="wrap library" id="guides">
+                <h2>Is Cellar a good fit?</h2>
+                <p className="fit-summary">
+                  Cellar works best when each account, room or job can enforce
+                  its own rules. Independent cells can run on different servers.
+                  A transaction stays within one cell, so changes across cells
+                  need coordination.{" "}
+                  <Link
+                    prefetch={false}
+                    href="/docs/concepts/modeling/"
+                    className="text-link"
+                  >
+                    Model your application <ArrowRight size={15} />
+                  </Link>
+                </p>
+                <div className="tiles">
+                  {paths.map(([url, name, text, Icon]) => (
+                    <a href={href(url)} key={name}>
+                      <Icon />
+                      <h3>
+                        {name}
+                        <ArrowUpRight size={17} />
+                      </h3>
+                      <p>{text}</p>
+                    </a>
+                  ))}
+                </div>
+              </section>
+            ),
+          },
+        ]}
+      />
+      <ArticleTools />
     </main>
   );
 }

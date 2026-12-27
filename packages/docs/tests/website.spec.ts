@@ -1,4 +1,5 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+import { readFileSync } from "node:fs";
 import { test, expect } from "@playwright/test";
 import AxeBuilder from "@axe-core/playwright";
 
@@ -153,6 +154,7 @@ test("phone, tablet, desktop and reduced motion", async ({ page }) => {
 test("read without scripts", async ({ browser, baseURL }) => {
   const page = await browser.newPage({ javaScriptEnabled: false, baseURL });
   await page.goto("/docs/");
+  await expect(page.locator(".quick-steps")).toBeVisible();
   await expect(page.locator(".quick-steps")).toContainText(
     "dev examples/native-counter",
   );
@@ -162,6 +164,18 @@ test("read without scripts", async ({ browser, baseURL }) => {
     "What two of three means",
   );
   await expect(page.locator("pre").first()).toContainText("x-command-id");
+  await expect(page.locator("pre").first()).toBeVisible();
+  await page.goto("/docs/examples/");
+  await expect(page.locator(".directory .dir-grid a").last()).toBeVisible();
+  const { pages } = JSON.parse(
+    readFileSync(".generated/index-data.json", "utf8"),
+  );
+  const examples = pages.filter(({ slug }: { slug: string }) =>
+    slug.startsWith("examples/"),
+  );
+  await expect(page.locator(".directory .dir-grid a")).toHaveCount(
+    examples.length,
+  );
   await page.close();
 });
 test("accessibility scan", async ({ page }) => {
@@ -169,6 +183,8 @@ test("accessibility scan", async ({ page }) => {
     "/",
     "/docs/",
     "/docs/start/quickstart/",
+    "/docs/architecture/",
+    "/docs/primitives/cells/#try-it-locally",
     "/docs/concepts/cellularization/",
     "/docs/primitives/rpc/",
     "/docs/durability/quorum/",
@@ -195,6 +211,10 @@ test("keyboard diagram expansion and counter example", async ({ page }) => {
   await expect(page.getByText("alpha · 1")).toBeVisible();
   await page.getByRole("link", { name: "Run this counter locally" }).click();
   await expect(page).toHaveURL(/#1-run-the-counter$/);
+  await page
+    .locator(".guide-topic > summary")
+    .filter({ hasText: "See how it works" })
+    .click();
   const image = page.locator("[data-zoom]").first();
   await image.focus();
   await page.keyboard.press("Enter");
@@ -206,6 +226,7 @@ test("quickstarts switch projects and preserve the selected task in a shared lin
   page,
 }) => {
   await page.goto("/docs/");
+  await page.locator(".view-links a[href='#quickstart']").click();
   const start = page.locator("#quickstart");
   const commands = start.locator("pre");
   for (const [title, project, check, guide] of [
@@ -251,7 +272,7 @@ test("copy exactly the displayed command", async ({ page }) => {
     });
   });
   await page.goto("/docs/#quickstart-retries");
-  const credit = page.locator(".quick-command").nth(1);
+  const credit = page.locator("#quickstart .quick-command").nth(1);
   await expect(credit).toContainText("credit1");
   await credit.getByRole("button", { name: "Copy" }).click();
   await expect(page.locator("body")).toHaveAttribute(
@@ -259,6 +280,7 @@ test("copy exactly the displayed command", async ({ page }) => {
     await credit.locator("code").innerText(),
   );
   await page.goto("/docs/start/quickstart/");
+  await page.locator(".view-links a[href='#example-code']").click();
   const first = page.locator(".code").first();
   await first.getByRole("button", { name: "Copy" }).click();
   await expect(first.getByText("Copied")).toBeVisible();
@@ -304,6 +326,7 @@ test("read and share language examples, expand the project and reach the exercis
   page,
 }) => {
   await page.goto("/docs/primitives/cells/");
+  await page.locator(".view-links a[href='#example-code']").click();
   const code = page.locator("#example-code");
   await code.getByRole("button", { name: "Python" }).click();
   await expect(code.locator("pre")).toContainText("get_by_name");
@@ -369,6 +392,7 @@ test("change proof requirements and open a primitive exercise from home", async 
   await expect(proof.locator("figcaption")).toContainText("S3 proof satisfied");
   await proof.getByRole("slider").press("Home");
   await expect(proof.locator("figcaption")).toContainText("No majority");
+  await page.locator(".view-links a[href='#recipes']").click();
   await page.locator("#recipe").getByRole("button", { name: "Queues" }).click();
   await page.reload();
   await page.locator("#recipe").getByText("Try the Queues example").click();
@@ -379,6 +403,8 @@ test("filter the SDK index and expand a long reference table", async ({
   page,
 }) => {
   await page.goto("/docs/primitives/containers/");
+  await page.locator(".view-links a[href='#guide']").click();
+  await page.locator("#shared-group-contract").click();
   const group = page.locator(".symbol-filter").first();
   await group.locator("summary").click();
   await group.getByRole("searchbox").fill("container_provider_authority");
@@ -390,6 +416,8 @@ test("filter the SDK index and expand a long reference table", async ({
   await group.getByRole("searchbox").clear();
   await expect(group.locator("li:visible").first()).toBeVisible();
   await page.goto("/docs/reference/configuration/");
+  await page.locator(".view-links a[href='#guide']").click();
+  await page.locator("#actor").click();
   const block = page
     .locator(".reading-block")
     .filter({ has: page.locator("table") })
@@ -551,4 +579,115 @@ test("inspect a sequence diagram and explore a design record", async ({
   await topic.locator("summary").click();
   await topic.getByText("Read section", { exact: false }).click();
   await expect(page).toHaveURL(/#know-the-rules$/);
+});
+
+test("send requests to separate cells and reuse the local command", async ({
+  page,
+}) => {
+  await page.goto("/docs/");
+  const demo = page.locator("#try-counter");
+  const send = demo.getByRole("button", { name: "Send" });
+  await send.click();
+  await expect(demo.getByRole("status")).toContainText('{"count":1}');
+  await demo.getByRole("button", { name: /beta/ }).click();
+  await demo.getByLabel("HTTP method").selectOption("GET");
+  await expect(demo.locator("pre")).toHaveText(
+    "curl -sS http://127.0.0.1:9876/counters/beta",
+  );
+  await send.click();
+  await expect(demo.getByRole("status")).toContainText('{"count":0}');
+  await demo.getByRole("button", { name: /alpha/ }).click();
+  await send.click();
+  await expect(demo.getByRole("status")).toContainText('{"count":1}');
+  await demo.getByText("Reset").click();
+  await expect(demo.getByRole("button", { name: /alpha/ })).toContainText("0");
+  await demo.getByText("Start the server").click();
+  await expect(page.locator(".quick-steps")).toBeVisible();
+});
+
+test("distinguish a failed proof, a lost response and success", async ({
+  page,
+}) => {
+  await page.goto("/docs/architecture/");
+  const demo = page.locator("#trace-write");
+  const press = (name: string) =>
+    demo.getByRole("button", { name, exact: true }).click();
+  const status = demo.getByRole("status");
+  for (const outcome of ["Fail proof", "Lose reply", "Deliver reply"]) {
+    await press("Send POST");
+    await press("Commit locally");
+    await expect(status).toContainText("output gate holds");
+    await expect(demo.getByText("200 OK")).toHaveCount(0);
+    if (outcome !== "Fail proof") {
+      await press("Prove write");
+      await expect(status).toContainText("gate opens");
+    }
+    await press(outcome);
+    await expect(status).toContainText(
+      outcome === "Fail proof"
+        ? "may have survived"
+        : outcome === "Lose reply"
+          ? "blind retry"
+          : "received success",
+    );
+    await expect(demo.getByText("200 OK")).toHaveCount(
+      outcome === "Deliver reply" ? 1 : 0,
+    );
+    await press("Start again");
+  }
+});
+
+test("section links, browser history and deep links reveal the right view", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1366, height: 820 });
+  await page.goto("/docs/start/quickstart/");
+  await page.locator("aside a[href='#3-see-how-it-works']").click();
+  await expect(page.locator("[id='3-see-how-it-works']")).toBeInViewport();
+  await expect(page.locator("[data-zoom]").first()).toBeVisible();
+  await page.locator(".view-links a[href='#example-code']").click();
+  await expect(page.locator("#example-code")).toBeVisible();
+  await page.goBack();
+  await expect(page.locator("[data-zoom]").first()).toBeVisible();
+  await page.goForward();
+  await expect(page.locator("#example-code")).toBeVisible();
+  await page.setViewportSize({ width: 375, height: 800 });
+  await page.goto("/docs/reference/cli/#sql");
+  await expect(page.locator("#sql")).toBeInViewport();
+  await page.locator(".mobile-toc summary").click();
+  await page.locator(".mobile-toc a[href='#shared-flags']").click();
+  await expect(page.locator(".mobile-toc")).not.toHaveAttribute("open", "");
+  await expect(page.locator("#shared-flags")).toBeInViewport();
+  await page.locator("#shared-flags").click();
+  await expect(page.locator(".guide-topic").first()).not.toHaveAttribute(
+    "open",
+    "",
+  );
+  await page.locator(".mobile-toc summary").click();
+  await page.locator(".mobile-toc a[href='#shared-flags']").click();
+  await expect(page.locator(".guide-topic").first()).toHaveAttribute(
+    "open",
+    "",
+  );
+});
+
+test("directory pages survive reload and filters always start from page one", async ({
+  page,
+}) => {
+  await page.goto("/docs/examples/");
+  const directory = page.locator(".directory");
+  const links = directory.locator(".dir-grid a");
+  await expect(links).toHaveCount(8);
+  const first = await links.first().textContent();
+  await directory.getByLabel("Next results").click();
+  await expect(page).toHaveURL(/page=2/);
+  await expect(links.first()).not.toHaveText(first!);
+  const second = await links.first().textContent();
+  await page.reload();
+  await expect(links.first()).toHaveText(second!);
+  await directory.getByRole("searchbox").fill("FastAPI");
+  await expect(links.first()).toContainText("FastAPI");
+  await expect(page).not.toHaveURL(/page=2/);
+  await directory.getByText("Reset").click();
+  await expect(links.first()).toHaveText(first!);
 });
