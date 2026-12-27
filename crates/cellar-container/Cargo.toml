@@ -15,9 +15,9 @@ path = "lib.rs"
 
 [features]
 unkernel = ["tokio/process"]
+unkernel-wasmtime = ["tokio/process", "dep:tempfile", "dep:smoltcp", "dep:hickory-proto", "dep:ring", "dep:flate2", "dep:wasmtime", "wasmtime/cache", "dep:wasmparser", "dep:wasm-encoder"]
 unkernel-component = ["unkernel-wasmtime", "wasmtime/component-model"]
 unkernel-component-probe = ["unkernel-component", "wasmtime/wat"]
-unkernel-wasmtime = ["tokio/process", "dep:tempfile", "dep:smoltcp", "dep:hickory-proto", "dep:ring", "dep:flate2", "dep:wasmtime", "wasmtime/cache", "dep:wasmparser", "dep:wasm-encoder"]
 
 [dependencies]
 tempfile = { workspace = true, optional = true }
