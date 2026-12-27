@@ -31,6 +31,7 @@ pub mod hosting;
 pub(crate) mod inspection;
 mod inspection_identity;
 mod inspection_wire;
+mod json;
 mod leader_advice;
 pub(crate) mod mailbox;
 mod manifest;
@@ -57,6 +58,7 @@ pub(crate) mod rooted;
 pub(crate) mod runtime;
 pub(crate) mod snapshot;
 mod source_receipt_bank;
+mod spare_files;
 pub(crate) mod storage;
 #[cfg(test)]
 #[path = "../../tests/support/raft_storage_fault.rs"]

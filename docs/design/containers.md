@@ -67,6 +67,7 @@ A container never follows its cell to another node. How it ends depends on where
 | --- | --- | --- |
 | Local engine | The container is destroyed | The restarted node removes its leftovers before it serves requests |
 | Hosted | The new owner takes it over, through the cell's record | `reconcile` settles lost replies, and scheduled cleanup deletes expired sandboxes |
+| [unkernel](../../crates/cellar-container/unkernel.md) | The new owner starts fresh. The old guest expires. | The guest is lost |
 | Fenced controller | It keeps running, and the controller refuses the old leader | The controller reopens its saved state |
 
 ## How a lost reply stays safe

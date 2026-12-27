@@ -2,7 +2,7 @@
 
 //! Fair group turns, node-wide persistence batches and joined shutdown.
 
-use super::{park_deadlines::ParkDeadlines, *};
+use super::{deadlines::GroupDeadlines, *};
 use crate::raft::cell_groups::{
     owner::RootWork,
     root::{PreparedGroupManifest, RootBarriers},
@@ -10,7 +10,7 @@ use crate::raft::cell_groups::{
 use crate::raft::execution::{CellPreparedCommand, CellSubmissionOutcome};
 use crate::raft::performance::{Operation, Timer};
 use crate::raft::storage::{LogError, SyncReceipt};
-use cellar_logic::consensus::OperationId;
+use cellar_logic::consensus::{LogPosition, OperationId};
 use futures_util::{future::BoxFuture, stream::FuturesUnordered, StreamExt as _};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -52,6 +52,14 @@ fn wakes_parked_group(command: &Command, term: u64) -> bool {
     }
 }
 
+/// Send a message without a hand-over. A snapshot stays with the consumer of
+/// the events, which streams the checkpoint behind it.
+fn sent_to_peer(peers: &PeerSenderSlot, event: &CellGroupRuntimeEvent) -> bool {
+    matches!(&event.effect, Ok(CellGroupEffect::Message(message))
+        if message.get_msg_type() != ::raft::prelude::MessageType::MsgSnapshot)
+        && peers.get().is_some_and(|peers| peers.send(event))
+}
+
 fn append_demand(command: &Command) -> bool {
     match command {
         Command::Submit(..) | Command::Propose(_) | Command::ProposeAtTerm(..) => true,
@@ -76,6 +84,23 @@ fn admits_during_root_settlement(command: &Command) -> bool {
             | Command::ReadIndex(_)
             | Command::Unreachable(_)
     )
+}
+
+/// The bytes a request may add to the next Ready, if it can share a Raft
+/// cycle: appends and acknowledgements from peers, submissions, and the
+/// authority check that precedes one.
+fn cycle_bytes(command: &Command) -> Option<usize> {
+    use ::raft::prelude::MessageType::*;
+    match command {
+        Command::Step(message) => matches!(
+            message.get_msg_type(),
+            MsgAppend | MsgAppendResponse | MsgHeartbeat | MsgHeartbeatResponse
+        )
+        .then(|| protobuf::Message::compute_size(message) as usize),
+        Command::Submit(prepared, ..) => Some(prepared.bytes().len()),
+        Command::IndependentCell(_) => Some(0),
+        _ => None,
+    }
 }
 
 // When Ready persistence stalls, a heartbeat already in the FIFO can
@@ -140,6 +165,8 @@ struct Group {
     root_waiters: Vec<(u64, Request)>,
     // One lazy subscription per group, shared by its accepted proposals.
     apply_progress: Option<tokio::sync::watch::Sender<ApplyProgress>>,
+    // Submitters waiting for their accepted entry to apply.
+    applied: Vec<(LogPosition, AppliedNotice)>,
     // One status per current peer, retaining node-wide hint item/byte admission.
     snapshot_hints: BTreeMap<u64, (bool, Permit)>,
     inbound: Arc<Budget>,
@@ -159,6 +186,16 @@ struct Group {
 
 impl Group {
     fn push_deferred(&mut self, request: Request, log: &ReplicaLog) {
+        if matches!(
+            request.command,
+            Command::IndependentCell(_) | Command::Submit(..)
+        ) && self.owner.replication_admitted()
+        {
+            tracing::trace!(target: "cellar::raft::pipeline",
+                submit = matches!(request.command, Command::Submit(..)),
+                queued = self.deferred.len(), eligible = self.owner.pipeline_ready(0),
+                "producer queued during append");
+        }
         self.deferred.push_back(request);
         self.observe_settlement_wait(log);
     }
@@ -188,8 +225,14 @@ impl Group {
     }
 
     fn pop_deferred(&mut self) -> Option<Request> {
-        let request = self.deferred.pop_front()?;
-        self.read_collection_remaining = self.read_collection_remaining.saturating_sub(1);
+        self.take_deferred(0)
+    }
+
+    fn take_deferred(&mut self, index: usize) -> Option<Request> {
+        let request = self.deferred.remove(index)?;
+        if index < self.read_collection_remaining {
+            self.read_collection_remaining -= 1;
+        }
         Some(request)
     }
 
@@ -203,7 +246,11 @@ impl Group {
             .map_or(0, |position| position + 1);
     }
 
-    fn submit_queued(&mut self, prepared: CellPreparedCommand) -> Result<Response, RuntimeError> {
+    fn submit_queued(
+        &mut self,
+        prepared: CellPreparedCommand,
+        notice: Option<AppliedNotice>,
+    ) -> Result<Response, RuntimeError> {
         let result = self.owner.submit(prepared).map(Response::Submission);
         if !matches!(
             &result,
@@ -211,19 +258,20 @@ impl Group {
         ) {
             return result;
         }
+        self.await_applied(&result, notice);
         // Collect only the already admitted adjacent prefix, within the same
         // item/byte envelope as reads. Do not wait for arrivals or cross a read,
         // peer step or control request. Every producer still enters the owner
         // independently, retaining its identity, capacity and refusal checks.
         for _ in 1..GROUP_REQUEST_BATCH {
             if !self.deferred.front().is_some_and(|request| {
-                matches!(&request.command, Command::Submit(prepared, _)
-                        if self.owner.can_batch_submission(prepared.bytes().len()))
+                matches!(&request.command, Command::Submit(prepared, ..)
+                        if self.owner.can_batch_input(prepared.bytes().len()))
             }) {
                 break;
             }
             let Request {
-                command: Command::Submit(prepared, retained),
+                command: Command::Submit(prepared, retained, notice),
                 reply,
                 _permit,
                 inbound,
@@ -237,6 +285,7 @@ impl Group {
                 &submitted,
                 Ok(Response::Submission(CellSubmissionOutcome::Accepted(_)))
             );
+            self.await_applied(&submitted, notice);
             drop(retained);
             drop(_permit);
             drop(inbound);
@@ -248,11 +297,135 @@ impl Group {
         result
     }
 
+    fn higher_term_queued(&self, term: u64) -> bool {
+        self.deferred.iter().any(|request| {
+            matches!(
+                &request.command,
+                Command::Step(peer) | Command::Checkpoint(peer, _) if peer.term > term
+            )
+        })
+    }
+
+    // Responses to a staged append may arrive between two persistence
+    // tickets. Recheck them once on admission with the same fences as live
+    // traffic. No other deferred command may run on this path.
+    fn resume_append_responses(&mut self) {
+        let Ok(progress) = self.owner.apply_progress() else {
+            return;
+        };
+        if self.higher_term_queued(progress.term.get()) {
+            return;
+        }
+        let mut index = 0;
+        while let Some(request) = self.deferred.get(index) {
+            if !matches!(&request.command, Command::Step(peer)
+                if self.owner.can_step_append_response(peer))
+            {
+                index += 1;
+                continue;
+            }
+            let request = self.take_deferred(index).expect("queued response");
+            self.step_response(request);
+            if self.failed.is_some() {
+                break;
+            }
+        }
+    }
+
+    fn step_response(&mut self, mut request: Request) {
+        let (Command::AdmitStep(message) | Command::Step(message)) = &mut request.command else {
+            unreachable!("checked append response")
+        };
+        if let Err(error) = self.owner.validate_message(message) {
+            reply(request, Err(error));
+            return;
+        }
+        let result = self.owner.step_append_response(std::mem::take(message));
+        if let Err(error) = &result {
+            self.fail(error.clone());
+        }
+        reply(request, result.map(|()| Response::Unit));
+    }
+
+    /// Keep FIFO order among requests. A previous append can leave redundant
+    /// responses in front of the next producer. Leave those responses queued
+    /// without passing any read, control request or higher-term evidence.
+    fn pipeline_request(&self) -> Option<usize> {
+        use crate::application::consensus::group_protocol::CellGroupEntry;
+        use ::raft::prelude::MessageType::{MsgAppendResponse, MsgHeartbeatResponse};
+        if self.retiring
+            || self.pending.is_some()
+            || self.settled.is_some()
+            || self.covered.is_some()
+            || self.park_write.is_some()
+            || !self.owner.replication_admitted()
+        {
+            return None;
+        }
+        let index = self.deferred.iter().position(|request| {
+            !matches!(
+                &request.command,
+                Command::Step(peer) if !peer.reject &&
+                    matches!(peer.get_msg_type(), MsgAppendResponse | MsgHeartbeatResponse)
+            )
+        })?;
+        let bytes = match &self.deferred[index].command {
+            Command::IndependentCell(_) => 0,
+            Command::Submit(prepared, ..) if CellGroupEntry::is_mutation(prepared.bytes()) => {
+                prepared.bytes().len()
+            }
+            _ => return None,
+        };
+        let term = self.owner.apply_progress().ok()?.term.get();
+        if self.higher_term_queued(term) {
+            return None;
+        }
+        self.owner.pipeline_ready(bytes).then_some(index)
+    }
+
+    /// Keep an accepted submission's notice until its entry applies.
+    fn await_applied(
+        &mut self,
+        submitted: &Result<Response, RuntimeError>,
+        notice: Option<AppliedNotice>,
+    ) {
+        if let (Ok(Response::Submission(CellSubmissionOutcome::Accepted(accepted))), Some(notice)) =
+            (submitted, notice)
+        {
+            self.applied.push((accepted.position, notice));
+        }
+    }
+
+    /// Answer each submitter whose entry applied, and drop each one this group
+    /// can no longer answer, so that it asks for itself.
+    fn answer_applied(&mut self) {
+        let parked = self.owner.park_fenced() || self.park_write.is_some();
+        let mut index = 0;
+        while index < self.applied.len() {
+            let (position, notice) = &self.applied[index];
+            let authority = if parked || notice.then.is_closed() {
+                Err(RuntimeError::StaleCompletion)
+            } else {
+                self.owner.applied_authority(*position, &notice.cell)
+            };
+            if matches!(authority, Ok(None)) {
+                index += 1;
+                continue;
+            }
+            let (_, notice) = self.applied.swap_remove(index);
+            if let Ok(Some(authority)) = authority {
+                notice.then.applied(authority);
+            }
+        }
+    }
+
     fn wake(&mut self, history: GroupHistory, order: &mut VecDeque<GroupHistory>) {
         if !self.queued
             && (!self.owner.waiting()
                 || self.failed.is_some()
                 || self.owner.replication_pending()
+                || self.pipeline_request().is_some()
+                || (self.completion.is_some() && self.owner.replicated_apply())
                 || (self.pending.is_some() || self.settled.is_some())
                     && self.owner.replication_admitted())
         {
@@ -280,6 +453,7 @@ impl Group {
     fn fail(&mut self, error: RuntimeError) {
         self.owner.revoke_execution();
         self.apply_progress = None;
+        self.applied.clear();
         self.failed = Some(error.clone());
         self.pending = Some(Err(error.clone()));
         self.settled = None;
@@ -493,12 +667,16 @@ pub(super) struct Worker {
     domain: crate::asyncrt::DomainToken,
     groups: BTreeMap<GroupHistory, Group>,
     ticking: BTreeSet<GroupHistory>,
-    park_deadlines: ParkDeadlines,
+    /// Wall time when a parked group's next effect is due.
+    park_deadlines: GroupDeadlines,
+    /// Monotonic time when a group must announce its last commit.
+    commit_deadlines: GroupDeadlines,
     // Every physical roster insertion changes the scan token. Future detach
     // paths must also advance it, so an ABA roster cannot validate a sample.
     roster_revision: u64,
     order: VecDeque<GroupHistory>,
     writes: VecDeque<GroupHistory>,
+    peers: PeerSenderSlot,
     events: mpsc::Sender<CellGroupRuntimeEvent>,
     outbox: VecDeque<CellGroupRuntimeEvent>,
     output: Arc<Budget>,
@@ -532,6 +710,7 @@ impl Worker {
         options: RaftRuntimeOptions,
         domain: crate::asyncrt::DomainToken,
         events: mpsc::Sender<CellGroupRuntimeEvent>,
+        peers: PeerSenderSlot,
     ) -> Self {
         let performance = log.performance();
         Self {
@@ -543,10 +722,12 @@ impl Worker {
             domain,
             groups: BTreeMap::new(),
             ticking: BTreeSet::new(),
-            park_deadlines: ParkDeadlines::default(),
+            park_deadlines: GroupDeadlines::default(),
+            commit_deadlines: GroupDeadlines::default(),
             roster_revision: 0,
             order: VecDeque::new(),
             writes: VecDeque::new(),
+            peers,
             events,
             outbox: VecDeque::new(),
             inflight: None,
@@ -573,12 +754,25 @@ impl Worker {
         if group.failed.is_some() {
             self.ticking.remove(&history);
             self.park_deadlines.remove(&history);
+            self.commit_deadlines.remove(&history);
+        } else {
+            if let Some(due) = group.owner.commit_news_due() {
+                // A deadline stays when a later write has announced the commit.
+                self.commit_deadlines.set(history, Some(due));
+            }
+            // A retiring group refuses new work, including to route it.
+            if !group.retiring {
+                group.owner.share_state();
+            }
         }
         if let Some(tx) = &group.apply_progress {
             match group.owner.apply_progress() {
                 Ok(next) if !tx.is_closed() => next.publish(tx),
                 _ => group.apply_progress = None,
             }
+        }
+        if !group.applied.is_empty() {
+            group.answer_applied();
         }
         let usage = group.usage();
         self.ready = self.ready - group.usage.0 + usage.0;
@@ -665,6 +859,7 @@ impl Worker {
                 park_write: None,
                 root_waiters: Vec::new(),
                 apply_progress: None,
+                applied: Vec::new(),
                 snapshot_hints: BTreeMap::new(),
                 inbound: Budget::new(
                     (self.options.max_request_bytes / 4).max(self.options.max_message_bytes + 4096),
@@ -993,6 +1188,18 @@ impl Worker {
             let _ = answer.send(Ok(Response::Unit));
             return;
         }
+        // Resolve same-term replication while the leader's own append waits
+        // for disk. Keep every other protocol change on the ordered path.
+        if let Command::AdmitStep(message) | Command::Step(message) = &request.command {
+            if group.owner.can_step_append_response(message)
+                && !group.higher_term_queued(message.term)
+            {
+                group.step_response(request);
+                group.wake(history, &mut self.order);
+                self.refresh(history);
+                return;
+            }
+        }
         let admission_only = match &request.command {
             Command::AdmitStep(message) => {
                 if let Err(error) = group.owner.validate_message(message) {
@@ -1099,6 +1306,7 @@ impl Worker {
         group.snapshot_hints.clear();
         self.ticking.remove(&history);
         self.park_deadlines.remove(&history);
+        self.commit_deadlines.remove(&history);
         if let Some(request) = group.covered.take() {
             reply(request, Err(RuntimeError::NotReady));
         }
@@ -1179,6 +1387,29 @@ impl Worker {
             .map(|deadline| now.saturating_add(deadline.saturating_sub(wall))))
     }
 
+    /// Announce each commit that no later write has announced in time.
+    fn announce_commits(&mut self) -> Result<(), RuntimeError> {
+        if self.commit_deadlines.next().is_none() {
+            return Ok(());
+        }
+        let now = self.domain.mono_ms().map_err(|_| RuntimeError::Closed)?;
+        while let Some(history) = self.commit_deadlines.pop_due(now) {
+            let Some(group) = self.groups.get_mut(&history) else {
+                continue;
+            };
+            if group.failed.is_some() || group.retiring {
+                continue;
+            }
+            if group.owner.announce_commits(now) {
+                group.wake(history, &mut self.order);
+            }
+            if let Some(due) = group.owner.commit_news_due() {
+                self.commit_deadlines.set(history, Some(due));
+            }
+        }
+        Ok(())
+    }
+
     /// Schedule only eligible histories in the current physical batch, once
     /// their exact tickets are admitted. Empty waiting groups stay asleep.
     fn wake_admitted_replication(&mut self) -> Result<(), RuntimeError> {
@@ -1188,6 +1419,9 @@ impl Worker {
         self.replication_admissions
             .retain(|history| match groups.get_mut(history) {
                 Some(group) if group.failed.is_some() || group.owner.replication_admitted() => {
+                    if group.failed.is_none() && !group.deferred.is_empty() {
+                        group.resume_append_responses();
+                    }
                     group.wake(*history, order);
                     false
                 }
@@ -1281,9 +1515,12 @@ impl Worker {
                         made = true;
                     }
                 }
-                if collect && group.owner.idle() && group.pending.is_none() {
+                let pipeline = group.pipeline_request();
+                if collect && (group.owner.idle() || pipeline.is_some()) && group.pending.is_none()
+                {
                     let collecting_reads = group.read_collection_remaining != 0;
-                    if group.tick
+                    if pipeline.is_none()
+                        && group.tick
                         && tick_first(
                             &mut group.tick_yielded,
                             group.deferred.front().map(|request| &request.command),
@@ -1301,198 +1538,229 @@ impl Worker {
                             }
                             Err(error) => group.fail(error),
                         }
-                    } else if group.can_admit_front() {
-                        let request = group.pop_deferred().expect("admissible deferred request");
-                        let Request {
-                            command,
-                            reply: answer,
-                            _permit,
-                            inbound,
-                            ..
-                        } = request;
-                        let mut answer = Some(answer);
-                        let new_read = matches!(command, Command::ReadIndex(_))
-                            || matches!(&command, Command::Read(request) if request.kind.linearizable())
-                            || matches!(&command, Command::Step(m) if m.get_msg_type()==::raft::prelude::MessageType::MsgReadIndex);
-                        let result = if new_read && self.reads >= self.options.max_pending_reads {
-                            Err(RuntimeError::Overloaded)
-                        } else {
-                            match command {
-                                Command::Read(request) => {
-                                    let coalescible = request.kind.cell_linearizable();
-                                    let now =
-                                        self.domain.mono_ms().map_err(|_| RuntimeError::Closed)?;
-                                    self.cell_reads.start(
-                                        history,
-                                        &mut group.owner,
-                                        *request,
-                                        answer.take().expect("read reply"),
-                                        now,
-                                    );
-                                    if coalescible {
-                                        if !collecting_reads {
-                                            group.collect_queued_reads();
-                                        }
-                                        // Preserve queue order and the existing
-                                        // 32-item group envelope. Adjacent reads
-                                        // can be collected in the same turn.
-                                        for _ in 1..GROUP_REQUEST_BATCH {
-                                            if !group.deferred.front().is_some_and(|request| {
-                                                matches!(&request.command, Command::Read(read) if read.kind.cell_linearizable())
-                                            }) {
-                                                break;
+                    } else {
+                        // Peer traffic, submissions and authority checks queued
+                        // before this group's next Raft cycle join it, so one
+                        // log write carries them instead of each waiting out a
+                        // write of its own. The Ready they share stays within
+                        // the same allowance as adjacent submissions.
+                        let mut admitted = 0;
+                        while admitted < GROUP_REQUEST_BATCH
+                            && (admitted == 0 || pipeline.is_none())
+                            && group.can_admit_front()
+                            && (admitted == 0
+                                || group.deferred.front().is_some_and(|request| {
+                                    cycle_bytes(&request.command)
+                                        .is_some_and(|bytes| group.owner.can_batch_input(bytes))
+                                }))
+                        {
+                            admitted += 1;
+                            let request = group
+                                .take_deferred(pipeline.unwrap_or(0))
+                                .expect("admissible deferred request");
+                            let Request {
+                                command,
+                                reply: answer,
+                                _permit,
+                                inbound,
+                                ..
+                            } = request;
+                            let mut answer = Some(answer);
+                            let new_read = matches!(command, Command::ReadIndex(_))
+                                || matches!(&command, Command::Read(request) if request.kind.linearizable())
+                                || matches!(&command, Command::Step(m) if m.get_msg_type()==::raft::prelude::MessageType::MsgReadIndex);
+                            let result = if new_read && self.reads >= self.options.max_pending_reads
+                            {
+                                Err(RuntimeError::Overloaded)
+                            } else {
+                                match command {
+                                    Command::Read(request) => {
+                                        let coalescible = request.kind.cell_linearizable();
+                                        let now = self
+                                            .domain
+                                            .mono_ms()
+                                            .map_err(|_| RuntimeError::Closed)?;
+                                        self.cell_reads.start(
+                                            history,
+                                            &mut group.owner,
+                                            *request,
+                                            answer.take().expect("read reply"),
+                                            now,
+                                        );
+                                        if coalescible {
+                                            if !collecting_reads {
+                                                group.collect_queued_reads();
                                             }
-                                            let Request {
-                                                command: Command::Read(read),
-                                                reply,
-                                                ..
-                                            } = group.pop_deferred().expect("queued cohort read")
-                                            else {
-                                                unreachable!("checked cohort read");
-                                            };
-                                            self.cell_reads.start(
-                                                history,
-                                                &mut group.owner,
-                                                *read,
-                                                reply,
-                                                now,
-                                            );
+                                            // Preserve queue order and the existing
+                                            // 32-item group envelope. Adjacent reads
+                                            // can be collected in the same turn.
+                                            for _ in 1..GROUP_REQUEST_BATCH {
+                                                if !group.deferred.front().is_some_and(|request| {
+                                                    matches!(&request.command, Command::Read(read) if read.kind.cell_linearizable())
+                                                }) {
+                                                    break;
+                                                }
+                                                let Request {
+                                                    command: Command::Read(read),
+                                                    reply,
+                                                    ..
+                                                } = group
+                                                    .pop_deferred()
+                                                    .expect("queued cohort read")
+                                                else {
+                                                    unreachable!("checked cohort read");
+                                                };
+                                                self.cell_reads.start(
+                                                    history,
+                                                    &mut group.owner,
+                                                    *read,
+                                                    reply,
+                                                    now,
+                                                );
+                                            }
+                                        }
+                                        Ok(Response::Unit)
+                                    }
+                                    Command::Execution(cell) => group
+                                        .owner
+                                        .begin_private_startup_election(&cell)
+                                        .and_then(|_| group.owner.execution_authority(&cell))
+                                        .map(|authority| Response::Execution(Box::new(authority))),
+                                    Command::IndependentCell(cell) => group
+                                        .owner
+                                        .independent_cell_authority(&cell)
+                                        .map(|authority| Response::Execution(Box::new(authority))),
+                                    Command::NextEffect { now, after } => group
+                                        .owner
+                                        .next_effect(now, after.as_ref())
+                                        .map(|authority| {
+                                            Response::NextEffect(authority.map(Box::new))
+                                        }),
+                                    Command::Enrollment(cell) => group
+                                        .owner
+                                        .begin_private_startup_election(&cell)
+                                        .and_then(|_| group.owner.enrollment_authority(cell))
+                                        .map(|authority| Response::Enrollment(Box::new(authority))),
+                                    Command::EnrollmentState(cell) => group
+                                        .owner
+                                        .enrollment_state(cell)
+                                        .map(|state| Response::EnrollmentState(Box::new(state))),
+                                    Command::Reconciliation(cell) => group
+                                        .owner
+                                        .reconciliation_authority(&cell)
+                                        .map(|authority| {
+                                            Response::Reconciliation(Box::new(authority))
+                                        }),
+                                    Command::ActivateRecovery(permit) => {
+                                        group.owner.activate_recovery(*permit).map(|result| {
+                                            Response::RecoveryActivation(Box::new(result))
+                                        })
+                                    }
+                                    Command::ActivateTransfer(permit) => group
+                                        .owner
+                                        .activate_transfer(*permit)
+                                        .map(Response::TransferActivation),
+                                    Command::RetireSource(permit) => group
+                                        .owner
+                                        .retire_source(*permit)
+                                        .map(Response::SourceRetirement),
+                                    Command::PreparePark(request) => {
+                                        if self.cell_reads.busy(history)
+                                            || group.completion.is_some()
+                                        {
+                                            Err(RuntimeError::NotReady)
+                                        } else {
+                                            group
+                                                .owner
+                                                .prepare_park(request)
+                                                .map(Response::ParkPrepared)
                                         }
                                     }
-                                    Ok(Response::Unit)
-                                }
-                                Command::Execution(cell) => group
-                                    .owner
-                                    .begin_private_startup_election(&cell)
-                                    .and_then(|_| group.owner.execution_authority(&cell))
-                                    .map(|authority| Response::Execution(Box::new(authority))),
-                                Command::IndependentCell(cell) => group
-                                    .owner
-                                    .independent_cell_authority(&cell)
-                                    .map(|authority| Response::Execution(Box::new(authority))),
-                                Command::NextEffect { now, after } => group
-                                    .owner
-                                    .next_effect(now, after.as_ref())
-                                    .map(|authority| Response::NextEffect(authority.map(Box::new))),
-                                Command::Enrollment(cell) => group
-                                    .owner
-                                    .begin_private_startup_election(&cell)
-                                    .and_then(|_| group.owner.enrollment_authority(cell))
-                                    .map(|authority| Response::Enrollment(Box::new(authority))),
-                                Command::EnrollmentState(cell) => group
-                                    .owner
-                                    .enrollment_state(cell)
-                                    .map(|state| Response::EnrollmentState(Box::new(state))),
-                                Command::Reconciliation(cell) => group
-                                    .owner
-                                    .reconciliation_authority(&cell)
-                                    .map(|authority| Response::Reconciliation(Box::new(authority))),
-                                Command::ActivateRecovery(permit) => group
-                                    .owner
-                                    .activate_recovery(*permit)
-                                    .map(|result| Response::RecoveryActivation(Box::new(result))),
-                                Command::ActivateTransfer(permit) => group
-                                    .owner
-                                    .activate_transfer(*permit)
-                                    .map(Response::TransferActivation),
-                                Command::RetireSource(permit) => group
-                                    .owner
-                                    .retire_source(*permit)
-                                    .map(Response::SourceRetirement),
-                                Command::PreparePark(request) => {
-                                    if self.cell_reads.busy(history) || group.completion.is_some() {
-                                        Err(RuntimeError::NotReady)
-                                    } else {
-                                        group
-                                            .owner
-                                            .prepare_park(request)
-                                            .map(Response::ParkPrepared)
+                                    Command::FencePark {
+                                        generation,
+                                        term,
+                                        deadline,
+                                    } => group
+                                        .owner
+                                        .fence_managed_park(generation, term, deadline)
+                                        .map(|()| Response::Unit),
+                                    Command::SealSource(permit) => group
+                                        .owner
+                                        .seal_source(*permit)
+                                        .map(|result| Response::SourceSeal(Box::new(result))),
+                                    Command::Configure(change) => {
+                                        group.owner.configure(change).map(Response::Proposal)
                                     }
+                                    Command::TransferLeader(member) => {
+                                        group.owner.transfer_leader(member).map(|()| Response::Unit)
+                                    }
+                                    Command::TransferLeadership(transfer) => group
+                                        .owner
+                                        .transfer_leadership(transfer)
+                                        .map(|()| Response::Unit),
+                                    Command::TransferLeadershipBefore(transfer, deadline) => self
+                                        .domain
+                                        .mono_ms()
+                                        .map_err(|_| RuntimeError::Closed)
+                                        .and_then(|now| {
+                                            if now >= deadline {
+                                                return Err(RuntimeError::DeadlineExceeded);
+                                            }
+                                            group.owner.transfer_leadership(transfer)
+                                        })
+                                        .map(|()| Response::Unit),
+                                    Command::RestartLeadership(check) => self
+                                        .domain
+                                        .mono_ms()
+                                        .map_err(|_| RuntimeError::Closed)
+                                        .and_then(|now| {
+                                            crate::raft::restart_leadership::check_gate(
+                                                &self.log, now, &check,
+                                            )
+                                        })
+                                        .and_then(|()| group.owner.restart_leadership(*check))
+                                        .map(|()| Response::Unit),
+                                    Command::Campaign => {
+                                        group.owner.campaign().map(|()| Response::Unit)
+                                    }
+                                    Command::PublishCheckpoint(checkpoint) => group
+                                        .owner
+                                        .publish_checkpoint(checkpoint)
+                                        .map(|()| Response::Unit),
+                                    Command::Checkpoint(message, checkpoint) => group
+                                        .owner
+                                        .step_checkpoint(message, checkpoint)
+                                        .map(Response::Checkpoint),
+                                    Command::Step(message) => {
+                                        group.owner.step(message).map(|()| Response::Unit)
+                                    }
+                                    Command::Propose(data) => {
+                                        group.owner.propose(data).map(Response::Proposal)
+                                    }
+                                    Command::ProposeAtTerm(term, data) => group
+                                        .owner
+                                        .propose_at_term(term, data)
+                                        .map(Response::Proposal),
+                                    Command::Submit(prepared, _retained, notice) => {
+                                        group.submit_queued(prepared, notice)
+                                    }
+                                    Command::Unreachable(member) => group
+                                        .owner
+                                        .report_unreachable(member)
+                                        .map(|_| Response::Unit),
+                                    Command::ReadIndex(context) => {
+                                        group.owner.read_index(context).map(|()| Response::Unit)
+                                    }
+                                    _ => Err(RuntimeError::Protocol("ordinary queue".into())),
                                 }
-                                Command::FencePark {
-                                    generation,
-                                    term,
-                                    deadline,
-                                } => group
-                                    .owner
-                                    .fence_managed_park(generation, term, deadline)
-                                    .map(|()| Response::Unit),
-                                Command::SealSource(permit) => group
-                                    .owner
-                                    .seal_source(*permit)
-                                    .map(|result| Response::SourceSeal(Box::new(result))),
-                                Command::Configure(change) => {
-                                    group.owner.configure(change).map(Response::Proposal)
-                                }
-                                Command::TransferLeader(member) => {
-                                    group.owner.transfer_leader(member).map(|()| Response::Unit)
-                                }
-                                Command::TransferLeadership(transfer) => group
-                                    .owner
-                                    .transfer_leadership(transfer)
-                                    .map(|()| Response::Unit),
-                                Command::TransferLeadershipBefore(transfer, deadline) => self
-                                    .domain
-                                    .mono_ms()
-                                    .map_err(|_| RuntimeError::Closed)
-                                    .and_then(|now| {
-                                        if now >= deadline {
-                                            return Err(RuntimeError::DeadlineExceeded);
-                                        }
-                                        group.owner.transfer_leadership(transfer)
-                                    })
-                                    .map(|()| Response::Unit),
-                                Command::RestartLeadership(check) => self
-                                    .domain
-                                    .mono_ms()
-                                    .map_err(|_| RuntimeError::Closed)
-                                    .and_then(|now| {
-                                        crate::raft::restart_leadership::check_gate(
-                                            &self.log, now, &check,
-                                        )
-                                    })
-                                    .and_then(|()| group.owner.restart_leadership(*check))
-                                    .map(|()| Response::Unit),
-                                Command::Campaign => {
-                                    group.owner.campaign().map(|()| Response::Unit)
-                                }
-                                Command::PublishCheckpoint(checkpoint) => group
-                                    .owner
-                                    .publish_checkpoint(checkpoint)
-                                    .map(|()| Response::Unit),
-                                Command::Checkpoint(message, checkpoint) => group
-                                    .owner
-                                    .step_checkpoint(message, checkpoint)
-                                    .map(Response::Checkpoint),
-                                Command::Step(message) => {
-                                    group.owner.step(message).map(|()| Response::Unit)
-                                }
-                                Command::Propose(data) => {
-                                    group.owner.propose(data).map(Response::Proposal)
-                                }
-                                Command::ProposeAtTerm(term, data) => group
-                                    .owner
-                                    .propose_at_term(term, data)
-                                    .map(Response::Proposal),
-                                Command::Submit(prepared, _retained) => {
-                                    group.submit_queued(prepared)
-                                }
-                                Command::Unreachable(member) => group
-                                    .owner
-                                    .report_unreachable(member)
-                                    .map(|_| Response::Unit),
-                                Command::ReadIndex(context) => {
-                                    group.owner.read_index(context).map(|()| Response::Unit)
-                                }
-                                _ => Err(RuntimeError::Protocol("ordinary queue".into())),
+                            };
+                            drop(_permit);
+                            drop(inbound);
+                            if let Some(answer) = answer {
+                                let _ = answer.send(result);
                             }
-                        };
-                        drop(_permit);
-                        drop(inbound);
-                        if let Some(answer) = answer {
-                            let _ = answer.send(result);
+                            made = true;
                         }
-                        made = true;
                     }
                 }
                 if group.write.is_none()
@@ -1573,11 +1841,16 @@ impl Worker {
                     if let Ok(CellGroupEffect::Apply(work)) = &mut pending {
                         work.ticket.admission = Some(permit.clone());
                     }
-                    self.outbox.push_back(CellGroupRuntimeEvent {
+                    let event = CellGroupRuntimeEvent {
                         group: history,
                         effect: pending,
                         _permit: permit,
-                    });
+                    };
+                    // The consumer of the events tells Raft about a message
+                    // that could not be sent, so it gets every refused one.
+                    if !sent_to_peer(&self.peers, &event) {
+                        self.outbox.push_back(event);
+                    }
                     made = true;
                 } else {
                     group.pending = Some(pending);
@@ -1934,6 +2207,7 @@ impl Worker {
                 }
             }
             let wake_at = self.schedule_park_wakes()?;
+            self.announce_commits()?;
             self.wake_admitted_replication()?;
             let mut made = self.progress()?;
             made |= self.settle_writes()? | self.start_batch()? | self.flush();
@@ -2110,6 +2384,10 @@ impl Worker {
                 .deadline()
                 .map_or(deadline, |read| deadline.min(read));
             let deadline = wake_at.map_or(deadline, |wake| deadline.min(wake));
+            let deadline = self
+                .commit_deadlines
+                .next()
+                .map_or(deadline, |due| deadline.min(due));
             let timer = self
                 .domain
                 .sleep_until(deadline)
@@ -2193,5 +2471,47 @@ impl Worker {
         let operation = self.operation()?;
         self.log.persist_cells(operation, Vec::new()).await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ::raft::prelude::{Message, MessageType};
+    use cellar_logic::consensus::{ClusterId, GroupId, IncarnationId, NamespaceId};
+
+    struct Peers;
+
+    impl PeerSender for Peers {
+        fn send(&self, _: &CellGroupRuntimeEvent) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a_snapshot_and_a_failure_stay_with_the_events() {
+        let budget = Budget::new(1, 1);
+        let permit = Arc::new(budget.acquire(1).unwrap());
+        let event = |effect| CellGroupRuntimeEvent {
+            group: GroupHistory {
+                cluster: ClusterId::new([1; 16]).unwrap(),
+                namespace: NamespaceId::new([2; 16]).unwrap(),
+                group: GroupId::new([3; 16]).unwrap(),
+                incarnation: IncarnationId::new([4; 16]).unwrap(),
+            },
+            effect,
+            _permit: permit.clone(),
+        };
+        let message = |kind| {
+            let mut message = Message::default();
+            message.set_msg_type(kind);
+            event(Ok(CellGroupEffect::Message(message)))
+        };
+        let peers = PeerSenderSlot::default();
+        assert!(!sent_to_peer(&peers, &message(MessageType::MsgAppend)));
+        assert!(peers.set(Box::new(Peers)).is_ok());
+        assert!(sent_to_peer(&peers, &message(MessageType::MsgAppend)));
+        assert!(!sent_to_peer(&peers, &message(MessageType::MsgSnapshot)));
+        assert!(!sent_to_peer(&peers, &event(Err(RuntimeError::Closed))));
     }
 }

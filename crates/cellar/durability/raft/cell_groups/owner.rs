@@ -4,6 +4,7 @@
 //! effects; this owner performs no image I/O and starts no per-cell tasks.
 
 use super::{
+    commit_news::{CommitNews, HOLD_MS},
     hibernate::{
         LocalParkChange, LocalParkRecord, ParkAcknowledgement, ParkPreparation, ParkPrepareRequest,
         MAX_PARK_NEGOTIATION_MS,
@@ -17,6 +18,7 @@ use crate::application::consensus::group_protocol::{
 use crate::raft::{
     cache::{ConsensusStorage, GroupLog, GroupWrite, SnapshotChange},
     completion::{entry_digest, entry_position, RuntimeError},
+    leader_advice::LeaderAdvice,
     options::RaftRuntimeOptions,
     storage::ReplicaLog,
 };
@@ -90,6 +92,9 @@ pub struct CellGroupTicket {
     // commit-only metadata joins the applied-root sync. This is not serving
     // authority and is never restored from disk or accepted from a peer.
     pending_commit: Option<HardState>,
+    // Only for preparation of this exact quorum-committed entry while this
+    // owner still has its append in flight. Never reconstructed on restart.
+    replicated: Option<Arc<Entry>>,
     pub(super) admission: Option<Arc<crate::raft::budget::Permit>>,
     pub(crate) preparation: Option<Arc<crate::raft::budget::Permit>>,
     pub(crate) prepared_image: Option<Arc<crate::raft::execution::CellPreparedImage>>,
@@ -111,6 +116,10 @@ impl CellGroupTicket {
         self.position
     }
 
+    pub(super) fn waits_for_local_append(&self) -> bool {
+        self.replicated.is_some()
+    }
+
     pub fn entry_digest(&self) -> [u8; 32] {
         self.digest
     }
@@ -121,6 +130,7 @@ impl CellGroupTicket {
             && self.position == other.position
             && self.digest == other.digest
             && self.pending_commit == other.pending_commit
+            && self.replicated == other.replicated
             && match (&self.prefetch, &other.prefetch) {
                 (None, None) => true,
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
@@ -132,13 +142,23 @@ impl CellGroupTicket {
         &self,
         group: &GroupLog<GroupHistory>,
         cache: &crate::raft::cache::CachedGroup,
+        entry: &Entry,
     ) -> bool {
-        self.covers_committed_index(
-            group,
-            cache,
-            self.position.index.get(),
-            self.pending_commit.as_ref(),
-        )
+        if let Some(replicated) = &self.replicated {
+            return Arc::ptr_eq(&self.lease.0, &group.consensus_claimed)
+                && self.lease.0.load(Ordering::Acquire)
+                && replicated.as_ref() == entry
+                && (entry.term == cache.hard_state.term || entry.index <= cache.hard_state.commit)
+                && (entry.index > cache.last_index()
+                    || cache.entries.get(&entry.index) == Some(entry));
+        }
+        cache.entries.get(&entry.index) == Some(entry)
+            && self.covers_committed_index(
+                group,
+                cache,
+                self.position.index.get(),
+                self.pending_commit.as_ref(),
+            )
     }
 
     pub(super) fn covers_prefetch(
@@ -348,8 +368,20 @@ pub enum CellGroupTransferActivation {
     Applied(Box<super::CellGroupTransferActivationAck>),
 }
 
+/// One bounded run of current-term appends. The physical write covers
+/// `through`. Later Ready entries own reservations in `next` until the same
+/// persistence worker can take them together. Raft receives the cumulative
+/// Ready number only once all the corresponding entries are on this disk.
+struct Replication {
+    number: u64,
+    through: u64,
+    next: Option<Box<GroupWrite<GroupHistory>>>,
+    needs_written_base: bool,
+}
+
 enum Phase {
     Ready(Box<Ready>, Term),
+    Replicating(Replication),
     Light(LightReady),
     Apply(CellGroupTicket, Box<PreparedGroupManifest>, bool),
     Checkpoint(
@@ -448,6 +480,7 @@ pub struct CellGroupOwner {
     // existing barriers; term/vote, entries and snapshots always sync first.
     deferred_commit: Option<HardState>,
     effects: VecDeque<CellGroupEffect>,
+    commit_news: CommitNews,
     deliveries: Vec<Weak<crate::raft::budget::Permit>>,
     configuration_fence: Option<ConfigurationFence>,
     apply: VecDeque<PendingApply>,
@@ -473,6 +506,8 @@ pub struct CellGroupOwner {
     // One prior self-vote or the unvoted genesis minimum selects a candidate.
     // This is only a bounded hint; campaigning needs PreVote and quorum votes.
     startup_candidate: bool,
+    // Readers outside this owner find it through the group's shared state.
+    shared_advice: Option<Arc<LeaderAdvice>>,
     // Durable ticks left after a durable-root consumer was refused while the
     // applied root led. Apply persists every root meanwhile, so a retry cannot
     // starve behind later lazy entries.
@@ -593,9 +628,11 @@ impl CellGroupOwner {
                 .map_err(|_| RuntimeError::Closed)?,
             acknowledged,
         );
+        let leader_term = Arc::new(AtomicU64::new(0));
+        group.leadership.publish(&leader_term);
         Ok(Self {
             log_admission: Default::default(),
-            leader_term: Arc::new(AtomicU64::new(0)),
+            leader_term,
             source_epoch: Arc::new(AtomicU64::new(1)),
             source_identity: (0, 0),
             source_observed: None,
@@ -617,6 +654,7 @@ impl CellGroupOwner {
             deferred_commit: None,
             persistence_admitted: Arc::new(AtomicU64::new(0)),
             effects: VecDeque::new(),
+            commit_news: CommitNews::default(),
             deliveries: Vec::new(),
             configuration_fence: None,
             apply: VecDeque::new(),
@@ -639,6 +677,7 @@ impl CellGroupOwner {
             parked: None,
             waking_after,
             startup_candidate,
+            shared_advice: None,
             durable_wanted: AtomicU8::new(0),
             flush_through: 0,
             unwritten: Unwritten::default(),
@@ -683,6 +722,7 @@ impl CellGroupOwner {
     pub(super) fn revoke_execution(&mut self) {
         self.leader_term.store(0, Ordering::Release);
         self.source_epoch.store(0, Ordering::Release);
+        self.shared_advice = None;
         self.proposals.clear();
         self.activation_proposal = None;
         self.retirement_proposal = None;
@@ -710,6 +750,15 @@ impl CellGroupOwner {
             .conf()
             .voters()
             .contains_incoming(self.node.raft.id)
+    }
+
+    /// End every authority issued so far, even if this term goes on.
+    fn renew_leader_fence(&mut self) {
+        self.leader_term.store(0, Ordering::Release);
+        self.leader_term = Arc::new(AtomicU64::new(0));
+        self.group.leadership.publish(&self.leader_term);
+        self.source_observed = None;
+        self.advance_source_epoch();
     }
 
     fn refresh_execution_fence(&mut self) {
@@ -802,7 +851,7 @@ impl CellGroupOwner {
         if self.node.raft.state != StateRole::Leader {
             return Err(RuntimeError::NotLeader);
         }
-        if !status.ready {
+        if !status.ready && !self.pipeline_ready(0) {
             return Err(RuntimeError::NotReady);
         }
         let pending = status
@@ -1154,6 +1203,26 @@ impl CellGroupOwner {
         Ok(self.node.raft.state == StateRole::Leader)
     }
 
+    /// The authority to reconcile an accepted entry once it applied while its
+    /// term still leads here; `None` until then. An error means this owner can
+    /// no longer say so, and its submitter must ask again.
+    pub(super) fn applied_authority(
+        &self,
+        position: LogPosition,
+        cell: &CellHistory,
+    ) -> Result<Option<super::CellReconciliationAuthority>, RuntimeError> {
+        self.live()?;
+        if self.node.raft.term != position.term.get()
+            || self.node.raft.leader_id != self.node.raft.id
+        {
+            return Err(RuntimeError::StaleCompletion);
+        }
+        if self.current.marker().position().index < position.index {
+            return Ok(None);
+        }
+        self.reconciliation_authority(cell).map(Some)
+    }
+
     // Sampled only on the owner. This deliberately omits readiness and
     // durable state. A scheduling observation grants no execution authority.
     pub(super) fn apply_progress(&self) -> Result<super::runtime::ApplyProgress, RuntimeError> {
@@ -1198,40 +1267,84 @@ impl CellGroupOwner {
             .map(ParkGeneration::new)
             .transpose()
             .map_err(|error| RuntimeError::Protocol(error.to_string()))?;
+        // Sample term, leader and the applied configuration in one owner turn.
         let cache = self.group.read()?;
         let status = self.status_at(&cache);
-        // Sample term, leader and the applied configuration in one owner turn.
-        // Outgoing-only voters and learners cannot be advised as write leaders.
-        let advice = status
-            .leader
-            .filter(|leader| {
-                include_advice
-                    && generation.is_none()
-                    && status.term.get() != 0
-                    && cache.membership.revision().get()
-                        == self.current.marker().membership_revision()
-                    && cache.conf_state.voters.contains(leader)
-            })
-            .map(|leader| {
-                Ok::<_, RuntimeError>(crate::raft::leader_advice::LeaderAdvice {
-                    history: self.current.marker().route().history,
-                    membership_revision: cache.membership.revision().get(),
-                    configuration_digest: crate::raft::host::group_membership_digest(
-                        &cache.membership,
-                        &cache.conf_state,
-                    )
-                    .map_err(|_| RuntimeError::Protocol("routing configuration digest".into()))?,
-                    term: status.term.get(),
-                    leader: MemberId::new(leader)
-                        .map_err(|_| RuntimeError::Protocol("routing leader".into()))?,
-                })
-            })
-            .transpose()?;
+        let advice = include_advice
+            .then(|| self.leader_advice(&cache))
+            .transpose()?
+            .flatten();
         Ok(crate::raft::leader_advice::RoutingObservation {
             status,
             park: generation,
             advice,
         })
+    }
+
+    /// The leader this replica can advise now. Outgoing-only voters and
+    /// learners cannot be advised as write leaders, and neither can anyone
+    /// while the group is parked or sealed.
+    fn leader_advice(
+        &self,
+        cache: &crate::raft::cache::CachedGroup,
+    ) -> Result<Option<LeaderAdvice>, RuntimeError> {
+        let marker = self.current.marker();
+        let (term, leader) = (self.node.raft.term, self.node.raft.leader_id);
+        // The revision is the position of the last configuration change.
+        let membership_revision = marker.membership_revision();
+        if self.park_fenced()
+            || marker.source_seal().is_some()
+            || term == 0
+            || cache.membership.revision().get() != membership_revision
+            || !cache.conf_state.voters.contains(&leader)
+        {
+            return Ok(None);
+        }
+        if let Some(advice) = self.shared_advice.as_deref().filter(|advice| {
+            (advice.term, advice.leader.get()) == (term, leader)
+                && advice.membership_revision == membership_revision
+        }) {
+            return Ok(Some(*advice));
+        }
+        Ok(Some(LeaderAdvice {
+            history: marker.route().history,
+            membership_revision,
+            configuration_digest: crate::raft::host::group_membership_digest(
+                &cache.membership,
+                &cache.conf_state,
+            )
+            .map_err(|_| RuntimeError::Protocol("routing configuration digest".into()))?,
+            term,
+            leader: MemberId::new(leader)
+                .map_err(|_| RuntimeError::Protocol("routing leader".into()))?,
+        }))
+    }
+
+    /// Let a mutation find its destination and its authority without a turn of
+    /// this owner. The runtime calls this after each turn, so shared state is as
+    /// recent as an answer from the owner would be.
+    pub(super) fn share_state(&mut self) {
+        let shared = self.live().and_then(|()| {
+            let cache = self.group.read()?;
+            Ok((self.leader_advice(&cache)?, self.caught_up(&cache)))
+        });
+        let (advice, caught_up) = shared.unwrap_or_default();
+        self.group.leadership.set_caught_up(caught_up);
+        if self.shared_advice.as_deref() == advice.as_ref() {
+            return;
+        }
+        self.shared_advice = advice.map(Arc::new);
+        if let Some(advice) = &self.shared_advice {
+            self.group.leader_advice.publish(advice);
+        }
+    }
+
+    /// Whether no committed entry waits for its apply. A command that would
+    /// overtake one asks this owner, which knows whether it may. The execution
+    /// fence covers the rest of this owner's readiness between two phases.
+    fn caught_up(&self, cache: &crate::raft::cache::CachedGroup) -> bool {
+        let committed = self.node.raft.raft_log.committed;
+        self.current.marker().position().index.get() >= committed.max(cache.hard_state.commit)
     }
 
     fn active_protocol_ready(&self, cache: &crate::raft::cache::CachedGroup) -> bool {
@@ -1773,7 +1886,12 @@ impl CellGroupOwner {
         .encode(route, GroupEntryLimits::default())
         .map_err(|error| RuntimeError::Invalid(error.to_string()))?;
         drop(cache);
-        let proposal = self.append_control(entry, "park preparation")?;
+        if !self.group.leadership.withdraw(&self.leader_term) {
+            return Err(RuntimeError::NotReady);
+        }
+        let proposal = self
+            .append_control(entry, "park preparation")
+            .inspect_err(|_| self.group.leadership.publish(&self.leader_term))?;
         let preparation = ParkPreparation {
             proposal,
             #[cfg(test)]
@@ -1788,10 +1906,7 @@ impl CellGroupOwner {
         }));
         // A same-term abort can mint fresh capabilities. Any old handle must
         // remain fenced even if the leader keeps its term.
-        self.leader_term.store(0, Ordering::Release);
-        self.leader_term = Arc::new(AtomicU64::new(0));
-        self.source_observed = None;
-        self.advance_source_epoch();
+        self.renew_leader_fence();
         Ok(preparation)
     }
 
@@ -2601,9 +2716,13 @@ impl CellGroupOwner {
                 )
                 .ok_or(RuntimeError::NotReady)?;
                 drop(cache);
+                if !self.group.leadership.withdraw(&self.leader_term) {
+                    return Err(RuntimeError::NotReady);
+                }
                 self.read_lease.poison(self.node.raft.term);
                 self.node.transfer_leader(target);
                 self.refresh_execution_fence();
+                self.group.leadership.publish(&self.leader_term);
                 tracing::info!(
                     local,
                     target,
@@ -2686,11 +2805,11 @@ impl CellGroupOwner {
             .ok_or(RuntimeError::Overloaded)
     }
 
-    /// Conservative scheduling allowance, never proposal admission. A proposal
-    /// broadcasts at most one append/snapshot per current peer. Reserve their
-    /// maximum size, existing buffered work and committed-entry Ready overhead
-    /// before collecting another producer; otherwise flush the current Ready.
-    pub(super) fn can_batch_submission(&self, bytes: usize) -> bool {
+    /// Conservative scheduling allowance, never proposal admission. One more
+    /// input broadcasts at most one append/snapshot per current peer. Reserve
+    /// their maximum size, existing buffered work and committed-entry Ready
+    /// overhead before collecting it; otherwise flush the current Ready.
+    pub(super) fn can_batch_input(&self, bytes: usize) -> bool {
         if self.phase.is_some()
             || self.checkpoint.is_some()
             || self.waiting.is_some()
@@ -2701,12 +2820,17 @@ impl CellGroupOwner {
         let Ok(cache) = self.group.read() else {
             return false;
         };
+        let snapshot = cache.snapshot.compute_size() as usize;
+        drop(cache);
+        self.can_collect_proposal(bytes, snapshot)
+    }
+
+    fn can_collect_proposal(&self, bytes: usize, snapshot: usize) -> bool {
         let message_bound = self
             .options
             .max_message_bytes
-            .max(cache.snapshot.compute_size() as usize)
+            .max(snapshot)
             .saturating_add(4096);
-        drop(cache);
         let peers = self.node.raft.prs().iter().count().saturating_sub(1);
         let messages = &self.node.raft.msgs;
         let message_bytes = messages.iter().fold(0usize, |size, message| {
@@ -2781,7 +2905,11 @@ impl CellGroupOwner {
         reservation: Option<&Arc<super::log_retention::LogReservation>>,
     ) -> Result<Option<CellGroupProposal>, RuntimeError> {
         let status = self.status()?;
-        if !status.ready {
+        let pipelined = !status.ready
+            && reservation.is_some()
+            && CellGroupEntry::is_mutation(&data)
+            && self.pipeline_ready(data.len());
+        if !status.ready && !pipelined {
             tracing::trace!(target: "cellar::raft::sql_publish", phase = "owner-not-ready",
                 group = ?self.group.identity().scope, member = self.node.raft.id,
                 ?status, applying = self.phase.is_some(), checkpoint = self.checkpoint.is_some(),
@@ -2875,6 +3003,13 @@ impl CellGroupOwner {
         ) {
             self.write_heat
                 .record(accepted.position.term, membership, now_ms, cell);
+        }
+        if pipelined {
+            if let Err(error) = self.stage_successor(accepted.position) {
+                self.failed = Some(error.clone());
+                self.revoke_execution();
+                return Err(error);
+            }
         }
         self.proposals.accept(candidate, accepted.clone(), permit);
         self.admitted_writes = self.admitted_writes.saturating_add(1);
@@ -3229,10 +3364,7 @@ impl CellGroupOwner {
             .map_err(|_| RuntimeError::StaleCompletion)?;
         self.parked = Some(generation);
         self.pending_park = None;
-        self.leader_term.store(0, Ordering::Release);
-        self.leader_term = Arc::new(AtomicU64::new(0));
-        self.source_observed = None;
-        self.advance_source_epoch();
+        self.renew_leader_fence();
         Ok(())
     }
 
@@ -3447,7 +3579,8 @@ impl CellGroupOwner {
         next: PreparedGroupManifest,
     ) -> Result<(), RuntimeError> {
         self.live()?;
-        if self.phase.is_some() || self.checkpoint.is_some() {
+        let early = self.replicated_apply() && ticket.replicated.is_some();
+        if (self.phase.is_some() && !early) || self.checkpoint.is_some() {
             return Err(RuntimeError::NotReady);
         }
         if self.applying.as_ref().is_none_or(|t| !t.matches(&ticket))
@@ -3461,14 +3594,38 @@ impl CellGroupOwner {
         }
         let pending = self.apply.front().ok_or(RuntimeError::StaleCompletion)?;
         self.validate_apply(&pending.entry, &next)?;
-        self.phase = Some(Phase::Apply(ticket, Box::new(next), false));
+        if early {
+            if !self.lazy_entry(&pending.entry) {
+                return Err(RuntimeError::NotReady);
+            }
+            if self.seal_interval().is_some() && self.root_unsealed_since_ms.is_none() {
+                self.root_unsealed_since_ms = Some(self.mono_now()?);
+            }
+            self.group.publish_applied(
+                self.current.marker(),
+                &next,
+                self.node.raft.raft_log.committed,
+                self.node.store().appending.as_ref(),
+            )?;
+            self.applying = None;
+            self.finish_apply(next, 1)?;
+            let mut ticket = ticket;
+            ticket.admission = None;
+            ticket.replicated = None;
+            self.effects.push_back(CellGroupEffect::Applied {
+                ticket,
+                manifest: Box::new(self.current.marker().clone()),
+                durable: false,
+            });
+        } else {
+            self.phase = Some(Phase::Apply(ticket, Box::new(next), false));
+        }
         Ok(())
     }
 
-    /// Return one bounded effect. Replication-only Ready append messages may
-    /// overlap local sync after bounded worker admission of that exact ticket.
-    /// Persisted responses, read states and applied publication still require
-    /// its exact physical completion; queue admission grants no output proof.
+    /// Return one bounded effect. Replication may overlap a physically admitted
+    /// write. Each successor reserves log space before sending its append.
+    /// Only a committed voter majority permits publication ahead of local sync.
     pub fn poll(&mut self) -> Result<Option<CellGroupEffect>, RuntimeError> {
         self.poll_effect(true, true, false)
     }
@@ -3618,11 +3775,18 @@ impl CellGroupOwner {
             })
     }
 
-    /// Whether a root may serve before its engine write. No durable-root
-    /// consumer waits, and no protocol fence needs the exact applied cut.
+    /// A refused durable-root consumer normally forces the next flush. During
+    /// an admitted replication run the disk cannot flush a root yet. Keep the
+    /// demand latched for catch-up without stranding a prepared successor.
+    /// Protocol fences always require the exact applied cut.
     fn lazy_roots(&self) -> bool {
-        self.durable_wanted.load(Ordering::Acquire) == 0
-            && self.pending_park.is_none()
+        (self.durable_wanted.load(Ordering::Acquire) == 0
+            || matches!(self.phase, Some(Phase::Replicating(_))))
+            && self.root_protocol_clear()
+    }
+
+    fn root_protocol_clear(&self) -> bool {
+        self.pending_park.is_none()
             && self.pending_seal.is_none()
             && self.waking_after.is_none()
             && self.configuration_fence.is_none()
@@ -3630,8 +3794,8 @@ impl CellGroupOwner {
     }
 
     /// Apply a bounded run of ordinary committed entries without I/O, and
-    /// report its last position. The synced log keeps every one of them until
-    /// a written root covers it, so a crash replays them to the same root.
+    /// report its last position. A synced majority retains the entries even
+    /// when the local log is still catching up.
     fn apply_in_memory(&mut self) -> Result<Option<CellGroupEffect>, RuntimeError> {
         if self.apply.is_empty() || self.applying.is_some() || !self.lazy_roots() {
             return Ok(None);
@@ -3666,6 +3830,7 @@ impl CellGroupOwner {
             self.current.marker(),
             &next,
             self.node.raft.raft_log.committed,
+            self.node.store().appending.as_ref(),
         )?;
         self.log.performance().increment(
             crate::raft::performance::Counter::CellMemoryApplies,
@@ -3697,19 +3862,23 @@ impl CellGroupOwner {
         writes: u64,
     ) -> Result<(), RuntimeError> {
         let index = next.marker().position().index.get();
-        let last = self.node.raft.raft_log.last_index();
-        let automatic = self.node.raft.state == StateRole::Leader
-            && *self.node.raft.prs().conf().auto_leave()
-            && self.node.raft.raft_log.applied <= self.node.raft.pending_conf_index
-            && index >= self.node.raft.pending_conf_index;
-        let admission = self.log_admission.applying(automatic)?;
-        self.node.advance_apply_to(index);
-        self.finish_log_admission(admission)?;
-        if self.node.raft.raft_log.last_index() > last {
-            // Raft appended an automatic joint-leave entry. Drive replication
-            // without waiting for a later write/tick; Ready still fences
-            // messages behind its log sync.
-            self.node.raft.bcast_append();
+        // Raft caps its applied cursor at the local persisted index. The
+        // published application root can lead it only until finish_replication.
+        if !matches!(self.phase, Some(Phase::Replicating(_))) {
+            let last = self.node.raft.raft_log.last_index();
+            let automatic = self.node.raft.state == StateRole::Leader
+                && *self.node.raft.prs().conf().auto_leave()
+                && self.node.raft.raft_log.applied <= self.node.raft.pending_conf_index
+                && index >= self.node.raft.pending_conf_index;
+            let admission = self.log_admission.applying(automatic)?;
+            self.node.advance_apply_to(index);
+            self.finish_log_admission(admission)?;
+            if self.node.raft.raft_log.last_index() > last {
+                // Raft appended an automatic joint-leave entry. Drive replication
+                // without waiting for a later write/tick; Ready still fences
+                // messages behind its log sync.
+                self.node.raft.bcast_append();
+            }
         }
         let first = self.current.marker().position().index.get() + 1;
         self.applied_writes = self.applied_writes.saturating_add(writes);
@@ -3763,7 +3932,7 @@ impl CellGroupOwner {
     }
 
     pub(super) fn replication_admitted(&self) -> bool {
-        matches!(&self.phase, Some(Phase::Ready(..)))
+        matches!(&self.phase, Some(Phase::Ready(..) | Phase::Replicating(_)))
             && self.waiting.as_ref().is_some_and(|ticket| {
                 self.persistence_admitted.load(Ordering::Acquire) == ticket.sequence
             })
@@ -3772,6 +3941,7 @@ impl CellGroupOwner {
     pub(super) fn replication_pending(&self) -> bool {
         self.replication_admitted()
             && (!self.effects.is_empty()
+                || (self.replicated_apply() && self.applying.is_none())
                 || matches!(&self.phase, Some(Phase::Ready(ready, _)) if !ready.messages().is_empty()))
     }
 
@@ -3810,6 +3980,15 @@ impl CellGroupOwner {
                         .iter()
                         .map(|r| r.request_ctx.len() + 128)
                         .sum::<usize>()
+            }
+            Some(Phase::Replicating(run)) => {
+                self.node
+                    .store()
+                    .appending
+                    .as_ref()
+                    .map_or(0, |log| log.bytes())
+                    + run.next.as_ref().map_or(0, |write| entries(&write.entries))
+                    + messages(&self.node.raft.msgs)
             }
             Some(Phase::Light(light)) => {
                 entries(light.committed_entries()) + messages(light.messages())
@@ -3868,6 +4047,7 @@ impl CellGroupOwner {
             position,
             digest,
             pending_commit: None,
+            replicated: None,
             admission: None,
             preparation: None,
             prepared_image: None,
@@ -3905,7 +4085,10 @@ impl CellGroupOwner {
             }
         }
         let ticket = self.ticket(LogPosition::default(), [0; 32])?;
-        write.log_reservations = self.log_admission.persistence(&write.entries)?;
+        // Pipelined entries brought their exact reservations with them.
+        if write.log_reservations.is_empty() {
+            write.log_reservations = self.log_admission.persistence(&write.entries)?;
+        }
         write.consensus_pin = Some(self.lease.clone());
         let durable = self.group.initial_state()?.hard_state;
         let election_stable = write.snapshot.is_none()
@@ -3914,6 +4097,10 @@ impl CellGroupOwner {
                 .as_ref()
                 .is_none_or(|hard| hard.term == durable.term && hard.vote == durable.vote);
         let admission = match &self.phase {
+            Some(Phase::Replicating(_)) if election_stable => Some(PersistAdmission {
+                queued: self.persistence_admitted.clone(),
+                sequence: ticket.sequence,
+            }),
             Some(Phase::Ready(ready, _))
                 if election_stable
                     && !ready.messages().is_empty()
@@ -3957,7 +4144,7 @@ impl CellGroupOwner {
         for entry in entries {
             if entry.index != previous + 1 || entry.index > committed {
                 return Err(RuntimeError::Protocol(
-                    "noncontiguous/unpersisted group apply".into(),
+                    "noncontiguous/uncommitted group apply".into(),
                 ));
             }
             previous = entry.index;
@@ -4073,6 +4260,47 @@ impl CellGroupOwner {
     }
 
     fn messages(&mut self, messages: Vec<Message>) -> Result<(), RuntimeError> {
+        let messages = self.hold_commit_news(messages)?;
+        self.queue_messages(messages)
+    }
+
+    /// Let the next write announce an ordinary commit. A follower that has not
+    /// caught up, and any change of members, route or lifecycle, hears at once.
+    fn hold_commit_news(&mut self, messages: Vec<Message>) -> Result<Vec<Message>, RuntimeError> {
+        let Some(interval) = self.options.tick_interval_ms else {
+            return Ok(messages);
+        };
+        if messages.is_empty() || self.node.raft.state != StateRole::Leader {
+            return Ok(messages);
+        }
+        let due = self.mono_now()?.saturating_add(HOLD_MS.min(interval));
+        let ordinary = self.lazy_roots();
+        let raft = &self.node.raft;
+        let ordinary = ordinary && !raft.has_pending_conf();
+        Ok(self.commit_news.hold(messages, due, |message| {
+            let peer = raft.prs().get(message.to);
+            ordinary && peer.is_some_and(|peer| peer.state == ::raft::ProgressState::Replicate)
+        }))
+    }
+
+    pub(super) fn commit_news_due(&self) -> Option<u64> {
+        self.commit_news.due()
+    }
+
+    /// Send the commits that have waited long enough. Returns whether any left.
+    pub(super) fn announce_commits(&mut self, now: u64) -> bool {
+        let mut messages = self.commit_news.take_due(now);
+        let raft = &self.node.raft;
+        if raft.state != StateRole::Leader || self.is_parked() {
+            return false;
+        }
+        messages
+            .retain(|message| message.term == raft.term && raft.prs().get(message.to).is_some());
+        // A full queue loses this news. The next heartbeat brings it again.
+        !messages.is_empty() && self.queue_messages(messages).is_ok()
+    }
+
+    fn queue_messages(&mut self, messages: Vec<Message>) -> Result<(), RuntimeError> {
         if self.effects.len() + messages.len() > self.options.max_events {
             return Err(RuntimeError::Overloaded);
         }
@@ -4164,6 +4392,386 @@ impl CellGroupOwner {
         self.messages(messages)
     }
 
+    fn finish_folded_root(&mut self) -> Result<(), RuntimeError> {
+        if let Some(root) = self.folded_root.take() {
+            self.persisted_root = Some(Box::new(root.marker().clone()));
+            self.persisted(*root)?;
+        }
+        Ok(())
+    }
+
+    /// Private SQL and submission can use an already applied quorum cut
+    /// without advertising readiness for reads, control work or raw proposals.
+    /// At most one proposal can await a quorum. The same backlog bounds
+    /// span all physical writes until this run catches up.
+    pub(super) fn pipeline_ready(&self, bytes: usize) -> bool {
+        let Some(Phase::Replicating(run)) = &self.phase else {
+            return false;
+        };
+        let Some(suffix) = &self.node.store().appending else {
+            return false;
+        };
+        let raft = &self.node.raft;
+        let log = &raft.raft_log;
+        if !self.replication_admitted()
+            || self.require_application_active().is_err()
+            || !self.lazy_roots()
+            || self.settlement_blocks_requests()
+            || self.applying.is_some()
+            || !self.apply.is_empty()
+            || !self.effects.is_empty()
+            || self.unwritten.full()
+            || self.current.barriers.crowded()
+            || self.durable_lag() >= MAX_LAZY_ENTRIES
+            || self.current.marker().position().index.get() != log.committed
+            || log.committed != log.last_index()
+            || log.committed <= log.persisted
+            || raft.has_pending_conf()
+            || raft.read_only.pending_read_count() != 0
+            || !raft.read_states.is_empty()
+            || raft
+                .msgs
+                .iter()
+                .any(|m| m.get_msg_type() != MessageType::MsgAppend)
+            || raft.prs().iter().any(|(&id, peer)| {
+                id != raft.id
+                    && (peer.matched != log.committed
+                        || peer.pending_request_snapshot != 0
+                        || peer.is_paused())
+            })
+            || suffix.len() >= MAX_IN_MEMORY_RUN
+        {
+            return false;
+        }
+        let Ok(cache) = self.group.read() else {
+            return false;
+        };
+        let bound = suffix.bytes().saturating_add(bytes).saturating_add(4096);
+        // Leave room for metadata, the atomic engine fence and Raft framing.
+        self.selected_leader(&cache)
+            && self.incoming_voter()
+            && cache.conf_state.voters_outgoing.is_empty()
+            && cache.conf_state.voters.len() == 3
+            && cache.conf_state.learners.is_empty()
+            // The engine can finish a prefix before the owner sees its
+            // completion. RawNode still withholds the entire local vote.
+            && (log.persisted..=run.through).contains(&cache.last_index())
+            && suffix.range(0, cache.last_index() + 1)
+                .all(|entry| cache.entries.get(&entry.index) == Some(entry))
+            && log.committed.saturating_sub(log.persisted) < self.options.max_events as u64
+            && cache.entries.len() + suffix.len() < self.log.limits().max_entries_per_group
+            && bound <= self.options.max_group_apply_bytes
+            && bound.saturating_add(self.group.metadata_bytes.load(Ordering::Acquire))
+                <= self.log.limits().max_batch_bytes
+            && self.can_collect_proposal(bytes, cache.snapshot.compute_size() as usize)
+    }
+
+    /// Take the successor Ready in full before accepting another response.
+    /// Commit-only HardState here covers an earlier quorum cut and travels
+    /// with the catch-up write. No vote, term or snapshot may be deferred.
+    fn stage_successor(&mut self, position: LogPosition) -> Result<(), RuntimeError> {
+        let mut ready = self.node.ready();
+        let Some(Phase::Replicating(run)) = &mut self.phase else {
+            return Err(RuntimeError::StaleCompletion);
+        };
+        let durable = self.group.initial_state()?.hard_state;
+        if ready.entries().len() != 1
+            || entry_position(&ready.entries()[0]) != position
+            || !ready.snapshot().is_empty()
+            || !ready.committed_entries().is_empty()
+            || !ready.read_states().is_empty()
+            || !ready.persisted_messages().is_empty()
+            || ready
+                .messages()
+                .iter()
+                .any(|m| m.get_msg_type() != MessageType::MsgAppend)
+            || ready.hs().is_some_and(|hs| {
+                hs.term != durable.term
+                    || hs.vote != durable.vote
+                    || hs.commit != self.node.raft.raft_log.committed
+            })
+        {
+            return Err(RuntimeError::Protocol("unexpected pipelined Ready".into()));
+        }
+        let leases = self.log_admission.persistence(ready.entries())?;
+        if !leases.contains_key(&position.index.get()) {
+            return Err(RuntimeError::Protocol(
+                "missing pipelined log reservation".into(),
+            ));
+        }
+        let write = run
+            .next
+            .get_or_insert_with(|| Box::new(GroupWrite::new(&self.group)));
+        self.node
+            .mut_store()
+            .appending
+            .as_mut()
+            .ok_or(RuntimeError::StaleCompletion)?
+            .append(ready.entries())?;
+        write.log_reservations.extend(leases);
+        write.entries.extend(ready.take_entries());
+        run.number = ready.number();
+        tracing::trace!(target: "cellar::raft::pipeline", ?position,
+            messages = ready.messages().len(), "staged successor");
+        self.messages(ready.take_messages())?;
+        self.node.advance_append_async(ready);
+        Ok(())
+    }
+
+    /// While a stable leader syncs ordinary entries, only accept successful
+    /// responses covering that exact tail. Never step a RawNode with an
+    /// outstanding Ready: first make the entries readable by its private
+    /// Storage and advance asynchronously. Raft still counts the leader only
+    /// when the original persistence ticket completes.
+    pub(super) fn can_step_append_response(&self, message: &Message) -> bool {
+        let raft = &self.node.raft;
+        if message.get_msg_type() != MessageType::MsgAppendResponse
+            || message.reject
+            || message.term != raft.term
+            || !self.replication_admitted()
+            || message.index != raft.raft_log.last_index()
+            || message.index <= raft.raft_log.committed
+            || message.request_snapshot != 0
+            || message.from == raft.id
+            || self.options.root_seal_interval_ms == Some(0)
+            || self.settlement_blocks_requests()
+            // A durable consumer can leave a retry hint for several ticks
+            // after its cut has settled. It still forces the next flush, but
+            // there is no outstanding root to wait for at the start here.
+            || !(self.lazy_roots() || (self.durable_lag() == 0 && self.root_protocol_clear()))
+            || self.require_application_active().is_err()
+            || !self.apply.is_empty()
+            || self.applying.is_some()
+            || raft.has_pending_conf()
+            || !raft.prs().conf().voters().contains_incoming(message.from)
+            || raft
+                .prs()
+                .get(message.from)
+                .is_none_or(|p| p.matched >= message.index)
+        {
+            return false;
+        }
+        let Ok(cache) = self.group.read() else {
+            return false;
+        };
+        if !self.selected_leader(&cache)
+            || !cache.conf_state.voters_outgoing.is_empty()
+            || !self.incoming_voter()
+            || message.index.saturating_sub(cache.hard_state.commit)
+                > self.options.max_events as u64
+        {
+            return false;
+        }
+        match &self.phase {
+            Some(Phase::Replicating(_)) => true,
+            Some(Phase::Ready(ready, _)) => {
+                let applied = self.current.marker().position().index.get();
+                let entries = ready.entries();
+                applied == raft.raft_log.applied
+                    && applied == raft.raft_log.persisted
+                    && applied == raft.raft_log.committed
+                    && entries
+                        .first()
+                        .is_some_and(|entry| entry.index == applied + 1)
+                    && entries
+                        .last()
+                        .is_some_and(|entry| entry.index == message.index)
+                    && entries.len() <= MAX_IN_MEMORY_RUN
+                    && entries
+                        .iter()
+                        .map(|entry| entry.compute_size() as usize + 128)
+                        .sum::<usize>()
+                        <= self.options.max_group_apply_bytes
+                    && self.durable_lag() + entries.len() as u64 <= MAX_LAZY_ENTRIES
+                    && ready.snapshot().is_empty()
+                    && ready.committed_entries().is_empty()
+                    && ready.read_states().is_empty()
+                    && ready.messages().is_empty()
+                    && ready.persisted_messages().is_empty()
+                    && entries.iter().all(|entry| {
+                        entry.term == raft.term
+                            && entry.get_entry_type() == EntryType::EntryNormal
+                            && CellGroupEntry::is_mutation(&entry.data)
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn step_append_response(&mut self, message: Message) -> Result<(), RuntimeError> {
+        if let Some(Phase::Ready(ready, _)) = &self.phase {
+            let mut suffix = crate::raft::entry_log::EntryLog::default();
+            suffix.append(ready.entries())?;
+            let Some(Phase::Ready(ready, _)) =
+                self.phase.replace(Phase::Replicating(Replication {
+                    number: ready.number(),
+                    through: message.index,
+                    next: None,
+                    needs_written_base: false,
+                }))
+            else {
+                return Err(RuntimeError::StaleCompletion);
+            };
+            self.node.mut_store().appending = Some(suffix);
+            self.node.advance_append_async(*ready);
+        }
+        tracing::trace!(target: "cellar::raft::pipeline", from = message.from,
+            index = message.index, "stepping durable response");
+        self.node.step(message)?;
+        let log = &self.node.raft.raft_log;
+        if log.committed == log.last_index() && log.committed > log.persisted {
+            let suffix = self
+                .node
+                .store()
+                .appending
+                .as_ref()
+                .ok_or(RuntimeError::StaleCompletion)?;
+            let first = self.current.marker().position().index.get() + 1;
+            self.enqueue(suffix.range(first, log.committed + 1).cloned().collect())?;
+        }
+        Ok(())
+    }
+
+    /// Only the committed prefix of the pending run can apply before local
+    /// sync. Barrier reads still wait for the persistence phase to finish.
+    pub(super) fn replicated_apply(&self) -> bool {
+        matches!(&self.phase, Some(Phase::Replicating(run)) if !run.needs_written_base)
+            && self.waiting.is_some()
+            && !self.apply.is_empty()
+            && self.lazy_roots()
+            && !self.unwritten.full()
+            && !self.current.barriers.crowded()
+    }
+
+    fn start_apply(&mut self, entry: Entry) -> Result<CellGroupEffect, RuntimeError> {
+        let mut ticket = self.ticket(entry_position(&entry), entry_digest(&entry)?)?;
+        if let Some(log) = &self.node.store().appending {
+            if log.get(&entry.index) != Some(&entry)
+                || entry.index > self.node.raft.raft_log.committed
+            {
+                return Err(RuntimeError::StaleCompletion);
+            }
+            ticket.replicated = Some(Arc::new(entry.clone()));
+        } else {
+            if self.group.initial_state()?.hard_state.commit < entry.index {
+                ticket.pending_commit = Some(self.deferred_commit.clone().ok_or_else(|| {
+                    RuntimeError::Protocol("missing deferred commit ticket".into())
+                })?);
+            }
+            ticket.prefetch = self.prefetch_slot(&entry);
+        }
+        ticket.prepared_image = self.proposals.prepared_image(ticket.position, &entry.data);
+        self.applying = Some(ticket.clone());
+        self.refresh_prefetch()?;
+        Ok(CellGroupEffect::Apply(Box::new(CellGroupApply {
+            ticket,
+            entry,
+            base: self.current.clone(),
+        })))
+    }
+
+    /// Verify the completed prefix before submitting its successors. During
+    /// catch-up the original leader vote can safely lag, since each preceding
+    /// entry already has an independent majority.
+    fn finish_replication(
+        &mut self,
+        mut run: Replication,
+    ) -> Result<Option<CellGroupEffect>, RuntimeError> {
+        let suffix = self
+            .node
+            .store()
+            .appending
+            .as_ref()
+            .ok_or(RuntimeError::StaleCompletion)?;
+        {
+            let cache = self.group.read()?;
+            if cache.last_index() != run.through
+                || suffix
+                    .range(0, run.through + 1)
+                    .any(|entry| cache.entries.get(&entry.index) != Some(entry))
+            {
+                return Err(RuntimeError::StaleCompletion);
+            }
+        }
+        let last = self.node.raft.raft_log.last_index();
+        if let Some(mut write) = run.next.take() {
+            if write
+                .entries
+                .first()
+                .is_none_or(|entry| entry.index != run.through + 1)
+                || write.entries.last().is_none_or(|entry| entry.index != last)
+                || write.entries.len() != write.log_reservations.len()
+            {
+                return Err(RuntimeError::StaleCompletion);
+            }
+            write.hard_state = Some(self.node.raft.hard_state());
+            run.through = last;
+            self.phase = Some(Phase::Replicating(run));
+            return self.persistence(*write).map(Some);
+        }
+        if run.through != last {
+            return Err(RuntimeError::StaleCompletion);
+        }
+        let suffix = self
+            .node
+            .mut_store()
+            .appending
+            .take()
+            .ok_or(RuntimeError::StaleCompletion)?;
+        let queued = self.node.raft.raft_log.committed;
+        let had_quorum = queued > self.node.raft.raft_log.persisted;
+        self.node.on_persist_ready(run.number);
+        self.finish_log_admission(Default::default())?;
+        let applied = self.current.marker().position().index.get();
+        if !had_quorum {
+            return Ok(None);
+        }
+        // Local sync may itself supply the decisive vote for the last
+        // entry. Only that newly committed tail still needs enqueueing.
+        let mut index = self.node.raft.raft_log.applied;
+        while index < self.node.raft.raft_log.committed {
+            let mut ready = self.node.ready();
+            if ready.must_sync()
+                || !ready.read_states().is_empty()
+                || !ready.persisted_messages().is_empty()
+                || ready.committed_entries().is_empty()
+            {
+                return Err(RuntimeError::StaleCompletion);
+            }
+            for entry in ready.take_committed_entries() {
+                index += 1;
+                if suffix.get(&index) != Some(&entry) {
+                    return Err(RuntimeError::StaleCompletion);
+                }
+                if index > queued {
+                    self.enqueue(vec![entry])?;
+                }
+            }
+            if let Some(hard) = ready.hs() {
+                let durable = self.group.initial_state()?.hard_state;
+                if hard.term != durable.term
+                    || hard.vote != durable.vote
+                    || hard.commit > self.node.raft.raft_log.persisted
+                    || hard.commit != self.node.raft.raft_log.committed
+                {
+                    return Err(RuntimeError::StaleCompletion);
+                }
+                // The pending append carried the previous deferred commit.
+                // Every newly covered entry matched the exact mutation run
+                // above. Its producer may already have left on early apply.
+                self.deferred_commit = Some(hard.clone());
+            }
+            self.messages(ready.take_messages())?;
+            let delivered = ready.number();
+            self.node.advance_append_async(ready);
+            self.node.on_persist_ready(delivered);
+        }
+        if applied > self.node.raft.raft_log.applied {
+            self.node.advance_apply_to(applied);
+        }
+        Ok(None)
+    }
+
     fn poll_inner(
         &mut self,
         collect: bool,
@@ -4187,14 +4795,41 @@ impl CellGroupOwner {
                         self.messages(messages)?;
                     }
                 }
+                if emit
+                    && self.effects.is_empty()
+                    && self.replicated_apply()
+                    && self.applying.is_none()
+                {
+                    if let Some(effect) = self.apply_in_memory()? {
+                        return Ok(Some(effect));
+                    }
+                    if self.current.barriers.written() {
+                        let entry = self
+                            .apply
+                            .front()
+                            .ok_or(RuntimeError::StaleCompletion)?
+                            .entry
+                            .clone();
+                        return self.start_apply(entry).map(Some);
+                    }
+                    // Only a failed in-memory advance needs a written base.
+                    // A concurrent flush request alone cannot tell us that.
+                    if let Some(Phase::Replicating(run)) = &mut self.phase {
+                        run.needs_written_base = true;
+                    }
+                    self.request_flush();
+                }
                 return Ok(if emit { self.effects.pop_front() } else { None });
             }
             match self.phase.take() {
-                Some(Phase::Ready(mut ready, term)) => {
-                    if let Some(root) = self.folded_root.take() {
-                        self.persisted_root = Some(Box::new(root.marker().clone()));
-                        self.persisted(*root)?;
+                Some(Phase::Replicating(run)) => {
+                    self.finish_folded_root()?;
+                    if let Some(work) = self.finish_replication(run)? {
+                        return Ok(Some(work));
                     }
+                }
+                Some(Phase::Ready(mut ready, term)) => {
+                    self.finish_folded_root()?;
                     let installed = if !ready.snapshot().is_empty() {
                         let checkpoint = self
                             .checkpoint
@@ -4377,6 +5012,7 @@ impl CellGroupOwner {
                             self.current.marker(),
                             &next,
                             self.node.raft.raft_log.committed,
+                            None,
                         )?;
                     } else if !submitted {
                         let mut write = GroupWrite::new(&self.group);
@@ -4439,6 +5075,7 @@ impl CellGroupOwner {
                     // Physical preparation and publication have settled. Its
                     // reservation must not deadlock admission of Applied.
                     ticket.admission = None;
+                    ticket.replicated = None;
                     ticket.prefetch = None;
                     return Ok(Some(CellGroupEffect::Applied {
                         ticket,
@@ -4675,23 +5312,7 @@ impl CellGroupOwner {
                     else {
                         return Ok(None);
                     };
-                    let mut ticket = self.ticket(entry_position(&entry), entry_digest(&entry)?)?;
-                    if self.group.initial_state()?.hard_state.commit < entry.index {
-                        ticket.pending_commit =
-                            Some(self.deferred_commit.clone().ok_or_else(|| {
-                                RuntimeError::Protocol("missing deferred commit ticket".into())
-                            })?);
-                    }
-                    ticket.prepared_image =
-                        self.proposals.prepared_image(ticket.position, &entry.data);
-                    ticket.prefetch = self.prefetch_slot(&entry);
-                    self.applying = Some(ticket.clone());
-                    self.refresh_prefetch()?;
-                    return Ok(Some(CellGroupEffect::Apply(Box::new(CellGroupApply {
-                        ticket,
-                        entry,
-                        base: self.current.clone(),
-                    }))));
+                    return self.start_apply(entry).map(Some);
                 }
             }
         }
@@ -5123,7 +5744,8 @@ fn raft_config(options: &RaftRuntimeOptions, member: MemberId, applied: u64) -> 
         batch_append: true,
         // Under load the next append carries a commit to the followers. The
         // last commit in flight is still announced: followers serve reads too,
-        // and those wait for it. Fixtures with manual ticks count messages.
+        // and those wait for it. `CommitNews` gives the next write a moment to
+        // do that. Fixtures with manual ticks count messages.
         skip_bcast_commit: options.tick_interval_ms.is_some(),
         ..Default::default()
     }

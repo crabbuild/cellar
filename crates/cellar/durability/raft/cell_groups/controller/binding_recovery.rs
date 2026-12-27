@@ -682,8 +682,7 @@ impl CellGroupController {
         binding_target_remaining(shared, deadline)?;
         let (reply, receiver) = tokio::sync::oneshot::channel();
         shared
-            .requests
-            .try_send(requests::Request::ReceiptSettlement(Box::new(
+            .start(invocations::Request::ReceiptSettlement(Box::new(
                 binding_settlement::Request {
                     dispatcher: dispatcher.clone(),
                     options,
@@ -700,12 +699,7 @@ impl CellGroupController {
                     },
                 },
             )))
-            .map_err(|error| {
-                CellDispatchError::runtime(match error {
-                    tokio::sync::mpsc::error::TrySendError::Closed(_) => RuntimeError::Closed,
-                    tokio::sync::mpsc::error::TrySendError::Full(_) => RuntimeError::Overloaded,
-                })
-            })?;
+            .map_err(|_| CellDispatchError::runtime(RuntimeError::Closed))?;
         crate::asyncrt::select_biased! {
             "binding settlement output deadline";
             _ = timeout => Err(CellDispatchError::runtime(RuntimeError::DeadlineExceeded)),

@@ -500,7 +500,7 @@ async fn run(
                         && observed.served_by.get() == ordinal as u64 + 1,
                     "collection lost the latest committed image on a voter"
                 );
-                let resources = tokio::time::timeout(Duration::from_secs(5), async {
+                let mut resources = tokio::time::timeout(Duration::from_secs(5), async {
                     loop {
                         let resources = RaftCellsOperator::new(service).resource_usage();
                         if resources
@@ -515,6 +515,21 @@ async fn run(
                 })
                 .await
                 .context("collector did not drain obsolete image objects")?;
+                // A follower applies commands in memory. It has replaced files
+                // to delete only after it writes its root, at an archive turn
+                // or once its oldest unwritten entry is five seconds old.
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    while resources.collection.as_ref().is_some_and(|collection| {
+                        collection.running
+                            && collection.failures == 0
+                            && collection.files_reclaimed == 0
+                    }) {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        resources = RaftCellsOperator::new(service).resource_usage();
+                    }
+                })
+                .await
+                .context("collector did not delete a replaced image file")?;
                 let collection = resources
                     .collection
                     .context("owned collection observation")?;
@@ -537,12 +552,14 @@ async fn run(
             }
         }
         if warm_cache {
-            // The measurement profile paces quiet background archive turns at
-            // two seconds (`raft_limits::shared`). A follower can carry a
-            // transient archive error across several retry intervals, so the
-            // liveness bound must clear that cadence; the cache inventory
-            // assertions below remain exact.
-            tokio::time::timeout(Duration::from_secs(30), async {
+            // The measurement profile paces quiet background archive turns
+            // (`raft_limits::shared`). A follower can carry a transient archive
+            // error across several of these intervals, so the liveness bound
+            // must clear that cadence; the cache inventory assertions below
+            // remain exact.
+            let archive = shared.archive.context("measurement archive options")?;
+            let interval = Duration::from_millis(archive.io.background_interval_ms);
+            tokio::time::timeout(Duration::from_secs(30) + interval * 9, async {
                 loop {
                     let mut caught_up = true;
                     for service in &services {

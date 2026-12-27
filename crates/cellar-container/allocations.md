@@ -58,8 +58,8 @@ and Cellar cleans up after it.
    digest is a SHA-256 of the account, image and policy that you chose, without
    credentials.
 
-Every shipped provider works here, except the [fenced controller](controller.md). Every
-host must register the same executor.
+The local engine and hosted providers support named sandboxes. The [fenced controller](controller.md)
+and [unkernel](unkernel.md) do not. Register the same executor on every host.
 
 ## Use it
 

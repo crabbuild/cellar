@@ -384,7 +384,7 @@ impl CellCommandInvocation {
                 }
                 break None;
             }
-            let submitted = self.submit_at().await;
+            let submitted = self.submit_at(true).await;
             match &submitted {
                 Ok(CellCommandSubmission::Accepted(proposal)) => {
                     tracing::trace!(target: "cellar::raft::sql_publish", phase = "accepted",
@@ -439,9 +439,28 @@ impl CellCommandInvocation {
         accepted: Option<&CellGroupProposal>,
         progress: &mut watch::Receiver<()>,
     ) -> Result<CellCommandResponse, CellDispatchError> {
-        accepted_apply::wait(runtime, accepted, progress).await?;
+        // The group requests this settlement when it applies the accepted
+        // entry. If that resolved nothing, wait for apply and ask.
+        let settling = self
+            .origin
+            .as_mut()
+            .and_then(|origin| origin.settling.take());
+        let mut resolution = match settling {
+            Some(settling) => settling
+                .wait()
+                .await
+                .map_err(CellDispatchError::execution)?,
+            None => None,
+        };
+        if resolution.is_none() {
+            accepted_apply::wait(runtime, accepted, progress).await?;
+        }
         loop {
-            match self.settle_at().await {
+            let settlement = match resolution.take() {
+                Some(resolution) => self.resolve(resolution).await,
+                None => self.settle_at().await,
+            };
+            match settlement {
                 Ok(CellCommandSettlement::Committed(response)) => return Ok(response),
                 Ok(CellCommandSettlement::NotCommitted) => {
                     return Err(CellDispatchError::execution(ExecutionError::Refused(

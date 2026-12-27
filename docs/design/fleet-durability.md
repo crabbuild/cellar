@@ -46,6 +46,40 @@ body chunks, RPC replies, WebSocket messages and outbound calls.
 | Survives | Loss of the owner and all but one follower | Loss of every node |
 | Available | Two or more live nodes | Always |
 
+### The follower journal
+
+Under a durable root, followers confirm small appends from two alternating
+[journal files](../../crates/cellar/durability/log/follower_journal.rs).
+[Upkeep](../../crates/cellar/durability/log/follower_upkeep.rs) runs alongside appends.
+
+```mermaid
+flowchart LR
+    A["Append"] --> W["Write two copies of the record,<br/>and the end before it"]
+    W --> S["Sync the file once"] --> C["Confirm"]
+    C -.-> E["After a pause:<br/>publish the last end"]
+    C -.-> F["After a full file:<br/>move its rows to a batch,<br/>blank it for its next turn"]
+```
+
+At half capacity, upkeep checkpoints the spent file and uses that read to blank up to eight ranges.
+After a separate checkpoint it blanks the whole file. File and directory syncs precede the ready mark.
+
+A hash chain across both files distinguishes interrupted appends from damage.
+
+| What recovery finds | What it does |
+| --- | --- |
+| An append that a crash interrupted | Keeps every confirmed write before it |
+| One damaged copy of a record | Uses the other copy |
+| Two damaged copies, a missing file or a broken chain | Refuses to certify the log |
+| No intact copy of the last record, and its end not yet published | Takes it for an interrupted append, so it cannot report the loss |
+| A whole file that went back to an older state | Takes it for the current one, so it cannot report the loss either |
+
+An append publishes the end of the one before it. If none follows within 10 ms,
+or the node stops, upkeep does so. If upkeep fails, the next append first moves
+all rows to a batch. On Linux, appends use a data sync, because they only
+overwrite durable blocks. Other systems use a full sync.
+
+Keep the session directory intact. The protected profile uses immutable batches.
+
 ## Use it
 
 Fleet proofs are the default. Run the same executable on every node:
@@ -134,6 +168,7 @@ No node can claim a cell until its previous owner's log is sealed.
 | --- | --- | --- |
 | Owner stops, and one follower survives | No acknowledged write is lost | No loss |
 | Followers stop, and the owner survives | No loss. Writes wait for the bucket | No effect |
+| Every node stops, and their disks survive | No loss. Recovery starts when the nodes are back, even if the crash interrupted every follower in an append | No loss |
 | Owner stops, and every follower log is lost before the upload | Acknowledged writes may be missing. Recovery blocks | No loss |
 | Object store unreachable past the node lease (`CELLAR_TTL_MS`) | Nodes fence themselves. No acknowledged write is lost | Same |
 | Object-store data lost | Restore from a [backup](../18-recovery-backup.md) | Same |

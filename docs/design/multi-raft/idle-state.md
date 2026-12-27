@@ -144,7 +144,7 @@ These two ideas are proposals. No option turns them on.
 | Concern | Source |
 | --- | --- |
 | Park entry, certificate and per-voter record | [hibernate.rs](../../../crates/cellar/durability/raft/cell_groups/hibernate.rs), [park_certificate.rs](../../../crates/cellar/durability/raft/cell_groups/park_certificate.rs) |
-| Stopping timers, and what wakes a voter | [worker.rs](../../../crates/cellar/durability/raft/cell_groups/runtime/worker.rs), [park_deadlines.rs](../../../crates/cellar/durability/raft/cell_groups/runtime/park_deadlines.rs) |
+| Stopping timers, and what wakes a voter | [worker.rs](../../../crates/cellar/durability/raft/cell_groups/runtime/worker.rs), [deadlines.rs](../../../crates/cellar/durability/raft/cell_groups/runtime/deadlines.rs) |
 | Disruption slot | [managed_park.rs](../../../crates/cellar/durability/raft/fleet_catalog/managed_park.rs) |
 | Request, API route and command | [hibernation.rs](../../../crates/cellar/fleet/management/raft/hibernation.rs), [raft_park.rs](../../../crates/cellar-admin/raft_park.rs), [raft_cli](../../../crates/cellar/cli/raft_cli/options.rs) |
 | Closing idle SQLite files | [warm_writers.rs](../../../crates/cellar/durability/raft/host_sql/cell_groups/warm_writers.rs) |

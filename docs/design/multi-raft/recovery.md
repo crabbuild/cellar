@@ -20,6 +20,11 @@ acknowledged write is missing, and the group needs little help:
 **Never delete a voter's disk because the node looks dead.** While two disks exist,
 restarting their nodes brings back every write.
 
+When a new learner receives a checkpoint from the archive, it downloads a
+bounded window of objects and applies them in order. A timed-out payload read
+can retry once within the same deadline. The source still has to authorize
+installation of the complete, verified checkpoint.
+
 ## What the archive holds
 
 Each group copies its state to the object store in the background: a full checkpoint,

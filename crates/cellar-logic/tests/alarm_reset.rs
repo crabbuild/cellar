@@ -3,9 +3,10 @@
 //! Alarm dispatch, proof and eviction can overlap on the same cell.
 use cellar_logic::{
     on_event,
+    pressure::Load,
     wake::{AlarmSnapshot, AlarmSource, PublicationId},
-    CasOutcome, Channel, Config, Effect, Event, Failure, OwnerRecord, OwnershipOnEvict, Phase,
-    ProofSource, RequestError, RestoreOutcome, State, StopCause, Timer,
+    CasOutcome, Channel, Config, Effect, Event, Failure, OpId, OwnerRecord, OwnershipOnEvict,
+    Phase, ProofSource, RequestError, RestoreOutcome, State, StopCause, Timer,
 };
 
 const CELL: &str = "__Queue:reset";
@@ -27,7 +28,7 @@ fn resident() -> State {
             owner_log_recovery_backoff_ms: 1_000,
             owner_log_recovery_attempts: 2,
             alarm_resident_ms: 1_000,
-            idle_evict_ms: None,
+            idle_evict_ms: Some(0),
             pressure: Default::default(),
         },
     );
@@ -96,7 +97,7 @@ fn installation(sequence: u64, at_ms: i64) -> AlarmSnapshot {
     )
 }
 
-fn firing(initial: AlarmSnapshot) -> (State, cellar_logic::OpId) {
+fn firing(initial: AlarmSnapshot) -> (State, OpId) {
     let mut state = resident();
     let armed = on_event(
         &mut state,
@@ -376,6 +377,101 @@ fn handoff_reports_the_current_refusal_until_alarm_coverage_arrives() {
     assert!(effects
         .iter()
         .any(|effect| matches!(effect, Effect::EnsureDurable { .. })));
+    assert!(state.drain_pins().is_empty());
+}
+
+/// A handler consumes its alarm and arms another. The runtime announces both moves
+/// at once, and the completion follows when the new wake entry is stored. The core
+/// takes messages and finished work in any order.
+fn rearm(state: &mut State, alarm: OpId, finished_after: usize) {
+    let consumed = AlarmSnapshot::committed(None, installation(2, 0).source().unwrap());
+    let rearmed = installation(3, 50_000);
+    let mut events = [consumed, rearmed]
+        .map(|alarm| Event::AlarmObserved {
+            cell: CELL.into(),
+            alarm,
+            covered: false,
+            now_ms: 1_001,
+            now_mono_ms: 1_001,
+        })
+        .to_vec();
+    let finished = Event::AlarmFinished {
+        op: alarm,
+        cell: CELL.into(),
+        epoch: 8,
+        now_ms: 1_001,
+        now_mono_ms: 1_001,
+        result: Ok((rearmed, true, None)),
+    };
+    events.insert(finished_after, finished);
+    for event in events {
+        on_event(state, event);
+        state.validate().unwrap();
+    }
+}
+
+#[test]
+fn a_draining_cell_leaves_after_its_firing_armed_another_alarm() {
+    let stuck = (0..=2).filter(|&finished_after| {
+        let (mut state, alarm) = firing(installation(1, 1_000));
+        on_event(&mut state, Event::ActivityFinished { request: 1 });
+        on_event(&mut state, Event::ReleaseAll);
+        rearm(&mut state, alarm, finished_after);
+        !matches!(state.phase(CELL), Some(Phase::EnsuringDurability { .. }))
+    });
+    assert_eq!(stuck.collect::<Vec<_>>(), []);
+}
+
+#[test]
+fn an_idle_cell_hibernates_after_its_firing_armed_another_alarm() {
+    let load = Load {
+        resident_cells: 1,
+        rss_bytes: 0,
+        in_use_bytes: 0,
+        cgroup_working_set_bytes: None,
+        cgroup_current_bytes: None,
+        container_reserved_bytes: 0,
+    };
+    let stuck = (0..=2).filter(|&finished_after| {
+        let (mut state, alarm) = firing(installation(1, 1_000));
+        on_event(&mut state, Event::ActivityFinished { request: 1 });
+        rearm(&mut state, alarm, finished_after);
+        let now_mono_ms = 1_002;
+        on_event(&mut state, Event::LoadSampled { load, now_mono_ms });
+        !matches!(state.phase(CELL), Some(Phase::EnsuringDurability { .. }))
+    });
+    assert_eq!(stuck.collect::<Vec<_>>(), []);
+}
+
+#[test]
+fn a_later_alarm_waits_for_its_own_wake_entry() {
+    let (mut state, alarm) = firing(installation(1, 1_000));
+    let observation = |sequence, covered| Event::AlarmObserved {
+        cell: CELL.into(),
+        alarm: installation(sequence, 50_000),
+        covered,
+        now_ms: 1_001,
+        now_mono_ms: 1_001,
+    };
+    // Another activity arms the alarm again, for the same time, before the firing ends.
+    on_event(&mut state, observation(3, false));
+    let finished = Event::AlarmFinished {
+        op: alarm,
+        cell: CELL.into(),
+        epoch: 8,
+        now_ms: 1_001,
+        now_mono_ms: 1_001,
+        result: Ok((installation(2, 50_000), true, None)),
+    };
+    on_event(&mut state, finished);
+    on_event(&mut state, Event::ActivityFinished { request: 1 });
+    on_event(&mut state, Event::ReleaseAll);
+    assert_eq!(
+        state.drain_pins()[0].eviction_refusal,
+        Some(cellar_logic::EvictRefusal::AlarmUncovered)
+    );
+
+    on_event(&mut state, observation(3, true));
     assert!(state.drain_pins().is_empty());
 }
 

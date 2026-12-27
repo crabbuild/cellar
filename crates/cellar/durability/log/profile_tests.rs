@@ -77,6 +77,90 @@ fn protected_fleet_excludes_stale_topology_and_reused_disk_names() -> anyhow::Re
 }
 
 #[tokio::test]
+async fn an_append_that_failed_leaves_its_room_to_others() -> anyhow::Result<()> {
+    use super::super::{AppendReq, Entry, FollowerStore, STAGED_BATCH};
+    use crate::ownership_store::{now_ms, NodeLogWire};
+    use cellar_ltx::{DirectFileSystem, FileSystem as _};
+    let directory = tempfile::tempdir()?;
+    let domain = crate::sdk::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let result = domain
+        .run(async {
+            let bucket = Arc::new(Bucket::open_dev(&directory.path().join("objects.sqlite"))?);
+            let (mut profile, mut follower) = deployment()?;
+            profile.policy.observation_ms = 60_000;
+            profile.digest = profile.policy.digest()?;
+            profile.commit_buffers = crate::replication_work::Pool::new(1 << 20);
+            profile.policy.provision(&bucket).await?;
+            follower.profile = Some(profile.digest.clone());
+            follower.expires_ms = u64::MAX;
+            follower.load.sampled_ms = now_ms();
+            let mut owner = follower.clone();
+            owner.node = "a".into();
+            owner.lineage = profile.policy.nodes["a"].disk.clone();
+            for lease in [&follower, &owner] {
+                let key = format!("nodes/{}.json", lease.node);
+                bucket.put(&key, serde_json::to_vec(lease)?).await?;
+            }
+            let mut log = NodeLogWire {
+                epoch: 7,
+                state: "open".into(),
+                ensemble: vec!["b".into()],
+                binding: None,
+                tiered: 0,
+                may_have_fleet_acks: false,
+                claimant: None,
+                claimed_ms: None,
+            };
+            let generation = &owner.generation;
+            crate::fleet_admission::prepare(&bucket, &profile, "a", generation, &mut log).await?;
+            owner.log = Some(log);
+            bucket
+                .put("nodes/a.json", serde_json::to_vec(&owner)?)
+                .await?;
+            let leader = format!("a/{}/{}", owner.lineage, owner.generation);
+            let profile = Arc::new(profile);
+            let store = FollowerStore::new(directory.path(), Some(bucket), "b")
+                .with_profile(Some(&profile));
+            let append = |seq| {
+                store.append(AppendReq {
+                    leader: leader.clone(),
+                    epoch: 7,
+                    truncate_to: 0,
+                    entries: vec![Entry {
+                        seq,
+                        cell: "cell".into(),
+                        cell_epoch: 1,
+                        txid: seq,
+                        bytes: vec![7; 100],
+                    }],
+                })
+            };
+            let files = || profile.spool.lock().unwrap().sample()["files"].clone();
+            assert!(append(1).await.ok);
+            assert_eq!(files(), 1);
+            // A directory with this name fails the commit after the batch is written.
+            let staged = store.dir(&leader).join(STAGED_BATCH);
+            let obstacle = store.dir(&leader).join("state.json.tmp");
+            DirectFileSystem.create_dir_all(&obstacle)?;
+            assert!(!append(2).await.ok);
+            assert_eq!(files(), 1);
+            assert!(DirectFileSystem.metadata(&staged).is_err());
+            DirectFileSystem.remove_dir_all(&obstacle)?;
+            // The charge stays as long as something can still take that room.
+            DirectFileSystem.create_dir_all(&staged)?;
+            assert!(!append(2).await.ok);
+            assert_eq!(files(), 2);
+            DirectFileSystem.remove_dir_all(&staged)?;
+            assert!(append(2).await.ok);
+            assert_eq!(files(), 2);
+            anyhow::Ok(())
+        })
+        .await;
+    domain.shutdown().await;
+    result?
+}
+
+#[tokio::test]
 async fn protected_fleet_freeze_races_delayed_publication_and_requires_exclusion(
 ) -> anyhow::Result<()> {
     use crate::fleet::management::{

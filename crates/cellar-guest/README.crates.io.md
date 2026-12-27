@@ -4,11 +4,11 @@
 
 The native operations that the Python, V8 and Node.js adapters share.
 
-[Design](https://github.com/crabbuild/cellar/blob/v0.3.0/docs/design/language-runtimes.md) · [JavaScript adapter](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-javascript/README.md) · [Python adapter](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-python/README.md)
+[Design](https://github.com/crabbuild/cellar/blob/v0.4.0/docs/design/language-runtimes.md) · [JavaScript adapter](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-javascript/README.md) · [Python adapter](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-python/README.md)
 
 This page is for contributors who change the adapters. To write an application,
-start with the [TypeScript SDK](https://github.com/crabbuild/cellar/blob/v0.3.0/packages/cellar-sdk/README.md) or the
-[Python guide](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-python/README.md).
+start with the [TypeScript SDK](https://github.com/crabbuild/cellar/blob/v0.4.0/packages/cellar-sdk/README.md) or the
+[Python guide](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-python/README.md).
 
 "Guest" means application code in a language runtime. An adapter turns each SDK call
 into a name and owned values. This crate checks them, runs the call through the
@@ -86,22 +86,22 @@ let reply = failure::result(name, result, max_value_bytes)?;
 
 A nested call can be refused after its caller has already written, so `Overloaded`
 from another cell never means `not_committed`. Filesystem, typed RPC, sandbox and
-container failures carry their own codes, which [failure.rs](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-guest/failure.rs) maps.
+container failures carry their own codes, which [failure.rs](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-guest/failure.rs) maps.
 
 ## Change an operation
 
 1. Add the name, its checks and its native call in the module that owns the family.
 2. Decide whether it belongs in `operations::is_read`. The
-   [Node worker](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-javascript/runtime/node/worker.mjs) repeats that list, so
+   [Node worker](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-javascript/runtime/node/worker.mjs) repeats that list, so
    change both.
 3. Decide what a cell group does with it. `shared::refuses` names the operations that
    fail there before any effect.
-4. Add it to the [Python facade](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-python/python/cellar.py), the
-   [JavaScript facade](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-javascript/runtime/runner.js) and the
-   [TypeScript declarations](https://github.com/crabbuild/cellar/blob/v0.3.0/packages/cellar-sdk/index.d.ts).
+4. Add it to the [Python facade](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-python/python/cellar.py), the
+   [JavaScript facade](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-javascript/runtime/runner.js) and the
+   [TypeScript declarations](https://github.com/crabbuild/cellar/blob/v0.4.0/packages/cellar-sdk/index.d.ts).
 5. Test the refusal, the success and the lost reply in both adapters.
 
-Changing the class contract in [shared.rs](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-guest/shared.rs) changes the voting identity of
+Changing the class contract in [shared.rs](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-guest/shared.rs) changes the voting identity of
 every language class on a cell group. Existing namespaces then refuse the new build.
 
 ## Run the tests
@@ -111,20 +111,20 @@ cargo test --locked -p cellar-guest
 ```
 
 Identity, cancellation and shutdown belong to the adapters, so run the
-[JavaScript](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-javascript/README.md#run-the-tests) and
-[Python](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-python/README.md) tests as well.
+[JavaScript](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-javascript/README.md#run-the-tests) and
+[Python](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-python/README.md) tests as well.
 
 ## Find the code
 
 | Concern | Source |
 | --- | --- |
-| Operation names, dispatch and read classification | [operations.rs](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-guest/operations.rs) |
-| Replies and failure codes | [failure.rs](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-guest/failure.rs) |
-| Checked storage batches | [storage.rs](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-guest/storage.rs) |
-| HTTP values, headers and body limits | [values.rs](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-guest/values.rs) |
-| Streams, WebSockets and SSE sessions | [transport.rs](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-guest/transport.rs), [request_body.rs](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-guest/request_body.rs) |
-| Files | [filesystem.rs](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-guest/filesystem.rs), [filesystem_batch.rs](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-guest/filesystem_batch.rs) |
-| Containers and sandboxes | [containers.rs](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-guest/containers.rs), [sandboxes.rs](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-guest/sandboxes.rs) |
-| Typed RPC controls and failures | [rpc_control.rs](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-guest/rpc_control.rs), [rpc_failure.rs](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-guest/rpc_failure.rs) |
-| Classes on a cell group, and facets | [shared.rs](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-guest/shared.rs), [facets.rs](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-guest/facets.rs), [facet_provider.rs](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-guest/facet_provider.rs) |
-| Cloudflare Workers operations | [workers/mod.rs](https://github.com/crabbuild/cellar/blob/v0.3.0/crates/cellar-guest/workers/mod.rs) |
+| Operation names, dispatch and read classification | [operations.rs](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-guest/operations.rs) |
+| Replies and failure codes | [failure.rs](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-guest/failure.rs) |
+| Checked storage batches | [storage.rs](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-guest/storage.rs) |
+| HTTP values, headers and body limits | [values.rs](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-guest/values.rs) |
+| Streams, WebSockets and SSE sessions | [transport.rs](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-guest/transport.rs), [request_body.rs](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-guest/request_body.rs) |
+| Files | [filesystem.rs](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-guest/filesystem.rs), [filesystem_batch.rs](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-guest/filesystem_batch.rs) |
+| Containers and sandboxes | [containers.rs](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-guest/containers.rs), [sandboxes.rs](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-guest/sandboxes.rs) |
+| Typed RPC controls and failures | [rpc_control.rs](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-guest/rpc_control.rs), [rpc_failure.rs](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-guest/rpc_failure.rs) |
+| Classes on a cell group, and facets | [shared.rs](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-guest/shared.rs), [facets.rs](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-guest/facets.rs), [facet_provider.rs](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-guest/facet_provider.rs) |
+| Cloudflare Workers operations | [workers/mod.rs](https://github.com/crabbuild/cellar/blob/v0.4.0/crates/cellar-guest/workers/mod.rs) |

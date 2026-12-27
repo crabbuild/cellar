@@ -6,7 +6,10 @@
 use crate::application::consensus::group_protocol::{
     CellGroupEntry, GroupCommand, GroupEntryLimits,
 };
-use crate::raft::hosting::{ImageCommitment, LtxImage, ProtocolError};
+use crate::raft::{
+    hosting::{ImageCommitment, LtxImage, ProtocolError},
+    json::JsonWriter,
+};
 use cellar_logic::{cell_group::*, consensus::*};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -133,6 +136,36 @@ impl EnrollmentRecord {
             return Err(EnrollmentError::Limit);
         }
         Ok(bytes)
+    }
+
+    /// Append the bytes that this record's `Serialize` gives. Every manifest
+    /// page repeats the record of its cell.
+    pub(super) fn write_json(&self, json: &mut JsonWriter) -> serde_json::Result<()> {
+        let image = LtxImage::try_from(self.initial).map_err(serde::ser::Error::custom)?;
+        json.raw(r#"{"domain":"#)
+            .value(RECORD_DOMAIN)?
+            .raw(r#","cluster":"#)
+            .bytes(&self.cell.cluster.bytes())
+            .raw(r#","namespace":"#)
+            .bytes(&self.cell.namespace.bytes())
+            .raw(r#","cell":"#)
+            .value(self.cell.cell.as_str())?
+            .raw(r#","incarnation":"#)
+            .bytes(&self.cell.incarnation.bytes())
+            .raw(r#","creation":"#)
+            .bytes(&self.creation.bytes())
+            .raw(r#","schema":"#)
+            .bytes(&self.schema)
+            .raw(r#","initial_epoch":"#)
+            .value(&self.initial.epoch)?
+            .raw(r#","initial_txid":"#)
+            .value(&self.initial.txid)?
+            .raw(r#","initial_checksum":"#)
+            .value(&self.initial.checksum)?
+            .raw(r#","initial_commitment":"#)
+            .value(&image.commitment)?
+            .raw("}");
+        Ok(())
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, EnrollmentError> {

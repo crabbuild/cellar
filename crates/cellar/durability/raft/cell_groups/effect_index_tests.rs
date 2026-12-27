@@ -2,7 +2,9 @@
 
 //! Metadata-index tests only. They do not qualify effect execution or durability.
 use super::*;
-use crate::raft::cell_groups::{CellImageGeometry, EffectSummary, EnrollmentRecord};
+use crate::raft::cell_groups::{
+    CellImageGeometry, CellImagePin, EffectSummary, EnrollmentRecord, ManifestPins,
+};
 use cellar_logic::cell_group::*;
 use cellar_logic::consensus::*;
 use std::sync::Arc;
@@ -328,12 +330,9 @@ fn verified_pinned_index_matches_page_lookup_without_opening_images() {
     f.tree
         .verify(&f.store, f.root, position, |_| Ok(()))
         .unwrap();
-    let pins = crate::raft::cell_groups::ManifestPins::complete(
-        &f.tree,
-        &mut f.store,
-        f.root,
-        &mut |_| Ok(crate::raft::cell_groups::CellImagePin::Empty),
-    )
+    let pins = ManifestPins::complete(&f.tree, &mut f.store, f.root, &mut |_| {
+        Ok(CellImagePin::Empty)
+    })
     .unwrap();
     for now in [0, 10, 20, 1000, 9999] {
         for leaf in &f.leaves {
@@ -347,6 +346,54 @@ fn verified_pinned_index_matches_page_lookup_without_opening_images() {
             }
         }
     }
+}
+
+/// A commit replaces one cell in memory and hashes only what changed in each of
+/// its pages. The stored tree encodes and hashes every page whole.
+#[test]
+fn replacements_in_memory_give_the_stored_trees_roots() {
+    let mut f = fixture(true);
+    let mut pins = ManifestPins::complete(&f.tree, &mut f.store, f.root, &mut |_| {
+        Ok(CellImagePin::Empty)
+    })
+    .unwrap();
+    let (first, first_root) = (pins.clone(), f.root);
+    // Every cell once, at mixed depths, and then the same cell again and again.
+    for step in 1..=80 {
+        let n = if step <= 64 {
+            step as usize * 29 % 64
+        } else {
+            7
+        };
+        let previous = f.leaves[n].clone();
+        let mut next = previous.clone();
+        next.effects.pending_calls = step;
+        next.effects.next_call_unix_millis = Some(step);
+        next.version.sequence = next.version.sequence.checked_next().unwrap();
+        next.version.image.txid += 1;
+        next.version.image.commitment = CellImageCommitment::Materialized([step as u8; 32]);
+        next.geometry.length = 512;
+        next.last_mutation.index = LogIndex::new(100 + step);
+        next.witness.position = next.last_mutation;
+        next.witness.proposal = ProposalId::new([step as u8; 16]).unwrap();
+        let route = f.tree.route();
+        let key = cell_routing_key(route.history.namespace, &next.version.history.cell);
+        pins = pins
+            .replaced(route, &key, next.clone(), CellImagePin::Empty)
+            .unwrap();
+        f.root = f
+            .tree
+            .update(&mut f.store, f.root, next.clone(), Some(&previous.version))
+            .unwrap();
+        assert_eq!(pins.root(), f.root);
+        assert_eq!(pins.get(&key).unwrap().0, &next);
+        f.leaves[n] = next;
+    }
+    assert_eq!(first.root(), first_root);
+    // Storing encodes each page whole and compares it with the tree's own.
+    assert!(!pins.is_stored());
+    pins.store(f.tree.route(), &mut f.store).unwrap();
+    assert!(pins.is_stored());
 }
 
 #[test]

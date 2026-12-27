@@ -122,6 +122,31 @@ impl Images {
         options: &RaftHostOptions,
         namespaces: &[Namespace],
     ) -> anyhow::Result<Self> {
+        Self::open_on(log, directory, options, namespaces, crate::asyncrt::fs()).await
+    }
+
+    /// The archive verifier's own inventory. Its images only show that the
+    /// remote archive restores, and [`Self::adopt_verifier`] removes them
+    /// before anything reads them again, so none of them is synced.
+    pub async fn open_verifier(
+        log: &ReplicaLog,
+        directory: PathBuf,
+        options: &RaftHostOptions,
+        namespaces: &[Namespace],
+    ) -> anyhow::Result<Self> {
+        let fs = Arc::new(cellar_ltx::host::DisposableFileSystem::new(
+            crate::asyncrt::fs(),
+        ));
+        Self::open_on(log, directory, options, namespaces, fs).await
+    }
+
+    async fn open_on(
+        log: &ReplicaLog,
+        directory: PathBuf,
+        options: &RaftHostOptions,
+        namespaces: &[Namespace],
+        fs: Arc<dyn cellar_ltx::FileSystem>,
+    ) -> anyhow::Result<Self> {
         let materialized = namespaces.iter().any(|n| {
             n.directory.namespace_config().image_storage == RaftImageStorage::Materialized
         });
@@ -131,7 +156,6 @@ impl Images {
         let limits = options.images;
         let extent_options = options.extents;
         let scratch = log.snapshot_scratch();
-        let fs = crate::asyncrt::fs();
         log.domain()
             .blocking(move || {
                 let accounting =
@@ -219,6 +243,8 @@ impl Images {
     /// This separately locked verifier has no durable local selectors. Call
     /// before registering its first receive/replay owner. Remote holds still
     /// require fresh verification; cached filenames supply no recovery proof.
+    /// Its files were written without syncs, so every one is removed here: a
+    /// crash may have left any of them partial.
     pub async fn adopt_verifier(
         &self,
         log: &ReplicaLog,
@@ -228,9 +254,11 @@ impl Images {
             .blocking(move || -> anyhow::Result<_> {
                 if let Some(store) = &images.materialized {
                     store.retain_only(&[])?;
+                    while store.reclaim(RECLAIM_BATCH)?.files != 0 {}
                 }
                 if let Some(store) = &images.extents {
                     store.retain_only(&[])?;
+                    while store.reclaim(RECLAIM_BATCH)? != 0 {}
                 }
                 Ok(images.extents.map(CollectibleExtents::verifier))
             })?

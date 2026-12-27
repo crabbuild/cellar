@@ -22,6 +22,8 @@ pub use apply::CellGroupPreparedApply;
 pub(in crate::raft::host_sql) use apply::{ApplyRequest, ApplyTasks};
 mod query;
 pub(crate) use query::{ReadRetention, RegisteredQuery};
+#[cfg(test)]
+mod settling_tests;
 mod worker;
 #[cfg(test)]
 mod workspace_tests;
@@ -44,7 +46,7 @@ use crate::raft::runtime::Terminal;
 use crate::raft::storage::ReplicaLog;
 use crate::storage::CommandTransaction;
 use admission::{Admission, Bytes, CellLease};
-use cellar_logic::cell_group::{CellHistory, GroupHistory};
+use cellar_logic::cell_group::{CellHistory, GroupHistory, GroupRoute};
 use cellar_logic::consensus::{CommandFailure, ProposalId};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -258,6 +260,9 @@ pub enum CellSqlEnrollmentResolution {
 pub struct CellSqlPrepared {
     prepared: CellPreparedCommand,
     _bytes: Arc<Bytes>,
+    /// Raft may hold this entry. Its owner sets this before the submission, and
+    /// the SQL worker reads it before anything that depends on it.
+    handed_off: Arc<AtomicBool>,
 }
 
 impl CellSqlPrepared {
@@ -277,16 +282,47 @@ impl CellSqlPrepared {
         &self,
         runtime: &crate::raft::cell_groups::CellGroupRuntime,
     ) -> Result<CellSqlSubmission, RuntimeError> {
-        match runtime
+        let outcome = runtime
             .submit_retained(self.prepared.clone(), Some(self._bytes.clone()))
-            .await?
-        {
-            CellSubmissionOutcome::Accepted(accepted) => Ok(CellSqlSubmission::Accepted(accepted)),
+            .await?;
+        Ok(self.submission(outcome))
+    }
+
+    /// Submit, and have the accepted entry settled as soon as its group applies
+    /// it under `route`.
+    pub(crate) async fn submit_and_settle(
+        &self,
+        runtime: &crate::raft::cell_groups::CellGroupRuntime,
+        pool: &CellGroupSqlPool,
+        route: &GroupRoute,
+        cell: CellHistory,
+    ) -> Result<(CellSqlSubmission, CellSqlSettling), RuntimeError> {
+        let (reply, settled) = oneshot::channel();
+        let then = SettleApplied {
+            pool: pool.downgrade(),
+            proposal: self.proposal(),
+            route: route.clone(),
+            reply,
+        };
+        let outcome = runtime
+            .submit_observed(
+                self.prepared.clone(),
+                Some(self._bytes.clone()),
+                cell,
+                Box::new(then),
+            )
+            .await?;
+        Ok((self.submission(outcome), CellSqlSettling(settled)))
+    }
+
+    fn submission(&self, outcome: CellSubmissionOutcome) -> CellSqlSubmission {
+        match outcome {
+            CellSubmissionOutcome::Accepted(accepted) => CellSqlSubmission::Accepted(accepted),
             CellSubmissionOutcome::Rejected(proof) => {
-                Ok(CellSqlSubmission::Rejected(CellSqlRejection {
+                CellSqlSubmission::Rejected(CellSqlRejection {
                     proof,
                     _bytes: self._bytes.clone(),
-                }))
+                })
             }
         }
     }
@@ -445,6 +481,77 @@ pub(crate) enum CellSqlReconciliationObservation {
     /// This confirms ownership only; the caller must not cache the view.
     Retained,
     Resolved(CellSqlReconciliation),
+}
+
+impl CellSqlReconciliationObservation {
+    fn from_reply(reply: SqlReply) -> Result<Self, ExecutionError> {
+        match reply? {
+            CellSqlOutcome::Reconciled(resolution) => Ok(Self::Resolved(resolution)),
+            CellSqlOutcome::ReconciliationPending => Ok(Self::Pending),
+            CellSqlOutcome::ReconciliationRetained => Ok(Self::Retained),
+            _ => Err(ExecutionError::Invalid("cell SQL reconciliation response")),
+        }
+    }
+}
+
+/// Settles an accepted entry in the turn that applies it, without a round trip
+/// through the dispatcher. If it cannot, it drops `reply`.
+struct SettleApplied {
+    pool: WeakCellGroupSqlPool,
+    proposal: ProposalId,
+    route: GroupRoute,
+    reply: oneshot::Sender<SqlReply>,
+}
+
+impl crate::raft::cell_groups::OnApplied for SettleApplied {
+    fn is_closed(&self) -> bool {
+        self.reply.is_closed()
+    }
+
+    fn applied(self: Box<Self>, authority: CellReconciliationAuthority) {
+        let Self {
+            pool,
+            proposal,
+            route,
+            reply,
+        } = *self;
+        // The dispatcher decides about a changed route when it asks for itself.
+        let Some(pool) = pool.upgrade().filter(|_| authority.route() == &route) else {
+            return;
+        };
+        if let Err(error) = pool.settle_applied(proposal, authority, reply) {
+            tracing::trace!(target: "cellar::raft::sql_publish", ?error,
+                "applied entry left to its dispatcher");
+        }
+    }
+}
+
+/// The settlement that a group requests when it applies an accepted entry.
+pub(crate) struct CellSqlSettling(oneshot::Receiver<SqlReply>);
+
+impl CellSqlSettling {
+    /// The settled outcome, or `None` to leave it to ordinary reconciliation:
+    /// the group could not request it, or it did not resolve the producer.
+    /// Neither the group nor the SQL worker keeps the request when it closes.
+    /// An error that asking again cannot resolve is final here too.
+    pub(crate) async fn wait(self) -> Result<Option<CellSqlReconciliation>, ExecutionError> {
+        let Ok(reply) = self.0.await else {
+            return Ok(None);
+        };
+        match CellSqlReconciliationObservation::from_reply(reply) {
+            Ok(CellSqlReconciliationObservation::Resolved(resolution)) => Ok(Some(resolution)),
+            Ok(
+                CellSqlReconciliationObservation::Pending
+                | CellSqlReconciliationObservation::Retained,
+            )
+            | Err(
+                ExecutionError::Uncertain
+                | ExecutionError::Busy
+                | ExecutionError::Refused(CommandFailure::Overloaded),
+            ) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize)]
@@ -858,44 +965,54 @@ impl CellGroupSqlPool {
         Ok(())
     }
 
+    /// Admit and queue progress work. The returned receiver only delivers the
+    /// answer; dropping it leaves the queued work and its custody in place.
+    async fn send_progress(
+        &self,
+        cell: CellHistory,
+        action: worker::Action,
+    ) -> Result<oneshot::Receiver<SqlReply>, ExecutionError> {
+        self.admit()?;
+        let worker = self.cell_worker(&cell)?;
+        worker.domain.mono_ms().map_err(|_| unavailable())?;
+        let queued = worker
+            .performance
+            .timer(crate::raft::performance::Operation::SqlQueue);
+        let (lane, queue) = match worker
+            .completion_slots
+            .acquire_queued(|| {
+                worker
+                    .slots
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|error| match error {
+                        tokio::sync::TryAcquireError::Closed => unavailable(),
+                        tokio::sync::TryAcquireError::NoPermits => overloaded(),
+                    })
+            })
+            .await
+        {
+            Ok(slot) => slot,
+            Err(error) => {
+                queued.finish(false);
+                return Err(error);
+            }
+        };
+        self.enqueue(
+            worker,
+            cell,
+            action,
+            WorkerReservation::Progress {
+                _lane: lane,
+                _queue: queue,
+            },
+            queued,
+        )
+    }
+
     async fn call(&self, cell: CellHistory, action: worker::Action) -> SqlReply {
         let wait = if action.progress_priority() {
-            self.admit()?;
-            let worker = self.cell_worker(&cell)?;
-            worker.domain.mono_ms().map_err(|_| unavailable())?;
-            let queued = worker
-                .performance
-                .timer(crate::raft::performance::Operation::SqlQueue);
-            let (lane, queue) = match worker
-                .completion_slots
-                .acquire_queued(|| {
-                    worker
-                        .slots
-                        .clone()
-                        .try_acquire_owned()
-                        .map_err(|error| match error {
-                            tokio::sync::TryAcquireError::Closed => unavailable(),
-                            tokio::sync::TryAcquireError::NoPermits => overloaded(),
-                        })
-                })
-                .await
-            {
-                Ok(slot) => slot,
-                Err(error) => {
-                    queued.finish(false);
-                    return Err(error);
-                }
-            };
-            self.enqueue(
-                worker,
-                cell,
-                action,
-                WorkerReservation::Progress {
-                    _lane: lane,
-                    _queue: queue,
-                },
-                queued,
-            )?
+            self.send_progress(cell, action).await?
         } else {
             // Ordinary queued work (immutable reads) waits for a bounded worker
             // queue slot instead of refusing a transiently full queue. Callers
@@ -1528,6 +1645,15 @@ impl CellGroupSqlPool {
         }
     }
 
+    /// Record that raft may hold this preparation, before its submission. The
+    /// worker finds the mark with whatever it does next for the producer. Only
+    /// the preparation's owner may call this.
+    pub(crate) fn hand_off(&self, prepared: &CellSqlPrepared) -> Result<(), ExecutionError> {
+        self.admit()?;
+        prepared.handed_off.store(true, Ordering::Release);
+        Ok(())
+    }
+
     /// Close the private writer only for this exact, irreversibly sealed
     /// preparation. A generic error or another producer's proof cannot do this.
     pub async fn reject(
@@ -1641,22 +1767,40 @@ impl CellGroupSqlPool {
             return Err(ExecutionError::Invalid("cell SQL engine owner"));
         }
         let cell = authority.cell().version.history.clone();
-        match self
-            .call(
+        CellSqlReconciliationObservation::from_reply(
+            self.call(
                 cell,
                 worker::Action::Reconcile(proposal, Box::new(authority)),
             )
-            .await?
-        {
-            CellSqlOutcome::Reconciled(resolution) => {
-                Ok(CellSqlReconciliationObservation::Resolved(resolution))
-            }
-            CellSqlOutcome::ReconciliationPending => Ok(CellSqlReconciliationObservation::Pending),
-            CellSqlOutcome::ReconciliationRetained => {
-                Ok(CellSqlReconciliationObservation::Retained)
-            }
-            _ => Err(ExecutionError::Invalid("cell SQL reconciliation response")),
+            .await,
+        )
+    }
+
+    /// Queue the settlement of an entry that its group has just applied. This
+    /// never waits: a refusal drops `reply`.
+    fn settle_applied(
+        &self,
+        proposal: ProposalId,
+        authority: CellReconciliationAuthority,
+        reply: oneshot::Sender<SqlReply>,
+    ) -> Result<(), ExecutionError> {
+        if !authority.belongs_to_engine(&self.inner.engine_owner) {
+            return Err(ExecutionError::Invalid("cell SQL engine owner"));
         }
+        self.admit()?;
+        let cell = authority.cell().version.history.clone();
+        let worker = self.cell_worker(&cell)?;
+        worker.domain.mono_ms().map_err(|_| unavailable())?;
+        let queued = worker
+            .performance
+            .timer(crate::raft::performance::Operation::SqlQueue);
+        worker.sender.settle(Envelope::Shared(Request {
+            cell,
+            action: worker::Action::Reconcile(proposal, Box::new(authority)),
+            reply,
+            _slot: WorkerReservation::Settlement,
+            queued,
+        }))
     }
 
     pub async fn close(&self) -> Result<(), ExecutionError> {

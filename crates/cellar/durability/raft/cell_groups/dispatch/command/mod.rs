@@ -12,7 +12,7 @@ use super::*;
 use crate::application::consensus::command_request_digest;
 use crate::application::consensus::CommandAdmission;
 use crate::raft::host_sql::cell_groups::{
-    CellSqlReconciliationObservation, SqlCapacityWait, SqlStageCredit,
+    CellSqlReconciliationObservation, CellSqlSettling, SqlCapacityWait, SqlStageCredit,
 };
 use crate::raft::{
     cell_groups::CellSqlStageMode,
@@ -175,6 +175,8 @@ struct Origin {
     preview: ImageId,
     prepared: Option<CellSqlPrepared>,
     submitted: bool,
+    // The settlement that an accepted submission's group will request.
+    settling: Option<CellSqlSettling>,
     // Only a positive worker observation can populate this per-invocation
     // hint. It retains no image pin or authority and never resolves a command.
     pending_view: Option<(Term, CellVersion)>,
@@ -741,7 +743,7 @@ impl CellCommandInvocation {
             .performance()
             .measure(
                 crate::raft::performance::Operation::CellCommandAuthority,
-                runtime.independent_cell_authority(attempt.route().history, self.cell.clone()),
+                runtime.command_authority(attempt.route().history, self.cell.clone()),
             )
             .await
             .map_err(CellDispatchError::runtime)?;
@@ -844,6 +846,7 @@ impl CellCommandInvocation {
             preview,
             prepared: None,
             submitted: false,
+            settling: None,
             pending_view: None,
             prior_ambiguity,
         });
@@ -1035,13 +1038,19 @@ impl CellCommandInvocation {
             .sleep_until(deadline)
             .map_err(|_| self.error(closed()))?;
         let result = crate::asyncrt::select! {
-            result = self.submit_at() => result,
+            result = self.submit_at(false) => result,
             _ = timer => Err(CellDispatchError::runtime(RuntimeError::DeadlineExceeded)),
         };
         self.checked(result, deadline)
     }
 
-    async fn submit_at(&mut self) -> Result<CellCommandSubmission, CellDispatchError> {
+    /// `settle` also asks the group to settle the accepted entry as it applies
+    /// it. Only an owned call consumes that; here the phase API's caller decides
+    /// when to settle.
+    async fn submit_at(
+        &mut self,
+        settle: bool,
+    ) -> Result<CellCommandSubmission, CellDispatchError> {
         let origin = self
             .origin
             .as_mut()
@@ -1056,15 +1065,28 @@ impl CellCommandInvocation {
         origin.submitted = true;
         origin
             .sql
-            .mark_submitted(self.cell.clone(), origin.proposal)
-            .await
+            .hand_off(prepared)
             .map_err(CellDispatchError::execution)?;
-        match prepared
-            .submit(&origin.runtime)
-            .await
-            .map_err(CellDispatchError::runtime)?
-        {
-            CellSqlSubmission::Accepted(accepted) => Ok(CellCommandSubmission::Accepted(accepted)),
+        let (submission, settling) = if settle {
+            prepared
+                .submit_and_settle(
+                    &origin.runtime,
+                    &origin.sql,
+                    &origin.route,
+                    self.cell.clone(),
+                )
+                .await
+                .map(|(submission, settling)| (submission, Some(settling)))
+        } else {
+            let submission = prepared.submit(&origin.runtime).await;
+            submission.map(|submission| (submission, None))
+        }
+        .map_err(CellDispatchError::runtime)?;
+        match submission {
+            CellSqlSubmission::Accepted(accepted) => {
+                origin.settling = settling;
+                Ok(CellCommandSubmission::Accepted(accepted))
+            }
             CellSqlSubmission::Rejected(proof) => self.reject(proof).await,
         }
     }
@@ -1160,21 +1182,8 @@ impl CellCommandInvocation {
                 // attempt still needs fresh authority and SQL reconciliation.
                 Err(CellDispatchError::execution(ExecutionError::Uncertain))
             }
-            Ok(CellSqlReconciliationObservation::Resolved(CellSqlReconciliation::Committed(
-                receipt,
-            ))) => {
-                let response = self.response(receipt).await?;
-                Ok(CellCommandSettlement::Committed(response))
-            }
-            Ok(CellSqlReconciliationObservation::Resolved(CellSqlReconciliation::NotCommitted)) => {
-                self.origin = None;
-                Ok(CellCommandSettlement::NotCommitted)
-            }
-            Ok(CellSqlReconciliationObservation::Resolved(CellSqlReconciliation::Refused(
-                failure,
-            ))) => {
-                self.origin = None;
-                Ok(CellCommandSettlement::Refused(failure))
+            Ok(CellSqlReconciliationObservation::Resolved(resolution)) => {
+                self.resolve(resolution).await
             }
             Err(ExecutionError::Uncertain) => {
                 match origin.sql.resume(self.cell.clone(), origin.proposal).await {
@@ -1192,6 +1201,26 @@ impl CellCommandInvocation {
                 }
             }
             Err(error) => Err(CellDispatchError::execution(error)),
+        }
+    }
+
+    async fn resolve(
+        &mut self,
+        resolution: CellSqlReconciliation,
+    ) -> Result<CellCommandSettlement, CellDispatchError> {
+        match resolution {
+            CellSqlReconciliation::Committed(receipt) => {
+                let response = self.response(receipt).await?;
+                Ok(CellCommandSettlement::Committed(response))
+            }
+            CellSqlReconciliation::NotCommitted => {
+                self.origin = None;
+                Ok(CellCommandSettlement::NotCommitted)
+            }
+            CellSqlReconciliation::Refused(failure) => {
+                self.origin = None;
+                Ok(CellCommandSettlement::Refused(failure))
+            }
         }
     }
 }

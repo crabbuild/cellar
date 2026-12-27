@@ -314,6 +314,40 @@ pub struct CellExecutionAuthority {
 }
 
 impl CellExecutionAuthority {
+    /// Issue a command's authority from the group's shared state, without a
+    /// turn on its worker. Nothing committed waited for its apply when the
+    /// worker's last turn ended. As after an answer from the worker, more work
+    /// may have arrived since. The authority only admits a private preparation;
+    /// the owner checks the base version, the work in flight and its own state
+    /// again when the proposal arrives.
+    ///
+    /// `None` says nothing about the cell or its leader: ask the worker.
+    pub(super) fn observe(group: GroupLog<GroupHistory>, cell: &CellHistory) -> Option<Self> {
+        let (leader_term, term) = group.leadership.current()?;
+        let (route, leaf, image) = {
+            let cache = group.read().ok()?;
+            let current = cache.serving_manifest()?;
+            // An applied entry of this term covers all that earlier leaders
+            // committed, as the worker's applied barrier does.
+            if current.position().term != term {
+                return None;
+            }
+            let route = current.route().clone();
+            let key = cell_routing_key(route.history.namespace, &cell.cell);
+            let (leaf, image) = cache.serving_pins()?.get(&key)?;
+            (route, leaf.clone(), image)
+        };
+        let authority = Self {
+            group,
+            route,
+            term,
+            leader_term,
+            leaf,
+            image,
+        };
+        (&authority.leaf.version.history == cell && authority.check().is_ok()).then_some(authority)
+    }
+
     pub(crate) fn activation_fence(&self) -> CellActivationFence {
         CellActivationFence {
             owner: Arc::downgrade(&self.group.owner),
@@ -582,8 +616,7 @@ impl CellReconciliationAuthority {
         let position = self.leaf.last_mutation;
         Ok(cache.serving_commit() >= position.index.get()
             && cache
-                .entries
-                .get(&position.index.get())
+                .serving_entry(position.index.get())
                 .is_some_and(|entry| {
                     entry.term == position.term.get() && entry.data.as_ref() == bytes
                 }))
@@ -613,3 +646,7 @@ impl CellReconciliationAuthority {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "execution_authority_tests.rs"]
+mod tests;

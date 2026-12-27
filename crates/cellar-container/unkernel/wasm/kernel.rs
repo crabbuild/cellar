@@ -1,0 +1,591 @@
+// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+//! Each parked Linux task owns a Wasmtime async call and its own Store.
+//! Each virtual CPU polls one Linux task at a time on its own domain worker.
+use super::{host::Host, vsock::Bus};
+use anyhow::{ensure, Context as _, Result};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    task::{Context, Poll, Waker},
+};
+use tokio_util::sync::CancellationToken;
+use wasm_encoder::{
+    reencode::{Reencode, RoundtripReencoder},
+    ExportKind, ExportSection, ImportSection, RawSection,
+};
+use wasmparser::{DataKind, Operator, Payload, TypeRef};
+use wasmtime::{
+    Caller, Config, Engine, Linker, MemoryType, Module, SharedMemory, Store, UpdateDeadline, Val,
+    ValType,
+};
+
+pub(in crate::unkernel) const HASH: &str =
+    "462be42ae29e3b0797dbb49fd55bf1a092d8b7f31c4dcd781c42038edd52d61b";
+
+/// A compile-once, shareable unkernel image. Each boot allocates private RAM.
+pub struct Image {
+    cpus: u32,
+    engine: Engine,
+    kernel: Module,
+    initrd: Arc<[u8]>,
+    template: Arc<super::disk::Template>,
+    // Bytes adopts the verified Vec's allocation. Converting a large root
+    // to Arc<[u8]> would briefly require a second copy of the entire disk.
+    root: Option<(String, bytes::Bytes)>,
+    initial: Vec<(usize, Vec<u8>)>,
+    cache_hit: bool,
+}
+
+impl Image {
+    /// Validate the upstream binary and compile it before accepting invocations.
+    /// This is CPU-intensive synchronous host setup.
+    pub fn compile(bytes: &[u8]) -> Result<Self> {
+        Self::load(bytes, None, 1)
+    }
+
+    /// Reuse Wasmtime's compiled native code across process restarts.
+    /// Supply a dedicated, absolute, private directory controlled by the host.
+    /// Cached code must be as trusted as the application executable.
+    pub fn compile_cached(bytes: &[u8], directory: &std::path::Path) -> Result<Self> {
+        Self::load(bytes, Some(directory), 1)
+    }
+
+    /// Whether this image was loaded from Wasmtime's compiled module cache.
+    pub fn cache_hit(&self) -> bool {
+        self.cache_hit
+    }
+
+    /// Compile the pinned Linux image for 1–16 CPUs. More than one CPU uses
+    /// the SMP kernel embedded in the upstream bundle.
+    pub fn compile_with_cpus(bytes: &[u8], cpus: u32) -> Result<Self> {
+        Self::load(bytes, None, cpus)
+    }
+
+    /// Compile a CPU profile with a private host-owned Wasmtime cache.
+    /// The same directory requirements apply as for `compile_cached`.
+    pub fn compile_cached_with_cpus(
+        bytes: &[u8],
+        directory: &std::path::Path,
+        cpus: u32,
+    ) -> Result<Self> {
+        Self::load(bytes, Some(directory), cpus)
+    }
+
+    /// Number of virtual CPUs required by this image.
+    pub fn virtual_cpus(&self) -> u32 {
+        self.cpus
+    }
+
+    fn load(bytes: &[u8], directory: Option<&std::path::Path>, cpus: u32) -> Result<Self> {
+        ensure!(
+            hex::encode(Sha256::digest(bytes)) == HASH,
+            "expected the pinned unkernel.wasm"
+        );
+        ensure!((1..=16).contains(&cpus), "expected 1 to 16 virtual CPUs");
+        let smp = (cpus > 1)
+            .then(|| super::bundle::derive(bytes))
+            .transpose()?;
+        let bytes = smp.as_deref().unwrap_or(bytes);
+        let mut config = Config::new();
+        config
+            .shared_memory(true)
+            .wasm_threads(true)
+            .epoch_interruption(true)
+            .cranelift_opt_level(wasmtime::OptLevel::None);
+        let cache = if let Some(path) = directory {
+            ensure!(
+                path.is_absolute(),
+                "expected absolute Wasmtime cache directory"
+            );
+            let mut settings = wasmtime::CacheConfig::new();
+            // The first compression runs on the launch path. Leave heavier
+            // recompression to Wasmtime's background cache worker.
+            settings
+                .with_directory(path)
+                .with_baseline_compression_level(1);
+            Some(wasmtime::Cache::new(settings)?)
+        } else {
+            None
+        };
+        config.cache(cache.clone());
+        let engine = Engine::new(&config)?;
+        let mut initrd = None;
+        let mut template = None;
+        let mut initial = Vec::new();
+        let mut module = wasm_encoder::Module::new();
+        let mut exports = ExportSection::new();
+        let mut scratch = 0;
+        let mut code = wasm_encoder::CodeSection::new();
+        let mut functions = 0;
+        // Share RAM within one guest, initialize it only at boot and carry
+        // CPU-local globals between Stores on each scheduler.
+        for item in wasmparser::Parser::new(0).parse_all(bytes) {
+            match item? {
+                Payload::CustomSection(s) => {
+                    if s.name() == "unkernel.datadisk" {
+                        template = Some(Arc::new(super::disk::Template::parse(s.data())?));
+                    }
+                    if s.name() == "unkernel.initrd" {
+                        initrd = Some(Arc::from(s.data()));
+                    }
+                }
+                Payload::ImportSection(section) => {
+                    let mut imports = ImportSection::new();
+                    for imp in section.into_imports() {
+                        let mut imp = imp?;
+                        if let TypeRef::Memory(ref mut m) = imp.ty {
+                            m.shared = true;
+                        }
+                        RoundtripReencoder.parse_import(&mut imports, imp)?;
+                    }
+                    module.section(&imports);
+                }
+                Payload::GlobalSection(section) if cpus > 1 => {
+                    use wasm_encoder::{ConstExpr, GlobalSection, GlobalType, ValType};
+                    scratch = section.count();
+                    let mut globals = GlobalSection::new();
+                    RoundtripReencoder.parse_global_section(&mut globals, section)?;
+                    globals.global(
+                        GlobalType {
+                            val_type: ValType::I64,
+                            mutable: true,
+                            shared: false,
+                        },
+                        &ConstExpr::i64_const(0),
+                    );
+                    module.section(&globals);
+                }
+                Payload::CodeSectionStart { count, .. } if cpus > 1 => functions = count,
+                Payload::CodeSectionEntry(body) if cpus > 1 => {
+                    // The first function initializes the shared memory before
+                    // any secondary CPU starts.
+                    if code.is_empty() {
+                        code.raw(body.as_bytes());
+                    } else {
+                        super::cpu::interruptible_body(body, scratch, &mut code)?;
+                    }
+                    if code.len() == functions {
+                        module.section(&code);
+                    }
+                }
+                Payload::ExportSection(section) => {
+                    RoundtripReencoder.parse_export_section(&mut exports, section)?;
+                    exports.export("reg0", ExportKind::Global, 0);
+                    exports.export("reg1", ExportKind::Global, 1);
+                    if cpus > 1 {
+                        exports.export("reg2", ExportKind::Global, 2);
+                        exports.export("reg3", ExportKind::Global, 3);
+                    }
+                }
+                Payload::StartSection { func, .. } => {
+                    exports.export("initialize", ExportKind::Func, func);
+                    module.section(&exports);
+                }
+                Payload::DataCountSection { .. } if cpus == 1 => {}
+                Payload::DataSection(section) if cpus == 1 => {
+                    for d in section {
+                        let d = d?;
+                        let DataKind::Active {
+                            memory_index: 0,
+                            offset_expr,
+                        } = d.kind
+                        else {
+                            anyhow::bail!("unexpected kernel data")
+                        };
+                        let Operator::I32Const { value } =
+                            offset_expr.get_operators_reader().read()?
+                        else {
+                            anyhow::bail!("nonconstant kernel offset")
+                        };
+                        initial.push((value as usize, d.data.to_vec()));
+                    }
+                }
+                other => {
+                    if let Some((id, r)) = other.as_section() {
+                        module.section(&RawSection {
+                            id,
+                            data: &bytes[r.start as usize..r.end as usize],
+                        });
+                    }
+                }
+            }
+        }
+        let kernel = Module::from_binary(&engine, &module.finish())?;
+        Ok(Self {
+            cpus,
+            engine,
+            kernel,
+            initrd: initrd.context("missing unkernel initramfs")?,
+            root: None,
+            template: template.context("missing kwdata template")?,
+            initial,
+            cache_hit: cache.is_some_and(|c| c.cache_hits() > 0),
+        })
+    }
+
+    /// Attach a digest-checked read-only root before sharing this compiled image.
+    /// Each boot gets a fresh writable overlay in its own guest RAM.
+    pub fn with_distro(mut self, distro: super::Distro, bytes: Vec<u8>) -> Result<Self> {
+        distro.verify(&bytes)?;
+        let id = match distro {
+            super::Distro::Alpine => "alpine",
+            super::Distro::Debian => "debian",
+        };
+        self.root = Some((id.into(), bytes.into()));
+        Ok(self)
+    }
+
+    /// Attach a trusted, prepared unkernel EROFS or ext4 kwroot disk.
+    /// Supply an independently pinned lowercase SHA-256. The disk must include
+    /// compatible userspace and init. This does not interpret container manifests.
+    pub fn with_rootfs(mut self, bytes: Vec<u8>, sha256: &str) -> Result<Self> {
+        super::block::verify_root(&bytes, sha256)?;
+        self.root = Some((format!("kwroot:{sha256}"), bytes.into()));
+        Ok(self)
+    }
+
+    pub(in crate::unkernel) fn root_id(&self) -> &str {
+        self.root.as_ref().map_or("base", |(id, _)| id.as_str())
+    }
+
+    pub(super) fn interrupt(&self) {
+        self.engine.increment_epoch();
+    }
+
+    pub(super) fn boot(
+        self: &Arc<Self>,
+        mib: u32,
+        stop: CancellationToken,
+        bus: Bus,
+        boot: super::Boot,
+        workers: super::cpu::Workers,
+        mut meter: super::Worker,
+    ) -> Result<()> {
+        ensure!(meter.sample(), "CPU budget exhausted");
+        let memory = SharedMemory::new(&self.engine, MemoryType::shared(mib * 16, mib * 16)?)?;
+        let mut host = Host::new(bus, stop.clone(), self.initrd.clone());
+        host.meter = meter;
+        host.disk = self.root.as_ref().map(|(_, disk)| disk.clone());
+        host.port = boot.network.map(|net| net.attach()).transpose()?;
+        host.data = boot.disk.map(|disk| super::disk::Data {
+            disk,
+            template: self.template.clone(),
+        });
+        host.initialize(&memory, &self.initial)?;
+        self.schedule(memory, host, boot.restore, None, Some(workers))
+    }
+
+    pub(super) fn schedule(
+        self: &Arc<Self>,
+        memory: SharedMemory,
+        mut host: Host,
+        restore: Option<Arc<super::Checkpoint>>,
+        secondary: Option<(i64, bool)>,
+        workers: Option<super::cpu::Workers>,
+    ) -> Result<()> {
+        let stop = host.stop.clone();
+        host.check_cpu()?;
+        let resume = restore.is_some();
+        let state = Arc::new(Mutex::new(State {
+            host,
+            regs: [Val::I64(0); 4],
+            dropped: Vec::new(),
+            prev: 0,
+            switch: None,
+        }));
+        let mut linker = Linker::<Shared>::new(&self.engine);
+        let store = Store::new(&self.engine, state.clone());
+        linker.define(&store, "env", "memory", memory.clone())?;
+        let registers = if self.cpus > 1 {
+            &REGISTERS[..]
+        } else {
+            &REGISTERS[..2]
+        };
+        if self.cpus > 1 {
+            let cpus = self.cpus;
+            linker.func_wrap("unkernel", "wasm_cpu_count", move || cpus as i32)?;
+            linker.func_wrap("unkernel", "wasm_init_flag", |mut c: Caller<'_, Shared>| {
+                let flag = c
+                    .get_export("__wasm_init_memory_flag")
+                    .unwrap()
+                    .into_global()
+                    .unwrap()
+                    .get(&mut c);
+                match flag {
+                    Val::I32(n) => i64::from(n),
+                    Val::I64(n) => n,
+                    _ => 0,
+                }
+            })?;
+            let image = self.clone();
+            let ram = memory.clone();
+            linker.func_wrap(
+                "unkernel",
+                "wasm_cpu_start",
+                move |c: Caller<'_, Shared>, cpu: i32, idle: i64| {
+                    let workers = workers.as_ref().ok_or_else(|| {
+                        wasmtime::format_err!("secondary CPU cannot boot another CPU")
+                    })?;
+                    workers
+                        .start(
+                            image.clone(),
+                            ram.clone(),
+                            &c.data().lock().unwrap().host,
+                            cpu as u32,
+                            idle,
+                            resume,
+                        )
+                        .map_err(|e| wasmtime::format_err!("CPU startup: {e:#}"))?;
+                    Ok::<i32, wasmtime::Error>(0)
+                },
+            )?;
+        }
+        linker.func_wrap(
+            "unkernel",
+            "wasm_stack_drop",
+            |c: Caller<'_, Shared>, task: i64| {
+                c.data().lock().unwrap().dropped.push(task);
+            },
+        )?;
+        linker.func_wrap_async(
+            "unkernel",
+            "wasm_switch_to",
+            move |mut c: Caller<'_, Shared>, (prev, next, new, dead): (i64, i64, i32, i32)| {
+                Box::new(async move {
+                    let mut regs = [Val::I64(0); 4];
+                    for (reg, name) in regs.iter_mut().zip(registers) {
+                        *reg = c
+                            .get_export(name)
+                            .unwrap()
+                            .into_global()
+                            .unwrap()
+                            .get(&mut c);
+                    }
+                    {
+                        let mut s = c.data().lock().unwrap();
+                        s.regs = regs;
+                        s.switch = Some(Switch {
+                            prev,
+                            next,
+                            new: new != 0,
+                            dead: dead != 0,
+                        });
+                    }
+                    // The scheduler only polls us again after Linux selects this task.
+                    let mut parked = false;
+                    std::future::poll_fn(|_| {
+                        if std::mem::replace(&mut parked, true) {
+                            Poll::Ready(())
+                        } else {
+                            Poll::Pending
+                        }
+                    })
+                    .await;
+                    let (regs, prev) = {
+                        let s = c.data().lock().unwrap();
+                        (s.regs, s.prev)
+                    };
+                    for (name, value) in registers.iter().zip(regs) {
+                        c.get_export(name)
+                            .unwrap()
+                            .into_global()
+                            .unwrap()
+                            .set(&mut c, value)?;
+                    }
+                    Ok::<_, wasmtime::Error>(prev)
+                })
+            },
+        )?;
+        for imp in self.kernel.imports() {
+            let name = imp.name();
+            if matches!(
+                name,
+                "wasm_switch_to"
+                    | "memory"
+                    | "wasm_stack_drop"
+                    | "wasm_cpu_start"
+                    | "wasm_cpu_count"
+                    | "wasm_init_flag"
+            ) {
+                continue;
+            }
+            let ty = imp.ty().unwrap_func().clone();
+            let wide = matches!(ty.results().next(), Some(ValType::I64));
+            let op = name.to_owned();
+            let memory = memory.clone();
+            linker.func_new(imp.module(), name, ty, move |c, args, result| {
+                let n = c
+                    .data()
+                    .lock()
+                    .unwrap()
+                    .host
+                    .call(&op, &memory, args)
+                    .map_err(|e| wasmtime::format_err!("{op}: {e:#}"))?;
+                if !result.is_empty() {
+                    result[0] = if wide {
+                        Val::I64(n as i64)
+                    } else {
+                        Val::I32(n)
+                    };
+                }
+                Ok(())
+            })?;
+        }
+        let pre = linker.instantiate_pre(&self.kernel)?;
+        let mut tasks = HashMap::new();
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut current = task(
+            &pre,
+            state.clone(),
+            None,
+            restore.map(|saved| (memory, saved)),
+            secondary,
+            registers,
+        );
+        while !stop.is_cancelled() {
+            if let Poll::Ready(result) = current.as_mut().poll(&mut cx) {
+                result?;
+                anyhow::bail!("kernel task returned");
+            }
+            let switch = {
+                let mut s = state.lock().unwrap();
+                for id in s.dropped.drain(..) {
+                    tasks.remove(&id);
+                }
+                let sw = s.switch.take().context("unexpected kernel suspension")?;
+                s.prev = sw.prev;
+                sw
+            };
+            if !switch.dead {
+                tasks.insert(switch.prev, current);
+            }
+            current = if switch.new {
+                tasks.remove(&switch.next);
+                task(
+                    &pre,
+                    state.clone(),
+                    Some((switch.prev, switch.next)),
+                    None,
+                    None,
+                    registers,
+                )
+            } else {
+                tasks.remove(&switch.next).context("unknown Linux task")?
+            };
+        }
+        Ok(())
+    }
+}
+
+struct Switch {
+    prev: i64,
+    next: i64,
+    new: bool,
+    dead: bool,
+}
+
+const REGISTERS: [&str; 4] = ["reg0", "reg1", "reg2", "reg3"];
+
+struct State {
+    host: Host,
+    regs: [Val; 4],
+    dropped: Vec<i64>,
+    prev: i64,
+    switch: Option<Switch>,
+}
+
+type Shared = Arc<Mutex<State>>;
+
+fn task<'a>(
+    pre: &'a wasmtime::InstancePre<Shared>,
+    state: Shared,
+    fork: Option<(i64, i64)>,
+    restore: Option<(SharedMemory, Arc<super::Checkpoint>)>,
+    secondary: Option<(i64, bool)>,
+    registers: &'static [&'static str],
+) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
+    Box::pin(async move {
+        // Count live continuations across all CPUs, including parked tasks.
+        let _permit = state
+            .lock()
+            .unwrap()
+            .host
+            .tasks
+            .clone()
+            .try_acquire_owned()
+            .context("guest task limit")?;
+        let mut store = Store::new(pre.module().engine(), state.clone());
+        store.set_epoch_deadline(1);
+        store.epoch_deadline_callback(|c| {
+            let mut state = c.data().lock().unwrap();
+            Ok(
+                if state.host.stop.is_cancelled() || state.host.check_cpu().is_err() {
+                    UpdateDeadline::Interrupt
+                } else {
+                    UpdateDeadline::Continue(1)
+                },
+            )
+        });
+        let linux = pre.instantiate_async(&mut store).await?;
+        if let Some(params) = fork {
+            let regs = state.lock().unwrap().regs;
+            for (name, value) in registers.iter().zip(regs) {
+                linux
+                    .get_global(&mut store, name)
+                    .context("missing register")?
+                    .set(&mut store, value)?;
+            }
+            linux
+                .get_typed_func::<(i64, i64), ()>(&mut store, "ret_from_fork")?
+                .call_async(&mut store, params)
+                .await?;
+        } else if let Some((idle, resume)) = secondary {
+            let entry = if resume {
+                "kw_secondary_resume"
+            } else {
+                "kw_secondary_entry"
+            };
+            linux
+                .get_typed_func::<i64, ()>(&mut store, entry)?
+                .call_async(&mut store, idle)
+                .await?;
+        } else {
+            let irq = linux
+                .get_global(&mut store, "wasm_host_irqs")
+                .context("missing IRQ address")?
+                .get(&mut store);
+            state.lock().unwrap().host.irq = irq.unwrap_i64() as usize;
+            linux
+                .get_typed_func::<(), ()>(&mut store, "initialize")?
+                .call_async(&mut store, ())
+                .await?;
+            let entry = if let Some((memory, saved)) = restore {
+                let initialized = match linux
+                    .get_global(&mut store, "_end")
+                    .map(|g| g.get(&mut store))
+                {
+                    Some(Val::I64(end)) => end as usize,
+                    Some(Val::I32(end)) => end as usize,
+                    _ => memory.data_size(),
+                };
+                state
+                    .lock()
+                    .unwrap()
+                    .host
+                    .restore(&memory, &saved, initialized)?;
+                "kw_resume"
+            } else {
+                "_start"
+            };
+            linux
+                .get_typed_func::<(), ()>(&mut store, entry)?
+                .call_async(&mut store, ())
+                .await?;
+        }
+        Ok(())
+    })
+}

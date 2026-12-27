@@ -50,6 +50,7 @@ fn own(worker: &mut NativeWorker, path: &std::path::Path) -> Result<()> {
             path: path.to_str().unwrap(),
             epoch: 1,
             replicated_wake: false,
+            replicated: false,
             vfs: None,
         }),
     )?;

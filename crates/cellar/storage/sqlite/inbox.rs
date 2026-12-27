@@ -216,7 +216,7 @@ mod tests {
             .join("inbox.sqlite")
             .to_string_lossy()
             .into_owned();
-        open_at_epoch(SCOPE, &path, 1, true, None, false)?;
+        open_at_epoch(SCOPE, &path, 1, true, false, None, false)?;
         assert!(accept(SCOPE, "shipping", "event-one", b"one", 1).is_err());
         transaction_control(SCOPE, "start", false, "cells_tx_1").unwrap();
         assert!(accept(SCOPE, "shipping", "event-one", b"one", 1)?);
@@ -239,7 +239,7 @@ mod tests {
         );
         transaction_control(SCOPE, "commit", false, "cells_tx_2").unwrap();
         close(SCOPE);
-        open_at_epoch(SCOPE, &path, 2, false, None, false)?;
+        open_at_epoch(SCOPE, &path, 2, false, false, None, false)?;
         assert_eq!(
             with(SCOPE, |c| c.query_row(
                 "SELECT version FROM __sys_inbox_schema",

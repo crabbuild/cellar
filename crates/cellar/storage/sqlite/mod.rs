@@ -17,8 +17,12 @@ use std::ffi::{CStr, CString};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+mod cached;
 mod command;
 mod eager_sql;
+#[cfg(test)]
+pub(crate) use cached::watch_compilations;
+pub(crate) use cached::CachedSql;
 pub(crate) use command::bind_storage as bind_raft_command_storage;
 pub(crate) use command::binding_ordinal as next_raft_binding_ordinal;
 pub(crate) use command::capture_dispatch as capture_raft_dispatch;
@@ -154,6 +158,7 @@ struct OpenCell {
     connection: Connection,
     epoch: u64,
     replicated_wake: bool,
+    replicated: bool,
     backing: StorageBacking,
     /// The committed-write position the first event of this activation
     /// started at. cellar's own activation writes sit at or below it, so a
@@ -191,6 +196,8 @@ pub(crate) struct StorageIdentity {
     pub root_scope: String,
     pub facet_path: Vec<String>,
     pub epoch: u64,
+    /// A facet has a replication stream of its own whenever its root has one.
+    pub replicated: bool,
     /// A committed-write position of `root_scope`, sampled in the isolate that
     /// holds the root database.
     ///
@@ -480,10 +487,14 @@ pub fn schema(c: &Connection) -> anyhow::Result<()> {
         1,
         "__sys_event_catalog_receipts",
     )?;
+    // A replicated cell's connection arrives without disk syncs and keeps none,
+    // also when the cell clears its storage and builds the schema again.
+    let replicated = c.query_row("PRAGMA synchronous", [], |row| row.get::<_, u8>(0))? == 0;
+    let settled = if replicated { "OFF" } else { "NORMAL" };
     // Fresh schemas can skip the WAL-header fsync. Existing Cellar databases
     // use the normal durability setting for schema maintenance.
     let empty = c.query_row("PRAGMA page_count", [], |row| row.get::<_, u64>(0))? == 0;
-    c.pragma_update(None, "synchronous", if empty { "OFF" } else { "NORMAL" })?;
+    c.pragma_update(None, "synchronous", if empty { "OFF" } else { settled })?;
     c.pragma_update(None, "journal_mode", "WAL")?;
     let result = (|| -> anyhow::Result<()> {
         let transaction =
@@ -510,7 +521,7 @@ pub fn schema(c: &Connection) -> anyhow::Result<()> {
         transaction.commit()?;
         Ok(())
     })();
-    c.pragma_update(None, "synchronous", "NORMAL")?;
+    c.pragma_update(None, "synchronous", settled)?;
     result
 }
 
@@ -953,18 +964,22 @@ pub fn open(scope: &str, path: &str) -> anyhow::Result<()> {
 }
 
 pub fn open_with_compat(scope: &str, path: &str, sqlite_vec: bool) -> anyhow::Result<()> {
-    open_at_epoch(scope, path, 1, false, None, sqlite_vec)
+    open_at_epoch(scope, path, 1, false, false, None, sqlite_vec)
 }
 
 /// Open a production cell database with the epoch that authorized the
 /// activation. A paged restore leaves the file sparse behind a fault-in VFS,
 /// so the activation's `vfs` must reach every connection: a plain open reads
 /// the holes as zeros and SQLite reports a malformed database.
+///
+/// A `replicated` cell's file is never the last copy of an acknowledged write,
+/// so its connection omits disk syncs.
 pub(crate) fn open_at_epoch(
     scope: &str,
     path: &str,
     epoch: u64,
     replicated_wake: bool,
+    replicated: bool,
     vfs: Option<&str>,
     sqlite_vec: bool,
 ) -> anyhow::Result<()> {
@@ -980,6 +995,7 @@ pub(crate) fn open_at_epoch(
         connection,
         epoch,
         replicated_wake,
+        replicated,
         sqlite_vec,
         StorageBacking::File {
             path: path.to_string(),
@@ -997,6 +1013,7 @@ pub fn open_with_fault_vfs_for_test(scope: &str, path: &str) -> anyhow::Result<(
         1,
         true,
         false,
+        false,
         StorageBacking::File {
             path: path.to_string(),
             root_scope: scope.to_string(),
@@ -1010,6 +1027,7 @@ fn finish_open(
     c: Connection,
     epoch: u64,
     replicated_wake: bool,
+    replicated: bool,
     sqlite_vec: bool,
     backing: StorageBacking,
 ) -> anyhow::Result<()> {
@@ -1036,6 +1054,12 @@ fn finish_open(
     );
     if sqlite_vec {
         register_vec0_extension(&c)?;
+    }
+    if replicated {
+        // SQLite would otherwise sync the WAL and the database while a
+        // checkpoint holds the writer lock, and every commit would wait. The
+        // replication syncs a file before a later process may reuse it.
+        c.pragma_update(None, "synchronous", "OFF")?;
     }
     schema(&c)?;
     filesystem::validate_existing(&c)?;
@@ -1073,6 +1097,7 @@ fn finish_open(
                 connection: c,
                 epoch,
                 replicated_wake,
+                replicated,
                 backing,
                 published_position: None,
             },
@@ -1220,6 +1245,7 @@ fn storage_identity_with_sample(
                 root_scope,
                 facet_path,
                 epoch: cell.epoch,
+                replicated: cell.replicated,
                 root_position,
                 root_observed,
             }
@@ -1367,6 +1393,7 @@ pub(crate) fn open_embedded(
         connection,
         parent.epoch,
         false,
+        parent.replicated,
         sqlite_vec,
         StorageBacking::Embedded {
             stream,
@@ -5035,13 +5062,53 @@ mod system_schema_tests {
     }
 
     #[test]
+    fn only_a_cell_without_replication_syncs_its_file() -> anyhow::Result<()> {
+        let cells = Cells::default();
+        let _installed = cells.install();
+        let directory = tempfile::tempdir()?;
+        let mode = |scope: &str| {
+            with(scope, |c| {
+                without_sql_authorizer(c, || {
+                    c.query_row("PRAGMA synchronous", [], |row| row.get::<_, u8>(0))
+                })
+            })
+            .transpose()
+        };
+        for (replicated, expected) in [(false, 1), (true, 0)] {
+            let path = |name: &str| directory.path().join(format!("{name}-{replicated}.sqlite"));
+            let root = format!("Syncs:{replicated}");
+            open_at_epoch(
+                &root,
+                path("root").to_str().unwrap(),
+                1,
+                true,
+                replicated,
+                None,
+                false,
+            )?;
+            assert_eq!(mode(&root)?, Some(expected));
+            let facet = format!("Part:{replicated}");
+            let parent = storage_identity(&root)?.context("the root is open")?;
+            open_embedded(&facet, &parent, "part", &path("facet"), false)?;
+            assert_eq!(mode(&facet)?, Some(expected));
+            // Clearing a cell builds its schema again on the same connection.
+            for scope in [&root, &facet] {
+                delete_all_with_alarm(scope, true)?;
+                assert_eq!(mode(scope)?, Some(expected));
+                close(scope);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn reserved_schema_and_replication_survive_storage_reset_and_reopen() -> anyhow::Result<()> {
         let cells = Cells::default();
         let _installed = cells.install();
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("cell.sqlite");
         let scope = "Schema:example";
-        open_at_epoch(scope, path.to_str().unwrap(), 1, true, None, false)?;
+        open_at_epoch(scope, path.to_str().unwrap(), 1, true, false, None, false)?;
         let mut replication = cellar_ltx::db::Db::open(&path)?;
         set_alarm(scope, 100)?;
         put_json(scope, "record", &serde_json::json!({"n": 1}))?;
@@ -5129,7 +5196,7 @@ mod system_schema_tests {
         replication.sync()?;
         close(scope);
         replication.close()?;
-        open_at_epoch(scope, path.to_str().unwrap(), 1, true, None, false)?;
+        open_at_epoch(scope, path.to_str().unwrap(), 1, true, false, None, false)?;
         assert_eq!(get_alarm(scope), Some(100));
         let producer=system_sql(scope,"SELECT accepted_through,sealed FROM __sys_stream_producers WHERE lane='preserved-lane'",&[])?.remove(0);
         assert_eq!(

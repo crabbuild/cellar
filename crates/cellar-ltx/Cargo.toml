@@ -12,7 +12,7 @@
 [package]
 repository = "https://github.com/crabbuild/cellar"
 name = "cellar-ltx"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "In-process SQLite WAL replication to object storage (LTX format) for cellar."
@@ -54,6 +54,7 @@ ureq = "3.4.0"
 http = "1"
 percent-encoding = "2"
 tempfile.workspace = true
+twox-hash.workspace = true
 
 [dev-dependencies]
 rusqlite = { workspace = true, features = ["serialize"] }

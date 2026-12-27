@@ -114,10 +114,8 @@ pub fn shared(
             .context("checkpoint pool for waiting cuts")?,
         ),
         archive: Some(CellGroupNodeArchiveOptions {
-            io: CellGroupArchiveLimits {
-                background_interval_ms: 2_000,
-                ..CellGroupArchiveLimits::default()
-            },
+            // Archive at the shipped pace, so a run measures what a node does by default.
+            io: CellGroupArchiveLimits::default(),
             uploads: CellGroupArchiveUploadLimits::default(),
             tails: tail_limits(host, occupancy)?,
         }),

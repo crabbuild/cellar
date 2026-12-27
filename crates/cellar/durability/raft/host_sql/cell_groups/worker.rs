@@ -152,6 +152,18 @@ struct Preparing {
     waker: std::task::Waker,
 }
 
+impl Pending {
+    /// Take over the mark that `CellGroupSqlPool::hand_off` left.
+    fn observe_hand_off(&mut self) -> Result<(), ExecutionError> {
+        if !self.submitted && self.prepared.handed_off.load(Ordering::Acquire) {
+            let proposal = self.prepared.proposal();
+            self.producer.command()?.record_submission(proposal)?;
+            self.submitted = true;
+        }
+        Ok(())
+    }
+}
+
 enum Producer {
     Command(Box<CellPrivateExecutor>),
     Enrollment(Box<CellPrivateEnrollment>),
@@ -732,6 +744,7 @@ impl Cells {
                 let prepared = CellSqlPrepared {
                     prepared,
                     _bytes: bytes,
+                    handed_off: Arc::default(),
                 };
                 self.pending.insert(
                     cell,

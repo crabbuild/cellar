@@ -5,7 +5,7 @@
 
 use super::{
     page_store::{ManifestPagePin, MAX_BATCH_PAGES},
-    page_wire::{self, Page, PageRef},
+    page_wire::{self, Children, LeafHash, Page, PageRef},
     pending::PendingImage,
     CellImagePin, CellManifestLeaf, ManifestError, ManifestLimits, ManifestPageStore, ManifestRoot,
     ManifestTree,
@@ -20,19 +20,54 @@ use std::{
 #[derive(Clone, Default)]
 pub(crate) struct ManifestPins(Option<Arc<PinnedPage>>);
 
+/// One version of a cell. Every root that selects this version shares it.
+struct PinnedCell {
+    key: CellKey,
+    leaf: CellManifestLeaf,
+    /// Set once a change to this cell or one below it needed the page's digest.
+    hash: OnceLock<LeafHash>,
+}
+
+impl PinnedCell {
+    fn new(key: CellKey, leaf: CellManifestLeaf) -> Arc<Self> {
+        Arc::new(Self {
+            key,
+            leaf,
+            hash: OnceLock::new(),
+        })
+    }
+
+    /// The leaf never changes, and neither does the route of the group that
+    /// this version is a part of.
+    fn hash(&self, route: &GroupRoute) -> Result<&LeafHash, ManifestError> {
+        if let Some(hash) = self.hash.get() {
+            return Ok(hash);
+        }
+        let hash = page_wire::hash_leaf(&self.leaf, route)?;
+        Ok(self.hash.get_or_init(|| hash))
+    }
+}
+
 struct PinnedPage {
     /// Unset while this page exists only in memory. A page is stored after its
     /// children and with its image sealed, so a stored page needs no descent.
     stored: OnceLock<ManifestPagePin>,
     reference: PageRef,
-    key: CellKey,
-    leaf: CellManifestLeaf,
+    cell: Arc<PinnedCell>,
     image: CellImagePin,
     left: ManifestPins,
     right: ManifestPins,
     bytes: usize,
     logical_bytes: u64,
     largest_image: u64,
+}
+
+impl PinnedPage {
+    /// The memory of one page and its cell without the cell's names, with the
+    /// two counters that each of their shared allocations carries.
+    const BYTES: usize = std::mem::size_of::<Self>()
+        + std::mem::size_of::<PinnedCell>()
+        + 4 * std::mem::size_of::<usize>();
 }
 
 impl ManifestPins {
@@ -52,7 +87,7 @@ impl ManifestPins {
             page.left.visit(visitor)?;
             visitor(
                 page.reference,
-                &page.leaf,
+                &page.cell.leaf,
                 &page.image.settled(),
                 page.left.root().0,
                 page.right.root().0,
@@ -84,7 +119,7 @@ impl ManifestPins {
             let left = page.left.len();
             match rank.cmp(&left) {
                 Ordering::Less => tree = &page.left,
-                Ordering::Equal => return Some((&page.key, &page.leaf)),
+                Ordering::Equal => return Some((&page.cell.key, &page.cell.leaf)),
                 Ordering::Greater => {
                     rank -= left + 1;
                     tree = &page.right;
@@ -99,9 +134,9 @@ impl ManifestPins {
         let mut preceding = 0;
         while let Some(page) = tree.0.as_deref() {
             let left = page.left.len();
-            match key.cmp(&page.key) {
+            match key.cmp(&page.cell.key) {
                 Ordering::Less => tree = &page.left,
-                Ordering::Equal => return Some((preceding + left, page.leaf.geometry.length)),
+                Ordering::Equal => return Some((preceding + left, page.cell.leaf.geometry.length)),
                 Ordering::Greater => {
                     preceding += left + 1;
                     tree = &page.right;
@@ -121,7 +156,7 @@ impl ManifestPins {
                 continue;
             }
             let left = page.left.len();
-            if page.leaf.geometry.length == page.largest_image {
+            if page.cell.leaf.geometry.length == page.largest_image {
                 return Some((preceding + left, page.largest_image));
             }
             preceding += left + 1;
@@ -135,10 +170,7 @@ impl ManifestPins {
     }
 
     pub(crate) fn maximum_bytes(cells: u32) -> usize {
-        cells as usize
-            * (std::mem::size_of::<PinnedPage>()
-                + 2 * std::mem::size_of::<usize>()
-                + 3 * MAX_CELL_ID_BYTES)
+        cells as usize * (PinnedPage::BYTES + 3 * MAX_CELL_ID_BYTES)
     }
 
     /// Conservatively charge shared subtrees to every owner. Include all three cell
@@ -148,7 +180,7 @@ impl ManifestPins {
     }
 
     pub(super) fn get(&self, key: &CellKey) -> Option<(&CellManifestLeaf, CellImagePin)> {
-        self.find(key).map(|p| (&p.leaf, p.image.settled()))
+        self.find(key).map(|p| (&p.cell.leaf, p.image.settled()))
     }
 
     /// The complete verified mirror already owns every referenced page/image.
@@ -161,7 +193,7 @@ impl ManifestPins {
         let page = self
             .find_due(now, after)
             .or_else(|| after.and_then(|_| self.find_due(now, None)))?;
-        Some((&page.leaf, page.image.settled()))
+        Some((&page.cell.leaf, page.image.settled()))
     }
 
     fn find_due(&self, now: u64, after: Option<&CellKey>) -> Option<&PinnedPage> {
@@ -173,11 +205,12 @@ impl ManifestPins {
         {
             return None;
         }
-        if after.is_none_or(|after| &page.key > after) {
+        if after.is_none_or(|after| &page.cell.key > after) {
             if let Some(found) = page.left.find_due(now, after) {
                 return Some(found);
             }
             if page
+                .cell
                 .leaf
                 .effects
                 .next_due_unix_millis()
@@ -192,7 +225,7 @@ impl ManifestPins {
     fn find(&self, key: &CellKey) -> Option<&Arc<PinnedPage>> {
         let mut cursor = &self.0;
         while let Some(page) = cursor {
-            match key.cmp(&page.key) {
+            match key.cmp(&page.cell.key) {
                 Ordering::Less => cursor = &page.left.0,
                 Ordering::Greater => cursor = &page.right.0,
                 Ordering::Equal => return Some(page),
@@ -203,16 +236,15 @@ impl ManifestPins {
 
     fn node(
         reference: PageRef,
-        key: CellKey,
-        leaf: CellManifestLeaf,
+        cell: Arc<PinnedCell>,
         image: CellImagePin,
         left: Self,
         right: Self,
         stored: OnceLock<ManifestPagePin>,
     ) -> Self {
-        let bytes = std::mem::size_of::<PinnedPage>()
-            + 2 * std::mem::size_of::<usize>()
-            + key.cell().as_str().len()
+        let leaf = &cell.leaf;
+        let bytes = PinnedPage::BYTES
+            + cell.key.cell().as_str().len()
             + leaf.version.history.cell.as_str().len()
             + leaf.enrollment.cell().cell.as_str().len()
             + left.reserved_bytes()
@@ -228,8 +260,7 @@ impl ManifestPins {
         Self(Some(Arc::new(PinnedPage {
             stored,
             reference,
-            key,
-            leaf,
+            cell,
             image,
             left,
             right,
@@ -263,8 +294,7 @@ impl ManifestPins {
         );
         Ok(Self::node(
             reference,
-            key,
-            page.leaf,
+            PinnedCell::new(key, page.leaf),
             pin,
             left,
             right,
@@ -275,7 +305,8 @@ impl ManifestPins {
     /// Replace one cell's leaf in memory, copying only its path. A mutation
     /// never changes which cells exist, so this is the exact root that the
     /// tree's own compare-and-replace would store. The caller has checked the
-    /// new leaf against the one it replaces.
+    /// new leaf against the one it replaces. Every other leaf on the path is
+    /// one this root already verified, so only its page's children are encoded.
     pub(super) fn replaced(
         &self,
         route: &GroupRoute,
@@ -284,34 +315,37 @@ impl ManifestPins {
         image: CellImagePin,
     ) -> Result<Self, ManifestError> {
         let page = self.0.as_deref().ok_or(ManifestError::Conflict)?;
-        let (leaf, image, left, right) = match key.cmp(&page.key) {
+        let (cell, image, left, right) = match key.cmp(&page.cell.key) {
             Ordering::Less => (
-                page.leaf.clone(),
+                page.cell.clone(),
                 page.image.settled(),
                 page.left.replaced(route, key, leaf, image)?,
                 page.right.clone(),
             ),
             Ordering::Greater => (
-                page.leaf.clone(),
+                page.cell.clone(),
                 page.image.settled(),
                 page.left.clone(),
                 page.right.replaced(route, key, leaf, image)?,
             ),
-            Ordering::Equal => (leaf, image, page.left.clone(), page.right.clone()),
+            Ordering::Equal => (
+                PinnedCell::new(key.clone(), leaf),
+                image,
+                page.left.clone(),
+                page.right.clone(),
+            ),
         };
         // The store decodes with the limits its tree was opened with. These
         // only bound the shape, which a replacement does not change.
         let limits = ManifestLimits::default();
-        let wire = Page {
-            leaf,
+        let children = Children {
             left: left.root().0,
             right: right.root().0,
         };
-        let reference = wire.reference(&page_wire::encode(&wire, route, limits)?, limits)?;
+        let reference = children.reference(&cell.leaf, cell.hash(route)?, limits)?;
         Ok(Self::node(
             reference,
-            page.key.clone(),
-            wire.leaf,
+            cell,
             image,
             left,
             right,
@@ -353,11 +387,11 @@ impl ManifestPins {
             store.with_directory_batch(|store| {
                 for page in batch {
                     let wire = Page {
-                        leaf: page.leaf.clone(),
+                        leaf: page.cell.leaf.clone(),
                         left: page.left.root().0,
                         right: page.right.root().0,
                     };
-                    let bytes = page_wire::encode(&wire, route, ManifestLimits::default())?;
+                    let (bytes, _) = page_wire::encode(&wire, route, ManifestLimits::default())?;
                     store.put(page.reference.digest, &bytes)?;
                 }
                 Ok(())
@@ -413,7 +447,7 @@ impl ManifestPins {
             image.clone()
         } else {
             let old = previous
-                .filter(|old| old.leaf == page.leaf)
+                .filter(|old| old.cell.leaf == page.leaf)
                 .ok_or(ManifestError::Invalid("unexpected changed leaf"))?;
             old.image.settled()
         };
@@ -421,8 +455,7 @@ impl ManifestPins {
         let right = self.updated(tree, store, ManifestRoot(page.right), changed, image)?;
         Ok(Self::node(
             reference,
-            key,
-            page.leaf,
+            PinnedCell::new(key, page.leaf),
             pin,
             left,
             right,

@@ -2,6 +2,7 @@
 
 //! Owner observations select destinations; they never grant serving authority.
 use cellar_logic::{cell_group::GroupHistory, consensus::MemberId};
+use std::sync::{Arc, PoisonError, RwLock, Weak};
 
 /// The authenticated RPC route supplies the history and issuer endpoint binding.
 /// The committed configuration, Raft term and range epoch remain independent.
@@ -12,6 +13,23 @@ pub(crate) struct LeaderAdvice {
     pub configuration_digest: [u8; 32],
     pub term: u64,
     pub leader: MemberId,
+}
+
+/// Where readers outside a group's owner find the advice it gives now. The
+/// owner keeps the advice alive, so none outlives it. Without any, ask the
+/// owner: only it can wake a parked group or start an election.
+#[derive(Default)]
+pub(crate) struct SharedAdvice(RwLock<Weak<LeaderAdvice>>);
+
+impl SharedAdvice {
+    pub(crate) fn publish(&self, advice: &Arc<LeaderAdvice>) {
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(advice);
+    }
+
+    pub(crate) fn current(&self) -> Option<LeaderAdvice> {
+        let shared = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        shared.upgrade().map(|advice| *advice)
+    }
 }
 
 /// Advisory scheduling data only. Distances in the log are relative to this

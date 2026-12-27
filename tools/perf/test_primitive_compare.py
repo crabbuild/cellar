@@ -12,7 +12,7 @@ import unittest
 import urllib.error
 from unittest.mock import patch
 
-from primitive_compare import DEFAULT_FAMILIES, Engine, FAMILIES, GIB, Limits, MAX_INITIAL_GROUPS, RAFT_ONLY_FAMILIES, parse_cgroup, population, require_family_modes, validate_rows, wait_store_ready, request, serving_leaders, sample_container, record_load_evidence, capture_raft_failure
+from primitive_compare import attach_store_requests, DEFAULT_FAMILIES, Engine, FAMILIES, GIB, Limits, MAX_INITIAL_GROUPS, RAFT_ONLY_FAMILIES, parse_cgroup, population, require_family_modes, validate_rows, wait_store_ready, request, serving_leaders, sample_container, record_load_evidence, capture_raft_failure
 from primitive_compare import case_data_mounts, summarize_write_metrics
 from primitive_load import (MAX_PENDING_SAMPLES, MAX_RETAINED_PROBE_RETRIES, PENDING_HEARTBEAT_MS, PROBE_ATTEMPTS,
                             Client, ConvergenceError, Refused, Unconfirmed, alarm_batch, await_convergence,
@@ -342,16 +342,54 @@ class ComparisonEvidenceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 parse_cgroup(bad, 2, 4*GIB)
 
+    def test_store_request_counts_follow_each_window_and_refuse_drops(self):
+        capture = ('1000.000100 eth0  In  IP 10.0.0.2.1 > 10.0.0.3.9000: Flags [P.], length 85\n'
+                   '..GET /b/cell-group-archives/g/entries/1 HTTP/1.1\n'
+                   '1002.500000 eth0  In  IP 10.0.0.2.1 > 10.0.0.3.9000: Flags [P.], length 85\n'
+                   '..PUT /b/nodes/raft-node1.json HTTP/1.1\n')
+        rows = [{'phase': 'write', 'concurrency': 4, 'repeat': 0, 'successful_requests': 500,
+                 'started_unix_ms': 999_000, 'finished_unix_ms': 1_001_000},
+                {'phase': 'read', 'concurrency': 4, 'repeat': 0, 'successful_requests': 0,
+                 'started_unix_ms': 1_001_000, 'finished_unix_ms': 1_003_000}]
+        for dropped, ok in [(0, True), (2, False)]:
+            calls = []
+            class Fake:
+                def call(self, *args):
+                    calls.append(args[0])
+                    return capture + f'{dropped} packets dropped by kernel' if args[0] == 'logs' else ''
+            record = {'store_request_counter': 'counter'}
+            with tempfile.TemporaryDirectory() as directory, self.subTest(dropped=dropped):
+                if not ok:
+                    with self.assertRaisesRegex(ValueError, 'dropped packets'):
+                        attach_store_requests(Fake(), record, rows, Path(directory))
+                    continue
+                attach_store_requests(Fake(), record, rows, Path(directory))
+                self.assertEqual(calls, ['kill', 'wait', 'logs', 'rm'])
+                counts = record['store_requests']
+                self.assertEqual((counts['requests'], counts['dropped']), (2, 0))
+                self.assertEqual([w['requests'] for w in counts['windows']], [1, 1])
+                self.assertEqual(counts['windows'][0]['requests_per_1000_operations'], 2)
+                self.assertEqual(counts['windows'][0]['by_method_family'], {'GET archive': 1})
+                self.assertIsNone(counts['windows'][1]['requests_per_1000_operations'])
+                self.assertEqual((Path(directory) / 'store-requests.tsv').read_text().splitlines(),
+                                 ['1000000\tGET\tarchive', '1002500\tPUT\tleases'])
+
     def test_node_limits_assign_disjoint_cpu_sets(self):
         self.assertEqual([Limits().cpuset(slot) for slot in range(5)], ['0', '1', '2', '3', '4'])
-        self.assertEqual(Limits().arguments(0)[:8], ['--cpus', '1', '--cpuset-cpus', '0', '--memory', '2g', '--memory-swap', '2g'])
+        self.assertEqual(Limits().arguments(0)[:8], ['--cpus', '1', '--cpuset-cpus', '0', '--memory', '2048m', '--memory-swap', '2048m'])
         limits = Limits(2, 4)
         self.assertEqual([limits.cpuset(slot) for slot in range(5)], ['0,1', '2,3', '4,5', '6', '7'])
-        self.assertEqual(limits.arguments(2)[:8], ['--cpus', '2', '--cpuset-cpus', '4,5', '--memory', '4g', '--memory-swap', '4g'])
-        self.assertEqual(limits.arguments(3)[:8], ['--cpus', '1', '--cpuset-cpus', '6', '--memory', '2g', '--memory-swap', '2g'])
+        self.assertEqual(limits.arguments(2)[:8], ['--cpus', '2', '--cpuset-cpus', '4,5', '--memory', '4096m', '--memory-swap', '4096m'])
+        self.assertEqual(limits.arguments(3)[:8], ['--cpus', '1', '--cpuset-cpus', '6', '--memory', '4096m', '--memory-swap', '4096m'])
+        self.assertEqual(limits.arguments(4)[:8], ['--cpus', '1', '--cpuset-cpus', '7', '--memory', '2048m', '--memory-swap', '2048m'])
+        self.assertEqual(limits.arguments(5)[:6], ['--cpus', '1', '--cpuset-cpus', '8', '--memory', '256m'])
+        self.assertEqual(Limits(1, 2, 8).arguments(3)[4:6], ['--memory', '8192m'])
         for cpus, memory in [(0, 2), (3, 2), (1, 1), (1, 5)]:
             with self.subTest(cpus=cpus, memory=memory), self.assertRaises(ValueError):
                 Limits(cpus, memory)
+        for store in (1, 9):
+            with self.subTest(store=store), self.assertRaises(ValueError):
+                Limits(1, 2, store)
 
     def test_wrong_container_owner_image_or_limits_refuse(self):
         state={'id':'exact','owner':'mine','cpus':10**9,'memory':2*GIB,'swap':2*GIB,'cpuset':'1','image':'sha256:one'}

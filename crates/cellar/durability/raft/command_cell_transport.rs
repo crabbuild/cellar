@@ -1181,13 +1181,13 @@ impl State {
             // this explicit refusal point can prove a routing rejection.
             self.authorize_cell_command(route)
                 .map_err(|_| CommandFailure::Unavailable)?;
-            let (status, observed) = self
+            let (leader, observed) = self
                 .runtime
-                .routing_observation(target.scope, deadline)
+                .mutation_leader(target.scope, deadline)
                 .await
                 .map_err(|_| CommandFailure::Unavailable)?;
             advice = observed;
-            if status.leader != Some(target.member.get()) {
+            if leader != Some(target.member.get()) {
                 return Err(CommandFailure::NotLeader {
                     leader: advice.map(|advice| advice.leader),
                 });

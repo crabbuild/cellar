@@ -25,6 +25,7 @@ mod images;
 mod node_environment;
 mod python_environment;
 mod rpc;
+mod unkernel_image;
 pub use build::{verify_native_dependencies, Project};
 pub use images::ContainerProject;
 pub use node_environment::{verify_inventory_files as verify_node_inventory_files, NodeProject};
@@ -33,6 +34,7 @@ pub use python_environment::{
     verify_loaded_libraries as verify_loaded_python_libraries,
     verify_prerequisites as verify_python_prerequisites, PythonProject,
 };
+pub use unkernel_image::read_unkernel_root;
 mod assets;
 pub mod cli;
 pub mod dev;

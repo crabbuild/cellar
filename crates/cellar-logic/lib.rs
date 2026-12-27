@@ -777,6 +777,29 @@ impl Default for Cell {
     }
 }
 
+impl Cell {
+    /// Whether an earlier report already confirmed the wake entry of `alarm`.
+    fn covers(&self, alarm: wake::AlarmSnapshot) -> bool {
+        match self.alarm {
+            Some(AlarmState::Firing {
+                observed: Some((staged, covered)),
+                ..
+            }) if staged.same_installation(alarm) => covered,
+            Some(
+                AlarmState::Armed { at_ms, covered, .. }
+                | AlarmState::Firing { at_ms, covered, .. },
+            ) => {
+                let source = alarm.source().map(|source| source.id);
+                covered
+                    && source.is_some()
+                    && source == self.alarm_source
+                    && alarm.at_ms() == Some(at_ms)
+            }
+            None => false,
+        }
+    }
+}
+
 /// The last cut the walk down took, and what the node looked like when it did.
 ///
 /// The measurement travels with the value because the two are not comparable.
@@ -3613,6 +3636,10 @@ impl State {
             self.put_cell(id.to_string(), cell);
             return;
         }
+        // The runtime announces an installation before its wake entry is
+        // stored. The announcement can arrive after the confirmation, and
+        // nothing would confirm the entry again, so it cannot revoke it.
+        let covered = covered || cell.covers(alarm);
         // A failed output proof has already chosen the durable recovery
         // state and is stopping the unproven runtime. Its alarm cache can
         // still report the locally consumed row while the stop is in flight.
@@ -3654,12 +3681,7 @@ impl State {
                 ..
             }) = &mut cell.alarm
             {
-                if observed.as_ref().is_some_and(|(staged, _)| {
-                    staged
-                        .source()
-                        .zip(alarm.source())
-                        .is_some_and(|(staged, next)| staged.id > next.id)
-                }) {
+                if observed.is_some_and(|(staged, _)| staged.is_later_than(alarm)) {
                     self.put_cell(id.to_string(), cell);
                     return;
                 }
@@ -3961,7 +3983,14 @@ impl State {
                 // follow. Clearing it here first makes a consumed alarm look
                 // like it was never armed, and the entry is never deleted.
                 self.put_cell(id.clone(), cell);
-                let (alarm, covered) = observed.unwrap_or((alarm, covered));
+                // The result waited for the wake entry of its installation. A
+                // report staged before that knows less, unless another activity
+                // has installed a later alarm since.
+                let (alarm, covered) = observed
+                    .filter(|(staged, _)| {
+                        !staged.same_installation(alarm) && !alarm.is_later_than(*staged)
+                    })
+                    .unwrap_or((alarm, covered));
                 self.alarm_observed(
                     &id,
                     AlarmObservation {

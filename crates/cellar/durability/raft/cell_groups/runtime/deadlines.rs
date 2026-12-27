@@ -1,18 +1,21 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Node-owned earliest effect deadlines for parked voters.
+//! One deadline for each group that waits for a time of its own.
 
 use cellar_logic::cell_group::GroupHistory;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
-pub(super) struct ParkDeadlines {
+pub(super) struct GroupDeadlines {
     by_group: BTreeMap<GroupHistory, u64>,
     by_deadline: BTreeSet<(u64, GroupHistory)>,
 }
 
-impl ParkDeadlines {
+impl GroupDeadlines {
     pub(super) fn set(&mut self, group: GroupHistory, deadline: Option<u64>) {
+        if self.by_group.get(&group).copied() == deadline {
+            return;
+        }
         self.remove(&group);
         if let Some(deadline) = deadline {
             self.by_group.insert(group, deadline);
@@ -55,8 +58,8 @@ mod tests {
     }
 
     #[test]
-    fn park_deadlines_pop_only_due_voters_and_order_ties() {
-        let mut deadlines = ParkDeadlines::default();
+    fn deadlines_pop_only_due_groups_and_order_ties() {
+        let mut deadlines = GroupDeadlines::default();
         deadlines.set(history(1), Some(12));
         deadlines.set(history(3), Some(9));
         deadlines.set(history(2), Some(9));
@@ -70,8 +73,8 @@ mod tests {
     }
 
     #[test]
-    fn park_deadlines_replacement_and_early_wake_remove_old_entries() {
-        let mut deadlines = ParkDeadlines::default();
+    fn deadlines_replacement_and_early_wake_remove_old_entries() {
+        let mut deadlines = GroupDeadlines::default();
         deadlines.set(history(1), Some(9));
         deadlines.set(history(1), Some(21));
         deadlines.set(history(2), Some(15));

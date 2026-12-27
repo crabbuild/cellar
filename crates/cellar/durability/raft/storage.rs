@@ -18,6 +18,7 @@ use super::performance::{
 use super::records::{
     self, GroupRecord, MappingRecord, NodeRecord, RootRecord, GROUP_KEY, ROOT_KEY,
 };
+use super::spare_files::{self, SpareFiles};
 use ::raft::prelude::{ConfState, Entry};
 use cellar_logic::cell_group::{GroupHistory, GroupRoute};
 use cellar_logic::consensus::{
@@ -1311,6 +1312,18 @@ impl Worker {
                 found
             }
         };
+        // The configured file length can differ from the one the log's files
+        // were made with.
+        let spare_length = spare_files::recorded_length(fs.as_ref(), &options.directory)?;
+        // A sibling of the log: the inventory there names every file.
+        let spares = SpareFiles::open(
+            fs.clone(),
+            options.directory.join("log-spare"),
+            options.target_file_bytes,
+            crate::asyncrt::services()
+                .domain_token()
+                .ok_or(LogError::Closed)?,
+        )?;
         let config = raft_engine::Config {
             dir: log_directory
                 .to_str()
@@ -1322,13 +1335,17 @@ impl Worker {
             purge_threshold: ReadableSize(options.purge_threshold_bytes),
             enable_log_recycle: false,
             prefill_for_recycle: false,
+            preallocated_file_size: spare_length.map(ReadableSize),
             ..Default::default()
         };
-        let engine = Engine::open_with_file_system(
-            config,
-            Arc::new(EngineFileSystem::new(fs.clone(), performance.clone())),
-        )
-        .map_err(engine_error)?;
+        let engine_files =
+            EngineFileSystem::new(fs.clone(), performance.clone()).with_spares(spares);
+        let engine =
+            Engine::open_with_file_system(config, Arc::new(engine_files)).map_err(engine_error)?;
+        // Recovery left no unwritten zeros behind, and no spare is taken yet.
+        if spare_length != Some(options.target_file_bytes) {
+            spare_files::record_length(fs.as_ref(), &options.directory, options.target_file_bytes)?;
+        }
         let root = match options.mode {
             LogOpenMode::Create => {
                 let root = RootRecord {
@@ -1590,8 +1607,7 @@ impl Worker {
     ) -> Result<GroupLog<S>, LogError> {
         cache.recovery_genesis = mapping.recovery_genesis().cloned().map(Arc::new);
         cache.seed_anchor = mapping.seed_anchor().cloned().map(Arc::new);
-        let metadata_bytes =
-            records::encode(&GroupRecord::from_cache(mapping.clone(), &cache)?)?.len();
+        let metadata_bytes = records::encode_group(mapping, &cache)?.len();
         let log_retention = if mapping.is_cells() {
             Some(
                 self.log_retention
@@ -1609,6 +1625,8 @@ impl Worker {
                 ),
             ),
             consensus_claimed: Arc::new(AtomicBool::new(false)),
+            leadership: Arc::default(),
+            leader_advice: Arc::default(),
             defers_images: Arc::new(AtomicBool::new(false)),
             scratch_directory: self.options.directory.clone(),
             snapshot_scratch: self.snapshot_scratch.clone(),
@@ -2007,7 +2025,7 @@ impl Worker {
             .put(
                 key,
                 GROUP_KEY.to_vec(),
-                records::encode(&GroupRecord::from_cache(mapping.clone(), &cache)?)?,
+                records::encode_group(&mapping, &cache)?,
             )
             .map_err(engine_error)?;
         let previous_key = self.root.next_key;
@@ -2154,8 +2172,7 @@ impl Worker {
             batch
                 .add_entries::<EntryCodec>(write.group.key, &write.entries)
                 .map_err(engine_error)?;
-            let metadata =
-                records::encode(&GroupRecord::from_cache(persisted_mapping.clone(), &next)?)?;
+            let metadata = records::encode_group(&persisted_mapping, &next)?;
             let metadata_bytes = metadata.len();
             batch
                 .put(write.group.key, GROUP_KEY.to_vec(), metadata)

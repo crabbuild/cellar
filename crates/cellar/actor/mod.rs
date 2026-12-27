@@ -4640,13 +4640,20 @@ impl Actor {
 
     fn durability_sample(&self) -> serde_json::Value {
         let manager = self.node_log.lock().unwrap().clone();
-        let owner = manager.and_then(|manager| manager.owner_observation());
+        let owner = manager
+            .as_ref()
+            .and_then(|manager| manager.owner_observation());
         serde_json::json!({
             "generation": self.lease_spec.generation,
             "sampled_ms": now_ms(),
             "completeness": "partial",
             "authoritative": self.state.ready_to_serve(),
             "owner": owner,
+            "replication_latency": manager.map(|m| {
+                let mut sample = m.latency.snapshot();
+                sample["adapter"] = self.output_proofs.latency();
+                sample
+            }),
             "adapter": self.output_proofs.snapshot(),
             "decisions": output_proofs::decisions(self.state.gate_outcomes())
         })

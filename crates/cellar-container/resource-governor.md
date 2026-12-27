@@ -1,0 +1,53 @@
+<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+
+# Native Linux resource governor
+
+The optional [resource governor](unkernel/governor/mod.rs) reserves guest RAM
+and vCPU workers together before boot. A provider shares its limits across
+cells. A cell shares its limits across ownership epochs. Idle resident guests
+still count. Checkpoint RAM includes sparse pages, deltas and page copy buffers.
+Shared pages count once until the last reference drops.
+
+```rust,no_run
+use cellar_container::{
+    unkernel::{Config, Image, RuntimeLimits, Unkernel},
+    Ownership,
+};
+use std::sync::Arc;
+
+fn provider() -> anyhow::Result<Unkernel> {
+    let bytes = std::fs::read("unkernel.wasm")?;
+    let image = Arc::new(Image::compile(&bytes)?);
+    let config = Config::wasmtime("JobLog", image, Ownership::LocalChecksAndExpiry)?
+        .template_memory_limits(256 << 20, 64 << 20)?
+        .resource_limits(RuntimeLimits::default()
+            .total_memory_mib(512)
+            .cell_memory_mib(256)
+            .checkpoint_memory_mib(128)
+            .max_guests_per_cell(2)
+            .max_vcpus(4)
+            .max_vcpus_per_cell(2)
+            .cpu_time_per_second(std::time::Duration::from_millis(1500))
+            .cpu_time_per_guest(std::time::Duration::from_secs(10)))?;
+    Ok(Unkernel::new(config))
+}
+```
+
+On Linux and macOS, the CPU timer samples worker thread CPU time across
+all vCPUs, including boot. A resident VM shares its budget across commands.
+Sleeping waits use the separate wall lifetime. Sampling can overshoot.
+Concurrent vCPU limits bound worker counts.
+
+The provider replenishes its shared CPU allowance continuously. The example
+permits an average of 1.5 cores with a burst of 1.5 CPU seconds. The guest
+whose sample exceeds either CPU budget stops. Other guests retain their
+individual budgets. The shared allowance survives guest retirement.
+
+Inspect current reservations, peaks, refusals and interruptions with
+`Unkernel::resource_usage()`. Downcast errors to `ResourceLimit`. A CPU
+interruption or failed checkpoint may follow guest side effects. Do not
+automatically replay a mutation.
+
+Reserve extra host memory for compiled code, runtime overhead, disks,
+compressed artifacts and I/O buffers. These limits do not bound process RSS.
+See the [pressure benchmark](../../examples/native-unkernel/governor.rs).

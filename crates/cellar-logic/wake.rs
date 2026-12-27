@@ -81,6 +81,13 @@ impl AlarmSnapshot {
     pub fn same_installation(self, other: Self) -> bool {
         self.at_ms == other.at_ms && self.source.map(|s| s.id) == other.source.map(|s| s.id)
     }
+
+    /// Whether this is a later installation. Nothing orders snapshots without a source.
+    pub(crate) fn is_later_than(self, other: Self) -> bool {
+        self.source
+            .zip(other.source)
+            .is_some_and(|(this, other)| this.id > other.id)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

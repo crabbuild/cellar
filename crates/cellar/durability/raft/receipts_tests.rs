@@ -2480,3 +2480,80 @@ fn recovery_credit_rejects_collision_with_ordinary_receipt() -> anyhow::Result<(
     assert_eq!(retained_count(&connection)?, 0);
     Ok(())
 }
+
+#[test]
+fn warm_invocation_summary_compiles_nothing() -> anyhow::Result<()> {
+    let db = rusqlite::Connection::open_in_memory()?;
+    db.execute_batch("CREATE TABLE __sys_raft_receipts(rpc_due BLOB, rpc_owner INTEGER)")?;
+    let compiled = crate::storage::watch_compilations(&db);
+    assert_eq!(invocation_summary(&db, 4)?, (0, None));
+    let warm = compiled.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(invocation_summary(&db, 4)?, (0, None));
+    assert_eq!(compiled.load(std::sync::atomic::Ordering::Relaxed), warm);
+    Ok(())
+}
+
+#[test]
+fn slot_count_finds_owned_receipts_in_the_due_index() -> anyhow::Result<()> {
+    let db = Connection::open_in_memory()?;
+    install(&db)?;
+    let plan: String = db.query_row(
+        "EXPLAIN QUERY PLAN SELECT count(*) FROM __sys_raft_receipts WHERE rpc_due IS NOT NULL",
+        [],
+        |row| row.get(3),
+    )?;
+    assert!(plan.contains("__sys_raft_receipts_due"), "{plan}");
+    // Every other form of a row is a constraint error, whatever it holds.
+    for owner in 0_u8..=4 {
+        for due in [None, Some(5_u64.to_be_bytes())] {
+            let inserted = db.execute(
+                "INSERT INTO __sys_raft_receipts
+                     (client_id,sequence,operation,contract_digest,request_digest,result,
+                      minimum_durability,retry_until,rpc_step,rpc_owner,rpc_due)
+                 VALUES(zeroblob(16),?1,'Call',zeroblob(32),zeroblob(32),X'',0,zeroblob(8),
+                     CASE ?2 WHEN 0 THEN NULL ELSE X'0000000000000001' END,?2,?3)",
+                params![[owner; 8].as_slice(), owner, due],
+            );
+            let owned = matches!(owner, 1 | 4);
+            assert!(inserted.is_err() || owned == due.is_some());
+            let (all, owners): (usize, usize) = db.query_row(
+                "SELECT count(*),coalesce(sum(rpc_owner IN (1,4)),0) FROM __sys_raft_receipts",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(occupied_with_bindings(&db, 0)?, all + owners);
+        }
+    }
+    assert_eq!(occupied_with_bindings(&db, 7)?, 10);
+    Ok(())
+}
+
+#[test]
+fn warm_command_bookkeeping_compiles_nothing() -> anyhow::Result<()> {
+    use crate::storage::raft_bindings;
+
+    let db = Connection::open_in_memory()?;
+    install(&db)?;
+    raft_bindings::install(&db)?;
+    raft_bindings::cell_name(&db, Some("cell"))?;
+    db.execute_batch("BEGIN")?;
+    let request = request(1, 1000);
+    record(&db, &request, vec![1])?;
+    let compiled = crate::storage::watch_compilations(&db);
+    let pass = || -> anyhow::Result<usize> {
+        let before = compiled.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(occupied_slots(&db)?, 1);
+        assert!(!stateless_expired(&db, 1)?);
+        assert!(!source_receipt_bank::funded(&db, request.id)?);
+        source_receipt_bank::reconcile(&db, request.id.client, 0)?;
+        raft_bindings::clear_resolved(&db, request.id)?;
+        assert_eq!(
+            raft_bindings::cell_name(&db, None)?.as_deref(),
+            Some("cell")
+        );
+        Ok(compiled.load(std::sync::atomic::Ordering::Relaxed) - before)
+    };
+    assert_ne!(pass()?, 0);
+    assert_eq!(pass()?, 0);
+    Ok(())
+}

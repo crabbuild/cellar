@@ -42,6 +42,7 @@ use tracing::warn;
 use futures_util::FutureExt;
 use futures_util::StreamExt;
 
+use self::lane_batch::LaneBatch;
 use crate::bucket::Bucket;
 use crate::log_options::LogOptions;
 use crate::ltx_repl::ShipEntry;
@@ -57,9 +58,15 @@ mod bundle_snapshot;
 mod command;
 #[cfg(test)]
 mod follower_batch_tests;
+#[cfg(test)]
+mod follower_crash_tests;
 mod follower_file;
 mod follower_index;
+mod follower_journal;
 mod follower_state;
+mod follower_upkeep;
+mod lane_batch;
+pub(crate) mod latency;
 mod profile;
 mod work;
 pub(crate) use profile::Profile;
@@ -578,7 +585,7 @@ impl BundleIndex {
 /// taken over. The claimant beats every `RECOVERY_HEARTBEAT`, so a live
 /// claimant is never mistaken for a dead one by a slow bucket round trip.
 pub(crate) const RECOVERY_CLAIM_TTL: std::time::Duration = std::time::Duration::from_secs(30);
-const RECOVERY_CLAIM_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+
 const RECOVERY_HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(5);
 /// How long a boot waits behind another node's live claim before it says
 /// so again in the log.
@@ -1061,14 +1068,34 @@ fn decode_entry(buf: &mut &[u8]) -> anyhow::Result<Entry> {
 }
 
 pub fn encode_append(req: &AppendReq) -> Vec<u8> {
-    let mut out = Vec::with_capacity(work::frame_size(req).unwrap_or_default());
+    encode_lane_append(req, &[])
+}
+
+// Concatenate entries directly into the existing CLA1 body. Keep the first
+// round's conservative truncate watermark: later rounds may already have
+// bucket coverage for entries inside this very append.
+fn encode_lane_append(req: &AppendReq, following: &[LaneJob]) -> Vec<u8> {
+    let extra = following
+        .iter()
+        .map(|job| committed_entry_bytes(&job.req.entries).unwrap_or_default())
+        .sum::<usize>();
+    let mut out = Vec::with_capacity(work::frame_size(req).unwrap_or_default() + extra);
     out.extend_from_slice(APPEND_MAGIC);
     out.extend_from_slice(&(req.leader.len() as u16).to_le_bytes());
     out.extend_from_slice(req.leader.as_bytes());
     out.extend_from_slice(&req.epoch.to_le_bytes());
     out.extend_from_slice(&req.truncate_to.to_le_bytes());
-    out.extend_from_slice(&(req.entries.len() as u32).to_le_bytes());
-    for entry in &req.entries {
+    let count = req.entries.len()
+        + following
+            .iter()
+            .map(|job| job.req.entries.len())
+            .sum::<usize>();
+    out.extend_from_slice(&(count as u32).to_le_bytes());
+    for entry in req
+        .entries
+        .iter()
+        .chain(following.iter().flat_map(|job| &job.req.entries))
+    {
         encode_entry(entry, &mut out);
     }
     out
@@ -1331,13 +1358,17 @@ pub struct FollowerState {
 //   batch: "CLB1" fragment_epoch base end sealed_to count entry* sha256
 const COMMITTED_BATCH_MAGIC: &[u8; 4] = b"CLB1";
 const COMMITTED_BATCH_DIGEST_LEN: usize = 32;
+/// A batch gets its own name once its content is ordered before that name. So an
+/// append that a crash interrupts leaves this file, which the next one replaces,
+/// and an unreadable batch always means damage.
+const STAGED_BATCH: &str = "batch.tmp";
 
 // One commit can merge frames, but its total encoded entry bytes stay within
 // one frame's budget. The stream carries any additional frame into the next
 // commit. Retained readers use the same bound plus the fixed CLB1 envelope.
 const COMMITTED_BATCH_ENTRY_CAP: usize = STREAM_FRAME_CAP;
-const COMMITTED_BATCH_MAX_BYTES: usize =
-    4 + 4 * 8 + 4 + COMMITTED_BATCH_ENTRY_CAP + COMMITTED_BATCH_DIGEST_LEN;
+const COMMITTED_BATCH_OVERHEAD: usize = 4 + 4 * 8 + 4 + COMMITTED_BATCH_DIGEST_LEN;
+const COMMITTED_BATCH_MAX_BYTES: usize = COMMITTED_BATCH_OVERHEAD + COMMITTED_BATCH_ENTRY_CAP;
 
 fn committed_entry_bytes(entries: &[Entry]) -> Option<usize> {
     u32::try_from(entries.len()).ok()?;
@@ -1445,9 +1476,19 @@ impl CommittedBatchScan {
 }
 
 fn encode_committed_batch(state: FollowerState, entries: &[Entry]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(
+        COMMITTED_BATCH_OVERHEAD + committed_entry_bytes(entries).unwrap_or_default(),
+    );
+    append_committed_batch(&mut out, state, entries);
+    out
+}
+
+// A journal record already has a header. Only the CLB1 bytes belong to
+// the batch digest, whether the batch is standalone or inside a journal.
+fn append_committed_batch(out: &mut Vec<u8>, state: FollowerState, entries: &[Entry]) {
     use sha2::Digest as _;
 
-    let mut out = Vec::with_capacity(72 + committed_entry_bytes(entries).unwrap_or_default());
+    let start = out.len();
     out.extend_from_slice(COMMITTED_BATCH_MAGIC);
     out.extend_from_slice(&state.fragment_epoch.to_le_bytes());
     out.extend_from_slice(&state.base.to_le_bytes());
@@ -1455,11 +1496,10 @@ fn encode_committed_batch(state: FollowerState, entries: &[Entry]) -> Vec<u8> {
     out.extend_from_slice(&state.sealed_to.to_le_bytes());
     out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
     for entry in entries {
-        encode_entry(entry, &mut out);
+        encode_entry(entry, out);
     }
-    let digest = sha2::Sha256::digest(&out);
+    let digest = sha2::Sha256::digest(&out[start..]);
     out.extend_from_slice(&digest);
-    out
 }
 
 fn decode_committed_batch(bytes: &[u8]) -> anyhow::Result<CommittedBatch> {
@@ -1551,6 +1591,7 @@ struct FollowerPersistTiming {
 /// persists the seal mark before it sends the response, so the mark survives a
 /// follower restart. Only this current session layout is discovered.
 pub struct FollowerStore {
+    latency: Arc<latency::Follower>,
     profile: Option<Arc<Profile>>,
     root: PathBuf,
     filesystem: Arc<dyn cellar_ltx::FileSystem>,
@@ -1560,11 +1601,19 @@ pub struct FollowerStore {
     /// batch or a gap between valid batches. Keep that evidence beside the
     /// recovered state, so an empty recovered range cannot certify completeness.
     logs: Mutex<HashMap<String, LoadedFollowerState>>,
+    journals: Mutex<BTreeMap<String, follower_journal::Journal>>,
     /// Per-leader mutual exclusion over the whole read-modify-write of a
     /// fragment. Without it, an append that loaded state before a seal
     /// persists writes the stale `sealed_to` back afterwards — the seal
     /// mark is atomic in the model and must be atomic here.
     guards: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Per-leader exclusion of background journal upkeep. It comes after the
+    /// guard, see `settle`. An append that finds room in the open journal
+    /// holds only the guard, so it never waits for upkeep.
+    upkeep_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    upkeep_due: tokio::sync::Notify,
+    /// From then on, every append publishes its own end.
+    upkeep_stopped: std::sync::atomic::AtomicBool,
     tail_transfers: Arc<tokio::sync::Semaphore>,
     /// Leaders whose directory chain this process has already fsynced to
     /// the data root. Ancestor directory entries only change when the
@@ -1575,6 +1624,20 @@ pub struct FollowerStore {
     synced_namespaces: Mutex<std::collections::BTreeSet<String>>,
     #[cfg(cellar_internal_tests)]
     directory_sync_for_test: Arc<DirectorySyncForTest>,
+}
+
+fn append_replies(lasts: Vec<Option<u64>>, new_state: FollowerState) -> Vec<AppendResp> {
+    lasts
+        .into_iter()
+        .map(|last| {
+            let last = last.unwrap_or(new_state.end);
+            AppendResp {
+                ok: new_state.end >= last,
+                end: new_state.end,
+                epoch: Some(new_state.fragment_epoch),
+            }
+        })
+        .collect()
 }
 
 impl FollowerStore {
@@ -1594,7 +1657,12 @@ impl FollowerStore {
             bucket,
             node: node.to_string(),
             logs: Mutex::new(HashMap::new()),
+            latency: Arc::default(),
+            journals: Mutex::new(BTreeMap::new()),
             guards: Mutex::new(HashMap::new()),
+            upkeep_locks: Mutex::new(HashMap::new()),
+            upkeep_due: tokio::sync::Notify::new(),
+            upkeep_stopped: std::sync::atomic::AtomicBool::new(false),
             tail_transfers: Arc::new(tokio::sync::Semaphore::new(2)),
             synced_namespaces: Mutex::new(std::collections::BTreeSet::new()),
             #[cfg(cellar_internal_tests)]
@@ -1648,14 +1716,11 @@ impl FollowerStore {
     /// five directories deep, and a leaf-only fsync leaves the three
     /// intermediate entries outside the barrier the acknowledgment claims.
     ///
-    /// The chain is walked on every persist, not only when `create_dir_all`
+    /// Every process walks the chain once, not only when `create_dir_all`
     /// reports a fresh directory. A predecessor process can create the
     /// chain and die before its own barrier completes; this process would
     /// then find the directories present, skip the fsync, and acknowledge
-    /// over a chain that was never durable. The price is five directory
-    /// fsyncs for each persist — eleven for an uncached append, which
-    /// persists twice for the truncate and syncs the leaf once more for the
-    /// entry files.
+    /// over a chain that was never durable.
     fn sync_namespace_to_data_root(&self, leaf: &Path) -> anyhow::Result<()> {
         let data_root = self
             .root
@@ -1676,13 +1741,12 @@ impl FollowerStore {
 
     /// Make the leader directory durable, and the first time this process
     /// commits anything for `leader`, its ancestor chain as well. The leaf
-    /// sync makes a rename or a new batch file durable on every commit; the
-    /// ancestor chain only holds the directory's creation, so it is synced
-    /// once per (process, leader) rather than on every append serve cycle,
-    /// and a failed chain sync re-arms so the next commit retries it. A
+    /// sync makes the state's rename and a new batch file durable on every
+    /// commit; the ancestor chain only holds the directory's creation, so it
+    /// is synced once per (process, leader) rather than on every append serve
+    /// cycle, and a failed chain sync re-arms so the next commit retries it. A
     /// predecessor can create the chain and die before its own barrier
-    /// completes, so a directory that already exists proves nothing. Both
-    /// the state chain and the batch commit go through here: a batch
+    /// completes, so a directory that already exists proves nothing. A batch
     /// acknowledged over a chain this process never synced would claim a
     /// durability its directory entries do not have.
     fn sync_leader_directory(&self, leader: &str, dir: &Path) -> anyhow::Result<()> {
@@ -1950,6 +2014,17 @@ impl FollowerStore {
             &self.node,
         )
         .with_context(|| format!("invalid follower state for {leader}"))?;
+        let seed = match seed {
+            Some((checkpoint, Some(start))) => {
+                let recovered = self.recover_journal(leader, checkpoint, start, filesystem)?;
+                Some(recovered)
+            }
+            inactive => {
+                let checkpoint = inactive.map(|(state, _)| state);
+                Self::check_inactive_journal(filesystem, &self.dir(leader), checkpoint)?;
+                checkpoint
+            }
+        };
         // Use one directory observation for both recovery and its evidence.
         // A second scan could lose the invalid or later file that explains why
         // recovery stopped, then certify the shortened state as complete.
@@ -2067,13 +2142,24 @@ impl FollowerStore {
 
     #[doc(hidden)]
     pub fn persist(&self, leader: &str, state: FollowerState) -> anyhow::Result<()> {
-        self.persist_timed(leader, state).map(|_| ())
+        self.checkpoint_journal(leader)?;
+        self.persist_timed(leader, state, None, None)?;
+        self.cache_state(leader, state);
+        Ok(())
     }
 
+    /// Publish `state`, and with it the `batch` that this commit has written to
+    /// `STAGED_BATCH`. One directory sync makes both durable: it covers both
+    /// renames, and both contents are ordered before them. The batch goes first.
+    /// So a crash in between leaves the previous state, or the new one with its
+    /// batch, because filesystems keep the changes of a directory in order.
+    /// Should one not, recovery refuses a state whose batch is missing.
     fn persist_timed(
         &self,
         leader: &str,
         state: FollowerState,
+        batch: Option<&Path>,
+        journal: Option<follower_state::JournalStart>,
     ) -> anyhow::Result<FollowerPersistTiming> {
         validate_log_leader(leader)?;
         let dir = self.dir(leader);
@@ -2081,19 +2167,26 @@ impl FollowerStore {
         let path = dir.join("state.json");
         let tmp = dir.join("state.json.tmp");
         let write_started = mono_us();
-        self.filesystem
-            .write(&tmp, &follower_state::encode(leader, &self.node, state)?)?;
+        self.filesystem.write(
+            &tmp,
+            &follower_state::encode_checkpoint(leader, &self.node, state, journal)?,
+        )?;
         let write_us = mono_us().saturating_sub(write_started);
+        let batch = batch.map(|batch| (dir.join(STAGED_BATCH), batch));
+        let staged = batch.iter().map(|(staged, _)| staged.as_path());
+        let staged = staged.chain([tmp.as_path()]).collect::<Vec<_>>();
         let fsync_started = mono_us();
-        self.filesystem.sync_all(&tmp)?;
+        self.filesystem.sync_staged(&staged)?;
         let fsync_us = mono_us().saturating_sub(fsync_started);
         let rename_started = mono_us();
+        if let Some((staged, batch)) = &batch {
+            self.filesystem.rename(staged, batch)?;
+        }
         self.filesystem.rename(&tmp, &path)?;
         let rename_us = mono_us().saturating_sub(rename_started);
         let dir_started = mono_us();
         self.sync_leader_directory(leader, &dir)?;
         let directory_us = mono_us().saturating_sub(dir_started);
-        self.cache_state(leader, state);
         Ok(FollowerPersistTiming {
             write_us,
             fsync_us,
@@ -2134,7 +2227,10 @@ impl FollowerStore {
         // A damaged old batch has no readable epoch. If cleanup fails, its
         // range can poison the new fragment's completeness evidence. Refuse
         // adoption until cleanup succeeds; persist also syncs these deletions.
-        if let Err(error) = self.remove_entries_below(leader, u64::MAX) {
+        if let Err(error) = self
+            .checkpoint_journal(leader)
+            .and_then(|_| self.remove_entries_below(leader, u64::MAX))
+        {
             warn!(leader, epoch, %error, "fragment adoption could not remove the old files");
             return false;
         }
@@ -2148,6 +2244,16 @@ impl FollowerStore {
             },
         )
         .is_ok()
+    }
+
+    /// Delete what an append left that failed, or that a crash interrupted, before
+    /// its batch got a name. Nobody acknowledged it.
+    fn discard_staged(&self, leader: &str) -> std::io::Result<()> {
+        let staged = self.dir(leader).join(STAGED_BATCH);
+        match self.filesystem.remove_file(&staged) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
     }
 
     fn remove_entries_below(&self, leader: &str, seq: u64) -> anyhow::Result<()> {
@@ -2216,9 +2322,9 @@ impl FollowerStore {
                 .collect()
         }
         // Reserve before entering the follower commit path. The guard
-        // covers the accepted entries and encoded copy through both fsyncs.
+        // covers the accepted entries and encoded copy through both syncs.
         let _commit = if let Some(profile) = &self.profile {
-            let charge = (batch.entry_bytes.unwrap_or_default() + 72) * 2;
+            let charge = (batch.entry_bytes.unwrap_or_default() + COMMITTED_BATCH_OVERHEAD) * 2;
             let Some(slot) = profile.receiver.enter() else {
                 return refusals(batch.frames.len(), FollowerState::default());
             };
@@ -2239,6 +2345,7 @@ impl FollowerStore {
         let guard_started = mono_us();
         let _held = guard.lock().await;
         let guard_us = mono_us().saturating_sub(guard_started);
+        self.latency.guard.record(guard_us);
         let _emit = HandleTiming {
             handled,
             guard_us,
@@ -2256,6 +2363,12 @@ impl FollowerStore {
             if !accepted {
                 return refusals(frames.len(), FollowerState::default());
             }
+        }
+        // Recovery, adoption and an immutable batch replace files that upkeep
+        // can be working on. An append to an open journal does not.
+        let mut settled = None;
+        if !self.journal_open(&leader, epoch) {
+            settled = Some(self.settle(&leader).await);
         }
         let mut state = match self.load(&leader) {
             Ok(state) => state,
@@ -2327,12 +2440,10 @@ impl FollowerStore {
         // resulting follower state. The state file must independently retain
         // the acknowledged end before answering: if a committed batch later
         // disappears, scanning only the remaining batches could certify a
-        // shorter (or empty) fragment as complete. Both barriers are per burst,
-        // not per frame. A torn batch has no valid digest and is ignored.
+        // shorter (or empty) fragment as complete. Both files become durable
+        // together, once per burst and not per frame.
         let persist_started = mono_ms();
         let mut entry_write_us = 0_u64;
-        let mut entry_fsync_us = 0_u64;
-        let mut entry_directory_us = 0_u64;
         // Each frame's answer needs its own last sequence after the frames
         // have given up their entries to the commit below.
         let frame_count = frames.len();
@@ -2406,7 +2517,51 @@ impl FollowerStore {
             new_state.base = truncated.base;
         }
 
+        let settled = match settled {
+            None if !self.journal_fits(&leader, &accepted) => {
+                let waiting = mono_us();
+                let settled = self.settle(&leader).await;
+                let waited_us = mono_us().saturating_sub(waiting);
+                self.latency.upkeep_wait.record(waited_us);
+                Some(settled)
+            }
+            settled => settled,
+        };
+        // Materialize any outstanding journal before returning to immutable
+        // batches. Both paths run under the same fragment guard and permits.
+        let journal = crate::asyncrt::blocking_region(|| {
+            self.journal_commit(&leader, state, new_state, &accepted, settled.is_some())
+        });
+        match journal {
+            Err(error) => {
+                warn!(leader, %error, "follower journal commit failed");
+                return refusals(frame_count, state);
+            }
+            Ok(Some(elapsed)) => {
+                if let Err(error) = self.publish_late_end(&leader, settled).await {
+                    warn!(leader, %error, "follower journal end stays unpublished");
+                    return refusals(frame_count, state);
+                }
+                info!(
+                    event = "log_append_serve",
+                    leader,
+                    frames = frame_count,
+                    entries = total_entries,
+                    guard_ms = _emit.guard_us / 1000,
+                    entry_write_us = elapsed.write_us,
+                    state_write_us = 0,
+                    state_fsync_us = elapsed.fsync_us,
+                    state_rename_us = elapsed.rename_us,
+                    state_directory_us = elapsed.directory_us,
+                    "follower persisted journal append"
+                );
+                return append_replies(lasts, new_state);
+            }
+            Ok(None) => {}
+        }
+        debug_assert!(settled.is_some(), "upkeep beside an immutable batch");
         let mut commit_ok = true;
+        let mut batch_path = None;
         if !accepted.is_empty() {
             let first = accepted
                 .first()
@@ -2425,7 +2580,7 @@ impl FollowerStore {
                     .spool
                     .lock()
                     .unwrap()
-                    .reserve(&path, (cost + 72) as u64)
+                    .reserve(&path, (cost + COMMITTED_BATCH_OVERHEAD) as u64)
                 {
                     profile.receiver.decline();
                     return refusals(frame_count, state);
@@ -2433,33 +2588,12 @@ impl FollowerStore {
             }
             let encoded = encode_committed_batch(new_state, &accepted);
             let write_started = mono_us();
-            let write = self.filesystem.write(&path, &encoded);
+            commit_ok = self
+                .filesystem
+                .write(&dir.join(STAGED_BATCH), &encoded)
+                .is_ok();
             entry_write_us = mono_us().saturating_sub(write_started);
-            let write = write.and_then(|()| {
-                let fsync_started = mono_us();
-                let result = self.filesystem.sync_all(&path);
-                entry_fsync_us = mono_us().saturating_sub(fsync_started);
-                result
-            });
-            if write.is_err() {
-                commit_ok = false;
-            } else {
-                let directory_started = mono_us();
-                if let Err(error) = self.sync_leader_directory(&leader, &dir) {
-                    // The complete file can survive despite a failed barrier.
-                    // Recovering it is safe because its own fsync finished; if
-                    // its name disappears, the failed append was never acked.
-                    warn!(
-                        leader,
-                        epoch,
-                        end = state.end,
-                        %error,
-                        "append refused: batch directory sync failed"
-                    );
-                    commit_ok = false;
-                }
-                entry_directory_us = mono_us().saturating_sub(directory_started);
-            }
+            batch_path = Some(path);
         }
         let handle_ms = mono_us().saturating_sub(_emit.handled) / 1000;
         let persist_ms = mono_ms().saturating_sub(persist_started);
@@ -2471,13 +2605,18 @@ impl FollowerStore {
             // recovered a batch whose previous state commit was never acked.
             // Returning its end without this barrier would reopen the same
             // missing-batch hole. Cache advancement occurs only after persist.
-            let persisted = self.persist_timed(&leader, new_state);
-            if persisted.is_ok() && (!accepted.is_empty() || new_state.base > state.base) {
-                // Reclaim only after the independent base/end is durable.
-                // Best-effort deletion may retain already-covered files.
-                let _ = self.remove_entries_below(&leader, new_state.base);
-            }
-            persisted
+            // Keep the fragment guard and the admission permits on this
+            // task until the full barrier finishes. Other leaders and lease
+            // renewals can progress while this worker waits for the disk.
+            crate::asyncrt::blocking_region(|| {
+                let persisted = self.persist_timed(&leader, new_state, batch_path.as_deref(), None);
+                if persisted.is_ok() && (!accepted.is_empty() || new_state.base > state.base) {
+                    // Reclaim only after the independent base/end is durable.
+                    // Best-effort deletion may retain already-covered files.
+                    let _ = self.remove_entries_below(&leader, new_state.base);
+                }
+                persisted
+            })
         };
         let state_ok = state_persist.is_ok();
         let state_timing = state_persist.unwrap_or_default();
@@ -2491,8 +2630,6 @@ impl FollowerStore {
             persist_ms,
             state_ms = mono_ms().saturating_sub(state_started),
             entry_write_us,
-            entry_fsync_us,
-            entry_directory_us,
             state_write_us = state_timing.write_us,
             state_fsync_us = state_timing.fsync_us,
             state_rename_us = state_timing.rename_us,
@@ -2504,26 +2641,29 @@ impl FollowerStore {
                 profile.receiver.completed(
                     mono_ms(),
                     committed_entry_bytes(&accepted).unwrap_or_default() as u64,
-                    entry_fsync_us.saturating_add(state_timing.fsync_us),
+                    state_timing
+                        .fsync_us
+                        .saturating_add(state_timing.directory_us),
                 );
             } else if !state_ok {
                 profile.receiver.decline();
+                // The commit may have failed before its batch got a name. The
+                // charge then stays until the staged file is gone.
+                if let Some(path) = batch_path {
+                    let found = self.filesystem.metadata(&path);
+                    if found.is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                        && self.discard_staged(&leader).is_ok()
+                    {
+                        profile.spool.lock().unwrap().removed(&path);
+                    }
+                }
             }
         }
         if !state_ok {
             return refusals(frame_count, state);
         }
-        lasts
-            .into_iter()
-            .map(|last| {
-                let last = last.unwrap_or(new_state.end);
-                AppendResp {
-                    ok: new_state.end >= last,
-                    end: new_state.end,
-                    epoch: Some(new_state.fragment_epoch),
-                }
-            })
-            .collect()
+        self.cache_state(&leader, new_state);
+        append_replies(lasts, new_state)
     }
 
     /// Persist the seal mark BEFORE answering: once the response leaves,
@@ -2532,6 +2672,7 @@ impl FollowerStore {
     pub async fn seal(&self, req: &SealReq) -> anyhow::Result<SealResp> {
         let guard = self.guard(&req.leader);
         let _held = guard.lock().await;
+        let _settled = self.settle(&req.leader).await;
         let state = self.load(&req.leader)?;
         let mut log = log_tier::FollowerLog {
             fragment_epoch: state.fragment_epoch,
@@ -2540,13 +2681,11 @@ impl FollowerStore {
             sealed_to: state.sealed_to,
         };
         let end = log.seal(req.epoch);
-        self.persist(
-            &req.leader,
-            FollowerState {
-                sealed_to: log.sealed_to,
-                ..state
-            },
-        )?;
+        let sealed = FollowerState {
+            sealed_to: log.sealed_to,
+            ..state
+        };
+        self.persist_seal(&req.leader, sealed)?;
         // Verify each committed payload once while retaining only bounded
         // metadata. The held guard freezes the range against append/adoption/GC;
         // certifying it does not require materializing a TailResp payload.
@@ -2600,6 +2739,7 @@ impl FollowerStore {
             let record = folded.record;
             let guard = self.guard(&leader);
             let _held = guard.lock().await;
+            let _settled = self.settle(&leader).await;
             let Ok(state) = self.load(&leader) else {
                 continue;
             };
@@ -2610,6 +2750,8 @@ impl FollowerStore {
             if !closed {
                 continue;
             }
+            // No later append replaces this file, and its session keeps its directory.
+            let _ = self.discard_staged(&leader);
             if state.base == state.end
                 && self
                     .filesystem
@@ -2625,6 +2767,9 @@ impl FollowerStore {
                         ..state
                     },
                 );
+                continue;
+            }
+            if self.checkpoint_journal(&leader).is_err() {
                 continue;
             }
             let _ = self.remove_entries_below(&leader, u64::MAX);
@@ -2656,6 +2801,7 @@ impl FollowerStore {
     pub async fn tail(&self, req: &TailReq) -> anyhow::Result<TailResp> {
         let guard = self.guard(&req.leader);
         let _held = guard.lock().await;
+        let _settled = self.settle(&req.leader).await;
         self.read_tail(req)
     }
 
@@ -2686,6 +2832,7 @@ impl FollowerStore {
         // Only checksum-protected committed batches supply retained entries.
         // Unsupported development layouts cannot supply recovery evidence.
         let state = self.load_cancellable(&req.leader, Some(cancelled.clone()), filesystem)?;
+        self.checkpoint_journal(&req.leader)?;
         let base = state.base;
         let end = state.end;
         let mut batch_scan = self.scan_committed_batches_cancellable(
@@ -2697,10 +2844,10 @@ impl FollowerStore {
         if !covered {
             self.mark_missing_range(&req.leader, state);
         }
-        // A checksum-invalid batch above `base` is ambiguous after a restart:
-        // it can be an unacknowledged interrupted write, or a committed batch
-        // damaged after its acknowledgement. Treating it as complete can lose
-        // data, so the recovered gap stays until retransmission covers its end.
+        // A checksum-invalid batch above `base` was whole when it got its name,
+        // and may have been acknowledged before it was damaged. Treating it as
+        // complete can lose data, so the recovered gap stays until
+        // retransmission covers its end.
         // Replay can use different batch boundaries and leave the torn file
         // behind. Sequence coverage, not the health of every overlapping file,
         // proves that its retained rows have replacements. An unparseable name
@@ -2973,7 +3120,7 @@ pub struct Member {
 #[doc(hidden)]
 pub struct LaneJob {
     pub req: Arc<AppendReq>,
-    /// Submission time, for the lane-wait split in the rtt event.
+    /// Submission time in monotonic microseconds, for the lane-wait split.
     pub enqueued: u64,
     /// The request's entry bytes, released from the stream window when the
     /// member answers.
@@ -3179,7 +3326,7 @@ impl FleetShipper {
     }
 
     async fn post_append(&self, member: &Member, req: &AppendReq) -> AppendSend {
-        post_append_to(&self.transport, &self.policy, member, req).await
+        post_append_to(&self.transport, &self.policy, member, req, &[]).await
     }
 
     fn is_active(&self) -> bool {
@@ -3234,10 +3381,11 @@ async fn post_append_to(
     policy: &cellar_logic::log_evict::EvictionPolicy,
     member: &Member,
     req: &AppendReq,
+    following: &[LaneJob],
 ) -> AppendSend {
     let deadline = std::time::Duration::from_millis(policy.backstop_ms.saturating_add(100));
     let encode_started = mono_us();
-    let body = encode_append(req);
+    let body = encode_lane_append(req, following);
     let encode_us = mono_us().saturating_sub(encode_started);
     let body_len = body.len();
     let bytes = match transport
@@ -3321,11 +3469,12 @@ fn resolve_append(
     policy: &cellar_logic::log_evict::EvictionPolicy,
     health: &Arc<Mutex<cellar_logic::log_evict::FollowerHealth>>,
     tuning: &LaneTuning,
-    job: LaneJob,
+    batch: impl Into<LaneBatch>,
     started: u64,
     write_ms: u64,
     resp: AppendSend,
 ) {
+    let batch = batch.into();
     let done = mono_ms();
     health
         .lock()
@@ -3334,16 +3483,17 @@ fn resolve_append(
     info!(
         event = "log_append_rtt",
         member = member.node,
-        entries = job.req.entries.len(),
-        lane_wait_ms = started.saturating_sub(job.enqueued),
+        entries = batch.entry_count(),
+        rounds = batch.following.len() + 1,
+        lane_wait_ms = started.saturating_sub(batch.first.enqueued / 1000),
         rtt_ms = done.saturating_sub(started),
         write_ms,
         "append round trip completed"
     );
-    let last = job.req.entries.last().map_or(0, |entry| entry.seq);
+    let last = batch.last_seq();
     let outcome = match resp {
-        AppendSend::Answered(resp) if append_confirms(job.req.epoch, last, &resp) => {
-            Some((member.node.clone(), resp.end))
+        AppendSend::Answered(resp) if append_confirms(batch.first.req.epoch, last, &resp) => {
+            Some(resp.end)
         }
         AppendSend::Incapable(error) => {
             // Fast rejections read as healthy latency samples, so
@@ -3363,26 +3513,31 @@ fn resolve_append(
         }
         AppendSend::Answered(_) | AppendSend::Failed(_) => None,
     };
-    // The window accounting settles BEFORE the round future can
-    // resolve: by the time the ship loop sees a completed round, every
-    // one of its lane slots is already released.
-    if let Some((window, index)) = &tuning.stream {
-        window.answered(*index, job.bytes);
-        if let Some((_, end)) = &outcome {
-            if let Some(watermark) = window.confirmed(*index, *end) {
-                info!(
-                    event = "log_watermark_advance",
-                    watermark,
-                    member = member.node,
-                    "fleet watermark advanced"
-                );
+    // One health sample per POST. A short or wrong-epoch answer cannot
+    // confirm the combined append. Each original round still needs its
+    // other member replies, activation fence and ordered ledger credit.
+    for job in batch.jobs() {
+        // The window accounting settles BEFORE the round future can
+        // resolve: by the time the ship loop sees a completed round, every
+        // one of its lane slots is already released.
+        if let Some((window, index)) = &tuning.stream {
+            window.answered(*index, job.bytes);
+            if let Some(end) = &outcome {
+                if let Some(watermark) = window.confirmed(*index, *end) {
+                    info!(
+                        event = "log_watermark_advance",
+                        watermark,
+                        member = member.node,
+                        "fleet watermark advanced"
+                    );
+                }
             }
         }
+        let _ = job.resp.send(outcome.map(|end| (member.node.clone(), end)));
     }
-    let _ = job.resp.send(outcome);
 }
 
-/// One job through the one-shot HTTP path, hedged: the serial lane's whole
+/// One batch through the one-shot HTTP path, hedged: the serial lane's whole
 /// step, used when the host selects individual HTTP requests.
 async fn http_append_job(
     member: &Member,
@@ -3390,11 +3545,18 @@ async fn http_append_job(
     policy: &cellar_logic::log_evict::EvictionPolicy,
     health: &Arc<Mutex<cellar_logic::log_evict::FollowerHealth>>,
     tuning: &LaneTuning,
-    job: LaneJob,
+    batch: LaneBatch,
+    http: Option<&latency::Sender>,
 ) {
-    let started = mono_ms();
+    let start = mono_us();
+    if let Some(metrics) = http {
+        metrics.dispatched(&batch, start);
+    }
+    let started = start / 1000;
     health.lock().unwrap().append_started(&member.node, started);
-    let last = job.req.entries.last().map_or(0, |entry| entry.seq);
+    let last = batch.last_seq();
+    let req = &batch.first.req;
+    let send = || post_append_to(transport, policy, member, req, &batch.following);
     // The hedge: appends are idempotent per sequence — a duplicate of a
     // persisted range refuses with an end that covers it, which
     // `append_confirms` reads as the ack — so a round trip stuck in a
@@ -3418,9 +3580,9 @@ async fn http_append_job(
     // at most `hedge_ms` longer than the un-hedged path did.
     let hedge_ms = resolve_hedge_ms(tuning, policy, health);
     let resp = if hedge_ms == 0 {
-        post_append_to(transport, policy, member, &job.req).await
+        send().await
     } else {
-        let mut original = std::pin::pin!(post_append_to(transport, policy, member, &job.req));
+        let mut original = std::pin::pin!(send());
         let inside_deadline = crate::asyncrt::select_biased! {
             "the original response wins a tie with the hedge deadline so no duplicate is sent";
             resp = &mut original => Some(resp),
@@ -3434,24 +3596,23 @@ async fn http_append_job(
                 info!(
                     event = "log_append_hedge",
                     member = member.node,
-                    entries = job.req.entries.len(),
+                    entries = batch.entry_count(),
                     hedge_ms,
                     "append hedged after the deadline"
                 );
-                let mut hedged =
-                    std::pin::pin!(post_append_to(transport, policy, member, &job.req));
+                let mut hedged = std::pin::pin!(send());
                 let (winner, winner_is_original) = crate::asyncrt::select_biased! {
                     "the original attempt wins simultaneous replies so it retains the verdict";
                     resp = &mut original => (resp, true),
                     resp = &mut hedged => (resp, false),
                 };
-                if send_confirms(job.req.epoch, last, &winner) {
+                if send_confirms(req.epoch, last, &winner) {
                     winner
                 } else if winner_is_original {
                     // Give the duplicate the rest of its deadline, and
                     // take it only to upgrade a non-confirmation.
                     let late = hedged.await;
-                    if send_confirms(job.req.epoch, last, &late) {
+                    if send_confirms(req.epoch, last, &late) {
                         late
                     } else {
                         winner
@@ -3464,7 +3625,10 @@ async fn http_append_job(
             }
         }
     };
-    resolve_append(member, policy, health, tuning, job, started, 0, resp);
+    resolve_append(member, policy, health, tuning, batch, started, 0, resp);
+    if let Some(metrics) = http {
+        metrics.http_rtt.record(mono_us().saturating_sub(start));
+    }
 }
 
 /// One member's ordered append lane. A single worker serves the member's
@@ -3480,29 +3644,72 @@ pub async fn member_lane(
     policy: Arc<cellar_logic::log_evict::EvictionPolicy>,
     health: Arc<Mutex<cellar_logic::log_evict::FollowerHealth>>,
     tuning: LaneTuning,
-    mut jobs: tokio::sync::mpsc::UnboundedReceiver<LaneJob>,
+    jobs: tokio::sync::mpsc::UnboundedReceiver<LaneJob>,
     stop: crate::ltx_repl::StopToken,
 ) {
-    if tuning.stream_transport {
-        stream_lane(
-            &member, &transport, &policy, &health, &tuning, &mut jobs, &stop,
-        )
-        .await;
-        return;
+    MemberLane {
+        member,
+        transport,
+        policy,
+        health,
+        tuning,
     }
-    loop {
-        let job = crate::asyncrt::select_biased! {
-            "a stop signal that ties queued work prevents the lane from taking another job";
-            _ = stop.stopped() => break,
-            job = jobs.recv() => job,
-        };
-        let Some(job) = job else { break };
-        let work = http_append_job(&member, &transport, &policy, &health, &tuning, job);
-        tokio::pin!(work);
-        crate::asyncrt::select_biased! {
-            "a stop signal that ties one-shot completion ends the lane before more work";
-            _ = stop.stopped() => break,
-            _ = &mut work => {},
+    .run(jobs, stop, None)
+    .await
+}
+
+struct MemberLane {
+    member: Member,
+    transport: Arc<dyn LogTransport>,
+    policy: Arc<cellar_logic::log_evict::EvictionPolicy>,
+    health: Arc<Mutex<cellar_logic::log_evict::FollowerHealth>>,
+    tuning: LaneTuning,
+}
+
+impl MemberLane {
+    async fn run(
+        self,
+        mut jobs: tokio::sync::mpsc::UnboundedReceiver<LaneJob>,
+        stop: crate::ltx_repl::StopToken,
+        http: Option<Arc<latency::Sender>>,
+    ) {
+        let Self {
+            member,
+            transport,
+            policy,
+            health,
+            tuning,
+        } = self;
+        if tuning.stream_transport {
+            stream_lane(
+                &member, &transport, &policy, &health, &tuning, &mut jobs, &stop,
+            )
+            .await;
+            return;
+        }
+        let mut carry = None;
+        loop {
+            let job = crate::asyncrt::select_biased! {
+                "a stop signal that ties queued work prevents the lane from taking another job";
+                _ = stop.stopped() => break,
+                job = LaneBatch::receive(&mut jobs, &mut carry) => job,
+            };
+            let Some(batch) = job else { break };
+            let work = http_append_job(
+                &member,
+                &transport,
+                &policy,
+                &health,
+                &tuning,
+                batch,
+                http.as_deref(),
+            );
+            tokio::pin!(work);
+            crate::asyncrt::select_biased! {
+                "a stop signal that ties one-shot completion ends the lane before more work";
+                _ = stop.stopped() => break,
+                _ = &mut work => {},
+            }
         }
     }
 }
@@ -4014,7 +4221,7 @@ async fn stream_lane(
                         .map(|job| job.req.clone())
                         .expect("checked job.is_some");
                     hedge_rx = Some(Box::pin(async move {
-                        post_append_to(&transport, &policy_owned, &member_owned, &req).await
+                        post_append_to(&transport, &policy_owned, &member_owned, &req, &[]).await
                     }));
                 }
             }
@@ -4208,6 +4415,8 @@ impl FleetShipper {
             .iter()
             .map(|entry| entry.bytes.len() as u64)
             .sum::<u64>();
+        // The round has one submission time, before fan-out to any lane.
+        let enqueued = mono_us();
         let receivers: Vec<tokio::sync::oneshot::Receiver<Option<(String, u64)>>> = self
             .lanes
             .iter()
@@ -4219,7 +4428,7 @@ impl FleetShipper {
                 let (resp, receive) = tokio::sync::oneshot::channel();
                 let _ = lane.send(LaneJob {
                     req: req.clone(),
-                    enqueued: mono_ms(),
+                    enqueued,
                     bytes: req_bytes,
                     resp,
                 });
@@ -4307,6 +4516,7 @@ pub(crate) const EPOCH_GC_CELLS_PER_PASS: usize = 32;
 /// Everything node-log recovery needs from the node: the bucket, the signed
 /// peer client, address resolution, and the raw per-cell upload.
 pub struct NodeLogManager {
+    pub(crate) latency: Arc<latency::Sender>,
     transport_budget: Arc<Mutex<work::Transport>>,
     pub(crate) exposure: Option<Mutex<crate::ltx_repl::Exposure>>,
     followers: log_tier::FollowerPolicy,
@@ -4562,7 +4772,7 @@ impl DurabilityOwner {
 
     /// Creates an owner for a follower store without a runtime durability stack.
     ///
-    /// The owner starts and retains the follower fragment collector.
+    /// The owner starts and retains the follower's background tasks.
     ///
     /// # Panics
     ///
@@ -4570,7 +4780,7 @@ impl DurabilityOwner {
     pub fn new_follower(follower: Arc<FollowerStore>) -> Self {
         let follower_stop = crate::ltx_repl::StopToken::new();
         let follower_tasks = crate::ltx_repl::TaskGroup::new(follower_stop.clone());
-        spawn_fragment_gc(follower.clone(), follower_stop.clone(), &follower_tasks);
+        spawn_follower_tasks(&follower, &follower_stop, &follower_tasks);
         Self {
             stack: None,
             follower_tasks: FollowerTaskOwner {
@@ -4583,7 +4793,7 @@ impl DurabilityOwner {
 
     /// Starts the background tasks for a runtime durability stack.
     ///
-    /// The optional follower store adds the follower fragment collector.
+    /// The optional follower store adds the follower's own background tasks.
     ///
     /// # Panics
     ///
@@ -4614,12 +4824,13 @@ impl DurabilityOwner {
                 self.follower_tasks.store.is_none(),
                 "follower background tasks were already started"
             );
-            self.follower_tasks.store = Some(follower.clone());
-            spawn_fragment_gc(
-                follower,
-                self.follower_tasks.follower_stop.clone(),
+            let _ = stack.manager.latency.follower.set(follower.latency.clone());
+            spawn_follower_tasks(
+                &follower,
+                &self.follower_tasks.follower_stop,
                 &self.follower_tasks.follower_tasks,
             );
+            self.follower_tasks.store = Some(follower);
         }
     }
 
@@ -4955,6 +5166,7 @@ impl NodeLogManager {
             session: session.to_string(),
             live_log,
             bucket,
+            latency: Arc::default(),
             transport_budget: Default::default(),
             exposure: ownership.profile().map(|profile| {
                 let policy = &profile.policy;
@@ -5455,6 +5667,15 @@ impl NodeLogManager {
     }
 
     pub(crate) async fn recover_as(&self, dead: &str, mode: RecoverMode) -> anyhow::Result<()> {
+        self.recover_observed(dead, mode, None).await
+    }
+
+    async fn recover_observed(
+        &self,
+        dead: &str,
+        mode: RecoverMode,
+        mut observed: Option<FoldedRead>,
+    ) -> anyhow::Result<()> {
         validate_log_leader(dead)?;
         let recovery_lock = {
             let mut locks = self.recovery_locks.lock().unwrap();
@@ -5472,7 +5693,14 @@ impl NodeLogManager {
         // for a boot or a cold route, has nothing to add; waiting here held
         // the maintenance ticker for the length of the recovery.
         let _single_flight = match mode {
-            RecoverMode::Boot => recovery_lock.lock().await,
+            RecoverMode::Boot => match recovery_lock.try_lock() {
+                Ok(guard) => guard,
+                Err(_) => {
+                    // A local recovery may finish before we acquire the guard.
+                    observed = None;
+                    recovery_lock.lock().await
+                }
+            },
             RecoverMode::Sweep => match recovery_lock.try_lock() {
                 Ok(guard) => guard,
                 Err(_) => {
@@ -5481,7 +5709,7 @@ impl NodeLogManager {
                 }
             },
         };
-        self.recover_serial(dead, mode).await
+        self.recover_serial(dead, mode, observed).await
     }
 
     /// Refresh the claim's heartbeat once `RECOVERY_HEARTBEAT` has passed.
@@ -5513,11 +5741,23 @@ impl NodeLogManager {
         Ok(())
     }
 
-    async fn recover_serial(&self, dead: &str, mode: RecoverMode) -> anyhow::Result<()> {
+    async fn recover_serial(
+        &self,
+        dead: &str,
+        mode: RecoverMode,
+        mut observed: Option<FoldedRead>,
+    ) -> anyhow::Result<()> {
         let stale_after_ms = RECOVERY_CLAIM_TTL.as_millis() as u64;
         for _attempt in 0..5 {
             let claim_started = mono_ms();
-            let Some(folded) = read_record(&self.bucket, dead).await? else {
+            // Only Open has an obligatory compare-and-swap before any
+            // gather. Use the verified takeover read for this first CAS.
+            // A failed CAS always re-reads, even for the same generation.
+            let current = match observed.take().filter(|r| r.record.state == LogState::Open) {
+                Some(open) => Some(open),
+                None => read_record(&self.bucket, dead).await?,
+            };
+            let Some(folded) = current else {
                 return Ok(());
             };
             let FoldedRead {
@@ -5581,7 +5821,8 @@ impl NodeLogManager {
                     let waited_from = mono_ms();
                     let mut reported = waited_from;
                     loop {
-                        crate::asyncrt::sleep(RECOVERY_CLAIM_POLL).await;
+                        let deadline = startup_retry::next_claim_poll_ms(waited_from, mono_ms());
+                        crate::asyncrt::sleep_until(deadline).await;
                         let Some(current) = read_record(&self.bucket, dead).await? else {
                             return Ok(());
                         };
@@ -5819,7 +6060,7 @@ impl NodeLogManager {
                     .upload_spilled(gathered, Some((dead, &mut beat, loaded)))
                     .await?;
                 self.beat_claim(dead, &mut beat).await?;
-                loaded.flush(&self.bucket).await;
+                loaded.finish_window(&self.bucket, window_count).await;
                 self.beat_claim(dead, &mut beat).await?;
                 upload_ms += mono_ms().saturating_sub(upload_started);
             }
@@ -5928,9 +6169,10 @@ impl NodeLogManager {
         match log_tier::takeover_gate(folded.as_ref().map(|folded| &folded.record)) {
             log_tier::TakeoverGate::BucketComplete => {}
             log_tier::TakeoverGate::RecoverFirst => {
-                self.recover_as(
+                self.recover_observed(
                     &session.expect("a record implies a session"),
                     RecoverMode::Boot,
+                    folded,
                 )
                 .await?
             }
@@ -6515,18 +6757,21 @@ impl NodeLogManager {
             let (send, receive) = tokio::sync::mpsc::unbounded_channel();
             self.child_tasks.spawn_owned(
                 "node_log_member_lane",
-                member_lane(
-                    member.clone(),
-                    self.transport.clone(),
-                    self.policy.clone(),
-                    self.health.clone(),
-                    LaneTuning {
+                MemberLane {
+                    member: member.clone(),
+                    transport: self.transport.clone(),
+                    policy: self.policy.clone(),
+                    health: self.health.clone(),
+                    tuning: LaneTuning {
                         hedge,
                         stream: stream.clone().map(|window| (window, index)),
                         stream_transport,
                     },
+                }
+                .run(
                     receive,
                     self.task_stop.clone(),
+                    (!stream_transport).then(|| self.latency.clone()),
                 ),
             );
             lanes.push(send);
@@ -7708,6 +7953,15 @@ fn spawn_maintenance(
             }
         }
     });
+}
+
+fn spawn_follower_tasks(
+    store: &Arc<FollowerStore>,
+    stop: &crate::ltx_repl::StopToken,
+    tasks: &crate::ltx_repl::TaskGroup,
+) {
+    spawn_fragment_gc(store.clone(), stop.clone(), tasks);
+    follower_upkeep::spawn(store.clone(), stop.clone(), tasks);
 }
 
 /// The follower-side fragment GC: a fragment whose epoch the record has

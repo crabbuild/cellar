@@ -200,7 +200,7 @@ async fn disposable_capture_restores_without_sync_but_default_requires_it() {
 }
 
 #[test]
-fn replicated_capture_skips_only_per_cut_sync_and_seals_the_reload_cursor() {
+fn a_replicated_capture_syncs_no_cut_and_seals_the_reload_cursor() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("replicated.sqlite");
     let host = LtxHost::default().with_filesystem(Arc::new(RejectCaptureSync));
@@ -427,6 +427,127 @@ fn benchmark_incremental_capture() {
     );
     drop(writer);
     db.close().unwrap();
+}
+
+/// Apply one cut to a whole image, as a replica does.
+fn replay(image: &mut Vec<u8>, bytes: &[u8]) {
+    let cut = cellar_ltx::ltx::decode_file_bounded(bytes, Default::default()).unwrap();
+    let size = cut.header().page_size as usize;
+    image.resize(cut.header().commit as usize * size, 0);
+    for (pgno, page) in cut.pages() {
+        image[(*pgno as usize - 1) * size..][..size].copy_from_slice(page);
+    }
+}
+
+#[test]
+fn in_memory_cuts_reach_their_caller_and_leave_no_file() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("memory.sqlite");
+    let mut db = Db::open_disposable_with_host(&path, Default::default(), None).unwrap();
+    db.keep_cuts_in_memory().unwrap();
+    let writer = rusqlite::Connection::open(&path).unwrap();
+    writer
+        .execute_batch("PRAGMA wal_autocheckpoint=0; CREATE TABLE items(value BLOB)")
+        .unwrap();
+    let mut image = Vec::new();
+    let mut captured = 0;
+    let sizes = [16, 4096, 65536, 6 * 1024 * 1024, 16, 4096];
+    for size in sizes {
+        writer
+            .execute("INSERT INTO items VALUES(randomblob(?1))", [size])
+            .unwrap();
+        // No cut may be lost to a call that returns no bytes.
+        assert!(db.capture().is_err());
+        assert!(db.sync().is_err());
+        assert!(db.capture_with_inline_cut(usize::MAX).is_err());
+        assert!(db.checkpoint(cellar_ltx::CheckpointMode::Passive).is_err());
+        assert_eq!(db.pos().unwrap().txid, TXID(captured));
+
+        for cut in db.capture_with_files(16, 16 * 1024 * 1024).unwrap() {
+            captured += 1;
+            assert_eq!(cut.txid, TXID(captured));
+            replay(&mut image, &cut.bytes);
+        }
+        assert_eq!(db.pos().unwrap().txid, TXID(captured));
+        assert!(image == *writer.serialize(rusqlite::MAIN_DB).unwrap());
+        assert!(!db.meta_path().join("ltx").exists());
+    }
+    assert!(
+        captured > sizes.len() as u64,
+        "fixture did not exercise checkpoint capture"
+    );
+    drop(writer);
+    db.close().unwrap();
+}
+
+#[test]
+fn in_memory_seed_continues_like_a_staged_one() {
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().join("base.sqlite");
+    let writer = rusqlite::Connection::open(&base).unwrap();
+    writer
+        .execute_batch(
+            "CREATE TABLE items(id INTEGER PRIMARY KEY, value BLOB);
+             INSERT INTO items VALUES(1, randomblob(100000)), (2, x'00');",
+        )
+        .unwrap();
+    drop(writer);
+    let [staged, memory] = [false, true].map(|in_memory| {
+        let path = root.path().join(format!("{in_memory}.sqlite"));
+        std::fs::copy(&base, &path).unwrap();
+        let mut db = Db::open_disposable_with_host(&path, Default::default(), None).unwrap();
+        db.require_incremental_capture().unwrap();
+        if in_memory {
+            db.keep_cuts_in_memory().unwrap();
+        }
+        let pages = std::fs::metadata(&base).unwrap().len() / u64::from(db.page_size());
+        db.seed_continuation(TXID(7), pages as u32).unwrap();
+        assert_eq!(db.pos().unwrap().txid, TXID(7));
+        assert_eq!(db.meta_path().join("ltx").exists(), !in_memory);
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        let mut cuts = Vec::new();
+        for size in [1, 20000, 2] {
+            writer
+                .execute("UPDATE items SET value=zeroblob(?1) WHERE id=2", [size])
+                .unwrap();
+            for cut in db.capture_with_files(1, 1024 * 1024).unwrap() {
+                let cut = cellar_ltx::ltx::decode_file_bounded(&cut.bytes, Default::default());
+                let cut = cut.unwrap();
+                let header = cut.header();
+                cuts.push((
+                    (header.min_txid, header.max_txid, header.commit),
+                    (header.wal_offset, header.wal_size),
+                    cut.pages().to_vec(),
+                ));
+            }
+        }
+        drop(writer);
+        db.close().unwrap();
+        cuts
+    });
+    assert!(memory == staged);
+    let txids: Vec<_> = memory.iter().map(|cut| cut.0 .0).collect();
+    assert_eq!(txids, [TXID(8), TXID(9), TXID(10)]);
+}
+
+#[test]
+fn in_memory_cuts_need_new_disposable_capture() {
+    let root = tempfile::tempdir().unwrap();
+    let mut durable = Db::open(root.path().join("durable.sqlite")).unwrap();
+    assert!(durable.keep_cuts_in_memory().is_err());
+    durable.close().unwrap();
+    let path = root.path().join("staged.sqlite");
+    let mut staged = Db::open_disposable_with_host(&path, Default::default(), None).unwrap();
+    staged.capture().unwrap();
+    assert!(staged.keep_cuts_in_memory().is_err());
+    // The refusal changes nothing: later cuts are still staged.
+    let writer = rusqlite::Connection::open(&path).unwrap();
+    writer.execute_batch("CREATE TABLE items(value)").unwrap();
+    staged.capture().unwrap();
+    let txid = staged.pos().unwrap().txid;
+    assert!(!staged.read_ltx_file(0, txid, txid).unwrap().is_empty());
+    drop(writer);
+    staged.close().unwrap();
 }
 
 fn assert_capture_bytes(bytes: &[u8], image: &[u8], expected: &[u32]) {

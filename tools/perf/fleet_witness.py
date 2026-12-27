@@ -410,6 +410,82 @@ def read_batch(raw):
     return epoch, rows
 
 
+BLOCK = 4096
+JOURNAL_LIMIT = 1 << 20
+# The first copy of the records, the ends, the mark for the other file, the second copy.
+JOURNAL_PARTS = (JOURNAL_LIMIT, JOURNAL_LIMIT + BLOCK, BLOCK, JOURNAL_LIMIT)
+JOURNAL_NAMES = ("redo-a.log", "redo-b.log")
+JOURNAL_FILES = {"state.json": 4096} | dict.fromkeys(JOURNAL_NAMES, sum(JOURNAL_PARTS))
+
+
+def blank(size):
+    return bytes([0xf5]) * size
+
+
+def read_journal(root, leader, node, epoch, checkpoint):
+    """Check a quiescent held-upload cut. Both copies and every end must agree.
+
+    Only the end of the last record can still be missing, until a pause publishes it.
+    """
+    def bounded(name):
+        path = root / name
+        require(path.is_file() and path.stat().st_size <= JOURNAL_FILES[name], "missing or oversized journal file")
+        return path.read_bytes()
+
+    anchor = bounded("state.json")
+    record = json.loads(anchor)
+    state = record["state"]
+    require(record["format"] == 1 and record["leader"] == leader and record["node"] == node
+            and state == dict(fragment_epoch=epoch, base=0, end=checkpoint, sealed_to=0),
+            "foreign follower checkpoint")
+    digest = hashlib.sha256(b"cellar-follower-state\0" + struct.pack("<I", 1))
+    for identity in (leader.encode(), node.encode()):
+        digest.update(struct.pack("<I", len(identity)) + identity)
+    digest.update(struct.pack("<4Q", epoch, 0, checkpoint, 0))
+    start = record.get("journal")
+    if start:
+        chain = bytes(start["chain"])
+        digest.update(b"chained-journal-1" + bytes([start["file"]]) + chain)
+    require(digest.hexdigest() == record["checksum"], "invalid follower checkpoint checksum")
+    if not start:
+        require(not any((root / name).exists() for name in JOURNAL_NAMES), "unexpected journal at inactive cut")
+        return []
+
+    rows = []
+    for name in (JOURNAL_NAMES[start["file"]], JOURNAL_NAMES[1 - start["file"]]):
+        image = io.BytesIO(bounded(name))
+        first, ends, mark, second = map(image.read, JOURNAL_PARTS)
+        require(len(second) == JOURNAL_LIMIT and first == second, "inconsistent journal copies")
+        ready = hashlib.sha256(b"next-file-ready-1" + chain).digest().ljust(BLOCK, blank(1))
+        offset = 0
+        while True:
+            stamp = struct.pack("<QQ", checkpoint + len(rows), epoch) + chain
+            stamp = (stamp + hashlib.sha256(stamp).digest()).ljust(BLOCK, blank(1))
+            if offset == JOURNAL_LIMIT or first[offset] == 0xf5:
+                break
+            magic, size = struct.unpack_from("<4sI", first, offset)
+            end = offset + 8 + size
+            require(magic == b"CLJ1" and size + 41 <= JOURNAL_LIMIT // 4 and end + 33 <= len(first),
+                    "invalid journal framing")
+            body = first[offset + 8:end]
+            chain = hashlib.sha256(chain + struct.pack("<Q", offset) + body).digest()
+            require(first[end:end + 33] == chain + bytes([0xa5]), "invalid journal chain")
+            term, batch = read_batch(body)
+            require(term == epoch and batch[0]["seq"] == checkpoint + len(rows) + 1, "journal gap")
+            rows.extend(batch)
+            following = (end + 33 + BLOCK - 1) // BLOCK * BLOCK
+            require(ends[offset:following] == stamp.ljust(following - offset, blank(1)),
+                    "invalid journal publication")
+            offset = following
+        require(first[offset:] == blank(JOURNAL_LIMIT - offset)
+                and ends[offset:offset + BLOCK] in (blank(BLOCK), stamp)
+                and ends[offset + BLOCK:] == blank(JOURNAL_LIMIT - offset), "unaccounted journal suffix")
+        require(mark in (blank(BLOCK), ready), "invalid journal mark")
+        if mark != ready:
+            break
+    return rows
+
+
 def archive(lab, node, lease):
     session = Path("peerlog/node1") / lease["lineage"] / lease["generation"]
     disk = lab.root / node
@@ -418,6 +494,11 @@ def archive(lab, node, lease):
     for path in (disk / session).glob("*.batch"):
         require(path.stat().st_size <= 16 << 20, "oversize test batch")
         (target / path.name).write_bytes(path.read_bytes())
+    for name, limit in JOURNAL_FILES.items():
+        path = disk / session / name
+        if path.exists():
+            require(path.stat().st_size <= limit, "oversize follower journal")
+            (target / name).write_bytes(path.read_bytes())
     return dict(identity=disk_identity(disk), session=str(session), lineage=lab.lease(node)["lineage"])
 
 
@@ -485,6 +566,8 @@ def verify_disks(root, cut, count):
                     "foreign follower batch")
             entries.extend(rows)
         entries.sort(key=lambda row: row["seq"])
+        entries.extend(read_journal(root / "archive" / node / session, session.removeprefix("peerlog/"),
+                                    node, lease["log"]["epoch"], len(entries)))
         require(len(entries) >= count and len({r["cell"] for r in entries}) == 1
                 and all(r["seq"] == i and r["epoch"] == cut["original"]["epoch"] for i, r in enumerate(entries, 1))
                 and all(a["txid"] < b["txid"] for a, b in zip(entries, entries[1:])),
@@ -692,7 +775,7 @@ def sha(path):
 
 def checksums(root):
     paths = [p for p in root.iterdir() if p.is_file() and p.name != "checksums.json"]
-    paths.extend((root / "archive").rglob("*.batch"))
+    paths.extend(p for p in (root / "archive").rglob("*") if p.is_file())
     return {str(p.relative_to(root)): sha(p) for p in sorted(paths)}
 
 

@@ -38,8 +38,9 @@ pub(super) struct Worker {
     jobs: FuturesUnordered<BoxFuture<'static, Completed>>,
     hints: FuturesUnordered<BoxFuture<'static, ()>>,
     requests: tokio::sync::mpsc::Receiver<requests::Request>,
-    commands: FuturesUnordered<BoxFuture<'static, requests::Completed>>,
-    failed_commands: Vec<requests::Completed>,
+    invocations: Arc<invocations::Invocations>,
+    reports: tokio::sync::mpsc::UnboundedReceiver<invocations::Report>,
+    failed_commands: Vec<invocations::Completed>,
     quarantined: BTreeSet<GroupHistory>,
     retained_apply: Vec<Work>,
     provisioning: provision::Manager,
@@ -89,6 +90,21 @@ impl Worker {
             .enable_group_archive_seeds(archive::seed::Client::new(&shared))
             .map_err(CellGroupControllerError::Transport)?;
         let effects = effects::Manager::new(&roster)?;
+        // This worker consumes the runtime's events, and with them every
+        // message that the direct path leaves.
+        runtime.send_through(transport.peer_sender())?;
+        let progress = tokio::sync::watch::channel(()).0;
+        let (invocations, reports) = invocations::Invocations::new(
+            runtime.clone(),
+            sql.clone(),
+            transport.clone(),
+            progress.clone(),
+        );
+        let invocations = Arc::new(invocations);
+        shared
+            .invocations
+            .set(Arc::downgrade(&invocations))
+            .map_err(|_| CellGroupControllerError::Invalid("controller worker"))?;
         Ok(Self {
             runtime,
             events,
@@ -102,14 +118,15 @@ impl Worker {
             jobs: FuturesUnordered::new(),
             hints: FuturesUnordered::new(),
             requests,
-            commands: FuturesUnordered::new(),
+            invocations,
+            reports,
             failed_commands: Vec::new(),
             quarantined: BTreeSet::new(),
             retained_apply: Vec::new(),
             registrations: FuturesUnordered::new(),
             provisioning: provision::Manager::default(),
             routes: BTreeMap::new(),
-            progress: tokio::sync::watch::channel(()).0,
+            progress,
             checkpoints: checkpoints::Manager::default(),
             archives,
             late_archives: archive::late::Manager::default(),
@@ -412,7 +429,6 @@ impl Worker {
                             self.effects.register(&request.registration.applier)?;
                             self.registrations.push(Box::pin(registration::drive(*request, self.runtime.clone(), self.transport.clone())));
                         }
-                        other => self.commands.push(Box::pin(requests::drive(other, self.runtime.clone(), self.sql.clone(), self.shared.clone(), self.progress.subscribe(), self.transport.clone()))),
                     }
                 }
                 Some(done) = self.provisioning.next(), if self.provisioning.is_running() => {
@@ -435,7 +451,8 @@ impl Worker {
                         }
                     }
                 }
-                Some(completed) = self.commands.next(), if !self.commands.is_empty() => {
+                Some(report) = self.reports.recv() => {
+                    let completed = report?;
                     // Record the refusal before dropping the completion releases
                     // its callback slot and wakes discovery.
                     if let Some(cell) = completed.refused_callback() {
@@ -671,6 +688,7 @@ impl Worker {
 
     pub(super) async fn finish(&mut self) -> Result<(), CellGroupControllerError> {
         self.shared.archive_seeds.stop();
+        self.invocations.close();
         self.requests.close();
         while self.requests.try_recv().is_ok() {}
         // Attachment may already own a RawNode/claim or be inside catalog I/O.
@@ -698,6 +716,7 @@ impl Worker {
             .close()
             .await
             .map_err(CellGroupControllerError::Runtime);
+        self.invocations.join().await;
         // Keep all unfinished tickets and appliers until these physical joins.
         sql.and(runtime)
     }

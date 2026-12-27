@@ -2,8 +2,8 @@
 
 # Performance and fault tools
 
-Measure Cellar, or check what survives a failure, inside one local virtual
-machine.
+Measure Cellar, or check what survives a failure, using local virtual
+machines. Most tools use one Colima VM. The Cello comparison uses four Lima VMs.
 
 [Testing and qualification](../../docs/19-testing-qualification.md) · [Capacity and scaling](../../docs/16-capacity-scaling.md) · [Raft campaign tools](../multi-raft/README.md)
 
@@ -21,6 +21,7 @@ store says nothing about independent hosts, zones or cloud S3 latency.
 
 | Question | Tool | Guide |
 | --- | --- | --- |
+| How do two Cellar builds compare with Cello in fleet mode? | `cello/run.py` | [Repeat the paired trials](cello/README.md) |
 | How fast are durable writes on one node and on three? | `run.py` | [Measure a fleet](#measure-a-fleet) |
 | Do acknowledged writes survive a killed or isolated node? | `faults.py` | [Inject faults](#inject-faults) |
 | Does protected Fleet durability hold at each failure point? | `fleet_matrix.py` | [Protected Fleet labs](#test-protected-fleet-durability) |

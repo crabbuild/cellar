@@ -56,20 +56,20 @@ axum = { version = "0.8.9", features = ["multipart"] }
 base64 = "0.22"
 bytes = "1"
 cc = "1.4.1"
-cellar = { package = "cellar-main", path = "crates/cellar", version = "=0.3.0" }
+cellar = { package = "cellar-main", path = "crates/cellar", version = "=0.4.0" }
 # Test-only dependency of the host; omit its version to break the publication cycle.
 cellar-admin = { path = "crates/cellar-admin" }
-cellar-axum = { path = "crates/cellar-axum", version = "=0.3.0" }
-cellar-logic = { path = "crates/cellar-logic", version = "=0.3.0" }
-cellar-ltx = { path = "crates/cellar-ltx", version = "=0.3.0" }
-cellar-native = { path = "crates/cellar-native", version = "=0.3.0" }
+cellar-axum = { path = "crates/cellar-axum", version = "=0.4.0" }
+cellar-logic = { path = "crates/cellar-logic", version = "=0.4.0" }
+cellar-ltx = { path = "crates/cellar-ltx", version = "=0.4.0" }
+cellar-native = { path = "crates/cellar-native", version = "=0.4.0" }
 # Shared test-only voter configuration; the native package remains engine-free.
 cellar-primitive-coverage = { path = "examples/primitive-coverage" }
-cellar-python = { path = "crates/cellar-python", version = "=0.3.0" }
-cellar-guest = { path = "crates/cellar-guest", version = "=0.3.0" }
-cellar-container = { path = "crates/cellar-container", version = "=0.3.0" }
-cellar-egress = { path = "crates/cellar-egress", version = "=0.3.0" }
-cellar-javascript = { path = "crates/cellar-javascript", version = "=0.3.0" }
+cellar-python = { path = "crates/cellar-python", version = "=0.4.0" }
+cellar-guest = { path = "crates/cellar-guest", version = "=0.4.0" }
+cellar-container = { path = "crates/cellar-container", version = "=0.4.0" }
+cellar-egress = { path = "crates/cellar-egress", version = "=0.4.0" }
+cellar-javascript = { path = "crates/cellar-javascript", version = "=0.4.0" }
 # Optional embedded adapter; never enabled by the Rust host itself.
 v8 = "=152.2.0"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
@@ -161,8 +161,8 @@ rand = "0.8"
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring", "pem"] }
 # Direct paths keep the host adapters active for external SDK workspaces too;
 # workspace-only Cargo patches would be ignored by those consumers.
-raft = { package = "cellar-raft", path = "vendor/raft", version = "=0.3.0", default-features = false, features = ["protobuf-codec"] }
-raft-engine = { package = "cellar-raft-engine", path = "vendor/raft-engine", version = "=0.3.0", default-features = false }
+raft = { package = "cellar-raft", path = "vendor/raft", version = "=0.4.0", default-features = false, features = ["protobuf-codec"] }
+raft-engine = { package = "cellar-raft-engine", path = "vendor/raft-engine", version = "=0.4.0", default-features = false }
 protobuf = "=2.28.0"
 # Application RPC contracts; the Raft protobuf codec above remains independent.
 prost = "=0.14.4"
@@ -173,6 +173,7 @@ regex = "1"
 # Execute URLPattern's retained ECMAScript component expressions in Rust.
 regress = "=0.12.0"
 reqwest = { version = "0.12", default-features = false }
+ring = "0.17.14"
 rsa = { version = "0.9", features = ["sha2"] }
 ryu-js = "1.0.3"
 # Pin the native binding qualified by SDK CI. Keep the previous checked
@@ -185,6 +186,7 @@ sha1 = "0.10"
 # Enable runtime-detected ARM SHA instructions for image hashes and peer HMACs.
 # sha2 keeps its software fallback on CPUs without the required instructions.
 sha2 = { version = "0.10", features = ["asm"] }
+smoltcp = { version = "=0.14.0", default-features = false, features = ["std", "medium-ethernet", "proto-ipv4", "proto-dhcpv4", "socket-tcp", "socket-tcp-pause-synack"] }
 # sqlite-vec is pre-v1, and its Rust binding is outside its compatibility
 # policy. Pin the audited C amalgamation exactly.
 sqlite-vec = "=0.1.9"
@@ -208,6 +210,10 @@ yamux = "=0.14.1"
 tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+twox-hash = { version = "2", default-features = false, features = ["xxhash32"] }
 url = "2"
 urlpattern = "=0.4.2"
+wasm-encoder = { version = "0.264", default-features = false, features = ["wasmparser"] }
+wasmparser = { version = "0.264", default-features = false }
+wasmtime = { version = "52.0.1", default-features = false, features = ["anyhow", "async", "cranelift", "parallel-compilation", "runtime", "std", "threads"] }
 webpki-roots = "1"

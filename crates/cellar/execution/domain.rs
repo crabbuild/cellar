@@ -124,9 +124,32 @@ struct ProductionDomainOwner {
     closed: AtomicBool,
     resources_closed: AtomicBool,
     closed_notice: tokio::sync::Notify,
+    /// The last application task ended, or cleanup ended with none left.
     tasks_done: tokio::sync::Notify,
     next_task: AtomicU64,
-    tasks: Mutex<HashMap<u64, TrackedTask>>,
+    tasks: Mutex<TrackedTasks>,
+}
+
+#[derive(Default)]
+struct TrackedTasks {
+    by_id: HashMap<u64, TrackedTask>,
+    /// Tasks that are not cleanup.
+    application: usize,
+}
+
+impl TrackedTasks {
+    fn insert(&mut self, id: u64, task: TrackedTask) {
+        self.application += usize::from(!task.cleanup);
+        self.by_id.insert(id, task);
+    }
+
+    /// Whether a join may now find what it waits for.
+    fn remove(&mut self, id: u64) -> bool {
+        if let Some(task) = self.by_id.remove(&id) {
+            self.application -= usize::from(!task.cleanup);
+        }
+        self.application == 0
+    }
 }
 
 struct TrackedTask {
@@ -145,7 +168,7 @@ impl ProductionDomainOwner {
             closed_notice: tokio::sync::Notify::new(),
             tasks_done: tokio::sync::Notify::new(),
             next_task: AtomicU64::new(1),
-            tasks: Mutex::new(HashMap::new()),
+            tasks: Mutex::default(),
         }
     }
 
@@ -159,6 +182,7 @@ impl ProductionDomainOwner {
                 return;
             }
             tasks
+                .by_id
                 .values()
                 .filter(|task| !task.cleanup)
                 .filter_map(|task| task.abort.clone())
@@ -204,7 +228,7 @@ impl ProductionDomainOwner {
     fn publish_task(&self, id: u64, abort: tokio::task::AbortHandle, cleanup: bool) {
         let cancel = {
             let mut tasks = self.tasks.lock().unwrap();
-            if let Some(task) = tasks.get_mut(&id) {
+            if let Some(task) = tasks.by_id.get_mut(&id) {
                 task.abort = Some(abort.clone());
             }
             !cleanup && self.closed.load(Ordering::Acquire)
@@ -312,8 +336,10 @@ struct TaskRegistration {
 impl Drop for TaskRegistration {
     fn drop(&mut self) {
         if let Some(owner) = self.owner.upgrade() {
-            owner.tasks.lock().unwrap().remove(&self.id);
-            owner.tasks_done.notify_waiters();
+            let done = owner.tasks.lock().unwrap().remove(self.id);
+            if done {
+                owner.tasks_done.notify_waiters();
+            }
         }
     }
 }
@@ -530,7 +556,7 @@ impl ExecutionDomain {
             tokio::pin!(done);
             done.as_mut().enable();
             if self.inner.owner.resources_closed.load(Ordering::Acquire)
-                && self.inner.owner.tasks.lock().unwrap().is_empty()
+                && self.inner.owner.tasks.lock().unwrap().by_id.is_empty()
             {
                 return;
             }
@@ -610,13 +636,7 @@ impl DomainToken {
             let done = owner.tasks_done.notified();
             tokio::pin!(done);
             done.as_mut().enable();
-            if !owner
-                .tasks
-                .lock()
-                .unwrap()
-                .values()
-                .any(|task| !task.cleanup)
-            {
+            if owner.tasks.lock().unwrap().application == 0 {
                 return;
             }
             done.await;
@@ -927,18 +947,32 @@ pub fn wall_ms() -> i64 {
         .as_millis() as i64
 }
 
+// Copy the time origin while the installed owner is borrowed. A clock
+// reading never needs to retain the domain or modify its shared Arc count.
+fn monotonic_origin() -> Instant {
+    CURRENT_DOMAIN.with(|slot| {
+        let current = slot.borrow();
+        current
+            .as_ref()
+            .or_else(|| PROCESS_DOMAIN.get())
+            .expect("enter an ExecutionDomain or call set_host_handle before domain access")
+            .owner
+            .started_at
+    })
+}
+
 pub fn mono_ms() -> u64 {
-    current_domain().owner.started_at.elapsed().as_millis() as u64
+    monotonic_origin().elapsed().as_millis() as u64
 }
 
 /// Return monotonic process time in microseconds for timing instrumentation.
 pub fn mono_us() -> u64 {
-    current_domain().owner.started_at.elapsed().as_micros() as u64
+    monotonic_origin().elapsed().as_micros() as u64
 }
 
 /// The domain's monotonic instant for existing host job timing fields.
 pub fn instant() -> Instant {
-    let started_at = current_domain().owner.started_at;
+    let started_at = monotonic_origin();
     started_at + started_at.elapsed()
 }
 

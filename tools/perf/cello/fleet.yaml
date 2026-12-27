@@ -1,0 +1,17 @@
+vmType: vz
+cpus: 2
+memory: 4GiB
+disk: 20GiB
+mounts: []
+networks:
+- lima: user-v2
+containerd:
+  system: false
+  user: false
+portForwards:
+- guestPortRange: [1, 65535]
+  ignore: true
+images:
+- location: "https://cloud-images.ubuntu.com/releases/noble/release-20260615/ubuntu-24.04-server-cloudimg-arm64.img"
+  arch: "aarch64"
+  digest: "sha256:cafa1a965b591b7c4184b484ffd8e625981a79d48f9b4ae8a4adf7b4c5ade927"

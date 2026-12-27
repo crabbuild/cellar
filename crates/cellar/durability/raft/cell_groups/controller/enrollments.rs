@@ -9,7 +9,7 @@ use crate::raft::cell_groups::{
     CellSqlOptions, MutationRouting,
 };
 use cellar_logic::consensus::ProposalId;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{oneshot, watch};
 
 pub(super) struct Request {
     invocation: CellEnrollmentInvocation,
@@ -112,8 +112,7 @@ impl CellGroupController {
         tracing::trace!(target: "cellar::raft::enrollment_timing", phase = "controller_submit",
             creation = ?command, at_ms = shared.domain.mono_ms().ok(), deadline_ms = deadline);
         shared
-            .requests
-            .try_send(requests::Request::Enrollment(Box::new(Request {
+            .start(invocations::Request::Enrollment(Box::new(Request {
                 invocation,
                 options,
                 reply,
@@ -124,18 +123,12 @@ impl CellGroupController {
                     binding_turn: None,
                 }),
             })))
-            .map_err(|e| {
-                let (request, reason) = match e {
-                    mpsc::error::TrySendError::Closed(request) => (request, RuntimeError::Closed),
-                    mpsc::error::TrySendError::Full(request) => (request, RuntimeError::Overloaded),
-                };
-                CellEnrollmentAdmissionError {
-                    error: error(command, false, reason),
-                    invocation: match request {
-                        requests::Request::Enrollment(request) => Box::new(request.invocation),
-                        _ => unreachable!("enrollment admission envelope"),
-                    },
-                }
+            .map_err(|request| CellEnrollmentAdmissionError {
+                error: error(command, false, RuntimeError::Closed),
+                invocation: match request {
+                    invocations::Request::Enrollment(request) => Box::new(request.invocation),
+                    _ => unreachable!("enrollment admission envelope"),
+                },
             })?;
         Ok(CellEnrollmentCall {
             inner: calls::Call {

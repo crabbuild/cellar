@@ -162,6 +162,10 @@ impl FileSystem for RootedFileSystem {
         self.inner.sync_all(path)
     }
 
+    fn sync_staged(&self, paths: &[&Path]) -> io::Result<()> {
+        self.inner.sync_staged(paths)
+    }
+
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         self.inner.rename(from, to)
     }
@@ -205,6 +209,7 @@ mod tests {
     #[derive(Default)]
     struct Recording {
         syncs: Mutex<Vec<PathBuf>>,
+        staged: Mutex<Vec<PathBuf>>,
         touched: Mutex<Vec<(PathBuf, i64)>>,
     }
 
@@ -242,6 +247,12 @@ mod tests {
         fn sync_all(&self, path: &Path) -> io::Result<()> {
             self.syncs.lock().unwrap().push(path.to_owned());
             DirectFileSystem.sync_all(path)
+        }
+
+        fn sync_staged(&self, paths: &[&Path]) -> io::Result<()> {
+            let paths = paths.iter().map(|path| path.to_path_buf());
+            self.staged.lock().unwrap().extend(paths);
+            Ok(())
         }
 
         fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
@@ -347,12 +358,16 @@ mod tests {
     #[test]
     fn rooted_filesystems_forward_defaulted_operations() {
         let recording = Arc::new(Recording::default());
-        RootedFileSystem::new(recording.clone())
+        let rooted = RootedFileSystem::new(recording.clone());
+        rooted
             .set_modified_unix_millis(Path::new("/cache/entry"), 7)
             .unwrap();
         assert_eq!(
             *recording.touched.lock().unwrap(),
             [(PathBuf::from("/cache/entry"), 7)]
         );
+        let staged = ["/log/batch", "/log/state"].map(Path::new);
+        rooted.sync_staged(&staged).unwrap();
+        assert_eq!(*recording.staged.lock().unwrap(), staged);
     }
 }
