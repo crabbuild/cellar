@@ -28,6 +28,7 @@ impl Config {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Codec {
     key: [u8; 32],
     binding: Vec<u8>,
@@ -75,6 +76,12 @@ impl Codec {
         codec.binding.extend_from_slice(artifact.as_bytes());
         codec.sparse = true;
         Ok(codec)
+    }
+
+    pub(super) fn delta(mut self, base: &str) -> Self {
+        self.binding.extend_from_slice(b"\0delta\0");
+        self.binding.extend_from_slice(base.as_bytes());
+        self
     }
 
     pub(super) fn max_bytes(&self) -> usize {

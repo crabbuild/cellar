@@ -6,6 +6,9 @@ use cellar::bucket::Bucket;
 use cellar_container::unkernel::{Image, Workspace, WorkspaceFenced};
 use std::{path::Path, sync::Mutex};
 
+#[path = "incremental.rs"]
+mod incremental;
+
 #[path = "sandbox.rs"]
 mod sandbox;
 
@@ -70,6 +73,9 @@ impl Cell for Fixture {
             };
             let keep = |ws| *self.held.lock().unwrap() = Some(ws);
             match request.url.rsplit('/').next().unwrap() {
+                phase if phase.starts_with("inc-") => {
+                    Box::pin(incremental::invoke(&context, provider, phase)).await?;
+                }
                 phase if phase.starts_with("sdk-") => {
                     Box::pin(sandbox::invoke(provider, &context, phase)).await?;
                 }

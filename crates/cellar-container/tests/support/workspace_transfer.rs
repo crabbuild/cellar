@@ -16,16 +16,15 @@ pub(super) async fn invoke(context: &Context, app: &Fixture, step: &str) -> Resu
         .context("missing host")?;
     let (mut ws, generation, expected) = if phase == "export" {
         ensure!(from == ARCH && db.get_json("handoff")?.is_none());
-        (
-            provider.create_workspace(context, "agent").await?,
-            0,
-            String::new(),
-        )
+        let mut source = provider.create_workspace(context, "agent").await?;
+        command(&mut source, context, "echo seed >/tmp/base").await?;
+        source.hibernate(context).await?;
+        (source, 1, String::new())
     } else {
         let previous = db.get_json("handoff")?.context("missing replica receipt")?;
         let generation = match phase {
-            "promote" => 1,
-            "verify" => 2,
+            "promote" => 2,
+            "verify" => 3,
             _ => anyhow::bail!("unexpected handoff"),
         };
         ensure!(previous["arch"] == from && previous["generation"] == generation);
@@ -48,7 +47,7 @@ pub(super) async fn invoke(context: &Context, app: &Fixture, step: &str) -> Resu
     ensure!(ws.generation() == generation && !ws.resident());
     let next = generation + 1;
     let script = format!(
-        "test ! -e /tmp/stale; cat /sys/devices/system/cpu/online; \
+        "test ! -e /tmp/stale; test $(cat /tmp/base) = seed; cat /sys/devices/system/cpu/online; \
          if test -f /tmp/owner; then cat /tmp/owner; fi; \
          printf '%s' '{ARCH}/{epoch}/{next}' > /tmp/owner"
     );
@@ -58,6 +57,15 @@ pub(super) async fn invoke(context: &Context, app: &Fixture, step: &str) -> Resu
         "restored wrong VM state"
     );
     ensure!(ws.generation() == next && ws.resident());
+    let (_, rows, _) = db.sql(
+        "SELECT COUNT(*) FROM unkernel_workspaces w
+         JOIN unkernel_workspace_deltas d ON w.artifact=d.artifact WHERE w.name='agent'",
+        &[],
+    )?;
+    ensure!(
+        rows[0][0] == 1,
+        "handoff must exercise incremental recovery"
+    );
     db.put_json(
         "handoff",
         &json!({"arch": ARCH, "epoch": epoch, "generation": next}),

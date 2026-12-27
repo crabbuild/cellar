@@ -16,7 +16,7 @@ mod port;
 mod tty;
 mod vsock;
 
-use super::Config;
+use super::{workspace::Base, Config};
 use crate::{values::field, Operation, Validation};
 use anyhow::{Context as _, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -78,6 +78,7 @@ impl Drop for Handle {
 
 pub(super) struct Guest {
     idle: Arc<idle::Idle>,
+    base: std::sync::Weak<Mutex<Option<Arc<Base>>>>,
     client: vsock::Client,
     verify_root: bool,
     cpus: u32,
@@ -124,7 +125,12 @@ impl Guest {
         let secondaries = workers.clone();
         let mut worker =
             asyncrt::try_blocking(move || image.boot(mib, token, bus, boot, secondaries))?;
+        let cache = Arc::new(Mutex::new(None));
+        let base = Arc::downgrade(&cache);
         asyncrt::try_spawn(async move {
+            // Tie cached checkpoint memory to the actual VM lifetime. A
+            // handle can outlive pressure eviction or automatic hibernation.
+            let _cache = cache;
             let wait = async { main.await?.wait().await };
             let code = asyncrt::select_biased! {
                 "retirement and expiry take priority over guest traffic";
@@ -148,6 +154,7 @@ impl Guest {
         })?
         .detach();
         Ok(Self {
+            base,
             idle,
             client,
             verify_root,
@@ -162,7 +169,10 @@ impl Guest {
         })
     }
 
-    pub(super) fn park(&self, timeout: std::time::Duration) {
+    pub(super) fn park(&self, timeout: std::time::Duration, base: Option<Arc<Base>>) {
+        if let Some(slot) = self.base.upgrade() {
+            *slot.lock().unwrap() = base;
+        }
         self.idle.park(timeout);
     }
 

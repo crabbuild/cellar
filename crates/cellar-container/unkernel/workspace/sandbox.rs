@@ -113,7 +113,7 @@ impl<'a> Sandbox<'a> {
             .before_effect(context)
             .await?;
         workspace.head.check(&db)?;
-        let guest = workspace.acquire(context, &db).await?;
+        let (guest, base) = workspace.acquire(context, &db).await?;
         let result = async {
             let session = workspace.session(context, &guest).await?;
             workspace.storage(context)?;
@@ -124,7 +124,7 @@ impl<'a> Sandbox<'a> {
         .await;
         match result {
             Ok(data) => {
-                workspace.retain(context, guest).await?;
+                workspace.retain(context, guest, base).await?;
                 Ok(data)
             }
             Err(error) => {
@@ -140,6 +140,20 @@ impl<'a> Sandbox<'a> {
             context: self.context,
             workspace: self.workspace.fork(self.context, name).await?,
         })
+    }
+
+    /// Atomically fork up to 64 new sandboxes in input order.
+    pub async fn fork_many(&self, names: &[&str]) -> Result<Vec<Self>> {
+        Ok(self
+            .workspace
+            .fork_many(self.context, names)
+            .await?
+            .into_iter()
+            .map(|workspace| Self {
+                context: self.context,
+                workspace,
+            })
+            .collect())
     }
 
     /// Make the committed state available to disposable jobs.

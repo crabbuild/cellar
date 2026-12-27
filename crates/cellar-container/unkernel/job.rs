@@ -246,14 +246,14 @@ impl Snapshot {
     pub(super) fn bind(
         provider: &Unkernel,
         context: &Context,
-        saved: super::wasm::Checkpoint,
+        saved: impl Into<Arc<super::wasm::Checkpoint>>,
     ) -> Result<Self> {
         let domain = Arc::downgrade(&cellar::asyncrt::services());
         Ok(Self {
             host: Arc::downgrade(&provider.host),
             domain,
             identity: context.identity().context(Validation)?.clone(),
-            saved: Arc::new(saved),
+            saved: saved.into(),
         })
     }
 }

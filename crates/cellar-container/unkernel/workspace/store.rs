@@ -2,7 +2,7 @@
 
 //! The cell's SQLite head is authoritative. A fork references the same sealed
 //! artifact until either head changes. No VM or async work inside transactions.
-use super::{Claim, WorkspaceFenced};
+use super::{checkpoint::Commit, Claim, WorkspaceFenced};
 use anyhow::{ensure, Context as _, Result};
 use cellar::{
     asyncrt,
@@ -11,7 +11,7 @@ use cellar::{
 use rand::RngCore;
 use serde_json::Value;
 
-const CHUNK: usize = 1024 * 1024;
+pub(super) const CHUNK: usize = 1024 * 1024;
 
 pub(super) fn id() -> Result<String> {
     let mut bytes = [0; 16];
@@ -50,6 +50,13 @@ impl Head {
                 "CREATE TABLE IF NOT EXISTS unkernel_workspace_templates (
                 name TEXT PRIMARY KEY, artifact TEXT NOT NULL)",
                 &[],
+            )?;
+            db.sql(
+                "CREATE TABLE IF NOT EXISTS unkernel_workspace_deltas (
+                 artifact TEXT PRIMARY KEY, base TEXT NOT NULL, data BLOB NOT NULL)", &[],
+            )?;
+            db.sql(
+                "CREATE INDEX IF NOT EXISTS unkernel_workspace_base ON unkernel_workspace_deltas(base)", &[],
             )?;
             let mut args = vec![name.into(), epoch.clone().into(), lease.clone().into()];
             let sql = match claim {
@@ -118,57 +125,91 @@ impl Head {
     }
 
     pub fn read(db: &Storage, artifact: &str, max: usize) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        Self::parts(db, artifact, max, |part| bytes.extend_from_slice(part))?;
+        Ok(bytes)
+    }
+
+    pub fn parts(
+        db: &Storage,
+        artifact: &str,
+        max: usize,
+        mut visit: impl FnMut(&[u8]),
+    ) -> Result<()> {
         let mut cursor = db.sql_cursor(
             "SELECT part,data FROM unkernel_workspace_parts
             WHERE artifact=? ORDER BY part",
             &[artifact.into()],
         )?;
-        let mut bytes = Vec::new();
+        let mut total = 0usize;
         while let Some(row) = cursor.next_raw()? {
             let [SqlValue::Integer(index), SqlValue::Blob(part)] = row.as_slice() else {
                 anyhow::bail!("invalid workspace part");
             };
             ensure!(
-                bytes.len().is_multiple_of(CHUNK)
-                    && *index == (bytes.len() / CHUNK) as i64
+                total.is_multiple_of(CHUNK)
+                    && *index == (total / CHUNK) as i64
                     && (1..=CHUNK).contains(&part.len())
-                    && part.len() <= max - bytes.len(),
+                    && part.len() <= max - total,
                 "invalid workspace part"
             );
-            bytes.extend_from_slice(part);
+            visit(part);
+            total += part.len();
         }
-        ensure!(!bytes.is_empty(), "missing workspace checkpoint");
-        Ok(bytes)
+        ensure!(total > 0, "missing workspace checkpoint");
+        Ok(())
     }
 
-    pub fn fork(&self, db: &Storage, name: &str) -> Result<Self> {
+    pub fn delta(db: &Storage, artifact: &str) -> Result<Option<(String, Vec<u8>)>> {
+        let mut cursor = db.sql_cursor(
+            "SELECT base,data FROM unkernel_workspace_deltas WHERE artifact=?",
+            &[artifact.into()],
+        )?;
+        let Some(row) = cursor.next_raw()? else {
+            return Ok(None);
+        };
+        let [SqlValue::Text(id), SqlValue::Blob(data)] = row.as_slice() else {
+            anyhow::bail!("invalid workspace delta");
+        };
+        ensure!(
+            id.len() == 32
+                && id.bytes().all(|b| b.is_ascii_hexdigit())
+                && id != artifact
+                && (1..=CHUNK).contains(&data.len()),
+            "invalid workspace delta"
+        );
+        Ok(Some((id.clone(), data.clone())))
+    }
+
+    pub fn fork_many(&self, db: &Storage, names: &[&str]) -> Result<Vec<Self>> {
         ensure!(self.generation > 0, "no committed workspace checkpoint");
-        let lease = id()?;
-        db.transaction_sync(|tx| {
-            let db = tx.storage();
-            self.check(db)?;
-            db.sql(
-                "INSERT INTO unkernel_workspaces VALUES(?,?,?,1,?)",
-                &[
-                    name.into(),
-                    self.epoch.as_str().into(),
-                    lease.as_str().into(),
-                    self.artifact.as_str().into(),
-                ],
-            )?;
-            Ok(Self {
+        let mut heads = Vec::with_capacity(names.len());
+        for &name in names {
+            heads.push(Self {
                 name: name.into(),
                 generation: 1,
                 epoch: self.epoch.clone(),
-                lease,
+                lease: id()?,
                 artifact: self.artifact.clone(),
-            })
+            });
+        }
+        db.transaction_sync(|tx| {
+            let db = tx.storage();
+            self.check(db)?;
+            for head in &heads {
+                db.sql(
+                    "INSERT INTO unkernel_workspaces VALUES(?,?,?,?,?)",
+                    &head.expected(),
+                )?;
+            }
+            Ok(heads)
         })
     }
 
     // The compare-and-swap and reclamation run in the same transaction as
     // the chunk inserts. A failed publication leaves the old head intact.
-    pub fn publish(&self, db: &Storage, artifact: &str, bytes: &[u8]) -> Result<()> {
+    pub fn publish(&self, db: &Storage, commit: &Commit) -> Result<()> {
+        let artifact = commit.artifact.as_str();
         let generation = self
             .generation
             .checked_add(1)
@@ -184,15 +225,31 @@ impl Head {
                 &args,
             )?;
             ensure!(rows.len() == 1, WorkspaceFenced);
-            for (index, data) in bytes.chunks(CHUNK).enumerate() {
+            if commit.base.id != artifact {
+                commit.base.verify(db)?;
                 let mut insert = db.sql_cursor(
-                    "INSERT INTO unkernel_workspace_parts VALUES(?,?,?)",
-                    &[artifact.into(), (index as i64).into(), data.to_vec().into()],
+                    "INSERT INTO unkernel_workspace_deltas VALUES(?,?,?)",
+                    &[
+                        artifact.into(),
+                        commit.base.id.as_str().into(),
+                        commit.bytes.clone().into(),
+                    ],
                 )?;
                 ensure!(
                     insert.next_raw()?.is_none() && insert.rows_written() == 1,
-                    "workspace part not written"
+                    "workspace delta not written"
                 );
+            } else {
+                for (index, data) in commit.bytes.chunks(CHUNK).enumerate() {
+                    let mut insert = db.sql_cursor(
+                        "INSERT INTO unkernel_workspace_parts VALUES(?,?,?)",
+                        &[artifact.into(), (index as i64).into(), data.to_vec().into()],
+                    )?;
+                    ensure!(
+                        insert.next_raw()?.is_none() && insert.rows_written() == 1,
+                        "workspace part not written"
+                    );
+                }
             }
             Self::collect(db, &self.artifact)
         })
@@ -214,11 +271,23 @@ impl Head {
 
     pub fn collect(db: &Storage, artifact: &str) -> Result<()> {
         if !artifact.is_empty() {
+            let (_, removed, _) = db.sql(
+                "DELETE FROM unkernel_workspace_deltas WHERE artifact=?1
+                AND NOT EXISTS (SELECT 1 FROM unkernel_workspaces WHERE artifact=?1)
+                AND NOT EXISTS (SELECT 1 FROM unkernel_workspace_templates WHERE artifact=?1)
+                RETURNING base",
+                &[artifact.into()],
+            )?;
+            let base = match removed.first() {
+                Some(row) => row[0].as_str().context("invalid workspace base")?,
+                None => artifact,
+            };
             db.sql(
                 "DELETE FROM unkernel_workspace_parts WHERE artifact=?1
+                AND NOT EXISTS (SELECT 1 FROM unkernel_workspace_deltas WHERE base=?1)
                 AND NOT EXISTS (SELECT 1 FROM unkernel_workspaces WHERE artifact=?1)
                 AND NOT EXISTS (SELECT 1 FROM unkernel_workspace_templates WHERE artifact=?1)",
-                &[artifact.into()],
+                &[base.into()],
             )?;
         }
         Ok(())

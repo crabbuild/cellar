@@ -1,9 +1,10 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-use super::{store, Workspace};
-use crate::unkernel::{
-    gateway, job::LIMITS, portable::Codec, wasm::Boot, Job, JobGuest, Run, Session, Unkernel,
+use super::{
+    checkpoint::{self, Commit},
+    Base, Workspace,
 };
+use crate::unkernel::{gateway, job::LIMITS, wasm::Boot, Job, JobGuest, Run, Session, Unkernel};
 use crate::{values::field, Adapter, Operation};
 use anyhow::{Context as _, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -11,7 +12,6 @@ use cellar::{
     asyncrt,
     sdk::{containers::ExecOutput, CellIdentity, Context, Storage},
 };
-use rand::RngCore;
 use serde_json::json;
 use std::sync::Arc;
 
@@ -99,36 +99,43 @@ impl Workspace {
         &mut self,
         context: &Context,
         db: &Storage,
-    ) -> Result<Arc<JobGuest>> {
+    ) -> Result<(Arc<JobGuest>, Option<Arc<Base>>)> {
         if let Some(guest) = self.warm.take() {
             let run = guest.run.get().context("missing workspace VM")?;
             if run.running() && run.wasm()?.acquire() {
-                return Ok(guest);
+                return Ok((guest, self.base.upgrade()));
             }
             Self::stop(&guest).await?;
         }
-        let restore = if self.head.generation == 0 {
-            None
+        let (restore, base) = if self.head.generation == 0 {
+            (None, None)
         } else {
-            let codec = Codec::workspace(&self.provider.host.config, context, &self.head.artifact)?;
             self.head.check(db)?;
-            let bytes = store::Head::read(db, &self.head.artifact, codec.max_bytes())?;
-            Some(Arc::new(
-                asyncrt::try_blocking(move || codec.open(bytes))?.await??,
-            ))
+            let (state, base) = checkpoint::load(
+                &self.provider.host.config,
+                context,
+                db,
+                &self.head.artifact,
+                self.base.upgrade(),
+            )
+            .await?;
+            (Some(state), Some(base))
         };
         self.storage(context)?;
-        Ok(Arc::new(JobGuest {
-            workspace: Some(self.head.name.clone()),
-            boot: Boot {
-                restore,
-                prepared: true,
-                ..Default::default()
-            }
-            .into(),
-            slot: Default::default(),
-            run: Default::default(),
-        }))
+        Ok((
+            Arc::new(JobGuest {
+                workspace: Some(self.head.name.clone()),
+                boot: Boot {
+                    restore,
+                    prepared: true,
+                    ..Default::default()
+                }
+                .into(),
+                slot: Default::default(),
+                run: Default::default(),
+            }),
+            base,
+        ))
     }
 
     async fn dispatch(
@@ -172,8 +179,9 @@ impl Workspace {
         db: &Storage,
         guest: Arc<JobGuest>,
         job: Job,
+        base: Option<Arc<Base>>,
         driver: Option<gateway::Driver<'_>>,
-    ) -> Result<(ExecOutput, Option<(String, Vec<u8>)>)> {
+    ) -> Result<(ExecOutput, Option<Commit>)> {
         let authority = context.container_provider_authority()?;
         let online = job.gateway;
         let run = self.dispatch(context, db, guest.clone(), job, driver.is_some());
@@ -199,11 +207,7 @@ impl Workspace {
             .checkpoint()
             .await?;
         authority.check(context)?;
-        let artifact = store::id()?;
-        let codec = Codec::workspace(&self.provider.host.config, context, &artifact)?;
-        let mut nonce = [0u8; 12];
-        asyncrt::rng("unkernel.workspace.checkpoint").try_fill_bytes(&mut nonce)?;
-        let bytes = asyncrt::try_blocking(move || codec.seal(&snapshot, nonce))?.await??;
-        Ok((output, Some((artifact, bytes))))
+        let commit = checkpoint::seal(&self.provider.host.config, context, snapshot, base).await?;
+        Ok((output, Some(commit)))
     }
 }

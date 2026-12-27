@@ -1,12 +1,9 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-use super::{store::Head, Workspace};
+use super::{checkpoint, store::Head, Workspace};
 use crate::unkernel::{portable::Codec, volume::validate, Snapshot, Template, Unkernel};
 use anyhow::{ensure, Context as _, Result};
-use cellar::{
-    asyncrt,
-    sdk::{Context, Storage},
-};
+use cellar::sdk::{Context, Storage};
 
 fn lookup(db: &Storage, name: &str) -> Result<String> {
     let (_, rows, _) = db.sql(
@@ -53,9 +50,7 @@ impl Unkernel {
         let authority = context.container_provider_authority()?;
         let db = context.storage()?;
         let artifact = lookup(&db, name)?;
-        let codec = Codec::workspace(&self.host.config, context, &artifact)?;
-        let bytes = Head::read(&db, &artifact, codec.max_bytes())?;
-        let saved = asyncrt::try_blocking(move || codec.open(bytes))?.await??;
+        let (saved, _) = checkpoint::load(&self.host.config, context, &db, &artifact, None).await?;
         authority.check(context)?;
         ensure!(lookup(&db, name)? == artifact, "workspace template changed");
         Ok(Template::from_snapshot(Snapshot::bind(
