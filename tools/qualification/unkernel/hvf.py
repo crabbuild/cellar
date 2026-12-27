@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+import math
 from pathlib import Path
 import platform
 import plistlib
@@ -16,10 +17,38 @@ KERNEL = "https://github.com/Aditya1404Sal/wasmkernel/releases/download/kernels-
 SHA256 = "ffa97f46e8530b18dd949fd2c2df3ae2519d7ed8e3f4673e2ed754f82998db6c"
 
 
+REVISION = "a408422b3b9c9a128c008f52723acf18e94e69fa"
+
+
+def reference(root):
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    if head != REVISION:
+        raise ValueError("expected the pinned WasmKernel checkout")
+    subprocess.run(["git", "diff", "--quiet", "HEAD", "--"], cwd=root, check=True)
+    example = root / "crates/wasmkernel-sandbox/examples/cellar_hvf.rs"
+    example.parent.mkdir(exist_ok=True)
+    source = Path(__file__).with_name("hvf_reference.rs").read_bytes()
+    if example.is_symlink() or (example.exists() and example.read_bytes() != source):
+        raise ValueError("unexpected existing reference adapter")
+    if not example.exists():
+        example.write_bytes(source)
+    subprocess.run(["cargo", "+1.98.1", "build", "--release", "--locked", "-j1",
+                    "-p", "wasmkernel-sandbox", "--example", "cellar_hvf"], cwd=root, check=True)
+    return root / "target/release/examples/cellar_hvf"
+
+
+def summarize(samples, rounds):
+    if len(samples) != rounds or not all(type(n) is int and n > 0 for n in samples):
+        raise ValueError("unexpected native timings")
+    return {f"p{p}": sorted(samples)[math.ceil(p * rounds / 100) - 1] for p in (50, 95)}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("example", type=Path)
     parser.add_argument("--kernel", type=Path, help="use a previously downloaded set R kernel")
+    parser.add_argument("--rounds", type=int, choices=range(2, 51), default=2)
+    parser.add_argument("--reference", type=Path, help="private pinned WasmKernel checkout")
     args = parser.parse_args()
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         raise SystemExit("the HVF test requires Apple Silicon")
@@ -39,10 +68,20 @@ def main():
         plist = root / "hvf.plist"
         plist.write_bytes(plistlib.dumps({"com.apple.security.hypervisor": True}))
         subprocess.run(["codesign", "--force", "--entitlements", plist, "-s", "-", binary], check=True)
-        report = json.loads(subprocess.check_output([binary, kernel], timeout=240))
+        report = json.loads(subprocess.check_output([binary, kernel, str(args.rounds)], timeout=240))
         exits = report["syscall_exits"]
-        if report["engine"] != "hvf" or len(exits) != 2 or not all(type(n) is int and n > 0 for n in exits):
+        if report["engine"] != "hvf" or len(exits) != args.rounds or not all(type(n) is int and n > 0 for n in exits):
             raise ValueError("missing hardware exits")
+        report["cellar_us"] = summarize(report["boot_run_retire_us"], args.rounds)
+        if args.reference:
+            other = root / "reference"
+            shutil.copy(reference(args.reference.resolve()), other)
+            subprocess.run(["codesign", "--force", "--entitlements", plist, "-s", "-", other], check=True)
+            samples = json.loads(subprocess.check_output(
+                [other, kernel, root / "cache", str(args.rounds)], timeout=240))
+            report["reference"] = REVISION
+            report["wasmkernel_samples_us"] = samples
+            report["wasmkernel_us"] = summarize(samples, args.rounds)
         print(json.dumps(report))
 
 

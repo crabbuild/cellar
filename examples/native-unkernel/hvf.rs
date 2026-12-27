@@ -12,7 +12,7 @@ use host::{Host, CLASS};
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
 
-struct Probe(Arc<Unkernel>, Arc<Image>);
+struct Probe(Arc<Unkernel>, Arc<Image>, usize);
 
 impl Cell for Probe {
     fn invoke(self: Arc<Self>, ctx: Context, event: Invocation) -> HandlerFuture<Output> {
@@ -29,7 +29,7 @@ impl Cell for Probe {
                 error.is::<CommandTimeout>() && self.0.active_guests() == 0,
                 "failed to retire timed-out native guest: {error:#}"
             );
-            for _ in 0..2 {
+            for _ in 0..self.2 {
                 let before = cellar::asyncrt::instant();
                 let start = self.1.native_syscalls();
                 let script = "test ! -e /tmp/prior; echo x >/tmp/prior; uname -s; \
@@ -66,6 +66,11 @@ fn main() -> Result<()> {
             .nth(1)
             .context("supply set R smp.wasm")?,
     )?;
+    let rounds = std::env::args()
+        .nth(2)
+        .unwrap_or_else(|| "2".into())
+        .parse::<usize>()?;
+    ensure!((2..=50).contains(&rounds), "expected 2 to 50 guests");
     let image = Arc::new(Image::compile_hvf(&kernel)?);
     let cfg = Config::wasmtime(CLASS, image.clone(), Ownership::LocalChecksAndExpiry)?.limits(
         1,
@@ -80,7 +85,7 @@ fn main() -> Result<()> {
         .build()?
         .block_on(async {
             let host = Host::start(directory.path().into(), 1, 200, move || {
-                Arc::new(Probe(runtime.clone(), image.clone()))
+                Arc::new(Probe(runtime.clone(), image.clone(), rounds))
             })
             .await?;
             let out = host.call("hardware", "POST", Default::default()).await;
