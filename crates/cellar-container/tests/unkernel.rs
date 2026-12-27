@@ -181,6 +181,33 @@ impl Cell for Root {
                     ensure!(self.0.active_guests() == 0);
                 }
                 #[cfg(feature = "unkernel-wasmtime")]
+                "template-budget" => {
+                    use cellar_container::unkernel::TemplateMemoryLimit;
+                    let failed = self.0.prepare(&context, Job::new(["false"])).await;
+                    ensure!(matches!(failed, Err(e) if e.to_string().contains("status 1")));
+                    let refused = self.0.prepare(&context, Job::new(["true"])).await;
+                    ensure!(matches!(refused, Err(e)
+                        if e.downcast_ref() == Some(&TemplateMemoryLimit::Cell)));
+                    ensure!(self.0.retained_template_bytes() == 0);
+                }
+                #[cfg(feature = "unkernel-wasmtime")]
+                "template-budget-save" => {
+                    let mut ws = self.0.create_workspace(&context, "project").await?;
+                    ensure!(ws.run(&context, Job::new(["true"])).await?.exit_code == 0);
+                    ws.save_template(&context, "saved").await?;
+                    ws.delete(&context).await?;
+                    ensure!(self.0.retained_template_bytes() == 0);
+                }
+                #[cfg(feature = "unkernel-wasmtime")]
+                "template-budget-load" => {
+                    let refused = self.0.load_template(&context, "saved").await;
+                    ensure!(matches!(refused, Err(e)
+                        if e.is::<cellar_container::unkernel::TemplateMemoryLimit>()));
+                    ensure!(self.0.retained_template_bytes() == 0);
+                    // The refusal must leave the only durable reference intact.
+                    self.0.delete_template(&context, "saved").await?;
+                }
+                #[cfg(feature = "unkernel-wasmtime")]
                 "template-setup" => {
                     let failed = self
                         .0
@@ -198,6 +225,8 @@ impl Cell for Root {
                 #[cfg(feature = "unkernel-wasmtime")]
                 phase @ ("template-other" | "template-run") => {
                     let template = self.1.lock().unwrap().clone().unwrap();
+                    let retained = template.retained_bytes();
+                    ensure!(self.0.retained_template_bytes() == retained);
                     let run = |job| self.0.run_prepared(&context, &template, job);
                     if phase == "template-other" {
                         ensure!(run(Job::new(["true"]))
@@ -258,7 +287,23 @@ impl Cell for Root {
                         ensure!(failed.exit_code != 0);
                         ensure!(!startup.is_zero() && startup <= start.elapsed());
                         ensure!(self.0.active_guests() == 0);
-                        template.clone().invalidate();
+                        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+                        let stop = web::AbortController::new();
+                        let job = Job::new(["sh", "-ec", "echo ready; sleep 60"])
+                            .stream_to(tx)
+                            .cancel_on(stop.signal());
+                        let invalidate = async {
+                            let started = rx.recv().await.is_some();
+                            template.clone().invalidate();
+                            let held = self.0.retained_template_bytes();
+                            stop.abort(None).unwrap();
+                            ensure!(started && held == retained);
+                            Ok::<_, anyhow::Error>(())
+                        };
+                        let (cancelled, checked) = futures_util::join!(run(job), invalidate);
+                        checked?;
+                        ensure!(cancelled.unwrap_err().is::<cellar_container::Cancelled>());
+                        ensure!(self.0.retained_template_bytes() == 0);
                         ensure!(template.retained_bytes() == 0);
                         ensure!(run(Job::new(["true"])).await.is_err());
                     }
@@ -1083,7 +1128,14 @@ async fn prepared_guests_are_disposable_and_cell_bound() -> Result<()> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../tools/qualification/unkernel/unkernel.wasm");
     let image = Arc::new(Image::compile(&std::fs::read(path)?)?);
-    let config = Config::wasmtime("Counter", image, Ownership::LocalChecksAndExpiry)?;
+    for (total, per_cell) in [(0, 0), (10, 0), (10, 11)] {
+        let config = Config::wasmtime("Counter", image.clone(), Ownership::LocalChecksAndExpiry)?;
+        ensure!(
+            matches!(config.template_memory_limits(total, per_cell), Err(e) if e.is::<Validation>())
+        );
+    }
+    let config = Config::wasmtime("Counter", image.clone(), Ownership::LocalChecksAndExpiry)?
+        .template_memory_limits(128 << 20, 96 << 20)?;
     exercise(
         &tempfile::tempdir()?,
         config,
@@ -1093,6 +1145,22 @@ async fn prepared_guests_are_disposable_and_cell_bound() -> Result<()> {
             ("template-setup", 0),
             ("template-other", 0),
             ("template-run", 0),
+        ],
+    )
+    .await?;
+    let limited = Config::wasmtime("Counter", image, Ownership::LocalChecksAndExpiry)?
+        .checkpoint_key([7; 32])
+        .workspace_idle_timeout(Duration::ZERO)?
+        .template_memory_limits(1, 1)?;
+    exercise(
+        &tempfile::tempdir()?,
+        limited,
+        1,
+        120,
+        &[
+            ("template-budget", 0),
+            ("template-budget-save", 0),
+            ("template-budget-load", 0),
         ],
     )
     .await

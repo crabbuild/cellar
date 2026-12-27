@@ -144,6 +144,9 @@ Forks and durable templates share the committed artifact.
 A new successful command writes a full replacement. Budget SQLite and replica
 capacity for each retained generation. Deleting the last reference releases
 its chunks. Loaded templates remain valid until invalidated or dropped.
+
+Each load counts toward the provider’s [template RAM limits](unkernel.md#prepared-linux-templates).
+A refused load leaves the durable template intact.
 Cloning duplicates process state and secrets. Use trusted workloads.
 
 ## Verify ownership transfer

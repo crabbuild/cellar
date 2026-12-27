@@ -141,6 +141,7 @@ impl Codec {
             "invalid checkpoint length"
         );
         Ok(Checkpoint {
+            template_charge: None,
             memory,
             monotonic,
             cid,
@@ -236,6 +237,7 @@ mod tests {
             sparse: false,
         };
         let snapshot = Checkpoint {
+            template_charge: None,
             memory: crate::unkernel::wasm::Memory::decode(&mut &[4; 4096][..], 4096)?,
             monotonic: 128,
             cid: 3,

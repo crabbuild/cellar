@@ -206,6 +206,7 @@ impl Host {
                     ensure!(status == 0, "kernel refused checkpoint ({status})");
                     ensure!(self.bus.len() == 0, "vsock packets pending");
                     Ok(super::Checkpoint {
+                        template_charge: None,
                         monotonic: self.now(1),
                         memory: super::Memory::capture(m, p(2), p(3))?,
                         cid,
