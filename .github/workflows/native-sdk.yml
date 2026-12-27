@@ -160,6 +160,12 @@ jobs:
           if [ "$SOAK_PROFILE" = release ]; then profile=release; fi
           cargo build --locked --profile "$profile" -j2 -p cellar-container --features unkernel-wasmtime \
             --example unkernel-bench --example unkernel-worker
+      - name: Exercise a fresh Linux namespace per offline command
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y bubblewrap
+          "target/$SOAK_PROFILE/examples/unkernel-worker" "$PWD/tools/qualification/unkernel/unkernel.wasm" \
+            "$(mktemp -d)" 180 --self-test /usr/bin/bwrap
       - name: Check process retirement and repeated resident-host cycles
         env:
           CELLAR_UNKERNEL_TEMPLATES: "1"
