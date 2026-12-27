@@ -586,36 +586,32 @@ impl WorkingImage {
         }
     }
 
-    pub(super) fn trim_cell(
-        &self,
-        options: &Options,
+    /// Refuse a writer whose capture is ahead of the cell's accepted image.
+    pub(super) fn check_cell_accepted(
+        &mut self,
         base: &crate::raft::cell_groups::CellImagePin,
     ) -> anyhow::Result<()> {
         use crate::raft::cell_groups::CellImagePin;
         match (self, base) {
             (Self::Materialized(working), CellImagePin::Materialized(pin)) => {
-                working.trim_through(&options.materialized()?, pin.state().txid)
+                working.check_accepted_through(pin.state().txid)
             }
             (Self::Materialized(working), CellImagePin::Empty) => {
-                working.trim_through(&options.materialized()?, cellar_ltx::TXID(0))
+                working.check_accepted_through(cellar_ltx::TXID(0))
             }
             (Self::Rooted(working), CellImagePin::Extents(_) | CellImagePin::Pending(_)) => working
-                .trim_through(
-                    options,
-                    cellar_ltx::TXID(RootState::of_pin(base)?.image.txid),
-                ),
-            _ => anyhow::bail!("cell capture trim storage differs"),
+                .check_accepted_through(cellar_ltx::TXID(RootState::of_pin(base)?.image.txid)),
+            _ => anyhow::bail!("cell capture storage differs"),
         }
     }
 
-    pub fn trim(&self, options: &Options, base: Option<&Published>) -> anyhow::Result<()> {
+    pub fn check_accepted(&mut self, base: Option<&Published>) -> anyhow::Result<()> {
         match self {
-            Self::Materialized(working) => working.trim(
-                &options.materialized()?,
-                base.map(Published::flat).transpose()?,
-            ),
+            Self::Materialized(working) => {
+                working.check_accepted(base.map(Published::flat).transpose()?)
+            }
             Self::Rooted(working) => {
-                working.trim(options, base.map(Published::rooted).transpose()?)
+                working.check_accepted(base.map(Published::rooted).transpose()?)
             }
         }
     }

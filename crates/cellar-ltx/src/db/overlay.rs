@@ -74,7 +74,9 @@ impl WalWindow<'_> {
                 if length == 0 {
                     return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
                 }
-                self.bytes = exact(self.file, self.next, length)?;
+                // Zeroed memory this large comes from the kernel, page by page.
+                self.bytes.resize(length, 0);
+                self.file.read_exact_into_at(self.next, &mut self.bytes)?;
                 self.next += length as u64;
                 self.cursor = 0;
             }

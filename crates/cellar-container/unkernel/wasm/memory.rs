@@ -3,7 +3,10 @@
 //! Immutable runs of guest RAM. Only the parked kernel can identify free pages.
 //! The authenticated portable stream still contains exactly the configured RAM
 //! length, with zeroes in the holes. Never trust offsets from an artifact.
-use super::{cow, host};
+use super::{
+    super::governor::{Account, Pages},
+    cow, host,
+};
 use anyhow::{ensure, Result};
 use bytes::Bytes;
 use std::io::{Read, Write};
@@ -15,14 +18,62 @@ static ZERO: [u8; 65536] = [0; 65536];
 
 pub(super) type Run = (usize, Bytes);
 
-#[derive(Debug)]
+// A sliced run or a COW mapping can outlive its originating checkpoint.
+// Keep the reservation on the backing allocation down to its last Bytes view.
+struct Payload {
+    data: Vec<u8>,
+    charge: Pages,
+}
+
+impl Payload {
+    fn allocate(account: &Option<Account>, size: usize) -> Result<Self> {
+        let mut charge = Pages::new(account.clone());
+        charge.grow(size)?;
+        Ok(Self {
+            data: Vec::with_capacity(size),
+            charge,
+        })
+    }
+
+    fn copy(account: &Option<Account>, bytes: &[u8]) -> Result<Bytes> {
+        let mut payload = Self::allocate(account, bytes.len())?;
+        payload.data.extend_from_slice(bytes);
+        Ok(payload.finish())
+    }
+
+    fn finish(self) -> Bytes {
+        if self.charge.account.is_some() {
+            Bytes::from_owner(self)
+        } else {
+            self.data.into()
+        }
+    }
+}
+
+impl AsRef<[u8]> for Payload {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
 pub(in crate::unkernel) struct Memory {
+    account: Option<Account>,
     size: usize,
     runs: Vec<Run>,
     image: Option<Arc<cow::Image>>,
     overlay: Vec<Run>,
     pub(in crate::unkernel) read_bytes: usize,
     pub(in crate::unkernel) reused_bytes: usize,
+}
+
+#[cfg(test)]
+impl std::fmt::Debug for Memory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Memory")
+            .field("size", &self.size)
+            .field("retained", &self.retained())
+            .finish()
+    }
 }
 
 #[cfg(test)]
@@ -64,9 +115,20 @@ impl Tracker {
         flags: Option<&SharedMemory>,
         map: usize,
         bits: usize,
+        account: Option<Account>,
     ) -> Result<Memory> {
         let size = memory.data_size();
         let bits = if map == 0 { 0 } else { bits.min(size / PAGE) };
+        let mut temporary = Pages::new(account.clone());
+        temporary.grow(
+            ZERO.len()
+                + bits.div_ceil(8)
+                + if flags.is_some() {
+                    size.div_ceil(PAGE)
+                } else {
+                    0
+                },
+        )?;
         let free = if bits == 0 {
             Vec::new()
         } else {
@@ -91,7 +153,7 @@ impl Tracker {
                         let bytes = &mut scratch[..end - at];
                         read += bytes.len();
                         host::read_into(memory, at, bytes)?;
-                        retain_pages(&mut runs, at, bytes);
+                        retain_pages(&mut runs, &account, at, bytes)?;
                         at = end;
                     } else {
                         while index < image.ranges.len() && image.ranges[index].end <= at {
@@ -111,14 +173,14 @@ impl Tracker {
                     }
                 }
             }
-            let mut saved = Memory::new(size, runs);
+            let mut saved = Memory::new(size, runs, account);
             saved.read_bytes = read;
             saved.reused_bytes = reused;
             return Ok(saved);
         }
-        let mut saved = Memory::full(memory, &free, bits)?;
+        let mut saved = Memory::full(memory, &free, bits, account)?;
         if let Some(flags) = flags {
-            saved.freeze();
+            saved.freeze()?;
             if let Some(image) = &saved.image {
                 self.arm(image, flags, &free, bits)?;
             }
@@ -148,26 +210,33 @@ fn pages(
 // Some allocated pages (notably zero-initialized kernel data) are entirely
 // zero. Encode them as holes as well. Keep adjacent nonzero pages together
 // and bound the temporary copy to one chunk, even without a free map.
-fn retain_pages(runs: &mut Vec<Run>, offset: usize, bytes: &[u8]) {
+fn retain_pages(
+    runs: &mut Vec<Run>,
+    account: &Option<Account>,
+    offset: usize,
+    bytes: &[u8],
+) -> Result<()> {
     let mut start = None;
     for (i, page) in bytes.chunks(PAGE).enumerate() {
         let at = i * PAGE;
         if page == &ZERO[..page.len()] {
             if let Some(begin) = start.take() {
-                runs.push((offset + begin, Bytes::copy_from_slice(&bytes[begin..at])));
+                runs.push((offset + begin, Payload::copy(account, &bytes[begin..at])?));
             }
         } else {
             start.get_or_insert(at);
         }
     }
     if let Some(begin) = start {
-        runs.push((offset + begin, Bytes::copy_from_slice(&bytes[begin..])));
+        runs.push((offset + begin, Payload::copy(account, &bytes[begin..])?));
     }
+    Ok(())
 }
 
 impl Memory {
-    fn new(size: usize, runs: Vec<Run>) -> Self {
+    fn new(size: usize, runs: Vec<Run>, account: Option<Account>) -> Self {
         Self {
+            account,
             size,
             runs,
             image: None,
@@ -177,20 +246,30 @@ impl Memory {
         }
     }
 
-    pub(in crate::unkernel) fn freeze(&mut self) {
+    pub(in crate::unkernel) fn freeze(&mut self) -> Result<()> {
         if self.image.is_some() && self.overlay.is_empty() {
-            return;
+            return Ok(());
         }
-        if let Some(image) = cow::Image::build(self.size, &self.runs) {
+        // Building the sparse mapping briefly owns both copies. A failed
+        // reservation leaves every original run valid and accounted.
+        let mut charge = Pages::new(self.account.clone());
+        charge.grow(self.retained())?;
+        if let Some(image) = cow::Image::build(self.size, &self.runs, charge) {
             for (at, data) in &mut self.runs {
                 *data = image.data.slice(*at..*at + data.len());
             }
             self.image = Some(image);
             self.overlay.clear();
         }
+        Ok(())
     }
 
-    fn full(memory: &SharedMemory, free: &[u8], bits: usize) -> Result<Self> {
+    fn full(
+        memory: &SharedMemory,
+        free: &[u8],
+        bits: usize,
+        account: Option<Account>,
+    ) -> Result<Self> {
         let size = memory.data_size();
         let mut runs = Vec::new();
         let mut buffer = vec![0; ZERO.len()];
@@ -201,10 +280,10 @@ impl Memory {
             for at in range.step_by(ZERO.len()) {
                 let bytes = &mut buffer[..(end - at).min(ZERO.len())];
                 host::read_into(memory, at, bytes)?;
-                retain_pages(&mut runs, at, bytes);
+                retain_pages(&mut runs, &account, at, bytes)?;
             }
         }
-        let mut saved = Self::new(size, runs);
+        let mut saved = Self::new(size, runs, account);
         saved.read_bytes = read;
         Ok(saved)
     }
@@ -231,7 +310,7 @@ impl Memory {
         ensure!(self.size == current.size, "checkpoint memory size mismatch");
         let mut left = self.chunks().peekable();
         let mut right = current.chunks().peekable();
-        let mut runs: Vec<(usize, Vec<u8>)> = Vec::new();
+        let mut runs: Vec<(usize, Payload)> = Vec::new();
         loop {
             let at = left
                 .peek()
@@ -249,18 +328,22 @@ impl Memory {
                 continue;
             };
             if let Some((start, data)) = runs.last_mut() {
-                if *start + data.len() == at && data.len() < ZERO.len() {
-                    data.extend_from_slice(page);
+                if *start + data.data.len() == at && data.data.len() < ZERO.len() {
+                    data.charge.grow(page.len())?;
+                    data.data.extend_from_slice(page);
                     continue;
                 }
             }
-            runs.push((at, page.to_vec()));
+            let mut next = Payload::allocate(&self.account, page.len())?;
+            next.data.extend_from_slice(page);
+            runs.push((at, next));
         }
         Ok(Self::new(
             self.size,
             runs.into_iter()
-                .map(|(at, bytes)| (at, bytes.into()))
+                .map(|(at, bytes)| (at, bytes.finish()))
                 .collect(),
+            self.account.clone(),
         ))
     }
 
@@ -292,10 +375,10 @@ impl Memory {
                 }
                 base.next();
             }
-            retain_pages(&mut runs, start, patch);
+            retain_pages(&mut runs, &self.account, start, patch)?;
             cursor = start + patch.len();
         }
-        let mut merged = Self::new(self.size, runs);
+        let mut merged = Self::new(self.size, runs, self.account.clone());
         if self.overlay.is_empty() && self.image.is_some() {
             merged.image = self.image.clone();
             merged.overlay = delta.runs.clone();
@@ -339,6 +422,8 @@ impl Memory {
             unsafe {
                 image.install(memory)?;
             }
+            let mut temporary = Pages::new(self.account.clone());
+            temporary.grow(self.size.div_ceil(PAGE))?;
             tracker.arm(image, flags, &[], 0)?;
             for (at, bytes) in &self.overlay {
                 super::dirty::write(memory, Some(flags), *at, bytes)?;
@@ -368,7 +453,11 @@ impl Memory {
         Ok(())
     }
 
-    pub(in crate::unkernel) fn decode_sparse(reader: &mut impl Read, size: usize) -> Result<Self> {
+    pub(in crate::unkernel) fn decode_sparse(
+        reader: &mut impl Read,
+        size: usize,
+        account: Option<Account>,
+    ) -> Result<Self> {
         fn number(reader: &mut impl Read) -> Result<usize> {
             let mut buf = [0; 4];
             reader.read_exact(&mut buf)?;
@@ -391,26 +480,33 @@ impl Memory {
                 "invalid memory run"
             );
             end = offset + len;
-            let mut bytes = vec![0; len];
-            reader.read_exact(&mut bytes)?;
-            runs.push((offset, bytes.into()));
+            let mut bytes = Payload::allocate(&account, len)?;
+            bytes.data.resize(len, 0);
+            reader.read_exact(&mut bytes.data)?;
+            runs.push((offset, bytes.finish()));
         }
-        Ok(Self::new(size, runs))
+        Ok(Self::new(size, runs, account))
     }
 
     pub(in crate::unkernel) fn encode(&self, writer: &mut impl Write) -> Result<()> {
         self.visit(|_, bytes, _| Ok(writer.write_all(bytes)?))
     }
 
-    pub(in crate::unkernel) fn decode(reader: &mut impl Read, size: usize) -> Result<Self> {
+    pub(in crate::unkernel) fn decode(
+        reader: &mut impl Read,
+        size: usize,
+        account: Option<Account>,
+    ) -> Result<Self> {
+        let mut temporary = Pages::new(account.clone());
+        temporary.grow(ZERO.len())?;
         let mut runs = Vec::new();
         let mut buffer = vec![0; ZERO.len()];
         for at in (0..size).step_by(ZERO.len()) {
             let bytes = &mut buffer[..(size - at).min(ZERO.len())];
             reader.read_exact(bytes)?;
-            retain_pages(&mut runs, at, bytes);
+            retain_pages(&mut runs, &account, at, bytes)?;
         }
-        Ok(Self::new(size, runs))
+        Ok(Self::new(size, runs, account))
     }
 }
 
@@ -428,23 +524,23 @@ mod tests {
         let mut original = vec![0; size];
         original[..3 * PAGE].fill(2);
         original[size - 1] = 5;
-        let base = Memory::decode(&mut &original[..], size)?;
+        let base = Memory::decode(&mut &original[..], size, None)?;
         assert_eq!(base.difference(&base)?.retained(), 0);
         let mut changed = original.clone();
         changed[PAGE..2 * PAGE].fill(0);
         changed[2 * PAGE] = 9;
         changed[4 * PAGE..20 * PAGE].fill(7);
         changed[size - 1] = 0;
-        let latest = Memory::decode(&mut &changed[..], size)?;
+        let latest = Memory::decode(&mut &changed[..], size, None)?;
         let delta = base.difference(&latest)?;
         assert_eq!(delta.retained(), 18 * PAGE + 37);
         let mut bytes = Vec::new();
         delta.encode_sparse(&mut bytes)?;
-        let decoded = Memory::decode_sparse(&mut &bytes[..], size)?;
+        let decoded = Memory::decode_sparse(&mut &bytes[..], size, None)?;
         let mut recovered = Vec::new();
         base.apply(&decoded)?.encode(&mut recovered)?;
         assert_eq!(recovered, changed);
-        let small = Memory::decode(&mut &original[..], PAGE)?;
+        let small = Memory::decode(&mut &original[..], PAGE, None)?;
         assert!(small.apply(&delta).is_err());
         assert!(small.difference(&latest).is_err());
         Ok(())
@@ -474,12 +570,12 @@ mod tests {
             expected[at] = 17;
         }
         host::put(&source, 0, &expected)?;
-        let saved = Tracker::default().capture(&source, None, 0, 0)?;
+        let saved = Tracker::default().capture(&source, None, 0, 0, None)?;
         assert_eq!(saved.retained(), 4 * PAGE);
         let mut wire = Vec::new();
         saved.encode(&mut wire)?;
         assert_eq!(wire, expected);
-        let decoded = Memory::decode(&mut &wire[..], size)?;
+        let decoded = Memory::decode(&mut &wire[..], size, None)?;
         assert_eq!(decoded, saved);
         let restored = memory()?;
         let initialized = 2 * PAGE + 13;
@@ -501,15 +597,19 @@ mod tests {
                 (PAGE, vec![1; PAGE].into()),
                 (99 * PAGE, vec![2; PAGE].into()),
             ],
+            None,
         );
         let mut data = Vec::new();
         state.encode_sparse(&mut data)?;
         assert!(data.len() < 3 * PAGE);
-        assert_eq!(Memory::decode_sparse(&mut data.as_slice(), size)?, state);
-        assert!(Memory::decode_sparse(&mut &data[..data.len() - 1], size).is_err());
-        assert!(Memory::decode_sparse(&mut data.as_slice(), size - PAGE).is_err());
+        assert_eq!(
+            Memory::decode_sparse(&mut data.as_slice(), size, None)?,
+            state
+        );
+        assert!(Memory::decode_sparse(&mut &data[..data.len() - 1], size, None).is_err());
+        assert!(Memory::decode_sparse(&mut data.as_slice(), size - PAGE, None).is_err());
         data[12 + PAGE..16 + PAGE].copy_from_slice(&0u32.to_le_bytes());
-        assert!(Memory::decode_sparse(&mut data.as_slice(), size).is_err());
+        assert!(Memory::decode_sparse(&mut data.as_slice(), size, None).is_err());
         Ok(())
     }
 
@@ -519,18 +619,19 @@ mod tests {
         let state = Memory::new(
             size,
             vec![(PAGE, vec![12; PAGE].into()), (size - 2, vec![8].into())],
+            None,
         );
         let mut wire = Vec::new();
         state.encode(&mut wire)?;
         assert_eq!(wire.len(), size);
         assert_eq!(wire[PAGE], 12);
         assert_eq!(&wire[size - 3..], &[0, 8, 0]);
-        let decoded = Memory::decode(&mut &wire[..], size)?;
+        let decoded = Memory::decode(&mut &wire[..], size, None)?;
         assert_eq!(decoded.retained(), PAGE + 7);
         let mut copy = Vec::new();
         decoded.encode(&mut copy)?;
         assert_eq!(wire, copy);
-        assert!(Memory::decode(&mut &wire[1..], size).is_err());
+        assert!(Memory::decode(&mut &wire[1..], size, None).is_err());
         Ok(())
     }
 }

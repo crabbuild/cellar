@@ -14,7 +14,7 @@ pub struct Template(Arc<Mutex<Option<Arc<Snapshot>>>>);
 impl Template {
     pub(super) fn from_snapshot(provider: &Unkernel, mut snapshot: Snapshot) -> Result<Self> {
         let saved = Arc::get_mut(&mut snapshot.saved).context("template already shared")?;
-        saved.memory.freeze();
+        saved.memory.freeze()?;
         let budget = &provider.host.config.template_memory;
         saved.template_charge =
             budget.reserve(&snapshot.identity.scope, saved.memory.retained())?;

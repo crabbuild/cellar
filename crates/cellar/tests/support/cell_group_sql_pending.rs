@@ -179,9 +179,9 @@ pub(crate) async fn pending_progress(rooted: bool) -> Result<()> {
     Ok(())
 }
 
-/// The submitted mark is queued rather than awaited, so a busy SQL worker can
-/// reach it after the entry applied. The producer still counts as submitted,
-/// and its writer stays warm for the cell's next command.
+/// A busy SQL worker can come to the submitted mark only after the entry
+/// applied. The producer still counts as submitted, and its writer stays warm
+/// for the cell's next command.
 pub(crate) async fn late_submitted_mark() -> Result<()> {
     let class = Arc::new(RaftClass::new("Counter", 1, [224; 32])?.command(
         "Add",

@@ -24,14 +24,14 @@ pub(in crate::unkernel) struct Base {
 }
 
 impl Base {
-    fn new(id: String, mut state: Checkpoint, bytes: &[u8]) -> Arc<Self> {
-        state.memory.freeze();
-        Arc::new(Self {
+    fn new(id: String, mut state: Checkpoint, bytes: &[u8]) -> Result<Arc<Self>> {
+        state.memory.freeze()?;
+        Ok(Arc::new(Self {
             id,
             state: Arc::new(state),
             digest: digest(&SHA256, bytes),
             bytes: bytes.len(),
-        })
+        }))
     }
 
     // Never publish a new dependency on a missing or changed object.
@@ -78,7 +78,7 @@ pub(super) async fn load(
             let digest = digest(&SHA256, &bytes);
             let len = bytes.len();
             let mut state = codec.open(bytes)?;
-            state.memory.freeze();
+            state.memory.freeze()?;
             let state = Arc::new(state);
             Ok::<_, anyhow::Error>(Arc::new(Base {
                 id,
@@ -139,7 +139,7 @@ pub(super) async fn seal(
         // Rebase high churn with an independent nonce even if we already
         // encrypted a candidate delta.
         let bytes = codec.seal(&state, nonces[12..].try_into()?)?;
-        let base = Base::new(artifact.clone(), state, &bytes);
+        let base = Base::new(artifact.clone(), state, &bytes)?;
         Ok(Commit {
             stats,
             artifact,

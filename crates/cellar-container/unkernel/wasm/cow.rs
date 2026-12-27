@@ -3,7 +3,7 @@
 //! Immutable, page-aligned checkpoint backing. Only the exact linear-memory
 //! extent is replaced, during the primary CPU's pre-resume barrier. The
 //! Wasmtime reservation, base address and both guards remain unchanged.
-use super::memory::Run;
+use super::{super::governor::Pages, memory::Run};
 use anyhow::{ensure, Result};
 use bytes::Bytes;
 use std::sync::Arc;
@@ -18,7 +18,7 @@ pub(super) struct Image {
 }
 
 impl Image {
-    pub fn build(size: usize, runs: &[Run]) -> Option<Arc<Self>> {
+    pub fn build(size: usize, runs: &[Run], charge: Pages) -> Option<Arc<Self>> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             if size == 0 || !size.is_multiple_of(page_size()?) {
@@ -46,6 +46,7 @@ impl Image {
                 return None;
             }
             let region = Region {
+                _charge: charge,
                 ptr: ptr.cast(),
                 size,
             };
@@ -69,7 +70,7 @@ impl Image {
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
-            let _ = (size, runs);
+            let _ = (size, runs, charge);
             None
         }
     }
@@ -137,6 +138,7 @@ fn page_size() -> Option<usize> {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 struct Region {
+    _charge: Pages,
     ptr: *mut u8,
     size: usize,
 }

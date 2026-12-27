@@ -24,8 +24,9 @@ use super::{
 use anyhow::{ensure, Context};
 use cellar_ltx::{FileSystem, HostFile};
 use sha2::{Digest, Sha256};
+use std::ops::Range;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 #[cfg(test)]
 #[path = "follower_journal_crash_tests.rs"]
@@ -66,11 +67,42 @@ const COMPLETE: u8 = 0xa5;
 // A zero-filled hole is evidence of loss, never the unwritten suffix.
 const UNUSED: u8 = 0xf5;
 const BLANK: [u8; BLOCK] = [UNUSED; BLOCK];
+const MAX_REFILL_WRITES: usize = 8;
+static INITIAL: LazyLock<Vec<u8>> = LazyLock::new(|| vec![UNUSED; SIZE]);
 
 // Most of a file is blank or equal, so whole blocks settle most comparisons.
 fn unused(bytes: &[u8]) -> bool {
     let mut blocks = bytes.chunks(BLOCK);
     blocks.all(|block| *block == BLANK[..block.len()])
+}
+
+// Keep the largest clean gaps. Once the write budget is full, bridging the
+// smallest gap costs the fewest extra bytes and cannot hide a dirty block.
+fn refill_ranges(image: &[u8]) -> Vec<Range<usize>> {
+    let mut ranges: Vec<Range<usize>> = Vec::with_capacity(MAX_REFILL_WRITES + 1);
+    for (index, block) in image.chunks_exact(BLOCK).enumerate() {
+        if block == BLANK {
+            continue;
+        }
+        let start = index * BLOCK;
+        if let Some(last) = ranges.last_mut().filter(|last| last.end == start) {
+            last.end += BLOCK;
+            continue;
+        }
+        ranges.push(start..start + BLOCK);
+        if ranges.len() > MAX_REFILL_WRITES {
+            let gap = |i: usize| ranges[i].start - ranges[i - 1].end;
+            let mut closest = 1;
+            for i in 2..ranges.len() {
+                if gap(i) < gap(closest) {
+                    closest = i;
+                }
+            }
+            let right = ranges.remove(closest);
+            ranges[closest - 1].end = right.end;
+        }
+    }
+    ranges
 }
 
 /// Two copies agree unless they hold different data in the same place.
@@ -368,6 +400,13 @@ enum CheckpointStatus {
     Publishing(u64),
 }
 
+// Never carry a plan across upkeep jobs. The open file is the one whose
+// verified bytes determined which blocks can be skipped.
+pub(super) struct Refill {
+    file: HostFile,
+    ranges: Vec<Range<usize>>,
+}
+
 /// One leader's open journal.
 pub(super) struct Journal {
     pub(super) cursor: Cursor,
@@ -449,16 +488,31 @@ impl FollowerStore {
 
     /// Make one file blank and durable under its name. The names stay linked
     /// from turn to turn, so a crash here only exposes a partly blank file.
-    pub(super) fn blank_journal(&self, leader: &str, file: usize) -> anyhow::Result<()> {
+    pub(super) fn blank_journal(
+        &self,
+        leader: &str,
+        index: usize,
+        refill: Option<Refill>,
+    ) -> anyhow::Result<()> {
         let dir = self.dir(leader);
-        let mut file = match self.open_journal(leader, file) {
-            Ok(file) => file,
-            Err(_) => {
-                self.remove_journal(&dir, NAMES[file])?;
-                self.filesystem.create_read_write(&dir.join(NAMES[file]))?
+        let mut file = if let Some(Refill { mut file, ranges }) = refill {
+            for range in ranges {
+                file.write_all_at_window(range.start as u64, &INITIAL[range])?;
             }
+            file
+        } else {
+            // After a pause or failed refill we have no verified plan.
+            // Rewrite every byte, even if the name still exists.
+            let mut file = match self.open_journal(leader, index) {
+                Ok(file) => file,
+                Err(_) => {
+                    self.remove_journal(&dir, NAMES[index])?;
+                    self.filesystem.create_read_write(&dir.join(NAMES[index]))?
+                }
+            };
+            file.write_all_at_window(0, &INITIAL)?;
+            file
         };
-        file.write_all_at_window(0, &BLANK.repeat(SIZE / BLOCK))?;
         file.sync_all()?;
         // Always, because a failed attempt can have left a name behind that is
         // not durable yet.
@@ -474,7 +528,7 @@ impl FollowerStore {
             self.remove_journal(&dir, name)?;
         }
         let cursor = Cursor::first(leader, &self.node, state)?;
-        self.blank_journal(leader, cursor.start.file)?;
+        self.blank_journal(leader, cursor.start.file, None)?;
         self.persist_timed(leader, state, None, Some(cursor.start))?;
         Ok(cursor)
     }
@@ -561,8 +615,8 @@ impl FollowerStore {
         if pending {
             return self.checkpoint_journal(leader);
         }
-        self.retire(leader)?;
-        self.prepare_spare(leader)
+        let refill = self.retire(leader)?;
+        self.prepare_spare(leader, refill)
     }
 
     /// state.json must still name this journal: the full file until upkeep has
@@ -675,19 +729,29 @@ impl FollowerStore {
     }
 
     /// Read a file again up to the position that its appends acknowledged.
-    pub(super) fn reread(&self, leader: &str, expected: &Cursor) -> anyhow::Result<Vec<Entry>> {
+    pub(super) fn reread(
+        &self,
+        leader: &str,
+        expected: &Cursor,
+    ) -> anyhow::Result<(Vec<Entry>, Refill)> {
         let Cursor {
             checkpoint, start, ..
         } = *expected;
         let mut cursor = Cursor::new(leader, &self.node, checkpoint, start)?;
         let mut entries = Vec::new();
-        let image = self.read_journal(self.filesystem.as_ref(), leader, start.file)?;
-        cursor.replay(&image.context("missing follower journal")?, &mut entries)?;
+        let mut file = self.open_journal(leader, start.file)?;
+        let image = file.read_exact_at(0, SIZE)?;
+        ensure!(
+            file.file_len()? == SIZE as u64,
+            "follower journal size changed"
+        );
+        cursor.replay(&image, &mut entries)?;
         ensure!(
             cursor.state == expected.state && cursor.chain == expected.chain,
             "follower journal changed after acknowledgement"
         );
-        Ok(entries)
+        let ranges = refill_ranges(&image);
+        Ok((entries, Refill { file, ranges }))
     }
 
     fn read_journal(
@@ -759,8 +823,9 @@ impl FollowerStore {
         let Some((cursor, status)) = found else {
             return Ok(None);
         };
-        self.retire(leader)?;
-        let entries = self.reread(leader, &cursor)?;
+        // A checkpoint discards both files instead of preparing another turn.
+        drop(self.retire(leader)?);
+        let (entries, _) = self.reread(leader, &cursor)?;
         let mut state = cursor.state;
         if let Some(sealed) = seal {
             state.sealed_to = state.sealed_to.max(sealed.sealed_to);

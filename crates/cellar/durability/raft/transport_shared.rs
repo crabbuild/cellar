@@ -4,7 +4,7 @@
 use super::*;
 use crate::raft::cache::GroupLog;
 use crate::raft::catalog::NodeView;
-use crate::raft::cell_groups::{CellGroupQuorumMembership, CellGroupRuntime};
+use crate::raft::cell_groups::{CellGroupQuorumMembership, CellGroupRuntime, PeerSender};
 use crate::raft::group_host::{RouterRefreshClient, RouterRefreshKey};
 use crate::raft::member_state::{members, JoiningMember};
 use cellar_logic::consensus::{DiskLineage, EngineInstanceId, MemberId, NodeIdentity};
@@ -832,6 +832,12 @@ impl RaftTransport {
         Ok(())
     }
 
+    /// Lets a group's consensus worker send for itself, to peers it has a route
+    /// for. The transport keeps that worker's runtime alive, not the reverse.
+    pub(crate) fn peer_sender(&self) -> Box<dyn PeerSender> {
+        Box::new(DirectSender(Arc::downgrade(&self.handle)))
+    }
+
     /// Queue a physical-group frame on existing bounded per-node lanes. Delivery
     /// acknowledges receiver admission only. Snapshots use the bounded checkpoint stream.
     pub fn submit_physical(
@@ -839,7 +845,7 @@ impl RaftTransport {
         history: &GroupHistory,
         message: Message,
     ) -> Result<Delivery, TransportError> {
-        self.submit_physical_inner(history, message, true, None)
+        self.submit_physical_inner(history, &message, true, None)
     }
 
     /// Retain the runtime's exact prior-protocol send admission through physical
@@ -847,6 +853,14 @@ impl RaftTransport {
     pub fn submit_cell_group_event(
         &self,
         event: &crate::raft::cell_groups::CellGroupRuntimeEvent,
+    ) -> Result<Delivery, TransportError> {
+        self.submit_event(event, true)
+    }
+
+    fn submit_event(
+        &self,
+        event: &crate::raft::cell_groups::CellGroupRuntimeEvent,
+        discover: bool,
     ) -> Result<Delivery, TransportError> {
         let crate::raft::cell_groups::CellGroupEffect::Message(message) = event
             .effect()
@@ -856,8 +870,8 @@ impl RaftTransport {
         };
         self.submit_physical_inner(
             &event.group(),
-            message.clone(),
-            true,
+            message,
+            discover,
             Some(event.delivery_admission()),
         )
     }
@@ -865,7 +879,7 @@ impl RaftTransport {
     fn submit_physical_inner(
         &self,
         history: &GroupHistory,
-        message: Message,
+        message: &Message,
         discover: bool,
         source: Option<Arc<Permit>>,
     ) -> Result<Delivery, TransportError> {
@@ -873,9 +887,9 @@ impl RaftTransport {
         let runtime = &state.runtime;
         if message.get_msg_type() == MessageType::MsgSnapshot {
             self.reconcile_physical_roster(history)?;
-            return self.submit_group_checkpoint(history, message, source);
+            return self.submit_group_checkpoint(history, message.clone(), source);
         }
-        let lane = frame::classify(&message)?;
+        let lane = frame::classify(message)?;
         let size = message.compute_size() as usize;
         if size > frame::payload_limit(lane, &state.options) {
             return Err(TransportError::Limit);
@@ -988,6 +1002,17 @@ impl RaftTransport {
             error
         })?;
         Ok(Delivery { result: wait })
+    }
+}
+
+struct DirectSender(Weak<Handle>);
+
+impl PeerSender for DirectSender {
+    fn send(&self, event: &crate::raft::cell_groups::CellGroupRuntimeEvent) -> bool {
+        self.0.upgrade().is_some_and(|handle| {
+            // Finding a missing route reads the membership, away from this turn.
+            RaftTransport { handle }.submit_event(event, false).is_ok()
+        })
     }
 }
 

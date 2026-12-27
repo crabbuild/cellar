@@ -14,6 +14,10 @@ mod durable;
 mod gateway;
 #[cfg(feature = "unkernel-wasmtime")]
 pub use gateway::{Gateway, NetworkStats};
+#[cfg(feature = "unkernel-wasmtime")]
+mod governor;
+#[cfg(feature = "unkernel-wasmtime")]
+pub use governor::{ResourceLimit, ResourceUsage, RuntimeLimits};
 mod job;
 #[cfg(feature = "unkernel-wasmtime")]
 mod network;
@@ -102,6 +106,8 @@ pub struct Config {
     workspace_idle: Duration,
     #[cfg(feature = "unkernel-wasmtime")]
     template_memory: Arc<template_memory::Budget>,
+    #[cfg(feature = "unkernel-wasmtime")]
+    governor: Option<Arc<governor::Governor>>,
     memory_mib: u32,
     max_guests: usize,
     lifetime: Duration,
@@ -164,6 +170,8 @@ impl Config {
             workspace_idle: Duration::from_secs(30),
             #[cfg(feature = "unkernel-wasmtime")]
             template_memory: Arc::new(template_memory::Budget::new(usize::MAX, usize::MAX)),
+            #[cfg(feature = "unkernel-wasmtime")]
+            governor: None,
             memory_mib: 96,
             max_guests: 4,
             lifetime: Duration::from_secs(600),
@@ -450,7 +458,13 @@ impl Session {
         slots.retain(|_, slot| {
             Arc::strong_count(slot) > 1 || slot.current().is_some_and(|r| r.live())
         });
-        ensure!(slots.len() < self.host.config.max_guests, Validation);
+        if slots.len() >= self.host.config.max_guests {
+            #[cfg(feature = "unkernel-wasmtime")]
+            if let Some(governor) = &self.host.config.governor {
+                return Err(governor.guests_full().into());
+            }
+            return Err(Validation.into());
+        }
         let domain = Arc::downgrade(&asyncrt::services());
         let slot = Arc::new(Slot {
             #[cfg(feature = "unkernel-wasmtime")]
@@ -506,6 +520,8 @@ impl Session {
                 let run = Run::spawn(
                     &self.host.config,
                     id,
+                    #[cfg(feature = "unkernel-wasmtime")]
+                    &context.identity().context(Validation)?.scope,
                     #[cfg(feature = "unkernel-wasmtime")]
                     self.job
                         .as_ref()
