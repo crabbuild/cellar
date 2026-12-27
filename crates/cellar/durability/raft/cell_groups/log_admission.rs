@@ -179,6 +179,7 @@ impl LogAdmission {
                 if *digest != entry_digest(entry)? {
                     return Err(RuntimeError::Protocol("changed reserved entry".into()));
                 }
+                lease.enter_persistence(*digest)?;
                 leases.insert(entry.index, lease.clone());
             }
         }

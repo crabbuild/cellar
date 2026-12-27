@@ -106,6 +106,25 @@ same probes and no fault. The parser also lists `leader-loss`,
 `minority-partition`, `disk-stall` and `snapshot-crash`. They have no driver, and
 the runner refuses them before it creates anything.
 
+To isolate a slow leader disk, run the [native benchmark](../../crates/cellar/tests/support/cell_group_slow_leader.rs).
+It uses three voters on one machine. Each trial holds the leader's next Raft
+log sync for 250 ms while the followers keep running.
+
+```sh
+cargo nextest run --locked -p cellar-main --all-features --test native_cell_groups_public \
+  --run-ignored only --no-capture -E 'test(slow_leader::quorum_latency)'
+```
+
+Compare `quorum_us` (command to receipt) with `release_us` (command to disk
+release). The read and same-ID retry follow the timed write. Five samples per
+image mode show the median cost of this stall. They cannot estimate tail
+latency or sustained throughput.
+
+Use `test(slow_leader::pipeline_latency)` in the same command to time four
+successive increments on one cell during one 1 s leader stall. `receipt_ms`
+lists elapsed times from the first command. `before_sync` counts replies before
+release. A linearizable read and a fifth increment check the resulting state.
+
 ## Compare durability modes
 
 ```sh

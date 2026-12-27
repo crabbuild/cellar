@@ -87,6 +87,64 @@ mod applied_root_tests {
     }
 
     #[test]
+    fn pending_append_is_private_and_read_once_across_sync() {
+        let mut cache = genesis(ConfState {
+            voters: vec![1, 2, 3],
+            ..Default::default()
+        });
+        let entries = [2, 3, 4].map(|index| Entry {
+            index,
+            term: 1,
+            ..Default::default()
+        });
+        cache.entries.append(&entries[..1]).unwrap();
+        let durable = ConsensusStorage {
+            appending: None,
+            cache: Arc::new(RwLock::new(cache)),
+            closed: Arc::new(AtomicBool::new(false)),
+        };
+        let mut leader = durable.clone();
+        let mut pending = EntryLog::default();
+        pending.append(&entries[1..]).unwrap();
+        leader.appending = Some(pending);
+        assert_eq!(durable.last_index().unwrap(), 2);
+        assert!(durable.term(3).is_err());
+        assert_eq!(leader.last_index().unwrap(), 4);
+        assert_eq!(leader.term(3).unwrap(), 1);
+        let read = |low, limit| {
+            leader
+                .entries(low, 5, limit, GetEntriesContext::empty(false))
+                .unwrap()
+        };
+        assert_eq!(read(2, u64::MAX), entries);
+        assert_eq!(read(3, 0), entries[1..2]);
+        // The first write lands while its successor is still private.
+        durable
+            .cache
+            .write()
+            .unwrap()
+            .entries
+            .append(&entries[1..2])
+            .unwrap();
+        assert_eq!(durable.last_index().unwrap(), 3);
+        assert!(durable.term(4).is_err());
+        assert_eq!(leader.last_index().unwrap(), 4);
+        assert_eq!(read(2, u64::MAX), entries);
+        // Engine publication can precede delivery of the sync completion.
+        durable
+            .cache
+            .write()
+            .unwrap()
+            .entries
+            .append(&entries[2..])
+            .unwrap();
+        assert_eq!(read(2, u64::MAX), entries);
+        assert_eq!(read(4, u64::MAX), entries[2..]);
+        leader.appending = None;
+        assert_eq!(leader.last_index().unwrap(), 4);
+    }
+
+    #[test]
     fn serving_view_follows_applied_root_until_durable_root_catches_up() {
         let mut cache = genesis(ConfState {
             voters: vec![1],
@@ -100,6 +158,7 @@ mod applied_root_tests {
         cache.applied_root = Some(AppliedRoot {
             marker: marker(3),
             pins: ManifestPins::default(),
+            replicated: None,
             commit: 4,
             settling: None,
         });
@@ -127,6 +186,7 @@ mod applied_root_tests {
         let applied = |index, settling: Option<u64>| AppliedRoot {
             marker: marker(index),
             pins: ManifestPins::default(),
+            replicated: None,
             commit: index,
             settling: settling.map(marker),
         };
@@ -411,6 +471,7 @@ impl<S> GroupLog<S> {
         base: &GroupManifest,
         prepared: &PreparedGroupManifest,
         commit: u64,
+        replicated: Option<&EntryLog>,
     ) -> Result<(), LogError> {
         if self.closed.load(Ordering::Acquire) {
             return Err(LogError::Closed);
@@ -432,10 +493,37 @@ impl<S> GroupLog<S> {
             || (first == index && prepared.base.as_ref() != Some(serving))
             || marker.route() != serving.route()
             || index > commit
-            || cache.term(index) != Some(marker.position().term.get())
-            || !cache.ordinary_entries(first..=index)
+            || index == u64::MAX
         {
             return Err(LogError::Invalid("applied root binding".into()));
+        }
+        // A leader can have one current-term, quorum-committed suffix in
+        // Raft's private cache while the local write is in flight. The engine
+        // may already have published the same entries before taking this lock.
+        let replicated = replicated.filter(|_| cache.last_index() < index);
+        let covered = match replicated {
+            Some(log) => {
+                cache.last_index() < first
+                    && cache.hard_state.term == marker.position().term.get()
+                    && log
+                        .first()
+                        .is_some_and(|entry| entry.index <= cache.last_index() + 1)
+                    && log
+                        .range(0, cache.last_index() + 1)
+                        .all(|entry| cache.entries.get(&entry.index) == Some(entry))
+                    && log.last().is_some_and(|entry| entry.index >= index)
+                    && log.range(first, index + 1).all(|entry| {
+                        entry.term == cache.hard_state.term
+                            && entry.get_entry_type() == EntryType::EntryNormal
+                    })
+            }
+            None => {
+                cache.term(index) == Some(marker.position().term.get())
+                    && cache.ordinary_entries(first..=index)
+            }
+        };
+        if !covered {
+            return Err(LogError::Invalid("applied root log coverage".into()));
         }
         let settling = cache
             .applied_root
@@ -444,6 +532,7 @@ impl<S> GroupLog<S> {
         cache.applied_root = Some(AppliedRoot {
             marker: marker.clone(),
             pins: prepared.images.clone(),
+            replicated: replicated.cloned(),
             commit,
             settling,
         });
@@ -596,6 +685,9 @@ fn raft_error(error: LogError) -> ::raft::Error {
 /// engine closes. This private view cannot establish an application proof.
 #[derive(Clone)]
 pub(crate) struct ConsensusStorage {
+    /// RawNode alone can read this admitted append before its sync. It
+    /// never changes the engine's persisted index or recovery view.
+    pub(crate) appending: Option<EntryLog>,
     cache: Arc<RwLock<CachedGroup>>,
     closed: Arc<AtomicBool>,
 }
@@ -612,6 +704,7 @@ impl ConsensusStorage {
 impl<S> GroupLog<S> {
     pub(crate) fn consensus_storage(&self) -> ConsensusStorage {
         ConsensusStorage {
+            appending: None,
             cache: self.cache.clone(),
             closed: self.closed.clone(),
         }
@@ -676,13 +769,24 @@ impl Storage for ConsensusStorage {
         if low < cache.first_index() {
             return Err(StorageError::Compacted.into());
         }
-        if low > high || high > cache.last_index().saturating_add(1) {
+        let suffix = self.appending.as_ref();
+        let last = suffix
+            .and_then(EntryLog::last)
+            .map_or_else(|| cache.last_index(), |entry| entry.index);
+        if low > high || high > last.saturating_add(1) {
             return Err(StorageError::Unavailable.into());
         }
         let maximum = max_size.into().unwrap_or(u64::MAX);
         let mut bytes = 0_u64;
         let mut entries = Vec::new();
-        for entry in cache.entries.range(low, high) {
+        let split = suffix
+            .and_then(EntryLog::first)
+            .map_or(high, |entry| high.min(entry.index));
+        for entry in cache
+            .entries
+            .range(low, split)
+            .chain(suffix.into_iter().flat_map(|log| log.range(low, high)))
+        {
             let next = bytes.saturating_add(entry.compute_size() as u64);
             if !entries.is_empty() && next > maximum {
                 break;
@@ -698,8 +802,11 @@ impl Storage for ConsensusStorage {
         if index < cache.snapshot.get_metadata().index {
             return Err(StorageError::Compacted.into());
         }
-        cache
-            .term(index)
+        self.appending
+            .as_ref()
+            .and_then(|log| log.get(&index))
+            .map(|entry| entry.term)
+            .or_else(|| cache.term(index))
             .ok_or_else(|| StorageError::Unavailable.into())
     }
 
@@ -708,7 +815,12 @@ impl Storage for ConsensusStorage {
     }
 
     fn last_index(&self) -> ::raft::Result<u64> {
-        Ok(self.read().map_err(raft_error)?.last_index())
+        let cache = self.read().map_err(raft_error)?;
+        Ok(self
+            .appending
+            .as_ref()
+            .and_then(EntryLog::last)
+            .map_or_else(|| cache.last_index(), |entry| entry.index))
     }
 
     fn snapshot(&self, request_index: u64, _to: u64) -> ::raft::Result<Snapshot> {
@@ -750,6 +862,8 @@ pub(crate) struct CachedGroup {
 /// Replaying those entries from the durable root reproduces it exactly.
 #[derive(Clone)]
 pub(crate) struct AppliedRoot {
+    /// Exact committed bytes for receipt reconciliation until local sync.
+    replicated: Option<EntryLog>,
     pub marker: GroupManifest,
     pub pins: ManifestPins,
     /// The Raft commit index the owner had observed, at least the marker's.
@@ -789,6 +903,13 @@ impl CachedGroup {
         next == end + 1
     }
 
+    /// Only for comparing a frozen writer with the selected committed mutation.
+    pub(crate) fn serving_entry(&self, index: u64) -> Option<&Entry> {
+        self.entries
+            .get(&index)
+            .or_else(|| self.applied_root.as_ref()?.replicated.as_ref()?.get(&index))
+    }
+
     /// The commit index known to cover the serving root.
     pub(crate) fn serving_commit(&self) -> u64 {
         self.applied_root
@@ -817,6 +938,12 @@ impl CachedGroup {
     pub(crate) fn keep_applied_root(&mut self, live: Option<AppliedRoot>) {
         self.applied_root = live;
         self.retire_applied_root();
+        let last = self.last_index();
+        if let Some(root) = &mut self.applied_root {
+            if root.marker.position().index.get() <= last {
+                root.replicated = None;
+            }
+        }
     }
 
     /// Advance a verified image view across durable protocol-only entries. The

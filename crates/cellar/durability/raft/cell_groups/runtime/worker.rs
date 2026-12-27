@@ -159,6 +159,16 @@ struct Group {
 
 impl Group {
     fn push_deferred(&mut self, request: Request, log: &ReplicaLog) {
+        if matches!(
+            request.command,
+            Command::IndependentCell(_) | Command::Submit(..)
+        ) && self.owner.replication_admitted()
+        {
+            tracing::trace!(target: "cellar::raft::pipeline",
+                submit = matches!(request.command, Command::Submit(..)),
+                queued = self.deferred.len(), eligible = self.owner.pipeline_ready(0),
+                "producer queued during append");
+        }
         self.deferred.push_back(request);
         self.observe_settlement_wait(log);
     }
@@ -248,11 +258,58 @@ impl Group {
         result
     }
 
+    fn higher_term_queued(&self, term: u64) -> bool {
+        self.deferred.iter().any(|request| {
+            matches!(
+                &request.command,
+                Command::Step(peer) | Command::Checkpoint(peer, _) if peer.term > term
+            )
+        })
+    }
+
+    /// Keep FIFO order among requests. A previous append can leave redundant
+    /// responses in front of the next producer. Leave those responses queued
+    /// without passing any read, control request or higher-term evidence.
+    fn pipeline_request(&self) -> Option<usize> {
+        use crate::application::consensus::group_protocol::CellGroupEntry;
+        use ::raft::prelude::MessageType::{MsgAppendResponse, MsgHeartbeatResponse};
+        if self.retiring
+            || self.pending.is_some()
+            || self.settled.is_some()
+            || self.covered.is_some()
+            || self.park_write.is_some()
+            || !self.owner.replication_admitted()
+        {
+            return None;
+        }
+        let index = self.deferred.iter().position(|request| {
+            !matches!(
+                &request.command,
+                Command::Step(peer) if !peer.reject &&
+                    matches!(peer.get_msg_type(), MsgAppendResponse | MsgHeartbeatResponse)
+            )
+        })?;
+        let bytes = match &self.deferred[index].command {
+            Command::IndependentCell(_) => 0,
+            Command::Submit(prepared, _) if CellGroupEntry::is_mutation(prepared.bytes()) => {
+                prepared.bytes().len()
+            }
+            _ => return None,
+        };
+        let term = self.owner.apply_progress().ok()?.term.get();
+        if self.higher_term_queued(term) {
+            return None;
+        }
+        self.owner.pipeline_ready(bytes).then_some(index)
+    }
+
     fn wake(&mut self, history: GroupHistory, order: &mut VecDeque<GroupHistory>) {
         if !self.queued
             && (!self.owner.waiting()
                 || self.failed.is_some()
                 || self.owner.replication_pending()
+                || self.pipeline_request().is_some()
+                || (self.completion.is_some() && self.owner.replicated_apply())
                 || (self.pending.is_some() || self.settled.is_some())
                     && self.owner.replication_admitted())
         {
@@ -993,6 +1050,26 @@ impl Worker {
             let _ = answer.send(Ok(Response::Unit));
             return;
         }
+        // Resolve same-term replication while the leader's own append waits
+        // for disk. Keep every other protocol change on the ordered path.
+        if let Command::AdmitStep(message) | Command::Step(message) = &mut request.command {
+            if group.owner.can_step_append_response(message)
+                && !group.higher_term_queued(message.term)
+            {
+                if let Err(error) = group.owner.validate_message(message) {
+                    reply(request, Err(error));
+                    return;
+                }
+                let result = group.owner.step_append_response(std::mem::take(message));
+                if let Err(error) = &result {
+                    group.fail(error.clone());
+                }
+                reply(request, result.map(|()| Response::Unit));
+                group.wake(history, &mut self.order);
+                self.refresh(history);
+                return;
+            }
+        }
         let admission_only = match &request.command {
             Command::AdmitStep(message) => {
                 if let Err(error) = group.owner.validate_message(message) {
@@ -1281,9 +1358,12 @@ impl Worker {
                         made = true;
                     }
                 }
-                if collect && group.owner.idle() && group.pending.is_none() {
+                let pipeline = group.pipeline_request();
+                if collect && (group.owner.idle() || pipeline.is_some()) && group.pending.is_none()
+                {
                     let collecting_reads = group.read_collection_remaining != 0;
-                    if group.tick
+                    if pipeline.is_none()
+                        && group.tick
                         && tick_first(
                             &mut group.tick_yielded,
                             group.deferred.front().map(|request| &request.command),
@@ -1302,7 +1382,17 @@ impl Worker {
                             Err(error) => group.fail(error),
                         }
                     } else if group.can_admit_front() {
-                        let request = group.pop_deferred().expect("admissible deferred request");
+                        let request = if let Some(index) = pipeline {
+                            if index < group.read_collection_remaining {
+                                group.read_collection_remaining -= 1;
+                            }
+                            group
+                                .deferred
+                                .remove(index)
+                                .expect("checked pipeline request")
+                        } else {
+                            group.pop_deferred().expect("admissible deferred request")
+                        };
                         let Request {
                             command,
                             reply: answer,

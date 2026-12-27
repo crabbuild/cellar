@@ -582,8 +582,7 @@ impl CellReconciliationAuthority {
         let position = self.leaf.last_mutation;
         Ok(cache.serving_commit() >= position.index.get()
             && cache
-                .entries
-                .get(&position.index.get())
+                .serving_entry(position.index.get())
                 .is_some_and(|entry| {
                     entry.term == position.term.get() && entry.data.as_ref() == bytes
                 }))
