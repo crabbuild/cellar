@@ -1,6 +1,8 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! Durable entity write workload for the RustFS performance harness.
+//! `CELLAR_PERF_PRIMITIVES=true` adds the routes of `cell_primitives.rs`.
+#![recursion_limit = "256"]
 
 use anyhow::{bail, Result};
 use cellar::sdk::http::{Response, Url};
@@ -8,6 +10,7 @@ use cellar::sdk::{Application, Cell, Context, HandlerFuture, Invocation, Output,
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
+mod cell_primitives;
 mod deployment;
 mod embedded;
 mod object_clients;
@@ -96,7 +99,17 @@ fn application(node: Arc<str>) -> Result<Arc<dyn Application>> {
     Ok(Arc::new(registry))
 }
 
+fn primitives(node: Arc<str>) -> Result<Arc<dyn Application>> {
+    let registry = cell_primitives::registry(move || {
+        Arc::new(Entity { node: node.clone() }) as Arc<dyn Cell>
+    })?;
+    Ok(Arc::new(registry))
+}
+
 fn main() -> Result<()> {
+    if embedded::setting("CELLAR_PERF_PRIMITIVES", false)? {
+        return embedded::run(cell_primitives::graph(), primitives);
+    }
     embedded::run(deployment::graph(), application)
 }
 
