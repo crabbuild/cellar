@@ -1,6 +1,11 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! One offline command per child process. Never retry an interrupted call.
+//! A single invocation owns a worker process and its private Ethernet port.
+//! The calling cell retains all durable keys and gateway authorization.
+mod link;
+mod session;
+mod wire;
+
 use super::{command::CommandIo, Job, ResourceLimit};
 use crate::{Cancelled, Validation};
 use anyhow::{ensure, Context as _, Result};
@@ -34,7 +39,7 @@ struct Request {
     io: Box<CommandIo>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Reply {
     exit_code: i64,
@@ -42,7 +47,7 @@ struct Reply {
     stderr: Vec<u8>,
 }
 
-/// Run disposable offline jobs in fresh supervised processes. Supply a trusted
+/// Run commands in fresh supervised processes. Supply a trusted
 /// absolute worker executable, pinned kernel and private compiler cache. The
 /// process boundary does not replace OS resource controls or a tenant sandbox.
 pub struct IsolatedWorker {
@@ -100,8 +105,8 @@ impl IsolatedWorker {
         })
     }
 
-    /// Execute with bounded stdin, files and buffered output. Network grants,
-    /// persistent disks and live streams require the embedded provider.
+    /// Run a buffered offline command. For policy-controlled networking or
+    /// durable state use Unkernel::run_isolated or Workspace::run_isolated.
     pub async fn run(&self, context: &Context, mut job: Job) -> Result<ExecOutput> {
         let authority = context.container_provider_authority()?;
         ensure!(
@@ -127,6 +132,26 @@ impl IsolatedWorker {
             command: job.command,
         })?;
         ensure!(frame.len() <= FRAME, Validation);
+        let (command, slot) = self.command()?;
+        let cancelled = async {
+            if let Some(signal) = signal {
+                signal.cancelled().await
+            } else {
+                std::future::pending().await
+            }
+        };
+        authority.before_effect(context).await?;
+        let result = asyncrt::select_biased! { "abort and expiry take priority over a late worker reply";
+            _ = cancelled => Err(Cancelled{before_dispatch:false}.into()),
+            _ = asyncrt::sleep(self.lifetime) => Err(super::CommandTimeout.into()),
+            value = exchange(command,slot,frame,None,FRAME) => value,
+        };
+        authority.check(context)?;
+        let reply: Reply = serde_json::from_slice(&result?)?;
+        reply.checked(limit)
+    }
+
+    fn command(&self) -> Result<(Command, OwnedSemaphorePermit)> {
         let slot = self
             .slots
             .clone()
@@ -141,21 +166,7 @@ impl IsolatedWorker {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        let cancelled = async {
-            if let Some(signal) = signal {
-                signal.cancelled().await
-            } else {
-                std::future::pending().await
-            }
-        };
-        authority.before_effect(context).await?;
-        let result = asyncrt::select_biased! { "abort and expiry take priority over a late worker reply";
-            _ = cancelled => Err(Cancelled{before_dispatch:false}.into()),
-            _ = asyncrt::sleep(self.lifetime) => Err(super::CommandTimeout.into()),
-            value = exchange(command,slot,frame,limit) => value,
-        };
-        authority.check(context)?;
-        result
+        Ok((command, slot))
     }
 
     /// Decode the private worker protocol for the companion executable.
@@ -175,54 +186,67 @@ async fn exchange(
     mut command: Command,
     slot: OwnedSemaphorePermit,
     frame: Vec<u8>,
+    network: Option<super::Network>,
     limit: usize,
-) -> Result<ExecOutput> {
-    let mut child = asyncrt::try_blocking(move || {
+) -> Result<Vec<u8>> {
+    let (mut child, socket) = asyncrt::try_blocking(move || {
         let scratch = tempfile::tempdir()?;
-        command
+        let socket = link::bind_host(network, scratch.path())?;
+        let process = command
             .current_dir(scratch.path())
             .env("TMPDIR", scratch.path())
-            .spawn()
-            .map(|process| Guard {
+            .spawn()?;
+        Ok::<_, anyhow::Error>((
+            Guard {
                 _scratch: scratch,
                 process,
                 _slot: slot,
-            })
+            },
+            socket,
+        ))
     })?
     .await??;
-    let mut stdin =
-        ChildStdin::from_std(child.process.stdin.take().context("missing worker input")?)?;
-    let stdout = ChildStdout::from_std(
-        child
-            .process
-            .stdout
-            .take()
-            .context("missing worker output")?,
-    )?;
-    stdin.write_all(&frame).await?;
-    drop(stdin);
-    let mut bytes = Vec::new();
-    stdout
-        .take((FRAME + 1) as u64)
-        .read_to_end(&mut bytes)
-        .await?;
-    ensure!(bytes.len() <= FRAME, "worker reply exceeds limit");
-    // Keep waiting cancellable even if a worker closes stdout and hangs.
-    loop {
-        if let Some(status) = child.process.try_wait()? {
-            ensure!(status.success(), "Linux worker failed ({status})");
-            break;
+    let transfer = async {
+        let mut stdin =
+            ChildStdin::from_std(child.process.stdin.take().context("missing worker input")?)?;
+        let stdout = ChildStdout::from_std(
+            child
+                .process
+                .stdout
+                .take()
+                .context("missing worker output")?,
+        )?;
+        stdin.write_all(&frame).await?;
+        drop(stdin);
+        let mut bytes = Vec::new();
+        stdout
+            .take((limit + 1) as u64)
+            .read_to_end(&mut bytes)
+            .await?;
+        ensure!(bytes.len() <= limit, "worker reply exceeds limit");
+        // Keep waiting cancellable even if a worker closes stdout and hangs.
+        loop {
+            if let Some(status) = child.process.try_wait()? {
+                ensure!(status.success(), "Linux worker failed ({status})");
+                break;
+            }
+            asyncrt::sleep(Duration::from_millis(2)).await;
         }
-        asyncrt::sleep(Duration::from_millis(2)).await;
+        Ok(bytes)
+    };
+    link::drive(socket, transfer).await
+}
+
+impl Reply {
+    fn checked(self, limit: usize) -> Result<ExecOutput> {
+        ensure!(
+            self.stderr.len() + self.stdout.len() <= limit,
+            "worker output exceeds limit"
+        );
+        Ok(ExecOutput {
+            exit_code: self.exit_code,
+            stdout: self.stdout,
+            stderr: self.stderr,
+        })
     }
-    let reply: Reply = serde_json::from_slice(&bytes)?;
-    ensure!(
-        reply.stderr.len() + reply.stdout.len() <= limit,
-        "worker output exceeds limit"
-    );
-    Ok(ExecOutput {
-        exit_code: reply.exit_code,
-        stdout: reply.stdout,
-        stderr: reply.stderr,
-    })
 }

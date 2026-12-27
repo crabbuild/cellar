@@ -348,6 +348,16 @@ impl Account {
         .err()
     }
 
+    pub(super) fn admit_process(self) -> Result<Arc<Lease>> {
+        // Per-thread samples in this process cannot meter a child. Never
+        // silently skip a configured CPU budget on a different backend.
+        ensure!(
+            self.host.limits.cpu.is_none() && self.host.limits.rate.is_none(),
+            "worker processes require OS CPU limits instead of in-process CPU sampling"
+        );
+        self.admit(96, 1)
+    }
+
     pub(super) fn admit(self, mib: u32, cpus: u32) -> Result<Arc<Lease>> {
         let allocation = Allocation::guest(mib, cpus);
         self.reserve(allocation)?;

@@ -6,14 +6,21 @@ mod host;
 use anyhow::{ensure, Context as _, Result};
 use cellar::sdk::{http::Response, Cell, Context, HandlerFuture, Invocation, Output};
 use cellar_container::{
-    unkernel::{Config, Image, IsolatedWorker, Job, Unkernel},
+    unkernel::{
+        Config, Gateway, Image, IsolatedWorker, Job, RuntimeLimits, Unkernel, WorkspaceFenced,
+    },
     Ownership,
 };
 use host::{Host, CLASS};
 use serde_json::json;
-use std::{io::Read, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    io::{Read, Write},
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
-struct Probe(Arc<IsolatedWorker>);
+struct Probe(Arc<IsolatedWorker>, Arc<Unkernel>, u16);
 
 impl Cell for Probe {
     fn invoke(self: Arc<Self>, ctx: Context, event: Invocation) -> HandlerFuture<Output> {
@@ -36,8 +43,99 @@ impl Cell for Probe {
                 )
                 .await?;
             ensure!(out.exit_code == 0 && out.stdout == b"Linux\n");
+            let provider = &self.1;
+            let fetch = format!("wget -T 5 -qO- http://worker.test:{}/", self.2);
+            let shell = |script: &str| Job::new(["sh", "-ec", script]);
+            let out = provider
+                .run_isolated(&ctx, &self.0, shell(&fetch).gateway())
+                .await?;
+            ensure!(out.exit_code == 0 && out.stdout == b"ready", "{out:?}");
+            let mut ws = provider.create_workspace(&ctx, "session").await?;
+            let out = ws
+                .run_isolated(&ctx, &self.0, shell("echo parent >/tmp/id"))
+                .await?;
+            ensure!(out.exit_code == 0 && ws.generation() == 1 && !ws.resident());
+            let mut stale = ws;
+            let mut ws = provider.workspace(&ctx, "session").await?;
+            let err = stale
+                .run_isolated(&ctx, &self.0, shell("exit 1"))
+                .await
+                .unwrap_err();
+            ensure!(err.is::<WorkspaceFenced>());
+            let out = ws
+                .run_isolated(
+                    &ctx,
+                    &self.0,
+                    shell(&format!("cat /tmp/id; {fetch}")).gateway(),
+                )
+                .await?;
+            ensure!(
+                out.exit_code == 0 && out.stdout == b"parent\nready",
+                "{out:?}"
+            );
+            let out = ws
+                .run_isolated(&ctx, &self.0, shell("echo lost >/tmp/id; exit 7"))
+                .await?;
+            ensure!(out.exit_code == 7 && ws.generation() == 2);
+            let out = ws
+                .run_isolated(
+                    &ctx,
+                    &self.0,
+                    shell("test ! -s /etc/resolv.conf; cat /tmp/id"),
+                )
+                .await?;
+            ensure!(out.exit_code == 0 && out.stdout == b"parent\n" && ws.generation() == 3);
+            let stats = provider.network_stats(&ctx)?;
+            ensure!(
+                stats.leases >= 2
+                    && stats.dns_queries >= 2
+                    && stats.tcp_connections == 2
+                    && stats.active_flows == 0,
+                "{stats:?}"
+            );
+            provider.revoke_gateway(&ctx.identity().context("identity")?.scope)?;
+            ensure!(ws
+                .run_isolated(&ctx, &self.0, shell(&fetch).gateway())
+                .await
+                .is_err());
+            ensure!(ws.generation() == 3);
+            ws.delete(&ctx).await?;
+            ensure!(
+                provider
+                    .resource_usage()
+                    .context("missing account")?
+                    .memory_bytes
+                    == 0
+            );
             Ok(Output::Http(
                 Response::from_json(&json!("passed"))?.into_http(&ctx)?,
+            ))
+        })
+    }
+}
+
+struct Private {
+    provider: Arc<Unkernel>,
+    input: Mutex<Option<Vec<u8>>>,
+    output: Arc<Mutex<Option<Vec<u8>>>>,
+}
+
+impl Cell for Private {
+    fn invoke(self: Arc<Self>, ctx: Context, event: Invocation) -> HandlerFuture<Output> {
+        Box::pin(async move {
+            if !matches!(event, Invocation::Fetch(_)) {
+                return Ok(Output::Done);
+            }
+            let bytes = self
+                .input
+                .lock()
+                .unwrap()
+                .take()
+                .context("worker already used")?;
+            let out = IsolatedWorker::serve(&ctx, &self.provider, bytes).await?;
+            *self.output.lock().unwrap() = Some(out);
+            Ok(Output::Http(
+                Response::from_json(&json!("completed"))?.into_http(&ctx)?,
             ))
         })
     }
@@ -88,8 +186,10 @@ fn main() -> Result<()> {
     let cache = PathBuf::from(args.next().context("cache")?);
     let seconds: u64 = args.next().context("lifetime")?.to_string_lossy().parse()?;
     ensure!(kernel.is_absolute() && cache.is_absolute() && (1..=86400).contains(&seconds));
-    if let Some(flag) = args.next() {
-        ensure!(flag == "--self-test" && args.next().is_none());
+    let flag = args.next();
+    ensure!(args.next().is_none());
+    if flag.as_deref() == Some(std::ffi::OsStr::new("--self-test")) {
+        let image = Arc::new(Image::compile_cached(&std::fs::read(&kernel)?, &cache)?);
         let worker = Arc::new(IsolatedWorker::new(
             CLASS,
             std::env::current_exe()?,
@@ -104,41 +204,99 @@ fn main() -> Result<()> {
             .enable_all()
             .build()?
             .block_on(async {
-                let host = Host::start(directory.path().into(), 1, seconds * 2 + 10, move || {
-                    Arc::new(Probe(worker.clone()))
+                use tokio::io::{AsyncReadExt,AsyncWriteExt};
+                let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+                let port=listener.local_addr()?.port();
+                let scope=cellar::native::cell_id::Namespace::new(CLASS,
+                    format!("cells:v1:{}:{}:{CLASS}",host::NAME.len(),host::NAME))
+                    .id_from_name("test").scope();
+                let policy=Gateway::default().allow_tcp("worker.test", format!("127.0.0.1:{port}").parse()?)?;
+                let config=Config::wasmtime(CLASS,image,Ownership::LocalChecksAndExpiry)?
+                    .allow_gateway(&scope,policy)?.checkpoint_key([41;32])
+                    .resource_limits(RuntimeLimits::default().max_vcpus(1).total_memory_mib(512))?;
+                let provider=Arc::new(Unkernel::new(config));
+                let host = Host::start(directory.path().into(), 1, seconds * 8 + 10, move || {
+                    Arc::new(Probe(worker.clone(),provider.clone(),port))
                 })
                 .await?;
-                let result = host.call("test", "POST", Default::default()).await;
+                let serve=async {
+                    for _ in 0..2 {
+                        let (mut socket,_)=listener.accept().await?;
+                        let mut request=Vec::new();
+                        while !request.ends_with(b"\r\n\r\n"){
+                            ensure!(request.len()<4096);
+                            request.push(socket.read_u8().await?);
+                        }
+                        ensure!(request.starts_with(b"GET / HTTP/"));
+                        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nready").await?;
+                        socket.shutdown().await?;
+                    }
+                    Ok::<_,anyhow::Error>(())
+                };
+                let result=tokio::time::timeout(Duration::from_secs(seconds*8+20),async{
+                    tokio::try_join!(host.call("test","POST",Default::default()),serve)
+                }).await;
                 host.shutdown().await?;
-                ensure!(result? == "passed");
+                ensure!(result??.0 == "passed");
                 Ok(())
             });
     }
+    let session = flag.as_deref() == Some(std::ffi::OsStr::new("--session"));
+    ensure!(flag.is_none() || session);
     #[cfg(unix)]
     restrict(seconds)?;
     let mut bytes = Vec::new();
     std::io::stdin()
-        .take((5 << 20) + 1)
+        .take(if session {
+            IsolatedWorker::SESSION_LIMIT as u64 + 1
+        } else {
+            (5 << 20) + 1
+        })
         .read_to_end(&mut bytes)?;
-    let job = IsolatedWorker::decode(&bytes)?;
+    let job = if session {
+        None
+    } else {
+        Some(IsolatedWorker::decode(&bytes)?)
+    };
     let image = Image::compile_cached(&std::fs::read(kernel)?, &cache)?;
     let config = Config::wasmtime(CLASS, Arc::new(image), Ownership::LocalChecksAndExpiry)?
         .limits(1, 96, Duration::from_secs(seconds))?;
     let runtime = Arc::new(Unkernel::new(config));
     let directory = tempfile::tempdir()?;
+    let output = Arc::new(Mutex::new(None));
+    let pipe = output.clone();
+    let input = Mutex::new(Some(bytes));
     let response = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()?
         .block_on(async {
             let host = Host::start(directory.path().into(), 1, seconds, move || {
-                Arc::new(Worker(runtime.clone(), job.clone()))
+                if let Some(job) = job.clone() {
+                    Arc::new(Worker(runtime.clone(), job))
+                } else {
+                    Arc::new(Private {
+                        provider: runtime.clone(),
+                        input: Mutex::new(input.lock().unwrap().take()),
+                        output: pipe.clone(),
+                    })
+                }
             })
             .await?;
             let outcome = host.call("worker", "POST", Default::default()).await;
             host.shutdown().await?;
             outcome
         })?;
+    if session {
+        ensure!(response == "completed");
+        let bytes = output
+            .lock()
+            .unwrap()
+            .take()
+            .context("missing session output")?;
+        std::io::stdout().lock().write_all(&bytes)?;
+        return Ok(());
+    }
     cellar::cli_output::Output::new(cellar::cli_output::Format::Text)
         .line(format_args!("{response}"))?;
     Ok(())
