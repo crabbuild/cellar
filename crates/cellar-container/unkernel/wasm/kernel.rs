@@ -26,8 +26,6 @@ use wasmtime::{
 pub(in crate::unkernel) const HASH: &str =
     "462be42ae29e3b0797dbb49fd55bf1a092d8b7f31c4dcd781c42038edd52d61b";
 
-const SET_R: &str = "ffa97f46e8530b18dd949fd2c2df3ae2519d7ed8e3f4673e2ed754f82998db6c";
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Profile {
     Portable,
@@ -40,7 +38,6 @@ enum Profile {
 pub struct Image {
     cpus: u32,
     hardware: bool,
-    hardware_checkpoints: bool,
     #[cfg(feature = "unkernel-hvf")]
     native: Arc<super::hvf::Control>,
     engine: Engine,
@@ -53,6 +50,10 @@ pub struct Image {
     initial: Vec<(usize, Vec<u8>)>,
     cache_hit: bool,
     rewrite_hit: bool,
+    digest: &'static str,
+    hardware_checkpoints: bool,
+    #[cfg(feature = "unkernel-hvf")]
+    profile: Profile,
 }
 
 impl Image {
@@ -122,7 +123,7 @@ impl Image {
     #[cfg(feature = "unkernel-hvf")]
     pub fn with_hvf_checkpoints(mut self) -> Result<Self> {
         ensure!(
-            self.hardware
+            self.profile == Profile::Hardware
                 && self.cpus == 1
                 && self.kernel.get_export("kw_resume").is_some()
                 && self.kernel.get_export("kw_abi_version").is_some()
@@ -141,16 +142,12 @@ impl Image {
     }
 
     pub(in crate::unkernel) fn digest(&self) -> &'static str {
-        if self.hardware {
-            SET_R
-        } else {
-            HASH
-        }
+        self.digest
     }
 
     pub(in crate::unkernel) fn bind_backend(&self, binding: &mut Vec<u8>) {
         #[cfg(feature = "unkernel-hvf")]
-        if self.hardware {
+        if self.profile == Profile::Hardware {
             use wasmkernel_lane::contract::{KW_ABI_VERSION, WKCPU_VERSION};
             binding.extend_from_slice(b"\0hvf-aarch64\0");
             binding.extend_from_slice(&KW_ABI_VERSION.to_le_bytes());
@@ -195,6 +192,7 @@ impl Image {
         #[cfg(not(feature = "unkernel-hvf"))]
         let hardware = false;
 
+        const SET_R: &str = "ffa97f46e8530b18dd949fd2c2df3ae2519d7ed8e3f4673e2ed754f82998db6c";
         let expected = if hardware { SET_R } else { HASH };
         ensure!(
             hex::encode(Sha256::digest(bytes)) == expected,
@@ -394,7 +392,6 @@ impl Image {
         Ok(Self {
             cpus,
             hardware,
-            hardware_checkpoints: false,
             #[cfg(feature = "unkernel-hvf")]
             native: Arc::default(),
             engine,
@@ -404,6 +401,10 @@ impl Image {
             template: template.context("missing kwdata template")?,
             initial,
             rewrite_hit,
+            digest: expected,
+            hardware_checkpoints: false,
+            #[cfg(feature = "unkernel-hvf")]
+            profile,
             cache_hit: cache.is_some_and(|c| c.cache_hits() > 0),
         })
     }
