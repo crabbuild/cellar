@@ -83,7 +83,7 @@ SHARDS = (
     --bin=cellar-native-websocket --bin=cellar-perf-baseline --bin=cellar-perf-cell-group
     --bin=cellar-perf-cells --bin=cellar-perf-fault-cells --bin=cellar-perf-load --bin=cellar-perf-raft
     --bin=cellar-perf-storage --bin=cellar-primitive-coverage --bin=cellar-primitive-port-controller
-    --bin=cellar-raft-counter --bin=cellar-raft-effects --bin=cellar-rpc-codegen
+    --bin=cellar-raft-counter --bin=cellar-raft-effects --bin=cellar-rpc-codegen --bin=cellar-sandboxd
     --bin=cellar-streaming-example --bin=cellar-xtask --bin=export-openapi --bin=fleetcare-daemon
     --bin=fleetcare-embedded --bin=fleetcare-load --bin=fleetcare-publish --bin=fleetcare-raft
     --test=alarm_reset --test=application --test=bindings --test=body --test=builder --test=call_order
