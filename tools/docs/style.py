@@ -39,7 +39,7 @@ DIAGRAM = re.compile(r'!\[[^\]]*\]\([^)]+\.svg\)|[─│┌└▼►→]|-->|[+|
 def documents():
     """Every maintained Markdown file, including ones not yet added to Git."""
     found = list(ROOT.glob('*.md'))
-    for directory in ('docs', 'crates', 'examples', 'packages', 'tools'):
+    for directory in ('docs', 'crates', 'examples', 'packages', 'tools', '.agents/skills', '.claude/agents'):
         for folder, folders, files in os.walk(ROOT / directory):
             folders[:] = [name for name in folders if name not in SKIPPED_FOLDERS]
             found += [Path(folder) / name for name in files

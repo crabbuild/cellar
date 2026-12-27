@@ -57,6 +57,34 @@ CI also lints every target, and runs the quick tests that
 [Testing and qualification](docs/19-testing-qualification.md) maps each kind of change
 to its tests, including the fleet, container and fault campaigns.
 
+## Work with a coding agent
+
+Choose a [project skill](AGENTS.md#larger-changes) in a fresh session. Claude Code
+uses `/cellar-change` and Codex uses `$cellar-change`. Give the agent an outcome,
+what must stay true and a way to check it.
+
+> Use cellar-verify to check that a native counter survives restart without
+> touching my local state. Show me what you ran and what this proves.
+
+Ask `cellar-mapper` to trace the relevant code before a redesign. For an
+independent check, give `cellar-verifier` the claim and revision. Both roles
+leave source edits to the author.
+
+To opt into the [Stop checks](tools/agent_stop.py), review the project hook
+in [Claude Code](.claude/settings.json) or [Codex](.codex/hooks.json) and
+trust it in the client if prompted. Start a session from a clean baseline.
+
+```sh
+CELLAR_AGENT_CHECKS=1 claude
+# or
+CELLAR_AGENT_CHECKS=1 codex
+```
+
+The hook checks tracked changes against HEAD for whitespace errors and runs
+the documentation tests and checker. A failure requests one follow-up. Run
+affected tests separately. CI checks the shared skill links and agent files
+with `python3 tools/test_agent_workflows.py`.
+
 ## Open a pull request
 
 - Keep it to one change, and say what behavior changes and why.

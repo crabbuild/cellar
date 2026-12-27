@@ -74,12 +74,13 @@ jobs:
         with:
           shared-key: repository
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Check formatting, module layout, and documentation
+      - name: Check formatting, module layout, documentation and agent workflows
         run: |
           cargo format --check
           cargo check-layout
           python3 tools/docs/test_docs.py
           python3 tools/docs/check.py
+          python3 tools/test_agent_workflows.py
       - name: Check native dependencies and test assignments
         run: |
           python3 tools/check_native_dependencies.py
