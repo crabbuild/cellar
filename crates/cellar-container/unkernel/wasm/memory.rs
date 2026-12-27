@@ -178,14 +178,18 @@ impl Tracker {
             saved.reused_bytes = reused;
             return Ok(saved);
         }
-        let mut saved = Memory::full(memory, &free, bits, account)?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(flags) = flags {
-            saved.freeze()?;
-            if let Some(image) = &saved.image {
-                self.arm(image, flags, &free, bits)?;
+            if let Some(saved) = Memory::capture_backed(memory, &free, bits, &account)? {
+                if let Some(image) = &saved.image {
+                    self.arm(image, flags, &free, bits)?;
+                }
+                return Ok(saved);
             }
         }
-        Ok(saved)
+        // A host may forbid sealed files. The guest remains parked so a
+        // failed backing can be dropped before the portable fallback scan.
+        Memory::full(memory, &free, bits, account)
     }
 }
 
@@ -216,21 +220,52 @@ fn retain_pages(
     offset: usize,
     bytes: &[u8],
 ) -> Result<()> {
+    nonzero(offset, bytes, &mut |at, data| {
+        runs.push((at, Payload::copy(account, data)?));
+        Ok(())
+    })
+}
+
+fn nonzero(
+    offset: usize,
+    bytes: &[u8],
+    write: &mut impl FnMut(usize, &[u8]) -> Result<()>,
+) -> Result<()> {
     let mut start = None;
     for (i, page) in bytes.chunks(PAGE).enumerate() {
         let at = i * PAGE;
         if page == &ZERO[..page.len()] {
             if let Some(begin) = start.take() {
-                runs.push((offset + begin, Payload::copy(account, &bytes[begin..at])?));
+                write(offset + begin, &bytes[begin..at])?;
             }
         } else {
             start.get_or_insert(at);
         }
     }
     if let Some(begin) = start {
-        runs.push((offset + begin, Payload::copy(account, &bytes[begin..])?));
+        write(offset + begin, &bytes[begin..])?;
     }
     Ok(())
+}
+
+fn scan(
+    memory: &SharedMemory,
+    free: &[u8],
+    bits: usize,
+    mut write: impl FnMut(usize, &[u8]) -> Result<()>,
+) -> Result<usize> {
+    let mut buffer = vec![0; ZERO.len()];
+    let mut read = 0;
+    for range in pages(memory.data_size(), free, bits) {
+        read += range.len();
+        let end = range.end;
+        for at in range.step_by(ZERO.len()) {
+            let bytes = &mut buffer[..(end - at).min(ZERO.len())];
+            host::read_into(memory, at, bytes)?;
+            nonzero(at, bytes, &mut write)?;
+        }
+    }
+    Ok(read)
 }
 
 impl Memory {
@@ -264,6 +299,45 @@ impl Memory {
         Ok(())
     }
 
+    // Charge each run before touching its backing. A budget refusal is an
+    // error, never a reason to retry with an unmetered allocation.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn capture_backed(
+        memory: &SharedMemory,
+        free: &[u8],
+        bits: usize,
+        account: &Option<Account>,
+    ) -> Result<Option<Self>> {
+        let size = memory.data_size();
+        let Some(mut builder) = cow::Builder::new(size) else {
+            return Ok(None);
+        };
+        let mut charge = Pages::new(account.clone());
+        let mut valid = true;
+        let read = scan(memory, free, bits, |at, bytes| {
+            if valid {
+                charge.grow(bytes.len())?;
+                valid = builder.write(at, bytes).is_some();
+            }
+            Ok(())
+        })?;
+        if !valid {
+            return Ok(None);
+        }
+        let Some(image) = builder.finish(charge) else {
+            return Ok(None);
+        };
+        let runs = image
+            .ranges
+            .iter()
+            .map(|r| (r.start, image.data.slice(r.clone())))
+            .collect();
+        let mut saved = Self::new(size, runs, account.clone());
+        saved.image = Some(image);
+        saved.read_bytes = read;
+        Ok(Some(saved))
+    }
+
     fn full(
         memory: &SharedMemory,
         free: &[u8],
@@ -272,17 +346,10 @@ impl Memory {
     ) -> Result<Self> {
         let size = memory.data_size();
         let mut runs = Vec::new();
-        let mut buffer = vec![0; ZERO.len()];
-        let mut read = 0;
-        for range in pages(size, free, bits) {
-            read += range.len();
-            let end = range.end;
-            for at in range.step_by(ZERO.len()) {
-                let bytes = &mut buffer[..(end - at).min(ZERO.len())];
-                host::read_into(memory, at, bytes)?;
-                retain_pages(&mut runs, &account, at, bytes)?;
-            }
-        }
+        let read = scan(memory, free, bits, |at, data| {
+            runs.push((at, Payload::copy(&account, data)?));
+            Ok(())
+        })?;
         let mut saved = Self::new(size, runs, account);
         saved.read_bytes = read;
         Ok(saved)

@@ -420,6 +420,9 @@ impl Drop for Pages {
     }
 }
 
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(super) use tests::account as test_account;
+
 #[cfg(test)]
 #[path = "../governor_tests.rs"]
 mod tests;
