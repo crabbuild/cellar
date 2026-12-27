@@ -10,6 +10,7 @@ use crate::engine_api::HttpResponse;
 use crate::node_lifecycle::FenceReport;
 use crate::ownership_store::{now_ms, BucketOwnership, LeaseCasError};
 use crate::peer_auth::{self, PeerAuth};
+use crate::peer_lease;
 use crate::runtime::sandbox_execution::NativePlacement;
 use crate::runtime::RuntimeManager;
 use crate::ws_registry::WsBatch;
@@ -3712,10 +3713,12 @@ impl Actor {
                     )
                 });
             }
-            Effect::RefreshNodeLease { op, owner } => {
+            Effect::RefreshNodeLease { op, owner, addr } => {
                 let ownership = self.ownership.clone();
+                let (http, auth) = (self.peer_http.clone(), self.peer_auth.clone());
                 out.spawn_scoped(async move {
-                    let result = ownership.read_node_lease(&owner).await;
+                    let stored = ownership.read_node_lease(&owner);
+                    let result = peer_lease::refresh(&http, &auth, &owner, &addr, stored).await;
                     CompletedEffect::plain(Event::NodeLeaseRefreshed {
                         op,
                         now_ms: now_ms(),

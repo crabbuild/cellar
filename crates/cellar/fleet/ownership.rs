@@ -174,6 +174,19 @@ enum CapacitySampleWire {
 }
 
 impl NodeLeaseWire {
+    pub(crate) fn into_record(self, etag: String) -> NodeLeaseRecord {
+        NodeLeaseRecord {
+            lineage: Some(self.lineage),
+            log_state: log_state_from_wire(&self.log),
+            node: self.node,
+            addr: self.addr,
+            expires_ms: self.expires_ms,
+            peer_protocol: self.peer_protocol,
+            generation: self.generation,
+            etag,
+        }
+    }
+
     fn into_capacity_peer(self) -> CapacityPeer {
         CapacityPeer {
             native_container_slots: self.load.native_container_slots,
@@ -587,6 +600,14 @@ pub fn node_is_shedding() -> bool {
         .is_some_and(|load| load.pressured.load(std::sync::atomic::Ordering::Relaxed))
 }
 
+/// This node's lease record while the lease runs, for a peer that asks.
+pub(crate) fn live_lease() -> Option<bytes::Bytes> {
+    let load = crate::asyncrt::services().node_load()?;
+    let lease = load.lease.lock().unwrap();
+    let (expires_ms, record) = lease.as_ref()?;
+    (*expires_ms > now_ms()).then(|| record.clone())
+}
+
 #[derive(Debug, Default)]
 pub struct LiveLoad {
     /// Keep telemetry together: a torn RSS/in-use pair reads as allocator retention.
@@ -618,6 +639,8 @@ pub struct LiveLoad {
     /// Set for the rest of the process once a drain begins, so a peer never
     /// hands a cell to a node that is giving its own away.
     pub draining: AtomicBool,
+    /// This node's lease record as the store last confirmed it, and its expiry.
+    lease: Mutex<Option<(u64, bytes::Bytes)>>,
 }
 
 impl LiveLoad {
@@ -1572,6 +1595,8 @@ impl BucketOwnership {
             log,
         })
         .map_err(|error| LeaseCasError::NotCommitted(error.into()))?;
+        let body = bytes::Bytes::from(body);
+        let lease = (record.expires_ms, body.clone());
         let etag = match &guard {
             CasGuard::Absent => None,
             CasGuard::Match(etag) => Some(etag.clone()),
@@ -1615,6 +1640,7 @@ impl BucketOwnership {
         })?;
         match applied {
             Some(etag) => {
+                *self.live.lease.lock().unwrap() = Some(lease);
                 self.applied.send_replace((etag.clone(), log_seq));
                 Ok(LeaseCasOutcome::Applied { etag })
             }
@@ -1818,16 +1844,7 @@ pub(crate) async fn load_node_lease(
     let key = format!("nodes/{owner}.json");
     Ok(load_json::<NodeLeaseWire>(bucket, &key)
         .await?
-        .map(|(lease, etag)| NodeLeaseRecord {
-            lineage: Some(lease.lineage),
-            log_state: log_state_from_wire(&lease.log),
-            node: lease.node,
-            addr: lease.addr,
-            expires_ms: lease.expires_ms,
-            peer_protocol: lease.peer_protocol,
-            generation: lease.generation,
-            etag,
-        }))
+        .map(|(lease, etag)| lease.into_record(etag)))
 }
 
 async fn published_sample(bucket: &Bucket) -> anyhow::Result<Option<CapacitySample>> {

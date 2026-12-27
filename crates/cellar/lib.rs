@@ -233,6 +233,8 @@ pub mod otlp;
 pub mod ownership_store;
 #[path = "fleet/peer/auth.rs"]
 pub mod peer_auth;
+#[path = "fleet/peer/lease.rs"]
+pub(crate) mod peer_lease;
 #[path = "fleet/peer/probe.rs"]
 pub mod peer_probe;
 #[path = "runtime/workers/pool.rs"]

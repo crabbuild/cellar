@@ -203,7 +203,8 @@ pub struct NodeLeaseRecord {
     /// a fleet log — it never acked past the bucket. Anything not sealed
     /// gates a takeover of this node's cells behind node-log recovery.
     pub log_state: Option<crate::log_tier::LogState>,
-    /// Object version observed by the read. Empty only in synthetic events.
+    /// Object version observed by the read. Empty in synthetic events and when
+    /// the node itself told its lease.
     pub etag: String,
 }
 
@@ -1135,10 +1136,12 @@ pub enum Effect {
         cell: CellId,
         owner: NodeId,
     },
-    /// Read a lease again while its last copy is still good. No cell waits.
+    /// Look at a lease again while its last copy is still good. No cell waits.
+    /// The owner itself answers at `addr`, and the store for one that is silent.
     RefreshNodeLease {
         op: OpId,
         owner: NodeId,
+        addr: String,
     },
     /// The takeover interlock, as a core decision (lease-fold): the dead
     /// owner's folded log state was not sealed, so its acked tail may

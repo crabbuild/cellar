@@ -3298,6 +3298,23 @@ async fn internal_probe(request: Request<Incoming>, app: AppHandle) -> HttpReply
     }
 }
 
+/// Tell a peer how long this node's lease runs. Each node that calls cells here
+/// wants to know that every few seconds, which would be a store request each.
+async fn internal_lease(request: Request<Incoming>, app: AppHandle) -> HttpReply {
+    let deadline = crate::asyncrt::mono_ms().saturating_add(app.operation_deadline_ms);
+    let parts = match signed_request(&app, request, "lease", deadline).await {
+        Ok((parts, _)) => parts,
+        Err(refused) => return *refused,
+    };
+    peer_response(if parts.method != hyper::Method::GET {
+        response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
+    } else if let Some(lease) = crate::ownership_store::live_lease() {
+        response(StatusCode::OK, lease)
+    } else {
+        response(StatusCode::SERVICE_UNAVAILABLE, "no live node lease")
+    })
+}
+
 /// Adopt one released cell for a terminating peer. A successful response
 /// proves that this node acquired the next ownership epoch. The restored
 /// runtime remains dormant until real traffic needs it. If another peer won
@@ -3678,6 +3695,7 @@ async fn handle_internal(
         "/event-metrics" if app.runtime.is_some() => event_metrics::handle(&app, request).await,
         "/peer/raft/metrics" => raft_metrics::handle(&app, request).await,
         "/peer/probe" => internal_probe(request, app).await,
+        crate::peer_lease::PATH => internal_lease(request, app).await,
         "/peer/management" => management::handle(request, app, shutdown).await,
         "/peer/handoff" => internal_handoff(request, app).await,
         _ if path.starts_with("/peer/log/") => internal_log(request, app, path.clone()).await,

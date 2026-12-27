@@ -4979,9 +4979,9 @@ impl State {
         })
     }
 
-    /// Read the lease of a node in use again halfway through its last copy.
-    /// Requests then keep their routes instead of waiting for the store, and a
-    /// store that pauses leaves them the other half.
+    /// Look at the lease of a node in use again halfway through its last copy.
+    /// Requests then keep their routes instead of waiting for the store, and an
+    /// answer that is late has the other half.
     fn refresh_node_lease(&mut self, node: &str, effects: &mut Vec<Effect>) {
         let now = self.now_mono_ms;
         if !self
@@ -5001,6 +5001,7 @@ impl State {
         effects.push(Effect::RefreshNodeLease {
             op,
             owner: node.to_string(),
+            addr: lease.record.addr.clone(),
         });
     }
 

@@ -38,6 +38,8 @@ mod node_ingress;
 mod node_preserve;
 #[path = "support/node_retirement.rs"]
 mod node_retirement;
+#[path = "support/node_routes.rs"]
+mod node_routes;
 #[path = "support/node_s3bench.rs"]
 mod node_s3bench;
 use anyhow::{ensure, Context as _, Result};

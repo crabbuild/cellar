@@ -19,8 +19,8 @@ flowchart TD
 ```
 
 - **The ownership record decides.** Nodes cache routes to avoid reading it for every
-  call, and keep them while the owner's lease goes on. A cached route is only a hint,
-  and the owner checks itself before it runs anything.
+  call, and keep them while the owner tells them that its lease goes on. A cached route
+  is only a hint, and the owner checks itself before it runs anything.
 - **The caller does not move.** A forwarded call is authenticated between nodes, and
   your code looks the same on every node.
 - **Takeover waits for recovery.** Until the old owner's writes are recovered, calls

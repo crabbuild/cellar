@@ -574,8 +574,8 @@ impl Peer {
             .iter()
             .any(|effect| matches!(effect, Effect::ReadOwner { .. })));
         effects.iter().find_map(|effect| match effect {
-            Effect::RefreshNodeLease { op, owner } => {
-                assert_eq!(owner, "peer");
+            Effect::RefreshNodeLease { op, owner, addr } => {
+                assert_eq!((owner.as_str(), addr.as_str()), ("peer", "peer:8081"));
                 Some(*op)
             }
             _ => None,
