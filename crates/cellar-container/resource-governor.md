@@ -8,6 +8,11 @@ cells. A cell shares its limits across ownership epochs. Idle resident guests
 still count. Checkpoint RAM includes sparse pages, deltas and page copy buffers.
 Shared pages count once until the last reference drops.
 
+Checkpoint charges follow each allocation until its last view drops.
+Building a copy-on-write mapping temporarily charges both the sparse source
+and the new backing. A shared mapping counts once, including when a delta
+retains a slice. Each live guest still reserves its full RAM for private writes.
+
 ```rust,no_run
 use cellar_container::{
     unkernel::{Config, Image, RuntimeLimits, Unkernel},
@@ -51,3 +56,9 @@ automatically replay a mutation.
 Reserve extra host memory for compiled code, runtime overhead, disks,
 compressed artifacts and I/O buffers. These limits do not bound process RSS.
 See the [pressure benchmark](../../examples/native-unkernel/governor.rs).
+
+Measure warm commands and prepared restores with [the benchmark](../../examples/native-unkernel/bench.rs).
+
+```sh
+CELLAR_UNKERNEL_GOVERNOR=1 CELLAR_UNKERNEL_TEMPLATES=1 target/debug/examples/unkernel-bench 4 10 100
+```

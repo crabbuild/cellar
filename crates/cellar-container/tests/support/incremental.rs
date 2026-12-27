@@ -19,6 +19,8 @@ pub(super) async fn invoke(context: &Context, provider: &Unkernel, stage: &str) 
             let mut ws = provider.create_workspace(context, "source").await?;
             let hash = command(&mut ws, context, "dd if=/dev/urandom of=/tmp/data bs=65536 count=32 2>/dev/null; sha256sum /tmp/data").await?;
             db.put_json("hash", &json!(hash))?;
+            let initial = ws.last_checkpoint().context("missing initial capture")?;
+            ensure!(initial.read_bytes > 0 && initial.reused_bytes == 0);
             let original = stored_bytes(&db)?;
             ensure!(original > 2_000_000);
             ensure!(ws.fork_many(context, &[]).await.is_err());
@@ -29,14 +31,26 @@ pub(super) async fn invoke(context: &Context, provider: &Unkernel, stage: &str) 
             let fork_ms = t.elapsed().as_secs_f64() * 1000.;
             ensure!(stored_bytes(&db)? == original);
             let t = now();
+            let mut samples = Vec::new();
             for (id, mut child) in forks.into_iter().enumerate() {
+                ensure!(child.last_checkpoint().is_none());
                 let script = format!("sha256sum /tmp/data; echo {id} >/tmp/child");
                 ensure!(command(&mut child, context, &script).await? == hash);
                 ensure!(child.generation() == 2);
+                let sample = child.last_checkpoint().context("missing fork capture")?;
+                if cfg!(any(target_os = "linux", target_os = "macos")) {
+                    ensure!(
+                        sample.reused_bytes >= 2 * 1024 * 1024
+                            && sample.read_bytes < initial.read_bytes,
+                        "expected dirty tracking: {sample:?} vs {initial:?}"
+                    );
+                }
+                samples.push(sample);
                 child.hibernate(context).await?;
             }
             let run_ms = t.elapsed().as_secs_f64() * 1000.;
             let growth = stored_bytes(&db)? - original;
+            eprintln!("workspace captures initial={initial:?} children={samples:?}");
             eprintln!("workspace load fork_ms={fork_ms:.3} run_ms={run_ms:.3} original={original} added={growth}");
             ensure!(growth < original, "expected bounded checkpoint deltas");
             let (_, rows, _) = db.sql(
@@ -54,6 +68,40 @@ pub(super) async fn invoke(context: &Context, provider: &Unkernel, stage: &str) 
                 ensure!(db.get_json("hash")? == Some(json!(hash)));
                 child.delete(context).await?;
             }
+            ensure!(stored_bytes(&db)? == 0);
+        }
+        "inc-resident" => {
+            let mut source = provider.create_workspace(context, "resident").await?;
+            command(&mut source,context,"echo source >/tmp/name; dd if=/dev/urandom of=/tmp/blob bs=65536 count=32 2>/dev/null").await?;
+            let before = cellar::sdk::memory::resident_bytes();
+            let mut siblings = source.fork_many(context, &["red", "green", "blue"]).await?;
+            for (id, child) in siblings.iter_mut().enumerate() {
+                let script = format!("cat /tmp/name; echo {id} >/tmp/name; echo {id} >>/tmp/blob");
+                ensure!(command(child, context, &script).await? == b"source\n");
+            }
+            ensure!(
+                provider.active_guests() == 4
+                    && source.resident()
+                    && siblings.iter().all(Workspace::resident)
+            );
+            let live = cellar::sdk::memory::resident_bytes();
+            eprintln!(
+                "workspace resident guests=4 process_rss_before={before} process_rss_live={live}"
+            );
+            ensure!(
+                command(&mut source, context, "cat /tmp/name; wc -c </tmp/blob").await?
+                    == b"source\n2097152\n"
+            );
+            for (id, mut child) in siblings.into_iter().enumerate() {
+                // A second warm capture must still include earlier writes.
+                let script = format!("test $(cat /tmp/name) = {id}; echo warm >/tmp/second");
+                command(&mut child, context, &script).await?;
+                child.hibernate(context).await?;
+                let script=format!("test $(cat /tmp/name) = {id}; test $(tail -c 2 /tmp/blob) = {id}; cat /tmp/second");
+                ensure!(command(&mut child, context, &script).await? == b"warm\n");
+                child.delete(context).await?;
+            }
+            source.delete(context).await?;
             ensure!(stored_bytes(&db)? == 0);
         }
         "inc-validate" => {
@@ -111,10 +159,14 @@ pub(super) async fn invoke(context: &Context, provider: &Unkernel, stage: &str) 
 
 async fn lifecycle(image: Arc<Image>) -> Result<()> {
     let directory = tempfile::tempdir()?;
-    for stage in ["inc-create", "inc-restore", "inc-validate"] {
+    for stage in ["inc-create", "inc-restore", "inc-validate", "inc-resident"] {
         let config = Config::wasmtime("Counter", image.clone(), Ownership::LocalChecksAndExpiry)?
             .checkpoint_key([42; 32])
-            .limits(2, 96, Duration::from_secs(120))?;
+            .limits(
+                if stage == "inc-resident" { 4 } else { 2 },
+                96,
+                Duration::from_secs(120),
+            )?;
         let provider = Unkernel::new(config);
         let fixture = Fixture {
             provider: provider.clone(),

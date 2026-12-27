@@ -1,0 +1,161 @@
+// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+use super::*;
+use crate::unkernel::wasm::dirty;
+use wasmtime::{Config, Engine, Linker, MemoryType, Module, Store};
+
+// Run actual Wasm stores and bulk operations through the kernel rewriter.
+fn write_guest(engine: &Engine, ram: &SharedMemory, flags: &SharedMemory) -> Result<()> {
+    use wasm_encoder::{
+        CodeSection, ExportKind, ExportSection, Function, ImportSection, Instruction::*, MemArg,
+        MemArgTarget, TypeSection,
+    };
+    let mut module = wasm_encoder::Module::new();
+    let mut types = TypeSection::new();
+    types.ty().function([], []);
+    module.section(&types);
+    let mut imports = ImportSection::new();
+    for name in ["ram", "flags"] {
+        imports.import(
+            "env",
+            name,
+            wasm_encoder::MemoryType {
+                minimum: 1,
+                maximum: Some(1),
+                memory64: false,
+                shared: true,
+                page_size_log2: None,
+            },
+        );
+    }
+    module.section(&imports);
+    module.section(wasm_encoder::FunctionSection::new().function(0));
+    module.section(ExportSection::new().export("run", ExportKind::Func, 0));
+    let mut f = Function::new([]);
+    for op in [
+        I32Const(4085),
+        I64Const(-1),
+        I64Store(MemArg {
+            offset: 8,
+            align: 3,
+            target: MemArgTarget::Memory(0),
+            ordering: None,
+        }),
+        I32Const(3 * 4096),
+        I32Const(0),
+        I32Const(4096),
+        MemoryFill(0),
+        I32Const(6 * 4096 - 1),
+        I32Const(4093),
+        I32Const(8),
+        MemoryCopy {
+            src_mem: 0,
+            dst_mem: 0,
+        },
+        I32Const(65536),
+        I32Const(0),
+        I32Const(0),
+        MemoryFill(0),
+        End,
+    ] {
+        f.instruction(&op);
+    }
+    let mut code = CodeSection::new();
+    let raw = f.into_raw_body();
+    let body = wasmparser::FunctionBody::new(wasmparser::BinaryReader::new(&raw, 0));
+    dirty::instrument(body, 0, &mut code)?;
+    module.section(&code);
+    let module = Module::new(engine, module.finish())?;
+    let mut store = Store::new(engine, ());
+    let mut linker = Linker::new(engine);
+    linker.define(&store, "env", "ram", ram.clone())?;
+    linker.define(&store, "env", "flags", flags.clone())?;
+    let guest = linker.instantiate(&mut store, &module)?;
+    guest
+        .get_typed_func::<(), ()>(&mut store, "run")?
+        .call(&mut store, ())?;
+    Ok(())
+}
+
+fn compare(
+    tracker: &mut Tracker,
+    ram: &SharedMemory,
+    flags: &SharedMemory,
+    free: &[u8],
+    bits: usize,
+) -> Result<Memory> {
+    let captured = tracker.capture(
+        ram,
+        Some(flags),
+        if bits > 0 { 12 * PAGE } else { 0 },
+        bits,
+        None,
+    )?;
+    let mut actual = Vec::new();
+    captured.encode(&mut actual)?;
+    let mut expected = Vec::new();
+    Memory::full(ram, free, bits, None)?.encode(&mut expected)?;
+    assert_eq!(actual.iter().zip(&expected).position(|(a, b)| a != b), None);
+    assert_eq!(actual.len(), expected.len());
+    Ok(captured)
+}
+
+#[test]
+fn dirty_and_full_captures_agree_across_cow_siblings_and_reuse() -> Result<()> {
+    let engine = Engine::new(
+        Config::new()
+            .shared_memory(true)
+            .wasm_threads(true)
+            .wasm_multi_memory(true),
+    )?;
+    let memory = || SharedMemory::new(&engine, MemoryType::shared(1, 1)?);
+    let source = memory()?;
+    let flags = memory()?;
+    let mut parent = Tracker::default();
+    host::put(&source, 0, &[17; 65536])?;
+    host::put(&source, 12 * PAGE, &[1 << 4])?;
+    let base = compare(&mut parent, &source, &flags, &[1 << 4], 8)?;
+    assert!(base.image.is_some());
+    // Linux can reuse a page it marked free without writing it.
+    compare(&mut parent, &source, &flags, &[], 0)?;
+    let (a, b) = (memory()?, memory()?);
+    let (fa, fb) = (memory()?, memory()?);
+    let (mut ta, mut tb) = (Tracker::default(), Tracker::default());
+    // SAFETY: both fresh fixed allocations are exclusively owned here.
+    unsafe {
+        base.restore(&a, 0, Some(&fa), &mut ta)?;
+        base.restore(&b, 0, Some(&fb), &mut tb)?;
+    }
+    write_guest(&engine, &a, &fa)?;
+    dirty::write(&a, Some(&fa), 9 * PAGE - 2, &[21; 5])?;
+    assert_eq!(
+        host::read(&fa, 0, 12)?,
+        [1, 1, 0, 1, 0, 1, 1, 0, 1, 1, 0, 0]
+    );
+    assert_eq!(host::read(&b, 4093, 8)?, [17; 8]);
+    assert_eq!(host::read(&a, 4093, 8)?, [255; 8]);
+    assert_eq!(host::read(&a, 4 * PAGE, 4)?, [0; 4]);
+    let saved = compare(&mut ta, &a, &fa, &[], 0)?;
+    let clean = saved.chunks().find(|(p, _)| *p == 2 * PAGE).unwrap().1;
+    assert_eq!(
+        clean.as_ptr(),
+        base.image.as_ref().unwrap().data[2 * PAGE..].as_ptr()
+    );
+    dirty::write(&a, Some(&fa), 12 * PAGE, &[1 << 2])?;
+    let latest = compare(&mut ta, &a, &fa, &[1 << 2], 8)?;
+    let restored = base.apply(&base.difference(&latest)?)?;
+    let c = memory()?;
+    let fc = memory()?;
+    let mut tc = Tracker::default();
+    // SAFETY: c has not been handed to a guest.
+    unsafe {
+        restored.restore(&c, 0, Some(&fc), &mut tc)?;
+    }
+    assert_eq!(host::read(&c, 2 * PAGE, PAGE)?, vec![0; PAGE]);
+    assert_eq!(host::read(&c, 3 * PAGE, PAGE)?, vec![0; PAGE]);
+    compare(&mut tc, &c, &fc, &[], 0)?;
+    drop(restored);
+    drop(base);
+    compare(&mut tb, &b, &fb, &[], 0)?;
+    Ok(())
+}

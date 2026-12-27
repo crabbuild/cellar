@@ -2,6 +2,7 @@
 
 //! Production native turns with no engine initialization. The proof adapter
 //! records actual host gate requests; it does not emulate fleet replication.
+#![recursion_limit = "256"]
 
 use anyhow::{anyhow, Result};
 use cellar::application::storage::{SqlCursor, SqlValue};

@@ -240,9 +240,8 @@ fn main() -> Result<()> {
         host.shutdown().await?;
         measured
     })?;
-    println!(
-        "{}",
-        json!({"cells":cells,"slots":slots,"mode":mode,"rounds":rounds,"results":results})
-    );
+    let report = json!({"cells":cells,"slots":slots,"mode":mode,"rounds":rounds,"results":results});
+    cellar::cli_output::Output::new(cellar::cli_output::Format::Text)
+        .line(format_args!("{report}"))?;
     Ok(())
 }

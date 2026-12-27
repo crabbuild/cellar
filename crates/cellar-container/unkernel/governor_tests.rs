@@ -112,3 +112,56 @@ fn pages_follow_copies_across_decode_difference_and_apply() -> Result<()> {
     assert_eq!(saved(), 0);
     Ok(())
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn frozen_base_and_overlays_charge_the_last_backing_reference() -> Result<()> {
+    let a = account(RuntimeLimits::default().checkpoint_memory_mib(2))?;
+    let saved = || a.host.state.lock().unwrap().usage.checkpoint_bytes;
+    let size = 256 << 10;
+    let mut data = vec![1; size];
+    let decode = |mut bytes: &[u8]| Memory::decode(&mut bytes, size, Some(a.clone()));
+    let mut base = decode(&data)?;
+    base.freeze()?;
+    assert_eq!(saved(), size);
+    assert_eq!(
+        a.host.state.lock().unwrap().usage.peak_checkpoint_bytes,
+        2 * size
+    );
+    data[4096] = 4;
+    let delta = base.difference(&decode(&data)?)?;
+    let patched = base.apply(&delta)?;
+    let second = base.apply(&delta)?;
+    // The base and the encoded delta are shared. Each merged view owns
+    // its own changed run, and keeps the original mapping alive.
+    assert_eq!(saved(), size + 3 * 4096);
+    drop((base, delta, second));
+    assert_eq!(saved(), size + 2 * 4096);
+    let mut recovered = Vec::new();
+    patched.encode(&mut recovered)?;
+    assert_eq!(recovered, data);
+    drop(patched);
+    assert_eq!(saved(), 0);
+    Ok(())
+}
+
+#[test]
+fn refusing_freeze_preserves_the_original_sparse_state() -> Result<()> {
+    let a = account(RuntimeLimits::default().checkpoint_memory_mib(1))?;
+    let data = vec![1; 768 << 10];
+    let mut memory = Memory::decode(&mut data.as_slice(), data.len(), Some(a.clone()))?;
+    assert_eq!(
+        memory.freeze().unwrap_err().downcast_ref(),
+        Some(&ResourceLimit::CheckpointMemory)
+    );
+    assert_eq!(
+        a.host.state.lock().unwrap().usage.checkpoint_bytes,
+        data.len()
+    );
+    let mut recovered = Vec::new();
+    memory.encode(&mut recovered)?;
+    assert_eq!(recovered, data);
+    drop(memory);
+    assert!(a.host.state.lock().unwrap().cells.is_empty());
+    Ok(())
+}

@@ -204,6 +204,13 @@ fn direct_group_records_match_the_serialized_wire_shape() {
 #[test]
 fn direct_group_markers_match_the_serialized_wire_shape() {
     let route = fixture(false).1.group_manifest.unwrap().route().clone();
+    // Range bounds use the namespace's routing order. Preserve both JSON
+    // escaping cases regardless of which key comes first.
+    let mut bounds = [r#"a "b" \"#, "é🦀"];
+    bounds.sort_by_key(|name| {
+        let cell = cellar_logic::cell_group::CellId::new(name).unwrap();
+        crate::application::consensus::cell_routing_key(route.history.namespace, &cell)
+    });
     let genesis = serde_json::to_value(GroupManifest::genesis(route).unwrap()).unwrap();
     let activation = serde_json::json!({
         "publication": vec![21u8; 32], "manifest": vec![22u8; 32], "index": 3, "term": 2
@@ -215,12 +222,21 @@ fn direct_group_markers_match_the_serialized_wire_shape() {
             "next_due_unix_millis": due,
         })
     };
+    // Deadline values must fit the signed SQLite clock. Invalid values
+    // must fail validation before either serializer is used.
+    for due in [i64::MAX as u64 + 1, u64::MAX] {
+        let mut invalid = genesis.clone();
+        invalid["index"] = 9.into();
+        invalid["term"] = 2.into();
+        invalid["root"] = page(Some(due));
+        assert!(serde_json::from_value::<GroupManifest>(invalid).is_err());
+    }
     let changes = [
         serde_json::json!({}),
         serde_json::json!({"root": page(None)}),
-        serde_json::json!({"root": page(Some(u64::MAX))}),
+        serde_json::json!({"root": page(Some(i64::MAX as u64))}),
         serde_json::json!({
-            "lower": {"bound": "Key", "cell": "a \"b\" \\"}, "upper": {"bound": "Key", "cell": "é🦀"},
+            "lower": {"bound": "Key", "cell": bounds[0]}, "upper": {"bound": "Key", "cell": bounds[1]},
         }),
         serde_json::json!({"recovery": {
             "request": vec![23u8; 32], "operation": vec![24u8; 16], "activation": null
@@ -244,7 +260,8 @@ fn direct_group_markers_match_the_serialized_wire_shape() {
         for (name, field) in change.as_object().unwrap() {
             value[name] = field.clone();
         }
-        let marker: GroupManifest = serde_json::from_value(value).unwrap();
+        let marker: GroupManifest = serde_json::from_value(value)
+            .unwrap_or_else(|error| panic!("invalid marker fixture {change}: {error}"));
         let mut json = JsonWriter::new(Vec::new());
         marker.write_json(&mut json).unwrap();
         assert_eq!(
