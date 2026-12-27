@@ -52,7 +52,6 @@ pub struct IsolatedWorker {
     cache: PathBuf,
     slots: Arc<Semaphore>,
     lifetime: Duration,
-    launcher: Option<PathBuf>,
 }
 
 struct Guard {
@@ -98,84 +97,7 @@ impl IsolatedWorker {
             cache,
             slots: Arc::new(Semaphore::new(capacity)),
             lifetime,
-            launcher: None,
         })
-    }
-
-    /// Require Linux user, network, mount and PID namespaces for each job.
-    /// Supply a trusted absolute bubblewrap executable. No host cache is
-    /// mounted in this mode. Failure to set up isolation fails the job.
-    pub fn confined(mut self, bubblewrap: PathBuf) -> Result<Self> {
-        ensure!(
-            cfg!(target_os = "linux") && bubblewrap.is_absolute(),
-            Validation
-        );
-        self.launcher = Some(bubblewrap);
-        Ok(self)
-    }
-
-    fn command(&self) -> Command {
-        let mut command = if let Some(launcher) = &self.launcher {
-            let mut command = Command::new(launcher);
-            // Explicit namespace requests are mandatory. In particular,
-            // --unshare-all would allow the user namespace to be skipped.
-            command
-                .args([
-                    "--unshare-user",
-                    "--unshare-pid",
-                    "--unshare-net",
-                    "--unshare-ipc",
-                    "--unshare-uts",
-                    "--die-with-parent",
-                    "--new-session",
-                    "--cap-drop",
-                    "ALL",
-                    "--clearenv",
-                    "--setenv",
-                    "TMPDIR",
-                    "/tmp",
-                    "--ro-bind",
-                    "/usr/lib",
-                    "/usr/lib",
-                    "--ro-bind-try",
-                    "/usr/lib64",
-                    "/usr/lib64",
-                    "--ro-bind-try",
-                    "/lib",
-                    "/lib",
-                    "--ro-bind-try",
-                    "/lib64",
-                    "/lib64",
-                    "--proc",
-                    "/proc",
-                    "--dev",
-                    "/dev",
-                    "--tmpfs",
-                    "/tmp",
-                    "--chdir",
-                    "/tmp",
-                    "--ro-bind",
-                ])
-                .arg(&self.executable)
-                .args(["/worker", "--ro-bind"])
-                .arg(&self.kernel)
-                .args(["/kernel", "--", "/worker", "/kernel", "/tmp/cache"]);
-            command
-        } else {
-            let mut command = Command::new(&self.executable);
-            command.arg(&self.kernel).arg(&self.cache);
-            command
-        };
-        command
-            .env_clear()
-            .arg(self.lifetime.as_secs().max(1).to_string())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        if self.launcher.is_some() {
-            command.arg("--confined");
-        }
-        command
     }
 
     /// Execute with bounded stdin, files and buffered output. Network grants,
@@ -210,7 +132,15 @@ impl IsolatedWorker {
             .clone()
             .try_acquire_owned()
             .map_err(|_| ResourceLimit::Guests)?;
-        let command = self.command();
+        let mut command = Command::new(&self.executable);
+        command
+            .env_clear()
+            .arg(&self.kernel)
+            .arg(&self.cache)
+            .arg(self.lifetime.as_secs().max(1).to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
         let cancelled = async {
             if let Some(signal) = signal {
                 signal.cancelled().await

@@ -88,21 +88,16 @@ fn main() -> Result<()> {
     let cache = PathBuf::from(args.next().context("cache")?);
     let seconds: u64 = args.next().context("lifetime")?.to_string_lossy().parse()?;
     ensure!(kernel.is_absolute() && cache.is_absolute() && (1..=86400).contains(&seconds));
-    let flag = args.next();
-    if flag.as_deref() == Some(std::ffi::OsStr::new("--self-test")) {
-        let mut worker = IsolatedWorker::new(
+    if let Some(flag) = args.next() {
+        ensure!(flag == "--self-test" && args.next().is_none());
+        let worker = Arc::new(IsolatedWorker::new(
             CLASS,
             std::env::current_exe()?,
             kernel,
             cache,
             1,
             Duration::from_secs(seconds),
-        )?;
-        if let Some(launcher) = args.next() {
-            worker = worker.confined(launcher.into())?;
-        }
-        ensure!(args.next().is_none());
-        let worker = Arc::new(worker);
+        )?);
         let directory = tempfile::tempdir()?;
         return tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -119,17 +114,6 @@ fn main() -> Result<()> {
                 Ok(())
             });
     }
-    let confined = flag.is_some();
-    if let Some(flag) = flag {
-        ensure!(flag == "--confined" && args.next().is_none());
-        // Check the actual view seen by the process before reading a job.
-        ensure!(std::fs::read_link("/proc/self/exe")? == std::path::Path::new("/worker"));
-        ensure!(!std::path::Path::new("/etc/passwd").try_exists()?);
-        ensure!(std::fs::read_to_string("/proc/net/dev")?
-            .lines()
-            .skip(2)
-            .all(|line| line.trim_start().starts_with("lo:")));
-    }
     #[cfg(unix)]
     restrict(seconds)?;
     let mut bytes = Vec::new();
@@ -137,12 +121,7 @@ fn main() -> Result<()> {
         .take((5 << 20) + 1)
         .read_to_end(&mut bytes)?;
     let job = IsolatedWorker::decode(&bytes)?;
-    let bytes = std::fs::read(kernel)?;
-    let image = if confined {
-        Image::compile(&bytes)?
-    } else {
-        Image::compile_cached(&bytes, &cache)?
-    };
+    let image = Image::compile_cached(&std::fs::read(kernel)?, &cache)?;
     let config = Config::wasmtime(CLASS, Arc::new(image), Ownership::LocalChecksAndExpiry)?
         .limits(1, 96, Duration::from_secs(seconds))?;
     let runtime = Arc::new(Unkernel::new(config));

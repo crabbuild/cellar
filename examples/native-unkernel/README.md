@@ -317,17 +317,9 @@ The worker clears its environment, refuses network, volumes and streams,
 and runs under the same OS identity. Unix limits CPU time and disables core
 dumps. Use external OS isolation and memory limits for hostile workloads.
 
-Use trusted inputs and a private cache directory. To exercise its protocol and teardown, run
-
-```sh
-unkernel-worker /absolute/path/to/unkernel.wasm /absolute/private/cache 180 --self-test
-```
-
-On Linux, call `worker.confined("/usr/bin/bwrap".into())?` or append
-`/usr/bin/bwrap` to the self-test. Requires unprivileged user namespaces
-and a trusted bubblewrap installation. Each job gets private namespaces,
-read-only libraries, worker and kernel, and temporary scratch. The host
-cache stays outside. Set external cgroup memory and process limits.
+Use trusted inputs and a
+private cache directory. To exercise its protocol and teardown, run
+`unkernel-worker /absolute/path/to/unkernel.wasm /absolute/private/cache 180 --self-test`.
 
 ## Benchmark Linux startup
 

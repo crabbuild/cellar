@@ -98,6 +98,11 @@ path = "../../examples/native-unkernel/worker.rs"
 required-features = ["unkernel-wasmtime"]
 
 [[example]]
+name = "unkernel-confined"
+path = "../../examples/native-unkernel/confined.rs"
+required-features = ["unkernel-wasmtime"]
+
+[[example]]
 name = "unkernel-sandbox"
 path = "../../examples/native-unkernel/sandbox.rs"
 required-features = ["unkernel-wasmtime"]
