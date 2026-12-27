@@ -7,11 +7,15 @@ mod cow;
 mod cpu;
 mod dirty;
 mod disk;
-pub(super) use disk::{Disk, MAX_VOLUME_MIB};
+pub(super) use disk::{Disk, Profile, MAX_VOLUME_MIB};
 mod egress;
 mod files;
 mod host;
+#[cfg(feature = "unkernel-hvf")]
+mod hvf;
 mod idle;
+mod input;
+pub(super) use input::Input;
 mod kernel;
 mod memory;
 pub(super) use memory::Memory;
@@ -43,6 +47,7 @@ use tty::{Env, Process};
 #[derive(Clone, Default)]
 pub(super) struct Boot {
     pub disk: Option<Disk>,
+    pub input: Option<Input>,
     pub network: Option<super::Network>,
     pub restore: Option<Arc<Checkpoint>>,
     pub prepared: bool,
@@ -114,11 +119,18 @@ impl Guest {
         stop: CancellationToken,
         exit: watch::Sender<Option<i64>>,
     ) -> Result<Self> {
-        let (client, bus) = vsock::Bus::new();
+        let (client, mut bus) = vsock::Bus::new();
+        if let Some(input) = boot.input.clone() {
+            bus.mount(input);
+        }
         let (started, main) = oneshot::channel::<Arc<Process>>();
         let lifetime = config.lifetime;
         let mib = config.memory_mib;
         let cpus = image.virtual_cpus();
+        anyhow::ensure!(
+            !image.hardware() || (boot.restore.is_none() && !boot.prepared && boot.disk.is_none()),
+            "hardware guests require disposable storage and a fresh boot"
+        );
         let lease = account.map(|a| a.admit(mib, cpus)).transpose()?;
         // Own the interrupt before scheduling either task. Dropping an unpolled
         // supervisor during domain shutdown must also stop a busy kernel.

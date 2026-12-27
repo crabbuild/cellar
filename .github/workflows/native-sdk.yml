@@ -24,6 +24,7 @@ on:
           - linux-release
           - linux-release-soak
           - linux-comparison
+          - linux-implementation
           - nightly
           - consumer-replay
           - clock-replay
@@ -82,6 +83,83 @@ jobs:
   checks:
     if: github.event_name == 'schedule' || inputs.mode == 'nightly' || inputs.mode == 'qualification'
     uses: ./.github/workflows/ci.yml
+  implementation_gate:
+    if: inputs.mode == 'linux-implementation'
+    name: Native Linux combined integration
+    runs-on: ubuntu-22.04
+    timeout-minutes: 160
+    env:
+      CELLAR_UNKERNEL_SMP_MATRIX: '1'
+      FEATURES: unkernel-component-probe,unkernel-hvf
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Prepare the pinned kernel and sparse ext4 template
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          sudo apt-get update -qq
+          sudo apt-get install -y bubblewrap e2fsprogs
+          python3 tools/qualification/unkernel/fetch.py
+          python3 tools/qualification/unkernel/data_disk.py 32 "$RUNNER_TEMP/disk.kw"
+      - name: Check the protocol, memory backings and policy contracts
+        run: |
+          cargo test --locked -j2 -p cellar-container --features "$FEATURES" --lib unkernel:: -- --test-threads=1
+          cargo test --locked -j2 -p cellar-main --lib linux_sandbox -- --test-threads=1
+      - name: Verify the guest, gateway, snapshots, mounts, forks and ownership
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          export CELLAR_UNKERNEL_TEST_DISK="$RUNNER_TEMP/disk.kw"
+          cargo test --locked -j2 -p cellar-container --features "$FEATURES" --test unkernel -- \
+            --ignored --exact --test-threads=1 --nocapture \
+            embedded_wasmtime_without_node multi_chunk_volume_survives_restart_and_restore \
+            gateway_dhcp_dns_tcp_udp_and_cell_policy gateway_resume::gateway_templates_and_durable_workspaces \
+            governor::governor_pressure_cpu_and_recovery workspaces::workspace_smp \
+            workspaces::incremental::workspace_forks_under_load workspaces::sandbox::sandbox_sdk_end_to_end \
+            workspaces::managed::managed_sandbox_recovers_after_fencing_and_reclaims_idle_capacity \
+            2>&1 | tee "$RUNNER_TEMP/integration.log"
+          grep -F 'test result: ok. 9 passed;' "$RUNNER_TEMP/integration.log"
+      - name: Build the command host and component example
+        id: build
+        if: ${{ !cancelled() }}
+        run: |
+          cargo build --locked -j2 -p cellar-main -p cellar-container --features "$FEATURES" --bin cellar \
+            --example unkernel-component --example unkernel-sandbox --example unkernel-worker --example unkernel-confined
+      - name: Exercise the component, CLI and process restart
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          CELLAR_COMPONENT_PROBE: target/debug/examples/unkernel-component
+        run: python3 examples/native-unkernel/sandbox_smoke.py
+      - name: Verify worker isolation and retirement
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          target/debug/examples/unkernel-confined "$PWD/tools/qualification/unkernel/unkernel.wasm" "$(mktemp -d)" 180 --self-test
+      - uses: actions/upload-artifact@v6
+        if: ${{ !cancelled() }}
+        with:
+          name: native-integration
+          path: ${{ runner.temp }}/integration.log
+  native_macos:
+    if: inputs.mode == 'linux-implementation'
+    name: Apple Silicon guest capability
+    runs-on: macos-15
+    timeout-minutes: 110
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Compile the hardware host and probe the runner
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          cargo build --locked -j2 -p cellar-container --features unkernel-hvf --example unkernel-hvf
+          test "$(uname -m)" = arm64
+          if [ "$(sysctl -n kern.hv_support)" != 1 ]; then
+            echo "::error::Runner does not provide nested Apple Hypervisor support. Hardware execution remains unqualified."
+            exit 1
+          fi
+          python3 tools/qualification/unkernel/hvf.py target/debug/examples/unkernel-hvf
+
   unkernel_images:
     if: inputs.mode == 'qualification' || inputs.mode == 'linux-release'
     name: Native unkernel images and PDF extraction
@@ -132,6 +210,8 @@ jobs:
           python3 tools/qualification/unkernel/compare.py --scratch "$(mktemp -d)" --rounds 20 \
             > "$RUNNER_TEMP/paired.json"
           jq -e '(.runs | keys) == ["cellar","wasmkernel"] and
+            all(.summary[]; .observations == 40 and .shell_loop_us.p50 > 0 and
+                .mean_peak_mib > 0 and .mean_cpu_seconds > 0) and
             all(.runs[]; length == 2 and all(.[]; (.samples | length) == 20 and .peak_rss_bytes > 0))' \
             "$RUNNER_TEMP/paired.json"
           jq '.summary' "$RUNNER_TEMP/paired.json"
@@ -159,7 +239,13 @@ jobs:
           profile=dev
           if [ "$SOAK_PROFILE" = release ]; then profile=release; fi
           cargo build --locked --profile "$profile" -j2 -p cellar-container --features unkernel-wasmtime \
-            --example unkernel-bench --example unkernel-worker
+            --example unkernel-bench --example unkernel-worker --example unkernel-confined
+      - name: Exercise a fresh Linux namespace per offline command
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y bubblewrap
+          "target/$SOAK_PROFILE/examples/unkernel-confined" "$PWD/tools/qualification/unkernel/unkernel.wasm" \
+            "$(mktemp -d)" 180 --self-test
       - name: Check process retirement and repeated resident-host cycles
         env:
           CELLAR_UNKERNEL_TEMPLATES: "1"
@@ -199,10 +285,21 @@ jobs:
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal
           python3 tools/qualification/unkernel/fetch.py
-          cargo build --locked -p cellar-main -p cellar-container --features cellar-container/unkernel-wasmtime \
-            --bin cellar --example unkernel-sandbox
-      - name: Run the client against two host processes in sequence
+          cargo build --locked -p cellar-main -p cellar-container --features cellar-container/unkernel-component-probe \
+            --bin cellar --example unkernel-sandbox --example unkernel-component
+      - name: Run the component and client against two host processes in sequence
+        env:
+          CELLAR_COMPONENT_PROBE: target/debug/examples/unkernel-component
         run: python3 examples/native-unkernel/sandbox_smoke.py
+      - name: Check sparse 32 GiB volume persistence, rollback and template mismatch
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CELLAR_UNKERNEL_TEST_DISK="$RUNNER_TEMP/large.kw"
+          python3 tools/qualification/unkernel/data_disk.py 32 "$CELLAR_UNKERNEL_TEST_DISK"
+          cargo test --locked -p cellar-container --features unkernel-wasmtime --test unkernel -- \
+            --ignored --exact multi_chunk_volume_survives_restart_and_restore | tee "$RUNNER_TEMP/volumes.log"
+          grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/volumes.log"
       - name: Recover a sandbox on a surviving fleet node
         shell: bash
         run: |
@@ -261,6 +358,14 @@ jobs:
           python3 tools/qualification/unkernel/fetch.py
           cargo build --locked -p cellar-container --features unkernel-wasmtime --example unkernel-governor
           cargo test --locked -p cellar-container --features unkernel-wasmtime --lib governor
+      - name: Qualify SMP fork, isolation and clean-page reuse at 2, 4, 8 and 16 vCPUs
+        env:
+          CELLAR_UNKERNEL_SMP_MATRIX: "1"
+        run: |
+          set -euo pipefail
+          cargo test --locked -p cellar-container --features unkernel-wasmtime --test unkernel -- \
+            --ignored --exact workspaces::workspace_smp | tee "$RUNNER_TEMP/smp.log"
+          grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/smp.log"
       - name: Run concurrent cells with and without admission limits
         run: |
           export CELLAR_UNKERNEL_CACHE="$(mktemp -d)"

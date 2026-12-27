@@ -32,7 +32,7 @@ def serve(host, directory, env):
             yield url
         finally:
             if process.poll() is None:
-                process.send_signal(signal.SIGINT)
+                process.send_signal(signal.SIGTERM if "CELLAR_SANDBOX_TOKEN_FILE" in env else signal.SIGINT)
             try:
                 process.wait(timeout=60)
             except subprocess.TimeoutExpired:
@@ -70,6 +70,8 @@ def run(cli, host, root):
         return json.loads(result.stdout)
 
     with serve(host, directory, node) as url:
+        if probe := os.environ.get("CELLAR_COMPONENT_PROBE"):
+            subprocess.run([probe, url], cwd=ROOT, env=env, check=True, timeout=120)
         call("create", "main", authorized=False, refused=True)
         first = call("create", "main")
         assert first["generation"] == 0
@@ -82,6 +84,12 @@ def run(cli, host, root):
         assert output["result"]["exit_code"] == 0
         assert base64.b64decode(output["result"]["stdout_base64"]) == b"Linux\n"
         assert not call("hibernate", "main")["resident"]
+    for key in ("CELLAR_SANDBOX_TOKEN", "CELLAR_SANDBOX_KEY"):
+        path = root / key
+        path.write_text(node.pop(key) + "\n")
+        path.chmod(0o600)
+        node[key + "_FILE"] = str(path)
+    node["CELLAR_SANDBOX_KERNEL"] = str(ROOT / "tools/qualification/unkernel/unkernel.wasm")
     with serve(host, directory, node) as url:
         assert call("inspect", "main")["generation"] == 1
         for name, expected in [("main", data), ("branch", b"changed\n")]:

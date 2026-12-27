@@ -50,6 +50,11 @@ impl<'a> Udp<'a> {
             let Some(slot) = grant.slot() else {
                 return Ok(());
             };
+            let Ok(target) = target.endpoint().await else {
+                grant.count(|s| s.denied += 1);
+                return Ok(());
+            };
+            authority.before_effect(context).await?;
             let bind = if target.is_ipv4() {
                 IpAddr::V4(Ipv4Addr::UNSPECIFIED)
             } else {

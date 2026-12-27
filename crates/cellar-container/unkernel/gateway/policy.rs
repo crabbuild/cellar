@@ -6,8 +6,9 @@ use anyhow::{ensure, Context as _, Result};
 use cellar::{asyncrt, sdk::Context};
 use serde::Serialize;
 use std::{
-    collections::BTreeMap,
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
+    collections::{BTreeMap, BTreeSet},
+    io,
+    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -18,11 +19,46 @@ pub(super) enum Protocol {
     Udp,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub(super) enum Destination {
+    Fixed(SocketAddr),
+    Resolved {
+        hostname: String,
+        port: u16,
+        allowed: BTreeSet<IpAddr>,
+    },
+}
+
+impl Destination {
+    // Resolve host policy data once per new flow. Never pass a hostname to
+    // connect, and never treat a failed lookup as a grant for a pinned IP.
+    pub(super) async fn endpoint(self) -> io::Result<SocketAddr> {
+        let (hostname, port, allowed) = match self {
+            Self::Fixed(socket) => return Ok(socket),
+            Self::Resolved {
+                hostname,
+                port,
+                allowed,
+            } => (hostname, port, allowed),
+        };
+        let lookup = tokio::net::lookup_host((hostname.as_str(), port));
+        let mut answers = asyncrt::timeout(Duration::from_secs(2), lookup)
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+        answers
+            .find(|socket| {
+                allowed.contains(&socket.ip()) && *socket == SocketAddr::new(socket.ip(), port)
+            })
+            .ok_or_else(|| io::ErrorKind::PermissionDenied.into())
+    }
+}
+
 /// Host-owned IP destination pins. Each name has a private address on the
 /// guest link. Only explicit transport/port pairs have routes to host sockets.
 #[derive(Clone)]
 pub struct Gateway {
-    hosts: BTreeMap<String, BTreeMap<(Protocol, u16), SocketAddr>>,
+    hosts: BTreeMap<String, BTreeMap<(Protocol, u16), Destination>>,
     max_flows: usize,
     job_bytes: usize,
     bytes_per_second: usize,
@@ -60,8 +96,60 @@ impl Gateway {
         self.allow(name, address.into(), Protocol::Udp)
     }
 
-    fn allow(mut self, name: &str, address: SocketAddr, protocol: Protocol) -> Result<Self> {
-        let name = cellar_egress::Host::parse(name)?;
+    /// Resolve a trusted hostname for each new TCP flow. Only explicitly
+    /// permitted addresses from the current answer may receive traffic.
+    pub fn allow_tcp_dns(
+        self,
+        alias: &str,
+        hostname: &str,
+        port: u16,
+        allowed: &[IpAddr],
+    ) -> Result<Self> {
+        self.allow_dns(alias, hostname, port, allowed, Protocol::Tcp)
+    }
+
+    /// Resolve once per connected UDP mapping, with the same checks as TCP.
+    pub fn allow_udp_dns(
+        self,
+        alias: &str,
+        hostname: &str,
+        port: u16,
+        allowed: &[IpAddr],
+    ) -> Result<Self> {
+        self.allow_dns(alias, hostname, port, allowed, Protocol::Udp)
+    }
+
+    fn allow_dns(
+        self,
+        alias: &str,
+        hostname: &str,
+        port: u16,
+        allowed: &[IpAddr],
+        protocol: Protocol,
+    ) -> Result<Self> {
+        let hostname = cellar_egress::Host::parse(hostname)?.as_str().to_owned();
+        ensure!((1..=32).contains(&allowed.len()), Validation);
+        for &ip in allowed {
+            Self::validate(SocketAddr::new(ip, port))?;
+        }
+        self.insert(
+            alias,
+            port,
+            protocol,
+            Destination::Resolved {
+                hostname,
+                port,
+                allowed: allowed.iter().copied().collect(),
+            },
+        )
+    }
+
+    fn allow(self, name: &str, address: SocketAddr, protocol: Protocol) -> Result<Self> {
+        Self::validate(address)?;
+        self.insert(name, address.port(), protocol, Destination::Fixed(address))
+    }
+
+    fn validate(address: SocketAddr) -> Result<()> {
         let ip = address.ip();
         ensure!(
             address.port() != 0
@@ -77,9 +165,20 @@ impl Gateway {
                 },
             Validation
         );
+        Ok(())
+    }
+
+    fn insert(
+        mut self,
+        name: &str,
+        port: u16,
+        protocol: Protocol,
+        target: Destination,
+    ) -> Result<Self> {
+        let name = cellar_egress::Host::parse(name)?;
         let pins = self.hosts.entry(name.as_str().into()).or_default();
         ensure!(
-            pins.len() < 32 && pins.insert((protocol, address.port()), address).is_none(),
+            pins.len() < 32 && pins.insert((protocol, port), target).is_none(),
             Validation
         );
         ensure!(self.hosts.len() <= 64, Validation);
@@ -109,12 +208,12 @@ impl Gateway {
         Some(Ipv4Addr::new(198, 18, 0, index as u8 + 1))
     }
 
-    pub(super) fn target(&self, protocol: Protocol, endpoint: SocketAddrV4) -> Option<SocketAddr> {
+    pub(super) fn target(&self, protocol: Protocol, endpoint: SocketAddrV4) -> Option<Destination> {
         let [198, 18, 0, id] = endpoint.ip().octets() else {
             return None;
         };
         let pins = self.hosts.values().nth(usize::from(id.checked_sub(1)?))?;
-        pins.get(&(protocol, endpoint.port())).copied()
+        pins.get(&(protocol, endpoint.port())).cloned()
     }
 
     pub(in crate::unkernel) fn fingerprint(&self) -> Result<Vec<u8>> {

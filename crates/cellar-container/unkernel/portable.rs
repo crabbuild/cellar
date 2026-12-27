@@ -42,6 +42,7 @@ impl Codec {
         let identity = context.identity().context(Validation)?;
         ensure!(identity.class == config.class, Validation);
         let image = config.runtime.image().context(Validation)?;
+        ensure!(!image.hardware(), Validation);
         let mut binding = serde_json::to_vec(&(
             MAGIC,
             super::wasm::KERNEL_HASH,

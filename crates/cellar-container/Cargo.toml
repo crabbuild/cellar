@@ -15,7 +15,10 @@ path = "lib.rs"
 
 [features]
 unkernel = ["tokio/process"]
+unkernel-hvf = ["unkernel-wasmtime", "dep:wasmkernel-lane"]
 unkernel-wasmtime = ["tokio/process", "dep:tempfile", "dep:smoltcp", "dep:hickory-proto", "dep:ring", "dep:flate2", "dep:wasmtime", "wasmtime/cache", "dep:wasmparser", "dep:wasm-encoder"]
+unkernel-component = ["unkernel-wasmtime", "wasmtime/component-model"]
+unkernel-component-probe = ["unkernel-component", "wasmtime/wat"]
 
 [dependencies]
 tempfile = { workspace = true, optional = true }
@@ -23,6 +26,7 @@ smoltcp = { workspace = true, optional = true }
 hickory-proto = { workspace = true, optional = true }
 ring = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
+wasmkernel-lane = { workspace = true, optional = true }
 wasmparser = { workspace = true, optional = true }
 wasm-encoder = { workspace = true, optional = true }
 wasmtime = { workspace = true, optional = true }
@@ -93,11 +97,26 @@ path = "../../examples/native-unkernel/compare.rs"
 required-features = ["unkernel-wasmtime"]
 
 [[example]]
+name = "unkernel-hvf"
+path = "../../examples/native-unkernel/hvf.rs"
+required-features = ["unkernel-hvf"]
+
+[[example]]
 name = "unkernel-worker"
 path = "../../examples/native-unkernel/worker.rs"
+required-features = ["unkernel-wasmtime"]
+
+[[example]]
+name = "unkernel-confined"
+path = "../../examples/native-unkernel/confined.rs"
 required-features = ["unkernel-wasmtime"]
 
 [[example]]
 name = "unkernel-sandbox"
 path = "../../examples/native-unkernel/sandbox.rs"
 required-features = ["unkernel-wasmtime"]
+
+[[example]]
+name = "unkernel-component"
+path = "../../examples/native-unkernel/component.rs"
+required-features = ["unkernel-component-probe"]

@@ -29,6 +29,9 @@ pub(in crate::unkernel) const HASH: &str =
 /// A compile-once, shareable unkernel image. Each boot allocates private RAM.
 pub struct Image {
     cpus: u32,
+    hardware: bool,
+    #[cfg(feature = "unkernel-hvf")]
+    native: Arc<super::hvf::Control>,
     engine: Engine,
     kernel: Module,
     initrd: Arc<[u8]>,
@@ -45,14 +48,14 @@ impl Image {
     /// Validate the upstream binary and compile it before accepting invocations.
     /// This is CPU-intensive synchronous host setup.
     pub fn compile(bytes: &[u8]) -> Result<Self> {
-        Self::load(bytes, None, 1)
+        Self::load(bytes, None, 1, false)
     }
 
     /// Reuse Wasmtime's compiled native code across process restarts.
     /// Supply a dedicated, absolute, private directory controlled by the host.
     /// Cached code must be as trusted as the application executable.
     pub fn compile_cached(bytes: &[u8], directory: &std::path::Path) -> Result<Self> {
-        Self::load(bytes, Some(directory), 1)
+        Self::load(bytes, Some(directory), 1, false)
     }
 
     /// Whether this image was loaded from Wasmtime's compiled module cache.
@@ -68,7 +71,7 @@ impl Image {
     /// Compile the pinned Linux image for 1–16 CPUs. More than one CPU uses
     /// the SMP kernel embedded in the upstream bundle.
     pub fn compile_with_cpus(bytes: &[u8], cpus: u32) -> Result<Self> {
-        Self::load(bytes, None, cpus)
+        Self::load(bytes, None, cpus, false)
     }
 
     /// Compile a CPU profile with a private host-owned Wasmtime cache.
@@ -78,7 +81,7 @@ impl Image {
         directory: &std::path::Path,
         cpus: u32,
     ) -> Result<Self> {
-        Self::load(bytes, Some(directory), cpus)
+        Self::load(bytes, Some(directory), cpus, false)
     }
 
     /// Number of virtual CPUs required by this image.
@@ -86,11 +89,46 @@ impl Image {
         self.cpus
     }
 
-    fn load(bytes: &[u8], directory: Option<&std::path::Path>, cpus: u32) -> Result<Self> {
+    pub(in crate::unkernel) fn hardware(&self) -> bool {
+        self.hardware
+    }
+
+    /// Compile the digest-pinned set R SMP kernel for one disposable Apple
+    /// Silicon guest. Requires the hypervisor entitlement. Boot fails when
+    /// the native CPU cannot start, including when another VM owns the process.
+    #[cfg(feature = "unkernel-hvf")]
+    pub fn compile_hvf(bytes: &[u8]) -> Result<Self> {
+        if let Some(reason) = wasmkernel_lane::Lane::no_backend() {
+            anyhow::bail!("native guest execution unavailable: {reason}");
+        }
+        Self::load(bytes, None, 1, true)
+    }
+
+    /// Cumulative hardware syscall exits from completed guests of this image.
+    #[cfg(feature = "unkernel-hvf")]
+    pub fn native_syscalls(&self) -> u64 {
+        self.native
+            .syscalls
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn load(
+        bytes: &[u8],
+        directory: Option<&std::path::Path>,
+        cpus: u32,
+        hardware: bool,
+    ) -> Result<Self> {
+        const SET_R: &str = "ffa97f46e8530b18dd949fd2c2df3ae2519d7ed8e3f4673e2ed754f82998db6c";
+        let expected = if hardware { SET_R } else { HASH };
         ensure!(
-            hex::encode(Sha256::digest(bytes)) == HASH,
-            "expected the pinned unkernel.wasm"
+            hex::encode(Sha256::digest(bytes)) == expected,
+            "expected the pinned unkernel.wasm ({expected})"
         );
+        ensure!(
+            !hardware || (cfg!(feature = "unkernel-hvf") && cpus == 1 && directory.is_none()),
+            "invalid hardware CPU profile"
+        );
+        let shared_init = cpus > 1 || hardware;
         ensure!((1..=16).contains(&cpus), "expected 1 to 16 virtual CPUs");
         let smp = (cpus > 1)
             .then(|| super::bundle::derive(bytes))
@@ -148,7 +186,7 @@ impl Image {
                 }
                 // Always derive the initial RAM and devices from the verified
                 // upstream bundle. Only the transformed module is cacheable.
-                Payload::DataSection(section) if cpus == 1 => {
+                Payload::DataSection(section) if !shared_init => {
                     for d in section {
                         let d = d?;
                         let DataKind::Active {
@@ -216,7 +254,7 @@ impl Image {
                 Payload::CodeSectionEntry(body) => {
                     // The first function initializes the shared memory before
                     // any secondary CPU starts.
-                    if cpus > 1 && code.is_empty() {
+                    if hardware || (shared_init && code.is_empty()) {
                         code.raw(body.as_bytes());
                     } else {
                         super::dirty::instrument(body, params[code.len() as usize], &mut code)?;
@@ -229,7 +267,7 @@ impl Image {
                     RoundtripReencoder.parse_export_section(&mut exports, section)?;
                     exports.export("reg0", ExportKind::Global, 0);
                     exports.export("reg1", ExportKind::Global, 1);
-                    if cpus > 1 {
+                    if shared_init {
                         exports.export("reg2", ExportKind::Global, 2);
                         exports.export("reg3", ExportKind::Global, 3);
                     }
@@ -238,7 +276,7 @@ impl Image {
                     exports.export("initialize", ExportKind::Func, func);
                     module.section(&exports);
                 }
-                Payload::DataCountSection { .. } if cpus == 1 => {}
+                Payload::DataCountSection { .. } if !shared_init => {}
                 other => {
                     if let Some((id, r)) = other.as_section() {
                         module.section(&RawSection {
@@ -258,6 +296,9 @@ impl Image {
         }
         Ok(Self {
             cpus,
+            hardware,
+            #[cfg(feature = "unkernel-hvf")]
+            native: Arc::default(),
             engine,
             kernel,
             initrd: initrd.context("missing unkernel initramfs")?,
@@ -290,11 +331,35 @@ impl Image {
         Ok(self)
     }
 
+    /// Use a pinned gzip KWSPARS1 template for named persistent volumes.
+    /// Its logical capacity is independent of the changed-block quota.
+    pub fn with_data_disk(mut self, gzip: &[u8], sha256: &str) -> Result<Self> {
+        ensure!(
+            hex::encode(Sha256::digest(gzip)) == sha256,
+            "data disk checksum mismatch"
+        );
+        self.template = Arc::new(super::disk::Template::parse(gzip)?);
+        Ok(self)
+    }
+
+    /// Logical capacity of the attached data disk template.
+    pub fn data_disk_bytes(&self) -> u64 {
+        self.template.1.bytes
+    }
+
+    pub(in crate::unkernel) fn disk_profile(&self) -> super::Profile {
+        self.template.1
+    }
+
     pub(in crate::unkernel) fn root_id(&self) -> &str {
         self.root.as_ref().map_or("base", |(id, _)| id.as_str())
     }
 
     pub(super) fn interrupt(&self) {
+        #[cfg(feature = "unkernel-hvf")]
+        if self.hardware {
+            self.native.interrupt();
+        }
         self.engine.increment_epoch();
     }
 
@@ -357,12 +422,18 @@ impl Image {
         if let Some(flags) = dirty {
             linker.define(&store, "cellar", "dirty", flags)?;
         }
-        let registers = if self.cpus > 1 {
+        #[cfg(feature = "unkernel-hvf")]
+        let _native = if self.hardware {
+            Some(super::hvf::enter(memory.clone(), self.native.clone())?)
+        } else {
+            None
+        };
+        let registers = if self.cpus > 1 || self.hardware {
             &REGISTERS[..]
         } else {
             &REGISTERS[..2]
         };
-        if self.cpus > 1 {
+        if self.cpus > 1 || self.hardware {
             let cpus = self.cpus;
             linker.func_wrap("unkernel", "wasm_cpu_count", move || cpus as i32)?;
             linker.func_wrap("unkernel", "wasm_init_flag", |mut c: Caller<'_, Shared>| {
@@ -473,16 +544,24 @@ impl Image {
             }
             let ty = imp.ty().unwrap_func().clone();
             let wide = matches!(ty.results().next(), Some(ValType::I64));
+            #[cfg(feature = "unkernel-hvf")]
+            let native = self.hardware
+                && (imp.module() == wasmkernel_lane::contract::IMPORT_MODULE
+                    || name == wasmkernel_lane::contract::PROBE);
             let op = name.to_owned();
             let memory = memory.clone();
             linker.func_new(imp.module(), name, ty, move |c, args, result| {
-                let n = c
-                    .data()
-                    .lock()
-                    .unwrap()
-                    .host
-                    .call(&op, &memory, args)
-                    .map_err(|e| wasmtime::format_err!("{op}: {e:#}"))?;
+                let mut state = c.data().lock().unwrap();
+                let host = &mut state.host;
+                #[cfg(feature = "unkernel-hvf")]
+                let answer = if native {
+                    super::hvf::call(host, &op, args)
+                } else {
+                    host.call(&op, &memory, args)
+                };
+                #[cfg(not(feature = "unkernel-hvf"))]
+                let answer = host.call(&op, &memory, args);
+                let n = answer.map_err(|e| wasmtime::format_err!("{op}: {e:#}"))?;
                 if !result.is_empty() {
                     result[0] = if wide {
                         Val::I64(n as i64)

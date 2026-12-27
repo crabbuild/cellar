@@ -4,7 +4,7 @@
 //! cannot acknowledge a guest SYN until the matching host socket is connected.
 use super::{
     link::{Link, Route},
-    policy::{Budget, Grant, Payload, Protocol, Slot},
+    policy::{Budget, Destination, Grant, Payload, Protocol, Slot},
     ROUTER,
 };
 use anyhow::Result;
@@ -17,7 +17,7 @@ use smoltcp::{
     time::{Duration, Instant},
     wire::{IpCidr, IpListenEndpoint},
 };
-use std::{io, net::SocketAddr};
+use std::io;
 use tokio::{io::AsyncWriteExt, net::TcpStream};
 
 const BUFFER: usize = 16384;
@@ -129,7 +129,10 @@ impl<'a> Tcp<'a> {
                 context.container_provider_authority()?.check(context)?;
                 match pending.as_mut().now_or_never() {
                     None => continue,
-                    Some(Err(_)) => {
+                    Some(Err(error)) => {
+                        if error.kind() == io::ErrorKind::PermissionDenied {
+                            budget.grant.count(|s| s.denied += 1);
+                        }
                         sock.abort();
                         continue;
                     }
@@ -215,7 +218,8 @@ impl<'a> Tcp<'a> {
     }
 }
 
-async fn connect(target: SocketAddr) -> io::Result<TcpStream> {
+async fn connect(target: Destination) -> io::Result<TcpStream> {
+    let target = target.endpoint().await?;
     asyncrt::timeout(
         std::time::Duration::from_secs(5),
         TcpStream::connect(target),
