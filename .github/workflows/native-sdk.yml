@@ -130,6 +130,41 @@ jobs:
             --ignored --exact workspaces::managed::managed_sandbox_recovers_after_fencing_and_reclaims_idle_capacity \
             | tee "$RUNNER_TEMP/managed-sandbox.log"
           grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/managed-sandbox.log"
+  unkernel_warm_release:
+    if: inputs.mode == 'linux-sandbox' || inputs.mode == 'qualification'
+    name: Governed warm Linux commands (release)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build the release host
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          python3 tools/qualification/unkernel/fetch.py
+          cargo build --release --locked -j2 -p cellar-container --features unkernel-wasmtime --example unkernel-bench
+      - name: Measure 10,000 warm requests through four concurrent cells
+        env:
+          CELLAR_UNKERNEL_GOVERNOR: "1"
+          CELLAR_UNKERNEL_TEMPLATES: "1"
+        run: |
+          set -euo pipefail
+          export CELLAR_UNKERNEL_CACHE="$(mktemp -d)"
+          target/release/examples/unkernel-bench 4 25 100 | tee "$RUNNER_TEMP/governed-warm.json"
+          jq -e '
+            .governor.peak_guests == 4 and .governor.sampled_cpu_ns > 0 and
+            .governor.guests == 0 and .governor.memory_bytes == 0 and
+            .governor.checkpoint_bytes == 0 and .governor.vcpus == 0 and
+            .results.prepared.startup_us.n == 100 and
+            ([.results.warm.provider_us, .results.warm.request_us] |
+              all(.n == 10000 and (.p50 | type == "number" and . > 0 and . < 10000)))
+          ' "$RUNNER_TEMP/governed-warm.json"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: governed-warm-release
+          path: ${{ runner.temp }}/governed-warm.json
   unkernel_governor:
     if: inputs.mode == 'linux-governor' || inputs.mode == 'qualification'
     name: Native Linux resource pressure
