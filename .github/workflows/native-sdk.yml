@@ -103,6 +103,26 @@ jobs:
         run: python3 examples/native-unkernel/pdf/smoke.py
       - name: Resume an authenticated Linux checkpoint in a fresh process
         run: python3 examples/native-unkernel/checkpoint_smoke.py
+  unkernel_gateway_macos:
+    if: inputs.mode == 'qualification'
+    name: Concurrent native Linux gateways on Apple silicon
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Run independent networked workspaces under load
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          python3 tools/qualification/unkernel/fetch.py
+          cargo test --locked -p cellar-container --features unkernel-wasmtime --test unkernel -- \
+            --ignored --exact gateway_resume::gateway_under_load --nocapture |
+            tee "$RUNNER_TEMP/gateway-load.log"
+          grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/gateway-load.log"
   checkpoint_export:
     if: inputs.mode == 'checkpoint-transfer' || inputs.mode == 'qualification'
     name: Save Linux checkpoint and fence workspace owner (${{ matrix.arch }})
@@ -144,6 +164,13 @@ jobs:
           target/debug/examples/workspace-test --ignored --exact workspaces::sandbox::sandbox_sdk_end_to_end |
             tee "$RUNNER_TEMP/sandbox-test.log"
           grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/sandbox-test.log"
+      - name: Fork workspaces under load and recover incremental checkpoints
+        shell: bash
+        run: |
+          set -euo pipefail
+          target/debug/examples/workspace-test --ignored --exact workspaces::incremental::workspace_forks_under_load --nocapture |
+            tee "$RUNNER_TEMP/workspace-load.log"
+          grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/workspace-load.log"
       # Keep the native executable separate. Only the cell and encrypted
       # guest state cross architectures, never a native module cache.
       - uses: actions/upload-artifact@v6

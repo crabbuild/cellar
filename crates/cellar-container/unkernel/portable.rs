@@ -4,7 +4,6 @@
 //! ticket in the owning cell. No Wasmtime objects or native code are decoded.
 use super::{wasm::Checkpoint, Config, Job, Runtime, Snapshot, Unkernel};
 use crate::Validation;
-use aes_gcm::{aead::AeadInPlace, Aes256Gcm, KeyInit, Nonce};
 use anyhow::{ensure, Context as _, Result};
 use cellar::{
     asyncrt,
@@ -12,6 +11,7 @@ use cellar::{
 };
 use flate2::{read::DeflateDecoder, write::DeflateEncoder, Compression};
 use rand::RngCore;
+use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 
@@ -28,6 +28,7 @@ impl Config {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Codec {
     key: [u8; 32],
     binding: Vec<u8>,
@@ -77,8 +78,22 @@ impl Codec {
         Ok(codec)
     }
 
+    pub(super) fn delta(mut self, base: &str) -> Self {
+        self.binding.extend_from_slice(b"\0delta\0");
+        self.binding.extend_from_slice(base.as_bytes());
+        self
+    }
+
     pub(super) fn max_bytes(&self) -> usize {
         self.size + self.size / 8 + 4096
+    }
+
+    // Use the same hardware-dispatched implementation as the native TLS
+    // stack. The artifact supplies a fresh host-generated nonce at seal time.
+    fn cipher(&self) -> Result<LessSafeKey> {
+        UnboundKey::new(&AES_256_GCM, &self.key)
+            .map(LessSafeKey::new)
+            .map_err(|_| anyhow::anyhow!("checkpoint cipher initialization failed"))
     }
 
     pub(super) fn seal(self, state: &Checkpoint, nonce: [u8; 12]) -> Result<Vec<u8>> {
@@ -95,10 +110,15 @@ impl Codec {
             state.memory.encode(&mut encoder)?;
         }
         let mut artifact = encoder.finish()?;
-        let tag = Aes256Gcm::new(&self.key.into())
-            .encrypt_in_place_detached(&nonce.into(), &self.binding, &mut artifact[HEADER..])
+        let tag = self
+            .cipher()?
+            .seal_in_place_separate_tag(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(&self.binding),
+                &mut artifact[HEADER..],
+            )
             .map_err(|_| anyhow::anyhow!("checkpoint encryption failed"))?;
-        artifact.extend_from_slice(&tag);
+        artifact.extend_from_slice(tag.as_ref());
         Ok(artifact)
     }
 
@@ -114,13 +134,13 @@ impl Codec {
     pub(super) fn open(self, mut artifact: Vec<u8>) -> Result<Checkpoint> {
         self.validate(&artifact)?;
         let (header, rest) = artifact.split_at_mut(HEADER);
-        let (payload, tag) = rest.split_at_mut(rest.len() - TAG);
-        Aes256Gcm::new(&self.key.into())
-            .decrypt_in_place_detached(
-                Nonce::from_slice(&header[MAGIC.len()..]),
-                &self.binding,
-                payload,
-                aes_gcm::Tag::from_slice(tag),
+        let payload = self
+            .cipher()?
+            .open_in_place(
+                Nonce::try_assume_unique_for_key(&header[MAGIC.len()..])
+                    .map_err(|_| anyhow::anyhow!("invalid checkpoint nonce"))?,
+                Aad::from(&self.binding),
+                rest,
             )
             .map_err(|_| anyhow::anyhow!("checkpoint authentication failed"))?;
         // Do not allocate from fields inside the compressed stream.
@@ -227,6 +247,54 @@ impl Unkernel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoints_interoperate_with_rustcrypto() -> Result<()> {
+        use aes_gcm::{aead::Aead, aead::Payload, Aes256Gcm, KeyInit};
+        for sparse in [false, true] {
+            let codec = || Codec {
+                key: [3; 32],
+                binding: b"test-cell".to_vec(),
+                size: 8192,
+                sparse,
+            };
+            let snapshot = Checkpoint {
+                template_charge: None,
+                memory: crate::unkernel::wasm::Memory::decode(&mut &[7; 8192][..], 8192)?,
+                monotonic: 128,
+                cid: 3,
+                max: 2048,
+            };
+            let nonce = [u8::from(sparse); 12];
+            let artifact = codec().seal(&snapshot, nonce)?;
+            let cipher = Aes256Gcm::new(&codec().key.into());
+            let compressed = cipher
+                .decrypt(
+                    &nonce.into(),
+                    Payload {
+                        msg: &artifact[HEADER..],
+                        aad: &codec().binding,
+                    },
+                )
+                .expect("RustCrypto must authenticate the new envelope");
+            let other = [u8::from(sparse) + 2; 12];
+            let mut reference = MAGIC.to_vec();
+            reference.extend(other);
+            reference.extend(
+                cipher
+                    .encrypt(
+                        &other.into(),
+                        Payload {
+                            msg: &compressed,
+                            aad: &codec().binding,
+                        },
+                    )
+                    .expect("seal reference envelope"),
+            );
+            assert_eq!(codec().open(reference)?.memory, snapshot.memory);
+        }
+        Ok(())
+    }
 
     #[test]
     fn sealed_state_is_bounded_and_bound_to_the_host_configuration() -> Result<()> {

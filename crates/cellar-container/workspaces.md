@@ -140,12 +140,26 @@ Idle guests retire after 30 seconds by default, on slot pressure or at the
 guest lifetime limit. Set `Config::workspace_idle_timeout` to zero for
 immediate retirement.
 
-Forks and durable templates share the committed artifact.
-A new successful command writes a full replacement. Budget SQLite and replica
-capacity for each retained generation. Deleting the last reference releases
-its chunks. Loaded templates remain valid until invalidated or dropped.
+Use `compute.sandbox_from_template(ctx, "trial", "base").await?` to start a
+durable sandbox from a template saved in the same cell. The destination
+must be new. A missing template or occupied name leaves existing claims
+unchanged. The sandbox starts at generation one. After a restart, reopen
+it with `compute.sandbox(ctx, "trial").await?`. First use checks the
+checkpoint before boot. Each online command uses the current policy.
 
-Each load counts toward the provider’s [template RAM limits](unkernel.md#prepared-linux-templates).
+Use `main.fork_many(context, &["trial-a", "trial-b"]).await?` to create
+1–64 forks with one transaction and sync. The sandbox method takes only the
+names. All names must be distinct and unused. Forks and saved templates share
+the committed checkpoint until they diverge. Each guest gets private RAM.
+
+| Event | Storage and memory |
+| --- | --- |
+| Small write | Capture scans RAM. One authenticated delta records changed and cleared 4 KiB pages against the immutable base. |
+| Large write | High churn, a delta over 1 MiB or no usable base triggers a new full checkpoint. Budget for full copies in SQLite and replicas. |
+| Recovery | Read one base and at most one delta. A resident VM can retain up to 64 MiB of sparse base pages for reuse across forks. |
+| Deletion | The last reference releases the stored data. Loaded templates remain valid until invalidated or dropped. |
+
+Each explicit template load counts toward the provider’s [template RAM limits](unkernel.md#prepared-linux-templates).
 A refused load leaves the durable template intact.
 Cloning duplicates process state and secrets. Use trusted workloads.
 

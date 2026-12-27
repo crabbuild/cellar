@@ -20,8 +20,10 @@ use smoltcp::time::Instant;
 use std::{
     future::Future,
     net::{Ipv4Addr, SocketAddrV4},
+    sync::Arc,
     time::Duration,
 };
+use tokio::sync::Notify;
 
 const ROUTER: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 1);
 const GUEST: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 2);
@@ -29,6 +31,7 @@ const GUEST: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 2);
 pub(super) struct Driver<'a> {
     grant: &'a Grant,
     online: bool,
+    wake: Arc<Notify>,
     link: Link,
     tcp: tcp::Tcp<'a>,
     udp: udp::Udp<'a>,
@@ -36,11 +39,13 @@ pub(super) struct Driver<'a> {
 
 impl<'a> Driver<'a> {
     pub(super) fn attach(grant: &'a Grant, network: &Network, online: bool) -> Result<Self> {
-        let mut link = Link::new(network.attach()?);
+        let wake = Arc::new(Notify::new());
+        let mut link = Link::new(network.attach_router(wake.clone())?);
         let tcp = tcp::Tcp::new(&mut link)?;
         Ok(Self {
             grant,
             online,
+            wake,
             link,
             tcp,
             udp: udp::Udp::default(),
@@ -73,7 +78,18 @@ impl<'a> Driver<'a> {
         let authority = context.container_provider_authority()?;
         let mut budget = policy::Budget::new(self.grant);
         let mut leased = false;
+        let mut pending = false;
         loop {
+            // No forwarding or timer work exists before the first frame or
+            // between flows. Notify retains a permit across the drain/wait
+            // race. Recheck ownership on wake, before processing any packet.
+            if !pending && self.tcp.is_empty() && self.udp.is_empty() {
+                self.wake.notified().await;
+            } else {
+                // A single wake can cover multiple batches. Yield between
+                // batches and keep polling until host flows have drained.
+                asyncrt::sleep(Duration::from_millis(2)).await;
+            }
             authority.check(context)?;
             check()?;
             let now = Instant::from_millis(
@@ -82,8 +98,10 @@ impl<'a> Driver<'a> {
                     .as_millis() as i64,
             );
             // Bound synchronous work even when a guest continuously sends.
+            pending = true;
             for _ in 0..32 {
                 let Some(frame) = self.link.receive() else {
+                    pending = false;
                     break;
                 };
                 match link::parse(&frame) {
@@ -130,7 +148,6 @@ impl<'a> Driver<'a> {
             self.tcp.pump(context, &mut budget).await?;
             self.tcp.poll(now, &mut self.link)?;
             self.tcp.reap();
-            asyncrt::sleep(Duration::from_millis(2)).await;
         }
     }
 }

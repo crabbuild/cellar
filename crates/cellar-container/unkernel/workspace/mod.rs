@@ -2,6 +2,8 @@
 
 //! A durable head in the owning cell and an optional, disposable warm VM.
 //! Successful commands commit before returning. No timer holds a Context.
+mod checkpoint;
+pub(super) use checkpoint::Base;
 mod machine;
 mod sandbox;
 pub use sandbox::Sandbox;
@@ -43,6 +45,7 @@ pub struct Workspace {
     domain: Weak<dyn Send + Sync>,
     head: Head,
     warm: Option<Arc<JobGuest>>,
+    base: Weak<Base>,
 }
 
 impl Config {
@@ -56,8 +59,9 @@ impl Config {
 }
 
 #[derive(Clone, Copy)]
-enum Claim {
+enum Claim<'a> {
     Create,
+    FromTemplate(&'a str),
     Recover,
     Open,
 }
@@ -75,7 +79,7 @@ impl Unkernel {
         self.claim(context, name, Claim::Recover).await
     }
 
-    async fn claim(&self, context: &Context, name: &str, claim: Claim) -> Result<Workspace> {
+    async fn claim(&self, context: &Context, name: &str, claim: Claim<'_>) -> Result<Workspace> {
         super::volume::validate(name)?;
         let authority = context.container_provider_authority()?;
         Codec::workspace(&self.host.config, context, "")?;
@@ -98,6 +102,7 @@ impl Unkernel {
             domain: Arc::downgrade(&asyncrt::services()) as Weak<dyn Send + Sync>,
             head,
             warm: None,
+            base: Weak::new(),
         })
     }
 }
@@ -154,7 +159,7 @@ impl Workspace {
         }
         authority.before_effect(context).await?;
         self.head.check(&db)?;
-        let guest = self.acquire(context, &db).await?;
+        let (guest, base) = self.acquire(context, &db).await?;
         if let Some(network) = network {
             guest.boot.lock().unwrap().network = Some(network);
         }
@@ -167,7 +172,7 @@ impl Workspace {
             }
             .into());
         }
-        let attempt = self.execute(context, &db, guest.clone(), job, driver);
+        let attempt = self.execute(context, &db, guest.clone(), job, base, driver);
         let result = if let Some(signal) = signal {
             asyncrt::select_biased! {
                 "an acknowledged result wins over late cancellation";
@@ -192,12 +197,13 @@ impl Workspace {
             }
             Ok((output, Some(commit))) => (output, commit),
         };
-        let (output, (artifact, bytes)) = commit;
+        let (output, commit) = commit;
         authority.check(context)?;
-        self.head.publish(&db, &artifact, &bytes)?;
+        self.head.publish(&db, &commit)?;
         db.sync().await?;
         authority.check(context)?;
-        self.head.artifact = artifact;
+        self.head.artifact = commit.artifact;
+        self.base = Weak::new();
         self.head.generation += 1;
         if online {
             Self::stop(&guest).await?;
@@ -205,22 +211,29 @@ impl Workspace {
             return Ok(output);
         }
         self.head.check(&db)?;
-        self.retain(context, guest).await?;
+        self.retain(context, guest, Some(commit.base)).await?;
         Ok(output)
     }
 
-    async fn retain(&mut self, context: &Context, guest: Arc<JobGuest>) -> Result<()> {
+    async fn retain(
+        &mut self,
+        context: &Context,
+        guest: Arc<JobGuest>,
+        base: Option<Arc<Base>>,
+    ) -> Result<()> {
         let idle = self.provider.host.config.workspace_idle;
         if idle.is_zero() {
             Self::stop(&guest).await?;
             self.storage(context)?;
         } else {
+            let base = base.filter(|base| base.cacheable());
+            self.base = base.as_ref().map(Arc::downgrade).unwrap_or_default();
             guest
                 .run
                 .get()
                 .context("missing workspace VM")?
                 .wasm()?
-                .park(idle);
+                .park(idle, base);
             self.warm = Some(guest);
         }
         Ok(())
@@ -229,21 +242,39 @@ impl Workspace {
     /// Fork the last committed VM state into a new name in this cell.
     /// Both heads share the immutable object until their next successful write.
     pub async fn fork(&self, context: &Context, name: &str) -> Result<Self> {
-        super::volume::validate(name)?;
+        self.fork_many(context, &[name])
+            .await?
+            .pop()
+            .context("missing workspace fork")
+    }
+
+    /// Fork 1 to 64 distinct new names in one SQLite transaction and sync.
+    /// Returns handles in input order. On lost acknowledgement check the
+    /// names before retrying. Each child restores lazily on first use.
+    pub async fn fork_many(&self, context: &Context, names: &[&str]) -> Result<Vec<Self>> {
+        ensure!((1..=64).contains(&names.len()), Validation);
+        for name in names {
+            super::volume::validate(name)?;
+        }
         let db = self.storage(context)?;
         let authority = context.container_provider_authority()?;
         authority.before_effect(context).await?;
-        let head = self.head.fork(&db, name)?;
+        let heads = self.head.fork_many(&db, names)?;
         db.sync().await?;
         authority.check(context)?;
-        head.check(&db)?;
-        Ok(Self {
-            provider: self.provider.clone(),
-            domain: self.domain.clone(),
-            identity: self.identity.clone(),
-            head,
-            warm: None,
-        })
+        let mut forks = Vec::with_capacity(heads.len());
+        for head in heads {
+            head.check(&db)?;
+            forks.push(Self {
+                provider: self.provider.clone(),
+                domain: self.domain.clone(),
+                identity: self.identity.clone(),
+                head,
+                warm: None,
+                base: self.base.clone(),
+            });
+        }
+        Ok(forks)
     }
 
     /// Release the warm machine immediately. Successful commands are already durable.

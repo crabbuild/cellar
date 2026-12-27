@@ -246,14 +246,14 @@ impl Snapshot {
     pub(super) fn bind(
         provider: &Unkernel,
         context: &Context,
-        saved: super::wasm::Checkpoint,
+        saved: impl Into<Arc<super::wasm::Checkpoint>>,
     ) -> Result<Self> {
         let domain = Arc::downgrade(&cellar::asyncrt::services());
         Ok(Self {
             host: Arc::downgrade(&provider.host),
             domain,
             identity: context.identity().context(Validation)?.clone(),
-            saved: Arc::new(saved),
+            saved: saved.into(),
         })
     }
 }
@@ -513,7 +513,9 @@ impl Unkernel {
             boot: super::wasm::Boot {
                 disk: volume.as_ref().map(|v| v.disk.clone()),
                 restore,
-                prepared,
+                // A template is already supervised by its setup job. Keep
+                // the default long-lived entrypoint out of the snapshot.
+                prepared: setup || prepared,
                 network: job
                     .network
                     .as_ref()

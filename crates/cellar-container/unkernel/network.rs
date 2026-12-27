@@ -7,6 +7,7 @@ use std::{
     collections::HashMap,
     sync::{mpsc, Arc, Mutex},
 };
+use tokio::sync::Notify;
 
 pub(super) const MAX_FRAME: usize = 2048;
 
@@ -15,7 +16,12 @@ type Address = [u8; 6];
 #[derive(Default)]
 struct Switch {
     next: u32,
-    peers: HashMap<Address, mpsc::SyncSender<Bytes>>,
+    peers: HashMap<Address, Peer>,
+}
+
+struct Peer {
+    tx: mpsc::SyncSender<Bytes>,
+    wake: Option<Arc<Notify>>,
 }
 
 /// An isolated Ethernet segment. Clones share the same switch. Attach a host
@@ -33,6 +39,14 @@ pub struct EthernetPort {
 impl Network {
     /// Attach a port with a unique locally administered unicast address.
     pub fn attach(&self) -> Result<EthernetPort> {
+        self.attach_inner(None)
+    }
+
+    pub(super) fn attach_router(&self, wake: Arc<Notify>) -> Result<EthernetPort> {
+        self.attach_inner(Some(wake))
+    }
+
+    fn attach_inner(&self, wake: Option<Arc<Notify>>) -> Result<EthernetPort> {
         let mut switch = self.0.lock().unwrap();
         ensure!(switch.peers.len() < 64, "Ethernet port limit");
         switch.next = switch
@@ -42,7 +56,7 @@ impl Network {
         let [a, b, c, d] = switch.next.to_be_bytes();
         let mac = [2, 0, a, b, c, d];
         let (tx, rx) = mpsc::sync_channel(128);
-        switch.peers.insert(mac, tx);
+        switch.peers.insert(mac, Peer { tx, wake });
         Ok(EthernetPort {
             network: self.clone(),
             mac,
@@ -66,9 +80,14 @@ impl EthernetPort {
         );
         let switch = self.network.0.lock().unwrap();
         let packet = Bytes::copy_from_slice(frame);
-        for (mac, tx) in &switch.peers {
-            if *mac != self.mac && (frame[0] & 1 != 0 || *mac == frame[..6]) {
-                let _ = tx.try_send(packet.clone());
+        for (mac, peer) in &switch.peers {
+            if *mac != self.mac
+                && (frame[0] & 1 != 0 || *mac == frame[..6])
+                && peer.tx.try_send(packet.clone()).is_ok()
+            {
+                if let Some(wake) = &peer.wake {
+                    wake.notify_one();
+                }
             }
         }
         Ok(())
@@ -89,6 +108,25 @@ impl Drop for EthernetPort {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn router_wakes_only_for_its_own_queued_frames() -> Result<()> {
+        use futures_util::FutureExt;
+        let net = Network::default();
+        let wake = Arc::new(Notify::new());
+        let router = net.attach_router(wake.clone())?;
+        let guest = net.attach()?;
+        let mut frame = [0; 64];
+        frame[6..12].copy_from_slice(&guest.mac());
+        guest.send(&frame)?;
+        assert!(wake.notified().now_or_never().is_none());
+        frame[..6].copy_from_slice(&router.mac());
+        guest.send(&frame)?;
+        assert!(wake.notified().now_or_never().is_some());
+        assert_eq!(router.try_receive().as_deref(), Some(frame.as_slice()));
+        assert!(wake.notified().now_or_never().is_none());
+        Ok(())
+    }
 
     #[test]
     fn switch_isolates_segments_and_bounds_queues() -> Result<()> {

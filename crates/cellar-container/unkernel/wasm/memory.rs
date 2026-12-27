@@ -85,6 +85,68 @@ impl Memory {
         self.runs.iter().map(|(_, bytes)| bytes.len()).sum()
     }
 
+    fn chunks(&self) -> impl Iterator<Item = (usize, &[u8])> {
+        self.runs.iter().flat_map(|(start, data)| {
+            data.chunks(PAGE)
+                .enumerate()
+                .map(move |(i, page)| (start + i * PAGE, page))
+        })
+    }
+
+    // A missing page in a full capture means zero. In a delta it means
+    // unchanged, so clearing a previously occupied page needs an explicit run.
+    pub(in crate::unkernel) fn difference(&self, current: &Self) -> Result<Self> {
+        self.merge(current, |old, new| {
+            if old == new {
+                None
+            } else {
+                new.or_else(|| old.map(|page| &ZERO[..page.len()]))
+            }
+        })
+    }
+
+    pub(in crate::unkernel) fn apply(&self, delta: &Self) -> Result<Self> {
+        self.merge(delta, |old, new| {
+            new.or(old).filter(|p| *p != &ZERO[..p.len()])
+        })
+    }
+
+    fn merge<'a>(
+        &'a self,
+        other: &'a Self,
+        select: impl Fn(Option<&'a [u8]>, Option<&'a [u8]>) -> Option<&'a [u8]>,
+    ) -> Result<Self> {
+        ensure!(self.size == other.size, "checkpoint memory size mismatch");
+        let mut left = self.chunks().peekable();
+        let mut right = other.chunks().peekable();
+        let mut runs: Vec<(usize, Vec<u8>)> = Vec::new();
+        loop {
+            let at = left
+                .peek()
+                .map_or(self.size, |p| p.0)
+                .min(right.peek().map_or(self.size, |p| p.0));
+            if at == self.size {
+                break;
+            }
+            let old = left.next_if(|p| p.0 == at).map(|p| p.1);
+            let new = right.next_if(|p| p.0 == at).map(|p| p.1);
+            let Some(page) = select(old, new) else {
+                continue;
+            };
+            if let Some((start, data)) = runs.last_mut() {
+                if *start + data.len() == at && data.len() < ZERO.len() {
+                    data.extend_from_slice(page);
+                    continue;
+                }
+            }
+            runs.push((at, page.to_vec()));
+        }
+        Ok(Self {
+            size: self.size,
+            runs,
+        })
+    }
+
     fn visit(&self, mut write: impl FnMut(usize, &[u8], bool) -> Result<()>) -> Result<()> {
         let mut offset = 0;
         for (start, bytes) in self
@@ -180,6 +242,34 @@ impl Memory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changes_include_erased_pages_and_partial_tail() -> Result<()> {
+        let size = 20 * PAGE + 37;
+        let mut original = vec![0; size];
+        original[..3 * PAGE].fill(2);
+        original[size - 1] = 5;
+        let base = Memory::decode(&mut &original[..], size)?;
+        assert_eq!(base.difference(&base)?.retained(), 0);
+        let mut changed = original.clone();
+        changed[PAGE..2 * PAGE].fill(0);
+        changed[2 * PAGE] = 9;
+        changed[4 * PAGE..20 * PAGE].fill(7);
+        changed[size - 1] = 0;
+        let latest = Memory::decode(&mut &changed[..], size)?;
+        let delta = base.difference(&latest)?;
+        assert_eq!(delta.retained(), 18 * PAGE + 37);
+        let mut bytes = Vec::new();
+        delta.encode_sparse(&mut bytes)?;
+        let decoded = Memory::decode_sparse(&mut &bytes[..], size)?;
+        let mut recovered = Vec::new();
+        base.apply(&decoded)?.encode(&mut recovered)?;
+        assert_eq!(recovered, changed);
+        let small = Memory::decode(&mut &original[..], PAGE)?;
+        assert!(small.apply(&delta).is_err());
+        assert!(small.difference(&latest).is_err());
+        Ok(())
+    }
 
     #[test]
     fn free_map_keeps_unreported_tail() {

@@ -418,9 +418,9 @@ helper grants and live session checkpoints cannot use this gateway.
 | Ownership | An old owner cannot use a new epoch's guest. Already accepted work can finish. The old guest can remain until expiry or host shutdown. |
 | Resources | Configure guest count, RAM per guest and hard lifetime with `Config::limits`. Budget for runtime overhead separately. Wasmtime limits each guest to 512 Linux tasks. Guest RAM does not cap host CPU or memory. |
 | I/O | Commands, process pipes, terminals, files and guest loopback HTTP. HTTP replies are buffered up to the body limit, including through Workers ports. |
-| Controls | HUP, INT, KILL and TERM. No built-in internet routing, automatic VM migration or direct OCI registry pulls. |
+| Controls | HUP, INT, KILL and TERM. Internet access requires explicit gateway grants. No automatic live migration or direct OCI registry pulls. |
 | Failure | An interrupted effect can retire the entire guest. A lost response leaves the outcome unknown. Never retry a mutation on that basis. |
-| Placement | Direct cells only. This provider cannot fence a shared Raft leader or recover a named sandbox on a different host. |
+| Placement | Direct cells only. The fleet must fence ownership and recover SQLite before a new host can restore a [durable workspace](workspaces.md#verify-ownership-transfer). |
 
 ## Run the qualification
 
