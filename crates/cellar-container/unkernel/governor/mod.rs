@@ -8,6 +8,7 @@ pub(super) use meter::{Cpu, Worker};
 use super::{Config, Runtime, Unkernel};
 use crate::Validation;
 use anyhow::{ensure, Result};
+use cellar::sdk::containers::LinuxRuntimeLoad;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -139,6 +140,7 @@ struct Allocation {
 }
 
 pub(super) struct Governor {
+    pub(super) metrics: Arc<Mutex<LinuxRuntimeLoad>>,
     limits: RuntimeLimits,
     state: Mutex<State>,
 }
@@ -172,9 +174,20 @@ impl Unkernel {
 }
 
 impl Governor {
+    fn report(&self, u: ResourceUsage) {
+        let mut load = self.metrics.lock().unwrap();
+        load.guests = u.guests as u64;
+        load.vcpus = u.vcpus as u64;
+        load.memory_bytes = u.memory_bytes as u64;
+        load.checkpoint_bytes = u.checkpoint_bytes as u64;
+        load.refusals = u.refusals;
+        load.cpu_interruptions = u.cpu_interruptions;
+    }
+
     pub(super) fn guests_full(&self) -> ResourceLimit {
         let mut state = self.state.lock().unwrap();
         state.usage.refusals = state.usage.refusals.saturating_add(1);
+        self.report(state.usage);
         ResourceLimit::Guests
     }
 
@@ -201,6 +214,7 @@ impl Governor {
         }
         Ok(Self {
             limits,
+            metrics: LinuxRuntimeLoad::register(),
             state: Mutex::default(),
         })
     }
@@ -245,6 +259,7 @@ impl Account {
         let mut state = self.host.state.lock().unwrap();
         if let Err(reason) = self.check(&state, add) {
             state.usage.refusals = state.usage.refusals.saturating_add(1);
+            self.host.report(state.usage);
             return Err(reason.into());
         }
         let cell = state.cells.entry(self.scope.clone()).or_default();
@@ -262,6 +277,7 @@ impl Account {
         u.peak_vcpus = u.peak_vcpus.max(u.vcpus);
         u.peak_memory_bytes = u.peak_memory_bytes.max(u.memory_bytes);
         u.peak_checkpoint_bytes = u.peak_checkpoint_bytes.max(u.checkpoint_bytes);
+        self.host.report(*u);
         Ok(())
     }
 
@@ -280,6 +296,7 @@ impl Account {
         if sub.guests == 0 {
             state.usage.checkpoint_bytes -= sub.bytes;
         }
+        self.host.report(state.usage);
     }
 
     pub(super) fn pressure(&self, mib: u32, cpus: u32) -> Option<ResourceLimit> {

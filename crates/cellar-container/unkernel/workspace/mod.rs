@@ -225,6 +225,17 @@ impl Workspace {
         authority.check(context)?;
         self.head.artifact = commit.artifact;
         self.stats = Some(commit.stats);
+        if let Some(g) = &self.provider.host.config.governor {
+            let mut m = g.metrics.lock().unwrap();
+            m.commits = m.commits.saturating_add(1);
+            m.bytes_read = m.bytes_read.saturating_add(commit.stats.read_bytes as u64);
+            m.bytes_reused = m
+                .bytes_reused
+                .saturating_add(commit.stats.reused_bytes as u64);
+            m.capture_us = m
+                .capture_us
+                .saturating_add(commit.stats.capture.as_micros() as u64);
+        }
         self.base = Weak::new();
         self.head.generation += 1;
         if online {
@@ -296,6 +307,10 @@ impl Workspace {
                 stats: None,
                 base: self.base.clone(),
             });
+        }
+        if let Some(g) = &self.provider.host.config.governor {
+            let mut m = g.metrics.lock().unwrap();
+            m.forks = m.forks.saturating_add(forks.len() as u64);
         }
         Ok(forks)
     }
