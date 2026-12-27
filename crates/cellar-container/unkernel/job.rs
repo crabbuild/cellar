@@ -20,7 +20,7 @@ use std::{
 #[derive(Clone)]
 #[must_use]
 pub struct Job {
-    command: Vec<String>,
+    pub(super) command: Vec<String>,
     pub(super) files: Vec<(String, Vec<u8>)>,
     max_output_bytes: usize,
     pub(super) signal: Option<AbortSignal>,

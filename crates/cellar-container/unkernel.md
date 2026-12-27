@@ -448,3 +448,13 @@ cargo nextest run --locked -p cellar-container -p cellar-javascript \
 
 The [upstream SDK](https://github.com/pithings/unkernel) and Linux kernel are
 distributed separately. Review their distribution terms before packaging them.
+
+For buffered offline jobs, build the [worker](../../examples/native-unkernel/worker.rs)
+with `cargo build --locked -p cellar-container --features unkernel-wasmtime --example unkernel-worker`.
+Use [IsolatedWorker](unkernel/worker.rs) with absolute paths to the executable,
+pinned kernel and trusted cache. Each call launches a fresh process, clears the
+inherited environment and imposes a wall deadline. Unix workers also cap CPU
+seconds and disable core dumps. Network, volumes and streaming are refused.
+The process runs as the host user. Use OS isolation and external memory limits
+before considering untrusted inputs. The worker does not use the embedded
+provider's resource ledger.
