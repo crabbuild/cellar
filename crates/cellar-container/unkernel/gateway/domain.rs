@@ -56,6 +56,7 @@ impl Domains {
 pub(super) struct Aliases(Vec<(String, Instant)>);
 
 pub(super) const TTL: u32 = 30;
+
 impl Aliases {
     pub fn resolve(&mut self, domains: &Domains, name: &str, now: Instant) -> Option<Ipv4Addr> {
         if !domains.matches(name, None) {
@@ -132,6 +133,7 @@ pub(super) fn public(socket: SocketAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn excludes_local_and_special_addresses() -> Result<()> {
         for address in [

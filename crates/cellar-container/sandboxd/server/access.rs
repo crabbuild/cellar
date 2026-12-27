@@ -160,6 +160,7 @@ pub(super) fn audit(grant: Option<&Grant>, cell: &str, operation: &str, status: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn permissions_are_independent_and_grants_are_unambiguous() -> Result<()> {
         let grant = Grant {

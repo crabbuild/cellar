@@ -13,7 +13,9 @@ pub(super) enum File {
     #[cfg(unix)]
     Live(std::fs::File),
 }
+
 pub(super) const MAX: usize = 8 << 20;
+
 pub(super) type Files = Vec<(String, File)>;
 
 pub(super) fn valid(name: &str) -> bool {
@@ -55,6 +57,8 @@ impl File {
         })
     }
 
+    // The explicit host grant owns this descriptor outside cell storage.
+    #[allow(clippy::disallowed_methods)]
     pub fn sync(&self) -> io::Result<()> {
         match self {
             #[cfg(unix)]
@@ -126,7 +130,7 @@ pub(super) fn grant(root: &std::fs::File, names: &[String], writable: bool) -> R
         ensure!(
             (SFlag::from_bits_truncate(before.st_mode) & SFlag::S_IFMT) == SFlag::S_IFREG
                 && before.st_nlink == 1
-                && before.st_dev as u64 == directory.dev(),
+                && i128::from(before.st_dev) == i128::from(directory.dev()),
             Validation
         );
         let mode = if writable {
@@ -143,7 +147,7 @@ pub(super) fn grant(root: &std::fs::File, names: &[String], writable: bool) -> R
         let after = file.metadata()?;
         ensure!(
             after.is_file()
-                && after.ino() == before.st_ino as u64
+                && i128::from(after.ino()) == i128::from(before.st_ino)
                 && after.dev() == directory.dev(),
             Validation
         );

@@ -26,8 +26,6 @@ use wasmtime::{
 pub(in crate::unkernel) const HASH: &str =
     "462be42ae29e3b0797dbb49fd55bf1a092d8b7f31c4dcd781c42038edd52d61b";
 
-const SET_R: &str = "ffa97f46e8530b18dd949fd2c2df3ae2519d7ed8e3f4673e2ed754f82998db6c";
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Profile {
     Portable,
@@ -43,7 +41,6 @@ pub struct Image {
     cpus: u32,
     hardware: bool,
     paired_flags: bool,
-    hardware_checkpoints: bool,
     #[cfg(feature = "unkernel-hvf")]
     native: Arc<super::hvf::Control>,
     #[cfg(feature = "unkernel-kvm")]
@@ -58,6 +55,10 @@ pub struct Image {
     initial: Vec<(usize, Vec<u8>)>,
     cache_hit: bool,
     rewrite_hit: bool,
+    digest: &'static str,
+    hardware_checkpoints: bool,
+    #[cfg(feature = "unkernel-hvf")]
+    profile: Profile,
 }
 
 impl Image {
@@ -127,8 +128,7 @@ impl Image {
     #[cfg(feature = "unkernel-hvf")]
     pub fn with_hvf_checkpoints(mut self) -> Result<Self> {
         ensure!(
-            self.hardware
-                && !self.is_kvm()
+            self.profile == Profile::Hardware
                 && self.cpus == 1
                 && self.kernel.get_export("kw_resume").is_some()
                 && self.kernel.get_export("kw_abi_version").is_some()
@@ -147,16 +147,12 @@ impl Image {
     }
 
     pub(in crate::unkernel) fn digest(&self) -> &'static str {
-        if self.hardware {
-            SET_R
-        } else {
-            HASH
-        }
+        self.digest
     }
 
     pub(in crate::unkernel) fn bind_backend(&self, binding: &mut Vec<u8>) {
         #[cfg(feature = "unkernel-hvf")]
-        if self.hardware && !self.is_kvm() {
+        if self.profile == Profile::Hardware {
             use wasmkernel_lane::contract::{KW_ABI_VERSION, WKCPU_VERSION};
             binding.extend_from_slice(b"\0hvf-aarch64\0");
             binding.extend_from_slice(&KW_ABI_VERSION.to_le_bytes());
@@ -164,6 +160,30 @@ impl Image {
         }
         #[cfg(not(feature = "unkernel-hvf"))]
         let _ = binding;
+    }
+
+    /// Compile the digest-pinned set R SMP kernel for one disposable Apple
+    /// Silicon guest. Requires the hypervisor entitlement. Boot fails when
+    /// the native CPU cannot start, including when another VM owns the process.
+    #[cfg(feature = "unkernel-hvf")]
+    pub fn compile_hvf(bytes: &[u8]) -> Result<Self> {
+        Self::load(bytes, None, 1, Profile::Hardware)
+    }
+
+    /// Reuse the hardware kernel's compiled code across process restarts.
+    /// Supply a private absolute cache directory trusted like the executable.
+    /// Each load still verifies and rewrites the original set R kernel.
+    #[cfg(feature = "unkernel-hvf")]
+    pub fn compile_hvf_cached(bytes: &[u8], directory: &std::path::Path) -> Result<Self> {
+        Self::load(bytes, Some(directory), 1, Profile::Hardware)
+    }
+
+    /// Cumulative hardware syscall exits from completed guests of this image.
+    #[cfg(feature = "unkernel-hvf")]
+    pub fn native_syscalls(&self) -> u64 {
+        self.native
+            .syscalls
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Compile the pinned set R kernel for experimental counted-loop offload.
@@ -198,30 +218,6 @@ impl Image {
         }
     }
 
-    /// Compile the digest-pinned set R SMP kernel for one disposable Apple
-    /// Silicon guest. Requires the hypervisor entitlement. Boot fails when
-    /// the native CPU cannot start, including when another VM owns the process.
-    #[cfg(feature = "unkernel-hvf")]
-    pub fn compile_hvf(bytes: &[u8]) -> Result<Self> {
-        Self::load(bytes, None, 1, Profile::Hardware)
-    }
-
-    /// Reuse the hardware kernel's compiled code across process restarts.
-    /// Supply a private absolute cache directory trusted like the executable.
-    /// Each load still verifies and rewrites the original set R kernel.
-    #[cfg(feature = "unkernel-hvf")]
-    pub fn compile_hvf_cached(bytes: &[u8], directory: &std::path::Path) -> Result<Self> {
-        Self::load(bytes, Some(directory), 1, Profile::Hardware)
-    }
-
-    /// Cumulative hardware syscall exits from completed guests of this image.
-    #[cfg(feature = "unkernel-hvf")]
-    pub fn native_syscalls(&self) -> u64 {
-        self.native
-            .syscalls
-            .load(std::sync::atomic::Ordering::Acquire)
-    }
-
     fn load(
         bytes: &[u8],
         directory: Option<&std::path::Path>,
@@ -229,6 +225,8 @@ impl Image {
         profile: Profile,
     ) -> Result<Self> {
         let hardware = !matches!(profile, Profile::Portable | Profile::Serial);
+
+        const SET_R: &str = "ffa97f46e8530b18dd949fd2c2df3ae2519d7ed8e3f4673e2ed754f82998db6c";
         let expected = if hardware { SET_R } else { HASH };
         ensure!(
             hex::encode(Sha256::digest(bytes)) == expected,
@@ -436,7 +434,6 @@ impl Image {
             cpus,
             paired_flags,
             hardware,
-            hardware_checkpoints: false,
             #[cfg(feature = "unkernel-hvf")]
             native: Arc::default(),
             #[cfg(feature = "unkernel-kvm")]
@@ -448,6 +445,10 @@ impl Image {
             template: template.context("missing kwdata template")?,
             initial,
             rewrite_hit,
+            digest: expected,
+            hardware_checkpoints: false,
+            #[cfg(feature = "unkernel-hvf")]
+            profile,
             cache_hit: cache.is_some_and(|c| c.cache_hits() > 0),
         })
     }

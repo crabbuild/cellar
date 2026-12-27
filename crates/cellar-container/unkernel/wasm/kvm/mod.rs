@@ -16,6 +16,7 @@ use wasmkernel_lane::contract::{self, cpu, regs, Event};
 use wasmtime::{SharedMemory, Val};
 
 const SLICE: u64 = 16_384;
+
 // ADD, SUB, EOR, ORR, AND, MUL. Only unshifted 64-bit register forms.
 const OPS: [u32; 6] = [
     0x8b00_0000,
@@ -191,7 +192,7 @@ impl Machine {
             | u32::from(left == i64::MAX as u64) << 28;
         put(m, r + regs::NZCV, &nzcv.to_le_bytes())?;
         if left == 0 {
-            put(m, r + regs::PC, &(pc + 12).to_le_bytes())?
+            put(m, r + regs::PC, &(pc + 12).to_le_bytes())?;
         }
         let elapsed = host.now(1).saturating_sub(started).max(1);
         let charged = word(m, c + cpu::ICOUNT)?.wrapping_add(elapsed);

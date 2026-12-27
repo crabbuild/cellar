@@ -154,11 +154,17 @@ pub(super) async fn serve(grants: Option<PathBuf>) -> Result<()> {
                 while let Some(chunk) = body.next().await {
                     let bytes = chunk.map_err(anyhow::Error::msg)?;
                     if bytes.len() > MAX_MESSAGE - data.len() {
+                        if service {
+                            audit(Some(&grant), name, "payload", 413);
+                        }
                         return empty(413);
                     }
                     data.extend_from_slice(&bytes);
                 }
                 let Ok(command) = serde_json::from_slice::<SandboxRequest>(&data) else {
+                    if service {
+                        audit(Some(&grant), name, "payload", 400);
+                    }
                     return empty(400);
                 };
                 let op = serde_json::to_value(&command.command)?;
@@ -257,13 +263,14 @@ pub(super) async fn serve(grants: Option<PathBuf>) -> Result<()> {
         #[cfg(not(unix))]
         let _ = tokio::signal::ctrl_c().await;
     };
-    let outcome=node.run_until(async {
+    let outcome = node.run_until(async {
         cellar::asyncrt::select_biased! { "a failed TLS listener must shut down the private node";
             result=&mut proxy=>failed=Some(result),
             _=shutdown=>(),
         };
         ShutdownMode::Preserve
-    }).await?;
+    })
+    .await?;
     if let Some(result) = failed {
         result?;
     }

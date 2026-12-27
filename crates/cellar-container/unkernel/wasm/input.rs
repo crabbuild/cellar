@@ -65,6 +65,7 @@ impl Input {
             digest: digest.finalize().into(),
         })
     }
+
     pub(in crate::unkernel) fn private(files: Vec<(String, Vec<u8>)>) -> Result<Self> {
         let mut budget = share::MAX;
         ensure!(files.len() <= 128, Validation);

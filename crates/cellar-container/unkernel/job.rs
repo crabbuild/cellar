@@ -703,14 +703,6 @@ impl Unkernel {
             #[cfg(not(feature = "unkernel-wasmtime"))]
             let out = execute.await?;
             #[cfg(feature = "unkernel-wasmtime")]
-            if job.input.as_ref().is_some_and(|i| i.writable) && out["exit_code"] == 0 {
-                let flushed=call(
-                    Operation::ExecOutput,
-                    json!({"options":{"cmd":["sh","-ec","sync; umount /mnt/input"]},"max_bytes":4096}),
-                ).await?;
-                ensure!(flushed["exit_code"] == 0, "9P flush or detach failed");
-            }
-            #[cfg(feature = "unkernel-wasmtime")]
             if mounted_disk && out["exit_code"] == 0 {
                 let flushed = call(
                     Operation::ExecOutput,
@@ -718,6 +710,15 @@ impl Unkernel {
                 )
                 .await?;
                 ensure!(flushed["exit_code"] == 0, "kwdata sync or unmount failed");
+            }
+            #[cfg(feature = "unkernel-wasmtime")]
+            if job.input.as_ref().is_some_and(|i| i.writable) && out["exit_code"] == 0 {
+                let flushed = call(
+                    Operation::ExecOutput,
+                    json!({"options":{"cmd":["sh","-ec","sync; umount /mnt/input"]},"max_bytes":4096}),
+                )
+                .await?;
+                ensure!(flushed["exit_code"] == 0, "9P flush or detach failed");
             }
             Ok::<_, anyhow::Error>(ExecOutput {
                 exit_code: out["exit_code"].as_i64().context("missing exit code")?,
