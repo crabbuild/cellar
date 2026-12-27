@@ -415,6 +415,7 @@ Compare local single-host execution against a pinned WasmKernel checkout
 using [the paired harness](../../tools/qualification/unkernel/compare.py).
 Use a new private scratch directory on the build volume. The script downloads
 and builds the reference separately. Each host runs twice, alternating order.
+The SDK workflow mode `linux-comparison` archives the paired JSON report.
 
 ```sh
 cargo build --release --locked -j1 -p cellar-container --features unkernel-wasmtime --example unkernel-compare

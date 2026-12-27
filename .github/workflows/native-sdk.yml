@@ -20,6 +20,7 @@ on:
           - checkpoint-transfer
           - linux-governor
           - linux-soak
+          - linux-comparison
           - nightly
           - consumer-replay
           - clock-replay
@@ -107,6 +108,35 @@ jobs:
         run: python3 examples/native-unkernel/pdf/smoke.py
       - name: Resume an authenticated Linux checkpoint in a fresh process
         run: python3 examples/native-unkernel/checkpoint_smoke.py
+  unkernel_comparison:
+    if: inputs.mode == 'linux-comparison'
+    name: Paired release Linux sandbox workloads
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Compile the release host
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          python3 tools/qualification/unkernel/fetch.py
+          cargo build --release --locked -j2 -p cellar-container --features unkernel-wasmtime \
+            --example unkernel-compare
+      - name: Build the pinned reference separately and alternate workloads
+        run: |
+          set -euo pipefail
+          python3 tools/qualification/unkernel/compare.py --scratch "$(mktemp -d)" --rounds 20 \
+            > "$RUNNER_TEMP/paired.json"
+          jq -e '(.runs | keys) == ["cellar","wasmkernel"] and
+            all(.runs[]; length == 2 and all(.[]; (.samples | length) == 20 and .peak_rss_bytes > 0))' \
+            "$RUNNER_TEMP/paired.json"
+          jq '.summary' "$RUNNER_TEMP/paired.json"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: unkernel-paired-release
+          path: ${{ runner.temp }}/paired.json
+          if-no-files-found: error
   unkernel_soak:
     if: inputs.mode == 'linux-soak' || inputs.mode == 'qualification'
     name: Repeated native guest lifecycles and worker retirement
