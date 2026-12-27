@@ -178,14 +178,17 @@ impl Tracker {
             saved.reused_bytes = reused;
             return Ok(saved);
         }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(flags) = flags {
-            if let Some(saved) = Memory::capture_backing(memory, &free, bits, account.clone())? {
+            if let Some(saved) = Memory::capture_backed(memory, &free, bits, &account)? {
                 if let Some(image) = &saved.image {
                     self.arm(image, flags, &free, bits)?;
                 }
                 return Ok(saved);
             }
         }
+        // A host may forbid sealed files. The guest remains parked so a
+        // failed backing can be dropped before the portable fallback scan.
         Memory::full(memory, &free, bits, account)
     }
 }
@@ -217,16 +220,16 @@ fn retain_pages(
     offset: usize,
     bytes: &[u8],
 ) -> Result<()> {
-    nonzero_pages(offset, bytes, |at, data| {
+    nonzero(offset, bytes, &mut |at, data| {
         runs.push((at, Payload::copy(account, data)?));
         Ok(())
     })
 }
 
-fn nonzero_pages(
+fn nonzero(
     offset: usize,
     bytes: &[u8],
-    mut write: impl FnMut(usize, &[u8]) -> Result<()>,
+    write: &mut impl FnMut(usize, &[u8]) -> Result<()>,
 ) -> Result<()> {
     let mut start = None;
     for (i, page) in bytes.chunks(PAGE).enumerate() {
@@ -243,6 +246,26 @@ fn nonzero_pages(
         write(offset + begin, &bytes[begin..])?;
     }
     Ok(())
+}
+
+fn scan(
+    memory: &SharedMemory,
+    free: &[u8],
+    bits: usize,
+    mut write: impl FnMut(usize, &[u8]) -> Result<()>,
+) -> Result<usize> {
+    let mut buffer = vec![0; ZERO.len()];
+    let mut read = 0;
+    for range in pages(memory.data_size(), free, bits) {
+        read += range.len();
+        let end = range.end;
+        for at in range.step_by(ZERO.len()) {
+            let bytes = &mut buffer[..(end - at).min(ZERO.len())];
+            host::read_into(memory, at, bytes)?;
+            nonzero(at, bytes, &mut write)?;
+        }
+    }
+    Ok(read)
 }
 
 impl Memory {
@@ -276,58 +299,49 @@ impl Memory {
         Ok(())
     }
 
-    // A parked VM is stable through the whole capture. Write sparse runs
-    // directly into the final backing without allocating a second full
-    // checkpoint on the host heap. Charge before each write.
-    fn capture_backing(
+    // Charge each run before touching its backing. A budget refusal is an
+    // error, never a reason to retry with an unmetered allocation.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn capture_backed(
         memory: &SharedMemory,
         free: &[u8],
         bits: usize,
-        account: Option<Account>,
+        account: &Option<Account>,
     ) -> Result<Option<Self>> {
         let size = memory.data_size();
         let Some(mut builder) = cow::Builder::new(size) else {
             return Ok(None);
         };
         let mut charge = Pages::new(account.clone());
-        let read = Self::scan(memory, free, bits, |at, bytes| {
-            charge.grow(bytes.len())?;
-            builder.write(at, bytes)
+        let mut valid = true;
+        let read = scan(memory, free, bits, |at, bytes| {
+            if valid {
+                charge.grow(bytes.len())?;
+                valid = builder.write(at, bytes).is_some();
+            }
+            Ok(())
         })?;
-        // Sealing or mapping can be unavailable. Discard the private
-        // backing and its charge before taking the portable copy path.
+        if !valid {
+            return Ok(None);
+        }
         let Some(image) = builder.finish(charge) else {
             return Ok(None);
         };
+        let mut saved = Self::from_image(image, account.clone());
+        saved.read_bytes = read;
+        Ok(Some(saved))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn from_image(image: Arc<cow::Image>, account: Option<Account>) -> Self {
         let runs = image
             .ranges
             .iter()
             .map(|r| (r.start, image.data.slice(r.clone())))
             .collect();
-        let mut saved = Self::new(size, runs, account);
+        let mut saved = Self::new(image.data.len(), runs, account);
         saved.image = Some(image);
-        saved.read_bytes = read;
-        Ok(Some(saved))
-    }
-
-    fn scan(
-        memory: &SharedMemory,
-        free: &[u8],
-        bits: usize,
-        mut write: impl FnMut(usize, &[u8]) -> Result<()>,
-    ) -> Result<usize> {
-        let mut buffer = vec![0; ZERO.len()];
-        let mut read = 0;
-        for range in pages(memory.data_size(), free, bits) {
-            read += range.len();
-            let end = range.end;
-            for at in range.step_by(ZERO.len()) {
-                let bytes = &mut buffer[..(end - at).min(ZERO.len())];
-                host::read_into(memory, at, bytes)?;
-                nonzero_pages(at, bytes, &mut write)?;
-            }
-        }
-        Ok(read)
+        saved
     }
 
     fn full(
@@ -336,12 +350,13 @@ impl Memory {
         bits: usize,
         account: Option<Account>,
     ) -> Result<Self> {
+        let size = memory.data_size();
         let mut runs = Vec::new();
-        let read = Self::scan(memory, free, bits, |at, bytes| {
-            runs.push((at, Payload::copy(&account, bytes)?));
+        let read = scan(memory, free, bits, |at, data| {
+            runs.push((at, Payload::copy(&account, data)?));
             Ok(())
         })?;
-        let mut saved = Self::new(memory.data_size(), runs, account);
+        let mut saved = Self::new(size, runs, account);
         saved.read_bytes = read;
         Ok(saved)
     }

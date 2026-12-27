@@ -17,8 +17,9 @@ pub(super) struct Image {
     fd: std::os::fd::OwnedFd,
 }
 
-// A private, unpublished destination. Capture writes one window at a time
-// and publishes immutable Bytes only after all ranges have been validated.
+// Stream a full capture directly into its unpublished backing. On Linux
+// map the file only after sealing. On macOS no slice escapes before finish.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) struct Builder {
     size: usize,
     ranges: Vec<std::ops::Range<usize>>,
@@ -28,86 +29,76 @@ pub(super) struct Builder {
     region: Region,
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Builder {
     pub fn new(size: usize) -> Option<Self> {
         if size == 0 || !size.is_multiple_of(page_size()?) {
             return None;
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        return None;
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
         Some(Self {
             size,
             ranges: Vec::new(),
             #[cfg(target_os = "linux")]
             file: backing(size).ok()?,
             #[cfg(target_os = "macos")]
-            region: Region::map(size, -1, Pages::new(None))?,
+            region: Region::map(size, -1)?,
         })
     }
 
-    pub fn write(&mut self, at: usize, bytes: &[u8]) -> Result<()> {
-        ensure!(
-            at <= self.size
-                && bytes.len() <= self.size - at
-                && self.ranges.last().is_none_or(|r| r.end <= at),
-            "invalid checkpoint range"
-        );
+    pub fn write(&mut self, at: usize, bytes: &[u8]) -> Option<()> {
+        let end = at.checked_add(bytes.len())?;
+        if end > self.size || self.ranges.last().is_some_and(|r| r.end > at) {
+            return None;
+        }
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::fs::FileExt;
-            self.file.write_all_at(bytes, at as u64)?;
+            self.file.write_all_at(bytes, at as u64).ok()?;
         }
         #[cfg(target_os = "macos")]
-        {
-            // SAFETY: the checked destination is private to this builder
-            // and no reference to its mapping has been published.
-            unsafe {
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.region.ptr.add(at), bytes.len())
-            };
-        }
-        self.ranges.push(at..at + bytes.len());
-        Ok(())
+        // SAFETY: the mutable builder exclusively owns this bounded range.
+        // The source cannot alias the unpublished mapping.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.region.ptr.add(at), bytes.len())
+        };
+        self.ranges.push(at..end);
+        Some(())
     }
 
     pub fn finish(self, charge: Pages) -> Option<Arc<Image>> {
         #[cfg(target_os = "linux")]
-        let (fd, region) = {
+        let mut region = {
             use std::os::fd::AsRawFd;
-            let fd = sealed(self.file).ok()?;
-            let region = Region::map(self.size, fd.as_raw_fd(), charge)?;
-            (fd, region)
+            seal(&self.file).ok()?;
+            Region::map(self.size, self.file.as_raw_fd())?
         };
         #[cfg(target_os = "macos")]
-        let region = {
-            let mut region = self.region;
-            region._charge = charge;
-            region
-        };
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        {
-            Some(Arc::new(Image {
-                data: Bytes::from_owner(region),
-                ranges: self.ranges,
-                #[cfg(target_os = "linux")]
-                fd,
-            }))
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        {
-            let _ = charge;
-            None
-        }
+        let mut region = self.region;
+        region._charge = charge;
+        Some(Arc::new(Image {
+            data: Bytes::from_owner(region),
+            ranges: self.ranges,
+            #[cfg(target_os = "linux")]
+            fd: self.file.into(),
+        }))
     }
 }
 
 impl Image {
     pub fn build(size: usize, runs: &[Run], charge: Pages) -> Option<Arc<Self>> {
-        let mut builder = Builder::new(size)?;
-        for (at, bytes) in runs {
-            builder.write(*at, bytes).ok()?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let mut backing = Builder::new(size)?;
+            for (at, bytes) in runs {
+                backing.write(*at, bytes)?;
+            }
+            backing.finish(charge)
         }
-        builder.finish(charge)
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (size, runs, charge);
+            None
+        }
     }
 
     // SAFETY: caller must own the fixed Wasmtime mmap before any guest CPU
@@ -180,7 +171,7 @@ struct Region {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Region {
-    fn map(size: usize, fd: libc::c_int, charge: Pages) -> Option<Self> {
+    fn map(size: usize, fd: i32) -> Option<Self> {
         #[cfg(target_os = "linux")]
         let (prot, flags) = (libc::PROT_READ, libc::MAP_PRIVATE);
         #[cfg(target_os = "macos")]
@@ -188,14 +179,14 @@ impl Region {
             libc::PROT_READ | libc::PROT_WRITE,
             libc::MAP_ANON | libc::MAP_PRIVATE,
         );
-        // SAFETY: on Linux the sealed file has exactly this size. Darwin
-        // supplies a private demand-zero mapping with no file descriptor.
+        // SAFETY: the caller requests a fresh, page-aligned mapping of a
+        // sealed file of this size on Linux or anonymous zeroes on Darwin.
         let ptr = unsafe { libc::mmap(std::ptr::null_mut(), size, prot, flags, fd, 0) };
         if ptr == libc::MAP_FAILED || ptr.is_null() {
             return None;
         }
         Some(Self {
-            _charge: charge,
+            _charge: Pages::default(),
             ptr: ptr.cast(),
             size,
         })
@@ -247,12 +238,12 @@ fn backing(size: usize) -> std::io::Result<std::fs::File> {
 }
 
 #[cfg(target_os = "linux")]
-fn sealed(file: std::fs::File) -> std::io::Result<std::os::fd::OwnedFd> {
+fn seal(file: &std::fs::File) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
     let seals = libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
     // SAFETY: the descriptor is live and the third argument is a seal mask.
     if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) } < 0 {
         return Err(std::io::Error::last_os_error());
     }
-    Ok(file.into())
+    Ok(())
 }
