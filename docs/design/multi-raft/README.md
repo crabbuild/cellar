@@ -99,7 +99,8 @@ sequenceDiagram
     N->>L: Forward
     L->>L: Run the command on a private copy
     L->>F: Changed pages and receipt
-    F-->>L: Synced to disk by one of two
+    F-->>L: Each voter confirms its own disk sync
+    L->>L: Commit after any two syncs and apply the result
     L-->>N: Receipt and version token
     N-->>C: Receipt and version token
 ```

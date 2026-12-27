@@ -229,6 +229,7 @@ struct Hold {
     group: u64,
     charge: Charge,
     binding: Option<[u8; 32]>,
+    persisting: bool,
 }
 
 #[derive(Default)]
@@ -398,6 +399,7 @@ impl GroupLogRetention {
                 group: self.key,
                 charge,
                 binding: None,
+                persisting: false,
             },
         );
         state
@@ -560,10 +562,32 @@ impl LogReservation {
         Ok(())
     }
 
-    /// Only a sealed pre-append rejection or authoritative reconciliation may
-    /// release a live lease independently of its remaining client clones.
+    /// A follower majority can retire the SQL writer before this node syncs.
+    /// Once persistence owns the charge, only publication or the last owner
+    /// dropping an unselected write can return it.
+    pub(super) fn enter_persistence(&self, digest: [u8; 32]) -> Result<(), LogError> {
+        let mut state = self.group.node.lock()?;
+        let hold = state
+            .holds
+            .get_mut(&self.id)
+            .ok_or(LogError::WrongIdentity)?;
+        if hold.group != self.group.key || hold.binding != Some(digest) {
+            return Err(LogError::WrongIdentity);
+        }
+        hold.persisting = true;
+        Ok(())
+    }
+
+    /// Release a rejected or reconciled producer's unused reservation.
     pub(crate) fn release(&self) -> Result<(), LogError> {
         let mut state = self.group.node.lock()?;
+        if state
+            .holds
+            .get(&self.id)
+            .is_some_and(|hold| hold.persisting)
+        {
+            return Ok(());
+        }
         if let Some(hold) = state.holds.remove(&self.id) {
             let group = state
                 .groups

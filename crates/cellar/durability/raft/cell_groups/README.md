@@ -42,9 +42,15 @@ flowchart LR
     marker --> collect["Collect"]
 ```
 
-The leader may answer once the root is published in memory, because a majority already
-holds the entry in its log. After a crash, a voter opens the last root that the log
-engine stored, and replays the entries behind it.
+- A reply needs a synced majority and a root published in memory. For ordinary
+  mutations in a stable group, both followers can supply that majority while the
+  leader's log sync runs.
+- The [owner](owner.rs) keeps a bounded backlog readable by Raft.
+  In a stable three-voter group, the next mutation can use each applied result.
+  The leader batches successors while each local write runs. It counts its
+  own copy and advances Raft's applied cursor after checking the synced run.
+- Checkpointing can compact a covered durable root while newer writes apply.
+- After a crash, a voter replays its retained log and catches up from the other voters.
 
 With `Extents` images, ordinary writes are read from their log entries at first. One
 later write stores the files of every entry since the last root, after five seconds or

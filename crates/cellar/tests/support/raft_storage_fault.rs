@@ -58,6 +58,7 @@ pub struct Gate {
     release: Condvar,
     signal: Option<std::path::PathBuf>,
     pub sync_path: Mutex<Option<std::path::PathBuf>>,
+    pub next_log_sync: Mutex<Option<Arc<Gate>>>,
     /// Restrict one-shot Raft log sync faults to one physical node directory.
     pub log_sync_prefix: Mutex<Option<std::path::PathBuf>>,
     pub image_read_paths: Mutex<Vec<std::path::PathBuf>>,
@@ -76,6 +77,7 @@ impl Gate {
             signal,
             sync_path: Mutex::new(None),
             log_sync_prefix: Mutex::new(None),
+            next_log_sync: Mutex::new(None),
             image_read_paths: Mutex::new(vec![]),
             dependency_cut: Mutex::new(None),
             sync_when: Mutex::new(None),
@@ -316,6 +318,16 @@ impl HostFileIo for FaultFile {
                     self.inner.sync_all()?;
                     self.gate.pause()?;
                     return Ok(());
+                }
+                OFF => {
+                    // Tests may install a distinct one-shot gate while the
+                    // previous sync is paused, before releasing its waiter.
+                    let next = self.gate.next_log_sync.lock().unwrap().take();
+                    if let Some(next) = next {
+                        if next.mode.swap(OFF, Ordering::AcqRel) == HOLD_SYNC {
+                            next.pause()?;
+                        }
+                    }
                 }
                 _ => (),
             }

@@ -81,3 +81,6 @@ fn sdk_many_cells_share_group() -> Result<()> {
 fn occupancy_one_uses_shared_path() -> Result<()> {
     counter_process(true)
 }
+
+#[path = "support/cell_group_slow_leader.rs"]
+mod slow_leader;
