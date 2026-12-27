@@ -122,16 +122,19 @@ impl Guest {
         let lease = account.map(|a| a.admit(mib, cpus)).transpose()?;
         // Own the interrupt before scheduling either task. Dropping an unpolled
         // supervisor during domain shutdown must also stop a busy kernel.
+        // Only the supervisor forwards a requested stop to the vCPUs. If
+        // they observe the request directly, the worker can finish between
+        // polls of the stop and join futures and look like a lost guest.
+        let token = CancellationToken::new();
         let interrupt = Interrupt {
             client: client.clone(),
             image: image.clone(),
-            stop: stop.clone(),
+            stop: token.clone(),
         };
         let prepared = boot.prepared;
         let verify_root = image.root_id() != "base";
         let idle = Arc::new(idle::Idle::new());
         let timer = idle.clone();
-        let token = stop.clone();
         let workers = cpu::Workers::default();
         let secondaries = workers.clone();
         let cpu = lease.as_deref().and_then(Cpu::new);
@@ -159,6 +162,8 @@ impl Guest {
             let code = asyncrt::select_biased! {
                 "retirement and expiry take priority over guest traffic";
                 _ = stop.cancelled() => 137,
+                // An independent CPU failure must still interrupt all peers.
+                _ = interrupt.stop.cancelled() => -1,
                 _ = asyncrt::sleep(lifetime) => 137,
                 _ = timer.expired() => 137,
                 _ = tick => 137,
