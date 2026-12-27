@@ -7,13 +7,21 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use cellar::sdk::linux_sandbox::{Command, Outcome, Reply, Request as Action};
 use cellar_container::unkernel::{RuntimeLimits, SandboxManager};
 
+#[path = "managed_load.rs"]
+mod load;
+
 fn application(provider: Unkernel) -> Result<Arc<dyn Application>> {
     let app = Registry::new(|context, event| {
         Box::pin(async move {
             let Invocation::Fetch(request) = event else {
                 return Ok(Output::Done);
             };
-            let target = context.namespace("COUNTERS")?.get_by_name("managed");
+            let name = if request.url.ends_with("/other") {
+                "neighbor"
+            } else {
+                "managed"
+            };
+            let target = context.namespace("COUNTERS")?.get_by_name(name);
             Ok(Output::Http(target.fetch(&context, request).await?))
         })
     })
@@ -84,6 +92,12 @@ fn exec(script: &str) -> Command {
 #[test]
 #[ignore = "requires the pinned Linux kernel and real fleet leases"]
 fn managed_sandbox_recovers_after_fencing_and_reclaims_idle_capacity() -> Result<()> {
+    with_runtimes(exercise_fleet)
+}
+
+fn with_runtimes(
+    exercise: impl AsyncFnOnce(Arc<Image>, tokio::runtime::Handle) -> Result<()>,
+) -> Result<()> {
     let core = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -93,7 +107,7 @@ fn managed_sandbox_recovers_after_fencing_and_reclaims_idle_capacity() -> Result
         .enable_all()
         .build()?;
     let image = image()?;
-    host.block_on(exercise_fleet(image, core.handle().clone()))
+    host.block_on(exercise(image, core.handle().clone()))
 }
 
 async fn exercise_fleet(image: Arc<Image>, core: tokio::runtime::Handle) -> Result<()> {
@@ -126,6 +140,21 @@ async fn exercise_fleet(image: Arc<Image>, core: tokio::runtime::Handle) -> Resu
         )
         .await?;
     ensure!(saved.resident && saved.generation == 1);
+    // Invalid input must not evict the committed guest or advance its head.
+    let invalid = client
+        .call(
+            "project",
+            epoch,
+            Command::Upload {
+                path: "/tmp/item".into(),
+                base64: "!!".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+    ensure!(invalid.to_string().starts_with("400"), "{invalid:#}");
+    let untouched = client.call("project", epoch, Command::Inspect).await?;
+    ensure!(untouched.resident && untouched.generation == saved.generation);
     let child = client
         .call(
             "project",

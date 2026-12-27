@@ -159,6 +159,31 @@ export default function Details({ kind }: { kind: "nodes" | "cells" }) {
                               {record.load.linux_runtime.refusals} /{" "}
                               {record.load.linux_runtime.cpu_interruptions}
                             </dd>
+                            <dt>Sandbox calls in flight / finished</dt>
+                            <dd>
+                              {record.load.linux_runtime.sandbox_in_flight} /{" "}
+                              {record.load.linux_runtime.sandbox_finished}
+                            </dd>
+                            <dt>Mean sandbox call time</dt>
+                            <dd>
+                              {record.load.linux_runtime.sandbox_finished
+                                ? (
+                                    record.load.linux_runtime.sandbox_elapsed_us /
+                                    record.load.linux_runtime.sandbox_finished /
+                                    1000
+                                  ).toFixed(1) + " ms"
+                                : "—"}
+                            </dd>
+                            <dt>Nonzero exits / fenced or missing</dt>
+                            <dd>
+                              {record.load.linux_runtime.sandbox_nonzero} /{" "}
+                              {record.load.linux_runtime.sandbox_fenced}
+                            </dd>
+                            <dt>Sandbox errors / dropped calls</dt>
+                            <dd>
+                              {record.load.linux_runtime.sandbox_errors} /{" "}
+                              {record.load.linux_runtime.sandbox_dropped}
+                            </dd>
                             <dt>Workspace commits / forks</dt>
                             <dd>
                               {record.load.linux_runtime.commits} /{" "}

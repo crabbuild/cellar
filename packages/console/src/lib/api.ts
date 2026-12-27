@@ -44,6 +44,13 @@ export type Node = {
       bytes_read: number
       bytes_reused: number
       capture_us: number
+      sandbox_in_flight: number
+      sandbox_finished: number
+      sandbox_elapsed_us: number
+      sandbox_nonzero: number
+      sandbox_fenced: number
+      sandbox_errors: number
+      sandbox_dropped: number
     }
     in_use_bytes: number | null
     cpu_percent_x100: number
