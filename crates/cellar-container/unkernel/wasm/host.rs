@@ -128,7 +128,7 @@ impl Host {
         Ok(())
     }
 
-    fn now(&self, clock: u32) -> u64 {
+    pub(super) fn now(&self, clock: u32) -> u64 {
         if clock == 0 {
             (asyncrt::wall_ms().max(0) as u64) * 1_000_000
         } else {

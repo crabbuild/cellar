@@ -469,6 +469,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "wasm-encoder",
+ "wasmkernel-lane",
  "wasmparser",
  "wasmtime",
 ]
@@ -5607,6 +5608,15 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+]
+
+[[package]]
+name = "wasmkernel-lane"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ab62a28ef7e9c2b0cc4589cdda1d05bd4df8c2024749de95a5a24548a096fa5a"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

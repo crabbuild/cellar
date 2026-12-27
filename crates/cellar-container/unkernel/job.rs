@@ -357,6 +357,9 @@ impl Unkernel {
             super::Runtime::Node { .. } => "node",
             #[cfg(feature = "unkernel-wasmtime")]
             super::Runtime::Wasmtime(image) => {
+                if image.hardware() {
+                    hash.update(b"\xffhvf");
+                }
                 if image.virtual_cpus() > 1 {
                     hash.update(b"\xffcpus");
                     hash.update(image.virtual_cpus().to_le_bytes());
@@ -446,7 +449,11 @@ impl Unkernel {
         #[cfg(feature = "unkernel-wasmtime")]
         if !matches!(mode, Mode::Fresh) {
             ensure!(
-                matches!(self.host.config.runtime, super::Runtime::Wasmtime(_))
+                self.host
+                    .config
+                    .runtime
+                    .image()
+                    .is_some_and(|image| !image.hardware())
                     && job.volume.is_none()
                     && job.grants.is_empty()
                     && job.network.is_none()

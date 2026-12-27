@@ -1,0 +1,79 @@
+// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+//! Run two independent Linux guests. Require hardware syscall exits for both.
+mod host;
+use anyhow::{ensure, Context as _, Result};
+use cellar::sdk::{http::Response, Cell, Context, HandlerFuture, Invocation, Output};
+use cellar_container::{
+    unkernel::{Config, Image, Job, Unkernel},
+    Ownership,
+};
+use host::{Host, CLASS};
+use serde_json::json;
+use std::{sync::Arc, time::Duration};
+
+struct Probe(Arc<Unkernel>, Arc<Image>);
+
+impl Cell for Probe {
+    fn invoke(self: Arc<Self>, ctx: Context, event: Invocation) -> HandlerFuture<Output> {
+        Box::pin(async move {
+            if !matches!(event, Invocation::Fetch(_)) {
+                return Ok(Output::Done);
+            }
+            let mut exits = Vec::new();
+            for _ in 0..2 {
+                let start = self.1.native_syscalls();
+                let output = self.0.run(&ctx,Job::new(["sh","-ec","test ! -e /tmp/prior; echo x >/tmp/prior; uname -s; i=0; while [ $i -lt 1000 ]; do i=$((i+1)); done; echo $i"])).await?;
+                ensure!(
+                    output.exit_code == 0
+                        && output.stdout == b"Linux\n1000\n"
+                        && output.stderr.is_empty(),
+                    "unexpected response {output:?}"
+                );
+                let n = self.1.native_syscalls() - start;
+                ensure!(
+                    n > 0 && self.0.active_guests() == 0,
+                    "guest did not run and retire on hardware"
+                );
+                exits.push(n);
+            }
+            Ok(Output::Http(
+                Response::from_json(&json!({"engine":"hvf","syscall_exits":exits}))?
+                    .into_http(&ctx)?,
+            ))
+        })
+    }
+}
+
+#[allow(clippy::disallowed_methods)] // CLI setup
+fn main() -> Result<()> {
+    let kernel = std::fs::read(
+        std::env::args_os()
+            .nth(1)
+            .context("supply set R smp.wasm")?,
+    )?;
+    let image = Arc::new(Image::compile_hvf(&kernel)?);
+    let cfg = Config::wasmtime(CLASS, image.clone(), Ownership::LocalChecksAndExpiry)?.limits(
+        1,
+        256,
+        Duration::from_secs(90),
+    )?;
+    let runtime = Arc::new(Unkernel::new(cfg));
+    let directory = tempfile::tempdir()?;
+    let result = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let host = Host::start(directory.path().into(), 1, 200, move || {
+                Arc::new(Probe(runtime.clone(), image.clone()))
+            })
+            .await?;
+            let out = host.call("hardware", "POST", Default::default()).await;
+            host.shutdown().await?;
+            out
+        })?;
+    cellar::cli_output::Output::new(cellar::cli_output::Format::Text)
+        .line(format_args!("{result}"))?;
+    Ok(())
+}

@@ -11,6 +11,8 @@ pub(super) use disk::{Disk, MAX_VOLUME_MIB};
 mod egress;
 mod files;
 mod host;
+#[cfg(feature = "unkernel-hvf")]
+mod hvf;
 mod idle;
 mod kernel;
 mod memory;
@@ -119,6 +121,10 @@ impl Guest {
         let lifetime = config.lifetime;
         let mib = config.memory_mib;
         let cpus = image.virtual_cpus();
+        anyhow::ensure!(
+            !image.hardware() || (boot.restore.is_none() && !boot.prepared && boot.disk.is_none()),
+            "hardware guests require disposable storage and a fresh boot"
+        );
         let lease = account.map(|a| a.admit(mib, cpus)).transpose()?;
         // Own the interrupt before scheduling either task. Dropping an unpolled
         // supervisor during domain shutdown must also stop a busy kernel.
