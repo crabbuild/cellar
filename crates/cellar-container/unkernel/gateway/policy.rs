@@ -271,7 +271,12 @@ impl<'a> Budget<'a> {
     ) -> Result<std::io::Result<usize>> {
         let now = asyncrt::instant();
         let mut meter = self.grant.meter.lock().unwrap();
-        ensure!(!self.grant.revoked.is_cancelled(), Validation);
+        ensure!(
+            !self.grant.revoked.is_cancelled(),
+            crate::Cancelled {
+                before_dispatch: false
+            }
+        );
         if meter
             .window
             .is_none_or(|start| now.saturating_duration_since(start) >= Duration::from_secs(1))

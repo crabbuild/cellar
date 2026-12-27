@@ -70,7 +70,7 @@ impl<'a> Driver<'a> {
         let revoke = self.grant.revoked.clone();
         asyncrt::select_biased! {
             "stop egress as soon as the guest job completes";
-            _ = revoke.cancelled() => Err(crate::Validation.into()),
+            _ = revoke.cancelled() => Err(crate::Cancelled { before_dispatch: false }.into()),
             result = job => result,
             result = self.serve(context,check) => result,
         }

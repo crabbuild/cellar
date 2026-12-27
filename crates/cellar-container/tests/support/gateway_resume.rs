@@ -173,7 +173,10 @@ pub(super) async fn invoke(root: &Root, context: &Context, phase: &str) -> Resul
             )
             .await;
             revoked??;
-            ensure!(result.unwrap_err().is::<Validation>());
+            ensure!(result
+                .unwrap_err()
+                .downcast_ref::<cellar_container::Cancelled>()
+                .is_some_and(|e| !e.before_dispatch()));
             ensure!(provider
                 .run(context, shell("true").gateway())
                 .await
