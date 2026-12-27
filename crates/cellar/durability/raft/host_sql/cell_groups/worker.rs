@@ -80,6 +80,9 @@ pub(super) enum Action {
     ResolveEnrollment(ProposalId, Box<CellEnrollmentState>),
     Resume(ProposalId),
     Submit(ProposalId),
+    /// The preparation's owner is handing the entry to raft and does not wait
+    /// for this, so raft may apply the entry first.
+    HandOff(ProposalId),
     Finish(Box<CellExecutionAuthority>),
     FinishReceiptSettlement(Box<CellExecutionAuthority>),
     Reconcile(ProposalId, Box<CellReconciliationAuthority>),
@@ -654,6 +657,20 @@ impl Cells {
                 }
                 if !pending.submitted {
                     pending.producer.mark_submitted(proposal)?;
+                    pending.submitted = true;
+                }
+                Ok(CellSqlOutcome::Submitted)
+            }
+            Action::HandOff(proposal) => {
+                let pending = self
+                    .pending
+                    .get_mut(&cell)
+                    .ok_or(ExecutionError::Uncertain)?;
+                if pending.prepared.proposal() != proposal {
+                    return Err(ExecutionError::Invalid("cell producer proposal"));
+                }
+                if !pending.submitted {
+                    pending.producer.command()?.record_submission(proposal)?;
                     pending.submitted = true;
                 }
                 Ok(CellSqlOutcome::Submitted)

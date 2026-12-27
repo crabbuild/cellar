@@ -42,6 +42,43 @@ The default data directory is `examples/.cellar/native-unkernel`. To choose path
 use `run DATA_DIR KERNEL` and `history DATA_DIR`. Pass the same directory both times.
 The default kernel is `tools/qualification/unkernel/unkernel.wasm`.
 
+## Fork and recover a Linux workspace
+
+The [workspace example](workspace.rs) commits a draft, saves a reusable
+template and edits a fork. It hibernates each guest immediately. A second
+process verifies that the project and template still contain the draft,
+while the fork contains the revision. Both launches require the same
+CPU count, guest image and private 32-byte key.
+
+```sh
+demo=$(mktemp -d)
+openssl rand -out "$demo/key" 32
+job=./target/debug/examples/native-unkernel
+"$job" workspace init "$demo/cell" "$demo/key" 2
+"$job" workspace verify "$demo/cell" "$demo/key" 2
+```
+
+Only the demonstration keeps its key beside its temporary data directory.
+Provision the key separately on trusted production hosts. See the
+[workspace contract](../../crates/cellar-container/workspaces.md).
+
+## Fetch a public page from Linux
+
+The [gateway example](gateway.rs) issues a plain HTTP request for the public
+example page. Run it on a host with outbound TCP port 80 access. Resolve the
+server on the host and pass one IPv4 pin to the program.
+
+```sh
+ip=$(python3 -c 'import socket; print(socket.gethostbyname("example.com"))')
+cargo run --locked -p cellar-container --features unkernel-wasmtime \
+  --example unkernel-gateway -- "$ip"
+```
+
+Only the `reader` cell has a [gateway policy](../../crates/cellar-container/unkernel.md#policy-controlled-internet-gateway).
+The guest gets DHCP and local DNS. It can reach the selected address on TCP
+port 80. Expect a JSON report with a nonempty response, one lease and zero
+active flows after teardown. Use verified TLS for sensitive traffic.
+
 ## Keep a file across fresh guests
 
 From a fresh data directory, these commands print line counts of 1, 1 and 2.
@@ -128,6 +165,18 @@ cell SQLite. `status` reads it without loading the kernel or image.
 Use a new key for each different PDF or rebuilt disk. Use `pdf run` and
 `pdf history` for unkeyed runs. Supply trusted, text-based PDFs up to 1 MiB.
 Combined stdout and stderr are capped at 1 MiB. Scans need separate OCR.
+
+For a batch of up to ten PDFs, warm Poppler once and run each document
+in an independent guest restored from that cell's template. Each completed
+job gets its own SQLite row. An interrupted batch can leave earlier rows
+committed and rerunning it appends new rows.
+
+```sh
+invoice=examples/native-unkernel/pdf/invoice.pdf
+"$job" pdf batch ./batch-data tools/qualification/unkernel/unkernel.wasm \
+  .cellar/images/pdf-worker "$invoice" "$invoice"
+"$job" pdf history ./batch-data
+```
 
 Build creates a new directory with `image.json` and `root.ext4`. To change
 locations, use `--output ./my-image`, inspect with `image inspect ./my-image`,
@@ -272,6 +321,7 @@ unset CELLAR_UNKERNEL_CACHE
 ./target/lab/examples/unkernel-bench 1 2 2
 export CELLAR_UNKERNEL_CACHE="$(mktemp -d)"
 ./target/lab/examples/unkernel-bench 1 2 2
+export CELLAR_UNKERNEL_TEMPLATES=1
 for cells in 1 2 4 8; do
   ./target/lab/examples/unkernel-bench "$cells" 20 10
 done
@@ -282,17 +332,34 @@ returns `Linux`, then repeats that command in separate invocations. All cells
 run concurrently in each batch. Every guest is destroyed before the next round.
 The probe omits the example's SQL insert.
 
+Set `CELLAR_UNKERNEL_TEMPLATES` to add one preparation per cell followed by
+one disposable restore per round. To measure the same commands on the
+[PDF image](#extract-text-from-a-pdf), set
+`CELLAR_UNKERNEL_IMAGE=.cellar/images/pdf-worker`. The probe runs `uname`
+inside the verified root. It does not invoke the image entrypoint.
+
 | JSON field | What it measures |
 | --- | --- |
 | `cache_hit` | Whether Wasmtime reused compiled code from the private cache |
 | `compile_us` | Image validation and Wasmtime compilation or cache load |
+| `root` | Optional shared root digest, size, load and verification time, and RSS after loading |
 | `host_start_us` | Embedded host startup after runtime and provider creation |
 | `first_batch_from_main_us` | From Rust main through loading, compilation, host startup and the first batch of verified results |
 | `boot_us` | Provider start through guest entrypoint launch with an already compiled image |
 | `cold.request_us` | A fresh boot and first command including Cellar dispatch |
 | `warm.request_us` | A command on a running guest including dispatch |
+| `prepared.setup.request_us` | Boot, run `true`, capture the template and retire the guest |
+| `prepared.startup_us` | Provider start through restore, root validation and fresh guest identity, before staging inputs |
+| `prepared.disposable.request_us` | Dispatch, restore, initialize identity, run `uname -s` and retire the guest |
+| `prepared.retained_bytes` | Saved guest memory per cell, excluding metadata |
+| `prepared.rss_bytes` | Process RSS before preparation, with templates, after runs and after invalidation |
 | `batch_us` | Time for all cells in one batch to respond |
 | `rss_bytes` | Whole-process resident memory around each round, including shared runtime overhead |
+
+The startup measurement excludes the application command and teardown. Every
+timed run must still return the expected Linux output. RSS samples include
+runtime overhead. Invalidating a template releases its saved bytes, but the
+allocator can retain memory in the process.
 
 Latencies use nearest-rank percentiles in microseconds. Throughput counts completed
 commands over timed batches. Compare the first batch with subsequent requests to

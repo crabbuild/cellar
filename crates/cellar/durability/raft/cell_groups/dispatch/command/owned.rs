@@ -439,9 +439,21 @@ impl CellCommandInvocation {
         accepted: Option<&CellGroupProposal>,
         progress: &mut watch::Receiver<()>,
     ) -> Result<CellCommandResponse, CellDispatchError> {
-        accepted_apply::wait(runtime, accepted, progress).await?;
+        // The group's notice carries the reconciliation authority as of the
+        // accepted entry's apply. Without it, wait for apply and ask.
+        let notice = self
+            .origin
+            .as_mut()
+            .and_then(|origin| origin.applied.take());
+        let mut applied = match notice {
+            Some(notice) => accepted_apply::notice(notice, progress).await?,
+            None => None,
+        };
+        if applied.is_none() {
+            accepted_apply::wait(runtime, accepted, progress).await?;
+        }
         loop {
-            match self.settle_at().await {
+            match self.settle_at(applied.take()).await {
                 Ok(CellCommandSettlement::Committed(response)) => return Ok(response),
                 Ok(CellCommandSettlement::NotCommitted) => {
                     return Err(CellDispatchError::execution(ExecutionError::Refused(

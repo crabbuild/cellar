@@ -846,6 +846,13 @@ impl CellPrivateExecutor {
     /// this producer for another callback or establishes that its effect failed.
     pub fn mark_submitted(&mut self, proposal: ProposalId) -> Result<(), ExecutionError> {
         self.authority.check().map_err(authority_failure)?;
+        self.record_submission(proposal)
+    }
+
+    /// Record that raft may hold this entry, without checking the authority it
+    /// was prepared under. A mark posted ahead of submission can be reached
+    /// after the entry applied, and that apply retires the authority.
+    pub(crate) fn record_submission(&mut self, proposal: ProposalId) -> Result<(), ExecutionError> {
         let pending = self
             .pending
             .as_mut()

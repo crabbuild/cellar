@@ -11,7 +11,7 @@ mod registration_storage;
 
 use ::raft::prelude::{Entry, HardState, Snapshot};
 use ::raft::{GetEntriesContext, Storage};
-use anyhow::{bail, ensure, Result};
+use anyhow::{bail, ensure, Context as _, Result};
 use cellar::raft::verification::{
     DurableApply, GroupBootstrap, GroupLog, GroupWrite, JoiningMember, LogError, LogOpenMode,
     ReplicaLog, ReplicaLogOptions, SnapshotChange,
@@ -21,7 +21,7 @@ use cellar_logic::consensus::*;
 use cellar_ltx::{DirectFileSystem, FileSystem};
 use fault::*;
 use protobuf::Message as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1102,4 +1102,263 @@ async fn storage_process_fixture() -> Result<()> {
     loop {
         std::thread::park();
     }
+}
+
+const SPARE_FILE_BYTES: u64 = 64 * 1024;
+
+/// Small log files, so a node rotates into spare files within a few writes.
+fn spare_options(path: &Path, mode: LogOpenMode, process: u8) -> ReplicaLogOptions {
+    let mut configuration = options(path, mode, process);
+    configuration.target_file_bytes = SPARE_FILE_BYTES;
+    configuration.purge_threshold_bytes = 64 * SPARE_FILE_BYTES;
+    configuration.purge_interval_ms = None;
+    configuration
+}
+
+fn block(index: u64) -> Vec<u8> {
+    vec![index as u8 | 1; 4096]
+}
+
+async fn append_block(log: &ReplicaLog, group: &GroupLog, index: u64) -> Result<()> {
+    let mut write = GroupWrite::new(group);
+    write.entries = vec![entry(index, 7, &block(index))];
+    write.hard_state = Some(hard(group, 7, 2, index)?);
+    log.persist(OperationId::new(index), vec![write]).await?;
+    Ok(())
+}
+
+/// The newest append file of a node's log, with its length.
+fn newest_log(path: &Path) -> Result<(PathBuf, u64)> {
+    let mut files = Vec::new();
+    for found in std::fs::read_dir(path.join("log"))? {
+        let found = found?;
+        if found.path().extension().is_some_and(|ext| ext == "raftlog") {
+            files.push((found.path(), found.metadata()?.len()));
+        }
+    }
+    files.sort();
+    files.pop().ok_or_else(|| anyhow::anyhow!("no append file"))
+}
+
+/// Append until the newest file came from a spare, so unwritten zeros end it.
+async fn append_into_spare(log: &ReplicaLog, group: &GroupLog, path: &Path) -> Result<u64> {
+    append_until_spare(log, group, path, 2, SPARE_FILE_BYTES).await
+}
+
+/// Append from `first` until the newest file came from a spare of `length`.
+async fn append_until_spare(
+    log: &ReplicaLog,
+    group: &GroupLog,
+    path: &Path,
+    first: u64,
+    length: u64,
+) -> Result<u64> {
+    for index in first..first + 500 {
+        append_block(log, group, index).await?;
+        let (file, bytes) = newest_log(path)?;
+        if bytes == length && std::fs::read(file)?.ends_with(&[0; 64]) {
+            return Ok(index);
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    bail!("no log file was made from a spare")
+}
+
+fn check_blocks(log: &ReplicaLog, last: u64) -> Result<()> {
+    let group = log.group(&bootstrap(10).scope)?;
+    ensure!(group.last_index()? == last, "lost the log tail");
+    ensure!(group.initial_state()?.hard_state.commit == last);
+    let entries = group.entries(2, last + 1, None, GetEntriesContext::empty(false))?;
+    ensure!(entries.len() as u64 == last - 1);
+    for found in entries {
+        ensure!(found.data[..] == block(found.index)[..], "changed entry");
+    }
+    Ok(())
+}
+
+/// Copy a node's files. Each acknowledged write is synced, so a copy taken
+/// while the node runs holds what a crash would leave.
+fn copy_tree(from: &Path, to: &Path) -> Result<()> {
+    std::fs::create_dir_all(to)?;
+    for found in std::fs::read_dir(from)? {
+        let found = found?;
+        if found.file_type()?.is_dir() {
+            copy_tree(&found.path(), &to.join(found.file_name()))?;
+        } else {
+            std::fs::copy(found.path(), to.join(found.file_name()))?;
+        }
+    }
+    Ok(())
+}
+
+async fn spare_node(
+    domain: &ExecutionDomain,
+    path: &Path,
+    mode: LogOpenMode,
+    process: u8,
+) -> Result<ReplicaLog> {
+    start(
+        domain,
+        spare_options(path, mode, process),
+        Arc::new(DirectFileSystem),
+    )
+    .await
+}
+
+async fn refused(domain: &ExecutionDomain, path: &Path) -> Result<bool> {
+    let result = domain
+        .run(ReplicaLog::open(
+            spare_options(path, LogOpenMode::Resume, 2),
+            Arc::new(DirectFileSystem),
+        ))
+        .await?;
+    Ok(matches!(result, Err(LogError::Corrupt(_))))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn crash_image_of_a_spare_backed_log_recovers_and_keeps_appending() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("node");
+    let image = directory.path().join("image");
+    let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
+    let log = spare_node(&domain, &path, LogOpenMode::Create, 1).await?;
+    let group = log.create_group(bootstrap(10)).await?;
+    let last = append_into_spare(&log, &group, &path).await?;
+    copy_tree(&path, &image)?;
+    log.close().await?;
+
+    let leftover = image.join("log-spare").join("spare-0");
+    std::fs::write(&leftover, b"partly written")?;
+    let log = spare_node(&domain, &image, LogOpenMode::Resume, 2).await?;
+    ensure!(!leftover.exists(), "an earlier spare was kept");
+    check_blocks(&log, last)?;
+    let group = log.group(&bootstrap(10).scope)?;
+    append_block(&log, &group, last + 1).await?;
+    log.close().await?;
+
+    // The new write followed the last record; after the zeros it would be refused.
+    let log = spare_node(&domain, &image, LogOpenMode::Resume, 3).await?;
+    check_blocks(&log, last + 1)?;
+    log.close().await?;
+    domain.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn crash_image_recovers_after_the_log_file_length_changes() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("node");
+    let image = directory.path().join("image");
+    let unrecorded = directory.path().join("unrecorded");
+    let again = directory.path().join("again");
+    let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
+    let log = spare_node(&domain, &path, LogOpenMode::Create, 1).await?;
+    let group = log.create_group(bootstrap(10)).await?;
+    let last = append_into_spare(&log, &group, &path).await?;
+    copy_tree(&path, &image)?;
+    copy_tree(&path, &unrecorded)?;
+    log.close().await?;
+
+    // Without the record, nothing explains the zeros.
+    std::fs::remove_file(unrecorded.join("log-spare-length"))?;
+    ensure!(
+        refused(&domain, &unrecorded).await?,
+        "opened an unexplained tail"
+    );
+
+    // The zeros have the length of the first process, not of this one.
+    let mut longer = spare_options(&image, LogOpenMode::Resume, 2);
+    longer.target_file_bytes = 2 * SPARE_FILE_BYTES;
+    let log = start(&domain, longer, Arc::new(DirectFileSystem)).await?;
+    check_blocks(&log, last)?;
+    let group = log.group(&bootstrap(10).scope)?;
+    let last = append_until_spare(&log, &group, &image, last + 1, 2 * SPARE_FILE_BYTES).await?;
+    copy_tree(&image, &again)?;
+    log.close().await?;
+
+    // The record followed the second length.
+    let log = spare_node(&domain, &again, LogOpenMode::Resume, 3).await?;
+    check_blocks(&log, last)?;
+    log.close().await?;
+    domain.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn data_past_unwritten_zeros_is_refused() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("node");
+    let image = directory.path().join("image");
+    let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
+    let log = spare_node(&domain, &path, LogOpenMode::Create, 1).await?;
+    let group = log.create_group(bootstrap(10)).await?;
+    append_into_spare(&log, &group, &path).await?;
+    copy_tree(&path, &image)?;
+    log.close().await?;
+
+    let (file, _) = newest_log(&image)?;
+    let mut contents = std::fs::read(&file)?;
+    *contents.last_mut().context("empty log file")? = 1;
+    std::fs::write(&file, contents)?;
+    ensure!(refused(&domain, &image).await?, "opened past a torn tail");
+    domain.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unwritten_newest_file_is_started_again() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("node");
+    let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
+    let log = spare_node(&domain, &path, LogOpenMode::Create, 1).await?;
+    let group = log.create_group(bootstrap(10)).await?;
+    for index in 2..=4 {
+        append_block(&log, &group, index).await?;
+    }
+    log.close().await?;
+
+    // A crash after a spare was renamed into the log, before its header.
+    let (file, _) = newest_log(&path)?;
+    let sequence: u64 = file
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .context("unnamed log file")?
+        .parse()?;
+    let next = path
+        .join("log")
+        .join(format!("{:016}.raftlog", sequence + 1));
+    std::fs::write(&next, vec![0; SPARE_FILE_BYTES as usize])?;
+
+    let log = spare_node(&domain, &path, LogOpenMode::Resume, 2).await?;
+    check_blocks(&log, 4)?;
+    let group = log.group(&bootstrap(10).scope)?;
+    append_block(&log, &group, 5).await?;
+    log.close().await?;
+    let log = spare_node(&domain, &path, LogOpenMode::Resume, 3).await?;
+    check_blocks(&log, 5)?;
+    log.close().await?;
+    domain.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn zeros_after_a_closed_log_are_refused() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("node");
+    let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
+    let log = spare_node(&domain, &path, LogOpenMode::Create, 1).await?;
+    let group = log.create_group(bootstrap(10)).await?;
+    append_block(&log, &group, 2).await?;
+    log.close().await?;
+
+    // A closed log has no preallocated tail, so zeros here replaced records.
+    let (file, bytes) = newest_log(&path)?;
+    ensure!(bytes + 4096 != SPARE_FILE_BYTES);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(file)?
+        .set_len(bytes + 4096)?;
+    ensure!(refused(&domain, &path).await?, "opened a zeroed tail");
+    domain.shutdown().await;
+    Ok(())
 }

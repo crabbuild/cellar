@@ -5,7 +5,7 @@ use super::vsock::Bus;
 use anyhow::{ensure, Context as _, Result};
 use cellar::asyncrt;
 use rand::RngCore;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -23,10 +23,12 @@ pub(super) struct Host {
     pub port: Option<super::super::EthernetPort>,
     frame: Option<bytes::Bytes>,
     pub data: Option<super::disk::Data>,
-    pub disk: Option<Arc<[u8]>>,
+    pub disk: Option<bytes::Bytes>,
     pub irq: usize,
     pub stop: CancellationToken,
+    pub tasks: Arc<tokio::sync::Semaphore>,
     bus: Bus,
+    vsock_pending: bool,
     initrd: Arc<[u8]>,
     pos: usize,
     start: Instant,
@@ -42,7 +44,7 @@ fn region(m: &SharedMemory, p: usize, len: usize) -> Result<&[AtomicU8]> {
         .context("invalid Linux memory range")?;
     // SAFETY: Wasmtime keeps the shared allocation fixed for the entire
     // borrow. AtomicU8 and UnsafeCell<u8> have identical alignment and size.
-    // All host accesses are atomic and no guest is polled concurrently.
+    // The host uses atomic accesses to memory shared with guest CPUs.
     Ok(unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<AtomicU8>(), len) })
 }
 
@@ -56,6 +58,14 @@ pub(super) fn read(m: &SharedMemory, p: usize, len: usize) -> Result<Vec<u8>> {
         .iter()
         .map(|b| b.load(Ordering::Relaxed))
         .collect())
+}
+
+pub(super) fn read_into(m: &SharedMemory, p: usize, bytes: &mut [u8]) -> Result<()> {
+    let source = region(m, p, bytes.len())?;
+    for (dst, src) in bytes.iter_mut().zip(source) {
+        *dst = src.load(Ordering::Relaxed);
+    }
+    Ok(())
 }
 
 pub(super) fn put(m: &SharedMemory, p: usize, data: &[u8]) -> Result<()> {
@@ -76,6 +86,8 @@ impl Host {
     pub fn new(bus: Bus, stop: CancellationToken, initrd: Arc<[u8]>) -> Self {
         Self {
             bus,
+            vsock_pending: false,
+            tasks: Arc::new(tokio::sync::Semaphore::new(512)),
             stop,
             initrd,
             pos: 0,
@@ -90,6 +102,16 @@ impl Host {
         }
     }
 
+    pub(super) fn secondary(&self) -> Self {
+        let (_, bus) = Bus::new();
+        let mut host = Self::new(bus, self.stop.clone(), self.initrd.clone());
+        host.disk = self.disk.clone();
+        host.tasks = self.tasks.clone();
+        host.start = self.start;
+        host.offset = self.offset;
+        host
+    }
+
     fn now(&self, clock: u32) -> u64 {
         if clock == 0 {
             (asyncrt::wall_ms().max(0) as u64) * 1_000_000
@@ -99,12 +121,13 @@ impl Host {
         }
     }
 
-    pub(super) fn restore(&mut self, m: &SharedMemory, state: &super::Checkpoint) -> Result<()> {
-        ensure!(
-            m.data_size() == state.memory.len(),
-            "snapshot size mismatch"
-        );
-        put(m, 0, &state.memory)?;
+    pub(super) fn restore(
+        &mut self,
+        m: &SharedMemory,
+        state: &super::Checkpoint,
+        initialized: usize,
+    ) -> Result<()> {
+        state.memory.restore(m, initialized)?;
         put(m, self.irq, &0u32.to_le_bytes())?;
         self.bus.restore(state);
         self.offset = state.monotonic;
@@ -119,7 +142,11 @@ impl Host {
         } else {
             wait
         };
-        let mut pending = if self.bus.pump(wait)? { 1 << 6 } else { 0 };
+        let mut pending = 0u32;
+        if self.bus.pump(wait)? && !self.vsock_pending {
+            self.vsock_pending = true;
+            pending |= 1 << 6;
+        }
         // Signal the transition to a nonempty RX queue. Clock reads also
         // service the host, including while Linux handles an interrupt.
         // Reasserting the same frame there can stall boot before kwtty starts.
@@ -136,8 +163,16 @@ impl Host {
             }
         }
         if pending != 0 {
-            let bits = u32::from_le_bytes(get(m, self.irq)?) | pending;
-            put(m, self.irq, &bits.to_le_bytes())?;
+            let word = m
+                .data()
+                .get(self.irq..)
+                .and_then(|b| b.get(..4))
+                .context("invalid IRQ word")?;
+            let ptr = word.as_ptr().cast::<AtomicU32>();
+            ensure!(ptr.is_aligned(), "unaligned IRQ word");
+            // SAFETY: the pinned ABI exports a dedicated, aligned atomic u32.
+            // The shared memory allocation remains fixed while borrowed.
+            unsafe { &*ptr }.fetch_or(pending.to_le(), Ordering::SeqCst);
         }
         Ok(())
     }
@@ -172,7 +207,7 @@ impl Host {
                     ensure!(self.bus.len() == 0, "vsock packets pending");
                     Ok(super::Checkpoint {
                         monotonic: self.now(1),
-                        memory: read(m, 0, m.data_size())?,
+                        memory: super::Memory::capture(m, p(2), p(3))?,
                         cid,
                         max,
                     })
@@ -226,6 +261,7 @@ impl Host {
             "wasm_driver_vsock_rx_len" => return Ok(self.bus.len() as i32),
             "wasm_driver_vsock_recv" => {
                 if let Some(pkt) = self.bus.pop() {
+                    self.vsock_pending = self.bus.len() != 0;
                     if p(0) != 0 {
                         put(m, p(0), &pkt[..a(1).min(pkt.len())])?;
                     }

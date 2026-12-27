@@ -28,7 +28,7 @@ use crate::raft::{
 };
 use ::raft::prelude::Message;
 use cellar_logic::{
-    cell_group::{GroupHistory, ParkGeneration},
+    cell_group::{CellHistory, GroupHistory, ParkGeneration},
     consensus::{MemberId, Term},
 };
 use protobuf::Message as _;
@@ -105,6 +105,14 @@ impl CellGroupRuntimeEvent {
             _ => None,
         }
     }
+}
+
+/// Answered when a submitted entry applies under the same leadership, with the
+/// authority a reconciliation request would then return. Dropped once that
+/// answer can no longer come, so the submitter asks for itself.
+struct AppliedNotice {
+    cell: CellHistory,
+    reply: oneshot::Sender<CellReconciliationAuthority>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -256,6 +264,7 @@ enum Command {
     Submit(
         crate::raft::execution::CellPreparedCommand,
         Option<Arc<dyn Send + Sync>>,
+        Option<AppliedNotice>,
     ),
     ReadIndex(Vec<u8>),
     Unreachable(u64),
@@ -381,6 +390,36 @@ impl CellGroupRuntime {
         prepared: crate::raft::execution::CellPreparedCommand,
         retained: Option<Arc<dyn Send + Sync>>,
     ) -> Result<crate::raft::execution::CellSubmissionOutcome, RuntimeError> {
+        self.submit_with(prepared, retained, None).await
+    }
+
+    /// Submit, and also receive the reconciliation authority once the accepted
+    /// entry applies. The receiver closes without a value when this group can
+    /// no longer provide it; the outcome itself is unaffected.
+    pub(crate) async fn submit_observed(
+        &self,
+        prepared: crate::raft::execution::CellPreparedCommand,
+        retained: Option<Arc<dyn Send + Sync>>,
+        cell: CellHistory,
+    ) -> Result<
+        (
+            crate::raft::execution::CellSubmissionOutcome,
+            oneshot::Receiver<CellReconciliationAuthority>,
+        ),
+        RuntimeError,
+    > {
+        let (reply, applied) = oneshot::channel();
+        let notice = AppliedNotice { cell, reply };
+        let outcome = self.submit_with(prepared, retained, Some(notice)).await?;
+        Ok((outcome, applied))
+    }
+
+    async fn submit_with(
+        &self,
+        prepared: crate::raft::execution::CellPreparedCommand,
+        retained: Option<Arc<dyn Send + Sync>>,
+        notice: Option<AppliedNotice>,
+    ) -> Result<crate::raft::execution::CellSubmissionOutcome, RuntimeError> {
         let bytes = prepared.bytes().len();
         if bytes > self.inner.options.max_proposal_bytes {
             return Err(RuntimeError::Overloaded);
@@ -389,7 +428,7 @@ impl CellGroupRuntime {
         match self
             .call(
                 Some(group),
-                Command::Submit(prepared, retained),
+                Command::Submit(prepared, retained, notice),
                 bytes + 4096,
             )
             .await?

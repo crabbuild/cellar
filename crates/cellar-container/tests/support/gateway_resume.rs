@@ -1,0 +1,250 @@
+// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+use super::*;
+use cellar_container::unkernel::{Gateway, Image, WorkspaceFenced};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, UdpSocket},
+};
+
+fn shell(script: &str) -> Job {
+    Job::new(["sh", "-ec", script])
+}
+
+pub(super) async fn invoke(root: &Root, context: &Context, phase: &str) -> Result<()> {
+    let provider = &root.0;
+    let mut parts = phase.split('-').skip(1);
+    let action = parts.next().unwrap();
+    let tcp = parts.next().unwrap().parse::<u16>()?;
+    let udp = parts.next().unwrap().parse::<u16>()?;
+    let fetch = format!("wget -T 3 -qO- http://mirror.test:{tcp}/");
+    let query = format!("printf 'question' | nc -u -w 1 echo.test {udp}");
+    let offline = "if ip route | grep -q 'dev eth0'; then exit 11; fi; test ! -s /etc/resolv.conf; cat /tmp/base";
+    let verify = |result: containers::ExecOutput, expected: &[u8]| -> Result<()> {
+        ensure!(
+            result.exit_code == 0 && result.stdout == expected,
+            "{result:?}"
+        );
+        ensure!(provider.network_stats(context)?.active_flows == 0);
+        Ok(())
+    };
+    match action {
+        "template" => {
+            let template = provider
+                .prepare(context, shell(&format!("{fetch} > /tmp/base")).gateway())
+                .await?;
+            let stats = provider.network_stats(context)?;
+            ensure!(stats.active_flows == 0 && stats.tcp_connections == 1);
+            *root.1.lock().unwrap() = Some(template);
+        }
+        "clone" => {
+            let template = root
+                .1
+                .lock()
+                .unwrap()
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("missing prepared template"))?;
+            let stats = provider.network_stats(context)?;
+            verify(
+                provider
+                    .run_prepared(context, &template, shell(offline))
+                    .await?,
+                b"ready",
+            )?;
+            ensure!(provider.network_stats(context)? == stats);
+            verify(
+                provider
+                    .run_prepared(context, &template, shell(&query).gateway())
+                    .await?,
+                b"answer",
+            )?;
+            let after = provider.network_stats(context)?;
+            ensure!(after.leases > stats.leases && after.udp_flows == 1);
+        }
+        "setup" => {
+            let mut ws = provider.create_workspace(context, "packages").await?;
+            let offline_setup = shell("test ! -s /etc/resolv.conf; echo local >/tmp/base");
+            verify(ws.run(context, offline_setup).await?, b"")?;
+            ensure!(ws.resident());
+            *root.2.lock().unwrap() = Some(ws);
+        }
+        "attach" => {
+            let mut ws = root
+                .2
+                .lock()
+                .unwrap()
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("missing warm workspace"))?;
+            ensure!(ws.resident());
+            verify(
+                ws.run(context, shell(&format!("{fetch} > /tmp/base")).gateway())
+                    .await?,
+                b"",
+            )?;
+            ensure!(ws.generation() == 2 && !ws.resident());
+            ws.save_template(context, "packages").await?;
+        }
+        "recover" => {
+            let mut stale = provider.workspace(context, "packages").await?;
+            let mut ws = provider.workspace(context, "packages").await?;
+            ensure!(stale
+                .run(context, shell(&fetch).gateway())
+                .await
+                .unwrap_err()
+                .is::<WorkspaceFenced>());
+            let stats = provider.network_stats(context)?;
+            verify(ws.run(context, shell(offline)).await?, b"ready")?;
+            ensure!(provider.network_stats(context)? == stats);
+            ensure!(ws.generation() == 3);
+            ws.hibernate(context).await?;
+        }
+        "narrowed" => {
+            let mut ws = provider.workspace(context, "packages").await?;
+            let stats = provider.network_stats(context)?;
+            let script =
+                format!("if nslookup mirror.test; then exit 12; fi >/dev/null 2>&1; {query}");
+            verify(ws.run(context, shell(&script).gateway()).await?, b"answer")?;
+            ensure!(ws.generation() == 4 && !ws.resident());
+            let after = provider.network_stats(context)?;
+            ensure!(after.denied > stats.denied && after.tcp_connections == 0);
+        }
+        "rollback" => {
+            let mut ws = provider.workspace(context, "packages").await?;
+            let job = shell("rm /tmp/base; exit 7").gateway();
+            ensure!(ws.run(context, job).await?.exit_code == 7 && ws.generation() == 4);
+            ensure!(!ws.resident() && provider.network_stats(context)?.active_flows == 0);
+        }
+        "fork" => {
+            let ws = provider.workspace(context, "packages").await?;
+            ensure!(ws.generation() == 4);
+            let mut child = ws.fork(context, "trial").await?;
+            verify(child.run(context, shell(offline)).await?, b"ready")?;
+            child.delete(context).await?;
+        }
+        "saved" => {
+            let template = provider.load_template(context, "packages").await?;
+            verify(
+                provider
+                    .run_prepared(context, &template, shell(&query).gateway())
+                    .await?,
+                b"answer",
+            )?;
+        }
+        "revoked" => {
+            let mut ws = provider.workspace(context, "packages").await?;
+            let template = provider.load_template(context, "packages").await?;
+            ensure!(ws
+                .run(context, shell(&query).gateway())
+                .await
+                .unwrap_err()
+                .is::<Validation>());
+            ensure!(provider
+                .run_prepared(context, &template, shell(&query).gateway())
+                .await
+                .unwrap_err()
+                .is::<Validation>());
+            ensure!(
+                matches!(provider.prepare(context, shell(&fetch).gateway()).await, Err(e) if e.is::<Validation>())
+            );
+            ensure!(ws.generation() == 4 && !ws.resident());
+            let out = ws.run(context, shell(offline)).await?;
+            ensure!(out.exit_code == 0 && out.stdout == b"ready");
+            ws.delete(context).await?;
+            provider.delete_template(context, "packages").await?;
+        }
+        _ => anyhow::bail!("unexpected gateway step"),
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the pinned unkernel kernel"]
+async fn gateway_templates_and_durable_workspaces() -> Result<()> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tools/qualification/unkernel/unkernel.wasm");
+    let image = Arc::new(Image::compile(&std::fs::read(path)?)?);
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let datagrams = UdpSocket::bind("127.0.0.1:0").await?;
+    let tcp = listener.local_addr()?.port();
+    let udp = datagrams.local_addr()?.port();
+    let ns = cellar::native::cell_id::Namespace::new(
+        "Counter",
+        format!(
+            "cells:v1:{}:{}:Counter",
+            native::SCRIPT.len(),
+            native::SCRIPT
+        ),
+    );
+    let scope = ns.id_from_name("alice").scope();
+    let serve = async {
+        for _ in 0..2 {
+            let (mut socket, _) = listener.accept().await?;
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                ensure!(request.len() < 4096);
+                request.push(socket.read_u8().await?);
+            }
+            ensure!(request.starts_with(b"GET / HTTP/1."));
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nready",
+                )
+                .await?;
+            socket.shutdown().await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let echo = async {
+        let mut buf = [0; 64];
+        for _ in 0..3 {
+            let (n, sender) = datagrams.recv_from(&mut buf).await?;
+            ensure!(&buf[..n] == b"question");
+            datagrams.send_to(b"answer", sender).await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let run = async {
+        let directory = tempfile::tempdir()?;
+        let policy =
+            Gateway::default().allow_udp("echo.test", format!("127.0.0.1:{udp}").parse()?)?;
+        let both = policy
+            .clone()
+            .allow_tcp("mirror.test", format!("127.0.0.1:{tcp}").parse()?)?;
+        for (policy, phases) in [
+            (Some(both), &["template", "clone", "setup", "attach"][..]),
+            (
+                Some(policy),
+                &["recover", "narrowed", "rollback", "fork", "saved"],
+            ),
+            (None, &["revoked"]),
+        ] {
+            let mut config =
+                Config::wasmtime("Counter", image.clone(), Ownership::LocalChecksAndExpiry)?
+                    .checkpoint_key([42; 32]);
+            if let Some(policy) = policy {
+                config = config.allow_gateway(&scope, policy)?;
+            }
+            let paths: Vec<_> = phases
+                .iter()
+                .map(|action| format!("link-{action}-{tcp}-{udp}"))
+                .collect();
+            let steps: Vec<_> = paths
+                .iter()
+                .zip(phases)
+                .map(|(p, action)| (p.as_str(), usize::from(*action == "setup")))
+                .collect();
+            exercise(&directory, config, 2, 120, &steps).await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::time::timeout(Duration::from_secs(120), async {
+        tokio::try_join!(serve, echo, run)
+    })
+    .await??;
+    ensure!(
+        tokio::time::timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .is_err()
+    );
+    Ok(())
+}

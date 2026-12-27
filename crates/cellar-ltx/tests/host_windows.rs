@@ -281,3 +281,18 @@ fn native_window_offsets_cross_four_gib_without_allocating_the_sparse_prefix() {
         "short native reads reported progress"
     );
 }
+
+#[test]
+fn overwrite_sync_preserves_extent_and_reports_completion() -> io::Result<()> {
+    let mut file = DirectFileSystem.temporary_file(None)?;
+    file.write_all(b"01234567")?;
+    file.sync_all()?;
+    let activity = IoActivity::default();
+    file.set_io_activity(Some(activity.clone()));
+    file.write_all_at_window(2, b"ab")?;
+    file.sync_overwrite()?;
+    assert_eq!(activity.sequence(), 2);
+    assert_eq!(file.file_len()?, 8);
+    assert_eq!(file.read_exact_at(0, 8)?, b"01ab4567");
+    Ok(())
+}

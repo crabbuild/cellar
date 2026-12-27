@@ -6,13 +6,16 @@ use cellar_logic::NodeLeaseRecord;
 use futures_util::StreamExt;
 use std::time::Duration;
 
-/// Detect short competing recoveries promptly, then keep the existing
-/// steady-state GET rate. Only the authoritative heartbeat decides expiry.
-pub(super) fn claim_polls() -> impl Iterator<Item = Duration> {
-    [25, 50, 100, 200]
+/// Anchor early checks to the start of the wait so lease reads do not push
+/// the fourth check past 250 ms. Skip missed checks instead of catching up
+/// in a burst. Only the authoritative heartbeat decides claim expiry.
+pub(super) fn next_claim_poll_ms(waited_from: u64, now: u64) -> u64 {
+    const INTERVAL_MS: u64 = 250;
+    [25, 75, 175, INTERVAL_MS]
         .into_iter()
-        .chain(std::iter::repeat(250))
-        .map(Duration::from_millis)
+        .map(|offset| waited_from.saturating_add(offset))
+        .find(|&deadline| deadline > now)
+        .unwrap_or_else(|| now.saturating_add(INTERVAL_MS))
 }
 
 #[derive(Debug)]
@@ -103,11 +106,30 @@ pub(super) async fn wait(error: &anyhow::Error, ownership: &BucketOwnership, bac
 mod tests {
     #[test]
     fn claim_observation_backs_off_to_four_reads_per_second() {
-        let delays: Vec<_> = super::claim_polls()
-            .take(7)
-            .map(|d| d.as_millis())
-            .collect();
-        assert_eq!(delays, [25, 50, 100, 200, 250, 250, 250]);
+        let start = 1_000;
+        let mut now = start;
+        for offset in [25, 75, 175, 250, 500, 750, 1_000] {
+            now = next_claim_poll_ms(start, now);
+            assert_eq!(now, start + offset);
+        }
+    }
+
+    #[test]
+    fn claim_reads_consume_the_early_wait_budget_but_not_the_steady_interval() {
+        let start = 1_000;
+        // The first three reads finish 10, 20 and 30 ms after their deadlines.
+        assert_eq!(next_claim_poll_ms(start, start + 35), start + 75);
+        assert_eq!(next_claim_poll_ms(start, start + 95), start + 175);
+        assert_eq!(next_claim_poll_ms(start, start + 205), start + 250);
+        assert_eq!(next_claim_poll_ms(start, start + 280), start + 530);
+    }
+
+    #[test]
+    fn stalled_claim_reads_skip_missed_deadlines() {
+        let start = 1_000;
+        assert_eq!(next_claim_poll_ms(start, start + 110), start + 175);
+        assert_eq!(next_claim_poll_ms(start, start + 175), start + 250);
+        assert_eq!(next_claim_poll_ms(start, start + 600), start + 850);
     }
 
     use super::*;

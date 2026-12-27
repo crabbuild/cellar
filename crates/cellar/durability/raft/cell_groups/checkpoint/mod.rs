@@ -616,12 +616,12 @@ impl CellGroupCheckpoint {
                     left,
                     right,
                 };
-                let bytes = page_wire::encode(
+                let (bytes, rebuilt) = page_wire::encode(
                     &page,
                     self.root.marker().route(),
                     ManifestLimits::default(),
                 )?;
-                if page_wire::digest(&bytes) != reference.digest {
+                if rebuilt.digest != reference.digest {
                     return Err(CellGroupCheckpointError::Invalid(
                         "captured page commitment",
                     ));

@@ -4,7 +4,7 @@
 //! Interrupted turns retain inputs until scheduler retirement. Current values
 //! and retained archive images keep independent roots after receipt pruning.
 
-use super::{as_framework_sql, command};
+use super::{as_framework_sql, command, CachedSql};
 use crate::raft::cell_groups::CellGroupPayloadReference;
 use anyhow::{ensure, Result};
 use cellar_logic::{cell_group::CellHistory, consensus::CommandId};
@@ -242,11 +242,11 @@ pub(crate) fn visit(
             })?;
         }
     }
-    let exists: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='__sys_raft_payload_dependencies')", [], |row| row.get(0))?;
+    let exists: bool = connection.cached_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='__sys_raft_payload_dependencies')", [], |row| row.get(0))?;
     if !exists {
         return Ok(count);
     }
-    let mut statement = connection.prepare("SELECT digest,CASE WHEN typeof(body)='blob' AND length(body)<=2048 THEN body ELSE NULL END,confirmed FROM __sys_raft_payload_dependencies ORDER BY digest")?;
+    let mut statement = connection.prepare_cached("SELECT digest,CASE WHEN typeof(body)='blob' AND length(body)<=2048 THEN body ELSE NULL END,confirmed FROM __sys_raft_payload_dependencies ORDER BY digest")?;
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
         ensure!(
@@ -279,7 +279,7 @@ pub(crate) fn prune(
     client: cellar_logic::consensus::ClientId,
     through: u64,
 ) -> Result<()> {
-    let exists: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='__sys_raft_payload_dependencies')", [], |row| row.get(0))?;
+    let exists: bool = connection.cached_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='__sys_raft_payload_dependencies')", [], |row| row.get(0))?;
     if exists {
         connection.execute("DELETE FROM __sys_raft_payload_dependencies WHERE parent_client=?1 AND parent_sequence<=?2", rusqlite::params![client.bytes().as_slice(), through.to_be_bytes().as_slice()])?;
     }

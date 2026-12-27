@@ -1,12 +1,17 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 mod block;
+mod bundle;
+mod cpu;
 mod disk;
 pub(super) use disk::{Disk, MAX_IMAGE};
 mod egress;
 mod files;
 mod host;
+mod idle;
 mod kernel;
+mod memory;
+pub(super) use memory::Memory;
 mod port;
 mod tty;
 mod vsock;
@@ -33,16 +38,18 @@ pub(super) struct Boot {
     pub disk: Option<Disk>,
     pub network: Option<super::Network>,
     pub restore: Option<Arc<Checkpoint>>,
+    pub prepared: bool,
 }
 
 pub(super) struct Checkpoint {
-    pub(super) memory: Vec<u8>,
+    pub(super) memory: Memory,
     pub(super) monotonic: u64,
     pub(super) cid: u32,
     pub(super) max: usize,
 }
 
 struct Interrupt {
+    client: vsock::Client,
     image: Arc<Image>,
     stop: CancellationToken,
 }
@@ -50,6 +57,8 @@ struct Interrupt {
 impl Drop for Interrupt {
     fn drop(&mut self) {
         self.stop.cancel();
+        // Epoch interruption only reaches executing Wasm. Wake host I/O too.
+        self.client.stop();
         self.image.interrupt();
     }
 }
@@ -68,8 +77,11 @@ impl Drop for Handle {
 }
 
 pub(super) struct Guest {
+    idle: Arc<idle::Idle>,
     client: vsock::Client,
     verify_root: bool,
+    cpus: u32,
+    prepared: bool,
     env: OnceLock<Env>,
     main: OnceLock<Arc<Process>>,
     started: Mutex<Option<oneshot::Sender<Arc<Process>>>>,
@@ -77,6 +89,11 @@ pub(super) struct Guest {
     capacity: Arc<Semaphore>,
     pending: Semaphore,
 }
+
+// With a broken distro image the initramfs may fall back to a base shell.
+// Verify the expected root before accepting a command on either boot path.
+const ROOT_CHECK: &str =
+    "test ! -L /run/kw-lower && /run/kw-lower/bin/busybox grep -q '^dev=/dev/wda$' /run/kw-base";
 
 impl Guest {
     pub fn boot(
@@ -93,35 +110,49 @@ impl Guest {
         // Own the interrupt before scheduling either task. Dropping an unpolled
         // supervisor during domain shutdown must also stop a busy kernel.
         let interrupt = Interrupt {
+            client: client.clone(),
             image: image.clone(),
             stop: stop.clone(),
         };
+        let prepared = boot.prepared;
+        let cpus = image.virtual_cpus();
         let verify_root = image.root_id() != "base";
+        let idle = Arc::new(idle::Idle::new());
+        let timer = idle.clone();
         let token = stop.clone();
-        let mut worker = asyncrt::try_blocking(move || image.boot(mib, token, bus, boot))?;
+        let workers = cpu::Workers::default();
+        let secondaries = workers.clone();
+        let mut worker =
+            asyncrt::try_blocking(move || image.boot(mib, token, bus, boot, secondaries))?;
         asyncrt::try_spawn(async move {
             let wait = async { main.await?.wait().await };
             let code = asyncrt::select_biased! {
                 "retirement and expiry take priority over guest traffic";
                 _ = stop.cancelled() => 137,
                 _ = asyncrt::sleep(lifetime) => 137,
+                _ = timer.expired() => 137,
                 code = wait => code.unwrap_or(-1),
                 _ = &mut worker => {
-                    stop.cancel();
+                    drop(interrupt);
+                    workers.join().await;
                     exit.send_replace(Some(-1));
                     return;
                 },
             };
             drop(interrupt);
             // Join before freeing the slot, even after an observed normal exit.
-            if worker.await.is_ok() {
+            let primary = worker.await.is_ok();
+            if workers.join().await && primary {
                 exit.send_replace(Some(code));
             }
         })?
         .detach();
         Ok(Self {
+            idle,
             client,
             verify_root,
+            cpus,
+            prepared,
             env: OnceLock::new(),
             main: OnceLock::new(),
             started: Mutex::new(Some(started)),
@@ -129,6 +160,47 @@ impl Guest {
             capacity: Arc::new(Semaphore::new(32)),
             pending: Semaphore::new(64),
         })
+    }
+
+    pub(super) fn park(&self, timeout: std::time::Duration) {
+        self.idle.park(timeout);
+    }
+
+    pub(super) fn acquire(&self) -> bool {
+        self.idle.acquire()
+    }
+
+    pub(super) fn reclaim(&self) -> bool {
+        self.idle.retire()
+    }
+
+    async fn initialize_clone(&self) -> Result<()> {
+        use rand::RngCore;
+        let mut random = [0u8; 48];
+        asyncrt::rng("unkernel.template").try_fill_bytes(&mut random)?;
+        let name = format!("cellar-{}", hex::encode(&random[..16]));
+        let shell = if self.verify_root {
+            "/run/kw-lower/bin/busybox"
+        } else {
+            "/bin/busybox"
+        };
+
+        // Mix independent host randomness before staging job data. Keep the
+        // seed off the process command line. This cannot reset user-space PRNGs.
+        const SEED: &str = r#"echo "$1" > /proc/sys/kernel/hostname; exec "$0" cat > /dev/urandom"#;
+        // Use one guest shell for the root check and identity setup. The
+        // explicit exit covers both sides of the check's AND list under sh -e.
+        let script = if self.verify_root {
+            format!("{ROOT_CHECK} || exit 90\n{SEED}")
+        } else {
+            SEED.to_owned()
+        };
+        let opts = json!({"cmd":[shell,"sh","-ec",script,shell,name]});
+        let (_, _, status) =
+            tty::output(&self.client, &Env::new(), &opts, &random[16..], 4096).await?;
+        anyhow::ensure!(status != 90, "configured root failed to boot");
+        anyhow::ensure!(status == 0, "failed to initialize cloned guest");
+        Ok(())
     }
 
     pub(super) async fn checkpoint(&self) -> Result<Checkpoint> {
@@ -155,14 +227,38 @@ impl Guest {
         let opts = &input["options"];
         let number = |key: &str| input[key].as_u64().context("missing integer");
         if op == Start {
-            if self.verify_root {
-                // The initramfs otherwise falls back to a base shell if the
-                // supplied image cannot be mounted or has no working init.
-                let check = "test ! -L /run/kw-lower && /run/kw-lower/bin/busybox grep -q '^dev=/dev/wda$' /run/kw-base";
-                let opts = json!({"cmd":["/run/kw-lower/bin/busybox","sh","-ec",check]});
+            if self.verify_root && !self.prepared {
+                let opts = json!({"cmd":["/run/kw-lower/bin/busybox","sh","-ec",ROOT_CHECK]});
                 let (_, _, status) =
                     tty::output(&self.client, &Env::new(), &opts, &[], 4096).await?;
                 anyhow::ensure!(status == 0, "configured root failed to boot");
+            }
+            if self.cpus > 1 {
+                // Linux can continue booting with fewer CPUs after a secondary
+                // fails. Only admit a guest matching its checkpoint profile.
+                let busybox = if self.verify_root {
+                    "/run/kw-lower/bin/busybox"
+                } else {
+                    "/bin/busybox"
+                };
+                let probe = json!({"cmd":[busybox, "cat", "/sys/devices/system/cpu/online"]});
+                let (online, _, status) =
+                    tty::output(&self.client, &Env::new(), &probe, &[], 4096).await?;
+                anyhow::ensure!(
+                    status == 0 && online == format!("0-{}\n", self.cpus - 1).as_bytes(),
+                    "Linux CPU profile mismatch"
+                );
+            }
+            if self.prepared {
+                // Only run_prepared uses this private one-command guest. Its
+                // lifetime is bounded by the job, shutdown and the hard expiry.
+                // Keep the supervisor's entrypoint channel pending instead of
+                // launching another sleep process in the restored Linux VM.
+                self.initialize_clone().await?;
+                self.env
+                    .set(tty::env(opts)?)
+                    .map_err(|_| anyhow::anyhow!("already started"))?;
+                return Ok(Value::Null);
             }
             let args = opts["entrypoint"]
                 .as_array()

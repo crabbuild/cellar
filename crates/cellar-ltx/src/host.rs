@@ -122,7 +122,22 @@ pub trait HostFileIo: Send {
         Ok(())
     }
 
+    /// Persist overwritten data and all metadata required to recover it.
+    /// Callers must have durably initialized the file and its name, and
+    /// must stay within the initialized extent. Providers may always use
+    /// a full sync. An error leaves durability uncertain.
+    fn sync_overwrite(&mut self) -> io::Result<()> {
+        self.sync_all()
+    }
+
     fn sync_all(&mut self) -> io::Result<()>;
+
+    /// Persist the file's data and the metadata needed to read it back, such as
+    /// its length, without its timestamps. An implementation may use
+    /// `fdatasync`; the default is [`Self::sync_all`].
+    fn sync_data(&mut self) -> io::Result<()> {
+        self.sync_all()
+    }
 
     /// The file's current length, from the open handle (an `fstat`, not a
     /// path walk).
@@ -238,8 +253,21 @@ impl HostFile {
         self.record_activity(result)
     }
 
+    /// Persist an in-place update to a durably initialized file.
+    /// See [HostFileIo::sync_overwrite] for the required preconditions.
+    pub fn sync_overwrite(&mut self) -> io::Result<()> {
+        let result = self.inner.sync_overwrite();
+        self.record_activity(result)
+    }
+
     pub fn sync_all(&mut self) -> io::Result<()> {
         let result = self.inner.sync_all();
+        self.record_activity(result)
+    }
+
+    /// See [`HostFileIo::sync_data`].
+    pub fn sync_data(&mut self) -> io::Result<()> {
+        let result = self.inner.sync_data();
         self.record_activity(result)
     }
 
@@ -570,8 +598,17 @@ impl HostFileIo for DirectFile {
         Ok(bytes)
     }
 
+    #[cfg(target_os = "linux")]
+    fn sync_overwrite(&mut self) -> io::Result<()> {
+        self.file.sync_data()
+    }
+
     fn sync_all(&mut self) -> io::Result<()> {
         self.file.sync_all()
+    }
+
+    fn sync_data(&mut self) -> io::Result<()> {
+        self.file.sync_data()
     }
 
     fn file_len(&mut self) -> io::Result<u64> {

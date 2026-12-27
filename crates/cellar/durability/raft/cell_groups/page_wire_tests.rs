@@ -74,7 +74,7 @@ fn fixture() -> (GroupRoute, Page) {
 fn creation_record_is_required_in_marker_one_pages() {
     let (route, page) = fixture();
     let limits = ManifestLimits::default();
-    let encoded = encode(&page, &route, limits).unwrap();
+    let (encoded, _) = encode(&page, &route, limits).unwrap();
     assert_eq!(decode(&encoded, &route, limits).unwrap().leaf, page.leaf);
     let original = String::from_utf8(encoded[MAGIC.len()..].to_vec()).unwrap();
     let record = String::from_utf8(page.leaf.enrollment.encode().unwrap()).unwrap();
@@ -118,7 +118,7 @@ fn creation_binding_survives_later_versions_and_bounds_all_cell_names() {
     page.leaf.last_mutation.index = LogIndex::new(3);
     page.leaf.witness.position = page.leaf.last_mutation;
     page.leaf.witness.proposal = ProposalId::new([10; 16]).unwrap();
-    let bytes = encode(&page, &route, ManifestLimits::default()).unwrap();
+    let (bytes, _) = encode(&page, &route, ManifestLimits::default()).unwrap();
     let restored = decode(&bytes, &route, ManifestLimits::default()).unwrap();
     assert_eq!(restored.leaf.enrollment, original);
     assert_eq!(restored.leaf.version, page.leaf.version);
@@ -132,7 +132,7 @@ fn creation_binding_survives_later_versions_and_bounds_all_cell_names() {
         original.initial(),
     )
     .unwrap();
-    let bytes = encode(&page, &route, ManifestLimits::default()).unwrap();
+    let (bytes, _) = encode(&page, &route, ManifestLimits::default()).unwrap();
     assert!(bytes.len() <= MAX_PAGE_BYTES);
     assert_eq!(
         decode(&bytes, &route, ManifestLimits::default())
@@ -146,7 +146,7 @@ fn creation_binding_survives_later_versions_and_bounds_all_cell_names() {
 fn commit_witness_is_required_and_bounded_at_marker_one() {
     let (route, page) = fixture();
     let limits = ManifestLimits::default();
-    let encoded = encode(&page, &route, limits).unwrap();
+    let (encoded, _) = encode(&page, &route, limits).unwrap();
     let original = String::from_utf8(encoded[MAGIC.len()..].to_vec()).unwrap();
     let witness = serde_json::to_string(&WireWitness::from(page.leaf.witness)).unwrap();
     let replace = |field: &str, value: serde_json::Value| {

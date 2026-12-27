@@ -2480,3 +2480,15 @@ fn recovery_credit_rejects_collision_with_ordinary_receipt() -> anyhow::Result<(
     assert_eq!(retained_count(&connection)?, 0);
     Ok(())
 }
+
+#[test]
+fn warm_invocation_summary_compiles_nothing() -> anyhow::Result<()> {
+    let db = rusqlite::Connection::open_in_memory()?;
+    db.execute_batch("CREATE TABLE __sys_raft_receipts(rpc_due BLOB, rpc_owner INTEGER)")?;
+    let compiled = crate::storage::watch_compilations(&db);
+    assert_eq!(invocation_summary(&db, 4)?, (0, None));
+    let warm = compiled.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(invocation_summary(&db, 4)?, (0, None));
+    assert_eq!(compiled.load(std::sync::atomic::Ordering::Relaxed), warm);
+    Ok(())
+}

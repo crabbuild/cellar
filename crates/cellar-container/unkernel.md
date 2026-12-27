@@ -2,7 +2,8 @@
 
 # Disposable Linux guests with unkernel
 
-Give a root cell a temporary Linux shell and filesystem without a Docker socket.
+The Cellar Native Linux Runtime gives a root cell a temporary Linux shell and
+filesystem using upstream unkernel and Wasmtime. No Docker socket is needed.
 
 Status: **Experimental** · [Provider](unkernel/mod.rs) · [Rust test](tests/unkernel.rs) · [Durable Object test](../cellar-javascript/tests/unkernel.rs)
 
@@ -145,6 +146,66 @@ processes and other SQLite data alone. Use a new key to run a new job after
 restore. Call these operations outside a transaction. Their storage sync
 also commits earlier writes.
 
+## Prepared Linux templates
+
+Prepare trusted dependencies once per active cell. Each restored job starts
+with the same files and its own writable overlay. Only the immutable state is
+shared. The [PDF batch example](../../examples/native-unkernel/README.md#extract-text-from-a-pdf)
+keeps the template in the cell and stages each document after restore.
+
+```rust,no_run
+use cellar::sdk::Context;
+use cellar_container::unkernel::{Job, Unkernel};
+
+async fn run_batch(compute: &Unkernel, context: &Context) -> anyhow::Result<()> {
+    let setup = Job::new(["sh", "-ec", "echo ready > /tmp/state"]);
+    let template = compute.prepare(context, setup).await?;
+    for _ in 0..2 {
+        let job = Job::new(["sh", "-ec", "cat /tmp/state && rm /tmp/state"]);
+        let output = compute.run_prepared(context, &template, job).await?;
+        anyhow::ensure!(output.exit_code == 0 && output.stdout == b"ready\n");
+    }
+    template.invalidate();
+    Ok(())
+}
+```
+
+Use `run_prepared_timed` for the same result plus the duration of guest
+startup. Timing stops after identity initialization, before input files or
+the application command. The call still waits for teardown.
+
+Keep templates within one provider, execution domain, cell and ownership epoch.
+Setup must exit zero. Each job takes a guest slot until teardown. Saved RAM
+is separate from that limit. Budget it with `Template::retained_bytes`.
+Invalidating any handle prevents new runs. Existing runs can finish.
+
+Each clone gets a new hostname and fresh host input to the Linux random pool.
+Processes, files and application RNG state can be duplicated. Keep secrets,
+sessions and stateful services out of setup. Request `Job::gateway()` separately
+for setup and each restored job. Shared Ethernet, helper grants and volumes
+are unavailable. Use a one-use checkpoint for a live session.
+
+## Virtual CPUs
+
+`Image::compile` uses one CPU. Use `Image::compile_with_cpus(&bytes, 2)?`
+or `Image::compile_cached_with_cpus(&bytes, &directory, 2)?` to select
+1–16 CPUs. Cellar derives and verifies the bundled SMP kernel in Rust,
+shares RAM within one VM and runs a scheduler per CPU. Boot and resume
+check the online CPU set.
+
+Budget one blocking worker per CPU plus capacity for host work. The
+512-task limit applies across the VM. Guest RAM defaults to 96 MiB through
+eight CPUs and 256 MiB above eight. Reducing RAM can prevent Linux from
+allocating per-CPU storage at boot.
+
+## Durable Linux workspaces
+
+Use a [workspace](workspaces.md) to commit successful commands to cell
+SQLite, fork a saved VM or restore it after a change of owner. A fresh claim
+fences stale handles. The fleet protects durable writes. A disconnected guest
+can continue computing until stopped. Workspaces can request a fresh gateway per command.
+Shared Ethernet and writable volumes are excluded.
+
 ## Live VM checkpoints
 
 The native backend can preserve guest RAM, running Linux processes and the
@@ -163,8 +224,8 @@ async fn resume_work(compute: &Unkernel, context: &Context) -> anyhow::Result<Ex
 }
 ```
 
-The opaque snapshot consumes one guest RAM allocation. Resume consumes the
-snapshot. It requires the same provider, execution domain, cell and ownership
+Cellar omits free and all-zero pages from saved RAM and restores into private memory. Resume consumes the
+snapshot and requires the same provider, execution domain, cell and ownership
 epoch. Both checkpoint modes disallow writable volumes, Ethernet and egress
 grants. Host connections and terminal handles do not survive.
 
@@ -279,9 +340,60 @@ to 64 ports and queues 128 frames per port, up to 2,048 bytes each. Excess
 traffic drops. The [integration test](tests/unkernel.rs) exchanges TCP data
 between two guests.
 
-There is no built-in gateway, DHCP, DNS or internet route. A host application
-can use `Network::attach` to connect a gateway through `EthernetPort`. Enforce
-egress policy there. Ethernet traffic does not go through the egress helpers.
+Private segments have no default internet route. A host attaching a custom
+`EthernetPort` must enforce its own policy.
+
+## Policy-controlled internet gateway
+
+Use a [Gateway](unkernel/gateway/mod.rs) to give one named cell access to
+specific services. Configure the provider with the canonical scope returned
+by `namespace.id_from_name("worker").scope()`. The host selects the IPs.
+The job opts in without supplying a destination policy.
+
+```rust,no_run
+use cellar::sdk::Context;
+use cellar_container::unkernel::{Config, Gateway, Job, Unkernel};
+use std::net::{Ipv4Addr, SocketAddrV4};
+
+fn configure(config: Config, scope: &str, server: Ipv4Addr) -> anyhow::Result<Config> {
+    let policy = Gateway::default()
+        .allow_tcp("reports.example", SocketAddrV4::new(server, 443))?
+        .allow_udp("metrics.example", SocketAddrV4::new(server, 8125))?
+        .limits(8, 4 * 1024 * 1024, 1024 * 1024)?;
+    config.allow_gateway(scope, policy)
+}
+
+async fn fetch(compute: &Unkernel, context: &Context) -> anyhow::Result<Vec<u8>> {
+    let job = Job::new(["wget", "-qO-", "https://reports.example/today"]).gateway();
+    let output = compute.run(context, job).await?;
+    anyhow::ensure!(output.exit_code == 0);
+    let usage = compute.network_stats(context)?;
+    anyhow::ensure!(usage.bytes_received > 0);
+    Ok(output.stdout)
+}
+```
+
+Every job gets a private IPv4 link. DHCP sets the address, router and DNS.
+The local DNS server answers approved names with synthetic IPv4 addresses.
+It never forwards queries. Each connection must match a name's synthetic
+address, transport and port.
+
+Any protocol can use an approved socket. Choose
+trusted services, avoid open proxies and use a guest TLS client that verifies
+certificates. The gateway does not inspect URLs or terminate TLS.
+
+| Limit | Default |
+| --- | --- |
+| Concurrent TCP and UDP flows per cell | 16 |
+| Combined payload per job | 16 MiB |
+| Combined payload per cell per one-second window | 4 MiB |
+| UDP payload | 1,472 bytes, no IP fragmentation |
+
+Excess flows are refused. Exceeding a payload budget fails the job. Counters
+are cumulative per cell in one provider process and exclude local DNS, DHCP
+and protocol headers. Cancellation closes sockets. A remote write can survive
+failure. Durable receipts include the configured pins and limits. Shared Ethernet,
+helper grants and live session checkpoints cannot use this gateway.
 
 ## Lifetime and limits
 

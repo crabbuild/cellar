@@ -72,7 +72,19 @@ def check(cli, binary, kernel, builder, scratch):
         if invoke(*once, bundle, data=pdf) != receipt:
             raise RuntimeError("retry changed the receipt")
         invoke(*once, data=pdf + b"\n", error=b"different inputs")
+        invoice = HERE / "invoice.pdf"
+        broken = work / "broken.pdf"
+        broken.write_bytes(b"%PDF-1.4\n%%EOF\n")
+        batch = invoke(binary, "pdf", "batch", "batch-data", kernel, bundle, invoice, broken, invoice)
+        if len(batch) != 3 or len({row["id"] for row in batch}) != 3 or any(
+            row["exit_code"] != 0 or row["stdout"] != receipt["stdout"] for row in batch[::2]
+        ):
+            raise RuntimeError(f"prepared PDF extraction failed: {batch}")
+        if batch[1]["exit_code"] == 0 or batch[1]["stdout"] or not batch[1]["stderr"]:
+            raise RuntimeError(f"broken PDF reused a previous guest result: {batch[1]}")
         bundle.rename(work / "offline")
+        if invoke(binary, "pdf", "history", "batch-data") != batch[::-1]:
+            raise RuntimeError("prepared PDF results missing after restart")
         if invoke(binary, "pdf", "status", "invoice-1042", "data") != receipt:
             raise RuntimeError("receipt missing after restart without kernel or disk")
 
@@ -86,4 +98,4 @@ if __name__ == "__main__":
     parser.add_argument("--scratch", type=Path)
     args = parser.parse_args()
     check(args.cli.resolve(), args.binary.resolve(), args.kernel.resolve(), args.builder, args.scratch)
-    print("PDF extraction, retry and offline receipt recovery passed.")
+    print("PDF extraction, isolated batch jobs, retry and offline recovery passed.")

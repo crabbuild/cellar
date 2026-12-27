@@ -4,6 +4,8 @@
 import csv
 import io
 import json
+import os
+import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -106,6 +108,106 @@ class FleetComparison(unittest.TestCase):
             if mode == "http":
                 for position in zip(*groups[:3]):
                     self.assertCountEqual(position, engines)
+
+    def test_selected_transport_preserves_order(self):
+        http = [r for r in perf.schedule(2, "full") if r["mode"] == "http"]
+        self.assertEqual(perf.schedule(2, "full", "http"), http)
+        self.assertEqual(
+            perf.schedule(2, "full", "stream"),
+            [
+                {**r, "mode": "stream", "id": r["id"].replace("-http-", "-stream-")}
+                for r in http
+            ],
+        )
+        with self.assertRaisesRegex(ValueError, "transport"):
+            perf.schedule(1, "full", "unknown")
+
+    def test_guest_launch_settings(self):
+        script = Path(perf.__file__).with_name("node.sh").resolve()
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "keys").write_text("endpoint=http://localhost\n")
+            for engine in ("baseline", "candidate", "cello"):
+                executable = root / engine
+                executable.write_text(
+                    '#!/bin/bash\necho "$CELLAR_PERF_LOG_TRANSPORT,$CELLO_LOG_TRANSPORT,'
+                    '$CELLO_LOG_PIPELINE,$CELLO_LOG_WINDOW"\n'
+                )
+                executable.chmod(0o700)
+                for mode in ("http", "stream", "default"):
+                    bucket = f"{engine}-{mode}"
+                    observed = subprocess.check_output(
+                        ["bash", script, engine, bucket, "n1", "127.0.0.1", mode],
+                        cwd=root,
+                        env={"HOME": folder, "PATH": os.defpath},
+                        text=True,
+                    )
+                    expected = ",,," if mode == "default" else f"{mode},{mode},4,0"
+                    self.assertEqual(observed.strip(), expected)
+
+    def test_stream_report_requires_matching_settings(self):
+        plan = perf.schedule(1, "serial", "stream")
+        meta = dict(self.meta, transport="stream", plan=plan)
+        with tempfile.TemporaryDirectory() as folder, redirect_stdout(io.StringIO()):
+            out = Path(folder)
+            (out / "manifest.json").write_text(json.dumps(meta))
+            for spec in plan:
+                data = trial(spec)
+                if spec["engine"] != "cello":
+                    with self.assertRaisesRegex(ValueError, "transport"):
+                        perf.validate(data, spec, meta)
+                    for node in data["nodes"].values():
+                        node["transport"] = "stream"
+                (out / (spec["id"] + ".json")).write_text(json.dumps(data))
+            (out / "checksums.json").write_text(
+                json.dumps({p.name: perf.checksum(p) for p in out.glob("*.json")})
+            )
+            perf.report(out)
+            with (out / "summary.csv").open() as stream:
+                pairs = [
+                    (r["mode"], r["reference"], r["pairs"])
+                    for r in csv.DictReader(stream)
+                ]
+            self.assertCountEqual(
+                pairs, [("stream", "baseline", "3"), ("stream", "cello", "3")]
+            )
+        candidate = plan[1]
+        data = trial(candidate)
+        for node in data["nodes"].values():
+            node.update(transport="stream", pipeline=8)
+        with self.assertRaisesRegex(ValueError, "stream pipeline"):
+            perf.validate(data, candidate, dict(meta, candidate_pipeline=8))
+
+    def test_pipeline_sweep_only_changes_the_candidate(self):
+        self.meta["candidate_pipeline"] = 8
+        perf.validate(self.data, self.spec, self.meta)
+        candidate = self.plan[1]
+        data = trial(candidate)
+        with self.assertRaisesRegex(ValueError, "pipeline"):
+            perf.validate(data, candidate, self.meta)
+        for node in data["nodes"].values():
+            node["pipeline"] = 8
+        perf.validate(data, candidate, self.meta)
+        data["nodes"]["n3"]["pipeline"] = 4
+        with self.assertRaisesRegex(ValueError, "pipeline"):
+            perf.validate(data, candidate, self.meta)
+
+    def test_matched_pipeline_checks_observed_depth(self):
+        for mode in ("http", "stream"):
+            spec = perf.schedule(1, "serial", mode)[1]
+            meta = dict(self.meta, transport=mode)
+            data = trial(spec)
+            for node in data["nodes"].values():
+                node.update(transport=mode, observed_pipeline=4)
+            perf.validate(data, spec, meta)
+            data["nodes"]["n2"]["observed_pipeline"] = 8
+            with self.assertRaisesRegex(ValueError, "observed pipeline"):
+                perf.validate(data, spec, meta)
+        data = trial(self.plan[1])
+        for node in data["nodes"].values():
+            node.update(pipeline=8, observed_pipeline=None)
+        with self.assertRaisesRegex(ValueError, "observed pipeline"):
+            perf.validate(data, self.plan[1], dict(self.meta, candidate_pipeline=8))
 
     def test_rejects_bad_evidence(self):
         for message, path, value in [

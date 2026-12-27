@@ -3,10 +3,12 @@
 //! Every engine file and directory operation uses the supplied node filesystem.
 
 use super::performance::{Counter, Operation, Registry};
+use super::spare_files::SpareFiles;
 use cellar_ltx::{FileSystem, HostFile};
 use raft_engine::env::{
     DirectoryEntry, DirectoryLock, DirectoryMetadata, Handle, Permission, WriteExt,
 };
+use raft_engine::{FileId, FileNameExt as _};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,6 +18,7 @@ pub(crate) struct EngineFileSystem {
     filesystem: Arc<dyn FileSystem>,
     performance: Arc<Registry>,
     fence: Arc<IoFence>,
+    spares: Option<SpareFiles>,
 }
 
 /// An uncertain local mutation quarantines this engine, including its file
@@ -49,7 +52,29 @@ impl EngineFileSystem {
             filesystem,
             performance,
             fence: Arc::new(IoFence::default()),
+            spares: None,
         }
+    }
+
+    /// Make new log files from zero-filled spares.
+    pub(super) fn with_spares(mut self, spares: SpareFiles) -> Self {
+        self.spares = Some(spares);
+        self
+    }
+
+    /// Like `create_read_write`, from a spare when one is ready.
+    fn create_log_file(&self, path: &Path) -> io::Result<HostFile> {
+        let Some(spare) = self.spares.as_ref().and_then(SpareFiles::take) else {
+            return self.filesystem.create_read_write(path);
+        };
+        // A rename would replace an existing file, which creation must not.
+        match self.filesystem.symlink_metadata(path) {
+            Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            Err(_) => {}
+        }
+        self.filesystem.rename(&spare, path)?;
+        self.filesystem.open_read_write(path)
     }
 }
 
@@ -84,7 +109,8 @@ impl Handle for EngineHandle {
         let mut file = self.lock()?;
         self.fence.mutate(|| {
             let timer = self.performance.timer(Operation::EngineFileSync);
-            let result = file.sync_all();
+            // Data and length are all recovery reads back.
+            let result = file.sync_data();
             timer.finish(result.is_ok());
             result
         })
@@ -168,9 +194,8 @@ impl WriteExt for EngineCursor {
 
     fn allocate(&mut self, offset: usize, size: usize) -> io::Result<()> {
         self.handle.fence.check()?;
-        // Allocation is a hint. Keep the durable file length equal to written
-        // bytes: persisted zero-filled tails would require a successful close
-        // truncation before AbsoluteConsistency recovery could consume them.
+        // Allocation is a hint. Only a whole spare file may carry zeros past
+        // the written bytes: recovery accepts a zero tail at that length alone.
         offset
             .checked_add(size)
             .ok_or_else(|| io::Error::other("Raft allocation overflow"))?;
@@ -184,12 +209,20 @@ impl raft_engine::env::FileSystem for EngineFileSystem {
     type Writer = EngineCursor;
 
     fn create<P: AsRef<Path>>(&self, path: P) -> io::Result<Self::Handle> {
+        let path = path.as_ref();
+        let file = self.fence.mutate(|| self.create_log_file(path))?;
+        // Fill spares once a log rotates, so a short log writes no extra file.
+        let rotated = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(FileId::parse_file_name)
+            .is_some_and(|file| file.seq > 1);
+        if let Some(spares) = self.spares.as_ref().filter(|_| rotated) {
+            spares.fill();
+        }
         Ok(EngineHandle {
             performance: self.performance.clone(),
-            file: Mutex::new(
-                self.fence
-                    .mutate(|| self.filesystem.create_read_write(path.as_ref()))?,
-            ),
+            file: Mutex::new(file),
             fence: self.fence.clone(),
         })
     }

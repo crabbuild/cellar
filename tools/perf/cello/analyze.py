@@ -14,17 +14,17 @@ SERVERS = ("n1", "n2", "n3")
 CASES = [("serial", 1), ("hot", 16), ("direct", 24), ("routed", 24), ("read", 24)]
 
 
-def schedule(cycles, suite):
+def schedule(cycles, suite, transport=None):
     """Rotate the hot owner and order, reversing order on alternate cycles."""
+    if transport not in (None, "http", "stream"):
+        raise ValueError("invalid comparison transport")
+    groups = [(transport or "http", ["baseline", "candidate", "cello"])]
+    if transport is None and suite == "full":
+        groups.append(("default", ["candidate", "cello"]))
     plan = []
     for cycle in range(cycles):
         for rotation in range(3):
-            for mode, group in [
-                ("http", ["baseline", "candidate", "cello"]),
-                ("default", ["candidate", "cello"]),
-            ]:
-                if mode == "default" and suite == "serial":
-                    continue
+            for mode, group in groups:
                 order = group[rotation % len(group) :] + group[: rotation % len(group)]
                 if cycle % 2:
                     order.reverse()
@@ -68,6 +68,32 @@ def validate(data, spec, meta):
             f"{node} did not activate",
         )
         state = data["nodes"][node]
+        expected_depth = (
+            meta.get("candidate_pipeline") if spec["engine"] == "candidate" else None
+        )
+        require(
+            expected_depth in (None, 2, 4, 8)
+            and state.get("pipeline") == expected_depth,
+            f"{node} pipeline mismatch",
+        )
+        # The override is a request. Check the independently observed startup
+        # value when available. Old binaries did not log their default depth.
+        if "observed_pipeline" in state and spec["engine"] != "cello":
+            observed = state["observed_pipeline"]
+            if expected_depth is not None or (
+                meta.get("transport") and observed is not None
+            ):
+                require(
+                    observed == (expected_depth or 4),
+                    f"{node} observed pipeline mismatch",
+                )
+        if meta.get("transport") and spec["engine"] != "cello":
+            require(
+                state.get("transport") == spec["mode"],
+                f"{node} transport mismatch",
+            )
+            if spec["mode"] == "stream":
+                require(expected_depth in (None, 4), "stream pipeline mismatch")
         require(state["owned"] == 32 + int(i == spec["rotation"]), f"{node} ownership")
         require(
             state["pressured"] is False and state["errors"] == 0, f"{node} unhealthy"
@@ -155,7 +181,7 @@ def summarize(rows):
         groups[key][r["engine"]] = r
     pairs = defaultdict(list)
     for (mode, case, _, _), group in groups.items():
-        for ref in ["baseline", "cello"] if mode == "http" else ["cello"]:
+        for ref in ["cello"] if mode == "default" else ["baseline", "cello"]:
             pairs[mode, case, ref].append((group["candidate"], group[ref]))
     result = []
     for (mode, case, ref), trials in pairs.items():
@@ -212,7 +238,8 @@ def report(out):
         "bad settings",
     )
     require(
-        meta["plan"] == schedule(meta["cycles"], meta["suite"]), "incomplete schedule"
+        meta["plan"] == schedule(meta["cycles"], meta["suite"], meta.get("transport")),
+        "incomplete schedule",
     )
     for node in (*SERVERS, "n4"):
         guest = meta["guests"][node]
