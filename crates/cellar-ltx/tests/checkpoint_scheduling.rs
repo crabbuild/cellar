@@ -9,14 +9,21 @@ use cellar_ltx::{
 };
 use rusqlite::Connection;
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 
 fn aged_host() -> LtxHost {
+    host(Duration::from_secs(120))
+}
+
+fn host(file_age: Duration) -> LtxHost {
     LtxHost::new(
         || 120_000,
-        |_| Ok(Duration::from_secs(120)),
+        move |_| Ok(file_age),
         |path| async move { std::fs::read(path) },
         |job| async move {
             job();
@@ -158,6 +165,70 @@ async fn a_small_wal_restarts_without_an_image_until_a_read_pins_it() {
     db.close().unwrap();
 }
 
+/// Commit one page at a time until `stop` accepts a capture. Return the last value.
+fn commit_until(
+    db: &mut Db,
+    writer: &rusqlite::Connection,
+    mut stop: impl FnMut(&Db, bool) -> bool,
+) -> i64 {
+    for value in 2..100 {
+        writer
+            .execute("UPDATE counter SET value = ?1", [value])
+            .unwrap();
+        let (_, _, is_due) = db.capture_before_checkpoint(usize::MAX).unwrap();
+        if stop(db, is_due) {
+            return value;
+        }
+    }
+    panic!("the WAL never grew long enough");
+}
+
+#[tokio::test]
+async fn a_capture_can_leave_its_checkpoint_to_the_caller() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("counter.sqlite");
+    let mut db = Db::open_with_host(&path, host(Duration::ZERO)).unwrap();
+    db.min_checkpoint_page_n = 32;
+    let writer = rusqlite::Connection::open(path).unwrap();
+    writer
+        .execute_batch("CREATE TABLE counter(value INTEGER); INSERT INTO counter VALUES (1)")
+        .unwrap();
+    let value = commit_until(&mut db, &writer, |db, is_due| {
+        assert_eq!(db.last_sync_timing().checkpoint_runs, 0);
+        is_due
+    });
+    assert!(db.checkpoint_if_due().unwrap());
+    assert!(
+        !db.checkpoint_if_due().unwrap(),
+        "one report must not cause two checkpoints"
+    );
+    assert_restores(&mut db, directory.path(), value).await;
+    db.close().unwrap();
+}
+
+#[tokio::test]
+async fn a_checkpoint_that_the_caller_leaves_undone_runs_at_twice_the_size() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("counter.sqlite");
+    let mut db = Db::open_with_host(&path, host(Duration::ZERO)).unwrap();
+    db.min_checkpoint_page_n = 32;
+    let writer = rusqlite::Connection::open(path).unwrap();
+    writer
+        .execute_batch("CREATE TABLE counter(value INTEGER); INSERT INTO counter VALUES (1)")
+        .unwrap();
+    let mut reports = 0;
+    let value = commit_until(&mut db, &writer, |db, is_due| {
+        reports += usize::from(is_due);
+        db.last_sync_timing().checkpoint_runs == 1
+    });
+    assert_eq!(
+        reports, 32,
+        "one for every page from the size to twice the size"
+    );
+    assert_restores(&mut db, directory.path(), value).await;
+    db.close().unwrap();
+}
+
 #[test]
 fn ordinary_sync_keeps_its_existing_checkpoint_policy() {
     let directory = tempfile::tempdir().unwrap();
@@ -212,20 +283,73 @@ async fn competing_checkpoint_before_maintenance_barrier_preserves_the_capture_c
         .execute_batch("CREATE TABLE counter(value INTEGER); INSERT INTO counter VALUES (1)")
         .unwrap();
     db.capture().unwrap();
-    // Use the existing checkpoint cut to force another writer to backfill
-    // and restart the WAL after maintenance releases its read lock, before
-    // maintenance acquires the sealing writer barrier.
-    cellar_ltx::internal::db::checkpoint_passive_with_unlocked_hook(
-        &mut db,
-        Box::new(move || {
+    // Another writer can commit and checkpoint before maintenance has its writer
+    // barrier. The read lock still pins the WAL, so this restarts nothing.
+    let hooks = CheckpointHooks {
+        unsealed: Some(Box::new(move || {
             let other = rusqlite::Connection::open(path).unwrap();
+            other.busy_timeout(Duration::ZERO).unwrap();
             other.execute_batch("UPDATE counter SET value = 2; PRAGMA wal_checkpoint(TRUNCATE); UPDATE counter SET value = 3").unwrap();
-        }),
-    ).unwrap();
+        })),
+        ..Default::default()
+    };
+    internal::checkpoint_with_hooks(&mut db, CheckpointMode::Passive, hooks).unwrap();
+    assert!(!db.last_sync_timing().snapshot);
     assert_restores(&mut db, directory.path(), 3).await;
     writer.execute("UPDATE counter SET value = 4", []).unwrap();
     db.capture().unwrap();
     assert_restores(&mut db, directory.path(), 4).await;
+    db.close().unwrap();
+}
+
+#[tokio::test]
+async fn commits_beside_checkpoints_continue_the_chain_without_an_image() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("counter.sqlite");
+    let mut db = Db::open_with_host(&path, aged_host()).unwrap();
+    // Every capture of new frames also runs a passive checkpoint.
+    db.min_checkpoint_page_n = 1;
+    let writer = rusqlite::Connection::open(&path).unwrap();
+    writer
+        .execute_batch(
+            "CREATE TABLE counter(value INTEGER); INSERT INTO counter VALUES (0);
+             CREATE TABLE padding(data BLOB); INSERT INTO padding VALUES (randomblob(1000000));",
+        )
+        .unwrap();
+    db.capture().unwrap();
+    let padded = db.pos().unwrap().txid.0;
+    let stop = Arc::new(AtomicBool::new(false));
+    let commits = std::thread::spawn({
+        let stop = stop.clone();
+        move || {
+            // An ordinary writer checkpoints too, once its WAL is long. The next
+            // commit can then restart a WAL that nothing pins.
+            writer.pragma_update(None, "wal_autocheckpoint", 1).unwrap();
+            let mut value = 0;
+            while !stop.load(Ordering::Relaxed) {
+                writer
+                    .execute("UPDATE counter SET value = value + 1", [])
+                    .unwrap();
+                value += 1;
+            }
+            value
+        }
+    });
+    for _ in 0..200 {
+        db.capture().unwrap();
+    }
+    stop.store(true, Ordering::Relaxed);
+    let value = commits.join().unwrap();
+    db.capture().unwrap();
+    for txid in padded + 1..=db.pos().unwrap().txid.0 {
+        let cut = db.read_ltx_file(0, TXID(txid), TXID(txid)).unwrap();
+        assert!(
+            cut.len() < 100_000,
+            "cut {txid} holds the whole database in {} bytes",
+            cut.len()
+        );
+    }
+    assert_restores(&mut db, directory.path(), value).await;
     db.close().unwrap();
 }
 
@@ -296,11 +420,27 @@ impl Contended {
     }
 }
 
-/// While a passive checkpoint waits for the writer lock, another connection can
-/// copy a new commit into the database and restart the WAL. If the checkpoint
-/// then gives up, no cut and no WAL frame has that commit.
+/// While a passive checkpoint waits for the writer lock, other connections can
+/// commit and checkpoint. If it then gives up, the WAL still has every commit.
 #[tokio::test]
 async fn a_checkpoint_that_gives_up_hides_no_commit_from_the_next_capture() {
+    let mut cell = Contended::new();
+    let hooks = CheckpointHooks {
+        unsealed: cell.hook(
+            "UPDATE counter SET value = 2; PRAGMA wal_checkpoint;
+             UPDATE other SET value = 2; BEGIN IMMEDIATE",
+        ),
+        ..Default::default()
+    };
+    cell.gives_up(CheckpointMode::Passive, hooks);
+    assert!(!cell.finish(2, 2).await, "nothing calls for an image");
+}
+
+/// A truncating checkpoint gives its read lock up before it has the writer lock.
+/// Another connection can then copy a new commit into the database and restart
+/// the WAL, and no cut and no WAL frame has that commit.
+#[tokio::test]
+async fn a_truncation_that_gives_up_hides_no_commit_from_the_next_capture() {
     let mut cell = Contended::new();
     let hooks = CheckpointHooks {
         unlocked: cell.hook(
@@ -309,7 +449,7 @@ async fn a_checkpoint_that_gives_up_hides_no_commit_from_the_next_capture() {
         ),
         ..Default::default()
     };
-    cell.gives_up(CheckpointMode::Passive, hooks);
+    cell.gives_up(CheckpointMode::Truncate, hooks);
     assert!(cell.finish(2, 2).await, "only an image has both");
 
     // Without a restart, the WAL still has each commit.
@@ -318,7 +458,7 @@ async fn a_checkpoint_that_gives_up_hides_no_commit_from_the_next_capture() {
         unlocked: cell.hook("UPDATE counter SET value = 2; PRAGMA wal_checkpoint; BEGIN IMMEDIATE"),
         ..Default::default()
     };
-    cell.gives_up(CheckpointMode::Passive, hooks);
+    cell.gives_up(CheckpointMode::Truncate, hooks);
     assert!(!cell.finish(2, 1).await, "nothing calls for an image");
 }
 
@@ -333,7 +473,7 @@ async fn a_restart_during_the_next_capture_hides_no_commit_either() {
                 .hook("UPDATE counter SET value = 2; PRAGMA wal_checkpoint; BEGIN IMMEDIATE"),
             ..Default::default()
         };
-        cell.gives_up(CheckpointMode::Passive, hooks);
+        cell.gives_up(CheckpointMode::Truncate, hooks);
         let restart = cell.hook("UPDATE other SET value = value + 1;".repeat(commits));
         internal::sync_with_verify_hook(&mut cell.db, restart.unwrap()).unwrap();
         let last = 1 + commits as i64;
@@ -355,13 +495,13 @@ async fn a_truncation_without_its_image_hides_no_commit_from_the_next_capture() 
     assert!(cell.finish(2, 2).await, "only an image has both");
 }
 
-/// Commits can follow the barrier of a passive checkpoint before its owner has
-/// the read lock again. A reader keeps other checkpoints away from them.
+/// Commits can follow the barrier of a passive checkpoint at once. The read lock
+/// is back by then and keeps other checkpoints away from them.
 #[tokio::test]
 async fn a_checkpoint_hands_its_wal_over_to_the_read_lock_without_a_gap() {
     let mut cell = Contended::new();
     let hooks = CheckpointHooks {
-        released: cell.hook(
+        locked: cell.hook(
             "UPDATE counter SET value = 2; PRAGMA wal_checkpoint;
              UPDATE other SET value = 2",
         ),

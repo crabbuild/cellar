@@ -86,6 +86,9 @@ old files may go.
 | `Db::open_replicated_with_host` | You prove every write elsewhere before you acknowledge it. Commits and passive checkpoints then wait for no sync | Recover from the replica. Reuse the local copy only after a final `sync_replication_cursor` and `close_and_sync` |
 | `Db::open_disposable_with_host` | The database is a scratch copy of an image that is safe elsewhere | Discard the copy and its files |
 
+`capture` still runs a checkpoint when the WAL has grown long enough. To send a cut on
+its way first, call `capture_before_checkpoint`, and `checkpoint_if_due` after it.
+
 A replicated writer still has to notice a page that the disk failed to write. After a
 checkpoint, run the sync from `take_owed_sync` on a thread that no commit waits for. If
 it fails, the writer refuses every later capture, so rebuild it from the replica. A

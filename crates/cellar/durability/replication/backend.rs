@@ -1672,12 +1672,14 @@ impl LtxRepl {
                 flush_ms,
             ),
         );
+        let (checkpoints, due_checkpoints) = mpsc::channel(DUE_CHECKPOINTS);
         tasks.spawn_owned(
             "ltx_ship",
             ship_loop(
                 cells.clone(),
                 dirty_ship.clone(),
                 registration.clone(),
+                checkpoints,
                 stop.clone(),
                 duration_ms(options.log_batch_interval),
             ),
@@ -1688,7 +1690,7 @@ impl LtxRepl {
         );
         tasks.spawn_owned(
             "ltx_maintenance",
-            maintenance_loop(cells.clone(), stop.clone()),
+            maintenance_loop(cells.clone(), due_checkpoints, stop.clone()),
         );
         let compaction_queue =
             compaction.map(|config| start_compaction_loop(config, tasks.clone()));
@@ -5488,35 +5490,47 @@ async fn sync_loop(
     }
 }
 
+/// Cells that can wait for the checkpoint after their cut. A cell that finds no
+/// place reports again with its next cut.
+const DUE_CHECKPOINTS: usize = 64;
+
 /// Pace optional age checkpoints, and the syncs that checkpoints left out, across
 /// residents instead of making every aged cell in a proof round perform
 /// maintenance at once. One database is visited per tick, with one blocking job
-/// in flight. Size thresholds remain enforced by every foreground capture,
-/// regardless of maintenance backlog.
-async fn maintenance_loop(cells: Arc<Mutex<BTreeMap<(String, u64), CellHandle>>>, stop: StopToken) {
+/// in flight.
+///
+/// `due` brings the cells whose WAL reached the size for a checkpoint with a cut
+/// for the followers. Its commits then wait only for the followers. Captures
+/// still bound the size of every WAL, regardless of maintenance backlog.
+async fn maintenance_loop(
+    cells: Arc<Mutex<BTreeMap<(String, u64), CellHandle>>>,
+    mut due: mpsc::Receiver<CellHandle>,
+    stop: StopToken,
+) {
     let mut tick = asyncrt::interval(Duration::from_millis(10));
     tick.set_missed_tick_behavior(asyncrt::MissedTickBehavior::Delay);
-    let mut cursor = None;
+    let mut cursor: Option<(String, u64)> = None;
     loop {
-        asyncrt::select_biased! {
-            "stop takes precedence over another maintenance visit";
+        let reported = asyncrt::select_biased! {
+            "stop takes precedence over another visit, and a tick over a due cell, so that busy cells starve no other";
             _ = stop.stopped() => break,
-            _ = tick.tick() => {},
-        }
-        let next = {
+            _ = tick.tick() => None,
+            Some(handle) = due.recv() => Some(handle),
+        };
+        let next = reported.or_else(|| {
             let map = cells.lock().unwrap();
             let next = cursor.as_ref().and_then(|key| {
                 map.range((std::ops::Bound::Excluded(key), std::ops::Bound::Unbounded))
                     .next()
             });
-            next.or_else(|| map.first_key_value())
-                .map(|(key, handle)| (key.clone(), handle.clone()))
-        };
-        let Some(((cell, epoch), handle)) = next else {
-            cursor = None;
+            let next = next.or_else(|| map.first_key_value());
+            cursor = next.map(|(key, _)| key.clone());
+            next.map(|(_, handle)| handle.clone())
+        });
+        let Some(handle) = next else {
             continue;
         };
-        cursor = Some((cell.clone(), epoch));
+        let (cell, epoch) = handle.identity.clone();
         // Removal takes this same mutex and takes the database out of the
         // slot. A retained handle cannot maintain a closed/replaced epoch.
         // This task neither reads proof tickets nor advances watermarks.
@@ -5528,7 +5542,19 @@ async fn maintenance_loop(cells: Arc<Mutex<BTreeMap<(String, u64), CellHandle>>>
                 let mut replica = handle.replica.lock().unwrap();
                 match managed_db_mut(&mut replica) {
                     Some(db) => {
-                        db.checkpoint_if_due()?;
+                        let started = asyncrt::mono_us();
+                        if db.checkpoint_if_due()? {
+                            let timing = db.last_sync_timing();
+                            info!(
+                                event = "ltx_checkpoint",
+                                cell = handle.identity.0,
+                                epoch = handle.identity.1,
+                                elapsed_us = asyncrt::mono_us().saturating_sub(started),
+                                wal_frames = timing.checkpoint_wal_frames,
+                                backfilled = timing.checkpoint_backfilled,
+                                "ltx checkpoint finished"
+                            );
+                        }
                         db.take_owed_sync()
                     }
                     None => None,
@@ -5846,6 +5872,7 @@ async fn ship_loop(
     cells: Arc<Mutex<BTreeMap<(String, u64), CellHandle>>>,
     dirty_ship: Arc<DirtyCells<CellHandle>>,
     registration: Arc<Mutex<RegistrationState>>,
+    checkpoints: mpsc::Sender<CellHandle>,
     stop: StopToken,
     group_commit_ms: u64,
 ) {
@@ -6037,8 +6064,10 @@ async fn ship_loop(
         type Credits = Vec<(CellHandle, u64, u64)>;
         let spawned = asyncrt::mono_us();
         let budget = Arc::new(Mutex::new(CaptureBudget::default()));
+        let due = Arc::new(Mutex::new(Vec::new()));
         let capture = |chunk: Vec<((String, u64), CellHandle)>| {
             let budget = budget.clone();
+            let due = due.clone();
             move || {
                 // The closed-book ledger: pool_wait is the blocking-pool
                 // queue delay before this chunk ran at all; phases below
@@ -6077,7 +6106,7 @@ async fn ship_loop(
                     };
                     // Keep at most one small encoder buffer per active worker.
                     // The shared round budget still gates every admitted row.
-                    let synced = db.capture_with_inline_cut(64 << 10);
+                    let synced = db.capture_before_checkpoint(64 << 10);
                     sync_us += asyncrt::mono_us().saturating_sub(sync_started);
                     let cell_timing = db.last_sync_timing();
                     timing.prepare_us += cell_timing.prepare_us;
@@ -6103,9 +6132,12 @@ async fn ship_loop(
                     }
                     read_kinds[cell_timing.wal_read_kind.min(3) as usize] += 1;
                     read_bytes += cell_timing.wal_read_bytes;
-                    let Ok((pos, mut inline)) = synced else {
+                    let Ok((pos, mut inline, is_due)) = synced else {
                         continue;
                     };
+                    if is_due {
+                        due.lock().unwrap().push(handle.clone());
+                    }
                     let from = handle
                         .submitted_txid
                         .load(Ordering::SeqCst)
@@ -6357,6 +6389,10 @@ async fn ship_loop(
                 probe_us: probe_us_max,
             }
         }));
+        // This cut is on its way, so its commits wait for no checkpoint.
+        for handle in due.lock().unwrap().drain(..) {
+            let _ = checkpoints.try_send(handle);
+        }
         submit_us += lap_us(&mut lap);
         loop_rounds += 1;
     }
@@ -6497,7 +6533,7 @@ fn apply_round(
         snap_ckpt = round.snap_reasons[5],
         snap_boundary = round.snap_reasons[6],
         snap_other = round.snap_reasons[7],
-        snap_prebarrier = round.snap_reasons[8],
+        snap_unlocked = round.snap_reasons[8],
         read_tail = round.read_kinds[0],
         read_snap = round.read_kinds[1],
         read_start = round.read_kinds[2],
