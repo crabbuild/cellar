@@ -118,7 +118,7 @@ impl IsolatedWorker {
             .into());
         }
         job.validate_resume()?;
-        ensure!(job.io.output.is_none(), Validation);
+        ensure!(job.io.buffered(), Validation);
         let limit = job.output_limit();
         let frame = serde_json::to_vec(&Request {
             limit,

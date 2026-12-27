@@ -82,6 +82,13 @@ Stdin and input files share 1 MiB. Streamed frames keep the combined output
 budget and replace buffered output. Drain concurrently. Each pipe keeps its
 own ordering.
 
+For larger files, use `write_file_stream(path, length, receiver)` and
+`read_file_stream(path, maximum, sender)` with bounded Tokio channels of
+`Vec<u8>`. Pump the other end concurrently. Upload nonempty chunks up to
+1 MiB and drop all senders at EOF. Only the exact declared size commits.
+Downloads leave the generation unchanged. Discard partial results on error.
+The transfer cap is 256 MiB and guest filesystem capacity still applies.
+
 Already delivered bytes can outlive a failed command. Wait for
 the final result before assuming a commit. Use buffered output with `run_once`.
 Command deadlines include pipe backpressure and exclude setup and persistence.
