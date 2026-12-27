@@ -67,7 +67,10 @@ impl Pipes {
             drop(frame);
             if let Some((mut left, mut source)) = self.input {
                 while let Some(bytes) = source.recv().await {
-                    ensure!((1..=MAX_BYTES).contains(&bytes.len()), Validation);
+                    ensure!(
+                        (1..=MAX_BYTES).contains(&bytes.len()),
+                        "invalid worker chunk size"
+                    );
                     left = left
                         .checked_sub(bytes.len())
                         .context("stdin longer than declared")?;
@@ -85,16 +88,16 @@ impl Pipes {
                 if tag == 0 {
                     break;
                 }
-                ensure!(matches!(tag, 1 | 2), Validation);
+                ensure!(matches!(tag, 1 | 2), "invalid worker stream tag");
                 let n = stdout.read_u32_le().await? as usize;
-                ensure!((1..=MAX_BYTES).contains(&n), Validation);
+                ensure!((1..=MAX_BYTES).contains(&n), "invalid worker output size");
                 remaining = remaining
                     .checked_sub(n)
                     .context("worker stream exceeds limit")?;
                 let mut bytes = vec![0; n];
                 stdout.read_exact(&mut bytes).await?;
                 if let Some((_, sink)) = &self.download {
-                    ensure!(tag == 1, Validation);
+                    ensure!(tag == 1, "worker download failed");
                     sink.send(bytes)
                         .await
                         .map_err(|_| anyhow::anyhow!("download closed"))?;
@@ -106,7 +109,7 @@ impl Pipes {
                     };
                     self.output
                         .as_ref()
-                        .context(Validation)?
+                        .context("unexpected worker stream")?
                         .send(chunk)
                         .await
                         .map_err(|_| anyhow::anyhow!("output closed"))?;
@@ -197,7 +200,10 @@ impl Channels {
                     Some(OutputChunk::Stderr(bytes)) => (2, bytes),
                     None => break,
                 };
-                ensure!((1..=MAX_BYTES).contains(&bytes.len()), Validation);
+                ensure!(
+                    (1..=MAX_BYTES).contains(&bytes.len()),
+                    "invalid worker chunk size"
+                );
                 stdout.write_u8(tag).await?;
                 stdout.write_u32_le(bytes.len() as u32).await?;
                 stdout.write_all(&bytes).await?;
@@ -211,3 +217,7 @@ impl Channels {
         Ok(result)
     }
 }
+
+#[cfg(test)]
+#[path = "stream_tests.rs"]
+mod tests;

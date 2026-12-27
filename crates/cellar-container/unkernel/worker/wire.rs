@@ -95,9 +95,15 @@ pub(super) fn decode<T: serde::de::DeserializeOwned>(
     bytes: &[u8],
     account: Option<Account>,
 ) -> Result<(T, Option<Checkpoint>)> {
-    ensure!((4..=profile.max()).contains(&bytes.len()), Validation);
+    ensure!(
+        (4..=profile.max()).contains(&bytes.len()),
+        "invalid worker frame size"
+    );
     let len = u32::from_le_bytes(bytes[..4].try_into()?) as usize;
-    ensure!(len <= FRAME && len <= bytes.len() - 4, Validation);
+    ensure!(
+        len <= FRAME && len <= bytes.len() - 4,
+        "invalid worker header size"
+    );
     let (header, mut data) = bytes[4..].split_at(len);
     let parsed = serde_json::from_slice(header)?;
     if data.is_empty() {
@@ -108,10 +114,10 @@ pub(super) fn decode<T: serde::de::DeserializeOwned>(
     let monotonic = u64::from_le_bytes(meta[..8].try_into()?);
     let cid = u32::from_le_bytes(meta[8..12].try_into()?);
     let max = u32::from_le_bytes(meta[12..].try_into()?) as usize;
-    ensure!((1..=4096).contains(&max), Validation);
+    ensure!((1..=4096).contains(&max), "invalid worker socket limit");
     let start = data;
     let memory = Memory::decode_base(&mut data, profile.ram(), account, || Ok(start))?;
-    ensure!(data.is_empty(), Validation);
+    ensure!(data.is_empty(), "trailing worker state");
     Ok((
         parsed,
         Some(Checkpoint {

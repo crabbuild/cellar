@@ -185,7 +185,10 @@ impl IsolatedWorker {
         let (reply, state) =
             asyncrt::try_blocking(move || wire::decode::<wire::Output>(profile, &bytes, account))?
                 .await??;
-        ensure!(reply.profile == profile, Validation);
+        ensure!(
+            reply.profile == profile,
+            "worker returned a different guest profile"
+        );
         let output = reply
             .result
             .checked(if streams.output { 0 } else { limit })?;
@@ -196,7 +199,7 @@ impl IsolatedWorker {
                     .checked_add(reply.reused_bytes)
                     .is_some_and(|n| n <= profile.ram())
                 && (state.is_some() || (reply.read_bytes == 0 && reply.reused_bytes == 0)),
-            Validation
+            "inconsistent worker checkpoint"
         );
         let saved = state.map(|state| {
             let stats = CheckpointStats {
