@@ -15,6 +15,7 @@ path = "lib.rs"
 
 [features]
 unkernel = ["tokio/process"]
+unkernel-hvf = ["unkernel-wasmtime", "dep:wasmkernel-lane"]
 unkernel-wasmtime = ["tokio/process", "dep:tempfile", "dep:smoltcp", "dep:hickory-proto", "dep:ring", "dep:flate2", "dep:wasmtime", "wasmtime/cache", "dep:wasmparser", "dep:wasm-encoder"]
 
 [dependencies]
@@ -23,6 +24,7 @@ smoltcp = { workspace = true, optional = true }
 hickory-proto = { workspace = true, optional = true }
 ring = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
+wasmkernel-lane = { workspace = true, optional = true }
 wasmparser = { workspace = true, optional = true }
 wasm-encoder = { workspace = true, optional = true }
 wasmtime = { workspace = true, optional = true }
@@ -91,6 +93,11 @@ required-features = ["unkernel-wasmtime"]
 name = "unkernel-compare"
 path = "../../examples/native-unkernel/compare.rs"
 required-features = ["unkernel-wasmtime"]
+
+[[example]]
+name = "unkernel-hvf"
+path = "../../examples/native-unkernel/hvf.rs"
+required-features = ["unkernel-hvf"]
 
 [[example]]
 name = "unkernel-worker"

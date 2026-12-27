@@ -11,6 +11,8 @@ pub(super) use disk::{Disk, MAX_VOLUME_MIB};
 mod egress;
 mod files;
 mod host;
+#[cfg(feature = "unkernel-hvf")]
+mod hvf;
 mod idle;
 mod kernel;
 mod memory;
@@ -119,7 +121,21 @@ impl Guest {
         let lifetime = config.lifetime;
         let mib = config.memory_mib;
         let cpus = image.virtual_cpus();
-        let lease = account.map(|a| a.admit(mib, cpus)).transpose()?;
+        anyhow::ensure!(
+            !image.hardware() || (boot.restore.is_none() && !boot.prepared && boot.disk.is_none()),
+            "hardware guests require disposable storage and a fresh boot"
+        );
+        #[cfg(feature = "unkernel-hvf")]
+        let slot = image.hardware().then(hvf::reserve).transpose()?;
+        #[cfg(feature = "unkernel-hvf")]
+        let reserved_mib = if slot.is_some() {
+            mib.checked_add(hvf::SHADOW_MIB).context(Validation)?
+        } else {
+            mib
+        };
+        #[cfg(not(feature = "unkernel-hvf"))]
+        let reserved_mib = mib;
+        let lease = account.map(|a| a.admit(reserved_mib, cpus)).transpose()?;
         // Own the interrupt before scheduling either task. Dropping an unpolled
         // supervisor during domain shutdown must also stop a busy kernel.
         // Only the supervisor forwards a requested stop to the vCPUs. If
@@ -140,8 +156,13 @@ impl Guest {
         let cpu = lease.as_deref().and_then(Cpu::new);
         let meter = Worker::new(lease.clone(), cpu.clone());
         let ticker = cpu.as_ref().map(|_| image.clone());
-        let mut worker =
-            asyncrt::try_blocking(move || image.boot(mib, token, bus, boot, secondaries, meter))?;
+        let mut worker = asyncrt::try_blocking(move || {
+            // A cancelled supervisor can disappear before the CPU has retired.
+            // Release the process slot on the CPU thread after VM teardown.
+            #[cfg(feature = "unkernel-hvf")]
+            let _slot = slot;
+            image.boot(mib, token, bus, boot, secondaries, meter)
+        })?;
         let cache = Arc::new(Mutex::new(None));
         let base = Arc::downgrade(&cache);
         asyncrt::try_spawn(async move {
