@@ -1,6 +1,8 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 #![cfg(any(feature = "unkernel", feature = "unkernel-wasmtime"))]
+// Match cellar-container when proving Send for futures holding a fleet context.
+#![recursion_limit = "256"]
 #![allow(clippy::disallowed_methods)]
 
 use anyhow::{ensure, Result};
