@@ -37,6 +37,25 @@ fn established_actor_name_needs_no_writer_lock() -> anyhow::Result<()> {
 }
 
 #[test]
+fn a_name_that_a_rollback_undid_is_stored_again() -> anyhow::Result<()> {
+    let cells = Cells::default();
+    let _installed = cells.install();
+    let directory = tempfile::tempdir()?;
+    let scope = "Counter:named";
+    open(
+        scope,
+        directory.path().join("cell.sqlite").to_str().unwrap(),
+    )?;
+    transaction_control(scope, "start", false, "").map_err(anyhow::Error::msg)?;
+    set_actor_name(scope, "counter")?;
+    transaction_control(scope, "rollback", false, "").map_err(anyhow::Error::msg)?;
+    set_actor_name(scope, "counter")?;
+    assert_eq!(get_actor_name(scope)?.as_deref(), Some("counter"));
+    close(scope);
+    Ok(())
+}
+
+#[test]
 fn warm_actor_identity_reuses_prepared_statements() -> anyhow::Result<()> {
     let cells = Cells::default();
     let _installed = cells.install();
