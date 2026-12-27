@@ -198,17 +198,24 @@ impl Unkernel {
         validate(snapshot)?;
         let db = open(context, name)?;
         db.transaction_sync(|tx| {
-        let db=tx.storage();
-        let (_,count,_)=db.sql("SELECT count(DISTINCT snapshot) FROM unkernel_volumes WHERE name=? AND snapshot<>''",&[name.into()])?;
-        ensure!(count[0][0].as_i64().is_some_and(|n| n<SNAPSHOTS),"volume snapshot limit reached");
-        let (_, rows, _) = db.sql(
-            "INSERT INTO unkernel_volumes
-            SELECT name,?,generation,part,image FROM unkernel_volumes WHERE name=? AND snapshot=''
-            RETURNING part",
-            &[snapshot.into(), name.into()],
-        )?;
-        ensure!(!rows.is_empty(), "missing volume");
-        Ok(())
+            let db = tx.storage();
+            let (_, count, _) = db.sql(
+                "SELECT count(DISTINCT snapshot) FROM unkernel_volumes
+                 WHERE name=? AND snapshot<>''",
+                &[name.into()],
+            )?;
+            ensure!(
+                count[0][0].as_i64().is_some_and(|n| n < SNAPSHOTS),
+                "volume snapshot limit reached"
+            );
+            let (_, rows, _) = db.sql(
+                "INSERT INTO unkernel_volumes
+                 SELECT name,?,generation,part,image FROM unkernel_volumes
+                 WHERE name=? AND snapshot='' RETURNING part",
+                &[snapshot.into(), name.into()],
+            )?;
+            ensure!(!rows.is_empty(), "missing volume");
+            Ok(())
         })?;
         db.sync().await
     }

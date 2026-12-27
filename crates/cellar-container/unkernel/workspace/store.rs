@@ -65,10 +65,16 @@ impl Head {
             db.sql(
                 "CREATE INDEX IF NOT EXISTS unkernel_workspace_base ON unkernel_workspace_deltas(base)", &[],
             )?;
-            let adding_name=match claim {
-                Claim::Recover=>false,
-                Claim::Open if retention.is_some()=>db.sql("SELECT 1 FROM unkernel_workspaces WHERE name=?", &[name.into()])?.1.is_empty(),
-                _=>true,
+            let adding_name = match claim {
+                Claim::Recover => false,
+                Claim::Open if retention.is_some() => {
+                    let (_, rows, _) = db.sql(
+                        "SELECT 1 FROM unkernel_workspaces WHERE name=?",
+                        &[name.into()],
+                    )?;
+                    rows.is_empty()
+                }
+                _ => true,
             };
             let mut args = vec![name.into(), epoch.clone().into(), lease.clone().into()];
             let sql = match claim {
@@ -106,7 +112,7 @@ impl Head {
                         && artifact.bytes().all(|b| b.is_ascii_hexdigit())),
                 "invalid workspace head"
             );
-            if let Some(limit)=retention.filter(|_|adding_name) {
+            if let Some(limit) = retention.filter(|_| adding_name) {
                 limit.check_names(db)?;
             }
             Ok(Self {
