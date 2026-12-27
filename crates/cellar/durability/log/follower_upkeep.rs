@@ -11,7 +11,10 @@
 //! each append also publishes its own end. A stopped task or a failed job
 //! therefore costs latency, but no durability.
 
-use super::{follower_journal::Journal, mono_ms, mono_us, FollowerStore};
+use super::{
+    follower_journal::{Journal, Refill},
+    mono_ms, mono_us, FollowerStore,
+};
 use crate::ltx_repl::{StopToken, TaskGroup};
 use anyhow::ensure;
 use futures_util::{stream::FuturesUnordered, StreamExt as _};
@@ -120,7 +123,9 @@ impl Journal {
         if self.checkpoint_pending() {
             return None;
         }
-        if self.retired.is_some() || self.wants_spare() {
+        // During a burst, retire and refill together at half capacity. A
+        // pause still checkpoints the spent file and publishes the last end.
+        if self.wants_spare() {
             return Some(0);
         }
         self.unpublished_ms.map(|last| last + PAUSE_MS)
@@ -141,7 +146,7 @@ impl FollowerStore {
 
     /// Move the rows of a full file to a batch, and let recovery start at the
     /// other one. The caller holds the upkeep lock, but appends may continue.
-    pub(super) fn retire(&self, leader: &str) -> anyhow::Result<()> {
+    pub(super) fn retire(&self, leader: &str) -> anyhow::Result<Option<Refill>> {
         let started = mono_us();
         let found = {
             let journals = self.journals.lock().unwrap();
@@ -149,9 +154,9 @@ impl FollowerStore {
             journal.and_then(|journal| Some((journal.retired.clone()?, journal.cursor.clone())))
         };
         let Some((retired, active)) = found else {
-            return Ok(());
+            return Ok(None);
         };
-        let entries = self.reread(leader, &retired)?;
+        let (entries, refill) = self.reread(leader, &retired)?;
         // An earlier attempt may have replaced state.json before it failed.
         self.check_authority(leader, Some(&retired), &active)?;
         self.publish_rows(leader, retired.state, entries, Some(active.start))?;
@@ -161,13 +166,13 @@ impl FollowerStore {
         self.latency
             .retire
             .record(mono_us().saturating_sub(started));
-        Ok(())
+        Ok(Some(refill))
     }
 
     /// Blank the other file for its next turn, then mark it as ready. The caller
     /// holds the upkeep lock and has retired that file, so no recovery needs its
     /// rows any more.
-    pub(super) fn prepare_spare(&self, leader: &str) -> anyhow::Result<()> {
+    pub(super) fn prepare_spare(&self, leader: &str, refill: Option<Refill>) -> anyhow::Result<()> {
         let started = mono_us();
         let active = {
             let journals = self.journals.lock().unwrap();
@@ -180,7 +185,7 @@ impl FollowerStore {
             }
         };
         self.check_authority(leader, None, &active)?;
-        self.blank_journal(leader, 1 - active.start.file)?;
+        self.blank_journal(leader, 1 - active.start.file, refill)?;
         self.write_ready(leader, &active)?;
         if let Some(journal) = self.journals.lock().unwrap().get_mut(leader) {
             journal.spare = true;
@@ -278,9 +283,11 @@ impl FollowerStore {
             return;
         };
         let result = (|| {
-            self.retire(leader)?;
-            if spare {
-                self.prepare_spare(leader)?;
+            if spare || end {
+                let refill = self.retire(leader)?;
+                if spare {
+                    self.prepare_spare(leader, refill)?;
+                }
             }
             if end {
                 self.publish_end(leader)?;

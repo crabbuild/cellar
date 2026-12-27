@@ -52,6 +52,7 @@ enum Step {
 #[derive(Default)]
 struct Log {
     steps: Vec<Step>,
+    journal_reads: usize,
     files: Vec<Vec<u8>>,
     names: BTreeMap<PathBuf, usize>,
     directories: BTreeSet<PathBuf>,
@@ -283,7 +284,10 @@ impl HostFileIo for RecordedFile {
     }
 
     fn read_exact_at(&mut self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
-        let log = self.recorder.log();
+        let mut log = self.recorder.log();
+        if len == SIZE {
+            log.journal_reads += 1;
+        }
         let bytes = log.files[self.file].get(offset as usize..offset as usize + len);
         bytes
             .map(<[u8]>::to_vec)
@@ -597,7 +601,10 @@ async fn record_appends() -> anyhow::Result<Recording> {
         if seq % 5 == 3 {
             store.publish_end(LEADER)?;
         }
-        store.keep_up(LEADER);
+        // Drive the burst without letting wall time turn it into a pause.
+        if !store.due_upkeep(0, &BTreeSet::new()).0.is_empty() {
+            store.keep_up(LEADER);
+        }
         let upkeep = taken().into_iter();
         recording
             .upkeep
@@ -725,7 +732,7 @@ async fn in_domain<T>(
 }
 
 fn is_fill(step: &Step) -> bool {
-    matches!(step, Step::Write(_, 0, data) if data.len() == SIZE)
+    matches!(step, Step::Write(_, 0, data) if !data.is_empty() && unused(data))
 }
 
 #[tokio::test]
@@ -748,12 +755,56 @@ async fn an_append_takes_one_sync_even_when_it_turns_to_the_other_file() -> anyh
     // Two appends go to a batch, and the next one starts a journal.
     assert_eq!(inline, [1, 2, 25, 26]);
     let created = |step: &Step| matches!(step, Step::Create(name, _) if NAMES.contains(&&**name));
-    assert_eq!(appends.iter().filter(|step| is_fill(step)).count(), 2);
+    let full =
+        |step: &Step| matches!(step, Step::Write(_, 0, data) if data.len() == SIZE && unused(data));
+    assert_eq!(appends.iter().filter(|step| full(step)).count(), 2);
     assert_eq!(appends.iter().filter(|step| created(step)).count(), 2);
     // Upkeep makes the second file, and then reuses the first one in place.
+    assert_eq!(upkeep.iter().filter(|(_, step)| full(step)).count(), 1);
     assert_eq!(upkeep.iter().filter(|(_, step)| is_fill(step)).count(), 2);
     assert_eq!(upkeep.iter().filter(|(_, step)| created(step)).count(), 1);
     Ok(())
+}
+
+#[tokio::test]
+async fn retirement_and_refill_share_one_journal_read() -> anyhow::Result<()> {
+    in_domain(async {
+        for pause in [false, true] {
+            let recorder = Recorder::default();
+            let store = recorder.store();
+            store.persist(
+                LEADER,
+                FollowerState {
+                    fragment_epoch: 7,
+                    ..Default::default()
+                },
+            )?;
+            for seq in 1..=18 {
+                assert!(store.append(request(seq)).await.ok);
+                if pause && seq == 12 {
+                    // Pause just after the turn, before a spare is due.
+                    let mut journals = store.journals.lock().unwrap();
+                    journals.get_mut(LEADER).unwrap().unpublished_ms = Some(0);
+                    drop(journals);
+                    store.keep_up(LEADER);
+                    assert!(store.journals.lock().unwrap()[LEADER].retired.is_none());
+                }
+                if !store.due_upkeep(0, &BTreeSet::new()).0.is_empty() {
+                    store.keep_up(LEADER);
+                }
+            }
+            assert!(store.journals.lock().unwrap()[LEADER].spare);
+            let log = recorder.log();
+            assert_eq!(log.journal_reads, 1);
+            let refill = log.steps.iter().filter(|step| is_fill(step)).nth(2);
+            let Some(Step::Write(_, _, bytes)) = refill else {
+                anyhow::bail!("missing refill");
+            };
+            assert_eq!(bytes.len() == SIZE, pause);
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// Each shard crashes at its own points, and upkeep overlaps in another order.
@@ -999,6 +1050,12 @@ async fn crashes_reveal_every_missing_or_misplaced_barrier() -> anyhow::Result<(
         let second = place(&is_fill, 0)?;
         let named = place(&is_directory, second)?;
         let refill = place(&is_fill, second + 1)?;
+        // A refill can span several disjoint writes before its one full sync.
+        let sync = |step: &Step| matches!(step, Step::SyncAll(_));
+        let second_sync = place(&sync, second + 1)?;
+        let refill_sync = place(&sync, refill + 1)?;
+        ensure!(second_sync == second + 1 && second_sync < named);
+        ensure!((2..=MAX_REFILL_WRITES).contains(&(refill_sync - refill)));
         let retired = place(&is_directory, named + 1)?;
         ensure!(named < retired && retired < refill, "unexpected upkeep");
         let is_mark = |step: &Step| matches!(step, Step::Write(_, READY, _));
@@ -1017,8 +1074,8 @@ async fn crashes_reveal_every_missing_or_misplaced_barrier() -> anyhow::Result<(
                 skip_file_syncs(&mut broken.appends);
             }),
             ("a blank file not synced", &|broken| {
-                skip(&mut broken.upkeep[second + 1].1);
-                skip(&mut broken.upkeep[refill + 1].1);
+                skip(&mut broken.upkeep[second_sync].1);
+                skip(&mut broken.upkeep[refill_sync].1);
             }),
             ("the name of the second file not synced", &|broken| {
                 skip(&mut broken.upkeep[named].1);
@@ -1035,7 +1092,8 @@ async fn crashes_reveal_every_missing_or_misplaced_barrier() -> anyhow::Result<(
                 skip(&mut broken.upkeep[mark].1);
             }),
             ("blanked before the batch is durable", &|broken| {
-                broken.upkeep[retired..=refill].rotate_right(1);
+                // Move the whole refill, including both record copies.
+                broken.upkeep[retired..refill_sync].rotate_right(refill_sync - refill);
             }),
             // The next record has to carry the end of this one.
             ("a record's own end in its sync", &|broken| {
