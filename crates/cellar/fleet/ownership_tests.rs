@@ -242,6 +242,19 @@ fn ready_sample(started_ms: u64) -> anyhow::Result<Vec<u8>> {
     Ok(serde_json::to_vec(&ready)?)
 }
 
+#[test]
+fn a_listing_tells_which_leases_cannot_have_run_out() {
+    let recent = |modified_ms| written_within_a_lease(modified_ms, 1_000_000, 10_000);
+    assert!(recent(1_000_000));
+    assert!(recent(990_001));
+    assert!(!recent(990_000));
+    // A store clock ahead of this node's, and a time before the epoch.
+    assert!(!recent(1_000_001));
+    assert!(!recent(-1));
+    // A node that was never told a lease time reads every record.
+    assert!(!written_within_a_lease(1_000_000, 1_000_000, 0));
+}
+
 #[tokio::test]
 async fn observing_capacity_never_claims_a_refresh_or_scans_leases() -> anyhow::Result<()> {
     with_owner(|store, bucket, owner| async move {

@@ -413,6 +413,16 @@ fn capacity_record_is_recent(last_modified_secs: i64, now_ms: u64, lease_ttl_ms:
     last_modified_secs >= (now_ms.saturating_sub(window_ms) / 1_000) as i64
 }
 
+/// Whether a listing shows that a node record was written less than one lease
+/// lifetime ago, so that the lease in it cannot have run out. A time ahead of
+/// this node's clock tells no age, and answers no.
+pub(crate) fn written_within_a_lease(modified_ms: i64, now_ms: u64, lease_ttl_ms: u64) -> bool {
+    u64::try_from(modified_ms)
+        .ok()
+        .and_then(|modified_ms| now_ms.checked_sub(modified_ms))
+        .is_some_and(|age_ms| age_ms < lease_ttl_ms)
+}
+
 pub fn now_ms() -> u64 {
     crate::asyncrt::wall_ms().max(0) as u64
 }

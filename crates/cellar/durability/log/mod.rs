@@ -4640,6 +4640,15 @@ const EPOCH_GC_SETTLED_RETRY_MS: u64 = 60 * 60 * 1000;
 /// still keeps one tick from listing the bucket thousands of times.
 pub(crate) const EPOCH_GC_CELLS_PER_PASS: usize = 32;
 
+/// One node record as a dead-leader sweep last saw it.
+struct SweptRecord {
+    /// The provider's token, which changes with every write.
+    token: String,
+    /// The record needs nothing for as long as its token stays: its node is
+    /// retired without a log, or its log is sealed and its bundles are gone.
+    settled: bool,
+}
+
 /// Everything node-log recovery needs from the node: the bucket, the signed
 /// peer client, address resolution, and the raw per-cell upload.
 pub struct NodeLogManager {
@@ -4690,9 +4699,8 @@ pub struct NodeLogManager {
     /// cycle proved any object reclaimable, the last idle delay,
     /// and when the next cycle may start.
     other_generation_gc_idle: std::sync::Mutex<IdleSweep>,
-    // Only dead, logless records qualify. The next sweep must see the
-    // same provider token before it can skip a GET for that node.
-    retired_without_log: Mutex<HashMap<String, String>>,
+    /// What the last dead-leader sweep saw of every other node's record.
+    swept: Mutex<HashMap<String, SweptRecord>>,
     /// Sessions whose bundle subtree one sweep pass confirmed empty:
     /// a permanent tombstone (dead-lease GC never deletes a folded
     /// record) must not cost a bundle LIST on every sweep tick forever
@@ -5354,7 +5362,7 @@ impl NodeLogManager {
             recovery_gather_peak_bytes: std::sync::atomic::AtomicU64::new(0),
             predecessors_clean: std::sync::atomic::AtomicBool::new(false),
             recovery_locks: Mutex::new(BTreeMap::new()),
-            retired_without_log: Mutex::new(HashMap::new()),
+            swept: Mutex::new(HashMap::new()),
             gc_confirmed_empty: Mutex::new(std::collections::HashSet::new()),
             epoch_gc_due: Mutex::new(BTreeMap::new()),
             declared_bundle_losses: Mutex::new(BTreeSet::new()),
@@ -7781,11 +7789,16 @@ impl NodeLogManager {
     /// unbounded time; the sweep bounds that exposure at roughly one tick
     /// past lease expiry. Every survivor sweeps; racing recoverers collapse
     /// onto the CAS like every other recovery race.
+    ///
+    /// The listing answers for almost every record, so a healthy fleet pays
+    /// one LIST a tick and not one GET for every pair of its nodes.
     pub async fn sweep_dead_leaders(&self) -> anyhow::Result<()> {
         let now = crate::ownership_store::now_ms();
         let nodes = self.bucket.list("nodes/").await?;
-        let previous = std::mem::take(&mut *self.retired_without_log.lock().unwrap());
-        let mut retired = HashMap::new();
+        let listed_ms = crate::ownership_store::now_ms();
+        let lease_ttl_ms = self.ownership.lease_ttl_ms();
+        let previous = std::mem::take(&mut *self.swept.lock().unwrap());
+        let mut swept = HashMap::new();
         for meta in nodes {
             let Some(node) = meta
                 .location
@@ -7800,20 +7813,38 @@ impl NodeLogManager {
             if node == self.node {
                 continue;
             }
-            // LIST still discovers replacements on every tick. Missing tokens,
-            // changed generations and all folded logs require a fresh read.
-            if let Some(known) = previous.get(&node) {
-                let listed = self.bucket.backend().token(meta.e_tag, meta.version);
-                if listed.as_ref().ok() == Some(known) {
-                    retired.insert(node, known.clone());
+            // LIST still discovers replacements on every tick. A record that
+            // this node sees for the first time, or without a token, is read.
+            let modified_ms = meta.last_modified.timestamp_millis();
+            let listed = self.bucket.backend().token(meta.e_tag, meta.version).ok();
+            if let (Some(known), Some(token)) = (previous.get(&node), listed) {
+                let settled = known.settled && known.token == token;
+                // Its owner renewed it, or a recovery works on it. A dead
+                // node's record stops changing, so even a store with a wrong
+                // clock hides one for a single tick at most.
+                let renewed = known.token != token
+                    && crate::ownership_store::written_within_a_lease(
+                        modified_ms,
+                        listed_ms,
+                        lease_ttl_ms,
+                    );
+                if settled || renewed {
+                    swept.insert(node, SweptRecord { token, settled });
                     continue;
                 }
             }
             let Ok(Some((wire, token))) = read_node_record(&self.bucket, &node).await else {
                 continue;
             };
-            if wire.expires_ms == 0 && wire.log.is_none() {
-                retired.insert(node, token);
+            let settled = wire.expires_ms == 0 && wire.log.is_none();
+            swept.insert(
+                node.clone(),
+                SweptRecord {
+                    token: token.clone(),
+                    settled,
+                },
+            );
+            if settled {
                 continue;
             }
             let Ok(Some(folded)) = folded_record(wire, token, "") else {
@@ -7841,15 +7872,21 @@ impl NodeLogManager {
                 // log/ grows one record per restart for the fleet's
                 // lifetime, and every sweep and takeover LIST scales with
                 // restart history.
-                if dead && !self.gc_confirmed_empty.lock().unwrap().contains(&session) {
-                    match self.gc_sealed_session(&session).await {
-                        Ok(empty) => {
-                            if empty {
-                                self.gc_confirmed_empty.lock().unwrap().insert(session);
-                            }
+                if !dead {
+                    continue;
+                }
+                let confirmed = self.gc_confirmed_empty.lock().unwrap().contains(&session);
+                let empty = confirmed
+                    || match self.gc_sealed_session(&session).await {
+                        Ok(empty) => empty,
+                        Err(error) => {
+                            warn!(session, %error, "sealed-session GC failed");
+                            false
                         }
-                        Err(error) => warn!(session, %error, "sealed-session GC failed"),
-                    }
+                    };
+                if empty {
+                    self.gc_confirmed_empty.lock().unwrap().insert(session);
+                    swept.entry(node).and_modify(|known| known.settled = true);
                 }
                 continue;
             }
@@ -7861,7 +7898,7 @@ impl NodeLogManager {
                 warn!(session, %error, "eager node-log recovery failed");
             }
         }
-        *self.retired_without_log.lock().unwrap() = retired;
+        *self.swept.lock().unwrap() = swept;
         Ok(())
     }
 
