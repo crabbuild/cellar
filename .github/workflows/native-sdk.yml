@@ -146,7 +146,9 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: ${{ startsWith(inputs.mode, 'linux-release') && 330 || 120 }}
     env:
-      SOAK_PROFILE: ${{ startsWith(inputs.mode, 'linux-release') && 'release' || 'debug' }}
+      # Each confined job compiles the kernel inside its own namespace.
+      # Use optimized Wasmtime with the same worker CPU and wall limits.
+      SOAK_PROFILE: release
       CELLAR_UNKERNEL_SOAK_SECONDS: ${{ startsWith(inputs.mode, 'linux-release') && '7200' || '900' }}
     steps:
       - uses: actions/checkout@v6
@@ -156,15 +158,13 @@ jobs:
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal
           python3 tools/qualification/unkernel/fetch.py
-          profile=dev
-          if [ "$SOAK_PROFILE" = release ]; then profile=release; fi
-          cargo build --locked --profile "$profile" -j2 -p cellar-container --features unkernel-wasmtime \
+          cargo build --locked --profile "$SOAK_PROFILE" -j2 -p cellar-container --features unkernel-wasmtime \
             --example unkernel-bench --example unkernel-worker --example unkernel-confined
       - name: Exercise a fresh Linux namespace per offline command
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y bubblewrap
-          "target/$SOAK_PROFILE/examples/unkernel-confined" "$PWD/tools/qualification/unkernel/unkernel.wasm" \
+          /usr/bin/time -v "target/$SOAK_PROFILE/examples/unkernel-confined" "$PWD/tools/qualification/unkernel/unkernel.wasm" \
             "$(mktemp -d)" 180 --self-test
       - name: Check process retirement and repeated resident-host cycles
         env:
