@@ -91,8 +91,12 @@ pub fn encode(entries: &[BundleEntry]) -> Result<Vec<u8>> {
     if entries.is_empty() {
         return Err(malformed("no rows"));
     }
-    let mut out = Vec::new();
-    let mut footer = Vec::new();
+    // A bundle holds all changes of a flush. Growing it step by step would copy
+    // it several times, in memory that the system has to clear first.
+    let rows: usize = entries.iter().map(|entry| entry.bytes.len()).sum();
+    let names: usize = entries.iter().map(|entry| 2 + entry.cell.len() + 32).sum();
+    let mut out = Vec::with_capacity(rows + names + TRAILER_SIZE);
+    let mut footer = Vec::with_capacity(names);
     let mut identities = BTreeSet::new();
     for entry in entries {
         validate_identity(&entry.cell, entry.cell_epoch, entry.txid, &entry.bytes)?;
