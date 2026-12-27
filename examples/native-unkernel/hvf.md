@@ -26,9 +26,13 @@ with a trusted private absolute directory for this path. Both processes
 verify the source kernel and skip the portable rewrite cache.
 
 `Image::compile_hvf` requires the set R
-`smp.wasm` digest and refuses unsupported hosts. Use the portable image for
-templates, volumes and durable workspaces. Hardware writes bypass Wasm
-dirty tracking, so this profile rejects checkpoint capture and restore.
+`smp.wasm` digest and refuses unsupported hosts. Checkpoints are disabled by default.
+The opt-in `Image::with_hvf_checkpoints` path requires the same backend,
+kernel digest, CPU ABI, memory and root identity. At a kernel checkpoint
+Cellar scans guest memory and copies it into a new mapping during restore.
+A fresh hypervisor instance resumes the parked Linux tasks. The probe
+checks that independently restored forks retain different tmpfs data.
+Writable data disks and cross-backend restore remain disabled for HVF.
 
 For a hardware comparison, build the probe in release mode. Supply a
 private checkout of [the pinned reference](https://github.com/Aditya1404Sal/wasmkernel/tree/a408422b3b9c9a128c008f52723acf18e94e69fa).

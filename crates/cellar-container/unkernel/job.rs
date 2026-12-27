@@ -506,7 +506,7 @@ impl Unkernel {
                     .config
                     .runtime
                     .image()
-                    .is_some_and(|image| !image.hardware())
+                    .is_some_and(|image| image.checkpoints())
                     && job.volume.is_none()
                     && job.input.is_none()
                     && job.grants.is_empty()

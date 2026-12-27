@@ -26,6 +26,7 @@ on:
           - linux-release
           - linux-release-soak
           - linux-comparison
+          - linux-hvf
           - nightly
           - consumer-replay
           - clock-replay
@@ -130,6 +131,29 @@ jobs:
         run: python3 examples/native-unkernel/pdf/smoke.py
       - name: Resume an authenticated Linux checkpoint in a fresh process
         run: python3 examples/native-unkernel/checkpoint_smoke.py
+  unkernel_hvf:
+    if: inputs.mode == 'linux-hvf'
+    name: Apple Silicon hardware execution and durable forks
+    runs-on: macos-15
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check hardware availability and compile the native probe
+        run: |
+          test "$(uname -m)" = arm64
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          cargo build --release --locked -j2 -p cellar-container --features unkernel-hvf --example unkernel-hvf
+      - name: Require hardware exits, interruption, recovery and cache reuse
+        run: |
+          test "$(sysctl -n kern.hv_support)" = 1
+          python3 tools/qualification/unkernel/hvf.py target/release/examples/unkernel-hvf --rounds 20 > "$RUNNER_TEMP/hvf.json"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: unkernel-hvf
+          path: ${{ runner.temp }}/hvf.json
+          if-no-files-found: error
   unkernel_comparison:
     if: inputs.mode == 'linux-comparison' || inputs.mode == 'linux-release'
     name: Paired release Linux sandbox workloads
