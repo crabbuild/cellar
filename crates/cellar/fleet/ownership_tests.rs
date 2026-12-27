@@ -475,59 +475,51 @@ async fn stalled_refresh_cannot_authorize_placement_from_an_expired_view() -> an
 }
 
 #[tokio::test]
-async fn fresh_claim_checks_history_at_lookup_and_again_before_creation() -> anyhow::Result<()> {
+async fn a_first_claim_checks_history_once_and_follows_only_a_creator() -> anyhow::Result<()> {
     with_owner(|store, bucket, owner| async move {
         let cell = "Account:abc";
         let key = "cells/Account:abc/own.json";
+        let claim = || owner.claim_owner(cell, CasGuard::Absent, 1, std::future::ready(Ok(())));
+        let not_committed = |result: Result<CasOutcome, LeaseCasError>| {
+            matches!(result, Err(LeaseCasError::NotCommitted(_)))
+        };
         bucket
             .put("cells/Account:abcd/ltx/e2/entry", vec![1])
             .await?;
-        assert!(owner.read_owner_for_claim(cell).await?.is_none());
 
+        // A lookup leaves the listing to the claim, and a history that nobody
+        // can list is not an absent one.
         store.refuse_listing.store(true, Ordering::SeqCst);
-        assert!(owner.read_owner_for_claim(cell).await.is_err());
-        assert!(matches!(
-            owner
-                .claim_owner(cell, CasGuard::Absent, 1, std::future::ready(Ok(())))
-                .await,
-            Err(LeaseCasError::NotCommitted(_))
-        ));
+        assert!(owner.read_owner(cell).await?.is_none());
+        assert!(not_committed(claim().await));
         assert!(bucket.get(key).await?.is_none());
         store.refuse_listing.store(false, Ordering::SeqCst);
 
         for suffix in ["e17/0000/entry.ltx", "retired.json"] {
             let history = format!("cells/{cell}/ltx/{suffix}");
-            assert!(owner.read_owner_for_claim(cell).await?.is_none());
             bucket.put(&history, vec![1]).await?;
-            assert_eq!(
-                owner.cas_owner(cell, CasGuard::Absent, 1).await?,
-                CasOutcome::Rejected
-            );
-            assert!(owner.read_owner_for_claim(cell).await.is_err());
+            // The record was lost. An error ends the attempt here, while a
+            // rejection would make the actor look and claim for ever.
+            assert!(not_committed(claim().await));
             assert!(bucket.get(key).await?.is_none());
             bucket.delete(&history).await?;
         }
 
+        store.listings.store(0, Ordering::SeqCst);
+        assert!(owner.read_owner(cell).await?.is_none());
+        assert!(matches!(claim().await, Ok(CasOutcome::Applied)));
+        assert_eq!(store.listings.load(Ordering::SeqCst), 1);
+
         // The initial GET missed a concurrent winner. Its LTX and ownership
         // record are both visible by the time the listing returns.
-        assert_eq!(
-            owner.cas_owner(cell, CasGuard::Absent, 1).await?,
-            CasOutcome::Applied
-        );
         bucket
             .put("cells/Account:abc/ltx/e1/0000/entry.ltx", vec![1])
             .await?;
-        let record = owner.read_owner(cell).await?.unwrap();
         store.miss_next_read.store(true, Ordering::SeqCst);
-        assert_eq!(
-            owner.read_owner_for_claim(cell).await?,
-            Some(record.clone())
-        );
+        assert!(owner.read_owner(cell).await?.is_none());
+        assert!(matches!(claim().await, Ok(CasOutcome::Rejected)));
+        let record = owner.read_owner(cell).await?.unwrap();
         store.refuse_listing.store(true, Ordering::SeqCst);
-        assert_eq!(
-            owner.read_owner_for_claim(cell).await?,
-            Some(record.clone())
-        );
         assert_eq!(
             owner
                 .cas_owner(cell, CasGuard::Match(record.etag), 2)
@@ -697,8 +689,8 @@ async fn release_cannot_recreate_a_missing_owner_with_retained_history() -> anyh
             .await?;
         bucket.delete("cells/Account:lost/own.json").await?;
         assert_eq!(owner.release_owner(cell, 1).await?, CasOutcome::Rejected);
+        assert!(owner.cas_owner(cell, CasGuard::Absent, 1).await.is_err());
         assert!(owner.read_owner(cell).await?.is_none());
-        assert!(owner.read_owner_for_claim(cell).await.is_err());
         Ok(())
     })
     .await

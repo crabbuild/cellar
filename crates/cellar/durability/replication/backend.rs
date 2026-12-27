@@ -2580,12 +2580,7 @@ impl LtxRepl {
                 "managed replica close is incomplete for {cell} epoch {epoch}"
             );
         }
-        anyhow::ensure!(
-            self.read_retirement(cell).await?.is_none(),
-            "cell has been permanently retired"
-        );
         let dst = self.db_path(cell, epoch);
-        self.ltx_host.create_dir_all(dst.parent().unwrap())?;
 
         // The takeover interlock moved OUT of this path (lease-fold): the
         // decision core gates foreign takeovers on the folded lease state
@@ -2612,6 +2607,36 @@ impl LtxRepl {
             .then(|| previous.filter(is_file))
             .flatten();
 
+        let admitted = async {
+            anyhow::ensure!(
+                self.read_retirement(cell).await?.is_none(),
+                "cell has been permanently retired"
+            );
+            Ok::<_, anyhow::Error>(())
+        };
+        let list_epochs = || async {
+            let started_mono_ms = asyncrt::mono_ms();
+            let chain = self.epoch_chain(cell, epoch).await?;
+            let lookup_us = asyncrt::mono_ms()
+                .saturating_sub(started_mono_ms)
+                .saturating_mul(1_000);
+            Ok::<_, anyhow::Error>((chain, lookup_us))
+        };
+        let undrained = || self.dirty_tails.lock().unwrap().contains_key(cell);
+        // A restore from the bucket begins with a listing, which changes
+        // nothing. It runs beside the admission read, whose answer still comes
+        // first: a retired cell is refused whatever the listing says.
+        let mut remote_started_mono_ms = asyncrt::mono_ms();
+        let mut listed = None;
+        if fresh || resume_local || local_snapshot.is_some() || undrained() {
+            admitted.await?;
+        } else {
+            let (admitted, epochs) = futures_util::future::join(admitted, list_epochs()).await;
+            admitted?;
+            listed = Some(epochs?);
+        }
+        self.ltx_host.create_dir_all(dst.parent().unwrap())?;
+
         // Sample before a restore can replace the path. A non-certified live
         // database can contain rows which a crash or self-fence staged but did
         // not upload, so its local position needs a remote bound.
@@ -2630,7 +2655,9 @@ impl LtxRepl {
                 dst.display()
             );
             info!(cell, epoch, "resumed clean local replica");
-        } else if let Some(snapshot) = local_snapshot {
+        } else if let Some(snapshot) = local_snapshot.filter(is_file) {
+            // It is looked up again because a full local cache can drop it
+            // during the admission read. The bucket holds the same rows.
             self.ltx_host.rename(&snapshot, &dst)?;
             self.preserved
                 .lock()
@@ -2657,7 +2684,8 @@ impl LtxRepl {
             // listing has never seen. Failing the activation on a failed
             // fold is deliberate: restoring past it would serve a
             // truncated database as read-write (#473).
-            if self.dirty_tails.lock().unwrap().contains_key(cell) {
+            if undrained() {
+                listed = None;
                 let sink = registered_durability(&self.registration)
                     .map(|targets| targets.manager.clone())
                     .ok_or_else(|| {
@@ -2668,12 +2696,13 @@ impl LtxRepl {
                     .map_err(|error| anyhow!("fold bundle tail for {cell}: {error}"))?;
                 self.dirty_tails.lock().unwrap().remove(cell);
             }
-            let remote_started_mono_ms = asyncrt::mono_ms();
-            let source_lookup_started_mono_ms = asyncrt::mono_ms();
-            let chain = self.epoch_chain(cell, epoch).await?;
-            let source_lookup_us = asyncrt::mono_ms()
-                .saturating_sub(source_lookup_started_mono_ms)
-                .saturating_mul(1_000);
+            let (chain, source_lookup_us) = match listed {
+                Some(epochs) => epochs,
+                None => {
+                    remote_started_mono_ms = asyncrt::mono_ms();
+                    list_epochs().await?
+                }
+            };
             if let Some(chain) = chain {
                 let spans = chain.spans();
                 let from = spans.last().map_or(0, |(e, _)| *e);

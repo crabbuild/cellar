@@ -226,16 +226,6 @@ impl Ownership {
         }
     }
 
-    async fn read_owner_for_claim(&self, cell: &str) -> Result<Option<OwnerRecord>, Failure> {
-        match self {
-            Self::Memory(_) => self.read_owner(cell).await,
-            Self::Bucket(bucket) => bucket.read_owner_for_claim(cell).await.map_err(|error| {
-                eprintln!("cellar ownership lookup failed: {error:#}");
-                Failure::Definite
-            }),
-        }
-    }
-
     async fn read_node_lease(&self, owner: &str) -> Result<Option<NodeLeaseRecord>, Failure> {
         match self {
             Self::Memory(memory) => Ok(memory.lock().await.leases.get(owner).cloned()),
@@ -3681,7 +3671,7 @@ impl Actor {
                 let timing_cell = cell.clone();
                 out.spawn_scoped(async move {
                     let started = crate::asyncrt::mono_ms();
-                    let result = ownership.read_owner_for_claim(&cell).await;
+                    let result = ownership.read_owner(&cell).await;
                     CompletedEffect::timed(
                         Event::OwnerRead {
                             op,

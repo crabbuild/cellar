@@ -917,23 +917,6 @@ impl BucketOwnership {
         self.bucket.list_any(&format!("cells/{cell}/ltx/")).await
     }
 
-    /// Only a cell with no prior history may enter the fresh-claim path.
-    /// A concurrent creator can publish both its record and LTX between our
-    /// GET and LIST. Resolve that race with a second authoritative read.
-    pub(crate) async fn read_owner_for_claim(
-        &self,
-        cell: &str,
-    ) -> anyhow::Result<Option<OwnerRecord>> {
-        let record = self.read_owner(cell).await?;
-        if record.is_some() || !self.has_cell_history(cell).await? {
-            return Ok(record);
-        }
-        let owner = self.read_owner(cell).await?.with_context(|| {
-            format!("refusing fresh claim: cells/{cell}/own.json missing with retained LTX history")
-        })?;
-        Ok(Some(owner))
-    }
-
     pub async fn read_node_lease(&self, owner: &str) -> anyhow::Result<Option<NodeLeaseRecord>> {
         load_node_lease(&self.bucket, owner).await
     }
@@ -1427,16 +1410,25 @@ impl BucketOwnership {
         .map_err(|error| LeaseCasError::NotCommitted(error.into()))?;
         let etag = match &guard {
             CasGuard::Absent => {
-                // Placement can delay the claim long after the initial read.
-                // Reject before creating epoch one if history appeared. The
-                // actor rereads the owner to follow a winner or refuse loss.
-                // Neither question needs the other's answer, so ask at once.
+                // Only a cell without history may start at epoch one. The
+                // lookup did not ask for it, and placement can delay the
+                // claim long after the lookup. Neither question needs the
+                // other's answer, so ask both at once.
                 let ((), history) =
                     futures_util::future::try_join(admitted, self.has_cell_history(cell))
                         .await
                         .map_err(LeaseCasError::NotCommitted)?;
                 if history {
-                    return Ok(CasOutcome::Rejected);
+                    // A creator publishes its record before its first row.
+                    // So either a second read finds that record, and the
+                    // actor follows its owner, or the record was lost.
+                    return match self.read_owner(cell).await {
+                        Ok(Some(_)) => Ok(CasOutcome::Rejected),
+                        Ok(None) => Err(LeaseCasError::NotCommitted(anyhow::anyhow!(
+                            "refusing fresh claim: {key} missing with retained LTX history"
+                        ))),
+                        Err(error) => Err(LeaseCasError::NotCommitted(error)),
+                    };
                 }
                 None
             }
