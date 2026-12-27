@@ -29,7 +29,7 @@ async fn main() -> Result<()> {
     let component = Component::new(&engine, include_str!("component.wat"))?;
     let mut linker = Linker::new(&engine);
     LinuxCommands::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
-    let commands = Commands::new(client.clone(), name.clone(), head.epoch, 1)?;
+    let commands = Commands::new(client.clone(), name.clone(), head.epoch, 4)?.with_lifecycle();
     let mut store = Store::new(&engine, commands);
     let instance = linker.instantiate_async(&mut store, &component).await?;
     let run = instance.get_typed_func::<(), (i32,)>(&mut store, "probe")?;
