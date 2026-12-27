@@ -393,6 +393,11 @@ async fn fetch(compute: &Unkernel, context: &Context) -> anyhow::Result<Vec<u8>>
 }
 ```
 
+Use `allow_tcp_v6` and `allow_udp_v6` for pinned IPv6 upstreams.
+`revoke_gateway(scope)` cancels live drivers and prevents reuse of that
+grant across the provider, including after a workspace restore. Reconfigure
+the provider to grant access again. Remote effects can outlive revocation.
+
 Every job gets a private IPv4 link. DHCP sets the address, router and DNS.
 The local DNS server answers approved names with synthetic IPv4 addresses.
 It never forwards queries. Each connection must match a name's synthetic

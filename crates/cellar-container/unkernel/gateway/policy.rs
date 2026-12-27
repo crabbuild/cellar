@@ -7,7 +7,7 @@ use cellar::{asyncrt, sdk::Context};
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
-    net::{Ipv4Addr, SocketAddrV4},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -18,11 +18,11 @@ pub(super) enum Protocol {
     Udp,
 }
 
-/// Host-owned IPv4 destination pins. Each name has a private address on the
+/// Host-owned IP destination pins. Each name has a private address on the
 /// guest link. Only explicit transport/port pairs have routes to host sockets.
 #[derive(Clone)]
 pub struct Gateway {
-    hosts: BTreeMap<String, BTreeMap<(Protocol, u16), SocketAddrV4>>,
+    hosts: BTreeMap<String, BTreeMap<(Protocol, u16), SocketAddr>>,
     max_flows: usize,
     job_bytes: usize,
     bytes_per_second: usize,
@@ -42,19 +42,39 @@ impl Default for Gateway {
 impl Gateway {
     /// Permit TCP to this exact IPv4 endpoint via the supplied guest DNS name.
     pub fn allow_tcp(self, name: &str, address: SocketAddrV4) -> Result<Self> {
-        self.allow(name, address, Protocol::Tcp)
+        self.allow(name, address.into(), Protocol::Tcp)
     }
 
     /// Permit UDP to this exact IPv4 endpoint via the supplied guest DNS name.
     pub fn allow_udp(self, name: &str, address: SocketAddrV4) -> Result<Self> {
-        self.allow(name, address, Protocol::Udp)
+        self.allow(name, address.into(), Protocol::Udp)
     }
 
-    fn allow(mut self, name: &str, address: SocketAddrV4, protocol: Protocol) -> Result<Self> {
+    /// Route a guest IPv4 TCP alias to a host IPv6 endpoint.
+    pub fn allow_tcp_v6(self, name: &str, address: SocketAddrV6) -> Result<Self> {
+        self.allow(name, address.into(), Protocol::Tcp)
+    }
+
+    /// Route a guest IPv4 UDP alias to a host IPv6 endpoint.
+    pub fn allow_udp_v6(self, name: &str, address: SocketAddrV6) -> Result<Self> {
+        self.allow(name, address.into(), Protocol::Udp)
+    }
+
+    fn allow(mut self, name: &str, address: SocketAddr, protocol: Protocol) -> Result<Self> {
         let name = cellar_egress::Host::parse(name)?;
         let ip = address.ip();
         ensure!(
-            address.port() != 0 && !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast(),
+            address.port() != 0
+                && !ip.is_unspecified()
+                && !ip.is_multicast()
+                && match address {
+                    SocketAddr::V4(v4) => !v4.ip().is_broadcast(),
+                    SocketAddr::V6(v6) =>
+                        v6.ip().to_ipv4_mapped().is_none()
+                            && v6.scope_id() == 0
+                            && v6.flowinfo() == 0
+                            && !v6.ip().is_unicast_link_local(),
+                },
             Validation
         );
         let pins = self.hosts.entry(name.as_str().into()).or_default();
@@ -89,11 +109,7 @@ impl Gateway {
         Some(Ipv4Addr::new(198, 18, 0, index as u8 + 1))
     }
 
-    pub(super) fn target(
-        &self,
-        protocol: Protocol,
-        endpoint: SocketAddrV4,
-    ) -> Option<SocketAddrV4> {
+    pub(super) fn target(&self, protocol: Protocol, endpoint: SocketAddrV4) -> Option<SocketAddr> {
         let [198, 18, 0, id] = endpoint.ip().octets() else {
             return None;
         };
@@ -142,6 +158,7 @@ struct Meter {
 pub(in crate::unkernel) struct Grant {
     pub(in crate::unkernel) policy: Gateway,
     meter: Mutex<Meter>,
+    pub(super) revoked: tokio_util::sync::CancellationToken,
 }
 
 impl Config {
@@ -159,6 +176,7 @@ impl Config {
         let grant = Grant {
             policy,
             meter: Mutex::default(),
+            revoked: Default::default(),
         };
         ensure!(
             self.gateways.insert(scope.into(), grant).is_none(),
@@ -169,6 +187,15 @@ impl Config {
 }
 
 impl Unkernel {
+    /// Permanently withdraw this provider's grant for one cell. Active
+    /// drivers are canceled and future jobs require a newly configured provider.
+    /// Already sent bytes and remote effects cannot be rolled back.
+    pub fn revoke_gateway(&self, scope: &str) -> Result<()> {
+        let grant = self.host.config.gateways.get(scope).context(Validation)?;
+        grant.revoked.cancel();
+        Ok(())
+    }
+
     pub(in crate::unkernel) fn gateway_grant(&self, context: &Context) -> Result<&Grant> {
         context.container_provider_authority()?.check(context)?;
         let identity = context.identity().context(Validation)?;
@@ -201,6 +228,9 @@ impl Grant {
 
     pub(super) fn slot(&self) -> Option<Slot<'_>> {
         let mut meter = self.meter.lock().unwrap();
+        if self.revoked.is_cancelled() {
+            return None;
+        }
         if meter.stats.active_flows >= self.policy.max_flows {
             meter.stats.limited += 1;
             return None;
@@ -241,6 +271,7 @@ impl<'a> Budget<'a> {
     ) -> Result<std::io::Result<usize>> {
         let now = asyncrt::instant();
         let mut meter = self.grant.meter.lock().unwrap();
+        ensure!(!self.grant.revoked.is_cancelled(), Validation);
         if meter
             .window
             .is_none_or(|start| now.saturating_duration_since(start) >= Duration::from_secs(1))
