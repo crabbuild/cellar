@@ -37,14 +37,16 @@ impl std::fmt::Display for CommandTimeout {
 
 impl std::error::Error for CommandTimeout {}
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct CommandIo {
     env: BTreeMap<String, String>,
     cwd: Option<String>,
     user: Option<String>,
     stdin: Vec<u8>,
     timeout: Option<Duration>,
-    output: Option<mpsc::Sender<OutputChunk>>,
+    #[serde(skip)]
+    pub(super) output: Option<mpsc::Sender<OutputChunk>>,
 }
 
 impl Job {
