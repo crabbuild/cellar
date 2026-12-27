@@ -129,7 +129,16 @@ impl Codec {
         Ok(())
     }
 
-    pub(super) fn open(self, mut artifact: Vec<u8>) -> Result<Checkpoint> {
+    pub(super) fn open(self, artifact: Vec<u8>) -> Result<Checkpoint> {
+        self.decode(artifact, false)
+    }
+
+    pub(super) fn open_base(self, artifact: Vec<u8>) -> Result<Checkpoint> {
+        ensure!(self.sparse, Validation);
+        self.decode(artifact, true)
+    }
+
+    fn decode(self, mut artifact: Vec<u8>, base: bool) -> Result<Checkpoint> {
         self.validate(&artifact)?;
         let (header, rest) = artifact.split_at_mut(HEADER);
         let payload = self
@@ -149,10 +158,19 @@ impl Codec {
         let cid = u32::from_le_bytes(meta[8..12].try_into()?);
         let max = u32::from_le_bytes(meta[12..].try_into()?) as usize;
         ensure!((1..=4096).contains(&max), "invalid checkpoint vsock");
-        let memory = if self.sparse {
-            super::wasm::Memory::decode_sparse(&mut decoder, self.size, self.account)?
+        use super::wasm::Memory;
+        let memory = if base {
+            Memory::decode_base(&mut decoder, self.size, self.account, || {
+                // Replay the same authenticated plaintext, skipping the device
+                // header we already validated.
+                let mut replay = DeflateDecoder::new(&*payload);
+                replay.read_exact(&mut [0; 16])?;
+                Ok(replay)
+            })?
+        } else if self.sparse {
+            Memory::decode_sparse(&mut decoder, self.size, self.account)?
         } else {
-            super::wasm::Memory::decode(&mut decoder, self.size, self.account)?
+            Memory::decode(&mut decoder, self.size, self.account)?
         };
         ensure!(
             decoder.read(&mut [0])? == 0 && decoder.total_in() == payload.len() as u64,
@@ -292,6 +310,48 @@ mod tests {
             );
             assert_eq!(codec().open(reference)?.memory, snapshot.memory);
         }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn restored_workspace_charges_one_sparse_backing() -> Result<()> {
+        use crate::unkernel::{governor::test_account, wasm::Memory, ResourceLimit, RuntimeLimits};
+        let account = test_account(RuntimeLimits::default().checkpoint_memory_mib(1))?;
+        let codec = || Codec {
+            key: [3; 32],
+            binding: b"restore".to_vec(),
+            account: Some(account.clone()),
+            size: 1 << 20,
+            sparse: true,
+        };
+        let mut payload = vec![17; 1 << 20];
+        payload[256 << 10..512 << 10].fill(0);
+        let state = Checkpoint {
+            memory: Memory::decode(&mut payload.as_slice(), payload.len(), None)?,
+            monotonic: 128,
+            cid: 3,
+            max: 2048,
+            template_charge: None,
+        };
+        let bytes = codec().seal(&state, [4; 12])?;
+        let mut saved = codec().open_base(bytes.clone())?;
+        saved.memory.freeze()?;
+        assert_eq!(saved.memory.retained(), 768 << 10);
+        let mut restored = Vec::new();
+        saved.memory.encode(&mut restored)?;
+        assert_eq!(restored, payload);
+        let error = codec()
+            .open_base(bytes.clone())
+            .err()
+            .expect("two bases cannot fit");
+        assert_eq!(error.downcast_ref(), Some(&ResourceLimit::CheckpointMemory));
+        drop(saved);
+        let mut damaged = bytes.clone();
+        damaged[HEADER] ^= 1;
+        assert!(codec().open_base(damaged).is_err());
+        let mut next = codec().open_base(bytes)?;
+        next.memory.freeze()?;
         Ok(())
     }
 

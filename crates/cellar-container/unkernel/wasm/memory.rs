@@ -327,15 +327,21 @@ impl Memory {
         let Some(image) = builder.finish(charge) else {
             return Ok(None);
         };
+        let mut saved = Self::from_image(image, account.clone());
+        saved.read_bytes = read;
+        Ok(Some(saved))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn from_image(image: Arc<cow::Image>, account: Option<Account>) -> Self {
         let runs = image
             .ranges
             .iter()
             .map(|r| (r.start, image.data.slice(r.clone())))
             .collect();
-        let mut saved = Self::new(size, runs, account.clone());
+        let mut saved = Self::new(image.data.len(), runs, account);
         saved.image = Some(image);
-        saved.read_bytes = read;
-        Ok(Some(saved))
+        saved
     }
 
     fn full(
@@ -520,11 +526,13 @@ impl Memory {
         Ok(())
     }
 
-    pub(in crate::unkernel) fn decode_sparse(
-        reader: &mut impl Read,
+    // Every decoder uses the same range validation before reserving memory
+    // or reading a payload. Zero-filled holes never allocate guest pages.
+    fn read_sparse<R: Read>(
+        reader: &mut R,
         size: usize,
-        account: Option<Account>,
-    ) -> Result<Self> {
+        mut consume: impl FnMut(&mut R, usize, usize) -> Result<()>,
+    ) -> Result<()> {
         fn number(reader: &mut impl Read) -> Result<usize> {
             let mut buf = [0; 4];
             reader.read_exact(&mut buf)?;
@@ -532,7 +540,6 @@ impl Memory {
         }
         let count = number(reader)?;
         ensure!(count <= size.div_ceil(PAGE), "too many memory runs");
-        let mut runs = Vec::new();
         let mut end = 0;
         for _ in 0..count {
             let offset = number(reader)?;
@@ -547,12 +554,87 @@ impl Memory {
                 "invalid memory run"
             );
             end = offset + len;
+            consume(reader, offset, len)?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::unkernel) fn decode_sparse(
+        reader: &mut impl Read,
+        size: usize,
+        account: Option<Account>,
+    ) -> Result<Self> {
+        let mut runs = Vec::new();
+        Self::read_sparse(reader, size, |reader, offset, len| {
             let mut bytes = Payload::allocate(&account, len)?;
             bytes.data.resize(len, 0);
             reader.read_exact(&mut bytes.data)?;
             runs.push((offset, bytes.finish()));
-        }
+            Ok(())
+        })?;
         Ok(Self::new(size, runs, account))
+    }
+
+    // Decode a workspace base straight into its immutable backing. Only an
+    // unavailable OS mapping permits replay through the ordinary sparse
+    // decoder. Malformed input and governor refusals always propagate.
+    pub(in crate::unkernel) fn decode_base<R: Read>(
+        reader: &mut R,
+        size: usize,
+        account: Option<Account>,
+        replay: impl FnOnce() -> Result<R>,
+    ) -> Result<Self> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            if let Some(image) = Self::decode_backed(reader, size, account.clone())? {
+                return Ok(image);
+            }
+            *reader = replay()?;
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = replay;
+        Self::decode_sparse(reader, size, account)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn decode_backed(
+        reader: &mut impl Read,
+        size: usize,
+        account: Option<Account>,
+    ) -> Result<Option<Self>> {
+        let Some(mut builder) = cow::Builder::new(size) else {
+            return Ok(None);
+        };
+        let mut temporary = Pages::new(account.clone());
+        temporary.grow(ZERO.len())?;
+        let mut scratch = vec![0; ZERO.len()];
+        let mut charge = Pages::new(account.clone());
+        let mut valid = true;
+        Self::read_sparse(reader, size, |reader, offset, len| {
+            if valid {
+                charge.grow(len)?;
+            }
+            let mut at = offset;
+            while at < offset + len {
+                let n = scratch.len().min(offset + len - at);
+                reader.read_exact(&mut scratch[..n])?;
+                if valid {
+                    valid = builder.write(at, &scratch[..n]).is_some();
+                }
+                at += n;
+            }
+            Ok(())
+        })?;
+        if !valid {
+            return Ok(None);
+        }
+        Ok(builder
+            .finish(charge)
+            .map(|image| Self::from_image(image, account)))
+    }
+
+    pub(in crate::unkernel) fn sparse_len(&self) -> usize {
+        4 + self.runs.len() * 8 + self.retained()
     }
 
     pub(in crate::unkernel) fn encode(&self, writer: &mut impl Write) -> Result<()> {

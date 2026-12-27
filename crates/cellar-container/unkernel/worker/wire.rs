@@ -44,6 +44,8 @@ pub(super) fn encode(header: &impl Serialize, state: Option<&Checkpoint>) -> Res
     frame[..4].copy_from_slice(&(length as u32).to_le_bytes());
     if let Some(state) = state {
         ensure!(state.memory.len() == RAM, Validation);
+        // Grow once, without rounding an almost-full image up to twice its size.
+        frame.try_reserve_exact(16 + state.memory.sparse_len())?;
         frame.extend_from_slice(&state.monotonic.to_le_bytes());
         frame.extend_from_slice(&state.cid.to_le_bytes());
         frame.extend_from_slice(&u32::try_from(state.max)?.to_le_bytes());
@@ -71,7 +73,8 @@ pub(super) fn decode<T: serde::de::DeserializeOwned>(
     let cid = u32::from_le_bytes(meta[8..12].try_into()?);
     let max = u32::from_le_bytes(meta[12..].try_into()?) as usize;
     ensure!((1..=4096).contains(&max), Validation);
-    let memory = Memory::decode_sparse(&mut data, RAM, account)?;
+    let start = data;
+    let memory = Memory::decode_base(&mut data, RAM, account, || Ok(start))?;
     ensure!(data.is_empty(), Validation);
     Ok((
         parsed,
