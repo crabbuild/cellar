@@ -197,13 +197,32 @@ struct Record {
     /// database once its replacement can.
     closed: Arc<AtomicBool>,
     starting: Mutex<Starting>,
-    barrier: Option<Completion<()>>,
+    barrier: Option<Barrier>,
+}
+
+/// The latest stop or deletion of a name. The name's next facet waits for it.
+#[derive(Clone)]
+struct Barrier {
+    serial: u64,
+    end: Completion<()>,
+    /// The parent recorded this deletion, so the next facet has a place of its
+    /// own, and rows that the deletion failed to erase are not in its way.
+    recorded: bool,
+}
+
+impl Barrier {
+    async fn pass(self) -> Result<()> {
+        match self.end.wait().await {
+            Err(failure) if !self.recorded => Err(completion_error(failure)),
+            _ => Ok(()),
+        }
+    }
 }
 
 #[derive(Default)]
 struct Entries {
     running: HashMap<String, Arc<Record>>,
-    barriers: HashMap<String, (u64, Completion<()>)>,
+    barriers: HashMap<String, Barrier>,
     next: u64,
 }
 
@@ -434,7 +453,7 @@ impl Record {
         context.wait_until(async move {
             let result = std::panic::AssertUnwindSafe(async move {
                 if let Some(barrier) = barrier {
-                    barrier.wait().await.map_err(completion_error)?;
+                    barrier.pass().await?;
                 }
                 callback_context.check_turn()?;
                 let startup = callback(callback_context.clone()).await?;
@@ -515,7 +534,8 @@ impl Facets {
     /// Retire the live facet and delete its durable subtree. The deletion is
     /// durable before any of it goes, so a facet is never left with a part of
     /// its rows, and a later facet of the same name starts empty. Call it
-    /// outside a storage transaction, which could still roll back.
+    /// outside a storage transaction, which could still roll back. After an
+    /// error call it again: some of the deleted rows may still be stored.
     pub fn delete(&self, context: &Context, name: &str) -> HandlerFuture<()> {
         self.lifecycle(
             context,
@@ -582,10 +602,7 @@ impl State {
                 callback: Some(callback),
                 completion: None,
             }),
-            barrier: entries
-                .barriers
-                .get(&name)
-                .map(|(_, barrier)| barrier.clone()),
+            barrier: entries.barriers.get(&name).cloned(),
         });
         entries.running.insert(name, record.clone());
         Ok(FleetFacet {
@@ -597,18 +614,19 @@ impl State {
     /// Record a deletion in the parent, and answer the gate that proves it.
     ///
     /// Without a replicated stream nothing of a deleted facet can come back,
-    /// so the name keeps its database and no proof is needed.
+    /// so the name keeps its place and no proof is needed.
     fn record_deletion(
         &self,
         context: &Context,
         parent: &StorageIdentity,
         storage_name: &str,
     ) -> Result<Option<EgressGate>> {
-        if !host_facets::has_replicated_facets(parent) {
-            return Ok(None);
-        }
         // Answers for the event's authority over the parent's storage.
         context.storage()?.scope()?;
+        if !host_facets::has_replicated_facets(parent) {
+            facet_incarnations::ensure_no_transaction(&self.scope)?;
+            return Ok(None);
+        }
         facet_incarnations::replace(&self.scope, storage_name)?;
         let gate = egress_gate_request(&context.io, cellar_logic::Channel::CellRpc);
         anyhow::ensure!(
@@ -650,17 +668,16 @@ impl State {
                 *record.aborted.lock().unwrap() = Some(Arc::new(reason));
                 record.closed.store(true, Ordering::Release);
             }
-            let previous = entries
-                .barriers
-                .get(name)
-                .map(|(_, barrier)| barrier.clone());
             let (sender, receiver) = watch::channel(None);
             let completion = Completion { receiver };
             entries.next += 1;
             let serial = entries.next;
-            entries
-                .barriers
-                .insert(name.into(), (serial, completion.clone()));
+            let barrier = Barrier {
+                serial,
+                end: completion.clone(),
+                recorded: recorded.is_some(),
+            };
+            let previous = entries.barriers.insert(name.into(), barrier);
             drop(entries);
             Ok((
                 authority,
@@ -696,10 +713,11 @@ impl State {
         let slot = self.slot.clone();
         let scope = self.scope.clone();
         let name = name.to_string();
+        let own_place = recorded.is_some();
         crate::asyncrt::spawn(async move {
             let operation = async {
                 if let Some(previous) = previous {
-                    let _ = previous.wait().await;
+                    let _ = previous.end.wait().await;
                 }
                 if let Some(record) = record {
                     let starting = record.starting.lock().unwrap().completion.clone();
@@ -741,7 +759,7 @@ impl State {
                 .unwrap_or_else(|panic| Err(crate::native_worker::panic_error(panic)))
                 .map_err(Arc::new);
             drop(pin);
-            let clear = !delete || result.is_ok();
+            let clear = !delete || own_place || result.is_ok();
             sender.send_replace(Some(result));
             if clear {
                 if let Some(state) = state.upgrade() {
@@ -749,7 +767,7 @@ impl State {
                     if entries
                         .barriers
                         .get(&name)
-                        .is_some_and(|(current, _)| *current == serial)
+                        .is_some_and(|current| current.serial == serial)
                     {
                         entries.barriers.remove(&name);
                     }

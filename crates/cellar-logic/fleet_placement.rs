@@ -18,16 +18,18 @@ pub struct Follower<'a> {
 /// Choose the nodes that the fewest other owners stream to, so that no node
 /// has to store the writes of a large part of the fleet.
 ///
-/// The fair share of a node is `target` owners, and nodes below it are equal.
-/// Equals are taken in the order of a hash ring after the owner: owners that
-/// choose at the same moment see the same counts, and would otherwise all pick
-/// the same nodes. A doubtful node comes last, yet it is better than none.
+/// The fair share of a node is `target` owners. Nodes are equal up to one more,
+/// since a node that just died has few owners as well: they leave it while its
+/// lease still looks live. Equals are taken in the order of a hash ring after
+/// the owner, because owners that choose at the same moment see the same counts
+/// and would otherwise all pick the same nodes. A doubtful node comes last, yet
+/// it is better than none.
 pub fn spread<'a>(owner: &str, mut nodes: Vec<Follower<'a>>, target: usize) -> Vec<&'a str> {
     let start = position(owner);
     nodes.sort_by_key(|node| {
         (
             node.doubtful,
-            node.owners.max(target.saturating_sub(1)),
+            node.owners.max(target + 1),
             position(node.name).wrapping_sub(start),
             node.name,
         )

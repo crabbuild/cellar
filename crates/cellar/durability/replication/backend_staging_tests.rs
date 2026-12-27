@@ -284,6 +284,25 @@ async fn work_that_outlives_a_cell_leaves_its_successor_alone() -> anyhow::Resul
     .await
 }
 
+/// No log has to keep the rows of a deleted stream, but the next stream of the
+/// same name and epoch has rows of its own.
+#[tokio::test]
+async fn a_deleted_stream_counts_as_covered_until_it_opens_again() -> anyhow::Result<()> {
+    in_domain(async {
+        let cell = Fixture::start(NO_MERGE).await?;
+        stage(&cell.handle, &cell.writer, 1..=5);
+        assert_eq!(cell.node.covered_txid(CELL, 1, 5).await, 0);
+        cell.node.delete_local(CELL, 1);
+        assert_eq!(cell.node.covered_txid(CELL, 1, 5).await, u64::MAX);
+        let _next = open(&cell.node).await?;
+        assert_eq!(cell.node.covered_txid(CELL, 1, 5).await, 0);
+        cell.node.discard(CELL, 1);
+        assert_eq!(cell.node.covered_txid(CELL, 1, 5).await, 0);
+        Ok(())
+    })
+    .await
+}
+
 #[tokio::test]
 async fn a_cell_restarts_its_wal_long_before_it_truncates_it() -> anyhow::Result<()> {
     in_domain(async {

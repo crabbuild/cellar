@@ -926,6 +926,23 @@ fn every_lease_request_runs_on_the_lease_thread() -> anyhow::Result<()> {
 }
 
 #[test]
+fn a_refused_renewal_ends_the_lease_that_peers_hear_of() -> anyhow::Result<()> {
+    let lease = LeaseRuntime::start()?;
+    let fixture = Fixture::new(Some(&lease))?;
+    fixture.prepare_lineage()?;
+    let told = || fixture.ownership.live.lease.lock().unwrap().is_some();
+    let renewed = fixture.renew()?;
+    assert!(matches!(renewed, Ok(Ok(LeaseCasOutcome::Applied { .. }))));
+    assert!(told());
+    // The guard expects no record, but there is one: another writer has won.
+    let refused = fixture.renew()?;
+    assert!(matches!(refused, Ok(Ok(LeaseCasOutcome::Rejected))));
+    assert!(!told());
+    fixture.close();
+    Ok(())
+}
+
+#[test]
 fn protected_renewal_isolates_reads_and_preserves_write_ambiguity() -> anyhow::Result<()> {
     use crate::node_log::{FleetDisk, FleetDurabilityPolicy};
     use cellar_logic::Failure;

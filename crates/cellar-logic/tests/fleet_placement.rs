@@ -306,7 +306,7 @@ fn no_node_follows_a_large_part_of_the_fleet() {
             .collect::<Vec<_>>();
         fleet.choose(&short);
     }
-    assert!(fleet.busiest() <= 3, "{}", fleet.busiest());
+    assert!(fleet.busiest() <= 4, "{}", fleet.busiest());
     // A rolling restart, one node at a time.
     for name in &names {
         fleet.stop(std::slice::from_ref(name));
@@ -315,7 +315,42 @@ fn no_node_follows_a_large_part_of_the_fleet() {
     assert!(fleet.busiest() <= 4, "{}", fleet.busiest());
     // Every third node stops at the same moment, as when a zone is lost.
     fleet.stop(&names.iter().step_by(3).cloned().collect::<Vec<_>>());
-    assert!(fleet.busiest() <= 8, "{}", fleet.busiest());
+    assert!(fleet.busiest() <= 5, "{}", fleet.busiest());
+}
+
+#[test]
+fn repairs_do_not_flock_to_nodes_that_just_died() {
+    let names = names(100);
+    let mut fleet = Fleet::default();
+    fleet.join(&names);
+    // The leases of these still look live, while their owners leave them.
+    let (dead, alive) = names.split_at(5);
+    let (mut repairs, mut failed) = (0, 0);
+    for owner in alive {
+        let lost = fleet.followers[owner].clone();
+        if !lost.iter().any(|follower| dead.contains(follower)) {
+            continue;
+        }
+        let nodes = fleet
+            .followers
+            .keys()
+            .filter(|name| *name != owner)
+            .map(|name| Follower {
+                name,
+                doubtful: lost.contains(name) && dead.contains(name),
+                owners: fleet.owners(name, owner),
+            })
+            .collect();
+        let chosen = spread(owner, nodes, 2);
+        repairs += 1;
+        failed += usize::from(chosen.iter().any(|name| dead.iter().any(|d| d == name)));
+        let chosen = chosen.into_iter().map(str::to_owned).collect();
+        fleet.followers.insert(owner.clone(), chosen);
+    }
+    assert!(
+        repairs >= 5 && failed * 3 <= repairs,
+        "{failed} of {repairs}"
+    );
 }
 
 #[test]

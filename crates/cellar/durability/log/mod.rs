@@ -330,6 +330,9 @@ where
     }
 }
 
+/// How often the posture watch looks at the followers.
+const POSTURE_TICK_MS: u64 = 250;
+
 /// The posture watch's retry interval while a repair can still make progress.
 const REPAIR_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -3535,14 +3538,15 @@ fn resolve_append(
                 .append_incapable(policy, &member.node, done);
             None
         }
-        AppendSend::Failed(_) => {
+        // A follower with a full disk refuses at once, so its latency looks
+        // healthy, and a rebuild would take the same one again.
+        AppendSend::Failed(_) | AppendSend::Answered(_) => {
             health
                 .lock()
                 .unwrap()
                 .append_failed(policy, &member.node, done);
             None
         }
-        AppendSend::Answered(_) => None,
     };
     // One health sample per POST. A short or wrong-epoch answer cannot
     // confirm the combined append. Each original round still needs its
@@ -3828,10 +3832,6 @@ impl StreamConnection {
         }
     }
 
-    fn record_matched_response(&mut self) {
-        self.progress = self.progress.after_response();
-    }
-
     async fn retire(self) -> RetiredStream {
         let Self {
             write,
@@ -3850,7 +3850,7 @@ impl StreamConnection {
 ///
 /// The kernel of a frozen follower still accepts a connection and a few
 /// frames, so only time tells it from a slow one. Every wait for it has a
-/// deadline, [`append_limit_ms`] after it began, and a stop ends it at once.
+/// deadline, a little past the eviction backstop, and a stop ends it at once.
 struct StreamPeer<'a> {
     member: &'a Member,
     transport: &'a Arc<dyn LogTransport>,
@@ -3970,7 +3970,9 @@ async fn stream_lane(
     let peer = StreamPeer {
         member,
         transport,
-        limit_ms: append_limit_ms(policy),
+        // The watch has to see a silent follower before the lane gives up on
+        // it: only the watch can tell that all of them fell silent at once.
+        limit_ms: append_limit_ms(policy).saturating_add(POSTURE_TICK_MS),
         stop,
     };
 
@@ -3978,6 +3980,47 @@ async fn stream_lane(
         if let Some(conn) = conn.take() {
             let _ = conn.retire().await;
         }
+    }
+
+    /// Match an answer with the oldest frame. False if the stream broke its
+    /// protocol: an answer without a frame, or one that does not parse.
+    fn settle_answer(
+        member: &Member,
+        policy: &cellar_logic::log_evict::EvictionPolicy,
+        health: &Arc<Mutex<cellar_logic::log_evict::FollowerHealth>>,
+        tuning: &LaneTuning,
+        inflight: &mut std::collections::VecDeque<StreamInFlight>,
+        progress: &mut StreamProgress,
+        payload: &[u8],
+    ) -> bool {
+        let Some(mut entry) = inflight.pop_front() else {
+            return false;
+        };
+        *progress = progress.after_response();
+        let mut parsed = true;
+        // Without a job, the hedge has answered this frame already. The
+        // stream's duplicate then only frees the FIFO slot.
+        if let Some(job) = entry.job.take() {
+            let answer = serde_json::from_slice::<AppendResp>(payload);
+            parsed = answer.is_ok();
+            resolve_append(
+                member,
+                policy,
+                health,
+                tuning,
+                job,
+                entry.head_started.unwrap_or(entry.started),
+                entry.write_ms,
+                match answer {
+                    Ok(answer) => AppendSend::Answered(answer),
+                    Err(error) => AppendSend::Failed(error.into()),
+                },
+            );
+        }
+        if parsed {
+            arm_head(member, health, inflight);
+        }
+        parsed
     }
 
     /// Fail every unanswered frame and what is queued behind them; the round
@@ -4207,45 +4250,64 @@ async fn stream_lane(
                 return;
             }
             LaneEvent::Job(Some(job)) => {
-                let established = conn.as_mut().expect("connected");
+                let StreamConnection {
+                    write,
+                    responses,
+                    progress,
+                    ..
+                } = conn.as_mut().expect("connected");
                 let frame = encode_append(&job.req);
                 let started = mono_ms();
-                // Nobody watches the head's deadline during the write. If it
-                // passes, the head is a round that has failed already.
-                let deadline = expires.unwrap_or_else(|| peer.deadline());
-                let written = peer.write(established, &frame, deadline).await;
-                let write_ms = mono_ms().saturating_sub(started);
-                match written {
-                    Ok(()) => {
-                        inflight.push_back(StreamInFlight {
-                            _reservation: job.req.clone(),
-                            job: Some(job),
-                            frame,
-                            started,
-                            write_ms,
-                            stall_reported: false,
-                            head_started: None,
-                            hedged: false,
+                // If the head's deadline passes during the write, the head is a
+                // round that has failed already.
+                let mut deadline = expires.unwrap_or_else(|| peer.deadline());
+                let written = {
+                    let mut writing = std::pin::pin!(write_frame(write, &frame));
+                    loop {
+                        // An answer that comes in meanwhile counts at once: a
+                        // follower that takes large frames slowly keeps up.
+                        let answer = crate::asyncrt::select_biased! {
+                            "a finished frame wins a tie with an answer, which the lane reads next";
+                            done = peer.wait(deadline, &mut writing) => break done,
+                            answer = responses.recv(), if !inflight.is_empty() => answer,
+                        };
+                        let settled = answer.is_some_and(|payload| {
+                            settle_answer(
+                                member,
+                                policy,
+                                health,
+                                tuning,
+                                &mut inflight,
+                                progress,
+                                &payload,
+                            )
                         });
-                        arm_head(member, health, &mut inflight);
+                        if !settled {
+                            break Err(anyhow::anyhow!("append stream ended"));
+                        }
+                        let head = peer.head_deadline(&inflight);
+                        deadline = head.unwrap_or_else(|| peer.deadline());
+                    }
+                };
+                let expired = mono_ms() >= deadline;
+                inflight.push_back(StreamInFlight {
+                    _reservation: job.req.clone(),
+                    job: Some(job),
+                    frame,
+                    started,
+                    write_ms: mono_ms().saturating_sub(started),
+                    stall_reported: false,
+                    head_started: None,
+                    hedged: false,
+                });
+                match written {
+                    Ok(()) => arm_head(member, health, &mut inflight),
+                    Err(_) if expired => {
+                        hedge_rx = None;
+                        fail_all(member, policy, health, tuning, &mut inflight, jobs);
+                        retire_connection(&mut conn).await;
                     }
                     Err(_) => {
-                        inflight.push_back(StreamInFlight {
-                            _reservation: job.req.clone(),
-                            job: Some(job),
-                            frame,
-                            started,
-                            write_ms,
-                            stall_reported: false,
-                            head_started: None,
-                            hedged: false,
-                        });
-                        if mono_ms() >= deadline {
-                            hedge_rx = None;
-                            fail_all(member, policy, health, tuning, &mut inflight, jobs);
-                            retire_connection(&mut conn).await;
-                            continue;
-                        }
                         conn = reconnect(
                             conn.take().expect("connected"),
                             &peer,
@@ -4259,10 +4321,22 @@ async fn stream_lane(
                     }
                 }
             }
-            LaneEvent::Response(Some(payload)) => {
-                let Some(mut entry) = inflight.pop_front() else {
-                    // A response with no frame outstanding is a protocol
-                    // violation; drop the stream and let redial sort it out.
+            LaneEvent::Response(answer) => {
+                let progress = &mut conn.as_mut().expect("connected").progress;
+                let settled = answer.is_some_and(|payload| {
+                    settle_answer(
+                        member,
+                        policy,
+                        health,
+                        tuning,
+                        &mut inflight,
+                        progress,
+                        &payload,
+                    )
+                });
+                // Drop a stream that ended or broke its protocol, and let the
+                // redial sort it out.
+                if !settled {
                     conn = reconnect(
                         conn.take().expect("connected"),
                         &peer,
@@ -4273,65 +4347,7 @@ async fn stream_lane(
                         jobs,
                     )
                     .await;
-                    continue;
-                };
-                conn.as_mut().expect("connected").record_matched_response();
-                let Some(job) = entry.job.take() else {
-                    // The hedge already answered this frame; the stream's
-                    // duplicate only frees the FIFO slot.
-                    arm_head(member, health, &mut inflight);
-                    continue;
-                };
-                let service_started = entry.head_started.unwrap_or(entry.started);
-                match serde_json::from_slice::<AppendResp>(&payload) {
-                    Ok(resp) => {
-                        resolve_append(
-                            member,
-                            policy,
-                            health,
-                            tuning,
-                            job,
-                            service_started,
-                            entry.write_ms,
-                            AppendSend::Answered(resp),
-                        );
-                        arm_head(member, health, &mut inflight);
-                    }
-                    Err(error) => {
-                        resolve_append(
-                            member,
-                            policy,
-                            health,
-                            tuning,
-                            job,
-                            service_started,
-                            entry.write_ms,
-                            AppendSend::Failed(error.into()),
-                        );
-                        conn = reconnect(
-                            conn.take().expect("connected"),
-                            &peer,
-                            policy,
-                            health,
-                            tuning,
-                            &mut inflight,
-                            jobs,
-                        )
-                        .await;
-                    }
                 }
-            }
-            LaneEvent::Response(None) => {
-                conn = reconnect(
-                    conn.take().expect("connected"),
-                    &peer,
-                    policy,
-                    health,
-                    tuning,
-                    &mut inflight,
-                    jobs,
-                )
-                .await;
             }
             LaneEvent::HedgeFire => {
                 if let Some(entry) = inflight
@@ -4455,16 +4471,24 @@ async fn stream_lane(
         }
         // Hedge-resolved slots have no response coming on the new stream.
         inflight.retain(|entry| entry.job.is_some());
+        // Nothing waits for a new stream, so the next append opens it. A dial
+        // that hangs then costs what is queued behind it only one limit.
+        if inflight.is_empty() {
+            return None;
+        }
+        // The dial is a part of the next answer, for the ledger as well.
+        let now = mono_ms();
+        health.lock().unwrap().append_started(&member.node, now);
         // The retransmission restarts every frame's service; a stale head
         // clock would bill the outage to the follower's health.
         for entry in inflight.iter_mut() {
             entry.head_started = None;
         }
-        // The dial and the whole replay share one limit.
-        let deadline = peer.deadline();
-        match peer.dial(deadline).await {
+        // Every step has its own limit, because the frames can be large.
+        match peer.dial(peer.deadline()).await {
             Ok(mut conn) => {
                 for entry in inflight.iter() {
+                    let deadline = peer.deadline();
                     if peer.write(&mut conn, &entry.frame, deadline).await.is_err() {
                         conn.retire().await;
                         fail_all(member, policy, health, tuning, inflight, jobs);
@@ -4654,9 +4678,10 @@ pub(crate) const EPOCH_GC_CELLS_PER_PASS: usize = 32;
 
 /// One node record as a dead-leader sweep last saw it.
 struct SweptRecord {
-    /// The provider's token, which changes with every write.
-    token: String,
-    /// The record needs nothing for as long as its token stays: its node is
+    /// The entity tag in the listing, which changes with every write. Not every
+    /// provider lists the token that a conditional write needs.
+    tag: String,
+    /// The record needs nothing for as long as its tag stays: its node is
     /// retired without a log, or its log is sealed and its bundles are gone.
     settled: bool,
 }
@@ -7823,22 +7848,23 @@ impl NodeLogManager {
                 continue;
             }
             // LIST still discovers replacements on every tick. A record that
-            // this node sees for the first time, or without a token, is read.
+            // this node sees for the first time, or without a tag, is read.
             let modified_ms = meta.last_modified.timestamp_millis();
-            let listed = self.bucket.backend().token(meta.e_tag, meta.version).ok();
-            if let (Some(known), Some(token)) = (previous.get(&node), listed) {
-                let settled = known.settled && known.token == token;
+            let tag = meta.e_tag.filter(|tag| !tag.is_empty());
+            if let (Some(known), Some(tag)) = (previous.get(&node), &tag) {
+                let settled = known.settled && known.tag == *tag;
                 // Its owner renewed it, or a recovery works on it. A dead
                 // node's record stops changing, so even a store with a wrong
                 // clock hides one for a single tick at most.
-                let renewed = known.token != token
+                let renewed = known.tag != *tag
                     && crate::ownership_store::written_within_a_lease(
                         modified_ms,
                         listed_ms,
                         lease_ttl_ms,
                     );
                 if settled || renewed {
-                    swept.insert(node, SweptRecord { token, settled });
+                    let tag = tag.clone();
+                    swept.insert(node, SweptRecord { tag, settled });
                     continue;
                 }
             }
@@ -7846,13 +7872,9 @@ impl NodeLogManager {
                 continue;
             };
             let settled = wire.expires_ms == 0 && wire.log.is_none();
-            swept.insert(
-                node.clone(),
-                SweptRecord {
-                    token: token.clone(),
-                    settled,
-                },
-            );
+            if let Some(tag) = tag {
+                swept.insert(node.clone(), SweptRecord { tag, settled });
+            }
             if settled {
                 continue;
             }
@@ -7905,6 +7927,8 @@ impl NodeLogManager {
             info!(session, "eager recovery: dead session with an open log");
             if let Err(error) = self.recover(&session).await {
                 warn!(session, %error, "eager node-log recovery failed");
+                // The attempt itself wrote the record, which now looks new.
+                swept.remove(&node);
             }
         }
         *self.swept.lock().unwrap() = swept;
@@ -8044,7 +8068,7 @@ fn spawn_maintenance(
         return;
     }
     roots.spawn_owned("node_log_posture_watch", async move {
-        let mut tick = crate::asyncrt::interval(std::time::Duration::from_millis(250));
+        let mut tick = crate::asyncrt::interval(std::time::Duration::from_millis(POSTURE_TICK_MS));
         tick.set_missed_tick_behavior(crate::asyncrt::MissedTickBehavior::Delay);
         let mut repair_since: Option<u64> = None;
         let mut last_repair_try = mono_ms().saturating_sub(2_000);

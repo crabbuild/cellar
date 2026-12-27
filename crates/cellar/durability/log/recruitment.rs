@@ -101,18 +101,30 @@ mod tests {
 
     #[test]
     fn only_the_followers_of_live_owners_count_as_busy() {
-        let gone = |name| lease(name, NOW, &["a", "b"]);
+        let calm = ["a", "b", "e", "f"];
+        let mut peers = Vec::from(calm.map(|name| lease(name, NOW + 1, &["c", "d"])));
+        peers.extend(["c", "d"].map(|name| lease(name, NOW + 1, &[])));
+        let gone = ["gone-1", "gone-2", "gone-3", "gone-4", "gone-5"];
+        peers.extend(gone.map(|name| lease(name, NOW, &calm)));
+        let names = chosen(&peers, &FollowerHealth::default());
+        assert_eq!(names.len(), 2);
+        assert!(
+            names.iter().all(|name| calm.contains(&name.as_str())),
+            "{names:?}"
+        );
+    }
+
+    #[test]
+    fn a_repair_does_not_count_the_log_that_it_repairs() {
         let peers = [
-            lease("a", NOW + 1, &["c", "d"]),
-            lease("b", NOW + 1, &["c", "d"]),
-            lease("c", NOW + 1, &[]),
-            lease("d", NOW + 1, &[]),
+            lease("a", NOW + 1, &["b", "e", "c", "d"]),
+            lease("b", NOW + 1, &["a", "e", "c", "d"]),
+            lease("e", NOW + 1, &["a", "b", "c", "d"]),
+            lease("c", NOW + 1, &["a", "b", "e"]),
+            lease("d", NOW + 1, &["a", "b", "e"]),
             lease("owner", NOW + 1, &["c", "d"]),
-            gone("gone-1"),
-            gone("gone-2"),
-            gone("gone-3"),
         ];
-        assert_eq!(chosen(&peers, &FollowerHealth::default()), ["a", "b"]);
+        assert_eq!(chosen(&peers, &FollowerHealth::default()), ["c", "d"]);
     }
 
     #[test]

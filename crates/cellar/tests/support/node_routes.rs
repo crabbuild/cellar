@@ -92,7 +92,7 @@ impl ObjectStore for Blindfold {
 }
 
 async fn a_route_in_use(directory: &Path) -> Result<()> {
-    const LEASE: Duration = Duration::from_secs(2);
+    const LEASE: Duration = Duration::from_secs(5);
     let core = Executor::new("routes-core")?;
     let bucket = Bucket::open_dev(&directory.join("fleet.sqlite"))?;
     let blindfold = Arc::new(Blindfold {
@@ -131,7 +131,8 @@ async fn a_route_in_use(directory: &Path) -> Result<()> {
 
     blindfold.closed.store(true, Ordering::SeqCst);
     let started = std::time::Instant::now();
-    while started.elapsed() < LEASE * 5 / 2 {
+    // Longer than any copy of the lease that the caller has read before.
+    while started.elapsed() < LEASE * 3 / 2 {
         let answer = read()
             .await
             .with_context(|| format!("{:?} without the bucket", started.elapsed()))?;

@@ -1654,7 +1654,12 @@ impl BucketOwnership {
                 self.applied.send_replace((etag.clone(), log_seq));
                 Ok(LeaseCasOutcome::Applied { etag })
             }
-            None => Ok(LeaseCasOutcome::Rejected),
+            None => {
+                // Someone else wrote this record, so no peer may hear of the
+                // lease that this node believed to hold.
+                *self.live.lease.lock().unwrap() = None;
+                Ok(LeaseCasOutcome::Rejected)
+            }
         }
     }
 

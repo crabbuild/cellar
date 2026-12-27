@@ -1,7 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! A stream lane against followers that take work and then go silent, as a
-//! frozen process or a cut network path does.
+//! A stream lane against followers that go silent, as a frozen process or a
+//! cut network path does, and against slow, refusing and restarting ones.
 use super::*;
 use cellar_logic::log_evict::{EvictionPolicy, FollowerHealth, Verdict};
 use std::collections::VecDeque;
@@ -14,6 +14,12 @@ use tokio::sync::{mpsc, oneshot};
 
 const FOLLOWER: &str = "follower";
 
+/// Long enough that a busy machine does not turn a served round into a late one.
+const BACKSTOP_MS: u64 = 1_500;
+
+/// A backstop that no test waits for.
+const NEVER_MS: u64 = 3_600_000;
+
 /// What stands behind one dial.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Follower {
@@ -23,6 +29,12 @@ enum Follower {
     NeverReads,
     /// It answers this many frames and no more.
     Answers(usize),
+    /// It answers this many frames and closes the connection.
+    Leaves(usize),
+    /// It refuses every frame, as one with a full disk does.
+    Refuses,
+    /// It needs this long for every frame, and its socket holds a few of them.
+    Slow(Duration),
 }
 
 /// Followers that differ in where they stop.
@@ -64,11 +76,13 @@ impl LogTransport for Dials {
         let follower = self.next.lock().unwrap().pop_front();
         let held = self.held.clone();
         Box::pin(async move {
+            let follower = follower.ok_or_else(|| anyhow::anyhow!("unexpected dial"))?;
             let (room, answers) = match follower {
-                None => anyhow::bail!("unexpected dial"),
-                Some(Follower::NeverUpgrades) => return std::future::pending().await,
-                Some(Follower::NeverReads) => (64, 0),
-                Some(Follower::Answers(count)) => (1 << 20, count),
+                Follower::NeverUpgrades => return std::future::pending().await,
+                Follower::NeverReads => (64, 0),
+                Follower::Answers(count) | Follower::Leaves(count) => (1 << 20, count),
+                Follower::Refuses => (1 << 20, usize::MAX),
+                Follower::Slow(_) => (16 << 10, usize::MAX),
             };
             let (near, mut far) = tokio::io::duplex(room);
             crate::asyncrt::try_spawn(async move {
@@ -76,10 +90,15 @@ impl LogTransport for Dials {
                     let Ok(Some(frame)) = read_frame(&mut far).await else {
                         return;
                     };
+                    if let Follower::Slow(pause) = follower {
+                        crate::asyncrt::sleep(pause).await;
+                    }
                     let request = decode_append(&frame).unwrap();
+                    let ok = follower != Follower::Refuses;
+                    let last = request.entries.last().unwrap().seq;
                     let answer = AppendResp {
-                        ok: true,
-                        end: request.entries.last().unwrap().seq,
+                        ok,
+                        end: if ok { last } else { 0 },
                         epoch: Some(request.epoch),
                     };
                     let answer = serde_json::to_vec(&answer).unwrap();
@@ -87,7 +106,9 @@ impl LogTransport for Dials {
                         return;
                     }
                 }
-                held.lock().unwrap().push(far);
+                if !matches!(follower, Follower::Leaves(_)) {
+                    held.lock().unwrap().push(far);
+                }
             })?;
             Ok(Box::new(near) as LogStreamIo)
         })
@@ -106,32 +127,41 @@ struct Lane {
 
 type Round = oneshot::Receiver<Option<(String, u64)>>;
 
+fn submit_one(jobs: &mpsc::UnboundedSender<LaneJob>, seq: u64, size: usize) -> Round {
+    let (resp, round) = oneshot::channel();
+    let entry = Entry {
+        seq,
+        cell: "cell".into(),
+        cell_epoch: 1,
+        txid: seq,
+        bytes: vec![1; size],
+    };
+    let job = LaneJob {
+        req: Arc::new(AppendReq {
+            leader: "leader/00000000000000000000000000000001/generation".into(),
+            epoch: 1,
+            truncate_to: 0,
+            entries: vec![entry],
+        }),
+        enqueued: mono_us(),
+        bytes: size as u64,
+        resp,
+    };
+    assert!(jobs.send(job).is_ok());
+    round
+}
+
 fn submit(jobs: &mpsc::UnboundedSender<LaneJob>, sequences: RangeInclusive<u64>) -> Vec<Round> {
-    sequences
-        .map(|seq| {
-            let (resp, round) = oneshot::channel();
-            let entry = Entry {
-                seq,
-                cell: "cell".into(),
-                cell_epoch: 1,
-                txid: seq,
-                bytes: vec![1; 1024],
-            };
-            let job = LaneJob {
-                req: Arc::new(AppendReq {
-                    leader: "leader/00000000000000000000000000000001/generation".into(),
-                    epoch: 1,
-                    truncate_to: 0,
-                    entries: vec![entry],
-                }),
-                enqueued: mono_us(),
-                bytes: 1024,
-                resp,
-            };
-            assert!(jobs.send(job).is_ok());
-            round
-        })
-        .collect()
+    sequences.map(|seq| submit_one(jobs, seq, 1024)).collect()
+}
+
+/// Every round, in order from the first sequence on, reached the follower.
+async fn confirmed(case: &str, rounds: Vec<Round>, first: u64) -> anyhow::Result<()> {
+    for (round, seq) in rounds.into_iter().zip(first..) {
+        let answer = soon(case, round).await??;
+        assert_eq!(answer, Some((FOLLOWER.into(), seq)), "{case}, round {seq}");
+    }
+    Ok(())
 }
 
 /// A lane that finds three rounds in its queue.
@@ -189,31 +219,100 @@ async fn in_domain(work: impl Future<Output = anyhow::Result<()>>) -> anyhow::Re
     result?
 }
 
+async fn a_silent_follower_costs_one_limit(
+    follower: Follower,
+    hedge: HedgeMode,
+) -> anyhow::Result<()> {
+    let case = format!("{follower:?} with {hedge:?}");
+    let served = Follower::Answers(usize::MAX);
+    let mut lane = lane(BACKSTOP_MS, hedge, &[follower, served])?;
+    let mut first = std::mem::take(&mut lane.first);
+    let failed = first.split_off(usize::from(follower == Follower::Answers(1)));
+    confirmed(&case, first, 1).await?;
+    for round in failed {
+        assert_eq!(soon(&case, round).await??, None, "{case}");
+    }
+    // One dial failed all of them. A replay or a dial for each round would
+    // hold up a new ensemble for a limit every time.
+    assert_eq!(lane.dials.count.load(Ordering::SeqCst), 1, "{case}");
+    confirmed(&case, submit(&lane.jobs, 4..=4), 4).await?;
+    assert_eq!(lane.dials.count.load(Ordering::SeqCst), 2, "{case}");
+    drop(lane.jobs);
+    soon(&case, lane.task).await??;
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_silent_follower_costs_its_rounds_one_limit_and_the_next_dial_none() -> anyhow::Result<()>
 {
     in_domain(async {
-        for follower in SILENT {
-            for hedge in [HedgeMode::Fixed(0), HedgeMode::Fixed(20)] {
-                let case = format!("{follower:?} with {hedge:?}");
-                let served = Follower::Answers(usize::MAX);
-                let mut lane = lane(200, hedge, &[follower, served])?;
-                let answered = u64::from(follower == Follower::Answers(1));
-                for (round, seq) in std::mem::take(&mut lane.first).into_iter().zip(1..) {
-                    let expected = (seq <= answered).then(|| (FOLLOWER.to_string(), seq));
-                    assert_eq!(soon(&case, round).await??, expected, "{case}, round {seq}");
-                }
-                // One dial failed all of them. A replay or a dial for each
-                // round would hold up a new ensemble for a limit every time.
-                assert_eq!(lane.dials.count.load(Ordering::SeqCst), 1, "{case}");
-                let next = submit(&lane.jobs, 4..=4).pop().unwrap();
-                let confirmed = Some((FOLLOWER.to_string(), 4));
-                assert_eq!(soon(&case, next).await??, confirmed, "{case}");
-                assert_eq!(lane.dials.count.load(Ordering::SeqCst), 2, "{case}");
-                drop(lane.jobs);
-                soon(&case, lane.task).await??;
-            }
+        let cases = SILENT.into_iter().flat_map(|follower| {
+            [HedgeMode::Fixed(0), HedgeMode::Fixed(20)]
+                .map(|hedge| a_silent_follower_costs_one_limit(follower, hedge))
+        });
+        futures_util::future::try_join_all(cases).await?;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_slow_follower_that_keeps_answering_is_not_silent() -> anyhow::Result<()> {
+    in_domain(async {
+        let pause = Duration::from_millis(BACKSTOP_MS / 4);
+        let mut lane = lane(BACKSTOP_MS, HedgeMode::Fixed(0), &[Follower::Slow(pause)])?;
+        let mut rounds = std::mem::take(&mut lane.first);
+        rounds.extend(submit(&lane.jobs, 4..=8));
+        // The last frame does not fit into the socket before the follower has
+        // read all the others, and that takes longer than one limit.
+        rounds.push(submit_one(&lane.jobs, 9, 64 << 10));
+        confirmed("a slow follower", rounds, 1).await?;
+        assert_eq!(lane.dials.count.load(Ordering::SeqCst), 1);
+        drop(lane.jobs);
+        soon("the lane", lane.task).await??;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_stream_that_ends_is_dialed_again_only_for_work() -> anyhow::Result<()> {
+    in_domain(async {
+        let served = Follower::Answers(usize::MAX);
+        for answers in [1, 3] {
+            let case = format!("{answers} answers");
+            let followers = [Follower::Leaves(answers), served];
+            let mut lane = lane(BACKSTOP_MS, HedgeMode::Fixed(0), &followers)?;
+            confirmed(&case, std::mem::take(&mut lane.first), 1).await?;
+            // Give the lane time to see the end of the stream.
+            crate::asyncrt::sleep(Duration::from_millis(50)).await;
+            // Only rounds without an answer need another stream at once.
+            let dials = if answers < 3 { 2 } else { 1 };
+            assert_eq!(lane.dials.count.load(Ordering::SeqCst), dials, "{case}");
+            confirmed(&case, submit(&lane.jobs, 4..=4), 4).await?;
+            assert_eq!(lane.dials.count.load(Ordering::SeqCst), 2, "{case}");
+            drop(lane.jobs);
+            soon(&case, lane.task).await??;
         }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_follower_that_refuses_is_the_last_choice_for_a_while() -> anyhow::Result<()> {
+    in_domain(async {
+        let mut lane = lane(NEVER_MS, HedgeMode::Fixed(0), &[Follower::Refuses])?;
+        for round in std::mem::take(&mut lane.first) {
+            assert_eq!(soon("a refused round", round).await??, None);
+        }
+        let now = mono_ms();
+        let health = lane.health.lock().unwrap();
+        assert!(health.doubtful(FOLLOWER, now));
+        assert!(!health.quarantined(FOLLOWER, now), "it can serve others");
+        drop(health);
+        drop(lane.jobs);
+        soon("the lane", lane.task).await??;
         Ok(())
     })
     .await
@@ -225,7 +324,7 @@ async fn a_stop_ends_every_wait_for_a_silent_follower() -> anyhow::Result<()> {
         for follower in SILENT {
             let case = format!("{follower:?}");
             // No limit can pass here, so only the stop can end the wait.
-            let lane = lane(3_600_000, HedgeMode::Fixed(0), &[follower])?;
+            let lane = lane(NEVER_MS, HedgeMode::Fixed(0), &[follower])?;
             let dialed = async {
                 while lane.dials.count.load(Ordering::SeqCst) == 0 {
                     crate::asyncrt::sleep(Duration::from_millis(1)).await;
@@ -245,7 +344,7 @@ async fn a_stop_ends_every_wait_for_a_silent_follower() -> anyhow::Result<()> {
 #[tokio::test]
 async fn a_dial_that_hangs_reaches_the_eviction_backstop() -> anyhow::Result<()> {
     in_domain(async {
-        let lane = lane(3_600_000, HedgeMode::Fixed(0), &[Follower::NeverUpgrades])?;
+        let lane = lane(NEVER_MS, HedgeMode::Fixed(0), &[Follower::NeverUpgrades])?;
         let dialed = async {
             while lane.dials.count.load(Ordering::SeqCst) == 0 {
                 crate::asyncrt::sleep(Duration::from_millis(1)).await;

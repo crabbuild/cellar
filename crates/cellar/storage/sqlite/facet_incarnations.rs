@@ -33,6 +33,23 @@ pub(crate) fn current(scope: &str, name: &str) -> anyhow::Result<Option<String>>
     }
 }
 
+/// Refuse to delete a facet while its parent has a transaction open. The
+/// facet's rows go at once, and a rollback would not bring them back.
+pub(crate) fn ensure_no_transaction(scope: &str) -> anyhow::Result<()> {
+    let committed = dbs(|databases| {
+        let databases = databases.borrow();
+        databases
+            .get(scope)
+            .map(|cell| cell.connection.is_autocommit())
+    });
+    anyhow::ensure!(
+        committed.ok_or_else(|| anyhow::anyhow!("no db for {scope}"))?,
+        "facets.delete: {scope} has an open transaction, and a rollback cannot bring a deleted \
+         facet back. Call delete() after the transaction commits"
+    );
+    Ok(())
+}
+
 /// Give `name` a new incarnation. The caller proves this write durable before
 /// it deletes a row of the old one.
 ///
@@ -40,12 +57,9 @@ pub(crate) fn current(scope: &str, name: &str) -> anyhow::Result<Option<String>>
 /// and keep rows that the incarnation it named already wrote elsewhere.
 pub(crate) fn replace(scope: &str, name: &str) -> anyhow::Result<()> {
     use cellar_native::sql::Value;
-    let sample = sync_sample(scope)?.ok_or_else(|| anyhow::anyhow!("no db for {scope}"))?;
-    anyhow::ensure!(
-        !sample.in_transaction,
-        "facets.delete: {scope} has an open transaction, and a rollback cannot bring a deleted \
-         facet back. Call delete() after the transaction commits"
-    );
+    ensure_no_transaction(scope)?;
+    // An unfinished write cursor would hold this write's commit back.
+    sync_sample(scope)?;
     if !exists(scope)? {
         system_sql_schema(
             scope,

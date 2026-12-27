@@ -46,6 +46,16 @@ impl CoverageCache {
         self.entries.insert(key, txid);
     }
 
+    /// Forget that a deletion covered this stream. One that opens again has
+    /// rows of its own to prove.
+    pub fn reopen(&mut self, cell: &str, epoch: u64) {
+        if let Some(known) = self.entries.get_mut(&(cell.to_owned(), epoch)) {
+            if *known == u64::MAX {
+                *known = 0;
+            }
+        }
+    }
+
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.entries.len()
@@ -75,6 +85,19 @@ mod tests {
         assert_eq!(cache.get(&("Counter:a".into(), 1)), Some(&9));
         assert_eq!(cache.get(&("Counter:a".into(), 2)), None);
         assert_eq!(cache.insertion_order.len(), 2);
+    }
+
+    #[test]
+    fn a_stream_that_opens_again_keeps_only_a_proved_watermark() {
+        let mut cache = CoverageCache::new(2);
+        cache.remember("Counter:deleted", 1, u64::MAX);
+        cache.remember("Counter:reloaded", 1, 8);
+        for cell in ["Counter:deleted", "Counter:reloaded", "Counter:new"] {
+            cache.reopen(cell, 1);
+        }
+        assert_eq!(cache.get(&("Counter:deleted".into(), 1)), Some(&0));
+        assert_eq!(cache.get(&("Counter:reloaded".into(), 1)), Some(&8));
+        assert_eq!(cache.get(&("Counter:new".into(), 1)), None);
     }
 
     #[test]

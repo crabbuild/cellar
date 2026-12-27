@@ -3014,6 +3014,7 @@ impl LtxRepl {
             if self.stop.is_stopped() || close_incomplete {
                 (false, close_incomplete)
             } else {
+                self.covered_by_cell.lock().unwrap().reopen(cell, epoch);
                 cells.insert((cell.to_string(), epoch), handle.clone());
                 (true, false)
             }
@@ -4039,8 +4040,9 @@ impl LtxRepl {
     /// position staged at the close bounds every row a capture can ship from
     /// this handle, so crediting it releases every such batch. No undrained
     /// tail is recorded, because a fold would upload the deleted rows again.
-    /// [`Self::discard`] must not credit the same way: a reset cell's
-    /// acknowledged rows still need that fold.
+    /// The rows also count as covered, so no bundle stays and no graceful stop
+    /// leaves its log open for them. [`Self::discard`] must not credit the same
+    /// way: a reset cell's acknowledged rows still need that fold.
     pub(crate) fn delete_local(&self, cell: &str, epoch: u64) {
         let removed = self
             .cells
@@ -4061,6 +4063,7 @@ impl LtxRepl {
                 epoch, "deleted stream has no staged position; its shipped batches stay retained"
             ),
         }
+        self.note_covered(cell, epoch, u64::MAX);
     }
 
     fn remove_local(&self, cell: &str, epoch: u64, preserve_local: bool) {
