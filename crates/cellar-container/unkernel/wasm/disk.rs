@@ -10,30 +10,71 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-pub(super) const SIZE: u64 = 1 << 32;
+#[cfg(test)]
+const SIZE: u64 = 1 << 32;
+const MAX_TEMPLATE: usize = 8192;
 const PAGE: usize = 4096;
+#[cfg(test)]
 const MAX_PAGES: usize = 2048;
 const REGION: u32 = 256;
 const ZERO: [u8; PAGE] = [0; PAGE];
 
 type Pages = BTreeMap<u32, Box<[u8; PAGE]>>;
 
-pub(super) struct Template(Pages);
+/// The same logical capacity can have different ext4 metadata and UUIDs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::unkernel) struct Profile {
+    pub(super) bytes: u64,
+    digest: [u8; 32],
+}
+
+impl Profile {
+    fn new(bytes: u64, digest: [u8; 32]) -> Result<Self> {
+        ensure!(
+            (1 << 30..=32u64 << 30).contains(&bytes) && bytes.is_multiple_of(1 << 30),
+            "expected a 1–32 GiB data disk"
+        );
+        Ok(Self { bytes, digest })
+    }
+
+    pub(in crate::unkernel) fn encode(self) -> Vec<u8> {
+        let mut key = self.bytes.to_le_bytes().to_vec();
+        key.extend_from_slice(&self.digest);
+        key
+    }
+
+    pub(in crate::unkernel) fn decode(bytes: &[u8]) -> Result<Self> {
+        ensure!(bytes.len() == 40, "invalid data disk identity");
+        Self::new(
+            u64::from_le_bytes(bytes[..8].try_into()?),
+            bytes[8..].try_into()?,
+        )
+    }
+}
+
+pub(super) struct Template(Pages, pub(super) Profile);
 
 impl Template {
     pub(super) fn parse(gzip: &[u8]) -> Result<Self> {
         let mut bytes = Vec::new();
-        GzDecoder::new(gzip).take(4 << 20).read_to_end(&mut bytes)?;
+        let limit = 24 + MAX_TEMPLATE * (8 + PAGE);
+        ensure!(gzip.len() <= limit, "oversize data disk template");
+        GzDecoder::new(gzip)
+            .take(limit as u64 + 1)
+            .read_to_end(&mut bytes)?;
         ensure!(
             bytes.len() >= 24
                 && &bytes[..8] == b"KWSPARS1"
-                && u64::from_le_bytes(bytes[8..16].try_into()?) == SIZE
                 && u32::from_le_bytes(bytes[16..20].try_into()?) == PAGE as u32,
             "invalid kwdata geometry"
         );
+        let profile = Profile::new(
+            u64::from_le_bytes(bytes[8..16].try_into()?),
+            Sha256::digest(gzip).into(),
+        )?;
         let count = u32::from_le_bytes(bytes[20..24].try_into()?) as usize;
         ensure!(
-            count <= MAX_PAGES && bytes.len() == 24 + count * (8 + PAGE),
+            count <= MAX_TEMPLATE && bytes.len() == 24 + count * (8 + PAGE),
             "invalid kwdata length"
         );
         let (indices, data) = bytes[24..].split_at(count * 8);
@@ -43,11 +84,12 @@ impl Template {
         for (index, page) in indices.iter().zip(data) {
             let n = u64::from_le_bytes(*index);
             ensure!(
-                n < SIZE / PAGE as u64 && pages.insert(n as u32, Box::new(*page)).is_none(),
+                n < profile.bytes / PAGE as u64
+                    && pages.insert(n as u32, Box::new(*page)).is_none(),
                 "invalid kwdata page"
             );
         }
-        Ok(Self(pages))
+        Ok(Self(pages, profile))
     }
 }
 
@@ -57,13 +99,15 @@ pub(in crate::unkernel) const MAX_VOLUME_MIB: usize = 256;
 /// move pages in later regions. Only materialized pages consume storage.
 #[derive(Clone)]
 pub(in crate::unkernel) struct Disk {
+    pub(in crate::unkernel) profile: Profile,
     pages: Arc<Mutex<Pages>>,
     limit: usize,
 }
 
 impl Disk {
-    pub(in crate::unkernel) fn new(mib: usize) -> Self {
+    pub(in crate::unkernel) fn new(mib: usize, profile: Profile) -> Self {
         Self {
+            profile,
             pages: Default::default(),
             limit: mib * REGION as usize,
         }
@@ -93,7 +137,7 @@ impl Disk {
         );
         let first = u32::from_le_bytes(header[..4].try_into()?);
         ensure!(
-            first.is_multiple_of(REGION) && u64::from(first) < SIZE / PAGE as u64,
+            first.is_multiple_of(REGION) && u64::from(first) < self.profile.bytes / PAGE as u64,
             "invalid disk offset"
         );
         let mut pages = self.pages.lock().unwrap();
@@ -161,7 +205,9 @@ impl Data {
         write: bool,
     ) -> Result<()> {
         ensure!(
-            offset as u64 <= SIZE && bytes.len() as u64 <= SIZE - offset as u64,
+            self.disk.profile == self.template.1
+                && offset as u64 <= self.disk.profile.bytes
+                && bytes.len() as u64 <= self.disk.profile.bytes - offset as u64,
             "invalid data disk range"
         );
         let mut pages = self.disk.pages.lock().unwrap();
@@ -201,23 +247,59 @@ impl Data {
 mod tests {
     use super::*;
 
+    const BASE: Profile = Profile {
+        bytes: SIZE,
+        digest: [0; 32],
+    };
+
+    #[test]
+    fn sparse_high_offsets_survive_region_restore() -> Result<()> {
+        for gib in [1u64, 8, 16, 32] {
+            let profile = Profile::new(gib << 30, [7; 32])?;
+            assert_eq!(Profile::decode(&profile.encode())?, profile);
+            let mut data = Data {
+                template: Arc::new(Template(Pages::new(), profile)),
+                disk: Disk::new(1, profile),
+            };
+            let end = usize::try_from(profile.bytes)?;
+            data.transfer(end - 1, &mut [9], true)?;
+            assert!(data.transfer(end, &mut [0], true).is_err());
+            let restored = Disk::new(1, profile);
+            data.disk.finish(|digest, header, bytes| {
+                assert_eq!(bytes.len(), PAGE);
+                restored.load_region(&header, &bytes, &digest)
+            })?;
+            data.disk = restored;
+            let mut value = [0];
+            data.transfer(end - 1, &mut value, false)?;
+            assert_eq!(value, [9]);
+            data.template = Arc::new(Template(Pages::new(), BASE));
+            assert!(data.transfer(0, &mut value, false).is_err());
+        }
+        assert!(Profile::new(33 << 30, [0; 32]).is_err());
+        assert!(Profile::new(1, [0; 32]).is_err());
+        Ok(())
+    }
+
     #[test]
     fn sparse_overlay_round_trip_and_reclamation() -> Result<()> {
-        let template = Arc::new(Template(BTreeMap::from([(1, Box::new([7; PAGE]))])));
+        let template = Arc::new(Template(BTreeMap::from([(1, Box::new([7; PAGE]))]), BASE));
         let mut data = Data {
             template,
-            disk: Disk::new(8),
+            disk: Disk::new(8, BASE),
         };
         let mut buf = [0; 4];
         data.transfer(PAGE - 2, &mut buf, false)?;
         assert_eq!(buf, [0, 0, 7, 7]);
         data.transfer(PAGE - 2, &mut [1, 2, 3, 4], true)?;
-        let restored = Disk::new(8);
+        let restored = Disk::new(8, BASE);
         data.disk.finish(|digest, header, mut bytes| {
             assert_eq!(bytes.len(), 2 * PAGE);
             restored.load_region(&header, &bytes, &digest)?;
             bytes[0] ^= 1;
-            assert!(Disk::new(8).load_region(&header, &bytes, &digest).is_err());
+            assert!(Disk::new(8, BASE)
+                .load_region(&header, &bytes, &digest)
+                .is_err());
             Ok(())
         })?;
         data.disk = restored;
@@ -233,8 +315,8 @@ mod tests {
     fn filling_a_hole_preserves_later_region_digests() -> Result<()> {
         let regions = |fill| -> Result<Vec<Vec<u8>>> {
             let data = Data {
-                template: Arc::new(Template(Pages::new())),
-                disk: Disk::new(16),
+                template: Arc::new(Template(Pages::new(), BASE)),
+                disk: Disk::new(16, BASE),
             };
             for n in 0..=MAX_PAGES {
                 data.transfer(n * PAGE, &mut [1], true)?;
@@ -261,8 +343,8 @@ mod tests {
     #[test]
     fn quota_counts_distinct_changes() -> Result<()> {
         let data = Data {
-            template: Arc::new(Template(Pages::new())),
-            disk: Disk::new(8),
+            template: Arc::new(Template(Pages::new(), BASE)),
+            disk: Disk::new(8, BASE),
         };
         for n in 0..MAX_PAGES {
             data.transfer(n * PAGE, &mut [1], true)?;

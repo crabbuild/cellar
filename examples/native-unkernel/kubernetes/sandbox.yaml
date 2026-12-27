@@ -1,0 +1,89 @@
+# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: cellar-linux
+spec:
+  accessModes: [ReadWriteOncePod]
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cellar-linux
+spec:
+  podSelector:
+    matchLabels:
+      app: cellar-linux
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress: []
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cellar-linux
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: cellar-linux
+  template:
+    metadata:
+      labels:
+        app: cellar-linux
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 120
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: sandbox
+          image: cellar-sandbox:local
+          imagePullPolicy: Never
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: "1"
+              memory: 2Gi
+            limits:
+              cpu: "4"
+              memory: 4Gi
+          env:
+            - name: CELLAR_SANDBOX_TOKEN_FILE
+              value: /run/credentials/token
+            - name: CELLAR_SANDBOX_KEY_FILE
+              value: /run/credentials/key
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: temporary
+              mountPath: /tmp
+            - name: credentials
+              mountPath: /run/credentials
+              readOnly: true
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: cellar-linux
+        - name: temporary
+          emptyDir:
+            sizeLimit: 1Gi
+        - name: credentials
+          secret:
+            secretName: cellar-linux
+            defaultMode: 0440

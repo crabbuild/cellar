@@ -1,0 +1,104 @@
+// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+//! Check cancellation, hardware syscall exits, accounting and guest retirement.
+mod host;
+use anyhow::{ensure, Context as _, Result};
+use cellar::sdk::{http::Response, Cell, Context, HandlerFuture, Invocation, Output};
+use cellar_container::{
+    unkernel::{CommandTimeout, Config, Image, Job, RuntimeLimits, Unkernel},
+    Ownership,
+};
+use host::{Host, CLASS};
+use serde_json::json;
+use std::{sync::Arc, time::Duration};
+
+struct Probe(Arc<Unkernel>, Arc<Image>, usize);
+
+impl Cell for Probe {
+    fn invoke(self: Arc<Self>, ctx: Context, event: Invocation) -> HandlerFuture<Output> {
+        Box::pin(async move {
+            if !matches!(event, Invocation::Fetch(_)) {
+                return Ok(Output::Done);
+            }
+            let mut exits = Vec::new();
+            let mut elapsed = Vec::new();
+            let busy =
+                Job::new(["sh", "-ec", "while :; do :; done"]).timeout(Duration::from_secs(2));
+            let error = self.0.run(&ctx, busy).await.unwrap_err();
+            ensure!(
+                error.is::<CommandTimeout>() && self.0.active_guests() == 0,
+                "failed to retire timed-out native guest: {error:#}"
+            );
+            for _ in 0..self.2 {
+                let before = cellar::asyncrt::instant();
+                let start = self.1.native_syscalls();
+                let script = "test ! -e /tmp/prior; echo x >/tmp/prior; uname -s; \
+                              i=0; while [ $i -lt 1000 ]; do i=$((i+1)); done; echo $i";
+                let output = self.0.run(&ctx, Job::new(["sh", "-ec", script])).await?;
+                elapsed.push(before.elapsed().as_micros());
+                ensure!(
+                    output.exit_code == 0
+                        && output.stdout == b"Linux\n1000\n"
+                        && output.stderr.is_empty(),
+                    "unexpected response {output:?}"
+                );
+                let n = self.1.native_syscalls() - start;
+                ensure!(
+                    n > 0 && self.0.active_guests() == 0,
+                    "guest did not run and retire on hardware"
+                );
+                exits.push(n);
+            }
+            let usage = self.0.resource_usage().context("missing governor")?;
+            ensure!(usage.peak_memory_bytes == 288 << 20 && usage.memory_bytes == 0);
+            ensure!(usage.guests == 0 && usage.vcpus == 0);
+            Ok(Output::Http(
+                Response::from_json(
+                    &json!({"engine":"hvf","syscall_exits":exits,"boot_run_retire_us":elapsed,
+                        "cache_hit": self.1.cache_hit(), "peak_reserved_bytes": usage.peak_memory_bytes}),
+                )?
+                .into_http(&ctx)?,
+            ))
+        })
+    }
+}
+
+#[allow(clippy::disallowed_methods)] // CLI setup
+fn main() -> Result<()> {
+    let kernel = std::fs::read(
+        std::env::args_os()
+            .nth(1)
+            .context("supply set R smp.wasm")?,
+    )?;
+    let rounds = std::env::args()
+        .nth(2)
+        .unwrap_or_else(|| "2".into())
+        .parse::<usize>()?;
+    ensure!((2..=50).contains(&rounds), "expected 2 to 50 guests");
+    let image = Arc::new(match std::env::args_os().nth(3) {
+        Some(dir) => Image::compile_hvf_cached(&kernel, std::path::Path::new(&dir))?,
+        None => Image::compile_hvf(&kernel)?,
+    });
+    ensure!(!image.rewrite_cache_hit());
+    let cfg = Config::wasmtime(CLASS, image.clone(), Ownership::LocalChecksAndExpiry)?
+        .limits(1, 256, Duration::from_secs(90))?
+        .resource_limits(RuntimeLimits::default().total_memory_mib(288).max_vcpus(1))?;
+    let runtime = Arc::new(Unkernel::new(cfg));
+    let directory = tempfile::tempdir()?;
+    let result = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let host = Host::start(directory.path().into(), 1, 200, move || {
+                Arc::new(Probe(runtime.clone(), image.clone(), rounds))
+            })
+            .await?;
+            let out = host.call("hardware", "POST", Default::default()).await;
+            host.shutdown().await?;
+            out
+        })?;
+    cellar::cli_output::Output::new(cellar::cli_output::Format::Text)
+        .line(format_args!("{result}"))?;
+    Ok(())
+}

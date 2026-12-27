@@ -91,23 +91,48 @@ impl Cell for Fixture {
                 step if step.starts_with("handoff-") => {
                     transfer::invoke(&context, self.as_ref(), step).await?;
                 }
-                phase @ ("smp" | "smp-recover") => {
-                    let script =
-                        "cat /sys/devices/system/cpu/online; grep -c ^processor /proc/cpuinfo";
-                    let mut ws = if phase == "smp" {
+                phase if phase.starts_with("smp-") => {
+                    let (step, count) = phase.rsplit_once('-').context("missing SMP profile")?;
+                    let count = count.parse::<u32>()?;
+                    ensure!(matches!(step, "smp-start" | "smp-recover"));
+                    ensure!(matches!(count, 2 | 4 | 8 | 16));
+                    let mut ws = if step == "smp-start" {
                         provider.create_workspace(&context, "parallel").await?
                     } else {
                         take()?
                     };
-                    let output = command(&mut ws, &context, script).await?;
+                    let prefix = if step == "smp-start" {
+                        "echo parent >/tmp/owner"
+                    } else {
+                        "test \"$(cat /tmp/owner)\" = parent"
+                    };
+                    let script = format!(
+                        "{prefix}; cat /sys/devices/system/cpu/online; grep -c ^processor /proc/cpuinfo"
+                    );
+                    let output = command(&mut ws, &context, &script).await?;
                     ensure!(
-                        output == b"0-1\n2\n",
+                        output == format!("0-{}\n{count}\n", count - 1).as_bytes(),
                         "online: {:?}",
                         String::from_utf8_lossy(&output)
                     );
-                    if phase == "smp" {
+                    if step == "smp-start" {
                         db.put_json("smp_online", &json!(output))?;
                         ws.hibernate(&context).await?;
+                        let mut child = ws.fork(&context, "smp-child").await?;
+                        ensure!(
+                            command(
+                                &mut child,
+                                &context,
+                                "cat /tmp/owner; echo child > /tmp/owner"
+                            )
+                            .await?
+                                == b"parent\n"
+                        );
+                        child.hibernate(&context).await?;
+                        ensure!(
+                            command(&mut child, &context, "cat /tmp/owner").await? == b"child\n"
+                        );
+                        child.delete(&context).await?;
                         keep(ws);
                     } else {
                         ensure!(db.get_json("smp_online")? == Some(json!(output)));
@@ -604,9 +629,19 @@ async fn workspace_smp() -> Result<()> {
     ensure!(
         Image::compile_with_cpus(&data, 0).is_err() && Image::compile_with_cpus(&data, 17).is_err()
     );
-    let image = Arc::new(Image::compile_with_cpus(&data, 2)?);
+    run_smp(&data, 2).await?;
+    if std::env::var_os("CELLAR_UNKERNEL_SMP_MATRIX").is_some() {
+        for count in [4, 8, 16] {
+            run_smp(&data, count).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn run_smp(data: &[u8], count: u32) -> Result<()> {
+    let image = Arc::new(Image::compile_with_cpus(data, count)?);
     let limits = cellar_container::unkernel::RuntimeLimits::default()
-        .max_vcpus(2)
+        .max_vcpus(count as usize)
         .total_memory_mib(512);
     let provider = Unkernel::new(
         Config::wasmtime("Counter", image, Ownership::LocalChecksAndExpiry)?
@@ -626,8 +661,8 @@ async fn workspace_smp() -> Result<()> {
         })
         .await?;
     let result = async {
-        step(&address, "smp").await?;
-        step(&address, "smp-recover").await
+        step(&address, &format!("smp-start-{count}")).await?;
+        step(&address, &format!("smp-recover-{count}")).await
     }
     .await;
     let shutdown = close(node).await;
@@ -635,7 +670,7 @@ async fn workspace_smp() -> Result<()> {
     shutdown?;
     ensure!(provider.active_guests() == 0);
     let usage = provider.resource_usage().unwrap();
-    ensure!(usage.peak_vcpus == 2 && usage.peak_checkpoint_bytes > 0);
+    ensure!(usage.peak_vcpus == count as usize && usage.peak_checkpoint_bytes > 0);
     ensure!(usage.vcpus == 0 && usage.memory_bytes == 0);
     Ok(())
 }

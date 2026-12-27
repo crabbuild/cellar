@@ -2,15 +2,15 @@
 
 use super::{
     checkpoint::{self, Commit},
-    Base, Workspace,
+    Base, Batch, Completed, Workspace,
 };
-use crate::unkernel::{gateway, job::LIMITS, wasm::Boot, Job, JobGuest, Run, Session, Unkernel};
-use crate::{values::field, Adapter, Operation};
+use crate::unkernel::{gateway, job::LIMITS, wasm::Boot, JobGuest, Run, Session, Unkernel};
+use crate::{Adapter, Operation};
 use anyhow::{Context as _, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use cellar::{
     asyncrt,
-    sdk::{containers::ExecOutput, CellIdentity, Context, Storage},
+    sdk::{CellIdentity, Context, Storage},
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -165,16 +165,21 @@ impl Workspace {
         context: &Context,
         db: &Storage,
         guest: Arc<JobGuest>,
-        job: Job,
+        batch: Batch,
         linked: bool,
-    ) -> Result<(crate::Session, ExecOutput)> {
+    ) -> Result<(crate::Session, Completed)> {
         let authority = context.container_provider_authority()?;
         let session = self.session(context, &guest).await?;
-        let command = job.prepare()?;
         if linked {
-            gateway::ready(&session, context, self.head.generation != 0, job.gateway).await?;
+            gateway::ready(
+                &session,
+                context,
+                self.head.generation != 0,
+                batch.first.gateway,
+            )
+            .await?;
         }
-        for (path, data) in job.files {
+        for (path, data) in &batch.first.files {
             session
                 .execute(
                     context,
@@ -185,12 +190,7 @@ impl Workspace {
                 .await?;
         }
         self.head.check(db)?;
-        let value = job.io.execute(&session, context, command).await?;
-        let output = ExecOutput {
-            exit_code: value["exit_code"].as_i64().context("missing exit code")?,
-            stdout: STANDARD.decode(field(&value, "stdout")?)?,
-            stderr: STANDARD.decode(field(&value, "stderr")?)?,
-        };
+        let output = batch.run(&session, context, &guest).await?;
         authority.check(context)?;
         Ok((session, output))
     }
@@ -200,20 +200,20 @@ impl Workspace {
         context: &Context,
         db: &Storage,
         guest: Arc<JobGuest>,
-        job: Job,
+        batch: Batch,
         base: Option<Arc<Base>>,
         driver: Option<gateway::Driver<'_>>,
-    ) -> Result<(ExecOutput, Option<Commit>)> {
+    ) -> Result<(Completed, Option<Commit>)> {
         let authority = context.container_provider_authority()?;
-        let online = job.gateway;
-        let run = self.dispatch(context, db, guest.clone(), job, driver.is_some());
+        let online = batch.first.gateway;
+        let run = self.dispatch(context, db, guest.clone(), batch, driver.is_some());
         let (session, output) = match driver {
             Some(driver) => {
                 Box::pin(driver.run_checked(context, run, || self.head.check(db))).await?
             }
             None => run.await?,
         };
-        if output.exit_code != 0 {
+        if output.commands.iter().any(|value| value.exit_code != 0) {
             return Ok((output, None));
         }
         if online {

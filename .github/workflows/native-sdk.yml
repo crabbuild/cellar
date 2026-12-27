@@ -136,6 +136,8 @@ jobs:
           python3 tools/qualification/unkernel/compare.py --scratch "$(mktemp -d)" --rounds 20 \
             > "$RUNNER_TEMP/paired.json"
           jq -e '(.runs | keys) == ["cellar","wasmkernel"] and
+            all(.summary[]; .observations == 40 and .shell_loop_us.p50 > 0 and
+                .mean_peak_mib > 0 and .mean_cpu_seconds > 0) and
             all(.runs[]; length == 2 and all(.[]; (.samples | length) == 20 and .peak_rss_bytes > 0))' \
             "$RUNNER_TEMP/paired.json"
           jq '.summary' "$RUNNER_TEMP/paired.json"
@@ -144,13 +146,24 @@ jobs:
           name: unkernel-paired-release
           path: ${{ runner.temp }}/paired.json
           if-no-files-found: error
+      - name: Compare optimized serial and default kernel compilation across process restarts
+        run: |
+          python3 tools/qualification/unkernel/codegen.py --scratch "$(mktemp -d)" > "$RUNNER_TEMP/codegen.json"
+          jq '.runs[] | del(.samples)' "$RUNNER_TEMP/codegen.json"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: unkernel-codegen-release
+          path: ${{ runner.temp }}/codegen.json
+          if-no-files-found: error
   unkernel_soak:
     if: inputs.mode == 'linux-soak' || inputs.mode == 'qualification' || startsWith(inputs.mode, 'linux-release')
     name: Repeated native guest lifecycles and worker retirement
     runs-on: ubuntu-22.04
     timeout-minutes: ${{ startsWith(inputs.mode, 'linux-release') && 330 || 120 }}
     env:
-      SOAK_PROFILE: ${{ startsWith(inputs.mode, 'linux-release') && 'release' || 'debug' }}
+      # Each confined job compiles the kernel inside its own namespace.
+      # Use optimized Wasmtime with the same worker CPU and wall limits.
+      SOAK_PROFILE: release
       CELLAR_UNKERNEL_SOAK_SECONDS: ${{ startsWith(inputs.mode, 'linux-release') && '7200' || '900' }}
     steps:
       - uses: actions/checkout@v6
@@ -160,10 +173,14 @@ jobs:
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal
           python3 tools/qualification/unkernel/fetch.py
-          profile=dev
-          if [ "$SOAK_PROFILE" = release ]; then profile=release; fi
-          cargo build --locked --profile "$profile" -j2 -p cellar-container --features unkernel-wasmtime \
-            --example unkernel-bench --example unkernel-worker
+          cargo build --locked --profile "$SOAK_PROFILE" -j2 -p cellar-container --features unkernel-wasmtime \
+            --example unkernel-bench --example unkernel-worker --example unkernel-confined
+      - name: Exercise a fresh Linux namespace per offline command
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y bubblewrap
+          /usr/bin/time -v "target/$SOAK_PROFILE/examples/unkernel-confined" "$PWD/tools/qualification/unkernel/unkernel.wasm" \
+            "$(mktemp -d)" 180 --self-test
       - name: Check process retirement and repeated resident-host cycles
         env:
           CELLAR_UNKERNEL_TEMPLATES: "1"
@@ -207,6 +224,8 @@ jobs:
   unkernel_sandbox:
     if: inputs.mode == 'linux-sandbox' || inputs.mode == 'qualification' || inputs.mode == 'linux-release'
     name: Fleet-managed Linux sandboxes and CLI
+    env:
+      CELLAR_COMPONENT_PROBE: target/debug/examples/unkernel-component
     runs-on: ubuntu-22.04
     timeout-minutes: 75
     steps:
@@ -217,13 +236,22 @@ jobs:
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal
           python3 tools/qualification/unkernel/fetch.py
-          cargo build --locked -p cellar-main -p cellar-container --features cellar-container/unkernel-wasmtime \
+          cargo build --locked -p cellar-main -p cellar-container --features cellar-container/unkernel-component-probe --example unkernel-component \
             --bin cellar --example unkernel-sandbox --example unkernel-worker
           cargo build --locked -p cellar-admin --bin cellar-dashboard
       - name: Run the client against two host processes in sequence
         run: python3 examples/native-unkernel/sandbox_smoke.py
       - name: Restart the CLI host with metered children and verify failure without fallback
         run: python3 examples/native-unkernel/sandbox_smoke.py --worker target/debug/examples/unkernel-worker
+      - name: Check sparse 32 GiB volume persistence, rollback and template mismatch
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CELLAR_UNKERNEL_TEST_DISK="$RUNNER_TEMP/large.kw"
+          python3 tools/qualification/unkernel/data_disk.py 32 "$CELLAR_UNKERNEL_TEST_DISK"
+          cargo test --locked -p cellar-container --features unkernel-wasmtime --test unkernel -- \
+            --ignored --exact multi_chunk_volume_survives_restart_and_restore | tee "$RUNNER_TEMP/volumes.log"
+          grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/volumes.log"
       - name: Recover a sandbox on a surviving fleet node
         env:
           CELLAR_LINUX_LEASE_STORE: ${{ runner.temp }}/linux-leases.sqlite
@@ -339,6 +367,14 @@ jobs:
           python3 tools/qualification/unkernel/fetch.py
           cargo build --locked -p cellar-container --features unkernel-wasmtime --example unkernel-governor
           cargo test --locked -p cellar-container --features unkernel-wasmtime --lib governor
+      - name: Qualify SMP fork, isolation and clean-page reuse at 2, 4, 8 and 16 vCPUs
+        env:
+          CELLAR_UNKERNEL_SMP_MATRIX: "1"
+        run: |
+          set -euo pipefail
+          cargo test --locked -p cellar-container --features unkernel-wasmtime --test unkernel -- \
+            --ignored --exact workspaces::workspace_smp | tee "$RUNNER_TEMP/smp.log"
+          grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/smp.log"
       - name: Run concurrent cells with and without admission limits
         run: |
           export CELLAR_UNKERNEL_CACHE="$(mktemp -d)"

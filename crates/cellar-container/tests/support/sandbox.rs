@@ -45,6 +45,45 @@ pub(super) async fn invoke(provider: &Unkernel, ctx: &Context, phase: &str) -> R
             ensure!(sb.generation() == 2);
             sb.hibernate().await?;
         }
+        "sdk-batch" => {
+            let mut group = provider.sandbox(ctx, "batch").await?;
+            ensure!(group.run_parallel(Vec::new()).await.is_err());
+            ensure!(group
+                .run_parallel(vec![shell("true"), shell("true").gateway()])
+                .await
+                .is_err());
+            let outputs=group.run_parallel(vec![
+                shell("touch /tmp/first; while [ ! -e /tmp/second ]; do sleep 0.05; done; echo one").timeout(Duration::from_secs(8)),
+                shell("touch /tmp/second; while [ ! -e /tmp/first ]; do sleep 0.05; done; echo two").timeout(Duration::from_secs(8))
+            ]).await?;
+            ensure!(
+                outputs.len() == 2
+                    && outputs[0].stdout == b"one\n"
+                    && outputs[1].stdout == b"two\n"
+                    && group.generation() == 1
+            );
+            let failed = group
+                .run_parallel(vec![shell("rm /tmp/first"), shell("exit 9")])
+                .await?;
+            ensure!(
+                failed[0].exit_code == 0 && failed[1].exit_code == 9 && group.generation() == 1
+            );
+            ensure!(group.stat_file("/tmp/first").await?.size == 0);
+            let (server, reply) = group
+                .run_tcp(
+                    shell("printf 'hello' | timeout 8 nc -l -p 7000"),
+                    7000,
+                    b"payload".to_vec(),
+                    5,
+                )
+                .await?;
+            ensure!(
+                server.exit_code == 0 && reply == b"hello" && server.stdout == b"payload",
+                "{server:?}"
+            );
+            ensure!(group.generation() == 2);
+            group.delete().await?;
+        }
         "sdk-file" => {
             let mut file = provider.sandbox(ctx, "transfer").await?;
             let path = "/tmp/binary file";
@@ -162,7 +201,7 @@ async fn sandbox_sdk_end_to_end() -> Result<()> {
     let image = image()?;
     let directory = tempfile::tempdir()?;
     for phases in [
-        &["sdk-stream", "sdk-errors", "sdk-file"][..],
+        &["sdk-stream", "sdk-errors", "sdk-file", "sdk-batch"][..],
         &["sdk-restart", "sdk-disposable"],
     ] {
         let provider = provider(image.clone(), Duration::from_secs(15))?;
