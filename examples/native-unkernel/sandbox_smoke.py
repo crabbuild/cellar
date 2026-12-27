@@ -5,6 +5,7 @@ import argparse
 import base64
 from contextlib import contextmanager
 import json
+import hashlib
 import os
 from pathlib import Path
 import secrets
@@ -61,6 +62,19 @@ def run(cli, host, root, worker):
     node = dict(env, CELLAR_SANDBOX_KEY=secrets.token_hex(32), CELLAR_UNKERNEL_CACHE=str(cache))
     if worker:
         node["CELLAR_SANDBOX_WORKER"] = str(worker)
+    service = host.name == "cellar-sandboxd"
+    def rotate(permissions):
+        grant = {"subject": "alice", "cell": "project",
+                 "token_sha256": hashlib.sha256(token.encode()).hexdigest(),
+                 "permissions": permissions}
+        stage = root / "next-grants"
+        stage.write_text(json.dumps([grant]))
+        stage.replace(root / "grants")
+    full = ["inspect", "create", "execute", "fork", "hibernate", "upload", "download", "destroy"]
+    if service:
+        assert worker
+        rotate(full)
+        node["CELLAR_SANDBOX_GRANTS_FILE"] = str(root / "grants")
     directory = root / "cells"
     data = bytes(range(256)) * 384
     source = root / "source"
@@ -87,6 +101,16 @@ def run(cli, host, root, worker):
         first = call("create", "main")
         assert first["generation"] == 0
         call("create", "main", refused=True)
+        if service:
+            project = url
+            url = project.removesuffix("project") + "other"
+            call("create", "main", refused=True)
+            url = project
+            rotate(["inspect"])
+            assert call("inspect", "main")["generation"] == 0
+            call("destroy", "main", refused=True)
+            call("exec", "main", "--", "true", refused=True)
+            rotate(full)
         call("--epoch", str(first["epoch"] + 1), "destroy", "main", refused=True)
         uploaded = call("upload", "main", source, "/tmp/item")
         assert uploaded["generation"] == 1

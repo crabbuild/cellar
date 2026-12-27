@@ -256,8 +256,10 @@ jobs:
           rustup toolchain install "$RUST_VERSION" --profile minimal
           python3 tools/qualification/unkernel/fetch.py
           cargo build --locked -p cellar-main -p cellar-container --features cellar-container/unkernel-component-probe --example unkernel-component \
-            --bin cellar --example unkernel-sandbox --example unkernel-worker
+            --bin cellar --bin cellar-sandboxd --example unkernel-sandbox --example unkernel-worker
           cargo build --locked -p cellar-admin --bin cellar-dashboard
+      - name: Verify per-cell tokens, live rotation and restart with supervised guests
+        run: env -u CELLAR_COMPONENT_PROBE python3 examples/native-unkernel/sandbox_smoke.py --host target/debug/cellar-sandboxd --worker target/debug/examples/unkernel-worker
       - name: Verify sandbox CLI recovery after graceful restart and forced host exit
         run: python3 examples/native-unkernel/sandbox_smoke.py
       - name: Restart the CLI host with metered children and verify failure without fallback

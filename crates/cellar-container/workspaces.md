@@ -238,3 +238,26 @@ uses fresh databases. Concurrent cloud clients require separate qualification.
 
 See the [runnable example](../../examples/native-unkernel/README.md#fork-and-recover-a-linux-workspace)
 and [runtime options](unkernel.md#virtual-cpus).
+
+### Private sandbox service
+
+Build `cargo build --locked -p cellar-container --features unkernel-wasmtime --bin cellar-sandboxd --example unkernel-worker`.
+Run `cellar-sandboxd DATA_DIRECTORY` with these host settings for trusted workloads.
+
+| Setting | Purpose |
+| --- | --- |
+| `CELLAR_SANDBOX_KERNEL`, `CELLAR_UNKERNEL_CACHE` | Pinned Wasm file and private absolute compiler cache |
+| `CELLAR_SANDBOX_WORKER` | Absolute companion path, required for execution and file transfers |
+| `CELLAR_SANDBOX_KEY_FILE` | Durable checkpoint key as 64 hex digits |
+| `CELLAR_SANDBOX_GRANTS_FILE` | Absolute path to a private JSON array, reloaded for each request |
+| `CELLAR_SANDBOX_TLS_BIND` | Optional private IP and port for TLS 1.3, with PEM chain and key in `CELLAR_SANDBOX_TLS_CERT_FILE` and `CELLAR_SANDBOX_TLS_KEY_FILE` |
+
+Each grant has a `subject`, a `cell`, a `token_sha256` hex digest of a random bearer token and a `permissions` array.
+Choose from `create`, `inspect`, `execute`, `upload`, `download`, `fork`, `hibernate` and `destroy`.
+Execution can access every guest file. Grant it only to trusted users of the entire cell.
+Rotate by atomically replacing the file. Previously admitted operations may finish.
+
+Use the existing Rust client or `cellar sandbox --endpoint` with the printed URL, replacing `project` with the authorized cell.
+The service accepts POST at `/v1/{cell}` and reports liveness at `/healthz`.
+HTTP stays on numeric loopback. TLS proxies into that same authenticated local listener.
+The [smoke test](../../examples/native-unkernel/sandbox_smoke.py) exercises live rotation and process recovery.
