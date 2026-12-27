@@ -255,8 +255,28 @@ impl Cell for Fixture {
                             .await?;
                         ensure!(output.exit_code == 0 && output.stdout == b"base");
                     }
+                    ensure!(provider
+                        .sandbox_from_template(&context, "derived", "missing")
+                        .await
+                        .is_err());
+                    ensure!(provider.workspace(&context, "derived").await.is_err());
+                    let mut derived = provider
+                        .sandbox_from_template(&context, "derived", "base")
+                        .await?;
+                    ensure!(derived.generation() == 1 && provider.active_guests() == 0);
+                    ensure!(provider
+                        .sandbox_from_template(&context, "derived", "base")
+                        .await
+                        .is_err());
+                    let (_, objects, _) = db.sql(
+                        "SELECT COUNT(DISTINCT artifact) FROM unkernel_workspace_parts",
+                        &[],
+                    )?;
+                    ensure!(objects[0][0] == 1);
                     provider.delete_template(&context, "base").await?;
                     ensure!(provider.load_template(&context, "base").await.is_err());
+                    ensure!(derived.read_file("/tmp/state", 4).await? == b"base");
+                    derived.delete().await?;
                     let (_, rows, _) =
                         db.sql("SELECT COUNT(*) FROM unkernel_workspace_parts", &[])?;
                     ensure!(rows[0][0] == 0);

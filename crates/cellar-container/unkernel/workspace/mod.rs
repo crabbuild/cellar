@@ -56,8 +56,9 @@ impl Config {
 }
 
 #[derive(Clone, Copy)]
-enum Claim {
+enum Claim<'a> {
     Create,
+    FromTemplate(&'a str),
     Recover,
     Open,
 }
@@ -75,7 +76,7 @@ impl Unkernel {
         self.claim(context, name, Claim::Recover).await
     }
 
-    async fn claim(&self, context: &Context, name: &str, claim: Claim) -> Result<Workspace> {
+    async fn claim(&self, context: &Context, name: &str, claim: Claim<'_>) -> Result<Workspace> {
         super::volume::validate(name)?;
         let authority = context.container_provider_authority()?;
         Codec::workspace(&self.host.config, context, "")?;

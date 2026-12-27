@@ -250,10 +250,9 @@ impl Guest {
                 );
             }
             if self.prepared {
-                // Only run_prepared uses this private one-command guest. Its
-                // lifetime is bounded by the job, shutdown and the hard expiry.
-                // Keep the supervisor's entrypoint channel pending instead of
-                // launching another sleep process in the restored Linux VM.
+                // Template setup, clones and workspaces own their lifetimes.
+                // Leave the entrypoint channel pending and seed each guest
+                // before running user code, including on a cold boot.
                 self.initialize_clone().await?;
                 self.env
                     .set(tty::env(opts)?)

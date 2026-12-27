@@ -26,6 +26,25 @@ impl Unkernel {
             workspace: self.claim(context, name, Claim::Open).await?,
         })
     }
+
+    /// Create a new sandbox from a template saved in this cell. The new
+    /// name starts at generation one and shares the committed artifact until
+    /// its first write. A missing template or occupied name fails without
+    /// replacing any owner. First use authenticates the checkpoint before boot.
+    pub async fn sandbox_from_template<'a>(
+        &self,
+        context: &'a Context,
+        name: &str,
+        template: &str,
+    ) -> Result<Sandbox<'a>> {
+        super::super::volume::validate(template)?;
+        Ok(Sandbox {
+            context,
+            workspace: self
+                .claim(context, name, Claim::FromTemplate(template))
+                .await?,
+        })
+    }
 }
 
 impl<'a> Sandbox<'a> {

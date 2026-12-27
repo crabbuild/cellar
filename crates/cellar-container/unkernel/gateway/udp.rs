@@ -26,6 +26,10 @@ struct Flow<'a> {
 pub(super) struct Udp<'a>(Vec<Flow<'a>>);
 
 impl<'a> Udp<'a> {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub async fn send(
         &mut self,
         context: &Context,

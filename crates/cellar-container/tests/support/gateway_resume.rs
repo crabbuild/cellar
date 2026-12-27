@@ -12,6 +12,7 @@ fn shell(script: &str) -> Job {
 }
 
 pub(super) async fn invoke(root: &Root, context: &Context, phase: &str) -> Result<()> {
+    let started = cellar::asyncrt::instant();
     let provider = &root.0;
     let mut parts = phase.split('-').skip(1);
     let action = parts.next().unwrap();
@@ -121,6 +122,31 @@ pub(super) async fn invoke(root: &Root, context: &Context, phase: &str) -> Resul
             verify(child.run(context, shell(offline)).await?, b"ready")?;
             child.delete(context).await?;
         }
+        "derived" => {
+            let mut sandbox = provider
+                .sandbox_from_template(context, "trial", "packages")
+                .await?;
+            ensure!(sandbox.generation() == 1 && provider.active_guests() == 0);
+            let stats = provider.network_stats(context)?;
+            let command = format!(
+                "test \"$(cat /tmp/base)\" = ready; if nslookup mirror.test; then exit 12; fi >/dev/null 2>&1; {query} > /tmp/base; cat /tmp/base"
+            );
+            verify(sandbox.run(shell(&command).gateway()).await?, b"answer")?;
+            let after = provider.network_stats(context)?;
+            ensure!(after.denied > stats.denied && after.tcp_connections == 0);
+            ensure!(sandbox.generation() == 2);
+        }
+        "reopen" => {
+            let mut sandbox = provider.sandbox(context, "trial").await?;
+            ensure!(sandbox.generation() == 2);
+            ensure!(sandbox
+                .run(shell(&query).gateway())
+                .await
+                .unwrap_err()
+                .is::<Validation>());
+            ensure!(sandbox.read_file("/tmp/base", 6).await? == b"answer");
+            sandbox.delete().await?;
+        }
         "saved" => {
             let template = provider.load_template(context, "packages").await?;
             verify(
@@ -154,15 +180,36 @@ pub(super) async fn invoke(root: &Root, context: &Context, phase: &str) -> Resul
         }
         _ => anyhow::bail!("unexpected gateway step"),
     }
+    eprintln!(
+        "gateway {action} completed in {:?}",
+        cellar::asyncrt::instant().saturating_duration_since(started)
+    );
     Ok(())
+}
+
+fn kernel() -> Result<Arc<Image>> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tools/qualification/unkernel/unkernel.wasm");
+    Ok(Arc::new(Image::compile(&std::fs::read(path)?)?))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires the pinned unkernel kernel"]
 async fn gateway_templates_and_durable_workspaces() -> Result<()> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tools/qualification/unkernel/unkernel.wasm");
-    let image = Arc::new(Image::compile(&std::fs::read(path)?)?);
+    exercise_gateway(kernel()?).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "runs two concurrent Linux gateway lifecycles with the pinned kernel"]
+async fn gateway_under_load() -> Result<()> {
+    let image = kernel()?;
+    // Share only the compiled image. Both instances must drain on failure.
+    let (left, right) = tokio::join!(exercise_gateway(image.clone()), exercise_gateway(image));
+    left?;
+    right
+}
+
+async fn exercise_gateway(image: Arc<Image>) -> Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let datagrams = UdpSocket::bind("127.0.0.1:0").await?;
     let tcp = listener.local_addr()?.port();
@@ -196,7 +243,7 @@ async fn gateway_templates_and_durable_workspaces() -> Result<()> {
     };
     let echo = async {
         let mut buf = [0; 64];
-        for _ in 0..3 {
+        for _ in 0..4 {
             let (n, sender) = datagrams.recv_from(&mut buf).await?;
             ensure!(&buf[..n] == b"question");
             datagrams.send_to(b"answer", sender).await?;
@@ -214,9 +261,11 @@ async fn gateway_templates_and_durable_workspaces() -> Result<()> {
             (Some(both), &["template", "clone", "setup", "attach"][..]),
             (
                 Some(policy),
-                &["recover", "narrowed", "rollback", "fork", "saved"],
+                &[
+                    "recover", "narrowed", "rollback", "fork", "derived", "saved",
+                ],
             ),
-            (None, &["revoked"]),
+            (None, &["revoked", "reopen"]),
         ] {
             let mut config =
                 Config::wasmtime("Counter", image.clone(), Ownership::LocalChecksAndExpiry)?

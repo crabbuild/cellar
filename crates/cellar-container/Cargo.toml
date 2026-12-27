@@ -15,12 +15,12 @@ path = "lib.rs"
 
 [features]
 unkernel = ["tokio/process"]
-unkernel-wasmtime = ["dep:smoltcp", "dep:hickory-proto", "dep:aes-gcm", "dep:flate2", "dep:wasmtime", "wasmtime/cache", "dep:wasmparser", "dep:wasm-encoder"]
+unkernel-wasmtime = ["dep:smoltcp", "dep:hickory-proto", "dep:ring", "dep:flate2", "dep:wasmtime", "wasmtime/cache", "dep:wasmparser", "dep:wasm-encoder"]
 
 [dependencies]
 smoltcp = { workspace = true, optional = true }
 hickory-proto = { workspace = true, optional = true }
-aes-gcm = { workspace = true, optional = true }
+ring = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 wasmparser = { workspace = true, optional = true }
 wasm-encoder = { workspace = true, optional = true }
@@ -53,6 +53,7 @@ serde_json.workspace = true
 tokio = { workspace = true, features = ["sync", "net", "io-util"] }
 
 [dev-dependencies]
+aes-gcm.workspace = true
 rcgen.workspace = true
 tar.workspace = true
 tracing.workspace = true

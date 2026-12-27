@@ -28,7 +28,7 @@ pub(super) struct Head {
 }
 
 impl Head {
-    pub fn claim(db: &Storage, name: &str, epoch: u64, claim: Claim) -> Result<Self> {
+    pub fn claim(db: &Storage, name: &str, epoch: u64, claim: Claim<'_>) -> Result<Self> {
         let lease = id()?;
         // Fixed-width text preserves ordering over the entire unsigned range.
         let epoch = format!("{epoch:016x}");
@@ -51,9 +51,19 @@ impl Head {
                 name TEXT PRIMARY KEY, artifact TEXT NOT NULL)",
                 &[],
             )?;
+            let mut args = vec![name.into(), epoch.clone().into(), lease.clone().into()];
             let sql = match claim {
                 Claim::Create => {
                     "INSERT INTO unkernel_workspaces VALUES(?1,?2,?3,0,'')
+                    RETURNING generation,artifact"
+                }
+                Claim::FromTemplate(template) => {
+                    // Pin the same immutable artifact in this transaction.
+                    // A missing source must never create a blank workspace.
+                    args.push(template.into());
+                    "INSERT INTO unkernel_workspaces
+                    SELECT ?1,?2,?3,1,artifact FROM unkernel_workspace_templates
+                    WHERE name=?4 ON CONFLICT(name) DO NOTHING
                     RETURNING generation,artifact"
                 }
                 Claim::Recover => {
@@ -66,10 +76,7 @@ impl Head {
                     WHERE epoch<=?2 RETURNING generation,artifact"
                 }
             };
-            let (_, rows, _) = db.sql(
-                sql,
-                &[name.into(), epoch.clone().into(), lease.clone().into()],
-            )?;
+            let (_, rows, _) = db.sql(sql, &args)?;
             let row = rows.first().context(WorkspaceFenced)?;
             let generation = row[0].as_i64().context("invalid workspace generation")?;
             let artifact = row[1].as_str().context("invalid workspace artifact")?;

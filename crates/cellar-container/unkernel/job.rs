@@ -513,7 +513,9 @@ impl Unkernel {
             boot: super::wasm::Boot {
                 disk: volume.as_ref().map(|v| v.disk.clone()),
                 restore,
-                prepared,
+                // A template is already supervised by its setup job. Keep
+                // the default long-lived entrypoint out of the snapshot.
+                prepared: setup || prepared,
                 network: job
                     .network
                     .as_ref()

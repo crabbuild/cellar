@@ -43,6 +43,10 @@ pub(super) struct Tcp<'a> {
 }
 
 impl<'a> Tcp<'a> {
+    pub fn is_empty(&self) -> bool {
+        self.flows.is_empty()
+    }
+
     pub fn new(link: &mut Link) -> Result<Self> {
         let mut config = Config::new(link.mac().into());
         config.random_seed = asyncrt::rng("unkernel.gateway.tcp").next_u64();

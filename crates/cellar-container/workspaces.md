@@ -140,6 +140,13 @@ Idle guests retire after 30 seconds by default, on slot pressure or at the
 guest lifetime limit. Set `Config::workspace_idle_timeout` to zero for
 immediate retirement.
 
+Use `compute.sandbox_from_template(ctx, "trial", "base").await?` to start a
+durable sandbox from a template saved in the same cell. The destination
+must be new. A missing template or occupied name leaves existing claims
+unchanged. The sandbox starts at generation one. After a restart, reopen
+it with `compute.sandbox(ctx, "trial").await?`. First use checks the
+checkpoint before boot. Each online command uses the current policy.
+
 Forks and durable templates share the committed artifact.
 A new successful command writes a full replacement. Budget SQLite and replica
 capacity for each retained generation. Deleting the last reference releases

@@ -73,34 +73,28 @@ pub(in crate::unkernel) async fn ready(
     } else {
         "/usr/lib/kw/net wait"
     };
-    configure(session, context, script).await?;
-    if online {
-        configure(
-            session,
-            context,
-            r#"PATH=/run/kw-lower/bin
-            ip -4 addr show eth0 | grep -q 'inet 10[.]77[.]0[.]2/24 '
-            ip route | grep -q '^default via 10[.]77[.]0[.]1 '
-            grep -q '^nameserver 10[.]77[.]0[.]1$' /etc/resolv.conf"#,
-        )
-        .await
+    // Keep DHCP and verification (or offline teardown) in one guest
+    // invocation. The shell runs with -e, so a failed lease aborts setup.
+    let finish = if online {
+        r#"PATH=/run/kw-lower/bin
+        ip -4 addr show eth0 | grep -q 'inet 10[.]77[.]0[.]2/24 '
+        ip route | grep -q '^default via 10[.]77[.]0[.]1 '
+        grep -q '^nameserver 10[.]77[.]0[.]1$' /etc/resolv.conf"#
     } else {
-        down(session, context).await
-    }
+        DOWN
+    };
+    configure(session, context, &format!("{script}\n{finish}")).await
 }
+
+const DOWN: &str = r#"PATH=/run/kw-lower/bin
+    ip addr flush dev eth0
+    ip link set eth0 down
+    rm -f /etc/resolv.conf
+    : > /etc/resolv.conf
+    if ip route | grep -q 'dev eth0'; then exit 81; fi"#;
 
 pub(in crate::unkernel) async fn down(session: &Session, context: &Context) -> Result<()> {
     // The host has already dropped the forwarding driver. Clear the guest's
     // configuration too so an offline clone doesn't inherit a usable route.
-    configure(
-        session,
-        context,
-        r#"PATH=/run/kw-lower/bin
-        ip addr flush dev eth0
-        ip link set eth0 down
-        rm -f /etc/resolv.conf
-        : > /etc/resolv.conf
-        if ip route | grep -q 'dev eth0'; then exit 81; fi"#,
-    )
-    .await
+    configure(session, context, DOWN).await
 }
