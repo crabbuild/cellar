@@ -49,12 +49,39 @@ impl Cell for Probe {
                 );
                 exits.push(n);
             }
+            // The only copy of this data is in guest tmpfs. Retire the
+            // VM before every restore so warm reuse cannot satisfy the test.
+            let before = self.1.native_syscalls();
+            let mut original = self.0.create_workspace(&ctx, "hardware-parent").await?;
+            let save = Job::new([
+                "sh",
+                "-ec",
+                "head -c 65536 /dev/zero >/tmp/state; printf parent >>/tmp/state",
+            ]);
+            ensure!(original.run(&ctx, save).await?.exit_code == 0);
+            original.hibernate(&ctx).await?;
+            let mut fork = original.fork(&ctx, "hardware-child").await?;
+            let update=Job::new(["sh","-ec","test $(wc -c </tmp/state) -eq 65542; test $(tail -c 6 /tmp/state) = parent; echo child >/tmp/state"]);
+            ensure!(fork.run(&ctx, update).await?.exit_code == 0);
+            fork.hibernate(&ctx).await?;
+            drop(fork);
+            let mut fork = self.0.workspace(&ctx, "hardware-child").await?;
+            let read = fork.run(&ctx, Job::new(["cat", "/tmp/state"])).await?;
+            ensure!(read.exit_code == 0 && read.stdout == b"child\n");
+            fork.delete(&ctx).await?;
+            let read = original
+                .run(&ctx, Job::new(["tail", "-c", "6", "/tmp/state"]))
+                .await?;
+            ensure!(read.exit_code == 0 && read.stdout == b"parent");
+            original.delete(&ctx).await?;
+            let durable_exits = self.1.native_syscalls() - before;
+            ensure!(durable_exits > 0 && self.0.active_guests() == 0);
             let usage = self.0.resource_usage().context("missing governor")?;
             ensure!(usage.peak_memory_bytes == 288 << 20 && usage.memory_bytes == 0);
             ensure!(usage.guests == 0 && usage.vcpus == 0);
             Ok(Output::Http(
                 Response::from_json(
-                    &json!({"engine":"hvf","syscall_exits":exits,"boot_run_retire_us":elapsed,
+                    &json!({"engine":"hvf","syscall_exits":exits,"durable_syscall_exits":durable_exits,"boot_run_retire_us":elapsed,
                         "cache_hit": self.1.cache_hit(), "peak_reserved_bytes": usage.peak_memory_bytes}),
                 )?
                 .into_http(&ctx)?,
@@ -75,12 +102,17 @@ fn main() -> Result<()> {
         .unwrap_or_else(|| "2".into())
         .parse::<usize>()?;
     ensure!((2..=50).contains(&rounds), "expected 2 to 50 guests");
-    let image = Arc::new(match std::env::args_os().nth(3) {
-        Some(dir) => Image::compile_hvf_cached(&kernel, std::path::Path::new(&dir))?,
-        None => Image::compile_hvf(&kernel)?,
-    });
+    let image = Arc::new(
+        match std::env::args_os().nth(3) {
+            Some(dir) => Image::compile_hvf_cached(&kernel, std::path::Path::new(&dir))?,
+            None => Image::compile_hvf(&kernel)?,
+        }
+        .with_hvf_checkpoints()?,
+    );
     ensure!(!image.rewrite_cache_hit());
     let cfg = Config::wasmtime(CLASS, image.clone(), Ownership::LocalChecksAndExpiry)?
+        .checkpoint_key([37; 32])
+        .workspace_idle_timeout(Duration::ZERO)?
         .limits(1, 256, Duration::from_secs(90))?
         .resource_limits(RuntimeLimits::default().total_memory_mib(288).max_vcpus(1))?;
     let runtime = Arc::new(Unkernel::new(cfg));

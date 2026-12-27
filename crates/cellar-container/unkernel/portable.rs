@@ -47,16 +47,17 @@ impl Codec {
         let identity = context.identity().context(Validation)?;
         ensure!(identity.class == config.class, Validation);
         let image = config.runtime.image().context(Validation)?;
-        ensure!(!image.hardware(), Validation);
+        ensure!(image.checkpoints(), Validation);
         let mut binding = serde_json::to_vec(&(
             MAGIC,
-            super::wasm::KERNEL_HASH,
+            image.digest(),
             image.root_id(),
             config.memory_mib,
             &identity.class,
             scope,
             name,
         ))?;
+        image.bind_backend(&mut binding);
         if image.virtual_cpus() > 1 {
             binding.extend_from_slice(b"\0cpus\0");
             binding.extend_from_slice(&image.virtual_cpus().to_le_bytes());

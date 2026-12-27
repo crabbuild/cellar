@@ -51,6 +51,10 @@ pub struct Image {
     initial: Vec<(usize, Vec<u8>)>,
     cache_hit: bool,
     rewrite_hit: bool,
+    digest: &'static str,
+    hardware_checkpoints: bool,
+    #[cfg(feature = "unkernel-hvf")]
+    profile: Profile,
 }
 
 impl Image {
@@ -112,6 +116,46 @@ impl Image {
 
     pub(in crate::unkernel) fn hardware(&self) -> bool {
         self.hardware
+    }
+
+    /// Opt in to experimental single-vCPU checkpoint recovery on the
+    /// digest-pinned HVF profile. Restoring opens a new VM and copies RAM
+    /// into its original mapping. No native backend state is deserialized.
+    #[cfg(feature = "unkernel-hvf")]
+    pub fn with_hvf_checkpoints(mut self) -> Result<Self> {
+        ensure!(
+            self.profile == Profile::Hardware
+                && self.cpus == 1
+                && self.kernel.get_export("kw_resume").is_some()
+                && self.kernel.get_export("kw_abi_version").is_some()
+                && self
+                    .kernel
+                    .imports()
+                    .any(|i| i.name() == "wasm_snapshot_point"),
+            "hardware kernel lacks checkpoint support"
+        );
+        self.hardware_checkpoints = true;
+        Ok(self)
+    }
+
+    pub(in crate::unkernel) fn checkpoints(&self) -> bool {
+        !self.hardware || self.hardware_checkpoints
+    }
+
+    pub(in crate::unkernel) fn digest(&self) -> &'static str {
+        self.digest
+    }
+
+    pub(in crate::unkernel) fn bind_backend(&self, binding: &mut Vec<u8>) {
+        #[cfg(feature = "unkernel-hvf")]
+        if self.profile == Profile::Hardware {
+            use wasmkernel_lane::contract::{KW_ABI_VERSION, WKCPU_VERSION};
+            binding.extend_from_slice(b"\0hvf-aarch64\0");
+            binding.extend_from_slice(&KW_ABI_VERSION.to_le_bytes());
+            binding.extend_from_slice(&WKCPU_VERSION.to_le_bytes());
+        }
+        #[cfg(not(feature = "unkernel-hvf"))]
+        let _ = binding;
     }
 
     /// Compile the digest-pinned set R SMP kernel for one disposable Apple
@@ -367,6 +411,10 @@ impl Image {
             template: template.context("missing kwdata template")?,
             initial,
             rewrite_hit,
+            digest: expected,
+            hardware_checkpoints: false,
+            #[cfg(feature = "unkernel-hvf")]
+            profile,
             cache_hit: cache.is_some_and(|c| c.cache_hits() > 0),
         })
     }
@@ -470,7 +518,15 @@ impl Image {
         let stop = host.stop.clone();
         host.check_cpu()?;
         let resume = restore.is_some();
-        let dirty = host.dirty.clone();
+        // The rewritten module still imports flag memory. Keep it in
+        // the linker only for HVF. Disabling tracker access forces a full
+        // parked scan and a copying restore, which cannot remap RAM while
+        // the hypervisor owns its stage-two mapping.
+        let dirty = if self.hardware {
+            host.dirty.take()
+        } else {
+            host.dirty.clone()
+        };
         let state = Arc::new(Mutex::new(State {
             host,
             regs: [Val::I64(0); 4],
