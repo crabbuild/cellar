@@ -29,6 +29,8 @@ pub struct Job {
     #[cfg(feature = "unkernel-wasmtime")]
     pub(super) volume: Option<String>,
     #[cfg(feature = "unkernel-wasmtime")]
+    input: Option<super::wasm::Input>,
+    #[cfg(feature = "unkernel-wasmtime")]
     network: Option<String>,
     #[cfg(feature = "unkernel-wasmtime")]
     pub(super) gateway: bool,
@@ -49,12 +51,38 @@ impl Job {
             #[cfg(feature = "unkernel-wasmtime")]
             volume: None,
             #[cfg(feature = "unkernel-wasmtime")]
+            input: None,
+            #[cfg(feature = "unkernel-wasmtime")]
             network: None,
             #[cfg(feature = "unkernel-wasmtime")]
             gateway: false,
             #[cfg(feature = "unkernel-wasmtime")]
             grants: Vec::new(),
         }
+    }
+
+    /// Mount up to 128 immutable files (64 MiB total) at /mnt/input
+    /// for a fresh native guest. Supply simple file names and owned bytes.
+    /// The guest never sees a host filesystem path.
+    ///
+    /// ```
+    /// use cellar_container::unkernel::Job;
+    ///
+    /// fn main() -> anyhow::Result<()> {
+    ///     let job = Job::new(["cat", "/mnt/input/hello.txt"])
+    ///         .read_only_inputs([("hello.txt".to_owned(), b"hello".to_vec().into())])?;
+    ///     assert!(job.read_only_inputs([]).is_err());
+    ///     Ok(())
+    /// }
+    /// ```
+    #[cfg(feature = "unkernel-wasmtime")]
+    pub fn read_only_inputs(
+        mut self,
+        files: impl IntoIterator<Item = (String, bytes::Bytes)>,
+    ) -> Result<Self> {
+        ensure!(self.input.is_none(), Validation);
+        self.input = Some(super::wasm::Input::new(files)?);
+        Ok(self)
     }
 
     /// Run the launcher installed by `cellar image build`. Empty arguments select
@@ -148,7 +176,10 @@ impl Job {
     #[cfg(feature = "unkernel-wasmtime")]
     pub(super) fn validate_workspace(&self) -> Result<()> {
         ensure!(
-            self.volume.is_none() && self.network.is_none() && self.grants.is_empty(),
+            self.volume.is_none()
+                && self.input.is_none()
+                && self.network.is_none()
+                && self.grants.is_empty(),
             Validation
         );
         ensure!(
@@ -328,6 +359,7 @@ impl Unkernel {
         ensure!(
             (routes.is_empty()
                 && job.volume.is_none()
+                && job.input.is_none()
                 && job.network.is_none()
                 && job.io.is_default())
                 || matches!(self.host.config.runtime, super::Runtime::Wasmtime(_)),
@@ -371,6 +403,11 @@ impl Unkernel {
         if let Some(name) = &job.volume {
             hash.update(b"\xffvolume");
             hash.update(serde_json::to_vec(name)?);
+        }
+        #[cfg(feature = "unkernel-wasmtime")]
+        if let Some(input) = &job.input {
+            hash.update(b"\xffreadonly");
+            hash.update(input.digest);
         }
         #[cfg(feature = "unkernel-wasmtime")]
         if let Some(name) = &job.network {
@@ -448,6 +485,7 @@ impl Unkernel {
             ensure!(
                 matches!(self.host.config.runtime, super::Runtime::Wasmtime(_))
                     && job.volume.is_none()
+                    && job.input.is_none()
                     && job.grants.is_empty()
                     && job.network.is_none()
                     && (!job.gateway || setup || prepared),
@@ -511,6 +549,7 @@ impl Unkernel {
             workspace: None,
             #[cfg(feature = "unkernel-wasmtime")]
             boot: super::wasm::Boot {
+                input: job.input.clone(),
                 disk: volume.as_ref().map(|v| v.disk.clone()),
                 restore,
                 // A template is already supervised by its setup job. Keep
@@ -553,6 +592,19 @@ impl Unkernel {
                 )
                 .await?;
                 ensure!(interface["exit_code"] == 0, "guest Ethernet unavailable");
+            }
+            #[cfg(feature = "unkernel-wasmtime")]
+            if job.input.is_some() {
+                let script="mkdir -p /mnt/input; /usr/bin/kwbox 9p fs1 /mnt/input ro; grep -q ' /mnt/input 9p ro' /proc/mounts";
+                let mount = call(
+                    Operation::ExecOutput,
+                    json!({"options":{"cmd":["sh","-ec",script]},"max_bytes":4096}),
+                )
+                .await?;
+                ensure!(
+                    mount["exit_code"] == 0,
+                    "read-only input mount failed: {mount}"
+                );
             }
             #[cfg(feature = "unkernel-wasmtime")]
             if volume.is_some() {
