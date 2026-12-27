@@ -87,9 +87,12 @@ fn read(db: &Storage, name: &str, snapshot: &str, limit: usize) -> Result<Option
             let (SqlValue::Blob(header), SqlValue::Blob(bytes)) = (header, data) else {
                 anyhow::bail!("missing volume region")
             };
-            disk.as_ref()
-                .context("missing data disk profile")?
-                .load_region(header, bytes, key)?;
+            let mounted = disk.as_ref().context("missing data disk profile")?;
+            if limit <= 8 {
+                mounted.load_region(header, bytes, key)?;
+            } else {
+                mounted.attach(header, bytes, key, Some(db))?;
+            }
             manifest.update(key);
         }
         index += 1;
@@ -105,21 +108,22 @@ fn read(db: &Storage, name: &str, snapshot: &str, limit: usize) -> Result<Option
 // a snapshot always advances the current generation, never the snapshot's.
 fn replace(tx: &TransactionStorage, name: &str, expected: Option<i64>, disk: Disk) -> Result<()> {
     let db = tx.storage();
-    let (_, rows, _) = db.sql(
+    let mut prior = db.sql_cursor(
         "DELETE FROM unkernel_volumes WHERE name=? AND snapshot='' RETURNING generation",
         &[name.into()],
     )?;
-    let previous = match rows.first() {
-        Some(row) => {
-            let version = row[0].as_i64().context("invalid volume generation")?;
-            ensure!(
-                version > 0 && rows.iter().all(|r| r[0].as_i64() == Some(version)),
-                "invalid volume generation"
-            );
-            version
-        }
-        None => 0,
-    };
+    let mut previous = 0i64;
+    while let Some(row) = prior.next_raw()? {
+        let [SqlValue::Integer(version)] = row.as_slice() else {
+            anyhow::bail!("invalid volume generation")
+        };
+        ensure!(
+            *version > 0 && (previous == 0 || previous == *version),
+            "invalid volume generation"
+        );
+        previous = *version;
+    }
+    drop(prior);
     match expected {
         Some(version) => ensure!(version == previous, "volume changed during execution"),
         None => ensure!(previous > 0, "missing current volume"),
@@ -142,7 +146,20 @@ fn replace(tx: &TransactionStorage, name: &str, expected: Option<i64>, disk: Dis
     let mut header = disk.profile.encode();
     let mut manifest = Sha256::new().chain_update(&header);
     let mut part = 0i64;
-    disk.finish(|key, header, data| {
+    disk.publish(|key, payload| {
+        let Some((header, data)) = payload else {
+            // Reuse a previously verified immutable region without copying
+            // its payload back into SQLite. The old generation is fenced.
+            let mut hit = db.sql_cursor(
+                "SELECT 1 FROM unkernel_volume_chunks WHERE digest=?",
+                &[SqlValue::Blob(key.clone())],
+            )?;
+            ensure!(hit.next_raw()?.is_some(), "missing shared volume region");
+            drop(hit);
+            manifest.update(&key);
+            part += 1;
+            return insert_ref(part, key);
+        };
         // Avoid rewriting an existing chunk. Reject corrupt content even
         // when its key was present before this transaction.
         let values = [
