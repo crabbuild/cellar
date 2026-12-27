@@ -12,12 +12,16 @@ use serde_json::{json, Value};
 use std::{io, time::Duration};
 
 pub(super) async fn wait(client: &Client, port: u16, ms: u64) -> Result<()> {
+    connect(client, port, ms).await.map(drop)
+}
+
+async fn connect(client: &Client, port: u16, ms: u64) -> Result<super::vsock::Stream> {
     let timeout = Duration::from_millis(ms);
     let start = asyncrt::instant();
     asyncrt::timeout(timeout, async {
         loop {
             match tty::connect(client, port).await {
-                Ok(_) => return Ok(()),
+                Ok(socket) => return Ok(socket),
                 Err(e)
                     if e.downcast_ref::<io::Error>()
                         .is_some_and(|e| e.kind() == io::ErrorKind::ConnectionRefused) =>
@@ -33,6 +37,29 @@ pub(super) async fn wait(client: &Client, port: u16, ms: u64) -> Result<()> {
     })
     .await
     .context("guest port readiness timeout")?
+}
+
+impl super::Guest {
+    /// The readiness handshake is the data socket. Probing separately
+    /// would consume the sole accept of a one-shot server.
+    pub(in crate::unkernel) async fn exchange(
+        &self,
+        port: u16,
+        request: Vec<u8>,
+        length: usize,
+    ) -> Result<Vec<u8>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        asyncrt::timeout(Duration::from_secs(15), async {
+            let mut stream = connect(&self.client, port, 5000).await?;
+            let (mut read, mut write) = tokio::io::split(&mut stream);
+            let mut reply = vec![0; length];
+            futures_util::future::try_join(write.write_all(&request), read.read_exact(&mut reply))
+                .await?;
+            Ok::<_, anyhow::Error>(reply)
+        })
+        .await
+        .context("guest TCP exchange timeout")?
+    }
 }
 
 pub(super) async fn fetch(
