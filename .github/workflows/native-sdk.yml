@@ -261,6 +261,14 @@ jobs:
           python3 tools/qualification/unkernel/fetch.py
           cargo build --locked -p cellar-container --features unkernel-wasmtime --example unkernel-governor
           cargo test --locked -p cellar-container --features unkernel-wasmtime --lib governor
+      - name: Qualify SMP fork, isolation and clean-page reuse at 2, 4, 8 and 16 vCPUs
+        env:
+          CELLAR_UNKERNEL_SMP_MATRIX: "1"
+        run: |
+          set -euo pipefail
+          cargo test --locked -p cellar-container --features unkernel-wasmtime --test unkernel -- \
+            --ignored --exact workspaces::workspace_smp | tee "$RUNNER_TEMP/smp.log"
+          grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/smp.log"
       - name: Run concurrent cells with and without admission limits
         run: |
           export CELLAR_UNKERNEL_CACHE="$(mktemp -d)"
