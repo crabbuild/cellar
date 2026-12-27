@@ -87,13 +87,15 @@ impl Image {
         #[cfg(target_os = "macos")]
         {
             unsafe extern "C" {
+                // mach_init.h defines mach_task_self() as this process port.
+                static mut mach_task_self_: libc::mach_port_t;
                 fn mach_vm_copy(task: u32, source: u64, size: u64, dest: u64) -> i32;
             }
             // SAFETY: both mappings cover len bytes. Mach copies into this
             // task's existing region, using virtual copy for aligned pages.
             let status = unsafe {
                 mach_vm_copy(
-                    libc::mach_task_self_,
+                    mach_task_self_,
                     self.data.as_ptr() as u64,
                     len as u64,
                     dst as u64,

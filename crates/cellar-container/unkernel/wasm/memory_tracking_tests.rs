@@ -7,8 +7,8 @@ use wasmtime::{Config, Engine, Linker, MemoryType, Module, Store};
 // Run actual Wasm stores and bulk operations through the kernel rewriter.
 fn write_guest(engine: &Engine, ram: &SharedMemory, flags: &SharedMemory) -> Result<()> {
     use wasm_encoder::{
-        CodeSection, ExportKind, ExportSection, Function, GlobalSection, ImportSection,
-        Instruction::*, MemArg, MemArgTarget, TypeSection,
+        CodeSection, ExportKind, ExportSection, Function, ImportSection, Instruction::*, MemArg,
+        MemArgTarget, TypeSection,
     };
     let mut module = wasm_encoder::Module::new();
     let mut types = TypeSection::new();
@@ -30,9 +30,6 @@ fn write_guest(engine: &Engine, ram: &SharedMemory, flags: &SharedMemory) -> Res
     }
     module.section(&imports);
     module.section(wasm_encoder::FunctionSection::new().function(0));
-    let mut globals = GlobalSection::new();
-    dirty::globals(&mut globals);
-    module.section(&globals);
     module.section(ExportSection::new().export("run", ExportKind::Func, 0));
     let mut f = Function::new([]);
     for op in [

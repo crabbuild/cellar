@@ -120,6 +120,8 @@ impl Image {
         let mut module = wasm_encoder::Module::new();
         let mut exports = ExportSection::new();
         let mut scratch = 0;
+        let mut arities = Vec::new();
+        let mut params = Vec::new();
         let mut code = wasm_encoder::CodeSection::new();
         let mut functions = 0;
         // Share RAM within one guest, initialize it only at boot and carry
@@ -159,23 +161,39 @@ impl Image {
                     }
                     module.section(&imports);
                 }
-                Payload::GlobalSection(section) => {
+                Payload::TypeSection(section) if cpus == 1 => {
+                    let range = section.range();
+                    for ty in section.into_iter_err_on_gc_types() {
+                        arities.push(ty?.params().len() as u32);
+                    }
+                    module.section(&RawSection {
+                        id: 1,
+                        data: &bytes[range.start as usize..range.end as usize],
+                    });
+                }
+                Payload::FunctionSection(section) if cpus == 1 => {
+                    let range = section.range();
+                    for ty in section {
+                        params.push(arities[ty? as usize]);
+                    }
+                    module.section(&RawSection {
+                        id: 3,
+                        data: &bytes[range.start as usize..range.end as usize],
+                    });
+                }
+                Payload::GlobalSection(section) if cpus > 1 => {
                     use wasm_encoder::{ConstExpr, GlobalSection, GlobalType, ValType};
                     scratch = section.count();
                     let mut globals = GlobalSection::new();
                     RoundtripReencoder.parse_global_section(&mut globals, section)?;
-                    if cpus == 1 {
-                        super::dirty::globals(&mut globals);
-                    } else {
-                        globals.global(
-                            GlobalType {
-                                val_type: ValType::I64,
-                                mutable: true,
-                                shared: false,
-                            },
-                            &ConstExpr::i64_const(0),
-                        );
-                    }
+                    globals.global(
+                        GlobalType {
+                            val_type: ValType::I64,
+                            mutable: true,
+                            shared: false,
+                        },
+                        &ConstExpr::i64_const(0),
+                    );
                     module.section(&globals);
                 }
                 Payload::CodeSectionStart { count, .. } => functions = count,
@@ -183,7 +201,7 @@ impl Image {
                     // The first function initializes the shared memory before
                     // any secondary CPU starts.
                     if cpus == 1 {
-                        super::dirty::instrument(body, scratch, &mut code)?;
+                        super::dirty::instrument(body, params[code.len() as usize], &mut code)?;
                     } else if code.is_empty() {
                         code.raw(body.as_bytes());
                     } else {
@@ -589,15 +607,18 @@ fn task<'a>(
                 .context("missing IRQ address")?
                 .get(&mut store);
             state.lock().unwrap().host.irq = irq.unwrap_i64() as usize;
-            let fresh_restore = restore.is_some() && registers.len() == 2;
-            if !fresh_restore {
+            // The pinned uniprocessor start function only fills BSS
+            // with zeroes beyond the active segments. New RAM is already
+            // zeroed. Avoid touching almost 10 MiB of otherwise clean pages.
+            let single = registers.len() == 2;
+            if !single {
                 linux
                     .get_typed_func::<(), ()>(&mut store, "initialize")?
                     .call_async(&mut store, ())
                     .await?;
             }
             let entry = if let Some((memory, saved)) = restore {
-                let initialized = if fresh_restore {
+                let initialized = if single {
                     0
                 } else {
                     match linux

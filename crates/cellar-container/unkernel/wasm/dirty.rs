@@ -3,46 +3,47 @@
 //! Write barriers for the digest-pinned, single-CPU wasm32 kernel. Every
 //! Linux task imports the same second memory. One byte per 4 KiB page covers
 //! the entire wasm32 address space, independently of the guest's free map.
-//! Scratch globals are private to a Store. No barrier calls out or suspends.
+//! Scratch locals are private to a call. No barrier calls out or suspends.
 use anyhow::Result;
-use wasm_encoder::{
-    ConstExpr, Encode, GlobalSection, GlobalType, Instruction::*, MemArg, MemArgTarget, ValType,
-};
+use wasm_encoder::{Encode, Instruction::*, MemArg, MemArgTarget, ValType};
 use wasmparser::Operator;
 use wasmtime::SharedMemory;
 
 pub(super) const PAGES: u32 = 16;
 const SHIFT: i32 = 12;
 
-pub(super) fn globals(section: &mut GlobalSection) {
-    for (ty, zero) in [
-        (ValType::I32, ConstExpr::i32_const(0)), // destination
-        (ValType::I32, ConstExpr::i32_const(0)), // value or source
-        (ValType::I32, ConstExpr::i32_const(0)), // length
-        (ValType::I64, ConstExpr::i64_const(0)),
-        (ValType::F32, ConstExpr::f32_const(0.0.into())),
-        (ValType::F64, ConstExpr::f64_const(0.0.into())),
-    ] {
-        section.global(
-            GlobalType {
-                val_type: ty,
-                mutable: true,
-                shared: false,
-            },
-            &zero,
-        );
-    }
-}
-
 pub(super) fn instrument(
     body: wasmparser::FunctionBody<'_>,
-    addr: u32,
+    params: u32,
     code: &mut wasm_encoder::CodeSection,
 ) -> Result<()> {
     let original = body.as_bytes();
     let mut reader = body.get_operators_reader()?;
+    // Preserve parameter and local indices. Use locals rather than
+    // Store globals so the compiler can keep operands in registers.
+    let locals = body.get_locals_reader()?;
+    let groups = locals.get_count();
+    let declarations = (locals.original_position() - body.range().start) as usize;
+    let mut addr = params;
+    for local in locals {
+        addr += local?.0;
+    }
+    let mut start = (reader.original_position() - body.range().start) as usize;
     let mut out = Vec::new();
-    let mut start = 0;
+    (groups + 6).encode(&mut out);
+    out.extend_from_slice(&original[declarations..start]);
+    for ty in [
+        ValType::I32,
+        ValType::I32,
+        ValType::I32,
+        ValType::I64,
+        ValType::F32,
+        ValType::F64,
+    ] {
+        1u32.encode(&mut out);
+        ty.encode(&mut out);
+    }
+    let header = out.len();
     while !reader.eof() {
         let at = (reader.original_position() - body.range().start) as usize;
         let (arg, slot) = match reader.read()? {
@@ -61,23 +62,23 @@ pub(super) fn instrument(
                 // Mark [dst >> 12, ((dst + n - 1) >> 12) + 1).
                 // A zero-length operation at the memory limit is legal.
                 for op in [
-                    GlobalSet(addr + 2),
-                    GlobalSet(addr + 1),
-                    GlobalSet(addr),
-                    GlobalGet(addr + 2),
+                    LocalSet(addr + 2),
+                    LocalSet(addr + 1),
+                    LocalSet(addr),
+                    LocalGet(addr + 2),
                     If(wasm_encoder::BlockType::Empty),
-                    GlobalGet(addr),
+                    LocalGet(addr),
                     I32Const(SHIFT),
                     I32ShrU,
                     I32Const(1),
-                    GlobalGet(addr),
-                    GlobalGet(addr + 2),
+                    LocalGet(addr),
+                    LocalGet(addr + 2),
                     I32Add,
                     I32Const(1),
                     I32Sub,
                     I32Const(SHIFT),
                     I32ShrU,
-                    GlobalGet(addr),
+                    LocalGet(addr),
                     I32Const(SHIFT),
                     I32ShrU,
                     I32Sub,
@@ -85,9 +86,9 @@ pub(super) fn instrument(
                     I32Add,
                     MemoryFill(1),
                     End,
-                    GlobalGet(addr),
-                    GlobalGet(addr + 1),
-                    GlobalGet(addr + 2),
+                    LocalGet(addr),
+                    LocalGet(addr + 1),
+                    LocalGet(addr + 2),
                 ] {
                     op.encode(&mut out);
                 }
@@ -99,12 +100,15 @@ pub(super) fn instrument(
         };
         out.extend_from_slice(&original[start..at]);
         start = at;
-        GlobalSet(slot).encode(&mut out);
-        GlobalSet(addr).encode(&mut out);
+        LocalSet(slot).encode(&mut out);
         let last = (1 << arg.max_align) - 1;
         // Unaligned stores can span a page even with a natural alignment hint.
         for extra in [0, last].into_iter().take(if last == 0 { 1 } else { 2 }) {
-            GlobalGet(addr).encode(&mut out);
+            if extra == 0 {
+                LocalTee(addr).encode(&mut out);
+            } else {
+                LocalGet(addr).encode(&mut out);
+            }
             let offset = (arg.offset as i32).wrapping_add(extra);
             if offset != 0 {
                 I32Const(offset).encode(&mut out);
@@ -124,11 +128,15 @@ pub(super) fn instrument(
                 op.encode(&mut out);
             }
         }
-        GlobalGet(addr).encode(&mut out);
-        GlobalGet(slot).encode(&mut out);
+        LocalGet(addr).encode(&mut out);
+        LocalGet(slot).encode(&mut out);
     }
-    out.extend_from_slice(&original[start..]);
-    code.raw(&out);
+    if out.len() == header {
+        code.raw(original);
+    } else {
+        out.extend_from_slice(&original[start..]);
+        code.raw(&out);
+    }
     Ok(())
 }
 
