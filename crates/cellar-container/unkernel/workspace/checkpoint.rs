@@ -112,7 +112,11 @@ pub(super) async fn seal(
         if let Some(base) = base {
             let memory = base.state.memory.difference(&state.memory)?;
             if memory.retained() <= state.memory.retained() / 2 {
-                let change = Checkpoint { memory, ..state };
+                let change = Checkpoint {
+                    memory,
+                    template_charge: None,
+                    ..state
+                };
                 let bytes = codec
                     .clone()
                     .delta(&base.id)

@@ -251,6 +251,12 @@ impl Cell for Fixture {
                 }
                 "recover-template" => {
                     let template = provider.load_template(&context, "base").await?;
+                    let retained = template.retained_bytes();
+                    ensure!(retained > 0 && provider.retained_template_bytes() == retained);
+                    let another = provider.load_template(&context, "base").await?;
+                    ensure!(provider.retained_template_bytes() == 2 * retained);
+                    drop(another);
+                    ensure!(provider.retained_template_bytes() == retained);
                     for _ in 0..2 {
                         let output = provider
                             .run_prepared(
@@ -280,6 +286,9 @@ impl Cell for Fixture {
                     )?;
                     ensure!(objects[0][0] == 1);
                     provider.delete_template(&context, "base").await?;
+                    ensure!(provider.retained_template_bytes() == retained);
+                    drop(template);
+                    ensure!(provider.retained_template_bytes() == 0);
                     ensure!(provider.load_template(&context, "base").await.is_err());
                     ensure!(derived.read_file("/tmp/state", 4).await? == b"base");
                     derived.delete().await?;

@@ -237,7 +237,7 @@ pub(super) struct JobGuest {
 pub struct Snapshot {
     host: std::sync::Weak<super::Host>,
     domain: std::sync::Weak<dyn Send + Sync>,
-    identity: cellar::sdk::CellIdentity,
+    pub(super) identity: cellar::sdk::CellIdentity,
     pub(super) saved: Arc<super::wasm::Checkpoint>,
 }
 

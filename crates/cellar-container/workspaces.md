@@ -159,6 +159,8 @@ the committed checkpoint until they diverge. Each guest gets private RAM.
 | Recovery | Read one base and at most one delta. A resident VM can retain up to 64 MiB of sparse base pages for reuse across forks. |
 | Deletion | The last reference releases the stored data. Loaded templates remain valid until invalidated or dropped. |
 
+Each explicit template load counts toward the provider’s [template RAM limits](unkernel.md#prepared-linux-templates).
+A refused load leaves the durable template intact.
 Cloning duplicates process state and secrets. Use trusted workloads.
 
 ## Verify ownership transfer

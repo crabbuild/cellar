@@ -244,21 +244,27 @@ async fn measure(
         let mut setup = Phase::default();
         wave(host, names, "PUT", &mut setup, &mut boot).await?;
         ensure!(provider.active_guests() == 0 && setup.retained_bytes.len() == names.len());
+        let retained = provider.retained_template_bytes();
+        ensure!(retained == setup.retained_bytes.iter().sum::<usize>());
         let saved = rss()?;
         let mut restored = Phase::default();
         let mut startup = Samples::default();
         for _ in 0..rounds {
             wave(host, names, "PATCH", &mut restored, &mut startup).await?;
+            ensure!(provider.retained_template_bytes() == retained);
             ensure!(provider.active_guests() == 0);
         }
         let retired = rss()?;
         for name in names {
             host.call(name, "DELETE", Default::default()).await?;
         }
+        let invalidated = provider.retained_template_bytes();
+        ensure!(invalidated == 0, "template bytes still retained");
         ensure!(startup.0.len() == names.len() * rounds);
         json!({
             "startup_us":startup.summary()?,
             "retained_bytes":setup.retained_bytes,
+            "provider_bytes":{"saved":retained,"invalidated":invalidated},
             "setup":setup.summary()?,
             "disposable":restored.summary()?,
             "rss_bytes":{"before":before,"saved":saved,"retired":retired,"invalidated":rss()?},
@@ -318,8 +324,10 @@ fn main() -> Result<()> {
     } else {
         None
     };
+    let per_cell = (MEMORY_MIB as usize) << 20;
     let config = Config::wasmtime(CLASS, Arc::new(image), Ownership::LocalChecksAndExpiry)?
-        .limits(cells, MEMORY_MIB, Duration::from_secs(300))?;
+        .limits(cells, MEMORY_MIB, Duration::from_secs(300))?
+        .template_memory_limits(cells * per_cell, per_cell)?;
     let provider = Arc::new(Unkernel::new(config));
     let adapter = Adapter::new(provider.clone());
     let directory = tempfile::tempdir()?;
