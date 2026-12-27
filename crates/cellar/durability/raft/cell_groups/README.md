@@ -45,10 +45,11 @@ flowchart LR
 - A reply needs a synced majority and a root published in memory. For ordinary
   mutations in a stable group, both followers can supply that majority while the
   leader's log sync runs.
-- The [owner](owner.rs) keeps a bounded run of pending entries readable by Raft.
+- The [owner](owner.rs) keeps a bounded backlog readable by Raft.
   In a stable three-voter group, the next mutation can use each applied result.
-  The leader batches those entries into a second write. It counts its own copy
-  and advances Raft's applied cursor only after checking the synced entries.
+  The leader batches successors while each local write runs. It counts its
+  own copy and advances Raft's applied cursor after checking the synced run.
+- Checkpointing can compact a covered durable root while newer writes apply.
 - After a crash, a voter replays its retained log and catches up from the other voters.
 
 With `Extents` images, ordinary writes are read from their log entries at first. One

@@ -217,8 +217,14 @@ impl Group {
     }
 
     fn pop_deferred(&mut self) -> Option<Request> {
-        let request = self.deferred.pop_front()?;
-        self.read_collection_remaining = self.read_collection_remaining.saturating_sub(1);
+        self.take_deferred(0)
+    }
+
+    fn take_deferred(&mut self, index: usize) -> Option<Request> {
+        let request = self.deferred.remove(index)?;
+        if index < self.read_collection_remaining {
+            self.read_collection_remaining -= 1;
+        }
         Some(request)
     }
 
@@ -290,6 +296,47 @@ impl Group {
                 Command::Step(peer) | Command::Checkpoint(peer, _) if peer.term > term
             )
         })
+    }
+
+    // Responses to a staged append may arrive between two persistence
+    // tickets. Recheck them once on admission with the same fences as live
+    // traffic. No other deferred command may run on this path.
+    fn resume_append_responses(&mut self) {
+        let Ok(progress) = self.owner.apply_progress() else {
+            return;
+        };
+        if self.higher_term_queued(progress.term.get()) {
+            return;
+        }
+        let mut index = 0;
+        while let Some(request) = self.deferred.get(index) {
+            if !matches!(&request.command, Command::Step(peer)
+                if self.owner.can_step_append_response(peer))
+            {
+                index += 1;
+                continue;
+            }
+            let request = self.take_deferred(index).expect("queued response");
+            self.step_response(request);
+            if self.failed.is_some() {
+                break;
+            }
+        }
+    }
+
+    fn step_response(&mut self, mut request: Request) {
+        let (Command::AdmitStep(message) | Command::Step(message)) = &mut request.command else {
+            unreachable!("checked append response")
+        };
+        if let Err(error) = self.owner.validate_message(message) {
+            reply(request, Err(error));
+            return;
+        }
+        let result = self.owner.step_append_response(std::mem::take(message));
+        if let Err(error) = &result {
+            self.fail(error.clone());
+        }
+        reply(request, result.map(|()| Response::Unit));
     }
 
     /// Keep FIFO order among requests. A previous append can leave redundant
@@ -1118,19 +1165,11 @@ impl Worker {
         }
         // Resolve same-term replication while the leader's own append waits
         // for disk. Keep every other protocol change on the ordered path.
-        if let Command::AdmitStep(message) | Command::Step(message) = &mut request.command {
+        if let Command::AdmitStep(message) | Command::Step(message) = &request.command {
             if group.owner.can_step_append_response(message)
                 && !group.higher_term_queued(message.term)
             {
-                if let Err(error) = group.owner.validate_message(message) {
-                    reply(request, Err(error));
-                    return;
-                }
-                let result = group.owner.step_append_response(std::mem::take(message));
-                if let Err(error) = &result {
-                    group.fail(error.clone());
-                }
-                reply(request, result.map(|()| Response::Unit));
+                group.step_response(request);
                 group.wake(history, &mut self.order);
                 self.refresh(history);
                 return;
@@ -1331,6 +1370,9 @@ impl Worker {
         self.replication_admissions
             .retain(|history| match groups.get_mut(history) {
                 Some(group) if group.failed.is_some() || group.owner.replication_admitted() => {
+                    if group.failed.is_none() && !group.deferred.is_empty() {
+                        group.resume_append_responses();
+                    }
                     group.wake(*history, order);
                     false
                 }
@@ -1464,14 +1506,9 @@ impl Worker {
                                 }))
                         {
                             admitted += 1;
-                            let request = if let Some(index) = pipeline {
-                                if index < group.read_collection_remaining {
-                                    group.read_collection_remaining -= 1;
-                                }
-                                group.deferred.remove(index).expect("pipeline request")
-                            } else {
-                                group.pop_deferred().expect("admissible deferred request")
-                            };
+                            let request = group
+                                .take_deferred(pipeline.unwrap_or(0))
+                                .expect("admissible deferred request");
                             let Request {
                                 command,
                                 reply: answer,

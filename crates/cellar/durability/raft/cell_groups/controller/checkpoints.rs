@@ -313,6 +313,13 @@ impl Manager {
         let Some(config) = &shared.checkpoints else {
             return Ok(Start::Apply);
         };
+        // A follower majority can authorize this apply before the leader
+        // finishes its Ready. checkpoint_before_apply must wait for that
+        // Ready, so holding this ticket would put local sync on the receipt
+        // path. RootPersisted revisits the durable cut after catch-up.
+        if work.ticket.waits_for_local_append() {
+            return Ok(Start::Apply);
+        }
         let history = work.base.marker().route().history;
         if self.entries.len() >= config.policy.max_parallel
             || self.retry_at.get(&history).is_some_and(|at| *at > now)

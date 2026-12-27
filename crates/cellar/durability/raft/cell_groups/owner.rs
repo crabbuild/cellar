@@ -114,6 +114,10 @@ impl CellGroupTicket {
         self.position
     }
 
+    pub(super) fn waits_for_local_append(&self) -> bool {
+        self.replicated.is_some()
+    }
+
     pub fn entry_digest(&self) -> [u8; 32] {
         self.digest
     }
@@ -3712,7 +3716,11 @@ impl CellGroupOwner {
     fn lazy_roots(&self) -> bool {
         (self.durable_wanted.load(Ordering::Acquire) == 0
             || matches!(self.phase, Some(Phase::Replicating(_))))
-            && self.pending_park.is_none()
+            && self.root_protocol_clear()
+    }
+
+    fn root_protocol_clear(&self) -> bool {
+        self.pending_park.is_none()
             && self.pending_seal.is_none()
             && self.waking_after.is_none()
             && self.configuration_fence.is_none()
@@ -4287,10 +4295,10 @@ impl CellGroupOwner {
 
     /// Private SQL and submission can use an already applied quorum cut
     /// without advertising readiness for reads, control work or raw proposals.
-    /// There is at most one uncommitted proposal in the run. Stop extending
-    /// it when the first disk write lands, or a fence or budget needs a turn.
+    /// At most one proposal can await a quorum. The same backlog bounds
+    /// span all physical writes until this run catches up.
     pub(super) fn pipeline_ready(&self, bytes: usize) -> bool {
-        let Some(Phase::Replicating(_)) = self.phase else {
+        let Some(Phase::Replicating(run)) = &self.phase else {
             return false;
         };
         let Some(suffix) = &self.node.store().appending else {
@@ -4338,9 +4346,12 @@ impl CellGroupOwner {
             && cache.conf_state.voters_outgoing.is_empty()
             && cache.conf_state.voters.len() == 3
             && cache.conf_state.learners.is_empty()
-            && cache.last_index() == log.persisted
-            && log.committed.saturating_sub(cache.hard_state.commit)
-                < self.options.max_events as u64
+            // The engine can finish a prefix before the owner sees its
+            // completion. RawNode still withholds the entire local vote.
+            && (log.persisted..=run.through).contains(&cache.last_index())
+            && suffix.range(0, cache.last_index() + 1)
+                .all(|entry| cache.entries.get(&entry.index) == Some(entry))
+            && log.committed.saturating_sub(log.persisted) < self.options.max_events as u64
             && cache.entries.len() + suffix.len() < self.log.limits().max_entries_per_group
             && bound <= self.options.max_group_apply_bytes
             && bound.saturating_add(self.group.metadata_bytes.load(Ordering::Acquire))
@@ -4417,7 +4428,10 @@ impl CellGroupOwner {
             || message.from == raft.id
             || self.options.root_seal_interval_ms == Some(0)
             || self.settlement_blocks_requests()
-            || !self.lazy_roots()
+            // A durable consumer can leave a retry hint for several ticks
+            // after its cut has settled. It still forces the next flush, but
+            // there is no outstanding root to wait for at the start here.
+            || !(self.lazy_roots() || (self.durable_lag() == 0 && self.root_protocol_clear()))
             || self.require_application_active().is_err()
             || !self.apply.is_empty()
             || self.applying.is_some()
