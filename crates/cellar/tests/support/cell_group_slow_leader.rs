@@ -14,6 +14,8 @@ use std::{
 enum Scenario {
     Benchmark,
     Pipeline,
+    Gated,
+    Sustained,
     SlowLeader,
     CatchUp,
     SlowFollower,
@@ -35,6 +37,27 @@ async fn pipeline_latency() -> Result<()> {
     for extents in [false, true] {
         eprintln!("extents={extents}");
         Box::pin(run(extents, Scenario::Pipeline)).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "sequential write latency with frequent checkpoint and seal demand"]
+async fn sustained_latency() -> Result<()> {
+    for extents in [false, true] {
+        eprintln!("extents={extents}");
+        Box::pin(run(extents, Scenario::Sustained)).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pipeline_across_leader_syncs() -> Result<()> {
+    for extents in [false, true] {
+        eprintln!("extents={extents}");
+        Box::pin(run(extents, Scenario::Gated))
+            .await
+            .with_context(|| format!("gated pipeline extents={extents}"))?;
     }
     Ok(())
 }
@@ -69,7 +92,8 @@ async fn run(extents: bool, scenario: Scenario) -> Result<()> {
             .try_init();
     }
     let gates = [Gate::new(None), Gate::new(None), Gate::new(None)];
-    let first = Fixture::with_class(extents, counter_class()?).await?;
+    let mut first = Fixture::with_class(extents, counter_class()?).await?;
+    first.small_segments = matches!(scenario, Scenario::Sustained);
     let mut cluster = Box::pin(ManagedCluster::start_with_filesystems(
         first,
         gates
@@ -83,10 +107,17 @@ async fn run(extents: bool, scenario: Scenario) -> Result<()> {
     let domain = cluster.fixtures[0].domain.clone();
     let result = domain
         .run(async {
-            if matches!(scenario, Scenario::Benchmark) {
+            if matches!(scenario, Scenario::Sustained) {
+                Box::pin(measure_sustained(&cluster)).await
+            } else if matches!(scenario, Scenario::Benchmark) {
                 Box::pin(measure(&cluster, &gates, 5)).await
-            } else if matches!(scenario, Scenario::Pipeline) {
-                Box::pin(measure_pipeline(&cluster, &gates)).await
+            } else if matches!(scenario, Scenario::Pipeline | Scenario::Gated) {
+                Box::pin(measure_pipeline(
+                    &cluster,
+                    &gates,
+                    matches!(scenario, Scenario::Gated),
+                ))
+                .await
             } else {
                 Box::pin(check_quorum(&cluster, &gates, scenario)).await
             }
@@ -199,7 +230,73 @@ async fn measure(cluster: &ManagedCluster, gates: &[Arc<Gate>; 3], trials: u8) -
 
 // Each new command depends on the state selected by the preceding receipt.
 // Include a post-release write to exercise the local catch-up boundary.
-async fn measure_pipeline(cluster: &ManagedCluster, gates: &[Arc<Gate>; 3]) -> Result<()> {
+async fn measure_sustained(cluster: &ManagedCluster) -> Result<()> {
+    let seed = settled_seed(cluster).await?;
+    let node = leader(&cluster.hosts, cluster.history).await?;
+    let host = &cluster.hosts[node];
+    let operator = RaftCellsOperator::new(host);
+    let group = operator.group(cluster.history)?;
+    let before = group.observe(TIMEOUT).await?.checkpoint.index;
+    let settlements = || -> Result<u64> {
+        operator
+            .performance()
+            .operations
+            .into_iter()
+            .find(|op| op.name == "cell_root_settle")
+            .map(|op| op.succeeded)
+            .context("root settlement counter")
+    };
+    let baseline = settlements()?;
+    let cell = host.cell(seed.cells[0].clone())?;
+    let add = cell.contract("Add")?;
+    let client = ClientId::new([205; 16])?;
+    let mut samples = Vec::new();
+    for n in 1..=64 {
+        let options = CommandOptions::new(CommandId::new(client, n)?, seed.retry);
+        let started = Instant::now();
+        let receipt = cell
+            .command(&add, 1i64.to_be_bytes().to_vec(), options)
+            .await?;
+        samples.push(started.elapsed().as_micros());
+        ensure!(
+            receipt.durability == Durability::Quorum
+                && receipt.result == (7 + n as i64).to_be_bytes()
+        );
+        if n % 8 == 0 {
+            // Demand a durable cut without waiting between subsequent writes.
+            match group.list_cells(0, 1, TIMEOUT).await {
+                Ok(page) => ensure!(page.applied == receipt.witness.position),
+                Err(RuntimeError::NotReady) => (),
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    let after = group.observe(TIMEOUT).await?.checkpoint.index;
+    let seals = settlements()? - baseline;
+    samples.sort_unstable();
+    eprintln!("sustained writes=64 p50_us={} p95_us={} max_us={} seals={seals} checkpoint={before:?}..{after:?}",
+        samples[31], samples[60], samples[63]);
+    ensure!(
+        seals > 0 && after > before,
+        "no overlapping seal or checkpoint progress"
+    );
+    let read = cell
+        .query(
+            ProposalId::new([213; 16])?,
+            &cell.contract("Get")?,
+            vec![],
+            QueryOptions::default(),
+        )
+        .await?;
+    ensure!(read.result == 71i64.to_be_bytes());
+    Ok(())
+}
+
+async fn measure_pipeline(
+    cluster: &ManagedCluster,
+    gates: &[Arc<Gate>; 3],
+    gated: bool,
+) -> Result<()> {
     let seed = settled_seed(cluster).await?;
     let node = leader(&cluster.hosts, cluster.history).await?;
     let group = RaftCellsOperator::new(&cluster.hosts[node]).group(cluster.history)?;
@@ -213,40 +310,96 @@ async fn measure_pipeline(cluster: &ManagedCluster, gates: &[Arc<Gate>; 3]) -> R
     let gate = &gates[node];
     let release = gate.arm(HOLD_SYNC);
     let started = Instant::now();
+    let submit = async |n: u64| {
+        let receipt = cell
+            .command(&add, 1i64.to_be_bytes().to_vec(), command(n)?)
+            .await?;
+        let elapsed = started.elapsed();
+        ensure!(
+            receipt.durability == Durability::Quorum
+                && receipt.result == (7 + n as i64).to_be_bytes()
+        );
+        ensure!(receipt.witness.position.term == before.term);
+        ensure!(receipt.witness.position.index.get() == before.applied.index.get() + n);
+        Ok::<_, anyhow::Error>((elapsed, receipt))
+    };
     let writes = async {
         let mut times = Vec::new();
         for n in 1..=4 {
-            let receipt = cell
-                .command(&add, 1i64.to_be_bytes().to_vec(), command(n)?)
-                .await?;
-            times.push(started.elapsed());
-            ensure!(
-                receipt.durability == Durability::Quorum
-                    && receipt.result == (7 + n as i64).to_be_bytes()
-            );
-            ensure!(receipt.witness.position.term == before.term);
-            ensure!(receipt.witness.position.index.get() == before.applied.index.get() + n);
+            times.push(submit(n).await?.0);
         }
         Ok::<_, anyhow::Error>(times)
     };
-    let stall = async {
-        tokio::time::timeout(TIMEOUT, gate.entered.notified())
-            .await
-            .context("leader log sync")?;
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        let held = group.replication_status(TIMEOUT).await?;
-        ensure!(held.term == before.term && held.members.iter().any(|m| m.member.get() == node as u64 + 1 && m.matched == before.applied.index));
-        let elapsed = started.elapsed();
-        drop(release);
-        Ok::<_, anyhow::Error>(elapsed)
+    let entered = async {
+        gate.entered.notified().await;
+        Ok::<_, anyhow::Error>(started.elapsed())
     };
-    let (times, released) = tokio::try_join!(writes, stall)?;
-    eprintln!(
-        "pipeline stall_ms=1000 receipt_ms={:?} release_ms={} before_sync={}",
-        times.iter().map(Duration::as_millis).collect::<Vec<_>>(),
-        released.as_millis(),
-        times.iter().filter(|time| **time < released).count()
-    );
+    let proof = async |n: u64| {
+        let held = group.replication_status(TIMEOUT).await?;
+        ensure!(held.term == before.term && held.members.len() == 3);
+        ensure!(held.committed.get() == before.applied.index.get() + n);
+        for m in held.members {
+            let local = m.member.get() == node as u64 + 1;
+            ensure!(
+                m.voter
+                    && m.matched.get() == before.applied.index.get() + if local { 0 } else { n }
+            );
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let count = if gated {
+        // No timer releases a disk. Each release depends on the exact
+        // follower matches, commit and sequential SQL results. Timeouts
+        // only fail a stuck test, and the guards release both disks on error.
+        let (times, blocked) =
+            tokio::time::timeout(TIMEOUT, async { tokio::try_join!(writes, entered) })
+                .await
+                .context("four receipts before first sync")??;
+        proof(4).await?;
+        let second = Gate::new(None);
+        let catchup = second.arm(HOLD_SYNC);
+        *gate.next_log_sync.lock().unwrap() = Some(second.clone());
+        let first_release = started.elapsed();
+        drop(release);
+        tokio::time::timeout(TIMEOUT, second.entered.notified())
+            .await
+            .context("catch-up sync")?;
+        let (fifth, _) = tokio::time::timeout(TIMEOUT, submit(5))
+            .await
+            .context("receipt during catch-up")??;
+        proof(5).await?;
+        eprintln!("pipeline gated entered={blocked:?} receipts={times:?} first_release={first_release:?} fifth={fifth:?}");
+        drop(catchup);
+        5
+    } else {
+        let stall = async {
+            let blocked = tokio::time::timeout(TIMEOUT, entered)
+                .await
+                .context("leader log sync")??;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let held = group.replication_status(TIMEOUT).await?;
+            ensure!(
+                held.term == before.term
+                    && held
+                        .members
+                        .iter()
+                        .any(|m| m.member.get() == node as u64 + 1
+                            && m.matched == before.applied.index)
+            );
+            let elapsed = started.elapsed();
+            drop(release);
+            Ok::<_, anyhow::Error>((blocked, elapsed))
+        };
+        let (times, (blocked, released)) = tokio::try_join!(writes, stall)?;
+        eprintln!(
+            "pipeline stall_ms=1000 entered_ms={} receipt_ms={:?} release_ms={} before_sync={}",
+            blocked.as_millis(),
+            times.iter().map(Duration::as_millis).collect::<Vec<_>>(),
+            released.as_millis(),
+            times.iter().filter(|time| **time < released).count()
+        );
+        4
+    };
     let read = cell
         .query(
             ProposalId::new([212; 16])?,
@@ -255,12 +408,10 @@ async fn measure_pipeline(cluster: &ManagedCluster, gates: &[Arc<Gate>; 3]) -> R
             QueryOptions::default(),
         )
         .await?;
-    ensure!(read.result == 11i64.to_be_bytes());
-    let next = cell
-        .command(&add, 1i64.to_be_bytes().to_vec(), command(5)?)
-        .await?;
-    ensure!(next.result == 12i64.to_be_bytes());
-    ensure!(next.witness.position.index.get() == before.applied.index.get() + 5);
+    ensure!(read.result == (7 + count as i64).to_be_bytes());
+    let (_, retry) = submit(count).await?;
+    ensure!(retry.version == read.version);
+    submit(count + 1).await?;
     Ok(())
 }
 
@@ -312,7 +463,9 @@ async fn check_quorum(
     let (straggler, release, second_vote) = match scenario {
         Scenario::SlowFollower => (2, follower_sync, leader_sync),
         Scenario::SlowLeader | Scenario::CatchUp => (3, leader_sync, follower_sync),
-        Scenario::Benchmark | Scenario::Pipeline => unreachable!(),
+        Scenario::Benchmark | Scenario::Pipeline | Scenario::Gated | Scenario::Sustained => {
+            unreachable!()
+        }
     };
     drop(second_vote);
     let receipt = tokio::time::timeout(TIMEOUT, write)

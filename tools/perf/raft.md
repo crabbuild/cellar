@@ -120,10 +120,14 @@ release). The read and same-ID retry follow the timed write. Five samples per
 image mode show the median cost of this stall. They cannot estimate tail
 latency or sustained throughput.
 
-Use `test(slow_leader::pipeline_latency)` in the same command to time four
-successive increments on one cell during one 1 s leader stall. `receipt_ms`
-lists elapsed times from the first command. `before_sync` counts replies before
-release. A linearizable read and a fifth increment check the resulting state.
+Other filters for the same command follow below. Omit `--run-ignored only`
+for the deterministic check.
+
+| Test in `slow_leader` | What to check |
+| --- | --- |
+| `pipeline_latency` | Four increments during a 1 s stall. Compare `entered_ms`, `receipt_ms` and `release_ms` from the first command. |
+| `pipeline_across_leader_syncs` | Four receipts and both follower matches release the first sync. A fifth receipt releases the next sync. A timeout fails the test. |
+| `sustained_latency` | 64 increments with small log segments and frequent durable-root requests. Compare p50, p95 and maximum latency with settlement counts and checkpoint progress. |
 
 ## Compare durability modes
 
