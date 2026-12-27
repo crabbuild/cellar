@@ -88,7 +88,8 @@ jobs:
   kvm_loops:
     if: inputs.mode == 'linux-kvm'
     name: Linux ARM64 KVM loop qualification
-    runs-on: ubuntu-22.04-arm
+    # Only this manual hardware campaign can target an operator-selected runner.
+    runs-on: ${{ vars.CELLAR_KVM_RUNNER || 'ubuntu-22.04-arm' }}
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@v6
@@ -96,13 +97,14 @@ jobs:
           persist-credentials: false
       - name: Build and check the native decoder
         run: |
+          test "$(uname -s)" = Linux && test "$(uname -m)" = aarch64 || exit 1
           rustup toolchain install "$RUST_VERSION" --profile minimal
           cargo test --locked -p cellar-container --features unkernel-kvm --lib wasm::kvm::
           cargo build --locked -p cellar-container --features unkernel-kvm --example unkernel-kvm
       - name: Require KVM MMIO exits and a checked Linux process result
         run: |
           test -c /dev/kvm && test -r /dev/kvm && test -w /dev/kvm || {
-            echo "::error::Runner requires user access to Linux ARM64 /dev/kvm"
+            echo "::error::Set CELLAR_KVM_RUNNER to an approved Linux ARM64 runner with read and write access to /dev/kvm"
             exit 1
           }
           cargo test --locked -p cellar-container --features unkernel-kvm --lib repeated_native_exits -- --ignored
