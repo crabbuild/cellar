@@ -314,6 +314,8 @@ pub struct NodeLoadWire {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follower_pressure: Option<cellar_logic::fleet_placement::Pressure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linux_runtime: Option<crate::application::containers::LinuxRuntimeLoad>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_container_slots: Option<std::collections::BTreeMap<String, u64>>,
     pub sampled_ms: u64,
     /// Confirmed ownership, including cells that are dormant and consume no
@@ -1640,6 +1642,7 @@ impl BucketOwnership {
                 restoring: self.live.restoring.load(Ordering::Relaxed),
                 rebalance_paused: Some(self.live.rebalance_paused.load(Ordering::Relaxed)),
                 draining: Some(self.live.draining.load(Ordering::Relaxed)),
+                linux_runtime: None,
                 native_container_slots: None,
                 container_instances: Default::default(),
             };
@@ -1915,6 +1918,7 @@ pub(crate) fn process_load(live: &LiveLoad) -> NodeLoadWire {
         draining: Some(live.draining.load(Ordering::Relaxed)),
         // Published each renewal, so a peer sees a start or stop within a
         // renewal and a sample refresh. Empty on a node with no engine.
+        linux_runtime: crate::application::containers::LinuxRuntimeLoad::sample(),
         native_container_slots: Some(crate::container::available_instances_by_class()),
         container_instances: crate::container::running_instances_by_class(),
     }

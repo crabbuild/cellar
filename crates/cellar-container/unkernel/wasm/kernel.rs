@@ -38,6 +38,7 @@ pub struct Image {
     root: Option<(String, bytes::Bytes)>,
     initial: Vec<(usize, Vec<u8>)>,
     cache_hit: bool,
+    rewrite_hit: bool,
 }
 
 impl Image {
@@ -57,6 +58,11 @@ impl Image {
     /// Whether this image was loaded from Wasmtime's compiled module cache.
     pub fn cache_hit(&self) -> bool {
         self.cache_hit
+    }
+
+    /// Whether setup reused the portable Wasm rewrite, independently of native code.
+    pub fn rewrite_cache_hit(&self) -> bool {
+        self.rewrite_hit
     }
 
     /// Compile the pinned Linux image for 1–16 CPUs. More than one CPU uses
@@ -103,10 +109,12 @@ impl Image {
                 "expected absolute Wasmtime cache directory"
             );
             let mut settings = wasmtime::CacheConfig::new();
+            // Wasmtime reclaims unrecognized files during cache maintenance.
+            // Give it a subtree so it never collects Cellar's rewrite files.
             // The first compression runs on the launch path. Leave heavier
             // recompression to Wasmtime's background cache worker.
             settings
-                .with_directory(path)
+                .with_directory(path.join("wasmtime"))
                 .with_baseline_compression_level(1);
             Some(wasmtime::Cache::new(settings)?)
         } else {
@@ -114,6 +122,9 @@ impl Image {
         };
         config.cache(cache.clone());
         let engine = Engine::new(&config)?;
+        let path = directory.map(|dir| super::cache::path(dir, cpus > 1));
+        let rewritten = path.as_deref().and_then(super::cache::load);
+        let rewrite_hit = rewritten.is_some();
         let mut initrd = None;
         let mut template = None;
         let mut initial = Vec::new();
@@ -136,6 +147,27 @@ impl Image {
                         initrd = Some(Arc::from(s.data()));
                     }
                 }
+                // Always derive the initial RAM and devices from the verified
+                // upstream bundle. Only the transformed module is cacheable.
+                Payload::DataSection(section) if cpus == 1 => {
+                    for d in section {
+                        let d = d?;
+                        let DataKind::Active {
+                            memory_index: 0,
+                            offset_expr,
+                        } = d.kind
+                        else {
+                            anyhow::bail!("unexpected kernel data")
+                        };
+                        let Operator::I32Const { value } =
+                            offset_expr.get_operators_reader().read()?
+                        else {
+                            anyhow::bail!("nonconstant kernel offset")
+                        };
+                        initial.push((value as usize, d.data.to_vec()));
+                    }
+                }
+                _ if rewrite_hit => {}
                 Payload::ImportSection(section) => {
                     let mut imports = ImportSection::new();
                     for imp in section.into_imports() {
@@ -225,24 +257,6 @@ impl Image {
                     module.section(&exports);
                 }
                 Payload::DataCountSection { .. } if cpus == 1 => {}
-                Payload::DataSection(section) if cpus == 1 => {
-                    for d in section {
-                        let d = d?;
-                        let DataKind::Active {
-                            memory_index: 0,
-                            offset_expr,
-                        } = d.kind
-                        else {
-                            anyhow::bail!("unexpected kernel data")
-                        };
-                        let Operator::I32Const { value } =
-                            offset_expr.get_operators_reader().read()?
-                        else {
-                            anyhow::bail!("nonconstant kernel offset")
-                        };
-                        initial.push((value as usize, d.data.to_vec()));
-                    }
-                }
                 other => {
                     if let Some((id, r)) = other.as_section() {
                         module.section(&RawSection {
@@ -253,7 +267,13 @@ impl Image {
                 }
             }
         }
-        let kernel = Module::from_binary(&engine, &module.finish())?;
+        drop(code);
+        let wasm = rewritten.unwrap_or_else(|| module.finish());
+        let kernel = Module::from_binary(&engine, &wasm)?;
+        if let Some(path) = path.filter(|_| !rewrite_hit) {
+            // Failure to populate an optional cache cannot fail a valid boot.
+            let _ = super::cache::save(&path, &wasm);
+        }
         Ok(Self {
             cpus,
             engine,
@@ -262,6 +282,7 @@ impl Image {
             root: None,
             template: template.context("missing kwdata template")?,
             initial,
+            rewrite_hit,
             cache_hit: cache.is_some_and(|c| c.cache_hits() > 0),
         })
     }

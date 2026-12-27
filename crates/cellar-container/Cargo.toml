@@ -15,9 +15,10 @@ path = "lib.rs"
 
 [features]
 unkernel = ["tokio/process"]
-unkernel-wasmtime = ["dep:smoltcp", "dep:hickory-proto", "dep:ring", "dep:flate2", "dep:wasmtime", "wasmtime/cache", "dep:wasmparser", "dep:wasm-encoder"]
+unkernel-wasmtime = ["tokio/process", "dep:tempfile", "dep:smoltcp", "dep:hickory-proto", "dep:ring", "dep:flate2", "dep:wasmtime", "wasmtime/cache", "dep:wasmparser", "dep:wasm-encoder"]
 
 [dependencies]
+tempfile = { workspace = true, optional = true }
 smoltcp = { workspace = true, optional = true }
 hickory-proto = { workspace = true, optional = true }
 ring = { workspace = true, optional = true }
@@ -84,4 +85,14 @@ required-features = ["unkernel-wasmtime"]
 [[example]]
 name = "unkernel-governor"
 path = "../../examples/native-unkernel/governor.rs"
+required-features = ["unkernel-wasmtime"]
+
+[[example]]
+name = "unkernel-compare"
+path = "../../examples/native-unkernel/compare.rs"
+required-features = ["unkernel-wasmtime"]
+
+[[example]]
+name = "unkernel-worker"
+path = "../../examples/native-unkernel/worker.rs"
 required-features = ["unkernel-wasmtime"]

@@ -101,6 +101,7 @@ impl Cpu {
         self.remaining.store(left, Ordering::Release);
         if left == 0 {
             state.usage.cpu_interruptions = state.usage.cpu_interruptions.saturating_add(1);
+            account.host.report(state.usage);
         }
         left > 0
     }

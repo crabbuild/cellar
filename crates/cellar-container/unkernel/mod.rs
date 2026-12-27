@@ -41,7 +41,11 @@ mod volume;
 #[cfg(feature = "unkernel-wasmtime")]
 mod wasm;
 #[cfg(feature = "unkernel-wasmtime")]
+mod worker;
+#[cfg(feature = "unkernel-wasmtime")]
 mod workspace;
+#[cfg(feature = "unkernel-wasmtime")]
+pub use worker::IsolatedWorker;
 #[cfg(feature = "unkernel-wasmtime")]
 pub use workspace::{CheckpointStats, Sandbox, Workspace, WorkspaceFenced};
 

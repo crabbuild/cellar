@@ -137,6 +137,50 @@ export default function Details({ kind }: { kind: "nodes" | "cells" }) {
                         <dd>{record.load.resident_cells}</dd>
                         <dt>Memory · RSS</dt>
                         <dd>{bytes(record.load.rss_bytes)}</dd>
+                        {record.load.linux_runtime && (
+                          <>
+                            <dt>Linux guests / vCPUs</dt>
+                            <dd>
+                              {record.load.linux_runtime.guests} /{" "}
+                              {record.load.linux_runtime.vcpus}
+                            </dd>
+                            <dt>Linux reserved memory</dt>
+                            <dd>
+                              {bytes(record.load.linux_runtime.memory_bytes)}
+                            </dd>
+                            <dt>Of which checkpoints</dt>
+                            <dd>
+                              {bytes(
+                                record.load.linux_runtime.checkpoint_bytes
+                              )}
+                            </dd>
+                            <dt>Refusals / CPU stops</dt>
+                            <dd>
+                              {record.load.linux_runtime.refusals} /{" "}
+                              {record.load.linux_runtime.cpu_interruptions}
+                            </dd>
+                            <dt>Workspace commits / forks</dt>
+                            <dd>
+                              {record.load.linux_runtime.commits} /{" "}
+                              {record.load.linux_runtime.forks}
+                            </dd>
+                            <dt>RAM read / reused</dt>
+                            <dd>
+                              {bytes(record.load.linux_runtime.bytes_read)} /{" "}
+                              {bytes(record.load.linux_runtime.bytes_reused)}
+                            </dd>
+                            <dt>Mean capture</dt>
+                            <dd>
+                              {record.load.linux_runtime.commits
+                                ? (
+                                    record.load.linux_runtime.capture_us /
+                                    record.load.linux_runtime.commits /
+                                    1000
+                                  ).toFixed(1) + " ms"
+                                : "—"}
+                            </dd>
+                          </>
+                        )}
                         <dt>Load sampled</dt>
                         <dd>{date(record.load.sampled_ms)}</dd>
                         <dt>Balancing</dt>
