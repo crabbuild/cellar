@@ -74,3 +74,50 @@ sandbox destroy copy
 The [CLI test](../../examples/native-unkernel/sandbox_smoke.py) restarts the
 server. The [fleet test](tests/support/managed.rs) isolates the owner and
 checks recovery through another live node.
+
+## Embed the client
+
+The native Rust client uses the same checks as the CLI. A bearer token
+authorizes every cell in the example process. Use a separate endpoint for
+each trust domain.
+
+```rust,no_run
+use cellar::sdk::linux_sandbox::{Client, Command, Reply, Request};
+
+async fn inspect(url: &str, token: &str) -> anyhow::Result<Reply> {
+    Client::new(url.parse()?, Some(token))?.execute(&Request {
+        name: "draft".into(), expected_epoch: None, command: Command::Inspect,
+    }).await
+}
+```
+
+## Run on a private Kubernetes cluster
+
+Use one replica with a CSI volume supporting ReadWriteOncePod. The
+[deployment](../../examples/native-unkernel/kubernetes/sandbox.yaml) uses
+loopback only and denies network traffic with a compatible network plugin.
+This example runs a single node. Keep the checkpoint key with the data.
+Do not scale the replica count.
+
+Build on a matching Linux machine after downloading the pinned kernel.
+
+```sh
+cargo build --locked --release -p cellar-container --features unkernel-wasmtime --example unkernel-sandbox
+context=$(mktemp -d)
+cp target/release/examples/unkernel-sandbox tools/qualification/unkernel/unkernel.wasm "$context/"
+docker build -f examples/native-unkernel/kubernetes/Dockerfile -t cellar-sandbox:local "$context"
+```
+
+Load the image onto the target node. In a dedicated namespace provision a
+Secret named `cellar-linux` with a random bearer `token` and an independent
+32-byte hex checkpoint `key`. Mounts are read on startup. Keep credentials
+outside the build context. Access to port forwarding grants network access
+to the process.
+
+```sh
+kubectl apply -k examples/native-unkernel/kubernetes
+kubectl port-forward deployment/cellar-linux 8787:8787
+```
+
+Use `http://127.0.0.1:8787/project` with the client. After a restart, inspect
+the saved workspace before submitting more work.

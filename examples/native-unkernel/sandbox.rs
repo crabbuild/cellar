@@ -15,6 +15,21 @@ use rand::RngCore;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use subtle::ConstantTimeEq;
 
+fn secret(name: &str) -> Result<String> {
+    match (
+        std::env::var_os(name),
+        std::env::var_os(format!("{name}_FILE")),
+    ) {
+        (None, Some(path)) => Ok(std::fs::read_to_string(path)?
+            .trim_end_matches(['\r', '\n'])
+            .to_owned()),
+        (Some(value), None) => value
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("invalid {name}")),
+        _ => anyhow::bail!("set exactly one of {name} or {name}_FILE"),
+    }
+}
+
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
@@ -23,15 +38,22 @@ async fn main() -> Result<()> {
             .context("usage: unkernel-sandbox DATA_DIRECTORY")?,
     );
     ensure!(args.next().is_none(), "unexpected arguments");
-    let token = std::env::var("CELLAR_SANDBOX_TOKEN")?;
+    let token = secret("CELLAR_SANDBOX_TOKEN")?;
     ensure!(
         token.len() >= 32 && token.bytes().all(|b| b.is_ascii_graphic()),
         "set a private random bearer token"
     );
     let expected = Arc::new(format!("Bearer {token}"));
     let mut checkpoint_key = [0u8; 32];
-    hex::decode_to_slice(std::env::var("CELLAR_SANDBOX_KEY")?, &mut checkpoint_key)?;
-    let kernel = std::fs::read("tools/qualification/unkernel/unkernel.wasm")?;
+    hex::decode_to_slice(secret("CELLAR_SANDBOX_KEY")?, &mut checkpoint_key)?;
+    let kernel_path = std::env::var_os("CELLAR_SANDBOX_KERNEL")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("tools/qualification/unkernel/unkernel.wasm"));
+    let kernel = std::fs::read(kernel_path)?;
+    let port = std::env::var_os("CELLAR_SANDBOX_PORT")
+        .map(|s| s.to_string_lossy().parse::<u16>())
+        .transpose()?
+        .unwrap_or(0);
     let image = match std::env::var_os("CELLAR_UNKERNEL_CACHE") {
         Some(path) => Image::compile_cached(&kernel, std::path::Path::new(&path))?,
         None => Image::compile(&kernel)?,
@@ -88,7 +110,7 @@ async fn main() -> Result<()> {
         })?;
         Ok(Arc::new(app))
     })?;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
     let addr = listener.local_addr()?;
     let internal_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let mut config = NodeConfig::new(
@@ -127,8 +149,17 @@ async fn main() -> Result<()> {
     .await?;
     cellar::cli_output::Output::new(cellar::cli_output::Format::Text)
         .line(format_args!("http://{addr}/project"))?;
+    #[cfg(unix)]
+    let mut termination =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let outcome = node
         .run_until(async {
+            #[cfg(unix)]
+            cellar::asyncrt::select_biased! { "either shutdown signal requests the same graceful drain";
+                _=termination.recv()=>(),
+                _=tokio::signal::ctrl_c()=>(),
+            };
+            #[cfg(not(unix))]
             let _ = tokio::signal::ctrl_c().await;
             ShutdownMode::Preserve
         })
