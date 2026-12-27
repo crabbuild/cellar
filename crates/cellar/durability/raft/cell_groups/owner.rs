@@ -4,6 +4,7 @@
 //! effects; this owner performs no image I/O and starts no per-cell tasks.
 
 use super::{
+    commit_news::{CommitNews, HOLD_MS},
     hibernate::{
         LocalParkChange, LocalParkRecord, ParkAcknowledgement, ParkPreparation, ParkPrepareRequest,
         MAX_PARK_NEGOTIATION_MS,
@@ -448,6 +449,7 @@ pub struct CellGroupOwner {
     // existing barriers; term/vote, entries and snapshots always sync first.
     deferred_commit: Option<HardState>,
     effects: VecDeque<CellGroupEffect>,
+    commit_news: CommitNews,
     deliveries: Vec<Weak<crate::raft::budget::Permit>>,
     configuration_fence: Option<ConfigurationFence>,
     apply: VecDeque<PendingApply>,
@@ -617,6 +619,7 @@ impl CellGroupOwner {
             deferred_commit: None,
             persistence_admitted: Arc::new(AtomicU64::new(0)),
             effects: VecDeque::new(),
+            commit_news: CommitNews::default(),
             deliveries: Vec::new(),
             configuration_fence: None,
             apply: VecDeque::new(),
@@ -4093,6 +4096,47 @@ impl CellGroupOwner {
     }
 
     fn messages(&mut self, messages: Vec<Message>) -> Result<(), RuntimeError> {
+        let messages = self.hold_commit_news(messages)?;
+        self.queue_messages(messages)
+    }
+
+    /// Let the next write announce an ordinary commit. A follower that has not
+    /// caught up, and any change of members, route or lifecycle, hears at once.
+    fn hold_commit_news(&mut self, messages: Vec<Message>) -> Result<Vec<Message>, RuntimeError> {
+        let Some(interval) = self.options.tick_interval_ms else {
+            return Ok(messages);
+        };
+        if messages.is_empty() || self.node.raft.state != StateRole::Leader {
+            return Ok(messages);
+        }
+        let due = self.mono_now()?.saturating_add(HOLD_MS.min(interval));
+        let ordinary = self.lazy_roots();
+        let raft = &self.node.raft;
+        let ordinary = ordinary && !raft.has_pending_conf();
+        Ok(self.commit_news.hold(messages, due, |message| {
+            let peer = raft.prs().get(message.to);
+            ordinary && peer.is_some_and(|peer| peer.state == ::raft::ProgressState::Replicate)
+        }))
+    }
+
+    pub(super) fn commit_news_due(&self) -> Option<u64> {
+        self.commit_news.due()
+    }
+
+    /// Send the commits that have waited long enough. Returns whether any left.
+    pub(super) fn announce_commits(&mut self, now: u64) -> bool {
+        let mut messages = self.commit_news.take_due(now);
+        let raft = &self.node.raft;
+        if raft.state != StateRole::Leader || self.is_parked() {
+            return false;
+        }
+        messages
+            .retain(|message| message.term == raft.term && raft.prs().get(message.to).is_some());
+        // A full queue loses this news. The next heartbeat brings it again.
+        !messages.is_empty() && self.queue_messages(messages).is_ok()
+    }
+
+    fn queue_messages(&mut self, messages: Vec<Message>) -> Result<(), RuntimeError> {
         if self.effects.len() + messages.len() > self.options.max_events {
             return Err(RuntimeError::Overloaded);
         }
@@ -5143,7 +5187,8 @@ fn raft_config(options: &RaftRuntimeOptions, member: MemberId, applied: u64) -> 
         batch_append: true,
         // Under load the next append carries a commit to the followers. The
         // last commit in flight is still announced: followers serve reads too,
-        // and those wait for it. Fixtures with manual ticks count messages.
+        // and those wait for it. `CommitNews` gives the next write a moment to
+        // do that. Fixtures with manual ticks count messages.
         skip_bcast_commit: options.tick_interval_ms.is_some(),
         ..Default::default()
     }

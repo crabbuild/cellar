@@ -7,7 +7,7 @@ use super::{
     CellImagePin, CellManifestLeaf, ManifestError, ManifestLimits, ManifestPageStore, ManifestPins,
     ManifestRoot, ManifestTree,
 };
-use crate::application::consensus::cell_routing_key;
+use crate::{application::consensus::cell_routing_key, raft::json::JsonWriter};
 use cellar_logic::{cell_group::*, consensus::*};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -1294,6 +1294,8 @@ impl ManifestTree {
     }
 }
 
+const ROOT_DOMAIN: &str = "cellar-group-root-1";
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WireRoot {
@@ -1363,10 +1365,63 @@ impl Bound {
     }
 }
 
+impl GroupManifest {
+    /// Append the bytes that this marker's `Serialize` gives. Every log
+    /// persist stores two of them.
+    pub(in crate::raft) fn write_json(&self, json: &mut JsonWriter) -> serde_json::Result<()> {
+        let route = &self.route;
+        json.raw(r#"{"domain":"#)
+            .value(ROOT_DOMAIN)?
+            .raw(r#","cluster":"#)
+            .bytes(&route.history.cluster.bytes())
+            .raw(r#","namespace":"#)
+            .bytes(&route.history.namespace.bytes())
+            .raw(r#","group":"#)
+            .bytes(&route.history.group.bytes())
+            .raw(r#","incarnation":"#)
+            .bytes(&route.history.incarnation.bytes())
+            .raw(r#","lower":"#)
+            .value(&Bound::encode(route.range.lower()))?
+            .raw(r#","upper":"#)
+            .value(&Bound::encode(route.range.upper()))?
+            .raw(r#","route_epoch":"#)
+            .value(&route.epoch.get())?
+            .raw(r#","birth":"#)
+            .bytes(&route.birth_digest)
+            .raw(r#","schema":"#)
+            .bytes(&route.schema_digest)
+            .raw(r#","index":"#)
+            .value(&self.position.index.get())?
+            .raw(r#","term":"#)
+            .value(&self.position.term.get())?
+            .raw(r#","membership_revision":"#)
+            .value(&self.membership_revision)?
+            .raw(r#","root":"#);
+        match &self.root.0 {
+            Some(root) => super::page_wire::write_reference(json, root)?,
+            None => {
+                json.raw("null");
+            }
+        }
+        json.raw(r#","recovery":"#).value(&self.recovery)?;
+        if let Some(seal) = &self.seal {
+            json.raw(r#","seal":"#).value(seal)?;
+        }
+        if let Some(transfer) = &self.transfer {
+            json.raw(r#","transfer":"#).value(transfer)?;
+        }
+        if let Some(park) = &self.park {
+            json.raw(r#","park":"#).value(park)?;
+        }
+        json.raw("}");
+        Ok(())
+    }
+}
+
 impl From<GroupManifest> for WireRoot {
     fn from(m: GroupManifest) -> Self {
         Self {
-            domain: "cellar-group-root-1".into(),
+            domain: ROOT_DOMAIN.into(),
             cluster: m.route.history.cluster.bytes(),
             namespace: m.route.history.namespace.bytes(),
             group: m.route.history.group.bytes(),
@@ -1392,7 +1447,7 @@ impl TryFrom<WireRoot> for GroupManifest {
     type Error = ManifestError;
 
     fn try_from(w: WireRoot) -> Result<Self, Self::Error> {
-        if w.domain != "cellar-group-root-1" {
+        if w.domain != ROOT_DOMAIN {
             return Err(ManifestError::Invalid("root domain"));
         }
         let invalid = |_| ManifestError::Invalid("root identity");

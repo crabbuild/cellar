@@ -4,6 +4,7 @@
 
 use super::cache::{CachedGroup, CommittedImage, DurableApply};
 use super::cell_groups::GroupManifest;
+use super::json::JsonWriter;
 use super::storage::{CellGroupBootstrap, GroupBootstrap, LogError};
 use ::raft::prelude::{ConfState, HardState, Snapshot};
 use cellar_logic::cell_group::GroupHistory;
@@ -271,6 +272,51 @@ impl MappingRecord {
         }
     }
 
+    /// Append the bytes that this record's `Serialize` gives. A group's
+    /// record repeats its mapping.
+    fn write_json(&self, json: &mut JsonWriter) -> serde_json::Result<()> {
+        json.raw(r#"{"format":"#)
+            .value(&self.format)?
+            .raw(r#","key":"#)
+            .value(&self.key)?
+            .raw(r#","domain":"#)
+            .value(&self.domain)?
+            .raw(r#","history":{"cluster":"#)
+            .bytes(&self.history.cluster)
+            .raw(r#","namespace":"#)
+            .bytes(&self.history.namespace)
+            .raw(r#","group":"#)
+            .bytes(&self.history.group)
+            .raw(r#","incarnation":"#)
+            .bytes(&self.history.incarnation)
+            .raw(r#"},"application":"#);
+        match &self.application {
+            MappingApplication::SingleCell(_) => {
+                json.value(&self.application)?;
+            }
+            MappingApplication::CellGroup(genesis) => {
+                json.raw(r#"{"domain":"cell-group-1","state":"#);
+                genesis.write_json(json)?;
+                json.raw("}");
+            }
+            MappingApplication::SeededCellGroup { genesis, anchor } => {
+                json.raw(r#"{"domain":"seeded-cell-group-1","state":{"genesis":"#);
+                genesis.write_json(json)?;
+                json.raw(r#","anchor":"#);
+                anchor.write_json(json)?;
+                json.raw("}}");
+            }
+        }
+        json.raw(r#","member":"#)
+            .value(&self.member)?
+            .raw(r#","birth_digest":"#)
+            .bytes(&self.birth_digest)
+            .raw(r#","initial_conf":"#)
+            .bytes(&self.initial_conf)
+            .raw("}");
+        Ok(())
+    }
+
     pub fn catalog_key(&self) -> Result<Vec<u8>, LogError> {
         let scope = self.history.decode()?;
         let mut key = b"g:".to_vec();
@@ -331,7 +377,10 @@ impl PhysicalHistory {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+/// The stored shape of a group's state. [`encode_group`] gives the same bytes
+/// as this type's `Serialize`, which only the tests use, to check exactly that.
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 #[serde(deny_unknown_fields)]
 pub(crate) struct GroupRecord {
     pub mapping: MappingRecord,
@@ -347,7 +396,8 @@ pub(crate) struct GroupRecord {
 
 // Explicit domains refuse the old bare-image record shape. This staged image
 // variant is removed with legacy runtime consumers at the public hard cutover.
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 #[serde(tag = "domain", content = "state", deny_unknown_fields)]
 pub(crate) enum ApplicationRecord {
     #[serde(rename = "cellar-image-apply-1")]
@@ -356,7 +406,8 @@ pub(crate) enum ApplicationRecord {
     Group(Box<GroupApplication>),
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 #[serde(deny_unknown_fields)]
 pub(crate) struct GroupApplication {
     manifest: super::cell_groups::GroupManifest,
@@ -376,6 +427,10 @@ enum LocalGroupSeed {
 }
 
 impl LocalGroupSeed {
+    fn new(index: Option<u64>) -> Self {
+        index.map_or(Self::Absent, |index| Self::Installed { index })
+    }
+
     fn index(&self) -> Option<u64> {
         match self {
             Self::Absent => None,
@@ -385,6 +440,7 @@ impl LocalGroupSeed {
 }
 
 impl GroupRecord {
+    #[cfg(test)]
     pub fn from_cache(mapping: MappingRecord, cache: &CachedGroup) -> Result<Self, LogError> {
         mapping.validate_cache(cache)?;
         Ok(Self {
@@ -401,9 +457,7 @@ impl GroupRecord {
                     manifest: marker.clone(),
                     archive_required: cache.archive_required,
                     local_park: cache.local_park.clone(),
-                    seed: cache.group_seed.map_or(LocalGroupSeed::Absent, |index| {
-                        LocalGroupSeed::Installed { index }
-                    }),
+                    seed: LocalGroupSeed::new(cache.group_seed),
                 })),
                 None => ApplicationRecord::Image(cache.applied.image.clone()),
             },
@@ -476,7 +530,79 @@ impl GroupRecord {
 }
 
 pub(crate) fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, LogError> {
-    let bytes = serde_json::to_vec(value).map_err(corrupt)?;
+    bounded(serde_json::to_vec(value).map_err(corrupt)?)
+}
+
+/// Encode the [`GroupRecord`] of a cached state. Every log persist stores one
+/// for each group it writes.
+pub(crate) fn encode_group(
+    mapping: &MappingRecord,
+    cache: &CachedGroup,
+) -> Result<Vec<u8>, LogError> {
+    mapping.validate_cache(cache)?;
+    let raft = RaftBytes {
+        hard_state: cache.hard_state.write_to_bytes().map_err(corrupt)?,
+        conf_state: cache.conf_state.write_to_bytes().map_err(corrupt)?,
+        snapshot: cache.snapshot.write_to_bytes().map_err(corrupt)?,
+    };
+    // A stored byte takes up to four characters. The rest is mostly digests.
+    let capacity = 4 * raft.snapshot.len() + 4 * 1024;
+    let mut json = JsonWriter::new(Vec::with_capacity(capacity));
+    write_group(&mut json, mapping, cache, &raft).map_err(corrupt)?;
+    bounded(json.into_bytes())
+}
+
+struct RaftBytes {
+    hard_state: Vec<u8>,
+    conf_state: Vec<u8>,
+    snapshot: Vec<u8>,
+}
+
+fn write_group(
+    json: &mut JsonWriter,
+    mapping: &MappingRecord,
+    cache: &CachedGroup,
+    raft: &RaftBytes,
+) -> serde_json::Result<()> {
+    json.raw(r#"{"mapping":"#);
+    mapping.write_json(json)?;
+    json.raw(r#","hard_state":"#)
+        .bytes(&raft.hard_state)
+        .raw(r#","conf_state":"#)
+        .bytes(&raft.conf_state)
+        .raw(r#","membership":"#)
+        .value(&cache.membership)?
+        .raw(r#","snapshot":"#)
+        .bytes(&raft.snapshot)
+        .raw(r#","last_index":"#)
+        .value(&cache.last_index())?
+        .raw(r#","applied_index":"#)
+        .value(&cache.applied.position.index.get())?
+        .raw(r#","applied_term":"#)
+        .value(&cache.applied.position.term.get())?;
+    match &cache.group_manifest {
+        Some(marker) => {
+            json.raw(r#","application":{"domain":"cellar-group-apply-1","state":{"manifest":"#);
+            marker.write_json(json)?;
+            json.raw(r#","archive_required":"#)
+                .value(&cache.archive_required)?
+                .raw(r#","seed":"#)
+                .value(&LocalGroupSeed::new(cache.group_seed))?;
+            if let Some(park) = &cache.local_park {
+                json.raw(r#","local_park":"#).value(park)?;
+            }
+            json.raw("}}}");
+        }
+        None => {
+            json.raw(r#","application":{"domain":"cellar-image-apply-1","state":"#)
+                .value(&cache.applied.image)?
+                .raw("}}");
+        }
+    }
+    Ok(())
+}
+
+fn bounded(bytes: Vec<u8>) -> Result<Vec<u8>, LogError> {
     if bytes.len() > MAX_RECORD_BYTES {
         return Err(LogError::Overloaded);
     }

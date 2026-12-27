@@ -31,6 +31,7 @@ pub mod hosting;
 pub(crate) mod inspection;
 mod inspection_identity;
 mod inspection_wire;
+mod json;
 mod leader_advice;
 pub(crate) mod mailbox;
 mod manifest;

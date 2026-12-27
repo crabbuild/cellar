@@ -302,7 +302,7 @@ impl WarmCellWriter {
     }
 
     fn resume_checked(
-        self,
+        mut self,
         authority: CellExecutionAuthority,
     ) -> Result<CellPrivateExecutor, WarmResumeRefusal> {
         if authority.check().is_err()
@@ -318,11 +318,7 @@ impl WarmCellWriter {
         if self.working.resume(&self.options).is_err() {
             return Err(Box::new((self, authority)));
         }
-        if self
-            .working
-            .trim_cell(&self.options, authority.image())
-            .is_err()
-        {
+        if self.working.check_cell_accepted(authority.image()).is_err() {
             return Err(Box::new((self, authority)));
         }
         if authority.check().is_err() {

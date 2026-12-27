@@ -365,6 +365,8 @@ pub struct Db {
     owes_sync: bool,
     sync_outcome: Arc<SyncOutcome>,
     incremental_capture_only: bool,
+    /// Whether each cut goes to its caller alone. See `keep_cuts_in_memory`.
+    cuts_in_memory: bool,
     capture_output: Option<CaptureOutput>,
     path: PathBuf,
     meta_path: PathBuf,
@@ -611,6 +613,23 @@ impl Db {
         Ok(())
     }
 
+    /// Hand each cut to the caller of [`Self::capture_with_limits`] alone, and
+    /// leave no local file. Choose this before the first capture or seed.
+    ///
+    /// The next capture continues from the position and the last WAL frame that
+    /// this owner already keeps. A disposable workspace never reads its files
+    /// again after a crash, so they would only be written and then removed.
+    /// Every other way to capture is refused, since its cut would reach nobody.
+    pub fn keep_cuts_in_memory(&mut self) -> Result<()> {
+        if self.durability != CaptureDurability::Disposable || self.pos()?.txid != TXID(0) {
+            return Err(Error::Other(
+                "in-memory cuts require new disposable capture".into(),
+            ));
+        }
+        self.cuts_in_memory = true;
+        Ok(())
+    }
+
     fn open_with_host_and_optional_vfs(
         path: impl AsRef<Path>,
         host: crate::LtxHost,
@@ -708,6 +727,7 @@ impl Db {
             owes_sync: false,
             sync_outcome: Arc::default(),
             incremental_capture_only: false,
+            cuts_in_memory: false,
             capture_output: None,
             path,
             meta_path,
@@ -1230,7 +1250,24 @@ impl Db {
             node_id: 0,
         };
         let baseline = ltx::encode_file(&header, &[], 0)?;
-        self.seed_l0_baseline(txid, txid, &baseline)?;
+        if self.cuts_in_memory {
+            // What verify would read back from the baseline file.
+            self.last_l0_header = Some((
+                txid,
+                LastL0Header {
+                    wal_offset: header.wal_offset,
+                    wal_size: header.wal_size,
+                    wal_salt1: header.wal_salt1,
+                    wal_salt2: header.wal_salt2,
+                    commit,
+                    final_pgno: 0,
+                    final_page: Vec::new(),
+                },
+            ));
+            self.pos_cache = Some(Pos::new(txid, 0));
+        } else {
+            self.seed_l0_baseline(txid, txid, &baseline)?;
+        }
         Ok(baseline)
     }
 
@@ -1393,6 +1430,9 @@ impl Db {
         inline: Option<&mut InlineCut>,
     ) -> Result<(i64, i64, bool)> {
         self.sync_outcome.check()?;
+        if self.cuts_in_memory && self.capture_output.is_none() {
+            return Err(Error::Other("an in-memory cut needs a receiver".into()));
+        }
         // Use the last synced WAL offset as the logical size for checkpoint
         // decisions; on the first sync fall back to file size (db.go:1062-1069).
         let mut orig_wal_size = self.last_synced_wal_offset;
@@ -1807,7 +1847,6 @@ impl Db {
                 reason: info.reason,
             });
         }
-        let filename = self.ltx_path(0, tx_id, tx_id);
 
         let db_size = self.db_file_size()?;
         let mut commit = (db_size / self.page_size as i64) as u32;
@@ -1943,35 +1982,10 @@ impl Db {
             return Err(Error::Other("capture output exceeds its bounds".into()));
         }
         self.last_sync_timing.ltx_encode_us = crate::host::telemetry_us().saturating_sub(phase);
-        let phase = crate::host::telemetry_us();
 
-        // Atomic tmp → fsync → rename (db.go:1609-1685).
-        let tmp_filename = format!("{filename}.tmp");
-        let parent = Path::new(&tmp_filename).parent().map(Path::to_path_buf);
-        if !self.l0_dir_ready {
-            if let Some(parent) = &parent {
-                self.host.create_dir_all(parent)?;
-            }
-            self.l0_dir_ready = true;
+        if !self.cuts_in_memory {
+            self.stage_cut(tx_id, &encoded)?;
         }
-        // On rename failure, clear the L0 cache + invalidate pos
-        // (db.go:1680-1684); the error path below does that. A directory
-        // that vanished under a ready flag is recreated once and the cut
-        // retried, so the flag saves a `mkdir` per sync without trusting it.
-        let sync = self.durability == CaptureDurability::Durable;
-        self.last_sync_timing.fsync_us =
-            match write_file_atomic(&self.host, &tmp_filename, &filename, &encoded, sync) {
-                Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                    if let Some(parent) = &parent {
-                        self.host.create_dir_all(parent)?;
-                    }
-                    write_file_atomic(&self.host, &tmp_filename, &filename, &encoded, sync)?
-                }
-                other => other?,
-            };
-        self.last_sync_timing.file_write_us = crate::host::telemetry_us()
-            .saturating_sub(phase)
-            .saturating_sub(self.last_sync_timing.fsync_us);
         // The next verify reads exactly these fields back; caching them —
         // plus the final consumed WAL frame for the page check — is what
         // spares it re-reading the file it just watched being written.
@@ -2037,6 +2051,40 @@ impl Db {
             });
         }
         Ok(true)
+    }
+
+    /// Publish one encoded cut in the L0 directory: atomic tmp → fsync → rename
+    /// (db.go:1609-1685).
+    fn stage_cut(&mut self, txid: TXID, encoded: &[u8]) -> Result<()> {
+        let phase = crate::host::telemetry_us();
+        let filename = self.ltx_path(0, txid, txid);
+        let tmp_filename = format!("{filename}.tmp");
+        let parent = Path::new(&tmp_filename).parent().map(Path::to_path_buf);
+        if !self.l0_dir_ready {
+            if let Some(parent) = &parent {
+                self.host.create_dir_all(parent)?;
+            }
+            self.l0_dir_ready = true;
+        }
+        // On rename failure, clear the L0 cache + invalidate pos
+        // (db.go:1680-1684); the error path below does that. A directory
+        // that vanished under a ready flag is recreated once and the cut
+        // retried, so the flag saves a `mkdir` per sync without trusting it.
+        let sync = self.durability == CaptureDurability::Durable;
+        self.last_sync_timing.fsync_us =
+            match write_file_atomic(&self.host, &tmp_filename, &filename, encoded, sync) {
+                Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                    if let Some(parent) = &parent {
+                        self.host.create_dir_all(parent)?;
+                    }
+                    write_file_atomic(&self.host, &tmp_filename, &filename, encoded, sync)?
+                }
+                other => other?,
+            };
+        self.last_sync_timing.file_write_us = crate::host::telemetry_us()
+            .saturating_sub(phase)
+            .saturating_sub(self.last_sync_timing.fsync_us);
+        Ok(())
     }
 
     /// Keep the encoded file private until the whole cut succeeds. Borrow WAL

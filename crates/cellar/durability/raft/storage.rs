@@ -1607,8 +1607,7 @@ impl Worker {
     ) -> Result<GroupLog<S>, LogError> {
         cache.recovery_genesis = mapping.recovery_genesis().cloned().map(Arc::new);
         cache.seed_anchor = mapping.seed_anchor().cloned().map(Arc::new);
-        let metadata_bytes =
-            records::encode(&GroupRecord::from_cache(mapping.clone(), &cache)?)?.len();
+        let metadata_bytes = records::encode_group(mapping, &cache)?.len();
         let log_retention = if mapping.is_cells() {
             Some(
                 self.log_retention
@@ -2024,7 +2023,7 @@ impl Worker {
             .put(
                 key,
                 GROUP_KEY.to_vec(),
-                records::encode(&GroupRecord::from_cache(mapping.clone(), &cache)?)?,
+                records::encode_group(&mapping, &cache)?,
             )
             .map_err(engine_error)?;
         let previous_key = self.root.next_key;
@@ -2171,8 +2170,7 @@ impl Worker {
             batch
                 .add_entries::<EntryCodec>(write.group.key, &write.entries)
                 .map_err(engine_error)?;
-            let metadata =
-                records::encode(&GroupRecord::from_cache(persisted_mapping.clone(), &next)?)?;
+            let metadata = records::encode_group(&persisted_mapping, &next)?;
             let metadata_bytes = metadata.len();
             batch
                 .put(write.group.key, GROUP_KEY.to_vec(), metadata)

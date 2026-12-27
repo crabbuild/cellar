@@ -5,6 +5,7 @@
 use super::execution::{storage, CommandRequest, ExecutionError};
 use super::receipts::{self, corrupt, reservation_storage};
 use crate::storage::raft_binding_recovery::{CLAIM, CONFIRM, SETTLE, SETTLE_ABORT, SETTLE_ARMED};
+use crate::storage::CachedSql;
 use cellar_logic::consensus::{ClientId, CommandFailure, CommandId, Durability};
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -73,7 +74,7 @@ fn valid_result(operation: &str, result: u8, pinned: bool) -> bool {
 
 fn body(connection: &Connection, id: CommandId) -> Result<Option<[u8; 73]>, ExecutionError> {
     connection
-        .query_row(
+        .cached_row(
             "SELECT body FROM __sys_raft_recovery_receipts WHERE client_id=?1 AND sequence=?2",
             params![
                 id.client.bytes().as_slice(),
@@ -259,7 +260,7 @@ pub(super) fn reconcile(
     let last = floor.map_or(0, |(last, _)| last);
     let owner = owner.bytes();
     let (count, first, tail, occupied): (u64, Option<[u8; 8]>, Option<[u8; 8]>, u64) = connection
-        .query_row(
+        .cached_row(
             "SELECT count(*),min(sequence),max(sequence),coalesce(sum(body!=zeroblob(73)),0)
              FROM __sys_raft_recovery_receipts WHERE client_id=?1 AND sequence>?2",
             params![owner.as_slice(), last.to_be_bytes().as_slice()],

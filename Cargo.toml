@@ -209,6 +209,7 @@ yamux = "=0.14.1"
 tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+twox-hash = { version = "2", default-features = false, features = ["xxhash32"] }
 url = "2"
 urlpattern = "=0.4.2"
 wasm-encoder = { version = "0.264", default-features = false, features = ["wasmparser"] }

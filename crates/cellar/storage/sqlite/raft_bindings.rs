@@ -432,7 +432,7 @@ pub(crate) fn complete(intent: &Intent, history: &CellHistory, result: &[u8]) ->
 pub(crate) fn clear_resolved(connection: &Connection, parent: CommandId) -> Result<()> {
     as_framework_sql(|| {
         if present(connection)? {
-            connection.execute("DELETE FROM __sys_raft_binding_intents WHERE parent_client=?1 AND parent_sequence=?2 AND phase=3 AND format=1",
+            connection.cached_execute("DELETE FROM __sys_raft_binding_intents WHERE parent_client=?1 AND parent_sequence=?2 AND phase=3 AND format=1",
                 rusqlite::params![parent.client.bytes().as_slice(), parent.sequence().to_be_bytes().as_slice()])?;
         }
         Ok(())
@@ -476,7 +476,7 @@ pub(crate) fn check_clear(connection: &Connection) -> Result<()> {
 }
 
 fn present(connection: &Connection) -> rusqlite::Result<bool> {
-    connection.query_row(
+    connection.cached_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='__sys_raft_binding_intents')",
         [],
         |row| row.get(0),
@@ -485,14 +485,14 @@ fn present(connection: &Connection) -> rusqlite::Result<bool> {
 
 pub(crate) fn cell_name(connection: &Connection, incoming: Option<&str>) -> Result<Option<String>> {
     as_framework_sql(|| {
-        let present: bool = connection.query_row(
+        let present: bool = connection.cached_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='__sys_raft_cell_name')",
             [],
             |row| row.get(0),
         )?;
         let prior: Option<(u32, String)> = if present {
             connection
-                .query_row(
+                .cached_row(
                     "SELECT format,name FROM __sys_raft_cell_name WHERE id=1",
                     [],
                     |row| Ok((row.get(0)?, row.get(1)?)),

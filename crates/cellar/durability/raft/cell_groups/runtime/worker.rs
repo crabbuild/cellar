@@ -2,7 +2,7 @@
 
 //! Fair group turns, node-wide persistence batches and joined shutdown.
 
-use super::{park_deadlines::ParkDeadlines, *};
+use super::{deadlines::GroupDeadlines, *};
 use crate::raft::cell_groups::{
     owner::RootWork,
     root::{PreparedGroupManifest, RootBarriers},
@@ -555,7 +555,10 @@ pub(super) struct Worker {
     domain: crate::asyncrt::DomainToken,
     groups: BTreeMap<GroupHistory, Group>,
     ticking: BTreeSet<GroupHistory>,
-    park_deadlines: ParkDeadlines,
+    /// Wall time when a parked group's next effect is due.
+    park_deadlines: GroupDeadlines,
+    /// Monotonic time when a group must announce its last commit.
+    commit_deadlines: GroupDeadlines,
     // Every physical roster insertion changes the scan token. Future detach
     // paths must also advance it, so an ABA roster cannot validate a sample.
     roster_revision: u64,
@@ -605,7 +608,8 @@ impl Worker {
             domain,
             groups: BTreeMap::new(),
             ticking: BTreeSet::new(),
-            park_deadlines: ParkDeadlines::default(),
+            park_deadlines: GroupDeadlines::default(),
+            commit_deadlines: GroupDeadlines::default(),
             roster_revision: 0,
             order: VecDeque::new(),
             writes: VecDeque::new(),
@@ -635,6 +639,10 @@ impl Worker {
         if group.failed.is_some() {
             self.ticking.remove(&history);
             self.park_deadlines.remove(&history);
+            self.commit_deadlines.remove(&history);
+        } else if let Some(due) = group.owner.commit_news_due() {
+            // A deadline stays when a later write has announced the commit.
+            self.commit_deadlines.set(history, Some(due));
         }
         if let Some(tx) = &group.apply_progress {
             match group.owner.apply_progress() {
@@ -1165,6 +1173,7 @@ impl Worker {
         group.snapshot_hints.clear();
         self.ticking.remove(&history);
         self.park_deadlines.remove(&history);
+        self.commit_deadlines.remove(&history);
         if let Some(request) = group.covered.take() {
             reply(request, Err(RuntimeError::NotReady));
         }
@@ -1243,6 +1252,29 @@ impl Worker {
             .park_deadlines
             .next()
             .map(|deadline| now.saturating_add(deadline.saturating_sub(wall))))
+    }
+
+    /// Announce each commit that no later write has announced in time.
+    fn announce_commits(&mut self) -> Result<(), RuntimeError> {
+        if self.commit_deadlines.next().is_none() {
+            return Ok(());
+        }
+        let now = self.domain.mono_ms().map_err(|_| RuntimeError::Closed)?;
+        while let Some(history) = self.commit_deadlines.pop_due(now) {
+            let Some(group) = self.groups.get_mut(&history) else {
+                continue;
+            };
+            if group.failed.is_some() || group.retiring {
+                continue;
+            }
+            if group.owner.announce_commits(now) {
+                group.wake(history, &mut self.order);
+            }
+            if let Some(due) = group.owner.commit_news_due() {
+                self.commit_deadlines.set(history, Some(due));
+            }
+        }
+        Ok(())
     }
 
     /// Schedule only eligible histories in the current physical batch, once
@@ -2029,6 +2061,7 @@ impl Worker {
                 }
             }
             let wake_at = self.schedule_park_wakes()?;
+            self.announce_commits()?;
             self.wake_admitted_replication()?;
             let mut made = self.progress()?;
             made |= self.settle_writes()? | self.start_batch()? | self.flush();
@@ -2205,6 +2238,10 @@ impl Worker {
                 .deadline()
                 .map_or(deadline, |read| deadline.min(read));
             let deadline = wake_at.map_or(deadline, |wake| deadline.min(wake));
+            let deadline = self
+                .commit_deadlines
+                .next()
+                .map_or(deadline, |due| deadline.min(due));
             let timer = self
                 .domain
                 .sleep_until(deadline)
