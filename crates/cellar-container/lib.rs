@@ -2,6 +2,7 @@
 
 //! Container and sandbox providers shared by native and guest applications.
 #![doc = include_str!("README.md")]
+// Match the host's trait resolution depth for Send futures holding a cell context.
 #![recursion_limit = "256"]
 #![warn(clippy::disallowed_methods, clippy::disallowed_types)]
 

@@ -48,6 +48,11 @@ impl Unkernel {
 }
 
 impl<'a> Sandbox<'a> {
+    /// Measurements for the last checkpoint acknowledged through this sandbox.
+    pub fn last_checkpoint(&self) -> Option<super::CheckpointStats> {
+        self.workspace.last_checkpoint()
+    }
+
     /// Last acknowledged generation. Zero means no successful command yet.
     pub fn generation(&self) -> i64 {
         self.workspace.generation()

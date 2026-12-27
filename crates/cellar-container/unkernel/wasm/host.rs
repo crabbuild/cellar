@@ -25,6 +25,8 @@ pub(super) struct Host {
     frame: Option<bytes::Bytes>,
     pub data: Option<super::disk::Data>,
     pub disk: Option<bytes::Bytes>,
+    pub dirty: Option<SharedMemory>,
+    tracker: super::memory::Tracker,
     pub irq: usize,
     pub stop: CancellationToken,
     pub tasks: Arc<tokio::sync::Semaphore>,
@@ -97,6 +99,8 @@ impl Host {
             port: None,
             frame: None,
             data: None,
+            dirty: None,
+            tracker: Default::default(),
             irq: 0,
             start: asyncrt::instant(),
             offset: 0,
@@ -132,14 +136,21 @@ impl Host {
         }
     }
 
-    pub(super) fn restore(
+    // SAFETY: caller must be at the exclusive primary-CPU restore barrier.
+    pub(super) unsafe fn restore(
         &mut self,
         m: &SharedMemory,
         state: &super::Checkpoint,
         initialized: usize,
     ) -> Result<()> {
-        state.memory.restore(m, initialized)?;
-        put(m, self.irq, &0u32.to_le_bytes())?;
+        // SAFETY: only the primary invokes restore after initialization and
+        // before entering kw_resume. Single-CPU guests have no other workers.
+        unsafe {
+            state
+                .memory
+                .restore(m, initialized, self.dirty.as_ref(), &mut self.tracker)?;
+        }
+        super::dirty::write(m, self.dirty.as_ref(), self.irq, &0u32.to_le_bytes())?;
         self.bus.restore(state);
         self.offset = state.monotonic;
         self.start = asyncrt::instant();
@@ -181,6 +192,7 @@ impl Host {
                 .context("invalid IRQ word")?;
             let ptr = word.as_ptr().cast::<AtomicU32>();
             ensure!(ptr.is_aligned(), "unaligned IRQ word");
+            super::dirty::mark(self.dirty.as_ref(), self.irq, 4)?;
             // SAFETY: the pinned ABI exports a dedicated, aligned atomic u32.
             // The shared memory allocation remains fixed while borrowed.
             unsafe { &*ptr }.fetch_or(pending.to_le(), Ordering::SeqCst);
@@ -201,6 +213,10 @@ impl Host {
     pub fn call(&mut self, op: &str, m: &SharedMemory, args: &[Val]) -> Result<i32> {
         let a = |i: usize| args[i].unwrap_i32() as u32 as usize;
         let p = |i: usize| args[i].unwrap_i64() as usize;
+        let flags = self.dirty.clone();
+        let put = |memory: &SharedMemory, at, bytes: &[u8]| {
+            super::dirty::write(memory, flags.as_ref(), at, bytes)
+        };
         match op {
             "kw_host_jit_caps"
             | "kw_host_jit_free"
@@ -220,8 +236,9 @@ impl Host {
                     Ok(super::Checkpoint {
                         template_charge: None,
                         monotonic: self.now(1),
-                        memory: super::Memory::capture(
+                        memory: self.tracker.capture(
                             m,
+                            self.dirty.as_ref(),
                             p(2),
                             p(3),
                             self.meter.lease.as_ref().map(|l| l.account.clone()),
@@ -289,13 +306,13 @@ impl Host {
             }
             "wasm_driver_block_info" => {
                 return match self.device(a(0) as u32) {
-                    Some(disk) => super::block::info(m, p(1), disk),
+                    Some(disk) => super::block::info(m, p(1), disk, flags.as_ref()),
                     _ => Ok(-19),
                 }
             }
             "wasm_driver_block_submit" => {
                 return match self.device(u32::from_le_bytes(get(m, p(0))?)) {
-                    Some(disk) => super::block::submit(m, p(0), disk),
+                    Some(disk) => super::block::submit(m, p(0), disk, flags.as_ref()),
                     None => Ok(-19),
                 }
             }
