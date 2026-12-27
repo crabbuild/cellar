@@ -480,6 +480,36 @@ jobs:
           path: ${{ runner.temp }}/successor/
           retention-days: 1
           if-no-files-found: error
+  checkpoint_witness:
+    needs: checkpoint_restore
+    name: Verify recovered sandbox on a third Linux host (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, previous: aarch64, runner: ubuntu-22.04 }
+          - { arch: aarch64, previous: x86_64, runner: ubuntu-22.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: unkernel-host-${{ matrix.arch }}
+          path: ${{ runner.temp }}/host
+      - uses: actions/download-artifact@v7
+        with:
+          name: workspace-successor-${{ matrix.previous }}
+          path: ${{ runner.temp }}/replica
+      - name: Verify the promoted state and fence the second former owner
+        run: |
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          python3 tools/qualification/unkernel/fetch.py
+          chmod 700 "$RUNNER_TEMP/host/workspace-test"
+          python3 tools/qualification/unkernel/workspace_transfer.py verify "$RUNNER_TEMP/host/workspace-test" \
+            --source "$RUNNER_TEMP/replica"
   filesystem_release:
     if: inputs.mode == 'qualification'
     name: Filesystem release application (${{ matrix.target }})

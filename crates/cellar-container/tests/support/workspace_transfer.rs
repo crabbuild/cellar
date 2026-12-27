@@ -3,7 +3,60 @@
 //! Each phase boots from the replicated fleet store with an empty node root.
 //! The default test runs all phases locally. CI runs one phase per machine.
 use super::*;
+use cellar::sdk::linux_sandbox::{Command, Outcome, Request as Action};
+use cellar_container::unkernel::{RuntimeLimits, SandboxManager};
 use std::env::consts::ARCH;
+
+// A second sandbox in the same cell crosses every transfer via the public
+// manager. The same SQLite replica also contains the lower-level SMP guest.
+async fn managed(ctx: &Context, provider: &Unkernel, prior: Option<(u64, i64)>) -> Result<()> {
+    let epoch = ctx.identity().context("missing cell")?.epoch;
+    let manager = SandboxManager::new(provider.clone());
+    let request = |expected_epoch, command| Action {
+        name: "managed".into(),
+        expected_epoch: Some(expected_epoch),
+        command,
+    };
+    let generation = if let Some((old, generation)) = prior {
+        let stale = manager
+            .execute(ctx, request(old, Command::Destroy))
+            .await
+            .unwrap_err();
+        ensure!(stale.is::<WorkspaceFenced>());
+        let found = manager
+            .execute(ctx, request(epoch, Command::Inspect))
+            .await?;
+        ensure!(found.generation == generation && found.epoch == epoch && !found.resident);
+        generation
+    } else {
+        ensure!(
+            manager
+                .execute(ctx, request(epoch, Command::Create))
+                .await?
+                .generation
+                == 0
+        );
+        0
+    };
+    let script = if let Some((old, _)) = prior {
+        format!("test \"$(cat /tmp/epoch)\" = {old}; echo {epoch} >/tmp/epoch")
+    } else {
+        format!("echo {epoch} >/tmp/epoch")
+    };
+    let run = Command::Exec {
+        argv: vec!["sh".into(), "-ec".into(), script],
+    };
+    let result = manager.execute(ctx, request(epoch, run)).await?;
+    ensure!(
+        matches!(result.result, Outcome::Executed { exit_code: 0, .. })
+            && result.generation == generation + 1
+    );
+    let saved = manager
+        .execute(ctx, request(epoch, Command::Hibernate))
+        .await?;
+    ensure!(!saved.resident && saved.generation == result.generation);
+    Ok(())
+}
 
 pub(super) async fn invoke(context: &Context, app: &Fixture, step: &str) -> Result<()> {
     let db = context.storage()?;
@@ -16,6 +69,7 @@ pub(super) async fn invoke(context: &Context, app: &Fixture, step: &str) -> Resu
         .context("missing host")?;
     let (mut ws, generation, expected) = if phase == "export" {
         ensure!(from == ARCH && db.get_json("handoff")?.is_none());
+        managed(context, provider, None).await?;
         let mut source = provider.create_workspace(context, "agent").await?;
         command(&mut source, context, "echo seed >/tmp/base").await?;
         source.hibernate(context).await?;
@@ -30,6 +84,7 @@ pub(super) async fn invoke(context: &Context, app: &Fixture, step: &str) -> Resu
         ensure!(previous["arch"] == from && previous["generation"] == generation);
         let old = previous["epoch"].as_u64().context("missing epoch")?;
         ensure!(epoch > old, "ownership epoch did not advance");
+        managed(context, provider, Some((old, generation - 1))).await?;
         let mut stale = provider.workspace(context, "agent").await?;
         let current = provider.workspace(context, "agent").await?;
         ensure!(stale
@@ -132,12 +187,32 @@ async fn phase(
         None => None,
     };
     let (isolated, fault) = store_outage::Outage::wrap(&bucket)?;
-    let provider = provider(image, Duration::from_secs(90))?;
+    let slots = if stage == "promote" { 2 } else { 1 };
+    let cpus = image.virtual_cpus() as usize;
+    let provider = Unkernel::new(
+        Config::wasmtime("Counter", image, Ownership::LocalChecksAndExpiry)?
+            .limits(4, 96, Duration::from_secs(120))?
+            .checkpoint_key([42; 32])
+            .workspace_idle_timeout(Duration::from_secs(90))?
+            .resource_limits(
+                RuntimeLimits::default()
+                    .max_vcpus(cpus * slots)
+                    .total_memory_mib(256 + 96 * slots),
+            )?,
+    );
     let app = Arc::new(Fixture {
         provider: provider.clone(),
         held: Arc::default(),
     });
-    let (node, address) = start_fleet(directory.path(), name, app.clone(), isolated, core).await?;
+    let (node, address) = start_weighted(
+        directory.path(),
+        name,
+        app.clone(),
+        isolated,
+        core,
+        Some((&provider, slots)),
+    )
+    .await?;
     let result = async {
         step(&address, &format!("handoff-{stage}-{from}")).await?;
         ensure!(provider.active_guests() == 1);
@@ -190,6 +265,14 @@ async fn phase(
         "{outcome:?}"
     );
     ensure!(fault.refused() > 0 && provider.active_guests() == 0);
+    let usage = provider.resource_usage().context("governor")?;
+    ensure!(
+        usage.peak_vcpus == cpus
+            && usage.guests == 0
+            && usage.vcpus == 0
+            && usage.memory_bytes == 0,
+        "{usage:?}"
+    );
     let retained = app
         .held
         .lock()
