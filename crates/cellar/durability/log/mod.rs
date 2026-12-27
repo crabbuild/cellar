@@ -135,6 +135,10 @@ const STREAM_FRAME_CAP: usize = 64 * 1024 * 1024;
 // This limit applies to their HTTP bodies and ordered reply frames only.
 const CONTROL_REPLY_CAP: usize = 64 * 1024;
 
+/// The longest wait for a control reply, whatever the host's HTTP client allows.
+/// A follower reads all that it retains for a leader before it answers a seal.
+const CONTROL_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 #[doc(hidden)]
 pub async fn read_frame<R>(io: &mut R) -> anyhow::Result<Option<Vec<u8>>>
 where
@@ -5581,10 +5585,12 @@ impl NodeLogManager {
         path: &str,
         req: &Req,
     ) -> anyhow::Result<Resp> {
-        let bytes = self
+        let answer = self
             .transport
-            .post(node, addr, path, serde_json::to_vec(req)?, None)
-            .await?;
+            .post(node, addr, path, serde_json::to_vec(req)?, None);
+        let bytes = crate::asyncrt::timeout(CONTROL_LIMIT, answer)
+            .await
+            .with_context(|| format!("peer {node} did not answer {path}"))??;
         Ok(serde_json::from_slice(&bytes)?)
     }
 
