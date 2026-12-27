@@ -29,7 +29,7 @@ pub struct Job {
     #[cfg(feature = "unkernel-wasmtime")]
     pub(super) volume: Option<String>,
     #[cfg(feature = "unkernel-wasmtime")]
-    input: Option<super::wasm::Input>,
+    pub(super) input: Option<super::wasm::Input>,
     #[cfg(feature = "unkernel-wasmtime")]
     network: Option<String>,
     #[cfg(feature = "unkernel-wasmtime")]
@@ -421,6 +421,7 @@ impl Unkernel {
         }
         #[cfg(feature = "unkernel-wasmtime")]
         if let Some(input) = &job.input {
+            ensure!(!input.live && !input.writable, Validation);
             hash.update(b"\xffreadonly");
             hash.update(input.digest);
         }
@@ -643,17 +644,18 @@ impl Unkernel {
                 ensure!(interface["exit_code"] == 0, "guest Ethernet unavailable");
             }
             #[cfg(feature = "unkernel-wasmtime")]
-            if job.input.is_some() {
-                let script="mkdir -p /mnt/input; /usr/bin/kwbox 9p fs1 /mnt/input ro; grep -q ' /mnt/input 9p ro' /proc/mounts";
+            if let Some(input) = &job.input {
+                let script = if input.writable {
+                    "mkdir -p /mnt/input; /usr/bin/kwbox 9p fs1 /mnt/input; grep -q ' /mnt/input 9p rw' /proc/mounts"
+                } else {
+                    "mkdir -p /mnt/input; /usr/bin/kwbox 9p fs1 /mnt/input ro; grep -q ' /mnt/input 9p ro' /proc/mounts"
+                };
                 let mount = call(
                     Operation::ExecOutput,
                     json!({"options":{"cmd":["sh","-ec",script]},"max_bytes":4096}),
                 )
                 .await?;
-                ensure!(
-                    mount["exit_code"] == 0,
-                    "read-only input mount failed: {mount}"
-                );
+                ensure!(mount["exit_code"] == 0, "9P mount failed: {mount}");
             }
             #[cfg(feature = "unkernel-wasmtime")]
             if mounted_disk {
@@ -693,6 +695,14 @@ impl Unkernel {
             };
             #[cfg(not(feature = "unkernel-wasmtime"))]
             let out = execute.await?;
+            #[cfg(feature = "unkernel-wasmtime")]
+            if job.input.as_ref().is_some_and(|i| i.writable) && out["exit_code"] == 0 {
+                let flushed=call(
+                    Operation::ExecOutput,
+                    json!({"options":{"cmd":["sh","-ec","sync; umount /mnt/input"]},"max_bytes":4096}),
+                ).await?;
+                ensure!(flushed["exit_code"] == 0, "9P flush or detach failed");
+            }
             #[cfg(feature = "unkernel-wasmtime")]
             if mounted_disk && out["exit_code"] == 0 {
                 let flushed = call(

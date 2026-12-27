@@ -380,6 +380,17 @@ impl Cell for Root {
                         .run(&context, Job::new(["test", "!", "-e", "/mnt/input/binary"]))
                         .await?;
                     ensure!(clean.exit_code == 0);
+                    for (cmd, status) in [
+                        ("printf retained >/mnt/input/report", 0),
+                        ("printf lost >/mnt/input/report; exit 7", 7),
+                        ("test $(cat /mnt/input/report) = retained", 0),
+                    ] {
+                        let out = self
+                            .0
+                            .run_shared(&context, "reports", Job::new(["sh", "-ec", cmd]))
+                            .await?;
+                        ensure!(out.exit_code == status, "{out:?}");
+                    }
                 }
                 #[cfg(feature = "unkernel-wasmtime")]
                 phase @ ("volume-seed" | "volume-reopen") => {
