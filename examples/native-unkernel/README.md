@@ -368,8 +368,12 @@ and `CELLAR_UNKERNEL_TEMPLATES=1` to repeat complete cycles on the same host.
 The probe checks for unreturned capacity each cycle. The report includes
 the final cycle and first, last and maximum RSS after teardown.
 
-The `linux-soak` SDK workflow runs for at least 15 minutes. A local run accepts
-up to seven days. RSS includes memory retained by the host allocator.
+| SDK workflow mode | Minimum duration | Coverage |
+| --- | --- | --- |
+| `linux-soak` | 15 minutes | Worker retirement, cache reuse and repeated guest lifecycles |
+| `linux-release` | 2 hours | Release build soak plus a paired benchmark, resource pressure, macOS gateways, OCI, PDF and bidirectional Linux ARM64 and x86-64 recovery |
+
+Local runs accept up to seven days. RSS includes memory retained by the host allocator.
 
 Each round boots one fresh 96 MiB guest per named cell, checks that `uname -s`
 returns `Linux`, then repeats that command in separate invocations. All cells

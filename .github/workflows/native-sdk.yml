@@ -20,6 +20,7 @@ on:
           - checkpoint-transfer
           - linux-governor
           - linux-soak
+          - linux-release
           - linux-comparison
           - nightly
           - consumer-replay
@@ -80,7 +81,7 @@ jobs:
     if: github.event_name == 'schedule' || inputs.mode == 'nightly' || inputs.mode == 'qualification'
     uses: ./.github/workflows/ci.yml
   unkernel_images:
-    if: inputs.mode == 'qualification'
+    if: inputs.mode == 'qualification' || inputs.mode == 'linux-release'
     name: Native unkernel images and PDF extraction
     # The sample Dockerfile installs ARM64 packages at build time.
     runs-on: ubuntu-22.04-arm
@@ -109,7 +110,7 @@ jobs:
       - name: Resume an authenticated Linux checkpoint in a fresh process
         run: python3 examples/native-unkernel/checkpoint_smoke.py
   unkernel_comparison:
-    if: inputs.mode == 'linux-comparison'
+    if: inputs.mode == 'linux-comparison' || inputs.mode == 'linux-release'
     name: Paired release Linux sandbox workloads
     runs-on: ubuntu-22.04
     timeout-minutes: 180
@@ -138,10 +139,13 @@ jobs:
           path: ${{ runner.temp }}/paired.json
           if-no-files-found: error
   unkernel_soak:
-    if: inputs.mode == 'linux-soak' || inputs.mode == 'qualification'
+    if: inputs.mode == 'linux-soak' || inputs.mode == 'qualification' || inputs.mode == 'linux-release'
     name: Repeated native guest lifecycles and worker retirement
     runs-on: ubuntu-22.04
-    timeout-minutes: 120
+    timeout-minutes: ${{ inputs.mode == 'linux-release' && 330 || 120 }}
+    env:
+      SOAK_PROFILE: ${{ inputs.mode == 'linux-release' && 'release' || 'debug' }}
+      CELLAR_UNKERNEL_SOAK_SECONDS: ${{ inputs.mode == 'linux-release' && '7200' || '900' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -150,29 +154,34 @@ jobs:
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal
           python3 tools/qualification/unkernel/fetch.py
-          cargo build --locked -p cellar-container --features unkernel-wasmtime \
+          profile=dev
+          if [ "$SOAK_PROFILE" = release ]; then profile=release; fi
+          cargo build --locked --profile "$profile" -j2 -p cellar-container --features unkernel-wasmtime \
             --example unkernel-bench --example unkernel-worker
       - name: Check process retirement and repeated resident-host cycles
         env:
           CELLAR_UNKERNEL_TEMPLATES: "1"
           CELLAR_UNKERNEL_GOVERNOR: "1"
-          CELLAR_UNKERNEL_SOAK_SECONDS: "900"
         run: |
           set -euo pipefail
           export CELLAR_UNKERNEL_CACHE="$(mktemp -d)"
-          target/debug/examples/unkernel-worker "$PWD/tools/qualification/unkernel/unkernel.wasm" \
+          bin="target/$SOAK_PROFILE/examples"
+          "$bin/unkernel-worker" "$PWD/tools/qualification/unkernel/unkernel.wasm" \
             "$CELLAR_UNKERNEL_CACHE" 180 --self-test
-          target/debug/examples/unkernel-bench 4 3 10 > "$RUNNER_TEMP/soak.json"
-          jq -e '.soak.cycles >= 2 and .soak.elapsed_us >= 900000000 and
+          "$bin/unkernel-bench" 4 3 10 > "$RUNNER_TEMP/soak.json"
+          jq -e --argjson seconds "$CELLAR_UNKERNEL_SOAK_SECONDS" '
+            .soak.cycles >= 2 and .soak.elapsed_us >= ($seconds * 1000000) and
+            .cache_hit and .rewrite_hit and .soak.max_settled_rss > 0 and
             .results.prepared.startup_us.n == 12 and .results.warm.provider_us.n == 120 and
-            .governor.memory_bytes == 0 and .governor.guests == 0' "$RUNNER_TEMP/soak.json"
+            .governor.memory_bytes == 0 and .governor.guests == 0 and
+            .governor.checkpoint_bytes == 0 and .governor.vcpus == 0' "$RUNNER_TEMP/soak.json"
       - uses: actions/upload-artifact@v6
         with:
           name: unkernel-soak
           path: ${{ runner.temp }}/soak.json
           if-no-files-found: error
   unkernel_governor:
-    if: inputs.mode == 'linux-governor' || inputs.mode == 'qualification'
+    if: inputs.mode == 'linux-governor' || inputs.mode == 'qualification' || inputs.mode == 'linux-release'
     name: Native Linux resource pressure
     runs-on: ubuntu-22.04
     timeout-minutes: 60
@@ -212,7 +221,7 @@ jobs:
             workspaces::workspace_smp | tee "$RUNNER_TEMP/governor.log"
           grep -F 'test result: ok. 2 passed;' "$RUNNER_TEMP/governor.log"
   unkernel_gateway_macos:
-    if: inputs.mode == 'qualification'
+    if: inputs.mode == 'qualification' || inputs.mode == 'linux-release'
     name: Concurrent native Linux gateways on Apple silicon
     runs-on: macos-15
     timeout-minutes: 90
@@ -232,7 +241,7 @@ jobs:
             tee "$RUNNER_TEMP/gateway-load.log"
           grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/gateway-load.log"
   checkpoint_export:
-    if: inputs.mode == 'checkpoint-transfer' || inputs.mode == 'qualification'
+    if: inputs.mode == 'checkpoint-transfer' || inputs.mode == 'qualification' || inputs.mode == 'linux-release'
     name: Save Linux checkpoint and fence workspace owner (${{ matrix.arch }})
     strategy:
       fail-fast: false
