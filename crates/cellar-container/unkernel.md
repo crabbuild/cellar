@@ -212,6 +212,9 @@ Budget one blocking worker per CPU plus capacity for host work. The
 eight CPUs and 256 MiB above eight. Reducing RAM can prevent Linux from
 allocating per-CPU storage at boot.
 
+The optional [resource governor](resource-governor.md) caps aggregate RAM,
+checkpoint pages and vCPU workers, with a shared CPU timer per guest.
+
 ## Durable Linux workspaces
 
 Use a [workspace](workspaces.md) to commit successful commands to cell

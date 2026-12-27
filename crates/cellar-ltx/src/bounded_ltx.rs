@@ -7,7 +7,7 @@ use crate::ltx::{
     PAGE_HEADER_FLAG_SIZE, PAGE_HEADER_SIZE, TRAILER_SIZE,
 };
 use crate::CHECKSUM_FLAG;
-use std::io::{Cursor, Read};
+use twox_hash::XxHash32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DecodeLimits {
@@ -228,20 +228,7 @@ pub fn decode_file_bounded(bytes: &[u8], limits: DecodeLimits) -> Result<Bounded
             }
         } else {
             let compressed = &frame[PAGE_HEADER_SIZE..];
-            preflight_frame(compressed, data.len(), limits.max_frame_block_bytes)?;
-            let mut decoder = lz4_flex::frame::FrameDecoder::new(Cursor::new(compressed));
-            decoder
-                .read_exact(&mut data)
-                .map_err(|_| DecodeError::Format("compressed frame"))?;
-            let mut extra = [0; 1];
-            if decoder
-                .read(&mut extra)
-                .map_err(|_| DecodeError::Format("frame end"))?
-                != 0
-                || decoder.into_inner().position() != compressed.len() as u64
-            {
-                return Err(DecodeError::Format("decoded frame length"));
-            }
+            decode_frame(compressed, &mut data, limits.max_frame_block_bytes)?;
         }
         hash.update(&data);
         rolling = CHECKSUM_FLAG | (rolling ^ checksum_page(page.pgno, &data));
@@ -355,23 +342,27 @@ fn varint(bytes: &mut &[u8]) -> Result<u64, DecodeError> {
     Err(DecodeError::Format("index varint overflow"))
 }
 
-fn preflight_frame(bytes: &[u8], page_size: usize, max_block: usize) -> Result<(), DecodeError> {
+/// Decode one complete LZ4 frame that holds exactly `page`, straight into it. A
+/// streaming decoder makes the same checks, but first allocates and clears two
+/// buffers of at least 64 KiB for each page.
+fn decode_frame(bytes: &[u8], page: &mut [u8], max_block: usize) -> Result<(), DecodeError> {
     if bytes.len() < 7 || bytes[..4] != [4, 34, 77, 24] {
         return Err(DecodeError::Format("LZ4 frame magic"));
     }
     let flags = bytes[4];
     let descriptor = bytes[5];
+    // Blocks are independent, and there is no dictionary.
     if flags & 0xc0 != 0x40 || flags & 0x23 != 0x20 || descriptor & 0x8f != 0 {
         return Err(DecodeError::Format("LZ4 frame flags"));
     }
-    let block = match (descriptor >> 4) & 7 {
+    let max_length = match (descriptor >> 4) & 7 {
         4 => 65_536,
         5 => 262_144,
         6 => 1_048_576,
         7 => 4_194_304,
         _ => return Err(DecodeError::Format("LZ4 block size")),
     };
-    if block > max_block {
+    if max_length > max_block {
         return Err(DecodeError::Limit);
     }
     let mut at = 6_usize;
@@ -379,47 +370,202 @@ fn preflight_frame(bytes: &[u8], page_size: usize, max_block: usize) -> Result<(
         let size_bytes = bytes
             .get(at..at + 8)
             .ok_or(DecodeError::Format("LZ4 content size"))?;
-        let size = u64::from_le_bytes(
-            size_bytes
-                .try_into()
-                .map_err(|_| DecodeError::Format("LZ4 content size"))?,
-        );
-        if size != 0 && size != page_size as u64 {
+        if size_bytes != (page.len() as u64).to_le_bytes() {
             return Err(DecodeError::Format("LZ4 advertised page size"));
         }
         at += 8;
     }
-    at += 1; // Header checksum is verified by FrameDecoder, after these bounds.
+    let header_checksum = (XxHash32::oneshot(0, &bytes[4..at]) >> 8) as u8;
+    if bytes.get(at) != Some(&header_checksum) {
+        return Err(DecodeError::Format("LZ4 header checksum"));
+    }
+    at += 1;
+    let mut filled = 0;
     loop {
-        let size_bytes = bytes
-            .get(at..at + 4)
-            .ok_or(DecodeError::Format("LZ4 block header"))?;
-        let size = u32::from_le_bytes(
-            size_bytes
-                .try_into()
-                .map_err(|_| DecodeError::Format("LZ4 block header"))?,
-        );
-        at += 4;
+        let size = little_endian(bytes, &mut at, "LZ4 block header")?;
         if size == 0 {
             break;
         }
+        let stored = size & 0x8000_0000 != 0;
         let length = (size & 0x7fff_ffff) as usize;
-        if length == 0 || length > block {
+        if length == 0 || length > max_length {
             return Err(DecodeError::Format("LZ4 block length"));
         }
-        at = at
-            .checked_add(length)
-            .and_then(|n| n.checked_add(if flags & 16 != 0 { 4 } else { 0 }))
-            .ok_or(DecodeError::Limit)?;
-        if at > bytes.len() {
-            return Err(DecodeError::Format("short LZ4 block"));
+        let block = bytes
+            .get(at..at + length)
+            .ok_or(DecodeError::Format("short LZ4 block"))?;
+        at += length;
+        if flags & 16 != 0
+            && little_endian(bytes, &mut at, "LZ4 block checksum")? != XxHash32::oneshot(0, block)
+        {
+            return Err(DecodeError::Checksum);
         }
+        let output = &mut page[filled..];
+        let decoded = if stored {
+            output
+                .get_mut(..length)
+                .ok_or(DecodeError::Format("decoded frame length"))?
+                .copy_from_slice(block);
+            length
+        } else {
+            lz4_flex::block::decompress_into(block, output)
+                .map_err(|_| DecodeError::Format("compressed frame"))?
+        };
+        if decoded == 0 {
+            return Err(DecodeError::Format("empty LZ4 block"));
+        }
+        filled += decoded;
     }
-    if flags & 4 != 0 {
-        at = at.checked_add(4).ok_or(DecodeError::Limit)?;
+    if filled != page.len() {
+        return Err(DecodeError::Format("decoded frame length"));
+    }
+    if flags & 4 != 0
+        && little_endian(bytes, &mut at, "LZ4 content checksum")? != XxHash32::oneshot(0, page)
+    {
+        return Err(DecodeError::Checksum);
     }
     if at != bytes.len() {
         return Err(DecodeError::Format("LZ4 trailing bytes"));
     }
     Ok(())
+}
+
+fn little_endian(bytes: &[u8], at: &mut usize, part: &'static str) -> Result<u32, DecodeError> {
+    let value = bytes
+        .get(*at..)
+        .and_then(|rest| rest.first_chunk())
+        .ok_or(DecodeError::Format(part))?;
+    *at += value.len();
+    Ok(u32::from_le_bytes(*value))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lz4_flex::frame::{BlockMode, BlockSize, FrameDecoder, FrameEncoder, FrameInfo};
+    use std::io::{Cursor, Read, Write};
+
+    const BLOCK: usize = 64 * 1024;
+
+    fn noise(length: usize) -> Vec<u8> {
+        let mut state = 7_u32;
+        std::iter::repeat_with(|| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        })
+        .take(length)
+        .collect()
+    }
+
+    /// One frame of `parts`, each in a block of its own.
+    fn frame(info: FrameInfo, parts: &[&[u8]]) -> Vec<u8> {
+        let mut encoder = FrameEncoder::with_frame_info(info, Vec::new());
+        for part in parts {
+            encoder.write_all(part).unwrap();
+            encoder.flush().unwrap();
+        }
+        encoder.finish().unwrap()
+    }
+
+    fn infos(length: usize) -> impl Iterator<Item = FrameInfo> {
+        (0..8).map(move |bits| {
+            FrameInfo::new()
+                .block_mode(BlockMode::Independent)
+                .block_size(BlockSize::Max64KB)
+                .block_checksums(bits & 1 != 0)
+                .content_checksum(bits & 2 != 0)
+                .content_size((bits & 4 != 0).then_some(length as u64))
+        })
+    }
+
+    fn decoded(bytes: &[u8], length: usize) -> Option<Vec<u8>> {
+        let mut page = vec![0xa5; length];
+        decode_frame(bytes, &mut page, BLOCK).ok().map(|()| page)
+    }
+
+    /// What the library's streaming decoder reads from `bytes`, if they are one
+    /// whole frame of `length` bytes. The frame appended here only decodes when
+    /// the first one is complete and ends exactly where `bytes` do.
+    fn streamed(bytes: &[u8], length: usize) -> Option<Vec<u8>> {
+        let next = frame(FrameInfo::new(), &[b"next"]);
+        let mut decoder = FrameDecoder::new(Cursor::new([bytes, &next].concat()));
+        let mut page = vec![0; length];
+        decoder.read_exact(&mut page).ok()?;
+        let ended = decoder.read(&mut [0]).ok()? == 0;
+        let consumed = decoder.get_ref().position() == bytes.len() as u64;
+        let mut after = [0; 4];
+        decoder.read_exact(&mut after).ok()?;
+        (ended && consumed && &after == b"next").then_some(page)
+    }
+
+    #[test]
+    fn whole_frames_decode_into_the_page() {
+        for length in [512, 4096, 65_536] {
+            let noise = noise(length);
+            let text: Vec<u8> = b"a row; ".iter().copied().cycle().take(length).collect();
+            let zeros = vec![0; length];
+            for page in [&noise, &text, &zeros] {
+                for info in infos(length) {
+                    for split in [length, length / 3] {
+                        let (first, rest) = page.split_at(split);
+                        let bytes = frame(info.clone(), &[first, rest]);
+                        assert_eq!(decoded(&bytes, length).as_ref(), Some(page));
+                        assert_eq!(streamed(&bytes, length).as_ref(), Some(page));
+                        // A page holds exactly what the frame holds.
+                        assert_eq!(decoded(&bytes, length - 1), None);
+                        assert_eq!(decoded(&bytes, length + 1), None);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn damaged_frames_decode_only_where_the_streaming_decoder_does() {
+        const LENGTH: usize = 512;
+        let mut page = noise(LENGTH);
+        page[LENGTH / 4..LENGTH * 3 / 4].fill(9);
+        let (mut accepted, mut refused) = (0, 0);
+        for info in infos(LENGTH) {
+            let whole = frame(info, &[&page[..200], &page[200..]]);
+            let mut check = |bytes: &[u8]| {
+                let expected = streamed(bytes, LENGTH);
+                assert_eq!(decoded(bytes, LENGTH), expected);
+                match expected {
+                    Some(_) => accepted += 1,
+                    None => refused += 1,
+                }
+            };
+            check(&whole);
+            check(&[whole.as_slice(), &[0]].concat());
+            for at in 0..whole.len() {
+                check(&whole[..at]);
+                for mask in [1, 0x80, 0xff] {
+                    let mut damaged = whole.clone();
+                    damaged[at] ^= mask;
+                    check(&damaged);
+                }
+            }
+        }
+        // Damage in stored bytes passes when the frame has no checksum.
+        assert!(accepted > 8 && refused > 1000, "{accepted} {refused}");
+    }
+
+    #[test]
+    fn only_bounded_independent_blocks_are_read() {
+        let page = noise(4096);
+        let info = FrameInfo::new().block_mode(BlockMode::Independent);
+        let large = frame(info.clone().block_size(BlockSize::Max256KB), &[&page]);
+        let mut output = vec![0; page.len()];
+        assert!(matches!(
+            decode_frame(&large, &mut output, BLOCK),
+            Err(DecodeError::Limit)
+        ));
+        decode_frame(&large, &mut output, 4 * BLOCK).unwrap();
+        assert_eq!(output, page);
+        let linked = info
+            .block_mode(BlockMode::Linked)
+            .block_size(BlockSize::Max64KB);
+        assert_eq!(decoded(&frame(linked, &[&page]), page.len()), None);
+    }
 }

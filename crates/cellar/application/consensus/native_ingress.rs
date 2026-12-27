@@ -189,18 +189,19 @@ fn submit(
         }
         anyhow::ensure!(
             native.is_some()
+                // Deriving a scope hashes its name, so only the binding that the
+                // call names pays for it.
                 || context.sql_bindings.values().any(|database| {
-                    crate::engine_api::sql_cell_scope(database) == scope
-                        && name.as_deref() == Some(database.as_str())
+                    name.as_deref() == Some(database.as_str())
+                        && crate::engine_api::sql_cell_scope(database) == scope
                 })
                 || context.queue_bindings.values().any(|queue| {
-                    crate::engine_api::queue_cell_scope(queue.name()) == scope
-                        && name.as_deref() == Some(queue.name())
+                    name.as_deref() == Some(queue.name())
+                        && crate::engine_api::queue_cell_scope(queue.name()) == scope
                 })
                 || context.kv_bindings.values().any(|identity| {
-                    crate::engine_api::kv_cell_scope(identity, 0) == scope
-                        && name.as_deref()
-                            == Some(cellar_logic::kv::cell_name(identity, 0).as_str())
+                    name.as_deref() == Some(cellar_logic::kv::cell_name(identity, 0).as_str())
+                        && crate::engine_api::kv_cell_scope(identity, 0) == scope
                 }),
             CommandFailure::UnsupportedCapability
         );

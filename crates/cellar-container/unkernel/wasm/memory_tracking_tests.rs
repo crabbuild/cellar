@@ -84,11 +84,17 @@ fn compare(
     free: &[u8],
     bits: usize,
 ) -> Result<Memory> {
-    let captured = tracker.capture(ram, Some(flags), if bits > 0 { 12 * PAGE } else { 0 }, bits)?;
+    let captured = tracker.capture(
+        ram,
+        Some(flags),
+        if bits > 0 { 12 * PAGE } else { 0 },
+        bits,
+        None,
+    )?;
     let mut actual = Vec::new();
     captured.encode(&mut actual)?;
     let mut expected = Vec::new();
-    Memory::full(ram, free, bits)?.encode(&mut expected)?;
+    Memory::full(ram, free, bits, None)?.encode(&mut expected)?;
     assert_eq!(actual.iter().zip(&expected).position(|(a, b)| a != b), None);
     assert_eq!(actual.len(), expected.len());
     Ok(captured)

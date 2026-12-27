@@ -313,6 +313,29 @@ private to each boot.
 
 ## Benchmark Linux startup
 
+The [pressure benchmark](governor.rs) takes a cell count, guest slots, rounds
+and mode. It holds admitted guests until every request returns, checks Linux
+output and verifies resource release after each wave. Run from the repository
+root after fetching the pinned kernel.
+
+```sh
+cargo build --locked --profile lab -p cellar-container --features unkernel-wasmtime --example unkernel-governor
+probe=target/lab/examples/unkernel-governor
+"$probe" 4 4 5 control
+"$probe" 4 4 5 memory
+"$probe" 16 4 5 memory
+"$probe" 16 4 5 vcpu
+"$probe" 4 4 3 rate
+```
+
+Each guest uses 96 MiB and one vCPU. Control disables the governor. Memory
+and vCPU modes set the selected cap and a five-second guest CPU budget.
+Rate mode runs busy jobs under a shared 250 ms per second CPU allowance
+and requires a CPU interruption for each request. It omits the live RSS sample.
+
+JSON timings include cell dispatch and exclude kernel compilation. RSS is
+sampled with all admitted guests live, before teardown.
+
 The [benchmark](bench.rs) runs on Linux and macOS. Supply the number of cells
 (1–8), the number of rounds, warm requests per cell per round and optionally
 the kernel path. Run each cell count in a separate process.

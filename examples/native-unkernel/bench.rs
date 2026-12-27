@@ -9,7 +9,7 @@ use cellar::sdk::{
     http::Response, memory::resident_bytes, Cell, Context, HandlerFuture, Invocation, Output,
 };
 use cellar_container::{
-    unkernel::{Config, Image, Job, Template, Unkernel},
+    unkernel::{Config, Image, Job, RuntimeLimits, Template, Unkernel},
     Adapter, Limits, Operation, Ownership,
 };
 use futures_util::future::join_all;
@@ -329,6 +329,22 @@ fn main() -> Result<()> {
     let config = Config::wasmtime(CLASS, Arc::new(image), Ownership::LocalChecksAndExpiry)?
         .limits(cells, MEMORY_MIB, Duration::from_secs(300))?
         .template_memory_limits(cells * per_cell, per_cell)?;
+    let config = if std::env::var_os("CELLAR_UNKERNEL_GOVERNOR").is_some() {
+        let mib = MEMORY_MIB as usize;
+        config.resource_limits(
+            RuntimeLimits::default()
+                .total_memory_mib(4 * mib * cells)
+                .checkpoint_memory_mib(3 * mib * cells)
+                .cell_memory_mib(4 * mib)
+                .max_guests_per_cell(1)
+                .max_vcpus(cells)
+                .max_vcpus_per_cell(1)
+                .cpu_time_per_second(Duration::from_secs(cells as u64))
+                .cpu_time_per_guest(Duration::from_secs(30)),
+        )?
+    } else {
+        config
+    };
     let provider = Arc::new(Unkernel::new(config));
     let adapter = Adapter::new(provider.clone());
     let directory = tempfile::tempdir()?;
@@ -354,7 +370,20 @@ fn main() -> Result<()> {
         host.shutdown().await?;
         result.map(|report| (host_us, report))
     })?;
+    let usage = provider.resource_usage();
+    if let Some(u) = usage {
+        ensure!(
+            u.guests == 0 && u.memory_bytes == 0 && u.vcpus == 0 && u.checkpoint_bytes == 0,
+            "{u:?}"
+        );
+        ensure!(
+            u.cpu_interruptions == 0 && u.refusals == 0 && u.sampled_cpu_ns > 0,
+            "{u:?}"
+        );
+        ensure!(!templates || u.peak_checkpoint_bytes > 0);
+    }
     let report = json!({
+        "governor":usage,
         "cells":cells, "rounds":rounds, "warm_per_round":repeats,
         "host_start_us":host_us, "root":root,
         "rewrite_hit":rewrite_hit, "cache_hit":cache_hit, "guest_mib":MEMORY_MIB, "load_us":load_us, "compile_us": compile_us,

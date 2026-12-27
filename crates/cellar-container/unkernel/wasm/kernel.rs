@@ -321,7 +321,9 @@ impl Image {
         bus: Bus,
         boot: super::Boot,
         workers: super::cpu::Workers,
+        mut meter: super::Worker,
     ) -> Result<()> {
+        ensure!(meter.sample(), "CPU budget exhausted");
         let memory = SharedMemory::new(&self.engine, MemoryType::shared(mib * 16, mib * 16)?)?;
         let mut host = Host::new(bus, stop.clone(), self.initrd.clone());
         if self.cpus == 1 {
@@ -331,6 +333,7 @@ impl Image {
                 MemoryType::shared(pages, pages)?,
             )?);
         }
+        host.meter = meter;
         host.disk = self.root.as_ref().map(|(_, disk)| disk.clone());
         host.port = boot.network.map(|net| net.attach()).transpose()?;
         host.data = boot.disk.map(|disk| super::disk::Data {
@@ -348,12 +351,13 @@ impl Image {
     pub(super) fn schedule(
         self: &Arc<Self>,
         memory: SharedMemory,
-        host: Host,
+        mut host: Host,
         restore: Option<Arc<super::Checkpoint>>,
         secondary: Option<(i64, bool)>,
         workers: Option<super::cpu::Workers>,
     ) -> Result<()> {
         let stop = host.stop.clone();
+        host.check_cpu()?;
         let resume = restore.is_some();
         let dirty = host.dirty.clone();
         let state = Arc::new(Mutex::new(State {
@@ -591,11 +595,14 @@ fn task<'a>(
         let mut store = Store::new(pre.module().engine(), state.clone());
         store.set_epoch_deadline(1);
         store.epoch_deadline_callback(|c| {
-            Ok(if c.data().lock().unwrap().host.stop.is_cancelled() {
-                UpdateDeadline::Interrupt
-            } else {
-                UpdateDeadline::Continue(1)
-            })
+            let mut state = c.data().lock().unwrap();
+            Ok(
+                if state.host.stop.is_cancelled() || state.host.check_cpu().is_err() {
+                    UpdateDeadline::Interrupt
+                } else {
+                    UpdateDeadline::Continue(1)
+                },
+            )
         });
         let linux = pre.instantiate_async(&mut store).await?;
         if let Some(params) = fork {

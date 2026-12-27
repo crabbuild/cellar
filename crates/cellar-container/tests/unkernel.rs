@@ -16,6 +16,10 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 #[path = "support/gateway_resume.rs"]
 mod gateway_resume;
 
+#[cfg(feature = "unkernel-wasmtime")]
+#[path = "support/governor.rs"]
+mod governor;
+
 #[path = "../../cellar-javascript/tests/support/native.rs"]
 mod native;
 
@@ -93,6 +97,10 @@ impl Cell for Root {
             let start = async || call(Start, json!({"options":{}})).await;
             let file = "/tmp/data ' ?é";
             match request.url.rsplit('/').next().unwrap() {
+                #[cfg(feature = "unkernel-wasmtime")]
+                phase if phase.starts_with("governor-") => {
+                    Box::pin(governor::invoke(&self.0, &context, phase)).await?;
+                }
                 #[cfg(feature = "unkernel-wasmtime")]
                 phase if phase.starts_with("link-") => {
                     Box::pin(gateway_resume::invoke(&self, &context, phase)).await?;

@@ -13,7 +13,7 @@ use cellar_ltx::apply::{ImageState, ImageUpdate, LtxSegment};
 use cellar_ltx::generation::{GenerationPin, ImageId};
 use cellar_ltx::{ltx, Db, FileSystem, TXID};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// A verified physical cut, independent of routing, consensus and cell identity.
 /// The execution owner must bind it to the exact cell base before proposal.
@@ -88,6 +88,7 @@ impl Working {
             options.host.clone(),
             options.sqlite_vfs.as_deref(),
         )?;
+        capture.keep_cuts_in_memory()?;
         let database = CommandDatabase::open(
             &path,
             options.sqlite_vfs.as_deref(),
@@ -96,8 +97,8 @@ impl Working {
         receipts::install(database.framework())?;
         if let Some(base) = base {
             let state = base.state();
-            // The zero-page baseline is local capture bookkeeping. Starting at
-            // the WAL header includes every opening/control/schema write.
+            // The seed is local capture bookkeeping. Starting at the WAL
+            // header includes every opening/control/schema write.
             capture
                 .seed_continuation(state.txid, (state.length / state.page_size as u64) as u32)?;
         }
@@ -131,20 +132,12 @@ impl Working {
         self.frozen.map(image_position)
     }
 
-    pub fn trim(&self, options: &PrivateOptions, base: Option<&PublishedImage>) -> Result<()> {
-        self.trim_through(
-            options,
-            base.map(|b| b.pin().state().txid).unwrap_or(TXID(0)),
-        )
+    pub fn check_accepted(&mut self, base: Option<&PublishedImage>) -> Result<()> {
+        self.check_accepted_through(base.map(|b| b.pin().state().txid).unwrap_or(TXID(0)))
     }
 
-    pub fn trim_through(&self, options: &PrivateOptions, txid: TXID) -> Result<()> {
-        trim_capture(
-            &self.capture,
-            &options.host,
-            options.limits.envelope.max_files,
-            txid,
-        )
+    pub fn check_accepted_through(&mut self, txid: TXID) -> Result<()> {
+        check_accepted(&mut self.capture, txid)
     }
 
     pub fn capture(
@@ -212,34 +205,13 @@ impl Working {
     }
 }
 
-pub(super) fn trim_capture(
-    capture: &Db,
-    host: &cellar_ltx::LtxHost,
-    max_files: usize,
-    txid: TXID,
-) -> Result<()> {
-    let directory = l0_directory(capture);
-    let entries = match host.filesystem().read_dir_iter(&directory) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
-    let filesystem = host.filesystem();
-    for (count, entry) in entries.enumerate() {
-        ensure!(
-            count <= max_files,
-            "private capture inventory exceeds bound"
-        );
-        let entry = entry?;
-        ensure!(!entry.is_dir, "unexpected L0 directory");
-        let name = entry.file_name.to_str().context("non-UTF8 L0 name")?;
-        let (_, max) = ltx::parse_filename(name)?;
-        ensure!(max <= txid, "unaccepted private capture tail");
-        if max < txid {
-            filesystem.remove_file(&directory.join(name))?;
-        }
-    }
-    // Capture history is private bookkeeping; rebuilding deletes it again.
+/// Refuse a writer that captured changes after `txid`, the last that the group
+/// accepted. Such a writer must be rebuilt from its accepted image.
+pub(super) fn check_accepted(capture: &mut Db, txid: TXID) -> Result<()> {
+    ensure!(
+        capture.pos()?.txid <= txid,
+        "unaccepted private capture tail"
+    );
     Ok(())
 }
 
@@ -386,10 +358,6 @@ pub(super) fn verify_preview_pin(
         }
         Err(error) => Err(error.into()),
     }
-}
-
-fn l0_directory(capture: &Db) -> PathBuf {
-    capture.meta_path().join("ltx/0")
 }
 
 pub(super) fn clean(filesystem: &dyn FileSystem, directory: &Path, path: &Path) -> Result<()> {

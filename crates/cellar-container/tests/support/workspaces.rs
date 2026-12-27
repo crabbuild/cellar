@@ -555,7 +555,15 @@ async fn workspace_smp() -> Result<()> {
         Image::compile_with_cpus(&data, 0).is_err() && Image::compile_with_cpus(&data, 17).is_err()
     );
     let image = Arc::new(Image::compile_with_cpus(&data, 2)?);
-    let provider = provider(image, Duration::from_secs(60))?;
+    let limits = cellar_container::unkernel::RuntimeLimits::default()
+        .max_vcpus(2)
+        .total_memory_mib(512);
+    let provider = Unkernel::new(
+        Config::wasmtime("Counter", image, Ownership::LocalChecksAndExpiry)?
+            .checkpoint_key([42; 32])
+            .resource_limits(limits)?
+            .workspace_idle_timeout(Duration::from_secs(60))?,
+    );
     let fixture = Fixture {
         provider: provider.clone(),
         held: Arc::default(),
@@ -576,5 +584,8 @@ async fn workspace_smp() -> Result<()> {
     result?;
     shutdown?;
     ensure!(provider.active_guests() == 0);
+    let usage = provider.resource_usage().unwrap();
+    ensure!(usage.peak_vcpus == 2 && usage.peak_checkpoint_bytes > 0);
+    ensure!(usage.vcpus == 0 && usage.memory_bytes == 0);
     Ok(())
 }

@@ -20,6 +20,7 @@ const ARGS: [&[u8]; 2] = [
 ];
 
 pub(super) struct Host {
+    pub meter: super::Worker,
     pub port: Option<super::super::EthernetPort>,
     frame: Option<bytes::Bytes>,
     pub data: Option<super::disk::Data>,
@@ -88,6 +89,7 @@ impl Host {
     pub fn new(bus: Bus, stop: CancellationToken, initrd: Arc<[u8]>) -> Self {
         Self {
             bus,
+            meter: Default::default(),
             vsock_pending: false,
             tasks: Arc::new(tokio::sync::Semaphore::new(512)),
             stop,
@@ -111,9 +113,18 @@ impl Host {
         let mut host = Self::new(bus, self.stop.clone(), self.initrd.clone());
         host.disk = self.disk.clone();
         host.tasks = self.tasks.clone();
+        host.meter = self.meter.secondary();
         host.start = self.start;
         host.offset = self.offset;
         host
+    }
+
+    pub(super) fn check_cpu(&mut self) -> Result<()> {
+        if !self.meter.sample() {
+            self.stop.cancel();
+            anyhow::bail!(super::super::ResourceLimit::CpuTime);
+        }
+        Ok(())
     }
 
     fn now(&self, clock: u32) -> u64 {
@@ -214,6 +225,7 @@ impl Host {
             // The kernel has parked Linux tasks here. kw_resume recreates
             // their continuations from guest RAM, without copying host stacks.
             "wasm_snapshot_point" => {
+                self.check_cpu()?;
                 let Some((reply, cid, max)) = self.capture.take() else {
                     return Ok(-16);
                 };
@@ -224,7 +236,13 @@ impl Host {
                     Ok(super::Checkpoint {
                         template_charge: None,
                         monotonic: self.now(1),
-                        memory: self.tracker.capture(m, self.dirty.as_ref(), p(2), p(3))?,
+                        memory: self.tracker.capture(
+                            m,
+                            self.dirty.as_ref(),
+                            p(2),
+                            p(3),
+                            self.meter.lease.as_ref().map(|l| l.account.clone()),
+                        )?,
                         cid,
                         max,
                     })
@@ -267,6 +285,7 @@ impl Host {
             "wasm_driver_console_size" => return Ok(80 | (24 << 16)),
             "wasm_driver_vsock_init" => self.bus.init(a(0) as u32, a(1)),
             "wasm_driver_vsock_send" => {
+                self.check_cpu()?;
                 ensure!(
                     a(2) <= super::vsock::WINDOW as usize,
                     "vsock packet exceeds receive window"

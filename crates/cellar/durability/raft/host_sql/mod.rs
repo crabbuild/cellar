@@ -54,6 +54,9 @@ impl std::task::Wake for ApplyWake {
 #[derive(Clone)]
 struct Port {
     sender: mpsc::SyncSender<Envelope>,
+    /// Settlements of applied entries. A prepared producer sends at most one,
+    /// so its own admission bounds them and they take no queue slot.
+    settled: mpsc::Sender<Envelope>,
     wake: Arc<WorkerWake>,
 }
 
@@ -61,6 +64,14 @@ impl Port {
     fn try_send(&self, request: Envelope) -> Result<(), ExecutionError> {
         self.sender
             .try_send(request)
+            .map_err(|_| ExecutionError::Refused(CommandFailure::Unavailable))?;
+        self.wake.wake();
+        Ok(())
+    }
+
+    fn settle(&self, request: Envelope) -> Result<(), ExecutionError> {
+        self.settled
+            .send(request)
             .map_err(|_| ExecutionError::Refused(CommandFailure::Unavailable))?;
         self.wake.wake();
         Ok(())
@@ -86,15 +97,17 @@ impl Scheduled for Envelope {
 
 struct RequestQueue<T> {
     receiver: mpsc::Receiver<T>,
+    settled: mpsc::Receiver<T>,
     pending: VecDeque<T>,
     capacity: usize,
     progress_streak: usize,
 }
 
 impl<T: Scheduled> RequestQueue<T> {
-    fn new(receiver: mpsc::Receiver<T>, capacity: usize) -> Self {
+    fn new(receiver: mpsc::Receiver<T>, settled: mpsc::Receiver<T>, capacity: usize) -> Self {
         Self {
             receiver,
+            settled,
             pending: VecDeque::new(),
             capacity,
             progress_streak: 0,
@@ -102,6 +115,14 @@ impl<T: Scheduled> RequestQueue<T> {
     }
 
     fn next(&mut self, wait: Duration) -> Result<T, mpsc::RecvTimeoutError> {
+        // A settlement is the last request of its producer, so it passes no
+        // earlier work that it depends on.
+        if self.progress_streak < 3 {
+            if let Ok(request) = self.settled.try_recv() {
+                self.progress_streak += 1;
+                return Ok(request);
+            }
+        }
         if self.pending.is_empty() {
             let request = match self.receiver.try_recv() {
                 Ok(request) => request,
@@ -109,6 +130,9 @@ impl<T: Scheduled> RequestQueue<T> {
                     return Err(mpsc::RecvTimeoutError::Disconnected)
                 }
                 Err(mpsc::TryRecvError::Empty) => {
+                    if let Ok(request) = self.settled.try_recv() {
+                        return Ok(request);
+                    }
                     // Both queue producers and callback wakers unpark this
                     // owner. A callback-only wake has no envelope: return to
                     // polling suspended work immediately. The park token
@@ -257,6 +281,8 @@ enum WorkerReservation {
         _lane: Arc<tokio::sync::OwnedSemaphorePermit>,
         _queue: tokio::sync::OwnedSemaphorePermit,
     },
+    /// The producer that it settles keeps its own admission.
+    Settlement,
 }
 
 /// One reserved progress lane per SQL owner. Its lease survives every queued
@@ -404,6 +430,7 @@ impl Pool {
                 .checked_add(1)
                 .ok_or(ExecutionError::Invalid("SQL queue capacity"))?;
             let (sender, receiver) = mpsc::sync_channel::<Envelope>(capacity);
+            let (settled, settlements) = mpsc::channel::<Envelope>();
             let owner = domain.clone();
             let performance = performance.clone();
             let stopped = stopped.clone();
@@ -440,7 +467,7 @@ impl Pool {
                     );
                     // Drop apply owners before cells/connections on unwinding.
                     let mut applying = cell_groups::ApplyTasks::new(apply_waker, max_cells);
-                    let mut requests = RequestQueue::new(receiver, capacity);
+                    let mut requests = RequestQueue::new(receiver, settlements, capacity);
                     let result = (|| {
                         loop {
                             applying.poll()?;
@@ -493,7 +520,11 @@ impl Pool {
                     result.and(applied).and(closed)
                 })
                 .map_err(|_| ExecutionError::Refused(CommandFailure::Unavailable))?;
-            pool.senders.push(Port { sender, wake });
+            pool.senders.push(Port {
+                sender,
+                settled,
+                wake,
+            });
             pool.slots.push(Arc::new(Semaphore::new(queue)));
             pool.completion_slots.push(Arc::new(CompletionLane::new()));
             pool.workers.push(task);
@@ -558,5 +589,65 @@ impl Pool {
 impl Drop for Pool {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug, PartialEq)]
+    enum Item {
+        Queued(u8),
+        Settled(u8),
+    }
+
+    impl Scheduled for Item {
+        fn same_cell(&self, _: &Self) -> bool {
+            false
+        }
+
+        fn progress_priority(&self) -> bool {
+            false
+        }
+    }
+
+    fn drain(queue: &mut RequestQueue<Item>) -> Vec<Item> {
+        std::iter::from_fn(|| queue.next(Duration::ZERO).ok()).collect()
+    }
+
+    #[test]
+    fn settlements_pass_queued_work_without_starving_it() {
+        use Item::{Queued, Settled};
+        let (sender, receiver) = mpsc::sync_channel(2);
+        let (settled, settlements) = mpsc::channel();
+        let mut queue = RequestQueue::new(receiver, settlements, 2);
+        for item in 0..5 {
+            settled.send(Settled(item)).unwrap();
+        }
+        // With nothing else to do, none of them waits for a turn.
+        assert_eq!(drain(&mut queue), [0, 1, 2, 3, 4].map(Settled));
+
+        for item in 0..2 {
+            sender.send(Queued(item)).unwrap();
+        }
+        for item in 5..10 {
+            settled.send(Settled(item)).unwrap();
+        }
+        assert_eq!(
+            drain(&mut queue),
+            [
+                Queued(0),
+                Settled(5),
+                Settled(6),
+                Settled(7),
+                Queued(1),
+                Settled(8),
+                Settled(9),
+            ]
+        );
+
+        drop(queue);
+        assert!(settled.send(Settled(10)).is_err(), "its worker is gone");
     }
 }
