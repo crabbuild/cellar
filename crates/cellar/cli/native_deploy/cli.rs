@@ -64,6 +64,9 @@ pub async fn run(arguments: Vec<String>) -> Result<()> {
     if command == "dev" {
         return super::dev::run(arguments.collect()).await;
     }
+    if command == "sandbox" {
+        return super::sandbox::run(arguments.collect()).await;
+    }
     if command == "image" {
         return super::unkernel_image::run(arguments.collect());
     }
@@ -79,6 +82,7 @@ pub async fn run(arguments: Vec<String>) -> Result<()> {
     if matches!(command.as_str(), "help" | "--help" | "-h") {
         crate::cli_output::Output::new(crate::cli_output::Format::Text).line(format_args!(
             "cellar build PROJECT.json --output DIRECTORY\n\
+             cellar sandbox --endpoint URL [--epoch N] ACTION NAME [ARGS...]\n\
              cellar image build DOCKERFILE_OR_DIRECTORY --name NAME [OPTIONS]\n\
              cellar image inspect NAME_OR_DIRECTORY [--json]\n\
              cellar dev PROJECT.json [--host IP] [--port PORT] [--logs] [--no-watch]\n\

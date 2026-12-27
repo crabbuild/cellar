@@ -1,0 +1,170 @@
+// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+//! One manager per cell activation. Only warm handles live in memory.
+//! Recovery always requires an existing SQLite head and fresh authority.
+use super::{sandbox::Sandbox, Unkernel, Workspace, WorkspaceFenced};
+use crate::unkernel::Job;
+use anyhow::{ensure, Context as _, Result};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use cellar::sdk::{
+    linux_sandbox::{Command, Outcome, Reply, Request, MAX_MESSAGE, MAX_PAYLOAD},
+    CellIdentity, Context,
+};
+use std::{collections::HashMap, sync::OnceLock};
+use tokio::sync::Mutex;
+
+/// Install one instance in each owning cell, sharing a governed provider
+/// across the node. The application must authenticate and authorize the
+/// caller before dispatch. Inspection never creates a missing sandbox.
+pub struct SandboxManager {
+    provider: Unkernel,
+    owner: OnceLock<CellIdentity>,
+    warm: Mutex<HashMap<String, Workspace>>,
+}
+
+impl SandboxManager {
+    pub fn new(provider: Unkernel) -> Self {
+        Self {
+            provider,
+            owner: OnceLock::new(),
+            warm: Mutex::default(),
+        }
+    }
+
+    /// Execute once. A successful mutation waits for the owning cell's
+    /// durability proof. A transport error must not trigger automatic replay.
+    pub async fn execute(&self, context: &Context, request: Request) -> Result<Reply> {
+        let identity = context.identity().context("sandbox requires a cell")?;
+        let authority = context.container_provider_authority()?;
+        authority.check(context)?;
+        ensure!(
+            request
+                .expected_epoch
+                .is_none_or(|epoch| epoch == identity.epoch),
+            WorkspaceFenced
+        );
+        ensure!(
+            self.owner.get_or_init(|| identity.clone()) == identity,
+            WorkspaceFenced
+        );
+        ensure!(
+            serde_json::to_vec(&request)?.len() <= MAX_MESSAGE,
+            "oversized sandbox request"
+        );
+        let Request { name, command, .. } = request;
+        super::super::volume::validate(&name)?;
+        // Serialize operations on this cell, including forks. Recheck event
+        // authority after waiting and remove the active handle before work.
+        // Cancellation drops the private VM and leaves only durable state.
+        let mut cache = self.warm.lock().await;
+        authority.check(context)?;
+        cache.retain(|_, workspace| workspace.resident());
+        let workspace = if matches!(command, Command::Create) {
+            self.provider.create_workspace(context, &name).await?
+        } else if let Some(ws) = cache.remove(&name) {
+            ws.storage(context)?;
+            ws
+        } else {
+            self.provider.workspace(context, &name).await?
+        };
+        let mut sandbox = Sandbox { context, workspace };
+        let mut reply = Reply {
+            name: name.clone(),
+            epoch: identity.epoch,
+            generation: sandbox.generation(),
+            resident: false,
+            result: Outcome::Ready,
+        };
+        match command {
+            Command::Create | Command::Inspect => {}
+            Command::Exec { argv } => {
+                let output = sandbox
+                    .run(Job::new(argv).max_output_bytes(MAX_PAYLOAD))
+                    .await?;
+                reply.result = Outcome::Executed {
+                    exit_code: output.exit_code,
+                    stdout_base64: STANDARD.encode(output.stdout),
+                    stderr_base64: STANDARD.encode(output.stderr),
+                };
+            }
+            Command::Upload { path, base64 } => {
+                let bytes = STANDARD.decode(base64)?;
+                ensure!(bytes.len() <= MAX_PAYLOAD, "oversized sandbox file");
+                sandbox.write_file(&path, bytes).await?;
+            }
+            Command::Download { path } => {
+                let bytes = sandbox.read_file(&path, MAX_PAYLOAD).await?;
+                reply.result = Outcome::File {
+                    base64: STANDARD.encode(bytes),
+                };
+            }
+            Command::Fork { destination } => {
+                let child = sandbox.fork(&destination).await?;
+                reply.generation = child.generation();
+                reply.name = destination;
+            }
+            Command::Hibernate => sandbox.hibernate().await?,
+            Command::Destroy => {
+                sandbox.delete().await?;
+                reply.result = Outcome::Destroyed;
+                return Ok(reply);
+            }
+        }
+        let workspace = sandbox.into_workspace();
+        workspace.storage(context)?;
+        if reply.name == name {
+            reply.generation = workspace.generation();
+            reply.resident = workspace.resident();
+        }
+        if workspace.resident() {
+            cache.insert(name, workspace);
+        }
+        Ok(reply)
+    }
+}
+
+impl cellar::sdk::Cell for SandboxManager {
+    fn invoke(
+        self: std::sync::Arc<Self>,
+        context: Context,
+        event: cellar::sdk::Invocation,
+    ) -> cellar::sdk::HandlerFuture<cellar::sdk::Output> {
+        use cellar::sdk::{http::Response, Invocation, Output};
+        use futures_util::StreamExt;
+        Box::pin(async move {
+            let Invocation::Fetch(request) = event else {
+                return Ok(Output::Done);
+            };
+            if request.method != "POST" {
+                let headers = vec![("allow".to_owned(), "POST".to_owned())];
+                return Ok(Output::Http(
+                    Response::empty(405, headers).into_http(&context)?,
+                ));
+            }
+            let mut body = context.take_body(request.body)?;
+            let mut bytes = Vec::new();
+            while let Some(chunk) = body.next().await {
+                let chunk = chunk.map_err(anyhow::Error::msg)?;
+                if chunk.len() > MAX_MESSAGE - bytes.len() {
+                    return Ok(Output::Http(
+                        Response::empty(413, Vec::new()).into_http(&context)?,
+                    ));
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            let Ok(command) = serde_json::from_slice(&bytes) else {
+                return Ok(Output::Http(
+                    Response::empty(400, Vec::new()).into_http(&context)?,
+                ));
+            };
+            let response = match self.execute(&context, command).await {
+                Ok(reply) => Response::from_json(&reply)?,
+                Err(error) if error.is::<WorkspaceFenced>() => {
+                    Response::new(409, WorkspaceFenced.to_string(), Vec::new())
+                }
+                Err(error) => return Err(error),
+            };
+            Ok(Output::Http(response.into_http(&context)?))
+        })
+    }
+}

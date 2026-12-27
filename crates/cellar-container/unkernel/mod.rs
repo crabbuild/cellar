@@ -47,7 +47,7 @@ mod workspace;
 #[cfg(feature = "unkernel-wasmtime")]
 pub use worker::IsolatedWorker;
 #[cfg(feature = "unkernel-wasmtime")]
-pub use workspace::{CheckpointStats, Sandbox, Workspace, WorkspaceFenced};
+pub use workspace::{CheckpointStats, Sandbox, SandboxManager, Workspace, WorkspaceFenced};
 
 use crate::{
     Environment, Fencing, Limits, Operation, Ownership, Provider, ProviderFuture, ProviderSession,

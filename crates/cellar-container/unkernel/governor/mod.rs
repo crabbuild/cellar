@@ -164,6 +164,46 @@ impl Config {
 }
 
 impl Unkernel {
+    /// Size a dedicated sandbox node for one active guest per resident cell.
+    /// Bound initial placement and rebalance weight without raising the
+    /// operator's resident limit. The governor admits each actual guest
+    /// against live usage, including extra workspaces within a single cell.
+    pub fn configure_sandbox_placement(
+        &self,
+        actor: &mut cellar::sdk::ActorOptions,
+        reserve_mib: usize,
+    ) -> Result<usize> {
+        let config = &self.host.config;
+        let image = match &config.runtime {
+            Runtime::Wasmtime(image) => image,
+            #[cfg(feature = "unkernel")]
+            Runtime::Node { .. } => anyhow::bail!(Validation),
+        };
+        let limits = config.governor.as_ref().ok_or(Validation)?.limits;
+        let ram = (config.memory_mib as usize) << 20;
+        let cpus = image.virtual_cpus() as usize;
+        let reserve = reserve_mib.checked_mul(1 << 20).ok_or(Validation)?;
+        let available = limits
+            .total
+            .ok_or(Validation)?
+            .checked_sub(reserve)
+            .ok_or(Validation)?;
+        let capacity = config
+            .max_guests
+            .min(actor.core.max_resident)
+            .min(available / ram)
+            .min(limits.vcpus.ok_or(Validation)? / cpus);
+        ensure!(
+            capacity > 0
+                && limits.cell.is_none_or(|limit| limit >= ram)
+                && limits.cell_vcpus.is_none_or(|limit| limit >= cpus),
+            Validation
+        );
+        actor.placement_weight = u64::try_from(capacity)?;
+        actor.core.max_resident = capacity;
+        Ok(capacity)
+    }
+
     /// Observe the shared provider ledger. Returns None without a governor.
     pub fn resource_usage(&self) -> Option<ResourceUsage> {
         self.host

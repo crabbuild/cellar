@@ -25,6 +25,7 @@ mod images;
 mod node_environment;
 mod python_environment;
 mod rpc;
+mod sandbox;
 mod unkernel_image;
 pub use build::{verify_native_dependencies, Project};
 pub use images::ContainerProject;

@@ -41,6 +41,7 @@ pub mod html_rewriter;
 pub mod http;
 pub mod kv;
 pub mod limits;
+pub mod linux_sandbox;
 pub mod loader;
 pub(crate) mod outbox;
 pub mod queue;

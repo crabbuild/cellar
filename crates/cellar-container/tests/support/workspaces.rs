@@ -6,6 +6,9 @@ use cellar::bucket::Bucket;
 use cellar_container::unkernel::{Image, Workspace, WorkspaceFenced};
 use std::{path::Path, sync::Mutex};
 
+#[path = "managed.rs"]
+mod managed;
+
 #[path = "incremental.rs"]
 mod incremental;
 
@@ -436,9 +439,41 @@ async fn start_fleet(
     bucket: cellar::bucket::Bucket,
     core: tokio::runtime::Handle,
 ) -> Result<(Node, String)> {
+    start_weighted(path, name, app, bucket, core, None).await
+}
+
+async fn start_weighted(
+    path: &Path,
+    name: &str,
+    app: Arc<dyn Application>,
+    bucket: cellar::bucket::Bucket,
+    core: tokio::runtime::Handle,
+    placement: Option<(&Unkernel, usize)>,
+) -> Result<(Node, String)> {
     native::start_named(path, app, name, |config, services, _| {
-        config.actor.lease_ttl_ms = 5000;
         config.actor.core.max_resident = 64;
+        if let Some((provider, expected)) = placement {
+            let mut constrained = config.actor.clone();
+            constrained.core.max_resident = 1;
+            assert_eq!(
+                provider
+                    .configure_sandbox_placement(&mut constrained, 256)
+                    .unwrap(),
+                1
+            );
+            assert!(provider
+                .configure_sandbox_placement(&mut constrained, usize::MAX)
+                .is_err());
+            assert_eq!(
+                provider
+                    .configure_sandbox_placement(&mut config.actor, 256)
+                    .unwrap(),
+                expected
+            );
+            assert_eq!(config.actor.placement_weight, expected as u64);
+            assert_eq!(config.actor.core.max_resident, expected);
+        }
+        config.actor.lease_ttl_ms = 5000;
         config.actor.core.max_cached_routes = 2048;
         config.actor.core.max_activations = 16;
         config.actor.core.max_evictions = 16;
