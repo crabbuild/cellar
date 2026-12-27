@@ -81,11 +81,11 @@ pub(super) fn dns(grant: &Grant, data: &[u8]) -> Option<Vec<u8>> {
     answer.queries.push(question.clone());
     let ip = cellar_egress::Host::parse(&question.name().to_ascii())
         .ok()
-        .and_then(|name| grant.policy.resolve(name.as_str()));
+        .and_then(|name| grant.resolve(name.as_str()));
     match (ip, question.query_class(), question.query_type()) {
-        (Some(ip), DNSClass::IN, RecordType::A) => answer.answers.push(Record::from_rdata(
+        (Some((ip, ttl)), DNSClass::IN, RecordType::A) => answer.answers.push(Record::from_rdata(
             question.name().clone(),
-            0,
+            ttl,
             RData::A(A(ip)),
         )),
         (Some(_), DNSClass::IN, RecordType::AAAA) => {}

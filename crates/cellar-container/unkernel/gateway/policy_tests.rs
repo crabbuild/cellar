@@ -60,6 +60,7 @@ async fn job_and_cell_limits_charge_actual_io_and_release_slots() -> Result<()> 
             let grant = Grant {
                 policy: Gateway::default().limits(1, 4, 6)?,
                 meter: Mutex::default(),
+                flushed: Default::default(),
                 revoked: Default::default(),
             };
             let slot = grant.slot().unwrap();
@@ -173,6 +174,33 @@ async fn hostname_resolution_intersects_only_explicit_ips_and_ports() -> Result<
             Ok::<_, anyhow::Error>(())
         })
         .await;
+    domain.shutdown().await;
+    result?
+}
+
+#[tokio::test]
+async fn rotating_aliases_are_scoped_bounded_and_expire() -> Result<()> {
+    let domain = asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let result=domain.run(async {
+        let policy=Gateway::default().allow_public_tcp("*.Example.com",443)?.allow_public_udp("example.com",55)?;
+        assert!(Gateway::default().allow_public_tcp("*.com",443).is_err());
+        let now=asyncrt::instant();
+        let mut aliases=Aliases::default();
+        let routes=&policy.domains;
+        assert!(aliases.resolve(routes,"evil-example.com",now).is_none());
+        let name="docs.example.com";
+        let ip=aliases.resolve(routes,name,now).unwrap();
+        let endpoint=SocketAddrV4::new(ip,443);
+        let tcp=Protocol::Tcp;
+        assert!(matches!(aliases.target(routes,tcp,endpoint,now), Some(Destination::Public{fqdn,..}) if fqdn=="docs.example.com."));
+        assert!(aliases.target(routes,Protocol::Udp,endpoint,now).is_none());
+        assert!(aliases.target(routes,tcp,SocketAddrV4::new(ip,80),now).is_none());
+        assert!(aliases.target(routes,tcp,endpoint,now+Duration::from_secs(30)).is_none());
+        for i in 1..1024 {assert!(aliases.resolve(routes,&format!("host-{i}.example.com"),now).is_some());}
+        assert!(aliases.resolve(routes,"overflow.example.com",now).is_none());
+        assert_eq!(aliases.resolve(routes,name,now),Some(ip));
+        Ok::<_,anyhow::Error>(())
+    }).await;
     domain.shutdown().await;
     result?
 }
