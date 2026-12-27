@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex, Weak};
 
 type Registry = Mutex<Vec<Weak<Mutex<LinuxRuntimeLoad>>>>;
+
 static SOURCES: Registry = Mutex::new(Vec::new());
 
 /// Counters cover the lifetime of currently registered providers in this

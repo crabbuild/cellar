@@ -52,7 +52,7 @@ def reference(root):
     example = root / "crates/wasmkernel-sandbox/examples/cellar_reference.rs"
     example.parent.mkdir(exist_ok=True)
     example.write_bytes((HERE / "reference.rs").read_bytes())
-    subprocess.run(["cargo", "build", "--release", "--locked", "-j1",
+    subprocess.run(["cargo", "+1.98.1", "build", "--release", "--locked", "-j1",
                     "-p", "wasmkernel-sandbox", "--example", "cellar_reference"],
                    cwd=root, check=True)
     return root / "target/release/examples/cellar_reference", fixture
