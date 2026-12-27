@@ -52,7 +52,11 @@ def reference(root):
             raise ValueError(f"unexpected digest for {name}")
     example = root / "crates/wasmkernel-sandbox/examples/cellar_reference.rs"
     example.parent.mkdir(exist_ok=True)
-    example.write_bytes((HERE / "reference.rs").read_bytes())
+    source = (HERE / "reference.rs").read_bytes()
+    if example.is_symlink():
+        raise ValueError("unexpected symlink at reference adapter path")
+    if not example.exists() or example.read_bytes() != source:
+        example.write_bytes(source)
     subprocess.run(["cargo", "+1.98.1", "build", "--release", "--locked", "-j1",
                     "-p", "wasmkernel-sandbox", "--example", "cellar_reference"],
                    cwd=root, check=True)
