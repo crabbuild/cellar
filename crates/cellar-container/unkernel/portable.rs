@@ -2,7 +2,7 @@
 
 //! Portable guest state. The artifact travels separately from the one-use
 //! ticket in the owning cell. No Wasmtime objects or native code are decoded.
-use super::{wasm::Checkpoint, Config, Job, Runtime, Snapshot, Unkernel};
+use super::{wasm::Checkpoint, Config, Job, Snapshot, Unkernel};
 use crate::Validation;
 use anyhow::{ensure, Context as _, Result};
 use cellar::{
@@ -41,11 +41,7 @@ impl Codec {
     fn new(config: &Config, context: &Context) -> Result<Self> {
         let identity = context.identity().context(Validation)?;
         ensure!(identity.class == config.class, Validation);
-        let image = match &config.runtime {
-            Runtime::Wasmtime(image) => image,
-            #[cfg(feature = "unkernel")]
-            Runtime::Node { .. } => anyhow::bail!(Validation),
-        };
+        let image = config.runtime.image().context(Validation)?;
         let mut binding = serde_json::to_vec(&(
             MAGIC,
             super::wasm::KERNEL_HASH,

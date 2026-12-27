@@ -84,6 +84,17 @@ enum Runtime {
     Wasmtime(Arc<Image>),
 }
 
+#[cfg(feature = "unkernel-wasmtime")]
+impl Runtime {
+    fn image(&self) -> Option<&Image> {
+        match self {
+            Self::Wasmtime(image) => Some(image),
+            #[cfg(feature = "unkernel")]
+            Self::Node { .. } => None,
+        }
+    }
+}
+
 // Keep GET-only receipt digests stable. A POST grant is a distinct JSON object.
 #[cfg(feature = "unkernel-wasmtime")]
 #[derive(Clone, serde::Serialize)]
