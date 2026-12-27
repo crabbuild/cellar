@@ -147,6 +147,7 @@ impl Image {
         let hardware = profile == Profile::Hardware;
         #[cfg(not(feature = "unkernel-hvf"))]
         let hardware = false;
+
         const SET_R: &str = "ffa97f46e8530b18dd949fd2c2df3ae2519d7ed8e3f4673e2ed754f82998db6c";
         let expected = if hardware { SET_R } else { HASH };
         ensure!(
