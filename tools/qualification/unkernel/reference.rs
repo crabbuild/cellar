@@ -30,14 +30,26 @@ fn main() -> Result<()> {
         cache_dir: Some(directory.join("cache")),
         ..Default::default()
     })?;
+    let session = runtime.open("session")?;
+    let mut timings = Vec::new();
+    for _ in 0..rounds {
+        let start = Instant::now();
+        check(&session, "uname -s", b"Linux\n")?;
+        let warm = start.elapsed().as_micros();
+        let start = Instant::now();
+        check(
+            &session,
+            "sh -ec 'i=0; while [ $i -lt 1000 ]; do i=$((i+1)); done; echo $i'",
+            b"1000\n",
+        )?;
+        timings.push((warm, start.elapsed().as_micros()));
+    }
+    session.close()?;
     let parent = runtime.open("parent")?;
     check(&parent, "echo parent >/tmp/id", b"")?;
     parent.save()?;
     let mut samples = Vec::new();
-    for _ in 0..rounds {
-        let start = Instant::now();
-        check(&parent, "uname -s", b"Linux\n")?;
-        let warm = start.elapsed().as_micros();
+    for (warm, shell_us) in timings {
         let start = Instant::now();
         let fresh = runtime.open("fresh")?;
         check(&fresh, "uname -s", b"Linux\n")?;
@@ -58,7 +70,14 @@ fn main() -> Result<()> {
         saved.close()?;
         runtime.delete_saved("child")?;
         check(&parent, "cat /tmp/id", b"parent\n")?;
-        samples.push(json!([warm, prepared, handle, fork_commit, restore_commit]));
+        samples.push(json!([
+            warm,
+            prepared,
+            handle,
+            fork_commit,
+            restore_commit,
+            shell_us
+        ]));
     }
     parent.close()?;
     runtime.shutdown();

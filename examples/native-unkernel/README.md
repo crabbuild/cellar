@@ -421,11 +421,11 @@ commands over timed batches. Compare the first batch with subsequent requests to
 decide where to compile the image. Resident memory samples can change with OS
 pressure and allocator reuse. They do not measure peak memory or a guest RAM limit.
 
-Compare local single-host execution against a pinned WasmKernel checkout
-using [the paired harness](../../tools/qualification/unkernel/compare.py).
-Use a new private scratch directory on the build volume. The script downloads
-and builds the reference separately. Each host runs twice, alternating order.
-The SDK workflow mode `linux-comparison` archives the paired JSON report.
+The [paired harness](../../tools/qualification/unkernel/compare.py) builds
+WasmKernel separately. Each host runs twice in alternating order with
+portable CPU emulation. Both batch warm commands first and verify 1,000
+shell iterations. The `linux-comparison` workflow archives samples,
+percentiles and resource use. Supply a fresh private scratch directory.
 
 ```sh
 cargo build --release --locked -j1 -p cellar-container --features unkernel-wasmtime --example unkernel-compare

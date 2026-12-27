@@ -40,12 +40,20 @@ impl Cell for Comparison {
             let call = async |op, input| session.execute(&ctx, op, input, &limits).await;
             call(Operation::Start, json!({"options":{}})).await?;
             let command = json!({"options":{"cmd":["uname","-s"]},"max_bytes":64});
+            let arithmetic = json!({
+                "options":{"cmd":["sh","-ec","i=0; while [ $i -lt 1000 ]; do i=$((i+1)); done; echo $i"]},
+                "max_bytes":64
+            });
             let mut warm = Vec::new();
             for _ in 0..self.rounds {
                 let start = cellar::asyncrt::instant();
                 let result = call(Operation::ExecOutput, command.clone()).await?;
-                warm.push(start.elapsed().as_micros());
+                let uname = start.elapsed().as_micros();
                 ensure!(result == json!({"stdout":"TGludXgK","stderr":"","exit_code":0}));
+                let start = cellar::asyncrt::instant();
+                let result = call(Operation::ExecOutput, arithmetic.clone()).await?;
+                warm.push((uname, start.elapsed().as_micros()));
+                ensure!(result == json!({"stdout":"MTAwMAo=","stderr":"","exit_code":0}));
             }
             call(Operation::Destroy, json!({})).await?;
             let template = self.runtime.prepare(&ctx, Job::new(["true"])).await?;
@@ -53,7 +61,7 @@ impl Cell for Comparison {
             let mut parent = self.runtime.create_workspace(&ctx, "parent").await?;
             check(parent.run(&ctx, shell("echo parent >/tmp/id")).await?, b"")?;
             let mut samples = Vec::new();
-            for warm_us in warm {
+            for (warm_us, shell_us) in warm {
                 let start = cellar::asyncrt::instant();
                 check(
                     self.runtime
@@ -80,7 +88,14 @@ impl Cell for Comparison {
                 let restore_commit = start.elapsed().as_micros();
                 saved.delete(&ctx).await?;
                 check(parent.run(&ctx, shell("cat /tmp/id")).await?, b"parent\n")?;
-                samples.push([warm_us, prepared, handle, fork_commit, restore_commit]);
+                samples.push([
+                    warm_us,
+                    prepared,
+                    handle,
+                    fork_commit,
+                    restore_commit,
+                    shell_us,
+                ]);
             }
             parent.delete(&ctx).await?;
             template.invalidate();
