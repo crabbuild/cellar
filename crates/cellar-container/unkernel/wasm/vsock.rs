@@ -1,6 +1,6 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Host-initiated virtio-vsock streams to the bundled kwtty service only.
+//! Host-initiated kwtty streams and an optional, guest-initiated input export.
 use anyhow::{ensure, Context as _, Result};
 use bytes::Bytes;
 use cellar::asyncrt;
@@ -17,7 +17,9 @@ use tokio::sync::{mpsc as channel, oneshot};
 pub(super) const WINDOW: u32 = 128 * 1024;
 const PORT: u32 = 1022;
 
-// virtio_vsock_hdr operations. Only a host REQUEST opens a stream.
+const INPUT_PORT: u32 = 564;
+
+// virtio_vsock_hdr operations.
 const REQUEST: u16 = 1;
 const RESPONSE: u16 = 2;
 const RESET: u16 = 3;
@@ -175,7 +177,16 @@ struct Socket {
     available: u32,
 }
 
+struct Export {
+    server: super::input::Server,
+    peer: Option<u32>,
+    received: u32,
+    sent: u32,
+    replies: Vec<u8>,
+}
+
 pub(super) struct Bus {
+    export: Option<Export>,
     capture: Option<Capture>,
     cid: u32,
     max: usize,
@@ -193,6 +204,7 @@ impl Bus {
                 next: Arc::new(AtomicU32::new(65536)),
             },
             Self {
+                export: None,
                 capture: None,
                 cid: 0,
                 max: 0,
@@ -201,6 +213,16 @@ impl Bus {
                 packets: VecDeque::new(),
             },
         )
+    }
+
+    pub fn mount(&mut self, input: super::Input) {
+        self.export = Some(Export {
+            server: super::input::Server::new(input),
+            peer: None,
+            received: 0,
+            sent: 0,
+            replies: Vec::new(),
+        });
     }
 
     pub fn init(&mut self, cid: u32, max: usize) {
@@ -233,16 +255,20 @@ impl Bus {
     }
 
     fn packet(&mut self, port: u32, op: u16, data: &[u8]) -> Result<()> {
+        let forwarded = self.sockets.get(&port).map_or(0, |s| s.consumed);
+        self.enqueue(port, PORT, op, data, forwarded)
+    }
+
+    fn enqueue(&mut self, from: u32, to: u32, op: u16, data: &[u8], forwarded: u32) -> Result<()> {
         ensure!(self.packets.len() < 4096, "vsock queue full");
         let mut pkt = Vec::with_capacity(44 + data.len());
-        let forwarded = self.sockets.get(&port).map_or(0, |s| s.consumed);
         for field in [
             2,
             0,
             self.cid,
             0,
-            port,
-            PORT,
+            from,
+            to,
             data.len() as u32,
             1 | (u32::from(op) << 16),
             0,
@@ -278,10 +304,69 @@ impl Bus {
         Ok(())
     }
 
+    fn input_packet(&mut self, export: &mut Export, h: &[u8; 44], data: &[u8]) -> Result<()> {
+        let field = |p: usize| u32::from_le_bytes(h[p..p + 4].try_into().unwrap());
+        let peer = field(16);
+        let op = (field(28) >> 16) as u16;
+        ensure!(
+            self.max > 0 && field(28) as u16 == 1 && field(24) as usize == data.len(),
+            "invalid input transport"
+        );
+        if op == REQUEST && export.peer.is_none() {
+            export.peer = Some(peer);
+            export.server.reset();
+            export.received = 0;
+            export.sent = 0;
+            export.replies.clear();
+            return self.enqueue(INPUT_PORT, peer, RESPONSE, &[], 0);
+        }
+        if export.peer != Some(peer) {
+            if op != RESET {
+                self.enqueue(INPUT_PORT, peer, RESET, &[], 0)?;
+            }
+            return Ok(());
+        }
+        match op {
+            RESET | SHUTDOWN => {
+                export.peer = None;
+                if op != RESET {
+                    self.enqueue(INPUT_PORT, peer, RESET, &[], export.received)?;
+                }
+                return Ok(());
+            }
+            DATA => {
+                ensure!(data.len() <= 65536, "input packet exceeds maximum frame");
+                export.server.feed(data, &mut export.replies)?;
+                export.received = export.received.wrapping_add(data.len() as u32);
+            }
+            CREDIT_REQUEST | CREDIT_UPDATE => {}
+            _ => anyhow::bail!("invalid input vsock operation"),
+        }
+        let available = field(36).saturating_sub(export.sent.wrapping_sub(field(40))) as usize;
+        let n = export.replies.len().min(available);
+        if n == 0 && op != CREDIT_UPDATE {
+            self.enqueue(INPUT_PORT, peer, CREDIT_UPDATE, &[], export.received)?;
+        }
+        for part in export.replies[..n].chunks(self.max) {
+            self.enqueue(INPUT_PORT, peer, DATA, part, export.received)?;
+        }
+        export.sent = export.sent.wrapping_add(n as u32);
+        export.replies.drain(..n);
+        Ok(())
+    }
+
     pub fn send(&mut self, h: [u8; 44], data: &[u8]) -> Result<()> {
         let field = |p: usize| u32::from_le_bytes(h[p..p + 4].try_into().unwrap());
         let port = field(20);
         let op = (field(28) >> 16) as u16;
+        if port == INPUT_PORT {
+            if let Some(mut export) = self.export.take() {
+                let result = self.input_packet(&mut export, &h, data);
+                self.export = Some(export);
+                return result;
+            }
+            return Ok(());
+        }
         if field(16) != PORT || !self.sockets.contains_key(&port) {
             return Ok(());
         }

@@ -190,6 +190,8 @@ The [end-to-end check](pdf/smoke.py) builds in a temporary directory, checks
 corruption detection and retries the job with an empty host `PATH`.
 Run `python3 examples/native-unkernel/pdf/smoke.py` after building both binaries.
 
+For hardware user code on Apple Silicon, see the [HVF example](hvf.md).
+
 ## Run a packaged OCI image
 
 Use `cellar image build --from LOCAL_IMAGE --name NAME` with a trusted local
@@ -323,6 +325,12 @@ private cache directory. To exercise its protocol and teardown, run
 
 ## Benchmark Linux startup
 
+Use `Image::compile_cached_serial(&kernel, &cache, cpus)` for serial,
+optimizing Wasmtime compilation. The first build may take longer. Guest
+CPU count remains independent. Run the [profile benchmark](../../tools/qualification/unkernel/codegen.py)
+with `--scratch "$(mktemp -d)"` after building the release `unkernel-compare`
+example to compare first load and cache reuse across processes.
+
 The [pressure benchmark](governor.rs) takes a cell count, guest slots, rounds
 and mode. It holds admitted guests until every request returns, checks Linux
 output and verifies resource release after each wave. Run from the repository
@@ -421,11 +429,11 @@ commands over timed batches. Compare the first batch with subsequent requests to
 decide where to compile the image. Resident memory samples can change with OS
 pressure and allocator reuse. They do not measure peak memory or a guest RAM limit.
 
-Compare local single-host execution against a pinned WasmKernel checkout
-using [the paired harness](../../tools/qualification/unkernel/compare.py).
-Use a new private scratch directory on the build volume. The script downloads
-and builds the reference separately. Each host runs twice, alternating order.
-The SDK workflow mode `linux-comparison` archives the paired JSON report.
+The [paired harness](../../tools/qualification/unkernel/compare.py) builds
+WasmKernel separately. Each host runs twice in alternating order with
+portable CPU emulation. Both batch warm commands first and verify 1,000
+shell iterations. The `linux-comparison` workflow archives samples,
+percentiles and resource use. Supply a fresh private scratch directory.
 
 ```sh
 cargo build --release --locked -j1 -p cellar-container --features unkernel-wasmtime --example unkernel-compare

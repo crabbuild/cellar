@@ -69,7 +69,7 @@ impl Device<'_> {
     fn size(self) -> u64 {
         match self {
             Self::Root(bytes) => bytes.len() as u64,
-            Self::Data(_) => super::disk::SIZE,
+            Self::Data(data) => data.disk.profile.bytes,
         }
     }
 }

@@ -19,8 +19,14 @@ fn transport_pins_are_exact_and_stable_in_receipts() -> Result<()> {
     );
     let ip = policy.resolve("example.test").unwrap();
     let remote = SocketAddrV4::new(ip, 443);
-    assert_eq!(policy.target(Protocol::Tcp, remote), Some(target.into()));
-    assert_eq!(policy.target(Protocol::Udp, remote), Some(udp.into()));
+    assert_eq!(
+        policy.target(Protocol::Tcp, remote),
+        Some(Destination::Fixed(target.into()))
+    );
+    assert_eq!(
+        policy.target(Protocol::Udp, remote),
+        Some(Destination::Fixed(udp.into()))
+    );
     assert_eq!(policy.target(Protocol::Tcp, target), None);
     assert_eq!(
         policy.target(Protocol::Tcp, SocketAddrV4::new(ip, 444)),
@@ -105,7 +111,7 @@ fn guest_alias_routes_only_pinned_ipv6_transports() -> Result<()> {
     let guest = SocketAddrV4::new(policy.resolve("local.test").unwrap(), 443);
     assert_eq!(
         policy.target(Protocol::Tcp, guest),
-        Some(SocketAddr::V6(dest))
+        Some(Destination::Fixed(SocketAddr::V6(dest)))
     );
     assert_eq!(policy.target(Protocol::Udp, guest), None);
     for bad in [
@@ -119,4 +125,54 @@ fn guest_alias_routes_only_pinned_ipv6_transports() -> Result<()> {
             .is_err());
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn hostname_resolution_intersects_only_explicit_ips_and_ports() -> Result<()> {
+    let domain = asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let result = domain
+        .run(async {
+            let approved = ["127.0.0.1".parse()?, "::1".parse()?];
+            let host = "service.test";
+            let policy = Gateway::default().allow_tcp_dns(host, "localhost", 443, &approved)?;
+            let endpoint = SocketAddrV4::new(policy.resolve(host).unwrap(), 443);
+            let socket = policy
+                .target(Protocol::Tcp, endpoint)
+                .unwrap()
+                .endpoint()
+                .await?;
+            assert!(approved.contains(&socket.ip()));
+            assert_eq!(socket.port(), 443);
+            assert!(policy.target(Protocol::Udp, endpoint).is_none());
+            let blocked = Gateway::default().allow_tcp_dns(
+                host,
+                "localhost",
+                443,
+                &["192.0.2.1".parse()?],
+            )?;
+            assert_ne!(blocked.fingerprint()?, policy.fingerprint()?);
+            assert_eq!(
+                blocked
+                    .target(Protocol::Tcp, endpoint)
+                    .unwrap()
+                    .endpoint()
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            assert!(Gateway::default()
+                .allow_udp_dns(host, "localhost", 53, &[])
+                .is_err());
+            assert!(Gateway::default()
+                .allow_tcp_dns(host, "*", 443, &approved)
+                .is_err());
+            assert!(Gateway::default()
+                .allow_udp_dns(host, "localhost", 0, &approved)
+                .is_err());
+            Ok::<_, anyhow::Error>(())
+        })
+        .await;
+    domain.shutdown().await;
+    result?
 }

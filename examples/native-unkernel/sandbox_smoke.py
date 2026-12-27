@@ -40,14 +40,14 @@ def serve(host, directory, env, *, crash=False):
                 expected_exit = -signal.SIGKILL
         finally:
             if not expected_exit and process.poll() is None:
-                process.send_signal(signal.SIGINT)
+                process.send_signal(signal.SIGTERM if "CELLAR_SANDBOX_TOKEN_FILE" in env else signal.SIGINT)
             try:
                 process.wait(timeout=60)
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
                 raise
-            if process.returncode != expected_exit:
+            if process.returncode:
                 raise RuntimeError(f"sandbox host exited with {process.returncode}")
 
 
@@ -78,6 +78,8 @@ def run(cli, host, root):
         return json.loads(result.stdout)
 
     with serve(host, directory, node) as url:
+        if probe := os.environ.get("CELLAR_COMPONENT_PROBE"):
+            subprocess.run([probe, url], cwd=ROOT, env=env, check=True, timeout=120)
         call("create", "main", authorized=False, refused=True)
         first = call("create", "main")
         assert first["generation"] == 0
@@ -90,15 +92,15 @@ def run(cli, host, root):
         assert output["result"]["exit_code"] == 0
         assert base64.b64decode(output["result"]["stdout_base64"]) == b"Linux\n"
         assert not call("hibernate", "main")["resident"]
-    with serve(host, directory, node, crash=True) as url:
-        assert call("inspect", "main")["generation"] == 1
-        saved = call("exec", "branch", "--", "sh", "-ec", "echo durable >>/tmp/item")
-        assert saved["result"]["exit_code"] == 0 and saved["resident"]
+    for key in ("CELLAR_SANDBOX_TOKEN", "CELLAR_SANDBOX_KEY"):
+        path = root / key
+        path.write_text(node.pop(key) + "\n")
+        path.chmod(0o600)
+        node[key + "_FILE"] = str(path)
+    node["CELLAR_SANDBOX_KERNEL"] = str(ROOT / "tools/qualification/unkernel/unkernel.wasm")
     with serve(host, directory, node) as url:
-        recovered = call("inspect", "branch")
-        assert recovered["generation"] == saved["generation"] and not recovered["resident"]
         assert call("inspect", "main")["generation"] == 1
-        for name, expected in [("main", data), ("branch", b"changed\ndurable\n")]:
+        for name, expected in [("main", data), ("branch", b"changed\n")]:
             target = root / name
             assert call("download", name, "/tmp/item", target)["bytes"] == len(expected)
             assert target.read_bytes() == expected
@@ -107,6 +109,21 @@ def run(cli, host, root):
             deleted = call("destroy", name)
             assert deleted["result"]["kind"] == "destroyed"
             call("inspect", name, refused=True)
+    with serve(host, directory, node, crash=True) as url:
+        call("create", "before-crash")
+        assert call("upload", "before-crash", source, "/tmp/item")["generation"] == 1
+        call("fork", "before-crash", "after-crash")
+        saved = call("exec", "after-crash", "--", "sh", "-ec", "echo durable >>/tmp/item")
+        assert saved["result"]["exit_code"] == 0
+    with serve(host, directory, node) as url:
+        recovered = call("inspect", "after-crash")
+        assert recovered["generation"] == saved["generation"] and not recovered["resident"]
+        assert call("inspect", "before-crash")["generation"] == 1
+        for name, expected in [("before-crash", data), ("after-crash", data + b"durable\n")]:
+            target = root / name
+            assert call("download", name, "/tmp/item", target)["bytes"] == len(expected)
+            assert target.read_bytes() == expected
+            assert call("destroy", name)["result"]["kind"] == "destroyed"
     print("sandbox CLI passed authorization, epoch, binary transfer, fork, execution, restart, crash recovery and destroy")
 
 

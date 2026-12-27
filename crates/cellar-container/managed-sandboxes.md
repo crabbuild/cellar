@@ -2,6 +2,26 @@
 
 # Managed Linux sandboxes
 
+## Confine a Linux worker
+
+Install the [namespace launcher](../../examples/native-unkernel/confined.rs)
+beside the trusted worker binary in an operator-owned directory. Pass the
+absolute path of `unkernel-confined` as the executable to
+`IsolatedWorker::new`. Each invocation requires Linux user namespaces and
+`/usr/bin/bwrap`. No host compiler cache is mounted.
+
+```sh
+cargo build --locked -p cellar-container --features unkernel-wasmtime --example unkernel-worker --example unkernel-confined
+target/debug/examples/unkernel-confined "$PWD/tools/qualification/unkernel/unkernel.wasm" "$(mktemp -d)" 180 --self-test
+```
+
+The launcher grants read-only access to the two executables, kernel and
+system libraries. Scratch space lives in a private tmpfs. Set external
+cgroup limits for memory and process counts. This example requires
+trusted workloads and independent isolation review before wider use.
+
+## Manage a workspace
+
 Install one [SandboxManager](unkernel/workspace/manager.rs) per cell activation.
 Share one governed Wasmtime provider on each node. Authenticate the caller,
 authorize the target cell and route the request through its namespace.
@@ -37,6 +57,18 @@ handler returns 409 for a stale epoch or a missing workspace.
 
 Only cell state is fenced. External effects cannot be rolled back.
 Never replay a command automatically after losing a reply.
+
+## Run cooperating processes
+
+`Sandbox::run_parallel` runs one to eight buffered offline jobs in the same
+guest. The first job can stage files and carry a cancellation signal. All
+commands share the filesystem. One failed exit rolls back the entire group.
+Results follow input order.
+
+`Sandbox::run_tcp` pairs an offline command with one binary exchange over
+guest loopback. The successful readiness handshake carries the request.
+The caller chooses the exact reply length. The guest port stays private.
+Request and response are each limited to 1 MiB.
 
 ## Try the CLI
 
@@ -86,3 +118,68 @@ the counters of live providers. Managed call time includes queueing. Finished
 calls include nonzero exits, missing or fenced heads, other errors and dropped
 futures. A dropped call can have committed. Inspect its durable generation
 before taking further action. No command text, payload or cell ID is recorded.
+
+## Embed the client
+
+The native Rust client uses the same checks as the CLI. A bearer token
+authorizes every cell in the example process. Use a separate endpoint for
+each trust domain.
+
+```rust,no_run
+use cellar::sdk::linux_sandbox::{Client, Command, Reply, Request};
+
+async fn inspect(url: &str, token: &str) -> anyhow::Result<Reply> {
+    Client::new(url.parse()?, Some(token))?.execute(&Request {
+        name: "draft".into(), expected_epoch: None, command: Command::Inspect,
+    }).await
+}
+```
+
+## Delegate execution to a WebAssembly component
+
+Enable `unkernel-component` to link the [execute import](unkernel/commands.wit)
+with [Commands](unkernel/component.rs). The embedder selects the cell endpoint,
+workspace, owner epoch and attempt limit. Only argv and the result cross the
+component boundary. An import can execute any command in that workspace.
+Keep separate workloads in separate workspaces.
+
+The [probe](../../examples/native-unkernel/component.rs) uses a
+[component](../../examples/native-unkernel/component.wat) to run `uname -s`,
+check the Linux output and try a second call after exhausting its budget.
+
+```sh
+cargo build --locked -p cellar-main -p cellar-container --features cellar-container/unkernel-component-probe \
+  --bin cellar --example unkernel-sandbox --example unkernel-component
+CELLAR_COMPONENT_PROBE=target/debug/examples/unkernel-component python3 examples/native-unkernel/sandbox_smoke.py
+```
+
+## Run on a private Kubernetes cluster
+
+Use one replica with a CSI volume supporting ReadWriteOncePod. The
+[deployment](../../examples/native-unkernel/kubernetes/sandbox.yaml) uses
+loopback only and denies network traffic with a compatible network plugin.
+This example runs a single node. Keep the checkpoint key with the data.
+Do not scale the replica count.
+
+Build on a matching Linux machine after downloading the pinned kernel.
+
+```sh
+cargo build --locked --release -p cellar-container --features unkernel-wasmtime --example unkernel-sandbox
+context=$(mktemp -d)
+cp target/release/examples/unkernel-sandbox tools/qualification/unkernel/unkernel.wasm "$context/"
+docker build -f examples/native-unkernel/kubernetes/Dockerfile -t cellar-sandbox:local "$context"
+```
+
+Load the image onto the target node. In a dedicated namespace provision a
+Secret named `cellar-linux` with a random bearer `token` and an independent
+32-byte hex checkpoint `key`. Mounts are read on startup. Keep credentials
+outside the build context. Access to port forwarding grants network access
+to the process.
+
+```sh
+kubectl apply -k examples/native-unkernel/kubernetes
+kubectl port-forward deployment/cellar-linux 8787:8787
+```
+
+Use `http://127.0.0.1:8787/project` with the client. After a restart, inspect
+the saved workspace before submitting more work.

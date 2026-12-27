@@ -3,6 +3,8 @@
 //! A durable head in the owning cell and an optional, disposable warm VM.
 //! Successful commands commit before returning. No timer holds a Context.
 mod activity;
+mod batch;
+use batch::{Batch, Completed};
 mod checkpoint;
 pub(super) use checkpoint::Base;
 mod machine;
@@ -164,19 +166,24 @@ impl Workspace {
     /// Run one command. A zero exit commits a new checkpoint. A nonzero exit
     /// discards the private guest. If acknowledgement is lost, reopen and
     /// inspect durable state before deciding whether a retry is safe.
-    pub async fn run(&mut self, context: &Context, mut job: Job) -> Result<ExecOutput> {
+    pub async fn run(&mut self, context: &Context, job: Job) -> Result<ExecOutput> {
+        let mut result = self.run_batch(context, Batch::single(job)).await?;
+        result.commands.pop().context("missing command result")
+    }
+
+    async fn run_batch(&mut self, context: &Context, mut batch: Batch) -> Result<Completed> {
         let db = self.storage(context)?;
         let authority = context.container_provider_authority()?;
-        let signal = job.signal.take();
+        let signal = batch.first.signal.take();
         if signal.as_ref().is_some_and(|s| s.aborted()) {
             return Err(Cancelled {
                 before_dispatch: true,
             }
             .into());
         }
-        job.validate_workspace()?;
+        batch.validate()?;
         let provider = self.provider.clone();
-        let online = job.gateway;
+        let online = batch.first.gateway;
         let (network, driver) =
             provider.private_link(context, online, self.head.generation == 0)?;
         if network.is_some() && self.warm.is_some() {
@@ -199,7 +206,7 @@ impl Workspace {
             }
             .into());
         }
-        let attempt = self.execute(context, &db, guest.clone(), job, base, driver);
+        let attempt = self.execute(context, &db, guest.clone(), batch, base, driver);
         let result = if let Some(signal) = signal {
             asyncrt::select_biased! {
                 "an acknowledged result wins over late cancellation";
