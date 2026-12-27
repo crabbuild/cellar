@@ -32,6 +32,19 @@ export type Node = {
     owned_cells: number | null
     resident_cells: number
     rss_bytes: number | null
+    linux_runtime?: {
+      guests: number
+      vcpus: number
+      memory_bytes: number
+      checkpoint_bytes: number
+      refusals: number
+      cpu_interruptions: number
+      commits: number
+      forks: number
+      bytes_read: number
+      bytes_reused: number
+      capture_us: number
+    }
     in_use_bytes: number | null
     cpu_percent_x100: number
     pressured: boolean
