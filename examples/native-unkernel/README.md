@@ -325,6 +325,12 @@ private cache directory. To exercise its protocol and teardown, run
 
 ## Benchmark Linux startup
 
+Use `Image::compile_cached_serial(&kernel, &cache, cpus)` for serial,
+optimizing Wasmtime compilation. The first build may take longer. Guest
+CPU count remains independent. Run the [profile benchmark](../../tools/qualification/unkernel/codegen.py)
+with `--scratch "$(mktemp -d)"` after building the release `unkernel-compare`
+example to compare first load and cache reuse across processes.
+
 The [pressure benchmark](governor.rs) takes a cell count, guest slots, rounds
 and mode. It holds admitted guests until every request returns, checks Linux
 output and verifies resource release after each wave. Run from the repository
