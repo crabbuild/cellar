@@ -458,7 +458,11 @@ impl FollowerStore {
                 self.filesystem.create_read_write(&dir.join(NAMES[file]))?
             }
         };
-        file.write_all_at_window(0, &BLANK.repeat(SIZE / BLOCK))?;
+
+        // Refills can run beside appends or block them when no spare is
+        // ready. Share one immutable image across all sessions and turns.
+        static FILL: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| vec![UNUSED; SIZE]);
+        file.write_all_at_window(0, &FILL)?;
         file.sync_all()?;
         // Always, because a failed attempt can have left a name behind that is
         // not durable yet.

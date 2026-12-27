@@ -2431,10 +2431,6 @@ impl FollowerStore {
             end: state.end,
             sealed_to: state.sealed_to,
         };
-        let dir = self.dir(&leader);
-        if self.filesystem.create_dir_all(&dir).is_err() {
-            return refusals(frames.len(), state);
-        }
         // The accepted prefix of every frame in the burst persists as ONE
         // checksum-protected commit file. It carries the entries and their
         // resulting follower state. The state file must independently retain
@@ -2560,6 +2556,12 @@ impl FollowerStore {
             Ok(None) => {}
         }
         debug_assert!(settled.is_some(), "upkeep beside an immutable batch");
+        // A journal only opens existing durable names. Create the directory
+        // on the batch path, which also handles the first append.
+        let dir = self.dir(&leader);
+        if self.filesystem.create_dir_all(&dir).is_err() {
+            return refusals(frame_count, state);
+        }
         let mut commit_ok = true;
         let mut batch_path = None;
         if !accepted.is_empty() {

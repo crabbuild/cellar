@@ -55,6 +55,7 @@ struct Log {
     files: Vec<Vec<u8>>,
     names: BTreeMap<PathBuf, usize>,
     directories: BTreeSet<PathBuf>,
+    directory_creations: usize,
     /// How many more changes work before one fails.
     good: Option<usize>,
 }
@@ -251,7 +252,9 @@ impl FileSystem for Recorder {
 
     fn create_dir_all(&self, path: &Path) -> io::Result<()> {
         let ancestors = path.ancestors().map(Path::to_owned);
-        self.log().directories.extend(ancestors);
+        let mut log = self.log();
+        log.directory_creations += 1;
+        log.directories.extend(ancestors);
         Ok(())
     }
 }
@@ -726,6 +729,29 @@ async fn in_domain<T>(
 
 fn is_fill(step: &Step) -> bool {
     matches!(step, Step::Write(_, 0, data) if data.len() == SIZE)
+}
+
+#[tokio::test]
+async fn a_warm_append_does_not_recreate_the_session_directory() -> anyhow::Result<()> {
+    in_domain(async {
+        let recorder = Recorder::default();
+        let store = recorder.store();
+        let begin = FollowerState {
+            fragment_epoch: 7,
+            ..Default::default()
+        };
+        store.persist(LEADER, begin)?;
+        for seq in 1..=2 {
+            assert!(append_confirms(7, seq, &store.append(request(seq)).await));
+        }
+        assert!(store.journal_fits(LEADER, &request(3).entries));
+        let before = recorder.log().directory_creations;
+        assert!(before > 0);
+        assert!(append_confirms(7, 3, &store.append(request(3)).await));
+        assert_eq!(recorder.log().directory_creations, before);
+        Ok(())
+    })
+    .await
 }
 
 #[tokio::test]
