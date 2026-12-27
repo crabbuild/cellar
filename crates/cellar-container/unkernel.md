@@ -266,6 +266,10 @@ trusted lowercase digest pinned separately. The host checks the digest,
 EROFS or ext4 magic and `kwroot` label. Supply compatible userspace and init.
 
 Use `cellar image build` with a trusted Dockerfile or local Linux ARM64 image.
+For an explicit registry pull, pass `--pull --from REGISTRY/REPO@sha256:DIGEST`.
+Docker handles authentication and caches layers. Add `--verify-key FILE` to
+require Cosign verification of the pinned source before pulling it. The source
+signature does not cover the locally generated disk. Pin the disk separately.
 `cellar image inspect` checks the bundle offline. The [PDF example](../../examples/native-unkernel/README.md#extract-text-from-a-pdf)
 loads it with `cellar::native_deploy::read_unkernel_root` and `Image::with_rootfs`.
 
@@ -419,7 +423,7 @@ helper grants and live session checkpoints cannot use this gateway.
 | Ownership | An old owner cannot use a new epoch's guest. Already accepted work can finish. The old guest can remain until expiry or host shutdown. |
 | Resources | Configure guest count, RAM per guest and hard lifetime with `Config::limits`. Budget for runtime overhead separately. Wasmtime limits each guest to 512 Linux tasks. Guest RAM does not cap host CPU or memory. |
 | I/O | Commands, process pipes, terminals, files and guest loopback HTTP. HTTP replies are buffered up to the body limit, including through Workers ports. |
-| Controls | HUP, INT, KILL and TERM. Internet access requires explicit gateway grants. No automatic live migration or direct OCI registry pulls. |
+| Controls | HUP, INT, KILL and TERM. Internet access requires explicit gateway grants. Registry pulls are build-time only. No automatic live migration. |
 | Failure | An interrupted effect can retire the entire guest. A lost response leaves the outcome unknown. Never retry a mutation on that basis. |
 | Placement | Direct cells only. The fleet must fence ownership and recover SQLite before a new host can restore a [durable workspace](workspaces.md#verify-ownership-transfer). |
 
