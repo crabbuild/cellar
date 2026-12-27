@@ -6,10 +6,11 @@
 mod cpu;
 mod link;
 mod session;
+mod stream;
 mod wire;
 
 use super::{command::CommandIo, Job, ResourceLimit};
-use crate::{Cancelled, Validation};
+use crate::Validation;
 use anyhow::{ensure, Context as _, Result};
 use cellar::{
     asyncrt,
@@ -23,7 +24,6 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
     process::{ChildStdin, ChildStdout},
     sync::{OwnedSemaphorePermit, Semaphore},
 };
@@ -53,6 +53,7 @@ struct Reply {
 /// absolute worker executable, pinned kernel and private compiler cache. The
 /// process boundary does not replace OS resource controls or a tenant sandbox.
 pub struct IsolatedWorker {
+    profile: wire::Profile,
     class: String,
     executable: PathBuf,
     kernel: PathBuf,
@@ -115,6 +116,7 @@ impl IsolatedWorker {
             Validation
         );
         Ok(Self {
+            profile: wire::Profile::BASE,
             class,
             executable,
             kernel,
@@ -124,50 +126,21 @@ impl IsolatedWorker {
         })
     }
 
-    /// Run a buffered offline command. For policy-controlled networking or
-    /// durable state use Unkernel::run_isolated or Workspace::run_isolated.
-    pub async fn run(&self, context: &Context, mut job: Job) -> Result<ExecOutput> {
-        let authority = context.container_provider_authority()?;
-        ensure!(
-            context
-                .identity()
-                .is_some_and(|cell| cell.class == self.class),
-            Validation
-        );
-        let signal = job.signal.take();
-        if signal.as_ref().is_some_and(|s| s.aborted()) {
-            return Err(Cancelled {
-                before_dispatch: true,
-            }
-            .into());
-        }
-        job.validate_resume()?;
-        ensure!(job.io.buffered(), Validation);
-        let limit = job.output_limit();
-        let frame = serde_json::to_vec(&Request {
-            limit,
-            io: job.io,
-            files: job.files,
-            command: job.command,
-        })?;
-        ensure!(frame.len() <= FRAME, Validation);
-        let (command, slot) = self.command()?;
-        let cancelled = async {
-            if let Some(signal) = signal {
-                signal.cancelled().await
-            } else {
-                std::future::pending().await
-            }
-        };
-        authority.before_effect(context).await?;
-        let result = asyncrt::select_biased! { "abort and expiry take priority over a late worker reply";
-            _ = cancelled => Err(Cancelled{before_dispatch:false}.into()),
-            _ = asyncrt::sleep(self.lifetime) => Err(super::CommandTimeout.into()),
-            value = exchange(command,slot,frame,None,FRAME) => value,
-        };
-        authority.check(context)?;
-        let reply: Reply = serde_json::from_slice(&result?)?;
-        reply.checked(limit)
+    /// Select a worker profile matching the provider. Defaults to one CPU
+    /// and 96 MiB. Up to 16 CPUs and 256 MiB are supported. Profiles above
+    /// eight CPUs need 256 MiB. The parent reserves all CPUs before spawn.
+    pub fn with_profile(mut self, cpus: u32, memory_mib: u32) -> Result<Self> {
+        self.profile = wire::Profile::new(cpus, memory_mib)?;
+        Ok(self)
+    }
+
+    /// Run an offline job without a provider governor. For policy-controlled
+    /// networking or durable state use Unkernel::run_isolated or Workspace::run_isolated.
+    pub async fn run(&self, context: &Context, job: Job) -> Result<ExecOutput> {
+        Ok(self
+            .execute(None, context, job, false, None, || Ok(()))
+            .await?
+            .0)
     }
 
     fn command(&self) -> Result<(Command, Permit)> {
@@ -194,16 +167,21 @@ impl IsolatedWorker {
         ))
     }
 
-    /// Decode the private worker protocol for the companion executable.
+    /// Read the bounded bootstrap on the companion worker's private pipe.
+    /// Remaining stdin bytes belong to the command and are consumed live.
     #[doc(hidden)]
-    pub fn decode(frame: &[u8]) -> Result<Job> {
-        ensure!(frame.len() <= FRAME, Validation);
-        let request: Request = serde_json::from_slice(frame)?;
-        let mut job = Job::new(request.command).max_output_bytes(request.limit);
-        job.files = request.files;
-        job.io = request.io;
-        job.validate_resume()?;
-        Ok(job)
+    pub fn read_session(mut input: impl std::io::Read) -> Result<(u32, u32, Vec<u8>)> {
+        let mut number = || -> Result<u32> {
+            let mut value = [0; 4];
+            input.read_exact(&mut value)?;
+            Ok(u32::from_le_bytes(value))
+        };
+        let profile = wire::Profile::new(number()?, number()?)?;
+        let size = number()? as usize;
+        ensure!((4..=profile.max()).contains(&size), Validation);
+        let mut frame = vec![0; size];
+        input.read_exact(&mut frame)?;
+        Ok((profile.cpus, profile.mib, frame))
     }
 }
 
@@ -211,6 +189,7 @@ async fn exchange(
     mut command: Command,
     slot: Permit,
     frame: Vec<u8>,
+    pipes: stream::Pipes,
     network: Option<super::Network>,
     limit: usize,
 ) -> Result<Vec<u8>> {
@@ -238,8 +217,7 @@ async fn exchange(
         ))
     })?
     .await??;
-    let mut stdin =
-        ChildStdin::from_std(child.process.stdin.take().context("missing worker input")?)?;
+    let stdin = ChildStdin::from_std(child.process.stdin.take().context("missing worker input")?)?;
     let stdout = ChildStdout::from_std(
         child
             .process
@@ -247,18 +225,7 @@ async fn exchange(
             .take()
             .context("missing worker output")?,
     )?;
-    let transfer = async move {
-        stdin.write_all(&frame).await?;
-        drop(frame);
-        drop(stdin);
-        let mut bytes = Vec::new();
-        stdout
-            .take((limit + 1) as u64)
-            .read_to_end(&mut bytes)
-            .await?;
-        ensure!(bytes.len() <= limit, "worker reply exceeds limit");
-        Ok::<_, anyhow::Error>(bytes)
-    };
+    let transfer = pipes.transfer(stdin, stdout, frame, limit);
     // Poll concurrently, including while the worker is blocked on a pipe.
     // Never publish a valid-looking frame before the final CPU charge.
     let (bytes, ()) = link::drive(

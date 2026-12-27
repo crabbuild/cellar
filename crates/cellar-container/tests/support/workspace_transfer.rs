@@ -305,6 +305,11 @@ fn workspace_handoff() -> Result<()> {
             from,
             image.clone(),
             core.handle().clone(),
+        ))?;
+        host.block_on(fork_transfer::phase(
+            &path.with_extension("fork"),
+            stage,
+            image.clone(),
         ))
     };
     if let Some(path) = std::env::var_os("CELLAR_WORKSPACE_FIXTURE") {

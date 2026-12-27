@@ -4,6 +4,13 @@
 #![recursion_limit = "256"]
 
 mod host;
+mod worker_probe;
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod worker_os;
 
 use anyhow::{ensure, Context as _, Result};
 use cellar::sdk::linux_sandbox::{Command, Outcome, Request};
@@ -18,7 +25,7 @@ use cellar_container::{
 use host::{Host, CLASS};
 use serde_json::json;
 use std::{
-    io::{Read, Write},
+    io::Write,
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
@@ -223,28 +230,17 @@ impl Cell for Private {
                 .unwrap()
                 .take()
                 .context("worker already used")?;
-            let out = IsolatedWorker::serve(&ctx, &self.provider, bytes).await?;
+            let out = IsolatedWorker::serve(
+                &ctx,
+                &self.provider,
+                bytes,
+                tokio::io::stdin(),
+                tokio::io::stdout(),
+            )
+            .await?;
             *self.output.lock().unwrap() = Some(out);
             Ok(Output::Http(
                 Response::from_json(&json!("completed"))?.into_http(&ctx)?,
-            ))
-        })
-    }
-}
-
-struct Worker(Arc<Unkernel>, Job);
-
-impl Cell for Worker {
-    fn invoke(self: Arc<Self>, ctx: Context, event: Invocation) -> HandlerFuture<Output> {
-        Box::pin(async move {
-            if !matches!(event, Invocation::Fetch(_)) {
-                return Ok(Output::Done);
-            }
-            let out = self.0.run(&ctx, self.1.clone()).await?;
-            let response =
-                json!({"exit_code":out.exit_code,"stdout":out.stdout,"stderr":out.stderr});
-            Ok(Output::Http(
-                Response::from_json(&response)?.into_http(&ctx)?,
             ))
         })
     }
@@ -287,26 +283,37 @@ async fn probe(
     .scope();
     let policy =
         Gateway::default().allow_tcp("worker.test", format!("127.0.0.1:{port}").parse()?)?;
+    let cpus = image.virtual_cpus();
+    let memory = if cpus == 1 { 96 } else { 256 };
     let limited = Arc::new(Unkernel::new(
         Config::wasmtime(CLASS, image.clone(), Ownership::LocalChecksAndExpiry)?
+            .limits(1, memory, Duration::from_secs(seconds))?
             .checkpoint_key([42; 32])
             .resource_limits(
                 RuntimeLimits::default().cpu_time_per_guest(Duration::from_nanos(1)),
             )?,
     ));
     let config = Config::wasmtime(CLASS, image, Ownership::LocalChecksAndExpiry)?
-        .limits(1, 96, Duration::from_secs(seconds))?
+        .limits(1, memory, Duration::from_secs(seconds))?
         .allow_gateway(&scope, policy)?
         .checkpoint_key([41; 32])
         .resource_limits(
             RuntimeLimits::default()
-                .max_vcpus(2)
-                .total_memory_mib(512)
+                .max_vcpus((cpus as usize).max(2))
+                .total_memory_mib(1024)
                 .cpu_time_per_guest(Duration::from_secs(seconds))
                 .cpu_time_per_second(Duration::from_secs(4)),
         )?;
     let provider = Arc::new(Unkernel::new(config));
     let host = Host::start(directory.path().into(), 1, seconds * 10 + 10, move || {
+        if cpus > 1 {
+            return Arc::new(worker_probe::Parallel {
+                worker: worker.clone(),
+                provider: provider.clone(),
+                cpus,
+                port,
+            }) as Arc<dyn Cell>;
+        }
         Arc::new(Probe(
             worker.clone(),
             provider.clone(),
@@ -316,7 +323,7 @@ async fn probe(
     })
     .await?;
     let serve = async {
-        for _ in 0..3 {
+        for _ in 0..if cpus == 1 { 3 } else { 1 } {
             let (mut socket, _) = listener.accept().await?;
             let mut request = Vec::new();
             while !request.ends_with(b"\r\n\r\n") {
@@ -354,17 +361,43 @@ fn main() -> Result<()> {
     let seconds: u64 = args.next().context("lifetime")?.to_string_lossy().parse()?;
     ensure!(kernel.is_absolute() && cache.is_absolute() && (1..=86400).contains(&seconds));
     let flag = args.next();
-    ensure!(args.next().is_none());
-    if flag.as_deref() == Some(std::ffi::OsStr::new("--self-test")) {
-        let image = Arc::new(Image::compile_cached(&std::fs::read(&kernel)?, &cache)?);
-        let worker = Arc::new(IsolatedWorker::new(
-            CLASS,
-            std::env::current_exe()?,
-            kernel,
-            cache,
-            1,
-            Duration::from_secs(seconds),
+    let mode = flag
+        .as_deref()
+        .and_then(|value| value.to_str())
+        .context("missing mode")?;
+    if matches!(mode, "--self-test" | "--profile-test" | "--confined-test") {
+        let cpus = if mode == "--self-test" {
+            1
+        } else {
+            let cpus = args
+                .next()
+                .context("missing vCPU count")?
+                .to_string_lossy()
+                .parse::<u32>()?;
+            ensure!((2..=16).contains(&cpus));
+            cpus
+        };
+        ensure!(args.next().is_none());
+        let mut executable = std::env::current_exe()?;
+        if mode == "--confined-test" {
+            executable.set_file_name("unkernel-confined");
+        }
+        let image = Arc::new(Image::compile_cached_with_cpus(
+            &std::fs::read(&kernel)?,
+            &cache,
+            cpus,
         )?);
+        let worker = Arc::new(
+            IsolatedWorker::new(
+                CLASS,
+                executable,
+                kernel,
+                cache,
+                1,
+                Duration::from_secs(seconds),
+            )?
+            .with_profile(cpus, if cpus == 1 { 96 } else { 256 })?,
+        );
         let directory = tempfile::tempdir()?;
         return tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -372,26 +405,27 @@ fn main() -> Result<()> {
             .build()?
             .block_on(probe(worker, image, directory, seconds));
     }
-    let session = flag.as_deref() == Some(std::ffi::OsStr::new("--session"));
-    ensure!(flag.is_none() || session);
+    ensure!(args.next().is_none());
+    if mode == "--confined-session" {
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        worker_os::confine()?;
+        #[cfg(not(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
+        anyhow::bail!("unsupported worker confinement platform");
+    } else {
+        ensure!(mode == "--session");
+    }
     #[cfg(unix)]
     restrict(seconds)?;
-    let mut bytes = Vec::new();
-    std::io::stdin()
-        .take(if session {
-            IsolatedWorker::SESSION_LIMIT as u64 + 1
-        } else {
-            (5 << 20) + 1
-        })
-        .read_to_end(&mut bytes)?;
-    let job = if session {
-        None
-    } else {
-        Some(IsolatedWorker::decode(&bytes)?)
-    };
-    let image = Image::compile_cached(&std::fs::read(kernel)?, &cache)?;
+    let (cpus, memory, bytes) = IsolatedWorker::read_session(std::io::stdin().lock())?;
+    let image = Image::compile_cached_with_cpus(&std::fs::read(kernel)?, &cache, cpus)?;
     let config = Config::wasmtime(CLASS, Arc::new(image), Ownership::LocalChecksAndExpiry)?
-        .limits(1, 96, Duration::from_secs(seconds))?;
+        .limits(1, memory, Duration::from_secs(seconds))?;
     let runtime = Arc::new(Unkernel::new(config));
     let directory = tempfile::tempdir()?;
     let output = Arc::new(Mutex::new(None));
@@ -403,32 +437,23 @@ fn main() -> Result<()> {
         .build()?
         .block_on(async {
             let host = Host::start(directory.path().into(), 1, seconds, move || {
-                if let Some(job) = job.clone() {
-                    Arc::new(Worker(runtime.clone(), job))
-                } else {
-                    Arc::new(Private {
-                        provider: runtime.clone(),
-                        input: Mutex::new(input.lock().unwrap().take()),
-                        output: pipe.clone(),
-                    })
-                }
+                Arc::new(Private {
+                    provider: runtime.clone(),
+                    input: Mutex::new(input.lock().unwrap().take()),
+                    output: pipe.clone(),
+                })
             })
             .await?;
             let outcome = host.call("worker", "POST", Default::default()).await;
             host.shutdown().await?;
             outcome
         })?;
-    if session {
-        ensure!(response == "completed");
-        let bytes = output
-            .lock()
-            .unwrap()
-            .take()
-            .context("missing session output")?;
-        std::io::stdout().lock().write_all(&bytes)?;
-        return Ok(());
-    }
-    cellar::cli_output::Output::new(cellar::cli_output::Format::Text)
-        .line(format_args!("{response}"))?;
+    ensure!(response == "completed");
+    let bytes = output
+        .lock()
+        .unwrap()
+        .take()
+        .context("missing session output")?;
+    std::io::stdout().lock().write_all(&bytes)?;
     Ok(())
 }

@@ -40,6 +40,11 @@ pub(super) struct Codec {
 impl Codec {
     fn new(config: &Config, context: &Context) -> Result<Self> {
         let identity = context.identity().context(Validation)?;
+        Self::bound(config, context, &identity.scope, identity.name.as_deref())
+    }
+
+    fn bound(config: &Config, context: &Context, scope: &str, name: Option<&str>) -> Result<Self> {
+        let identity = context.identity().context(Validation)?;
         ensure!(identity.class == config.class, Validation);
         let image = config.runtime.image().context(Validation)?;
         ensure!(!image.hardware(), Validation);
@@ -49,8 +54,8 @@ impl Codec {
             image.root_id(),
             config.memory_mib,
             &identity.class,
-            &identity.scope,
-            &identity.name,
+            scope,
+            name,
         ))?;
         if image.virtual_cpus() > 1 {
             binding.extend_from_slice(b"\0cpus\0");
@@ -73,6 +78,32 @@ impl Codec {
         // as portable tickets or substituted for a different immutable object.
         codec.binding.extend_from_slice(b"\0workspace\0");
         codec.binding.extend_from_slice(artifact.as_bytes());
+        codec.sparse = true;
+        Ok(codec)
+    }
+
+    pub(super) fn fork(
+        config: &Config,
+        context: &Context,
+        source: (&str, &str),
+        target: (&str, &str),
+    ) -> Result<Self> {
+        // The application authorizes the pair. Account RAM to the local
+        // invocation, but bind identical endpoints on both machines.
+        for (scope, name) in [source, target] {
+            super::volume::validate(name)?;
+            let (class, id) = scope.rsplit_once(':').context(Validation)?;
+            ensure!(
+                class == config.class
+                    && id.len() == 64
+                    && id.bytes().all(|c| c.is_ascii_hexdigit()),
+                Validation
+            );
+        }
+        ensure!(source.0 != target.0, Validation);
+        let mut codec = Self::bound(config, context, target.0, None)?;
+        codec.binding.extend_from_slice(b"\0workspace-fork\0");
+        serde_json::to_writer(&mut codec.binding, &(source, target.1))?;
         codec.sparse = true;
         Ok(codec)
     }

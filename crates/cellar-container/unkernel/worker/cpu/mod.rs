@@ -63,7 +63,7 @@ fn process_meter_charges_deltas_and_rejects_a_final_overrun() -> Result<()> {
     let account = test_account(
         RuntimeLimits::default().cpu_time_per_guest(std::time::Duration::from_nanos(100)),
     )?;
-    let mut meter = Meter::new(&account.admit_process()?).unwrap();
+    let mut meter = Meter::new(&account.admit_process(96, 1)?).unwrap();
     for nanos in [50, 50, 49, 99] {
         meter.sample(nanos)?;
     }

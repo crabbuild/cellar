@@ -18,6 +18,9 @@ mod scale;
 #[path = "sandbox.rs"]
 mod sandbox;
 
+#[path = "fork_transfer.rs"]
+mod fork_transfer;
+
 #[path = "workspace_transfer.rs"]
 mod transfer;
 

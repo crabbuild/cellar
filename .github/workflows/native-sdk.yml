@@ -181,6 +181,10 @@ jobs:
           sudo apt-get install -y bubblewrap
           /usr/bin/time -v "target/$SOAK_PROFILE/examples/unkernel-confined" "$PWD/tools/qualification/unkernel/unkernel.wasm" \
             "$(mktemp -d)" 180 --self-test
+      - name: Check isolated SMP, bidirectional streaming and the parent gateway inside Linux namespaces
+        run: |
+          "target/$SOAK_PROFILE/examples/unkernel-worker" "$PWD/tools/qualification/unkernel/unkernel.wasm" \
+            "$(mktemp -d)" 240 --confined-test 2
       - name: Check process retirement and repeated resident-host cycles
         env:
           CELLAR_UNKERNEL_TEMPLATES: "1"
@@ -335,6 +339,16 @@ jobs:
         run: |
           target/debug/examples/unkernel-worker "$PWD/tools/qualification/unkernel/unkernel.wasm" \
             "$(mktemp -d)" 180 --self-test
+      - name: Exercise supervised 4, 8 and 16 CPU guests across fresh processes
+        shell: bash
+        run: |
+          set -euo pipefail
+          cache="$(mktemp -d)"
+          for cpus in 4 8 16; do
+            target/debug/examples/unkernel-worker "$PWD/tools/qualification/unkernel/unkernel.wasm" \
+              "$cache" 240 --profile-test "$cpus"
+            echo "passed supervised CPU count $cpus, live pipes, 2 MiB file, recovery and release"
+          done
       - name: Check guest scale, stream boundaries, snapshot recovery and revocation
         shell: bash
         run: |
@@ -535,7 +549,7 @@ jobs:
           "$RUNNER_TEMP/host/workspace-test" --ignored --exact gateway_resume::gateway_templates_and_durable_workspaces |
             tee "$RUNNER_TEMP/gateway-test.log"
           grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/gateway-test.log"
-      - name: Recover from replicas and reject the former owner’s write
+      - name: Recover the replica, reject the former owner and import an independent cross-cell fork
         run: |
           python3 tools/qualification/unkernel/workspace_transfer.py promote "$RUNNER_TEMP/host/workspace-test" \
             --source "$RUNNER_TEMP/received/workspace" --output "$RUNNER_TEMP/successor"

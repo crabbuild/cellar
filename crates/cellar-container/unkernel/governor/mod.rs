@@ -346,13 +346,13 @@ impl Account {
         .err()
     }
 
-    pub(super) fn admit_process(self) -> Result<Arc<Lease>> {
+    pub(super) fn admit_process(self, mib: u32, cpus: u32) -> Result<Arc<Lease>> {
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         ensure!(
             self.host.limits.cpu.is_none() && self.host.limits.rate.is_none(),
             "worker CPU metering requires Linux or macOS"
         );
-        self.admit(96, 1)
+        self.admit(mib, cpus)
     }
 
     pub(super) fn admit(self, mib: u32, cpus: u32) -> Result<Arc<Lease>> {

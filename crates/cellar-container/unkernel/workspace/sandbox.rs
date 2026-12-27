@@ -105,12 +105,34 @@ impl<'a> Sandbox<'a> {
         length: usize,
         source: mpsc::Receiver<Vec<u8>>,
     ) -> Result<()> {
+        self.upload(None, path, length, source).await
+    }
+
+    /// Stream a file through a fresh supervised child. A failed transfer
+    /// discards the private guest and leaves the committed file intact.
+    pub async fn write_file_stream_isolated(
+        &mut self,
+        worker: &IsolatedWorker,
+        path: &str,
+        length: usize,
+        source: mpsc::Receiver<Vec<u8>>,
+    ) -> Result<()> {
+        self.upload(Some(worker), path, length, source).await
+    }
+
+    async fn upload(
+        &mut self,
+        worker: Option<&IsolatedWorker>,
+        path: &str,
+        length: usize,
+        source: mpsc::Receiver<Vec<u8>>,
+    ) -> Result<()> {
         FilePath::new(path)?;
         ensure!(path != "/", "invalid destination");
         let script = r#"test ! -L "$1"; if test -e "$1"; then test -f "$1"; fi; umask 077; cat > "$1"; chmod 600 "$1""#;
-        let mut job = Job::new(["/bin/sh", "-ec", script, "file", path]);
-        job.io.upload(length, source)?;
-        let result = self.run(job).await?;
+        let job =
+            Job::new(["/bin/sh", "-ec", script, "file", path]).stdin_stream(length, source)?;
+        let result = self.run_on(worker, job).await?;
         ensure!(result.exit_code == 0, "sandbox upload failed");
         Ok(())
     }
@@ -131,6 +153,26 @@ impl<'a> Sandbox<'a> {
             .inspect_inner(Operation::ExecOutput, input, Some(&job))
             .await?;
         ensure!(result["exit_code"] == 0, "sandbox download failed");
+        Ok(())
+    }
+
+    /// Stream a regular file through an offline child without publishing
+    /// any guest changes. Drain concurrently and discard partial output on error.
+    pub async fn read_file_stream_isolated(
+        &mut self,
+        worker: &IsolatedWorker,
+        path: &str,
+        max_bytes: usize,
+        sink: mpsc::Sender<Vec<u8>>,
+    ) -> Result<()> {
+        FilePath::new(path)?;
+        let mut job = Self::download(path);
+        job.io.download(max_bytes, sink)?;
+        let result = self
+            .workspace
+            .isolated(self.context, worker, job, false)
+            .await?;
+        ensure!(result.exit_code == 0, "sandbox download failed");
         Ok(())
     }
 

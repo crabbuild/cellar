@@ -43,7 +43,12 @@ pub(super) fn bind_host(network: Option<Network>, dir: &Path) -> Result<Option<L
     };
     #[cfg(unix)]
     {
-        Ok(Some(bind(network, dir, "router", "guest")?))
+        use std::os::unix::fs::DirBuilderExt;
+        // Ephemeral IPC inside Guard's private scratch directory. Only
+        // this subdirectory is shared with the namespace launcher.
+        let port = dir.join("port");
+        std::fs::DirBuilder::new().mode(0o700).create(&port)?;
+        Ok(Some(bind(network, &port, "router", "guest")?))
     }
     #[cfg(not(unix))]
     {
@@ -58,7 +63,7 @@ pub(super) async fn bind_guest(network: Option<Network>) -> Result<Option<Link>>
     };
     #[cfg(unix)]
     {
-        cellar::asyncrt::try_blocking(move || bind(network, Path::new("."), "guest", "router"))?
+        cellar::asyncrt::try_blocking(move || bind(network, Path::new("port"), "guest", "router"))?
             .await?
             .map(Some)
     }

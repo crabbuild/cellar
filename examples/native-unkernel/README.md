@@ -309,18 +309,14 @@ export CELLAR_UNKERNEL_CACHE="$(mktemp -d)"
 ```
 
 `prepare` verifies that a fresh engine can read a newly written entry.
-It creates no cell or guest. An eviction, compiler change or incompatible
-CPU can require another compilation. Linux RAM and writable files remain
-private to each boot.
+An eviction, compiler change or incompatible CPU can require recompilation.
+Linux RAM and writable files remain private to each boot.
 
-Run the [worker](worker.rs) in a fresh process for buffered jobs.
-[Workspace commands](../../crates/cellar-container/workspaces.md) support
-durable recovery and host-controlled gateway access. Use trusted workloads
-and a private cache. Workers share the host OS identity. Unix limits CPU time
-and disables core dumps. Enforce stronger isolation and memory limits externally.
-
-Exercise the protocol, recovery and revocation checks with
+The [worker](worker.rs) supports [streaming and recovery](../../crates/cellar-container/workspaces.md#supervised-process-workers).
+Use trusted jobs and a private cache. Test the process and gateway with
 `unkernel-worker /absolute/path/to/unkernel.wasm /absolute/private/cache 180 --self-test`.
+Use `--profile-test 4` for four CPUs or `--confined-test 2` with the
+[Linux launcher](../../crates/cellar-container/managed-sandboxes.md#confine-a-linux-worker).
 
 ## Benchmark Linux startup
 

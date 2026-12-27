@@ -6,6 +6,7 @@ mod batch;
 use batch::{Batch, Completed};
 mod checkpoint;
 pub(super) use checkpoint::Base;
+mod fork;
 mod machine;
 mod manager;
 pub use manager::SandboxManager;
@@ -307,7 +308,7 @@ impl Workspace {
         };
         self.storage(context)?;
         let (output, state) = worker
-            .execute(&self.provider, context, job, commit, restore, || {
+            .execute(Some(&self.provider), context, job, commit, restore, || {
                 self.head.check(&db)
             })
             .await?;

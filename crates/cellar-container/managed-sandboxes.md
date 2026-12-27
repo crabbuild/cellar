@@ -15,10 +15,11 @@ cargo build --locked -p cellar-container --features unkernel-wasmtime --example 
 target/debug/examples/unkernel-confined "$PWD/tools/qualification/unkernel/unkernel.wasm" "$(mktemp -d)" 180 --self-test
 ```
 
-The launcher grants read-only access to the two executables, kernel and
-system libraries. Scratch space lives in a private tmpfs. Set external
-cgroup limits for memory and process counts. This example requires
-trusted workloads and independent isolation review before wider use.
+The launcher mounts the executables, kernel and libraries read-only.
+On ARM64 and x86-64 the worker installs a [syscall filter](../../examples/native-unkernel/worker_os.rs).
+Networked jobs share a private Ethernet socket directory with the parent.
+Use trusted workloads and external cgroup limits for CPU, RAM and process counts.
+Independent isolation review remains necessary.
 
 ## Manage a workspace
 
@@ -52,10 +53,9 @@ share that cell.
 | `SandboxManager::new(provider)` | Reuse a warm guest until hibernation |
 | `SandboxManager::isolated(provider, worker)?` | Fresh child per command or transfer, no fallback on failure |
 
-Share one `Arc<IsolatedWorker>` across cells. Use the pinned base image,
-one vCPU and 96 MiB RAM. The child shares the host OS identity. Use trusted
-jobs and a private cache. The cell keeps its checkpoint key and publishes
-writes in SQLite. Downloads preserve the generation.
+Share one `Arc<IsolatedWorker>` across cells. Use a matching [CPU and RAM profile](workspaces.md#supervised-process-workers).
+The cell keeps its checkpoint key and publishes writes in SQLite.
+Downloads preserve the generation.
 
 Execution defaults to offline. Use `manager.with_gateway()` to require the
 cell's [current grant](unkernel/gateway/mod.rs) for every exec.
