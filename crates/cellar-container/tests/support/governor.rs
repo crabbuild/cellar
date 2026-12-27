@@ -53,6 +53,14 @@ pub(super) async fn invoke(provider: &Unkernel, context: &Context, phase: &str) 
             ensure!(
                 bytes > 0 && usage().checkpoint_bytes == bytes && usage().memory_bytes == bytes
             );
+            // The first capture needs a 64 KiB window, a guest free map
+            // and flags. A second heap copy of the image exceeds this.
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            ensure!(
+                usage().peak_checkpoint_bytes <= bytes + (128 << 10),
+                "template capture retained a duplicate: {:?}",
+                usage()
+            );
             let result = provider
                 .run_prepared(context, &template, Job::new(["uname", "-s"]))
                 .await?;
