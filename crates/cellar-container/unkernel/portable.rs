@@ -34,6 +34,7 @@ pub(super) struct Codec {
     binding: Vec<u8>,
     size: usize,
     sparse: bool,
+    account: Option<super::governor::Account>,
 }
 
 impl Codec {
@@ -64,6 +65,7 @@ impl Codec {
                 .context("portable checkpoints disabled")?,
             binding,
             sparse: false,
+            account: config.account(&identity.scope),
             size: (config.memory_mib as usize) << 20,
         })
     }
@@ -152,9 +154,9 @@ impl Codec {
         let max = u32::from_le_bytes(meta[12..].try_into()?) as usize;
         ensure!((1..=4096).contains(&max), "invalid checkpoint vsock");
         let memory = if self.sparse {
-            super::wasm::Memory::decode_sparse(&mut decoder, self.size)?
+            super::wasm::Memory::decode_sparse(&mut decoder, self.size, self.account)?
         } else {
-            super::wasm::Memory::decode(&mut decoder, self.size)?
+            super::wasm::Memory::decode(&mut decoder, self.size, self.account)?
         };
         ensure!(
             decoder.read(&mut [0])? == 0 && decoder.total_in() == payload.len() as u64,
@@ -253,6 +255,7 @@ mod tests {
         use aes_gcm::{aead::Aead, aead::Payload, Aes256Gcm, KeyInit};
         for sparse in [false, true] {
             let codec = || Codec {
+                account: None,
                 key: [3; 32],
                 binding: b"test-cell".to_vec(),
                 size: 8192,
@@ -260,7 +263,7 @@ mod tests {
             };
             let snapshot = Checkpoint {
                 template_charge: None,
-                memory: crate::unkernel::wasm::Memory::decode(&mut &[7; 8192][..], 8192)?,
+                memory: crate::unkernel::wasm::Memory::decode(&mut &[7; 8192][..], 8192, None)?,
                 monotonic: 128,
                 cid: 3,
                 max: 2048,
@@ -299,6 +302,7 @@ mod tests {
     #[test]
     fn sealed_state_is_bounded_and_bound_to_the_host_configuration() -> Result<()> {
         let codec = || Codec {
+            account: None,
             key: [3; 32],
             binding: b"test-cell".to_vec(),
             size: 4096,
@@ -306,7 +310,7 @@ mod tests {
         };
         let snapshot = Checkpoint {
             template_charge: None,
-            memory: crate::unkernel::wasm::Memory::decode(&mut &[4; 4096][..], 4096)?,
+            memory: crate::unkernel::wasm::Memory::decode(&mut &[4; 4096][..], 4096, None)?,
             monotonic: 128,
             cid: 3,
             max: 2048,

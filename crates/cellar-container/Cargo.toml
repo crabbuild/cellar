@@ -80,3 +80,8 @@ required-features = ["unkernel-wasmtime"]
 name = "unkernel-gateway"
 path = "../../examples/native-unkernel/gateway.rs"
 required-features = ["unkernel-wasmtime"]
+
+[[example]]
+name = "unkernel-governor"
+path = "../../examples/native-unkernel/governor.rs"
+required-features = ["unkernel-wasmtime"]

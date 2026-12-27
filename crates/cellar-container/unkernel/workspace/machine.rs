@@ -20,19 +20,40 @@ impl Session {
     // Never hold the slot lock while waiting for the worker to join.
     pub(in crate::unkernel) async fn reclaim_idle(&self, context: &Context) -> Result<()> {
         let key = self.key(context)?;
+        let config = &self.host.config;
+        let pressure = config.account(&key.scope).and_then(|account| {
+            let image = match &config.runtime {
+                super::super::Runtime::Wasmtime(image) => image,
+                #[cfg(feature = "unkernel")]
+                super::super::Runtime::Node { .. } => return None,
+            };
+            account.pressure(config.memory_mib, image.virtual_cpus())
+        });
+        use crate::unkernel::ResourceLimit;
+        let local = matches!(
+            pressure,
+            Some(
+                ResourceLimit::CellGuests
+                    | ResourceLimit::CellMemory
+                    | ResourceLimit::CellVirtualCpus
+            )
+        );
         let victim = {
             let slots = self.host.slots.lock().unwrap();
-            if slots.contains_key(&key)
-                || slots.len() < self.host.config.max_guests
-                || slots.values().any(|slot| {
+            let full = slots.len() >= config.max_guests
+                && !slots.values().any(|slot| {
                     Arc::strong_count(slot) == 1 && slot.current().is_none_or(|r| !r.live())
-                })
-            {
+                });
+            if slots.contains_key(&key) || (!full && pressure.is_none()) {
                 return Ok(());
             }
             slots
                 .iter()
-                .filter(|(k, slot)| k.domain == key.domain && slot.workspace.is_some())
+                .filter(|(k, slot)| {
+                    k.domain == key.domain
+                        && slot.workspace.is_some()
+                        && (!local || k.scope == key.scope)
+                })
                 .filter_map(|(_, slot)| slot.current())
                 .find(|run| run.running() && run.wasm().is_ok_and(|vm| vm.reclaim()))
         };

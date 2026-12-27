@@ -18,6 +18,7 @@ on:
         options:
           - qualification
           - checkpoint-transfer
+          - linux-governor
           - nightly
           - consumer-replay
           - clock-replay
@@ -103,6 +104,39 @@ jobs:
         run: python3 examples/native-unkernel/pdf/smoke.py
       - name: Resume an authenticated Linux checkpoint in a fresh process
         run: python3 examples/native-unkernel/checkpoint_smoke.py
+  unkernel_governor:
+    if: inputs.mode == 'linux-governor' || inputs.mode == 'qualification'
+    name: Native Linux resource pressure
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build and check the governor
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          python3 tools/qualification/unkernel/fetch.py
+          cargo build --locked -p cellar-container --features unkernel-wasmtime --example unkernel-governor
+          cargo test --locked -p cellar-container --features unkernel-wasmtime --lib governor
+      - name: Run concurrent cells with and without admission limits
+        run: |
+          export CELLAR_UNKERNEL_CACHE="$(mktemp -d)"
+          probe=target/debug/examples/unkernel-governor
+          "$probe" 4 4 5 control
+          "$probe" 4 4 5 memory
+          for cells in 8 16 32 64; do
+            "$probe" "$cells" 4 3 memory
+            "$probe" "$cells" 4 3 vcpu
+          done
+      - name: Verify CPU interruption, recovery, checkpoints and SMP
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p cellar-container --features unkernel-wasmtime --test unkernel -- \
+            --ignored --test-threads=1 --exact governor::governor_pressure_cpu_and_recovery \
+            workspaces::workspace_smp | tee "$RUNNER_TEMP/governor.log"
+          grep -F 'test result: ok. 2 passed;' "$RUNNER_TEMP/governor.log"
   unkernel_gateway_macos:
     if: inputs.mode == 'qualification'
     name: Concurrent native Linux gateways on Apple silicon

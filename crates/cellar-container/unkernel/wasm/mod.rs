@@ -16,7 +16,11 @@ mod port;
 mod tty;
 mod vsock;
 
-use super::{workspace::Base, Config};
+use super::{
+    governor::{Account, Cpu, Worker},
+    workspace::Base,
+    Config,
+};
 use crate::{values::field, Operation, Validation};
 use anyhow::{Context as _, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -78,6 +82,7 @@ impl Drop for Handle {
 }
 
 pub(super) struct Guest {
+    cpu: Option<Arc<Cpu>>,
     idle: Arc<idle::Idle>,
     base: std::sync::Weak<Mutex<Option<Arc<Base>>>>,
     client: vsock::Client,
@@ -101,6 +106,7 @@ impl Guest {
     pub fn boot(
         config: &Config,
         image: Arc<Image>,
+        account: Option<Account>,
         boot: Boot,
         stop: CancellationToken,
         exit: watch::Sender<Option<i64>>,
@@ -109,6 +115,8 @@ impl Guest {
         let (started, main) = oneshot::channel::<Arc<Process>>();
         let lifetime = config.lifetime;
         let mib = config.memory_mib;
+        let cpus = image.virtual_cpus();
+        let lease = account.map(|a| a.admit(mib, cpus)).transpose()?;
         // Own the interrupt before scheduling either task. Dropping an unpolled
         // supervisor during domain shutdown must also stop a busy kernel.
         let interrupt = Interrupt {
@@ -117,31 +125,45 @@ impl Guest {
             stop: stop.clone(),
         };
         let prepared = boot.prepared;
-        let cpus = image.virtual_cpus();
         let verify_root = image.root_id() != "base";
         let idle = Arc::new(idle::Idle::new());
         let timer = idle.clone();
         let token = stop.clone();
         let workers = cpu::Workers::default();
         let secondaries = workers.clone();
+        let cpu = lease.as_deref().and_then(Cpu::new);
+        let meter = Worker::new(lease.clone(), cpu.clone());
+        let ticker = cpu.as_ref().map(|_| image.clone());
         let mut worker =
-            asyncrt::try_blocking(move || image.boot(mib, token, bus, boot, secondaries))?;
+            asyncrt::try_blocking(move || image.boot(mib, token, bus, boot, secondaries, meter))?;
         let cache = Arc::new(Mutex::new(None));
         let base = Arc::downgrade(&cache);
         asyncrt::try_spawn(async move {
             // Tie cached checkpoint memory to the actual VM lifetime. A
             // handle can outlive pressure eviction or automatic hibernation.
-            let _cache = cache;
+            // Epochs only request a sample. Other guests sharing the engine
+            // decide independently whether they have exhausted their budget.
+            let tick = async {
+                if let Some(image) = ticker {
+                    loop {
+                        asyncrt::sleep(std::time::Duration::from_millis(5)).await;
+                        image.interrupt();
+                    }
+                }
+                std::future::pending::<()>().await
+            };
             let wait = async { main.await?.wait().await };
             let code = asyncrt::select_biased! {
                 "retirement and expiry take priority over guest traffic";
                 _ = stop.cancelled() => 137,
                 _ = asyncrt::sleep(lifetime) => 137,
                 _ = timer.expired() => 137,
+                _ = tick => 137,
                 code = wait => code.unwrap_or(-1),
                 _ = &mut worker => {
                     drop(interrupt);
                     workers.join().await;
+                    drop((cache, lease));
                     exit.send_replace(Some(-1));
                     return;
                 },
@@ -149,12 +171,15 @@ impl Guest {
             drop(interrupt);
             // Join before freeing the slot, even after an observed normal exit.
             let primary = worker.await.is_ok();
-            if workers.join().await && primary {
+            let joined = workers.join().await;
+            drop((cache, lease));
+            if joined && primary {
                 exit.send_replace(Some(code));
             }
         })?
         .detach();
         Ok(Self {
+            cpu,
             base,
             idle,
             client,
@@ -168,6 +193,13 @@ impl Guest {
             capacity: Arc::new(Semaphore::new(32)),
             pending: Semaphore::new(64),
         })
+    }
+
+    pub(super) fn check_cpu(&self) -> Result<()> {
+        if let Some(cpu) = &self.cpu {
+            cpu.check()?;
+        }
+        Ok(())
     }
 
     pub(super) fn park(&self, timeout: std::time::Duration, base: Option<Arc<Base>>) {
