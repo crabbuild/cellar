@@ -143,10 +143,12 @@ pub(super) async fn invoke(provider: &Unkernel, ctx: &Context, phase: &str) -> R
                 .run_parallel(vec![shell("true"), shell("true").gateway()])
                 .await
                 .is_err());
+            // This rendezvous cannot complete if a shared session serializes
+            // the two commands or if they run in separate virtual machines.
             let outputs=group.run_parallel(vec![
                 shell("touch /tmp/first; while [ ! -e /tmp/second ]; do sleep 0.05; done; echo one").timeout(Duration::from_secs(8)),
                 shell("touch /tmp/second; while [ ! -e /tmp/first ]; do sleep 0.05; done; echo two").timeout(Duration::from_secs(8))
-            ]).await?;
+            ]).await.context("parallel sandbox rendezvous")?;
             ensure!(
                 outputs.len() == 2
                     && outputs[0].stdout == b"one\n"
