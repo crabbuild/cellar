@@ -73,4 +73,12 @@ sandbox destroy copy
 
 The [CLI test](../../examples/native-unkernel/sandbox_smoke.py) restarts the
 server. The [fleet test](tests/support/managed.rs) isolates the owner and
-checks recovery through another live node.
+checks recovery through another live node. The [load test](tests/support/managed_load.rs)
+uses identical workspace names in different cells and checks rollback after
+failed commands, stale requests and repeated hibernation.
+
+A governed provider exposes `runtime_load()`. Fleet node details aggregate
+the counters of live providers. Managed call time includes queueing. Finished
+calls include nonzero exits, missing or fenced heads, other errors and dropped
+futures. A dropped call can have committed. Inspect its durable generation
+before taking further action. No command text, payload or cell ID is recorded.

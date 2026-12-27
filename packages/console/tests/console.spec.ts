@@ -171,6 +171,49 @@ test("overview, cells and node deep links stay inside the selected fleet", async
   ).toBeVisible()
 })
 
+test("node details separate sandbox failures from nonzero exits", async ({
+  page,
+}) => {
+  const node = nodes[0]
+  await page.route("**/nodes/node-vancouver-01", (route) =>
+    route.fulfill({
+      json: {
+        ...node,
+        load: {
+          ...node.load,
+          linux_runtime: {
+            guests: 1,
+            vcpus: 1,
+            memory_bytes: 104857600,
+            checkpoint_bytes: 4194304,
+            refusals: 0,
+            cpu_interruptions: 0,
+            commits: 9,
+            forks: 1,
+            bytes_read: 1024,
+            bytes_reused: 1024,
+            capture_us: 9000,
+            sandbox_in_flight: 2,
+            sandbox_finished: 20,
+            sandbox_elapsed_us: 180000,
+            sandbox_nonzero: 4,
+            sandbox_fenced: 3,
+            sandbox_errors: 1,
+            sandbox_dropped: 2,
+          },
+        },
+      },
+    })
+  )
+  await page.getByRole("link", { name: /node-vancouver-01/ }).click()
+  const value = (label: string) =>
+    page.getByText(label, { exact: true }).locator("xpath=following-sibling::dd[1]")
+  await expect(value("Sandbox calls in flight / finished")).toHaveText("2 / 20")
+  await expect(value("Mean sandbox call time")).toHaveText("9.0 ms")
+  await expect(value("Nonzero exits / fenced or missing")).toHaveText("4 / 3")
+  await expect(value("Sandbox errors / dropped calls")).toHaveText("1 / 2")
+})
+
 test("SQL workspace confirms the selected target before submitting", async ({
   page,
 }) => {

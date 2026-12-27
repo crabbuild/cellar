@@ -24,6 +24,16 @@ pub struct LinuxRuntimeLoad {
     pub bytes_read: u64,
     pub bytes_reused: u64,
     pub capture_us: u64,
+    /// Managed requests from entry through completion, including queue time.
+    /// Finished includes all outcomes. Nonzero exits, missing or fenced
+    /// heads, other errors and dropped futures are disjoint subsets.
+    pub sandbox_in_flight: u64,
+    pub sandbox_finished: u64,
+    pub sandbox_elapsed_us: u64,
+    pub sandbox_nonzero: u64,
+    pub sandbox_fenced: u64,
+    pub sandbox_errors: u64,
+    pub sandbox_dropped: u64,
 }
 
 impl LinuxRuntimeLoad {
@@ -67,7 +77,14 @@ impl LinuxRuntimeLoad {
                 forks,
                 bytes_read,
                 bytes_reused,
-                capture_us
+                capture_us,
+                sandbox_in_flight,
+                sandbox_finished,
+                sandbox_elapsed_us,
+                sandbox_nonzero,
+                sandbox_fenced,
+                sandbox_errors,
+                sandbox_dropped
             );
         }
         reported.then_some(total)
@@ -85,13 +102,17 @@ mod tests {
         let second = LinuxRuntimeLoad::register_in(&sources);
         first.lock().unwrap().guests = 3;
         second.lock().unwrap().guests = 2;
+        first.lock().unwrap().sandbox_fenced = u64::MAX;
+        second.lock().unwrap().sandbox_fenced = 1;
         let sample = || LinuxRuntimeLoad::aggregate(&sources);
         assert_eq!(sample().unwrap().guests, 5);
+        assert_eq!(sample().unwrap().sandbox_fenced, u64::MAX);
         let busy = first.lock().unwrap();
         assert!(sample().is_none());
         drop(busy);
         drop(first);
         assert_eq!(sample().unwrap().guests, 2);
+        assert_eq!(sample().unwrap().sandbox_fenced, 1);
         drop(second);
         assert!(sample().is_none());
     }

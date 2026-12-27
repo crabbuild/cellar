@@ -211,6 +211,20 @@ jobs:
             --ignored --exact workspaces::managed::managed_sandbox_recovers_after_fencing_and_reclaims_idle_capacity \
             | tee "$RUNNER_TEMP/managed-sandbox.log"
           grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/managed-sandbox.log"
+      - name: Exercise concurrent cells through failed commands and stale epochs
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p cellar-container --features unkernel-wasmtime --test unkernel -- \
+            --ignored --nocapture --exact workspaces::managed::load::sustained_managed_isolation_and_rollback \
+            | tee "$RUNNER_TEMP/managed-load.log"
+          grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/managed-load.log"
+          sed -n 's/.*managed_load //p' "$RUNNER_TEMP/managed-load.log" > "$RUNNER_TEMP/managed-load.json"
+          jq -se 'length == 1 and .[0].waves >= 3 and .[0].load.sandbox_in_flight == 0' "$RUNNER_TEMP/managed-load.json"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: managed-load
+          path: ${{ runner.temp }}/managed-load.json
   unkernel_warm_release:
     if: inputs.mode == 'linux-sandbox' || inputs.mode == 'qualification' || inputs.mode == 'linux-release'
     name: Governed warm Linux commands (release)

@@ -2,6 +2,7 @@
 
 //! A durable head in the owning cell and an optional, disposable warm VM.
 //! Successful commands commit before returning. No timer holds a Context.
+mod activity;
 mod checkpoint;
 pub(super) use checkpoint::Base;
 mod machine;

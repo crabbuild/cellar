@@ -34,6 +34,21 @@ impl SandboxManager {
     /// Execute once. A successful mutation waits for the owning cell's
     /// durability proof. A transport error must not trigger automatic replay.
     pub async fn execute(&self, context: &Context, request: Request) -> Result<Reply> {
+        let activity = self
+            .provider
+            .host
+            .config
+            .governor
+            .as_ref()
+            .map(|g| super::activity::Activity::begin(&g.metrics));
+        let result = self.dispatch(context, request).await;
+        if let Some(activity) = activity {
+            activity.finish(&result);
+        }
+        result
+    }
+
+    async fn dispatch(&self, context: &Context, request: Request) -> Result<Reply> {
         let identity = context.identity().context("sandbox requires a cell")?;
         let authority = context.container_provider_authority()?;
         authority.check(context)?;
