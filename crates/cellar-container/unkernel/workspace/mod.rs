@@ -7,6 +7,7 @@ mod batch;
 use batch::{Batch, Completed};
 mod checkpoint;
 pub(super) use checkpoint::Base;
+mod fork;
 mod machine;
 mod manager;
 pub use manager::SandboxManager;
@@ -241,7 +242,19 @@ impl Workspace {
         }
         db.sync().await?;
         authority.check(context)?;
-        self.head.artifact = commit.artifact;
+        self.acknowledge(&commit);
+        if online {
+            Self::stop(&guest).await?;
+            self.storage(context)?;
+            return Ok(output);
+        }
+        self.head.check(&db)?;
+        self.retain(context, guest, Some(commit.base)).await?;
+        Ok(output)
+    }
+
+    fn acknowledge(&mut self, commit: &checkpoint::Commit) {
+        self.head.artifact = commit.artifact.clone();
         self.stats = Some(commit.stats);
         if let Some(g) = &self.provider.host.config.governor {
             let mut m = g.metrics.lock().unwrap();
@@ -256,13 +269,62 @@ impl Workspace {
         }
         self.base = Weak::new();
         self.head.generation += 1;
-        if online {
-            Self::stop(&guest).await?;
-            self.storage(context)?;
-            return Ok(output);
+    }
+
+    /// Run one command in a fresh supervised process. This always returns a
+    /// hibernated workspace. The parent authenticates the previous checkpoint,
+    /// rechecks the claim and publishes only after the worker has exited.
+    pub async fn run_isolated(
+        &mut self,
+        context: &Context,
+        worker: &super::IsolatedWorker,
+        job: Job,
+    ) -> Result<ExecOutput> {
+        self.isolated(context, worker, job, true).await
+    }
+
+    async fn isolated(
+        &mut self,
+        context: &Context,
+        worker: &super::IsolatedWorker,
+        job: Job,
+        commit: bool,
+    ) -> Result<ExecOutput> {
+        job.validate_workspace()?;
+        worker.check_provider(&self.provider)?;
+        self.hibernate(context).await?;
+        let db = self.storage(context)?;
+        let authority = context.container_provider_authority()?;
+        let (restore, base) = if self.head.generation == 0 {
+            (None, None)
+        } else {
+            let (state, base) = checkpoint::load(
+                &self.provider.host.config,
+                context,
+                &db,
+                &self.head.artifact,
+                None,
+            )
+            .await?;
+            (Some(state), Some(base))
+        };
+        self.storage(context)?;
+        let (output, state) = worker
+            .execute(Some(&self.provider), context, job, commit, restore, || {
+                self.head.check(&db)
+            })
+            .await?;
+        if let Some((saved, stats)) = state {
+            let commit =
+                checkpoint::seal(&self.provider.host.config, context, saved, stats, base).await?;
+            authority.before_effect(context).await?;
+            self.head.check(&db)?;
+            self.head.publish(&db, &commit)?;
+            db.sync().await?;
+            authority.check(context)?;
+            self.acknowledge(&commit);
         }
-        self.head.check(&db)?;
-        self.retain(context, guest, Some(commit.base)).await?;
+        self.storage(context)?;
         Ok(output)
     }
 

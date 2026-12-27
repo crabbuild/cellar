@@ -187,14 +187,54 @@ Each explicit template load counts toward the provider’s [template RAM limits]
 A refused load leaves the durable template intact.
 Cloning duplicates process state and secrets. Use trusted workloads.
 
+## Supervised process workers
+
+The [worker](../../examples/native-unkernel/worker.rs) starts a fresh process
+per command. Match `worker.with_profile(cpus, memory_mib)?` to the provider's
+base image. The default is one vCPU and 96 MiB. The maximum is 16 vCPUs and
+1 GiB. Budget for the checkpoint and private pipe buffers separately. Attached volumes and custom roots require embedded execution.
+
+```rust,no_run
+use cellar::sdk::Context;
+use cellar_container::unkernel::{IsolatedWorker, Job, Workspace};
+use tokio::sync::mpsc;
+
+async fn save(ctx: &Context, ws: &mut Workspace, worker: &IsolatedWorker,
+              size: usize, chunks: mpsc::Receiver<Vec<u8>>) -> anyhow::Result<()> {
+    let job = Job::new(["sh", "-ec", "cat >/tmp/value"]).stdin_stream(size, chunks)?;
+    let result = ws.run_isolated(ctx, worker, job).await?;
+    anyhow::ensure!(result.exit_code == 0);
+    Ok(())
+}
+```
+
+Send concurrently and close the sender at EOF. Drain `Job::stream_to`
+concurrently for live stdout and stderr. A sandbox can also use
+`write_file_stream_isolated` and `read_file_stream_isolated` for files up
+to 256 MiB. Discard partial output if the operation fails.
+
+Only zero exits can commit after an ownership check. The worker returns
+hibernated. External effects may survive failure. Avoid automatic retries.
+
 ## Verify ownership transfer
 
-The [fleet test](tests/support/workspace_transfer.rs) isolates an owner from
-its store until its lease expires. The next owner restores a two-CPU VM,
-checks the guest file against the prior SQLite receipt and rejects a stale
-conditional write. The [transfer harness](../../tools/qualification/unkernel/workspace_transfer.py)
-copies a synthetic development store between hosts. It exercises sequential
-recovery. It does not simulate simultaneous cloud clients.
+The [fleet test](tests/support/workspace_transfer.rs) expires the owner's lease.
+Each successor sets placement from its RAM and CPU budgets, restores a managed
+sandbox and a two-CPU VM, then rejects stale writes.
+
+To [fork across hosts](unkernel/workspace/fork.rs), authorize both endpoints.
+Call `source.export_fork(ctx, destination_scope, "trial")`, transfer the
+encrypted bytes, then call `provider.import_fork(ctx, "trial", source_scope,
+source_name, bytes)` in the destination cell. Await each call. Use distinct
+cells of the same class with the same deployment key and guest profile.
+
+The destination starts at generation one. SQLite records each consumed
+transfer even after workspace deletion. An export includes guest secrets
+and process state. Use trusted storage and rotate copied credentials.
+
+The [transfer harness](../../tools/qualification/unkernel/workspace_transfer.py)
+moves a synthetic replica and a separate sealed fork. The [fork test](tests/support/fork_transfer.rs)
+uses fresh databases. Concurrent cloud clients require separate qualification.
 
 See the [runnable example](../../examples/native-unkernel/README.md#fork-and-recover-a-linux-workspace)
 and [runtime options](unkernel.md#virtual-cpus).

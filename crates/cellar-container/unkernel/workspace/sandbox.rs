@@ -1,7 +1,10 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 use super::{Claim, Job, Unkernel, Workspace};
-use crate::{unkernel::job::LIMITS, Operation};
+use crate::{
+    unkernel::{job::LIMITS, IsolatedWorker},
+    Operation,
+};
 use anyhow::{ensure, Context as _, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use cellar::sdk::{
@@ -64,10 +67,30 @@ impl<'a> Sandbox<'a> {
         self.workspace.run(self.context, job).await
     }
 
+    pub(super) async fn run_on(
+        &mut self,
+        worker: Option<&IsolatedWorker>,
+        job: Job,
+    ) -> Result<ExecOutput> {
+        match worker {
+            Some(worker) => self.workspace.run_isolated(self.context, worker, job).await,
+            None => self.run(job).await,
+        }
+    }
+
     /// Commit a binary file with mode 0600 in an existing directory.
     pub async fn write_file(&mut self, path: &str, bytes: impl Into<Vec<u8>>) -> Result<()> {
+        self.write_on(None, path, bytes.into()).await
+    }
+
+    pub(super) async fn write_on(
+        &mut self,
+        worker: Option<&IsolatedWorker>,
+        path: &str,
+        bytes: Vec<u8>,
+    ) -> Result<()> {
         let result = self
-            .run(Job::new(["/bin/sh", "-c", ":"]).file(path, bytes))
+            .run_on(worker, Job::new(["/bin/sh", "-c", ":"]).file(path, bytes))
             .await?;
         ensure!(result.exit_code == 0, "sandbox write failed");
         Ok(())
@@ -82,12 +105,34 @@ impl<'a> Sandbox<'a> {
         length: usize,
         source: mpsc::Receiver<Vec<u8>>,
     ) -> Result<()> {
+        self.upload(None, path, length, source).await
+    }
+
+    /// Stream a file through a fresh supervised child. A failed transfer
+    /// discards the private guest and leaves the committed file intact.
+    pub async fn write_file_stream_isolated(
+        &mut self,
+        worker: &IsolatedWorker,
+        path: &str,
+        length: usize,
+        source: mpsc::Receiver<Vec<u8>>,
+    ) -> Result<()> {
+        self.upload(Some(worker), path, length, source).await
+    }
+
+    async fn upload(
+        &mut self,
+        worker: Option<&IsolatedWorker>,
+        path: &str,
+        length: usize,
+        source: mpsc::Receiver<Vec<u8>>,
+    ) -> Result<()> {
         FilePath::new(path)?;
         ensure!(path != "/", "invalid destination");
         let script = r#"test ! -L "$1"; if test -e "$1"; then test -f "$1"; fi; umask 077; cat > "$1"; chmod 600 "$1""#;
-        let mut job = Job::new(["/bin/sh", "-ec", script, "file", path]);
-        job.io.upload(length, source)?;
-        let result = self.run(job).await?;
+        let job =
+            Job::new(["/bin/sh", "-ec", script, "file", path]).stdin_stream(length, source)?;
+        let result = self.run_on(worker, job).await?;
         ensure!(result.exit_code == 0, "sandbox upload failed");
         Ok(())
     }
@@ -101,8 +146,7 @@ impl<'a> Sandbox<'a> {
         sink: mpsc::Sender<Vec<u8>>,
     ) -> Result<()> {
         FilePath::new(path)?;
-        let script = r#"test -f "$1"; test ! -L "$1"; cat "$1""#;
-        let mut job = Job::new(["/bin/sh", "-ec", script, "file", path]);
+        let mut job = Self::download(path);
         job.io.download(max_bytes, sink)?;
         let input = job.prepare()?;
         let result = self
@@ -110,6 +154,53 @@ impl<'a> Sandbox<'a> {
             .await?;
         ensure!(result["exit_code"] == 0, "sandbox download failed");
         Ok(())
+    }
+
+    /// Stream a regular file through an offline child without publishing
+    /// any guest changes. Drain concurrently and discard partial output on error.
+    pub async fn read_file_stream_isolated(
+        &mut self,
+        worker: &IsolatedWorker,
+        path: &str,
+        max_bytes: usize,
+        sink: mpsc::Sender<Vec<u8>>,
+    ) -> Result<()> {
+        FilePath::new(path)?;
+        let mut job = Self::download(path);
+        job.io.download(max_bytes, sink)?;
+        let result = self
+            .workspace
+            .isolated(self.context, worker, job, false)
+            .await?;
+        ensure!(result.exit_code == 0, "sandbox download failed");
+        Ok(())
+    }
+
+    fn download(path: &str) -> Job {
+        let script = r#"test -f "$1"; test ! -L "$1"; cat "$1""#;
+        Job::new(["/bin/sh", "-ec", script, "file", path])
+    }
+
+    /// Read a bounded regular file in an offline child process. The private
+    /// guest is discarded without advancing the workspace generation.
+    pub async fn read_file_isolated(
+        &mut self,
+        worker: &IsolatedWorker,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>> {
+        crate::files::validate(
+            Operation::ReadFile,
+            &json!({"path":path,"max_bytes":max_bytes}),
+            &LIMITS,
+        )?;
+        let job = Self::download(path).max_output_bytes(max_bytes);
+        let result = self
+            .workspace
+            .isolated(self.context, worker, job, false)
+            .await?;
+        ensure!(result.exit_code == 0, "sandbox download failed");
+        Ok(result.stdout)
     }
 
     /// Read a regular file without publishing a new generation.

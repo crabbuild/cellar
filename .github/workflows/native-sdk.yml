@@ -19,6 +19,8 @@ on:
           - qualification
           - checkpoint-transfer
           - linux-governor
+          - linux-scale
+          - linux-coverage
           - linux-sandbox
           - linux-soak
           - linux-release
@@ -83,7 +85,7 @@ jobs:
     if: github.event_name == 'schedule' || inputs.mode == 'nightly' || inputs.mode == 'qualification'
     uses: ./.github/workflows/ci.yml
   unkernel_images:
-    if: inputs.mode == 'qualification' || inputs.mode == 'linux-release'
+    if: inputs.mode == 'qualification' || inputs.mode == 'linux-release' || inputs.mode == 'linux-coverage'
     name: Native unkernel images and PDF extraction
     # The sample Dockerfile installs ARM64 packages at build time.
     runs-on: ubuntu-22.04-arm
@@ -101,12 +103,29 @@ jobs:
         run: |
           python3 tools/qualification/unkernel/fetch.py
           docker pull debian:bookworm-slim
-      - name: Package a local image and run its launcher offline
+          docker pull alpine:3.22
+          docker pull ubuntu:24.04
+          docker pull python:3.12-slim-bookworm
+      - name: Package digest-pinned ARM64 distributions and run Python with SQLite offline
+        shell: bash
         run: |
-          digest=$(docker image inspect --format '{{ index .RepoDigests 0 }}' debian:bookworm-slim)
-          digest="${digest##*@}"
+          set -euo pipefail
+          pinned_image() {
+            local digest
+            digest=$(docker image inspect --format '{{ index .RepoDigests 0 }}' "$1")
+            printf 'docker.io/library/%s@%s' "${1%%:*}" "${digest##*@}"
+          }
           python3 tools/qualification/unkernel/smoke_oci.py target/debug/examples/native-unkernel \
-            tools/qualification/unkernel/unkernel.wasm --pull --image "docker.io/library/debian@$digest"
+            tools/qualification/unkernel/unkernel.wasm --pull --image "$(pinned_image debian:bookworm-slim)" \
+            --alpine "$(pinned_image alpine:3.22)" --ubuntu "$(pinned_image ubuntu:24.04)" \
+            --python-image "$(pinned_image python:3.12-slim-bookworm)" | tee "$RUNNER_TEMP/oci.log"
+          sed -n 's/^oci_image //p' "$RUNNER_TEMP/oci.log" > "$RUNNER_TEMP/oci-images.jsonl"
+          jq -se 'length == 4 and all(.platform == "linux/arm64")' "$RUNNER_TEMP/oci-images.jsonl"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: linux-oci-images
+          path: ${{ runner.temp }}/oci-images.jsonl
+          if-no-files-found: error
       - name: Build a Dockerfile, extract text and recover the durable receipt
         run: python3 examples/native-unkernel/pdf/smoke.py
       - name: Resume an authenticated Linux checkpoint in a fresh process
@@ -177,6 +196,10 @@ jobs:
           sudo apt-get install -y bubblewrap
           /usr/bin/time -v "target/$SOAK_PROFILE/examples/unkernel-confined" "$PWD/tools/qualification/unkernel/unkernel.wasm" \
             "$(mktemp -d)" 180 --self-test
+      - name: Check isolated SMP, bidirectional streaming and the parent gateway inside Linux namespaces
+        run: |
+          "target/$SOAK_PROFILE/examples/unkernel-worker" "$PWD/tools/qualification/unkernel/unkernel.wasm" \
+            "$(mktemp -d)" 240 --confined-test 2
       - name: Check process retirement and repeated resident-host cycles
         env:
           CELLAR_UNKERNEL_TEMPLATES: "1"
@@ -198,13 +221,27 @@ jobs:
             .results.prepared.startup_us.n == 12 and .results.warm.provider_us.n == 120 and
             .governor.memory_bytes == 0 and .governor.guests == 0 and
             .governor.checkpoint_bytes == 0 and .governor.vcpus == 0' "$RUNNER_TEMP/soak.json"
+      - name: Compare settled memory before any final allocator trim
+        if: startsWith(inputs.mode, 'linux-release')
+        run: |
+          python3 - "$RUNNER_TEMP/soak.json" "$CELLAR_UNKERNEL_SOAK_SECONDS" <<'PYTHON'
+          import json
+          from pathlib import Path
+          import sys
+          from tools.qualification.unkernel.soak import verify
+          result = verify(json.loads(Path(sys.argv[1]).read_text()), int(sys.argv[2]), 64)
+          print(json.dumps(result))
+          if not result["passed"]:
+              raise SystemExit("Settled RSS growth exceeded 64 MiB")
+          PYTHON
       - uses: actions/upload-artifact@v6
+        if: always()
         with:
           name: unkernel-soak
           path: ${{ runner.temp }}/soak.json
           if-no-files-found: error
   unkernel_sandbox:
-    if: inputs.mode == 'linux-sandbox' || inputs.mode == 'qualification' || inputs.mode == 'linux-release'
+    if: inputs.mode == 'linux-sandbox' || inputs.mode == 'qualification' || inputs.mode == 'linux-release' || inputs.mode == 'linux-coverage'
     name: Fleet-managed Linux sandboxes and CLI
     env:
       CELLAR_COMPONENT_PROBE: target/debug/examples/unkernel-component
@@ -219,9 +256,12 @@ jobs:
           rustup toolchain install "$RUST_VERSION" --profile minimal
           python3 tools/qualification/unkernel/fetch.py
           cargo build --locked -p cellar-main -p cellar-container --features cellar-container/unkernel-component-probe --example unkernel-component \
-            --bin cellar --example unkernel-sandbox
+            --bin cellar --example unkernel-sandbox --example unkernel-worker
+          cargo build --locked -p cellar-admin --bin cellar-dashboard
       - name: Verify sandbox CLI recovery after graceful restart and forced host exit
         run: python3 examples/native-unkernel/sandbox_smoke.py
+      - name: Restart the CLI host with metered children and verify failure without fallback
+        run: python3 examples/native-unkernel/sandbox_smoke.py --worker target/debug/examples/unkernel-worker
       - name: Check sparse 32 GiB volume persistence, rollback and template mismatch
         shell: bash
         run: |
@@ -231,12 +271,17 @@ jobs:
           cargo test --locked -p cellar-container --features unkernel-wasmtime --test unkernel -- \
             --ignored --exact multi_chunk_volume_survives_restart_and_restore | tee "$RUNNER_TEMP/volumes.log"
           grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/volumes.log"
-      - name: Recover a sandbox on a surviving fleet node
+      - name: Recover through an isolated worker on the surviving fleet node
+        env:
+          CELLAR_LINUX_TEST_WORKER: ${{ github.workspace }}/target/debug/examples/unkernel-worker
+          CELLAR_LINUX_TEST_CACHE: ${{ runner.temp }}/fleet-worker-cache
+          CELLAR_LINUX_LEASE_STORE: ${{ runner.temp }}/linux-leases.sqlite
         shell: bash
         run: |
           set -euo pipefail
+          mkdir -m 700 "$CELLAR_LINUX_TEST_CACHE"
           cargo test --locked -p cellar-container --features unkernel-wasmtime --test unkernel -- \
-            --ignored --exact workspaces::managed::managed_sandbox_recovers_after_fencing_and_reclaims_idle_capacity \
+            --ignored --nocapture --exact workspaces::managed::managed_sandbox_recovers_after_fencing_and_reclaims_idle_capacity 2>&1 \
             | tee "$RUNNER_TEMP/managed-sandbox.log"
           grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/managed-sandbox.log"
       - name: Check admission bounds and dropped-call accounting
@@ -257,6 +302,35 @@ jobs:
         with:
           name: managed-load
           path: ${{ runner.temp }}/managed-load.json
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24.13.1'
+      - name: Check actual Linux lease counters in Chromium before and after fencing
+        working-directory: packages/console
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+          npm run build
+          export CELLAR_LINUX_LEASE_LOG="$RUNNER_TEMP/managed-sandbox.log"
+          export CELLAR_LINUX_DASHBOARD="$RUNNER_TEMP/linux-dashboard.json"
+          export CELLAR_LINUX_CONSOLE_TOKEN="$(openssl rand -hex 32)"
+          jq -n --arg assets "$PWD/dist" '{
+            listen: "127.0.0.1:4174", assets: $assets, audit: "audit.sqlite",
+            origins: ["http://127.0.0.1:4174"],
+            fleets: [{id:"main",name:"Linux",environment:"Test",local_store:"linux-leases.sqlite"}],
+            users: [{id:"reader",token_env:"CELLAR_LINUX_CONSOLE_TOKEN",grants:{main:["metadata_read"]}}]
+          }' > "$CELLAR_LINUX_DASHBOARD"
+          npm run test:ui -- --workers=1 --grep 'Linux node'
+      - name: Save numeric lease observations
+        shell: bash
+        run: |
+          sed -n 's/.*linux-console-sample //p' "$RUNNER_TEMP/managed-sandbox.log" > "$RUNNER_TEMP/lease-counters.jsonl"
+          jq -se 'length == 2 and .[1].sandbox_fenced == 4 and .[1].sandbox_nonzero == 1' "$RUNNER_TEMP/lease-counters.jsonl"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: linux-lease-counters
+          path: ${{ runner.temp }}/lease-counters.jsonl
+          if-no-files-found: error
   unkernel_warm_release:
     if: inputs.mode == 'linux-sandbox' || inputs.mode == 'qualification' || inputs.mode == 'linux-release'
     name: Governed warm Linux commands (release)
@@ -292,6 +366,67 @@ jobs:
         with:
           name: governed-warm-release
           path: ${{ runner.temp }}/governed-warm.json
+  unkernel_scale:
+    if: inputs.mode == 'linux-scale' || inputs.mode == 'linux-release' || inputs.mode == 'qualification' || inputs.mode == 'linux-coverage'
+    name: Linux worker, scale and failure campaign
+    runs-on: ubuntu-22.04
+    timeout-minutes: 210
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build pinned Linux host and supervised worker
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          python3 tools/qualification/unkernel/fetch.py
+          cargo build --locked -p cellar-container --features unkernel-wasmtime --example unkernel-worker
+          cargo test --locked -p cellar-container --features unkernel-wasmtime --lib unkernel::
+      - name: Run network jobs, recover a durable worker and reject stale writers
+        run: |
+          target/debug/examples/unkernel-worker "$PWD/tools/qualification/unkernel/unkernel.wasm" \
+            "$(mktemp -d)" 180 --self-test
+      - name: Exercise supervised 4, 8 and 16 CPU guests across fresh processes
+        shell: bash
+        run: |
+          set -euo pipefail
+          cache="$(mktemp -d)"
+          for cpus in 4 8 16; do
+            target/debug/examples/unkernel-worker "$PWD/tools/qualification/unkernel/unkernel.wasm" \
+              "$cache" 240 --profile-test "$cpus"
+            echo "passed supervised CPU count $cpus, live pipes, 2 MiB file, recovery and release"
+          done
+      - name: Stream 256 MiB across isolated processes and recover the committed file
+        run: |
+          target/debug/examples/unkernel-worker "$PWD/tools/qualification/unkernel/unkernel.wasm" \
+            "$(mktemp -d)" 600 --transfer-test 2
+      - name: Check guest scale, stream boundaries, snapshot recovery and revocation
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CELLAR_UNKERNEL_TEST_DISK="$RUNNER_TEMP/pressure.kw"
+          python3 tools/qualification/unkernel/data_disk.py 32 "$CELLAR_UNKERNEL_TEST_DISK"
+          cargo test --locked -p cellar-container --features unkernel-wasmtime --test unkernel -- \
+            --ignored --exact --test-threads=1 --nocapture \
+            workspaces::scale::pressure::retained_regions_under_pressure \
+            gateway_resume::pressure::sustained_gateway \
+            workspaces::scale::parallel_guests workspaces::scale::large_io \
+            workspaces::workspace_restart_forks_idle_pressure_fencing_and_templates \
+            workspaces::incremental::workspace_forks_under_load gateway_resume::gateway_mixed_load \
+            2>&1 | tee "$RUNNER_TEMP/scale.log"
+          grep -F 'test result: ok. 7 passed;' "$RUNNER_TEMP/scale.log"
+          sed -n 's/.*volume_rotation //p' "$RUNNER_TEMP/scale.log" > "$RUNNER_TEMP/volume-rotation.json"
+          jq -se 'length == 1 and .[0].seconds >= 60 and .[0].writes >= 16 and .[0].bytes > 0' "$RUNNER_TEMP/volume-rotation.json"
+          sed -n 's/.*gateway_load //p' "$RUNNER_TEMP/scale.log" > "$RUNNER_TEMP/gateway.jsonl"
+          jq -se 'length == 2 and all(.connections >= 128 and .udp_exchanges >= 32 and .seconds >= 60 and .verified_bytes >= 33554432)' "$RUNNER_TEMP/gateway.jsonl"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: linux-scale
+          path: |
+            ${{ runner.temp }}/scale.log
+            ${{ runner.temp }}/gateway.jsonl
+            ${{ runner.temp }}/volume-rotation.json
+          if-no-files-found: warn
   unkernel_governor:
     if: inputs.mode == 'linux-governor' || inputs.mode == 'qualification' || inputs.mode == 'linux-release'
     name: Native Linux resource pressure
@@ -475,7 +610,7 @@ jobs:
           "$RUNNER_TEMP/host/workspace-test" --ignored --exact gateway_resume::gateway_templates_and_durable_workspaces |
             tee "$RUNNER_TEMP/gateway-test.log"
           grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/gateway-test.log"
-      - name: Recover from replicas and reject the former owner’s write
+      - name: Recover the replica, reject the former owner and import an independent cross-cell fork
         run: |
           python3 tools/qualification/unkernel/workspace_transfer.py promote "$RUNNER_TEMP/host/workspace-test" \
             --source "$RUNNER_TEMP/received/workspace" --output "$RUNNER_TEMP/successor"
@@ -485,6 +620,36 @@ jobs:
           path: ${{ runner.temp }}/successor/
           retention-days: 1
           if-no-files-found: error
+  checkpoint_witness:
+    needs: checkpoint_restore
+    name: Verify recovered sandbox on a third Linux host (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, previous: aarch64, runner: ubuntu-22.04 }
+          - { arch: aarch64, previous: x86_64, runner: ubuntu-22.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: unkernel-host-${{ matrix.arch }}
+          path: ${{ runner.temp }}/host
+      - uses: actions/download-artifact@v7
+        with:
+          name: workspace-successor-${{ matrix.previous }}
+          path: ${{ runner.temp }}/replica
+      - name: Verify the promoted state and fence the second former owner
+        run: |
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          python3 tools/qualification/unkernel/fetch.py
+          chmod 700 "$RUNNER_TEMP/host/workspace-test"
+          python3 tools/qualification/unkernel/workspace_transfer.py verify "$RUNNER_TEMP/host/workspace-test" \
+            --source "$RUNNER_TEMP/replica"
   filesystem_release:
     if: inputs.mode == 'qualification'
     name: Filesystem release application (${{ matrix.target }})

@@ -38,6 +38,7 @@ def main():
         machine["boot"] = str(uuid.UUID(boot.read_text().strip()))
     with tempfile.TemporaryDirectory() as directory:
         store = Path(directory) / "fleet.sqlite"
+        fork = store.with_suffix(".fork")
         source = arch
         if args.source:
             manifest = json.loads((args.source / "receipt.json").read_text())
@@ -52,6 +53,10 @@ def main():
             if manifest["sha256"] != digest(replica):
                 raise RuntimeError("replica checksum mismatch")
             shutil.copyfile(replica, store)
+            transfer = args.source / fork.name
+            if digest(transfer) != manifest["fork_sha256"]:
+                raise RuntimeError("fork checksum mismatch")
+            shutil.copyfile(transfer, fork)
 
         result = subprocess.run(
             [args.binary.resolve(), "--exact", TEST, "--ignored", "--nocapture"],
@@ -71,8 +76,9 @@ def main():
                     raise RuntimeError("invalid replica backup")
             saved.close()
             db.close()
+            shutil.copyfile(fork, args.output / fork.name)
             (args.output / "receipt.json").write_text(json.dumps({
-                "machine": machine, "sha256": digest(snapshot),
+                "machine": machine, "sha256": digest(snapshot), "fork_sha256": digest(fork),
             }))
 
 

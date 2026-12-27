@@ -56,7 +56,7 @@ pub(super) struct CommandIo {
     #[serde(skip)]
     upload: Option<Upload>,
     #[serde(skip)]
-    download: Option<(usize, mpsc::Sender<Vec<u8>>)>,
+    pub(super) download: Option<(usize, mpsc::Sender<Vec<u8>>)>,
     #[serde(skip)]
     pub(super) output: Option<mpsc::Sender<OutputChunk>>,
 }
@@ -86,6 +86,18 @@ impl Job {
         self
     }
 
+    /// Feed exactly `length` stdin bytes in nonempty chunks up to 1 MiB.
+    /// Send concurrently and drop the sender at EOF. The maximum is 256 MiB.
+    /// The channel is consumed once even when the job has been cloned.
+    pub fn stdin_stream(mut self, length: usize, source: mpsc::Receiver<Vec<u8>>) -> Result<Self> {
+        ensure!(
+            self.io.upload.is_none() && self.io.stdin.is_empty(),
+            "duplicate stdin"
+        );
+        self.io.upload(length, source)?;
+        Ok(self)
+    }
+
     /// Limit command execution including pipe backpressure, excluding boot,
     /// file staging, checkpoint publication and cleanup. Maximum one day.
     pub fn timeout(mut self, timeout: Duration) -> Self {
@@ -107,11 +119,27 @@ impl CommandIo {
         self.output.is_none() && self.upload.is_none() && self.download.is_none()
     }
 
+    pub(super) fn take_upload(&mut self) -> Result<Option<(usize, mpsc::Receiver<Vec<u8>>)>> {
+        self.upload
+            .take()
+            .map(|upload| {
+                let rx = upload
+                    .source
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .context("stream already consumed")?;
+                Ok((upload.expected, rx))
+            })
+            .transpose()
+    }
+
     pub(super) fn upload(
         &mut self,
         expected: usize,
         source: mpsc::Receiver<Vec<u8>>,
     ) -> Result<()> {
+        ensure!(self.stdin.is_empty(), "duplicate stdin");
         ensure!(expected <= MAX_TRANSFER, "file exceeds stream limit");
         self.upload = Some(Upload {
             expected,
@@ -140,6 +168,10 @@ impl CommandIo {
     }
 
     pub(super) fn configure(&self, input: &mut Value, remaining: usize) -> Result<()> {
+        ensure!(
+            self.upload.is_none() || self.stdin.is_empty(),
+            "duplicate stdin"
+        );
         ensure!(self.stdin.len() <= remaining, "job input exceeds 1 MiB");
         if let Some(timeout) = self.timeout {
             ensure!(

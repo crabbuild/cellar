@@ -3,7 +3,7 @@
 use super::*;
 use crate::unkernel::wasm::Memory;
 
-fn account(limits: RuntimeLimits) -> Result<Account> {
+pub(in crate::unkernel) fn account(limits: RuntimeLimits) -> Result<Account> {
     Ok(Account {
         host: Arc::new(Governor::new(limits)?),
         scope: "a".into(),
