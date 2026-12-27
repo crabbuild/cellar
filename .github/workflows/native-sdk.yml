@@ -220,6 +220,15 @@ jobs:
           name: unkernel-paired-release
           path: ${{ runner.temp }}/paired.json
           if-no-files-found: error
+      - name: Compare optimized serial and default kernel compilation across process restarts
+        run: |
+          python3 tools/qualification/unkernel/codegen.py --scratch "$(mktemp -d)" > "$RUNNER_TEMP/codegen.json"
+          jq '.runs[] | del(.samples)' "$RUNNER_TEMP/codegen.json"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: unkernel-codegen-release
+          path: ${{ runner.temp }}/codegen.json
+          if-no-files-found: error
   unkernel_soak:
     if: inputs.mode == 'linux-soak' || inputs.mode == 'qualification' || startsWith(inputs.mode, 'linux-release')
     name: Repeated native guest lifecycles and worker retirement

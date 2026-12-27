@@ -1,11 +1,11 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Run two independent Linux guests. Require hardware syscall exits for both.
+//! Check cancellation, hardware syscall exits, accounting and guest retirement.
 mod host;
 use anyhow::{ensure, Context as _, Result};
 use cellar::sdk::{http::Response, Cell, Context, HandlerFuture, Invocation, Output};
 use cellar_container::{
-    unkernel::{CommandTimeout, Config, Image, Job, Unkernel},
+    unkernel::{CommandTimeout, Config, Image, Job, RuntimeLimits, Unkernel},
     Ownership,
 };
 use host::{Host, CLASS};
@@ -49,9 +49,13 @@ impl Cell for Probe {
                 );
                 exits.push(n);
             }
+            let usage = self.0.resource_usage().context("missing governor")?;
+            ensure!(usage.peak_memory_bytes == 288 << 20 && usage.memory_bytes == 0);
+            ensure!(usage.guests == 0 && usage.vcpus == 0);
             Ok(Output::Http(
                 Response::from_json(
-                    &json!({"engine":"hvf","syscall_exits":exits,"boot_run_retire_us":elapsed}),
+                    &json!({"engine":"hvf","syscall_exits":exits,"boot_run_retire_us":elapsed,
+                        "cache_hit": self.1.cache_hit(), "peak_reserved_bytes": usage.peak_memory_bytes}),
                 )?
                 .into_http(&ctx)?,
             ))
@@ -71,12 +75,14 @@ fn main() -> Result<()> {
         .unwrap_or_else(|| "2".into())
         .parse::<usize>()?;
     ensure!((2..=50).contains(&rounds), "expected 2 to 50 guests");
-    let image = Arc::new(Image::compile_hvf(&kernel)?);
-    let cfg = Config::wasmtime(CLASS, image.clone(), Ownership::LocalChecksAndExpiry)?.limits(
-        1,
-        256,
-        Duration::from_secs(90),
-    )?;
+    let image = Arc::new(match std::env::args_os().nth(3) {
+        Some(dir) => Image::compile_hvf_cached(&kernel, std::path::Path::new(&dir))?,
+        None => Image::compile_hvf(&kernel)?,
+    });
+    ensure!(!image.rewrite_cache_hit());
+    let cfg = Config::wasmtime(CLASS, image.clone(), Ownership::LocalChecksAndExpiry)?
+        .limits(1, 256, Duration::from_secs(90))?
+        .resource_limits(RuntimeLimits::default().total_memory_mib(288).max_vcpus(1))?;
     let runtime = Arc::new(Unkernel::new(cfg));
     let directory = tempfile::tempdir()?;
     let result = tokio::runtime::Builder::new_multi_thread()

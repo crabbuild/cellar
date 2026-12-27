@@ -16,6 +16,16 @@ use std::{
 use wasmkernel_lane::{contract, Kicker, Lane, LaneCpu, LaneOptions, RUN_FATAL};
 use wasmtime::{SharedMemory, Val};
 
+// Hypervisor.framework owns one VM per process. Refuse a second launch
+// before allocating guest RAM, including launches from another provider.
+static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+pub(super) const SHADOW_MIB: u32 = 32;
+
+pub(super) fn reserve() -> Result<tokio::sync::SemaphorePermit<'static>> {
+    SLOT.try_acquire()
+        .map_err(|_| crate::unkernel::ResourceLimit::Guests.into())
+}
+
 #[derive(Default)]
 pub(super) struct Control {
     pub syscalls: AtomicU64,
@@ -67,10 +77,14 @@ pub(super) fn enter(memory: SharedMemory, control: Arc<Control>) -> Result<Guard
             base.addr().is_multiple_of(16384) && len.is_multiple_of(16384),
             "unaligned guest memory"
         );
+        let options = LaneOptions {
+            pool_bytes: (SHADOW_MIB as usize) << 20,
+            ..LaneOptions::default()
+        };
         // SAFETY: the guest owns one fixed-size shared allocation. Machine
         // keeps it mapped through CPU and VM destruction. This profile has
         // one vCPU, no host-backed checkpoint remaps and no retained slices.
-        let lane = unsafe { Lane::open(base, len, 1, LaneOptions::default()) }
+        let lane = unsafe { Lane::open(base, len, 1, options) }
             .map_err(|reason| anyhow::anyhow!("cannot open native guest: {reason}"))?;
         *control.active.lock().unwrap() = Some(lane.kicker());
         slot.replace(Some(Machine {
@@ -127,4 +141,20 @@ pub(super) fn call(host: &mut Host, name: &str, args: &[Val]) -> Result<i32> {
         }
         Ok(0)
     })
+}
+
+#[cfg(test)]
+#[test]
+fn hardware_reservation_is_exclusive_and_released() -> Result<()> {
+    let first = reserve()?;
+    let second = reserve()
+        .err()
+        .context("admitted concurrent hardware guests")?;
+    assert_eq!(
+        second.downcast_ref::<crate::unkernel::ResourceLimit>(),
+        Some(&crate::unkernel::ResourceLimit::Guests)
+    );
+    drop(first);
+    drop(reserve()?);
+    Ok(())
 }
