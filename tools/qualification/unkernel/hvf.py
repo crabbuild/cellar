@@ -68,10 +68,23 @@ def main():
         plist = root / "hvf.plist"
         plist.write_bytes(plistlib.dumps({"com.apple.security.hypervisor": True}))
         subprocess.run(["codesign", "--force", "--entitlements", plist, "-s", "-", binary], check=True)
-        report = json.loads(subprocess.check_output([binary, kernel, str(args.rounds)], timeout=240))
-        exits = report["syscall_exits"]
-        if report["engine"] != "hvf" or len(exits) != args.rounds or not all(type(n) is int and n > 0 for n in exits):
-            raise ValueError("missing hardware exits")
+
+        def run(rounds, expected_hit):
+            out = subprocess.check_output(
+                [binary, kernel, str(rounds), root / "cellar-cache"], timeout=240)
+            report = json.loads(out)
+            exits = report["syscall_exits"]
+            if (report["engine"] != "hvf" or len(exits) != rounds or
+                    not all(type(n) is int and n > 0 for n in exits)):
+                raise ValueError("missing hardware exits")
+            if report["cache_hit"] is not expected_hit or report["peak_reserved_bytes"] != 288 << 20:
+                raise ValueError("unexpected compiled cache or reservation")
+            return report
+
+        # A fresh process must exercise the same hardware path on a cache hit.
+        cold = run(2, False)
+        report = run(args.rounds, True)
+        report["uncached_probe_us"] = cold["boot_run_retire_us"]
         report["cellar_us"] = summarize(report["boot_run_retire_us"], args.rounds)
         if args.reference:
             other = root / "reference"

@@ -30,7 +30,8 @@ pub struct RuntimeLimits {
 }
 
 impl RuntimeLimits {
-    /// Combined live Linux RAM and checkpoint pages across the provider.
+    /// Combined live Linux RAM, hardware shadow tables and checkpoint pages
+    /// across the provider.
     pub fn total_memory_mib(mut self, mib: usize) -> Self {
         self.total = Some(mib);
         self
@@ -108,8 +109,8 @@ impl std::fmt::Display for ResourceLimit {
 impl std::error::Error for ResourceLimit {}
 
 /// Current reservations and lifetime high-water marks for a governed provider.
-/// Memory is measured in bytes of guest RAM and saved pages, excluding RSS
-/// overhead, compiled code, roots, storage, compressed data and I/O buffers.
+/// Memory includes guest RAM, hardware shadow table reservations and saved
+/// pages. It excludes other RSS overhead, code, roots, storage and I/O buffers.
 #[derive(Debug, Default, Clone, Copy, serde::Serialize)]
 pub struct ResourceUsage {
     pub guests: usize,

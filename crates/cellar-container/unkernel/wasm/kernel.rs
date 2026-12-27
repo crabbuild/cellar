@@ -98,10 +98,15 @@ impl Image {
     /// the native CPU cannot start, including when another VM owns the process.
     #[cfg(feature = "unkernel-hvf")]
     pub fn compile_hvf(bytes: &[u8]) -> Result<Self> {
-        if let Some(reason) = wasmkernel_lane::Lane::no_backend() {
-            anyhow::bail!("native guest execution unavailable: {reason}");
-        }
         Self::load(bytes, None, 1, true)
+    }
+
+    /// Reuse the hardware kernel's compiled code across process restarts.
+    /// Supply a private absolute cache directory trusted like the executable.
+    /// Each load still verifies and rewrites the original set R kernel.
+    #[cfg(feature = "unkernel-hvf")]
+    pub fn compile_hvf_cached(bytes: &[u8], directory: &std::path::Path) -> Result<Self> {
+        Self::load(bytes, Some(directory), 1, true)
     }
 
     /// Cumulative hardware syscall exits from completed guests of this image.
@@ -125,9 +130,15 @@ impl Image {
             "expected the pinned unkernel.wasm ({expected})"
         );
         ensure!(
-            !hardware || (cfg!(feature = "unkernel-hvf") && cpus == 1 && directory.is_none()),
+            !hardware || (cfg!(feature = "unkernel-hvf") && cpus == 1),
             "invalid hardware CPU profile"
         );
+        #[cfg(feature = "unkernel-hvf")]
+        if hardware {
+            if let Some(reason) = wasmkernel_lane::Lane::no_backend() {
+                anyhow::bail!("native guest execution unavailable: {reason}");
+            }
+        }
         let shared_init = cpus > 1 || hardware;
         ensure!((1..=16).contains(&cpus), "expected 1 to 16 virtual CPUs");
         let smp = (cpus > 1)
@@ -152,7 +163,7 @@ impl Image {
             // The first compression runs on the launch path. Leave heavier
             // recompression to Wasmtime's background cache worker.
             settings
-                .with_directory(path.join("wasmtime"))
+                .with_directory(path.join(if hardware { "wasmtime-hvf" } else { "wasmtime" }))
                 .with_baseline_compression_level(1);
             Some(wasmtime::Cache::new(settings)?)
         } else {
@@ -160,7 +171,10 @@ impl Image {
         };
         config.cache(cache.clone());
         let engine = Engine::new(&config)?;
-        let path = directory.map(|dir| super::cache::path(dir, cpus > 1));
+        // A hardware guest must never consume the portable profile's rewrite.
+        let path = directory
+            .filter(|_| !hardware)
+            .map(|dir| super::cache::path(dir, cpus > 1));
         let rewritten = path.as_deref().and_then(super::cache::load);
         let rewrite_hit = rewritten.is_some();
         let mut initrd = None;
