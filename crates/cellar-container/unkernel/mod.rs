@@ -288,7 +288,8 @@ impl Config {
     }
 
     /// Maximum materialized 4 KiB blocks per durable data disk, measured
-    /// in MiB (1–512). Defaults to 8. This working set is additional to guest RAM.
+    /// in MiB (1–32768). Defaults to 8. Larger quotas use private sparse
+    /// scratch storage for writes and cache one immutable region at a time.
     #[cfg(feature = "unkernel-wasmtime")]
     pub fn volume_limit_mib(mut self, mib: usize) -> Result<Self> {
         ensure!((1..=wasm::MAX_VOLUME_MIB).contains(&mib), Validation);
