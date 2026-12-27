@@ -46,25 +46,39 @@ body chunks, RPC replies, WebSocket messages and outbound calls.
 | Survives | Loss of the owner and all but one follower | Loss of every node |
 | Available | Two or more live nodes | Always |
 
-For small appends under a durable root, each session can use two 1 MiB
-[journals](../../crates/cellar/durability/log/follower_journal.rs)
-on the same disk. After syncing the first copy, the follower publishes the end
-and chain in an extra 1 MiB region of the second file and syncs it before
-confirmation.
+### The follower journal
 
-On Linux, direct file I/O uses data sync for these fixed-size
-overwrites. Initialization, rollover and checkpoint publication retain full
-syncs. Other providers default to full sync for overwrites too.
+Under a durable root, a follower confirms small appends from a
+[journal](../../crates/cellar/durability/log/follower_journal.rs). Two files
+take turns, and [upkeep](../../crates/cellar/durability/log/follower_upkeep.rs)
+runs beside the appends.
 
-Either valid copy supports recovery. Torn appends before publication preserve
-the previous prefix. Publication without a valid copy blocks recovery.
+```mermaid
+flowchart LR
+    A["Append"] --> W["Write two copies of the record,<br/>and the end before it"]
+    W --> S["Sync the file once"] --> C["Confirm"]
+    C -.-> E["After a pause:<br/>publish the last end"]
+    C -.-> F["After a full file:<br/>move its rows to a batch,<br/>blank it for its next turn"]
+```
 
-Rollover durably checkpoints retained rows and end before refilling both files.
-The next marker may stage during writeback. Both files must sync before
-rename. Directory sync completes activation.
+A hash chain links all records, also from one file to the other. It tells an
+interrupted append from damage:
 
-Keep the session directory intact. Missing required files block certification.
-The protected profile accounts for individual immutable batches.
+| What recovery finds | What it does |
+| --- | --- |
+| An append that a crash interrupted | Keeps every confirmed write before it |
+| One damaged copy of a record | Uses the other copy |
+| Two damaged copies, a missing file or a broken chain | Refuses to certify the log |
+| No intact copy of the last record, and its end not yet published | Takes it for an interrupted append, so it cannot report the loss |
+| A whole file that went back to an older state | Takes it for the current one, so it cannot report the loss either |
+
+An append publishes the end of the one before it. If none follows within 10 ms,
+or the node stops, upkeep does so. If upkeep fails, the next append first moves
+all rows to a batch. On Linux, appends use a data sync, because they only
+overwrite durable blocks. Other systems use a full sync.
+
+Keep the entire session directory together during recovery. The protected
+profile stores every append as an immutable batch instead.
 
 ## Use it
 

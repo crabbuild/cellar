@@ -137,6 +137,13 @@ jobs:
           python3 tools/qualification/unkernel/workspace_transfer.py export "$test_bin" \
             --output "$RUNNER_TEMP/fixture/workspace"
           tar -C "$RUNNER_TEMP/fixture" -cf "$RUNNER_TEMP/cell.tar" cell state fixture.json workspace
+      - name: Exercise sandbox pipes, files and restart with the native kernel
+        shell: bash
+        run: |
+          set -euo pipefail
+          target/debug/examples/workspace-test --ignored --exact workspaces::sandbox::sandbox_sdk_end_to_end |
+            tee "$RUNNER_TEMP/sandbox-test.log"
+          grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/sandbox-test.log"
       # Keep the native executable separate. Only the cell and encrypted
       # guest state cross architectures, never a native module cache.
       - uses: actions/upload-artifact@v6
@@ -185,9 +192,16 @@ jobs:
           tar -C "$RUNNER_TEMP/received" -xf "$RUNNER_TEMP/transfer/cell.tar"
           python3 examples/native-unkernel/checkpoint_smoke.py \
             --binary "$RUNNER_TEMP/host/native-unkernel" --restore "$RUNNER_TEMP/received"
+      - name: Check gateway policy on templates and recovered workspaces
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod 700 "$RUNNER_TEMP/host/workspace-test"
+          "$RUNNER_TEMP/host/workspace-test" --ignored --exact gateway_resume::gateway_templates_and_durable_workspaces |
+            tee "$RUNNER_TEMP/gateway-test.log"
+          grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/gateway-test.log"
       - name: Recover from replicas and reject the former owner’s write
         run: |
-          chmod 700 "$RUNNER_TEMP/host/workspace-test"
           python3 tools/qualification/unkernel/workspace_transfer.py promote "$RUNNER_TEMP/host/workspace-test" \
             --source "$RUNNER_TEMP/received/workspace" --output "$RUNNER_TEMP/successor"
       - uses: actions/upload-artifact@v6

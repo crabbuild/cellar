@@ -43,6 +43,49 @@ async fn branch(compute: &Unkernel, context: &Context) -> anyhow::Result<()> {
 }
 ```
 
+For an event-scoped [sandbox](unkernel/workspace/sandbox.rs), use
+`sandbox(context, name)` to create or reclaim a workspace in one transaction.
+Reopening supersedes old handles. Use `into_workspace()` for warm reuse across
+events. File reads, metadata and listings leave the generation unchanged.
+A successful file write publishes a new generation.
+
+```rust,no_run
+use cellar::sdk::Context;
+use cellar_container::unkernel::{Job, OutputChunk, Unkernel};
+use std::time::Duration;
+
+async fn report(compute: &Unkernel, ctx: &Context) -> anyhow::Result<Vec<u8>> {
+    let mut sandbox = compute.sandbox(ctx, "report").await?;
+    sandbox.write_file("/tmp/name", b"Cellar").await?;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let job = Job::new(["sh", "-ec", "cat name; cat > note"])
+        .cwd("/tmp")
+        .stdin(b"saved")
+        .timeout(Duration::from_secs(5))
+        .stream_to(tx);
+    let drain = async {
+        while let Some(chunk) = rx.recv().await {
+            if let OutputChunk::Stdout(bytes) = chunk {
+                println!("{}", String::from_utf8_lossy(&bytes));
+            }
+        }
+    };
+    let (result, ()) = futures_util::future::join(sandbox.run(job), drain).await;
+    anyhow::ensure!(result?.exit_code == 0);
+    sandbox.read_file("/tmp/note", 4096).await
+}
+```
+
+The native [command options](unkernel/command.rs) also work with disposable
+and prepared jobs. Use `env` and `user` to set the guest environment and user.
+Stdin and input files share 1 MiB. Streamed frames keep the combined output
+budget and replace buffered output. Drain concurrently. Each pipe keeps its
+own ordering.
+
+Already delivered bytes can outlive a failed command. Wait for
+the final result before assuming a commit. Use buffered output with `run_once`.
+Command deadlines include pipe backpressure and exclude setup and persistence.
+
 ## Commit and ownership
 
 A zero exit publishes a compressed, encrypted VM checkpoint and advances the
@@ -55,10 +98,41 @@ Each open replaces the previous claim. Publication checks the cell, epoch,
 claim and generation. The fleet must fence writes to the authoritative cell
 database. A disconnected VM may still compute locally until stopped.
 
-External
-network grants, the internet gateway, Ethernet and writable volumes are excluded. Keep background
-processes quiescent between commands. Recovery restores the last committed
-command boundary. Uncommitted background activity can disappear.
+Shared Ethernet, helper grants and writable volumes are excluded. Keep
+background processes quiescent between commands. Recovery restores the last
+committed command boundary.
+
+Set a [gateway policy](unkernel.md#policy-controlled-internet-gateway) for
+the cell **before creating the base**. Linux enumerates devices at first boot.
+A base created without a configured gateway needs rebuilding to gain eth0.
+Setup and each subsequent command must request access independently.
+
+```rust,no_run
+use cellar::sdk::Context;
+use cellar_container::unkernel::{Job, Unkernel};
+
+async fn prepare(compute: &Unkernel, ctx: &Context) -> anyhow::Result<()> {
+    let fetch = Job::new(["wget", "-O", "/tmp/input", "http://mirror.test/data"])
+        .gateway();
+    let template = compute.prepare(ctx, fetch.clone()).await?;
+    let offline = Job::new(["wc", "-c", "/tmp/input"]);
+    let result = compute.run_prepared(ctx, &template, offline).await?;
+    anyhow::ensure!(result.exit_code == 0);
+    let mut workspace = compute.create_workspace(ctx, "reports").await?;
+    anyhow::ensure!(workspace.run(ctx, fetch).await?.exit_code == 0);
+    Ok(())
+}
+```
+
+The example requires an explicit TCP pin for `mirror.test` on port 80.
+Only boot DHCP is serviced for an offline base. Each online command starts
+from committed state with a fresh switch, lease and current cell policy.
+The host closes its sockets and takes the guest link down before capture.
+Online workspace commands retire the VM.
+
+Remote effects can survive failure.
+Do not keep guest network clients, cached DNS results or credentials in
+templates. See the [restart and revocation test](tests/support/gateway_resume.rs).
 
 ## Hibernation and retention
 

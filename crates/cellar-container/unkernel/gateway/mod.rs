@@ -2,6 +2,8 @@
 
 //! A job-private, userspace IPv4 gateway. The driver and all outbound sockets
 //! are owned by the invocation future, including while Linux obtains DHCP.
+mod guest;
+pub(super) use guest::{down, ready};
 mod link;
 mod policy;
 mod services;
@@ -26,17 +28,19 @@ const GUEST: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 2);
 
 pub(super) struct Driver<'a> {
     grant: &'a Grant,
+    online: bool,
     link: Link,
     tcp: tcp::Tcp<'a>,
     udp: udp::Udp<'a>,
 }
 
 impl<'a> Driver<'a> {
-    pub(super) fn attach(grant: &'a Grant, network: &Network) -> Result<Self> {
+    pub(super) fn attach(grant: &'a Grant, network: &Network, online: bool) -> Result<Self> {
         let mut link = Link::new(network.attach()?);
         let tcp = tcp::Tcp::new(&mut link)?;
         Ok(Self {
             grant,
+            online,
             link,
             tcp,
             udp: udp::Udp::default(),
@@ -44,24 +48,34 @@ impl<'a> Driver<'a> {
     }
 
     pub(super) async fn run<T>(
+        self,
+        context: &Context,
+        job: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        self.run_checked(context, job, || Ok(())).await
+    }
+
+    pub(super) async fn run_checked<T>(
         mut self,
         context: &Context,
         job: impl Future<Output = Result<T>>,
+        check: impl Fn() -> Result<()>,
     ) -> Result<T> {
         asyncrt::select_biased! {
             "stop egress as soon as the guest job completes";
             result = job => result,
-            result = self.serve(context) => result,
+            result = self.serve(context,check) => result,
         }
     }
 
-    async fn serve<T>(&mut self, context: &Context) -> Result<T> {
+    async fn serve<T>(&mut self, context: &Context, check: impl Fn() -> Result<()>) -> Result<T> {
         let start = asyncrt::instant();
         let authority = context.container_provider_authority()?;
         let mut budget = policy::Budget::new(self.grant);
         let mut leased = false;
         loop {
             authority.check(context)?;
+            check()?;
             let now = Instant::from_millis(
                 asyncrt::instant()
                     .saturating_duration_since(start)
@@ -91,7 +105,7 @@ impl<'a> Driver<'a> {
                         self.link.input = Some(frame);
                         self.tcp.poll(now, &mut self.link)?;
                     }
-                    Some(Input::Udp(route, data)) if leased => {
+                    Some(Input::Udp(route, data)) if leased && self.online => {
                         if route.remote == SocketAddrV4::new(ROUTER, 53) {
                             if let Some(response) = services::dns(self.grant, data) {
                                 self.link.reply(route, &response, false)?;
@@ -102,7 +116,7 @@ impl<'a> Driver<'a> {
                                 .await?;
                         }
                     }
-                    Some(Input::Tcp(route, syn)) if leased => {
+                    Some(Input::Tcp(route, syn)) if leased && self.online => {
                         if syn {
                             self.tcp.listen(context, self.grant, route).await?;
                         }

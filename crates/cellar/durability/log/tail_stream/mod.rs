@@ -274,6 +274,7 @@ impl FollowerStore {
             .try_acquire_owned()
             .context("follower tail transfer capacity exhausted")?;
         let guard = self.guard(&req.leader).lock_owned().await;
+        let settled = self.settle(&req.leader).await;
         let store = self.clone();
         let flag = cancelled.clone();
         let filesystem: Arc<dyn FileSystem> = Arc::new(progress::ProgressFs {
@@ -282,7 +283,7 @@ impl FollowerStore {
             progress,
         });
         owned_io(cancelled, move || {
-            let _guard = guard;
+            let _guards = (guard, settled);
             let mut rows = recovery_rows::Rows::new(filesystem.clone(), store.root.clone())
                 .with_cancellation(flag.clone());
             let range = store.visit_tail(filesystem.as_ref(), &req, &flag, |entry| {

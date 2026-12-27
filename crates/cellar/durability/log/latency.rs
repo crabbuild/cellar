@@ -113,15 +113,20 @@ pub(super) struct Follower {
     committed_entries: AtomicU64,
     singleton_commits: AtomicU64,
     pub(super) guard: Histogram,
-    pub(super) sync_a: Histogram,
-    pub(super) sync_b: Histogram,
+    /// How long appends without room in the open journal waited for upkeep.
+    pub(super) upkeep_wait: Histogram,
+    pub(super) sync: Histogram,
     pub(super) rollover: Histogram,
     pub(super) setup: Histogram,
     pub(super) journal: Histogram,
+    // Upkeep, off the reply path unless an append needs it at once.
+    pub(super) retire: Histogram,
+    pub(super) refill: Histogram,
+    pub(super) last_end: Histogram,
 }
 
 impl Follower {
-    /// Count accepted entries only after publication and both barriers.
+    /// Count accepted entries only after their sync.
     pub(super) fn committed(&self, entries: usize) {
         self.committed_entries.fetch_add(entries as u64, Relaxed);
         if entries == 1 {
@@ -134,11 +139,14 @@ impl Follower {
             "committed_entries": self.committed_entries.load(Relaxed),
             "singleton_commits": self.singleton_commits.load(Relaxed),
             "guard": self.guard.snapshot(),
-            "sync_a": self.sync_a.snapshot(),
-            "sync_b": self.sync_b.snapshot(),
+            "upkeep_wait": self.upkeep_wait.snapshot(),
+            "sync": self.sync.snapshot(),
             "rollover": self.rollover.snapshot(),
             "setup": self.setup.snapshot(),
-            "journal": self.journal.snapshot()
+            "journal": self.journal.snapshot(),
+            "retire": self.retire.snapshot(),
+            "refill": self.refill.snapshot(),
+            "last_end": self.last_end.snapshot()
         })
     }
 }

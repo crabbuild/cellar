@@ -283,34 +283,61 @@ class WitnessTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "original receipt"):
                 operations_from_journal(ledger.path.with_suffix(".jsonl"))
 
-    def test_held_upload_cut_requires_both_journals_and_an_independent_end(self):
+    def test_held_upload_cut_requires_both_copies_every_end_and_the_next_file(self):
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
             state = dict(fragment_epoch=7, base=0, end=1, sealed_to=0)
+            chain = hashlib.sha256(b"start").digest()
             digest = hashlib.sha256(b"cellar-follower-state\0" + struct.pack("<I", 1))
             digest.update(struct.pack("<I", 1) + b"L" + struct.pack("<I", 1) + b"N")
-            digest.update(struct.pack("<4Q", 7, 0, 1, 0) + b"ordered-mirrored-journal-1")
-            anchor = json.dumps(dict(format=1, leader="L", node="N", state=state, journal=True,
-                                     checksum=digest.hexdigest()), separators=(",", ":")).encode()
-            (root / "state.json").write_bytes(anchor)
-            batch = struct.pack("<4sQQQQI", b"CLB1", 7, 0, 2, 0, 1)
-            batch += struct.pack("<4sQHcQQI", b"CLE1", 2, 1, b"c", 1, 2, 1) + b"x"
-            batch += hashlib.sha256(batch).digest()
-            chain = hashlib.sha256(hashlib.sha256(anchor).digest() + bytes(8) + batch).digest()
-            frame = struct.pack("<4sI", b"CLJ1", len(batch)) + batch + chain + bytes([0xa5])
-            image = frame.ljust(1 << 20, bytes([0xf5]))
-            stamp = struct.pack("<QQ", 2, 7) + chain
-            proof = (stamp + hashlib.sha256(stamp).digest()).ljust(1 << 20, bytes([0xf5]))
-            (root / "redo-a.log").write_bytes(image)
-            second = root / "redo-b.log"
-            second.write_bytes(image + proof)
-            self.assertEqual(read_journal(root, "L", "N", 7, 1)[0]["seq"], 2)
-            second.write_bytes(image + bytes([0xf5]) * len(proof))
-            with self.assertRaisesRegex(RuntimeError, "publication"):
-                read_journal(root, "L", "N", 7, 1)
-            second.write_bytes(bytes(len(image)) + proof)
-            with self.assertRaisesRegex(RuntimeError, "copies"):
-                read_journal(root, "L", "N", 7, 1)
+            digest.update(struct.pack("<4Q", 7, 0, 1, 0) + b"chained-journal-1" + bytes([1]) + chain)
+            record = dict(format=1, leader="L", node="N", state=state,
+                          journal=dict(file=1, chain=list(chain)), checksum=digest.hexdigest())
+            (root / "state.json").write_text(json.dumps(record))
+
+            def journal(chain, *seqs):
+                """The parts of a file with these records. The last end is not published."""
+                copy, ends, block = b"", b"", 4096
+                mark = hashlib.sha256(b"next-file-ready-1" + chain).digest()
+                for seq in seqs:
+                    stamp = struct.pack("<QQ", seq - 1, 7) + chain
+                    ends += (stamp + hashlib.sha256(stamp).digest()).ljust(block, b"\xf5")
+                    batch = struct.pack("<4sQQQQI", b"CLB1", 7, 0, seq, 0, 1)
+                    batch += struct.pack("<4sQHcQQI", b"CLE1", seq, 1, b"c", 1, seq, 1) + b"x"
+                    batch += hashlib.sha256(batch).digest()
+                    chain = hashlib.sha256(chain + struct.pack("<Q", len(copy)) + batch).digest()
+                    frame = struct.pack("<4sI", b"CLJ1", len(batch)) + batch + chain + b"\xa5"
+                    copy += frame.ljust(block, b"\xf5")
+                stamp = struct.pack("<QQ", seqs[-1], 7) + chain
+                last = stamp + hashlib.sha256(stamp).digest()
+                return copy, ends, last, mark, chain
+
+            def write(name, copy, ends, mark=b"", second=None):
+                parts = ((copy, 1 << 20), (ends, (1 << 20) + 4096), (mark, 4096),
+                         (copy if second is None else second, 1 << 20))
+                (root / name).write_bytes(b"".join(part.ljust(size, b"\xf5") for part, size in parts))
+
+            def seqs():
+                return [row["seq"] for row in read_journal(root, "L", "N", 7, 1)]
+
+            copy, ends, last, mark, following = journal(chain, 2, 3)
+            for published in (ends, ends + last):
+                write("redo-b.log", copy, published)
+                self.assertEqual(seqs(), [2, 3])
+            for broken, reason in (((copy, ends[4096:]), "publication"), ((copy, ends[:4096]), "publication"),
+                                   ((copy, ends + last[:40]), "suffix"), ((copy, ends, mark[:9]), "mark"),
+                                   ((copy, ends, b"", copy[:4096]), "copies")):
+                write("redo-b.log", *broken)
+                with self.assertRaisesRegex(RuntimeError, reason):
+                    seqs()
+            write("redo-b.log", copy, ends, mark)
+            with self.assertRaisesRegex(RuntimeError, "missing"):
+                seqs()
+            write("redo-a.log", *journal(following, 4)[:2])
+            self.assertEqual(seqs(), [2, 3, 4])
+            write("redo-a.log", *journal(chain, 4)[:2])
+            with self.assertRaisesRegex(RuntimeError, "chain|publication"):
+                seqs()
 
     def test_damaged_batch_is_not_a_witness(self):
         with self.assertRaisesRegex(RuntimeError, "checksum"):

@@ -1,0 +1,156 @@
+// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+use super::*;
+use cellar_container::unkernel::{CommandTimeout, OutputChunk};
+
+pub(super) async fn invoke(provider: &Unkernel, ctx: &Context, phase: &str) -> Result<()> {
+    let bytes = vec![0, 255, 10, 0];
+    let mut sb = provider.sandbox(ctx, "project").await?;
+    match phase {
+        "sdk-stream" => {
+            ensure!(sb.generation() == 0);
+            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            let input = vec![7u8; 96 * 1024];
+            let job = shell(r#"printf '%s' "$LABEL" >&2; cat > result; cat result"#)
+                .env("LABEL", "test")
+                .cwd("/tmp")
+                .user("root")
+                .stdin(input.clone())
+                .max_output_bytes(input.len() + 4)
+                .timeout(Duration::from_secs(15))
+                .stream_to(tx);
+            let collect = async {
+                let (mut out, mut err) = (Vec::new(), Vec::new());
+                while let Some(chunk) = rx.recv().await {
+                    match chunk {
+                        OutputChunk::Stdout(data) => out.extend(data),
+                        OutputChunk::Stderr(data) => err.extend(data),
+                    }
+                }
+                (out, err)
+            };
+            let (result, (out, err)) = futures_util::future::join(sb.run(job), collect).await;
+            let result = result?;
+            ensure!(result.exit_code == 0 && result.stdout.is_empty() && result.stderr.is_empty());
+            ensure!(out == input && err == b"test" && sb.generation() == 1);
+            ensure!(sb.stat_file("/tmp/result").await?.size == input.len() as u64);
+            ensure!(sb
+                .list_files("/tmp", 100)
+                .await?
+                .iter()
+                .any(|e| e.name == "result"));
+            ensure!(sb.read_file("/tmp/result", input.len()).await? == input);
+            ensure!(sb.generation() == 1);
+            sb.write_file("/tmp/a ' b", bytes).await?;
+            ensure!(sb.generation() == 2);
+            sb.hibernate().await?;
+        }
+        "sdk-errors" => {
+            ensure!(sb.read_file("/tmp/a ' b", 3).await.is_err());
+            ensure!(sb.write_file("/tmp/../oops", bytes).await.is_err());
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            drop(rx);
+            ensure!(sb
+                .run(shell("rm /tmp/result; echo fail").stream_to(tx))
+                .await
+                .is_err());
+            let (tx, _rx) = tokio::sync::mpsc::channel(4);
+            let overflow = sb
+                .run(
+                    shell("printf abc; printf def >&2")
+                        .stream_to(tx)
+                        .max_output_bytes(5),
+                )
+                .await
+                .unwrap_err();
+            ensure!(
+                overflow.to_string().contains("guest output exceeds limit"),
+                "{overflow:#}"
+            );
+            let error = sb
+                .run(shell("rm /tmp/result; sleep 10").timeout(Duration::from_millis(100)))
+                .await
+                .unwrap_err();
+            ensure!(error.is::<CommandTimeout>(), "{error:#}");
+            ensure!(provider.active_guests() == 0 && sb.generation() == 2);
+            ensure!(sb.stat_file("/tmp/result").await?.size == 96 * 1024);
+            let replacement = provider.sandbox(ctx, "project").await?;
+            ensure!(replacement.generation() == 2);
+            ensure!(sb
+                .read_file("/tmp/result", 1)
+                .await
+                .unwrap_err()
+                .is::<WorkspaceFenced>());
+        }
+        "sdk-restart" => {
+            ensure!(sb.generation() == 2 && sb.read_file("/tmp/a ' b", 4).await? == bytes);
+            let mut other = sb.fork("experiment").await?;
+            other.write_file("/tmp/a ' b", b"fork").await?;
+            ensure!(other.read_file("/tmp/a ' b", 4).await? == b"fork");
+            other.delete().await?;
+            ensure!(sb.read_file("/tmp/a ' b", 4).await? == bytes);
+            sb.delete().await?;
+        }
+        "sdk-disposable" => {
+            let job = Job::new(["cat"]).stdin(bytes.clone());
+            let first = provider.run_once(ctx, "pipe", job.clone()).await?;
+            ensure!(matches!(first, JobState::Completed(ref o) if o.stdout == bytes));
+            ensure!(provider
+                .run_once(ctx, "pipe", job.clone().stdin("changed"))
+                .await
+                .is_err());
+            ensure!(provider
+                .run_once(ctx, "pipe", job.clone().timeout(Duration::from_secs(2)))
+                .await
+                .is_err());
+            let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+            ensure!(provider
+                .run_once(ctx, "stream", job.clone().stream_to(tx.clone()))
+                .await
+                .is_err());
+            let template = provider.prepare(ctx, shell("true")).await?;
+            let result = provider
+                .run_prepared(ctx, &template, job.stream_to(tx))
+                .await?;
+            ensure!(result.exit_code == 0 && rx.recv().await == Some(OutputChunk::Stdout(bytes)));
+            sb.delete().await?;
+        }
+        _ => anyhow::bail!("unknown SDK phase"),
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the pinned unkernel kernel"]
+async fn sandbox_sdk_end_to_end() -> Result<()> {
+    let image = image()?;
+    let directory = tempfile::tempdir()?;
+    for phases in [
+        &["sdk-stream", "sdk-errors"][..],
+        &["sdk-restart", "sdk-disposable"],
+    ] {
+        let provider = provider(image.clone(), Duration::from_secs(15))?;
+        let fixture = Fixture {
+            provider: provider.clone(),
+            held: Arc::default(),
+        };
+        let (node, address) =
+            native::start_configured(directory.path(), Arc::new(fixture), |config, _, _| {
+                config.runtime.handler_budget = Duration::from_secs(60);
+                config.actor.core.operation_deadline_ms = Some(70_000);
+            })
+            .await?;
+        let result = async {
+            for phase in phases {
+                step(&address, phase).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        let shutdown = close(node).await;
+        result?;
+        shutdown?;
+        ensure!(provider.active_guests() == 0);
+    }
+    Ok(())
+}

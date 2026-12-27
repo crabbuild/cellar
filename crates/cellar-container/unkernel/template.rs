@@ -45,7 +45,9 @@ impl Unkernel {
     /// without secrets, open sessions or stateful application random generators.
     /// A failed command or unsupported device never publishes a template.
     pub async fn prepare(&self, context: &Context, setup: Job) -> Result<Template> {
-        let (output, snapshot) = self.checkpoint(context, setup).await?;
+        let done = Box::pin(self.execute_job(context, setup, Mode::Prepare)).await?;
+        let output = done.output;
+        let snapshot = done.snapshot.context("missing prepared checkpoint")?;
         ensure!(
             output.exit_code == 0,
             "Linux template setup exited with status {}",
@@ -55,14 +57,31 @@ impl Unkernel {
     }
 
     /// Restore an independent disposable guest, stage job files, run one command
-    /// and retire it. Volumes, network attachments and grants are disallowed.
+    /// and retire it. Only an explicit Job::gateway can request network access.
     pub async fn run_prepared(
         &self,
         context: &Context,
         template: &Template,
         job: Job,
     ) -> Result<ExecOutput> {
+        Ok(self.run_prepared_timed(context, template, job).await?.0)
+    }
+
+    /// Run a prepared job and report the time spent in the provider's start
+    /// operation. This includes admission, restore, root checks and fresh guest
+    /// identity. It excludes staging files, the user command and retirement.
+    /// As with `run_prepared`, the result is returned only after retirement.
+    pub async fn run_prepared_timed(
+        &self,
+        context: &Context,
+        template: &Template,
+        job: Job,
+    ) -> Result<(ExecOutput, std::time::Duration)> {
         let mode = Mode::Prepared(template.acquire()?);
-        Ok(Box::pin(self.execute_job(context, job, mode)).await?.output)
+        let completed = Box::pin(self.execute_job(context, job, mode)).await?;
+        let startup = completed
+            .startup
+            .context("missing prepared guest startup time")?;
+        Ok((completed.output, startup))
     }
 }
