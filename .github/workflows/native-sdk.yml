@@ -218,10 +218,12 @@ jobs:
           rustup toolchain install "$RUST_VERSION" --profile minimal
           python3 tools/qualification/unkernel/fetch.py
           cargo build --locked -p cellar-main -p cellar-container --features cellar-container/unkernel-wasmtime \
-            --bin cellar --example unkernel-sandbox
+            --bin cellar --example unkernel-sandbox --example unkernel-worker
           cargo build --locked -p cellar-admin --bin cellar-dashboard
       - name: Run the client against two host processes in sequence
         run: python3 examples/native-unkernel/sandbox_smoke.py
+      - name: Restart the CLI host with metered children and verify failure without fallback
+        run: python3 examples/native-unkernel/sandbox_smoke.py --worker target/debug/examples/unkernel-worker
       - name: Recover a sandbox on a surviving fleet node
         env:
           CELLAR_LINUX_LEASE_STORE: ${{ runner.temp }}/linux-leases.sqlite

@@ -2,6 +2,8 @@
 
 //! A single invocation owns a worker process and its private Ethernet port.
 //! The calling cell retains all durable keys and gateway authorization.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod cpu;
 mod link;
 mod session;
 mod wire;
@@ -61,11 +63,14 @@ pub struct IsolatedWorker {
 
 struct Permit {
     _slot: OwnedSemaphorePermit,
-    _provider: Option<session::Reservation>,
+    provider: Option<session::Reservation>,
 }
 
 struct Guard {
     process: Child,
+    reaped: bool,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    meter: Option<cpu::Meter>,
     _slot: Permit,
     _scratch: tempfile::TempDir,
 }
@@ -74,8 +79,17 @@ impl Drop for Guard {
     fn drop(&mut self) {
         // Last-resort path for cancellation or domain shutdown. Retain the
         // permit until the child has terminated even during unwinding.
+        if self.reaped {
+            return;
+        }
         let _ = self.process.kill();
-        let _ = self.process.wait();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if self.meter.is_some() {
+            let _ = self.poll_metered(true);
+        }
+        if !self.reaped {
+            let _ = self.process.wait();
+        }
     }
 }
 
@@ -175,7 +189,7 @@ impl IsolatedWorker {
             command,
             Permit {
                 _slot: slot,
-                _provider: None,
+                provider: None,
             },
         ))
     }
@@ -211,22 +225,29 @@ async fn exchange(
             Guard {
                 _scratch: scratch,
                 process,
+                reaped: false,
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                meter: slot
+                    .provider
+                    .as_ref()
+                    .and_then(|r| r.lease.as_ref())
+                    .and_then(cpu::Meter::new),
                 _slot: slot,
             },
             socket,
         ))
     })?
     .await??;
-    let transfer = async {
-        let mut stdin =
-            ChildStdin::from_std(child.process.stdin.take().context("missing worker input")?)?;
-        let stdout = ChildStdout::from_std(
-            child
-                .process
-                .stdout
-                .take()
-                .context("missing worker output")?,
-        )?;
+    let mut stdin =
+        ChildStdin::from_std(child.process.stdin.take().context("missing worker input")?)?;
+    let stdout = ChildStdout::from_std(
+        child
+            .process
+            .stdout
+            .take()
+            .context("missing worker output")?,
+    )?;
+    let transfer = async move {
         stdin.write_all(&frame).await?;
         drop(frame);
         drop(stdin);
@@ -236,17 +257,37 @@ async fn exchange(
             .read_to_end(&mut bytes)
             .await?;
         ensure!(bytes.len() <= limit, "worker reply exceeds limit");
-        // Keep waiting cancellable even if a worker closes stdout and hangs.
+        Ok::<_, anyhow::Error>(bytes)
+    };
+    // Poll concurrently, including while the worker is blocked on a pipe.
+    // Never publish a valid-looking frame before the final CPU charge.
+    let (bytes, ()) = link::drive(
+        socket,
+        futures_util::future::try_join(transfer, child.wait()),
+    )
+    .await?;
+    Ok(bytes)
+}
+
+impl Guard {
+    async fn wait(&mut self) -> Result<()> {
         loop {
-            if let Some(status) = child.process.try_wait()? {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if self.meter.is_some() {
+                if self.poll_metered(false)? {
+                    return Ok(());
+                }
+                asyncrt::sleep(Duration::from_millis(10)).await;
+                continue;
+            }
+            if let Some(status) = self.process.try_wait()? {
+                self.reaped = true;
                 ensure!(status.success(), "Linux worker failed ({status})");
-                break;
+                return Ok(());
             }
             asyncrt::sleep(Duration::from_millis(2)).await;
         }
-        Ok(bytes)
-    };
-    link::drive(socket, transfer).await
+    }
 }
 
 impl Reply {

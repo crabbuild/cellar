@@ -270,7 +270,18 @@ impl Workspace {
         worker: &super::IsolatedWorker,
         job: Job,
     ) -> Result<ExecOutput> {
+        self.isolated(context, worker, job, true).await
+    }
+
+    async fn isolated(
+        &mut self,
+        context: &Context,
+        worker: &super::IsolatedWorker,
+        job: Job,
+        commit: bool,
+    ) -> Result<ExecOutput> {
         job.validate_workspace()?;
+        worker.check_provider(&self.provider)?;
         self.hibernate(context).await?;
         let db = self.storage(context)?;
         let authority = context.container_provider_authority()?;
@@ -289,7 +300,7 @@ impl Workspace {
         };
         self.storage(context)?;
         let (output, state) = worker
-            .execute(&self.provider, context, job, true, restore, || {
+            .execute(&self.provider, context, job, commit, restore, || {
                 self.head.check(&db)
             })
             .await?;

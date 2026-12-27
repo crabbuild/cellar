@@ -75,7 +75,8 @@ impl RuntimeLimits {
         self
     }
 
-    /// Sampled thread CPU time summed across all vCPUs, including boot.
+    /// Sampled CPU time summed across all vCPUs, including boot.
+    /// A supervised guest pays for its whole child process, including setup.
     /// A disposable job has one guest. A resident VM shares this budget
     /// across commands until retirement. Requires a thread CPU clock.
     pub fn cpu_time_per_guest(mut self, duration: Duration) -> Self {
@@ -345,11 +346,10 @@ impl Account {
     }
 
     pub(super) fn admit_process(self) -> Result<Arc<Lease>> {
-        // Per-thread samples in this process cannot meter a child. Never
-        // silently skip a configured CPU budget on a different backend.
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         ensure!(
             self.host.limits.cpu.is_none() && self.host.limits.rate.is_none(),
-            "worker processes require OS CPU limits instead of in-process CPU sampling"
+            "worker CPU metering requires Linux or macOS"
         );
         self.admit(96, 1)
     }

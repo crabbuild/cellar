@@ -26,7 +26,7 @@ use std::{
 
 pub(super) struct Reservation {
     host: Arc<Host>,
-    _lease: Option<Arc<Lease>>,
+    pub(super) lease: Option<Arc<Lease>>,
 }
 
 impl Reservation {
@@ -38,10 +38,7 @@ impl Reservation {
             host.check_capacity(&mut slots)?;
             host.processes.fetch_add(1, Ordering::Release);
         }
-        Ok(Self {
-            host,
-            _lease: lease,
-        })
+        Ok(Self { host, lease })
     }
 }
 
@@ -68,6 +65,19 @@ impl Unkernel {
 }
 
 impl IsolatedWorker {
+    pub(in crate::unkernel) fn check_provider(&self, provider: &Unkernel) -> Result<()> {
+        let config = &provider.host.config;
+        let image = config.runtime.image().context(Validation)?;
+        ensure!(
+            config.class == self.class
+                && image.root_id() == "base"
+                && image.virtual_cpus() == 1
+                && config.memory_mib == 96,
+            Validation
+        );
+        Ok(())
+    }
+
     pub(in crate::unkernel) async fn execute(
         &self,
         provider: &Unkernel,
@@ -80,15 +90,8 @@ impl IsolatedWorker {
         let authority = context.container_provider_authority()?;
         let id = context.identity().context(Validation)?;
         let config = &provider.host.config;
-        let image = config.runtime.image().context(Validation)?;
-        ensure!(
-            id.class == self.class
-                && config.class == self.class
-                && image.root_id() == "base"
-                && image.virtual_cpus() == 1
-                && config.memory_mib == 96,
-            Validation
-        );
+        self.check_provider(provider)?;
+        ensure!(id.class == self.class, Validation);
         let signal = job.signal.take();
         if signal.as_ref().is_some_and(|s| s.aborted()) {
             return Err(Cancelled {
@@ -116,7 +119,7 @@ impl IsolatedWorker {
         let (mut command, mut slot) = self.command()?;
         command.arg("--session");
         let account = config.account(&id.scope);
-        slot._provider = Some(Reservation::new(provider, account.clone())?);
+        slot.provider = Some(Reservation::new(provider, account.clone())?);
         let frame =
             asyncrt::try_blocking(move || wire::encode(&input, restore.as_deref()))?.await??;
         authority.before_effect(context).await?;
@@ -192,7 +195,9 @@ impl IsolatedWorker {
             asyncrt::try_blocking(move || wire::decode::<wire::Input>(&frame, None))?.await??;
         ensure!(
             input.resume == restore.is_some()
-                && (!input.resume || input.durable)
+                // A read-only workspace inspection restores the guest but
+                // returns no checkpoint and must have no Ethernet link.
+                && (!input.resume || input.durable || !input.linked)
                 && (!input.online || input.linked),
             Validation
         );

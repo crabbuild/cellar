@@ -6,10 +6,12 @@
 mod host;
 
 use anyhow::{ensure, Context as _, Result};
+use cellar::sdk::linux_sandbox::{Command, Outcome, Request};
 use cellar::sdk::{http::Response, Cell, Context, HandlerFuture, Invocation, Output};
 use cellar_container::{
     unkernel::{
-        Config, Gateway, Image, IsolatedWorker, Job, RuntimeLimits, Unkernel, WorkspaceFenced,
+        Config, Gateway, Image, IsolatedWorker, Job, RuntimeLimits, SandboxManager, Unkernel,
+        WorkspaceFenced,
     },
     Ownership,
 };
@@ -22,7 +24,7 @@ use std::{
     time::Duration,
 };
 
-struct Probe(Arc<IsolatedWorker>, Arc<Unkernel>, u16);
+struct Probe(Arc<IsolatedWorker>, Arc<Unkernel>, u16, Arc<Unkernel>);
 
 impl Cell for Probe {
     fn invoke(self: Arc<Self>, ctx: Context, event: Invocation) -> HandlerFuture<Output> {
@@ -45,6 +47,21 @@ impl Cell for Probe {
                 )
                 .await?;
             ensure!(out.exit_code == 0 && out.stdout == b"Linux\n");
+            // A CPU refusal must not publish the private guest or strand
+            // capacity, even if the worker exits before the next sample.
+            let mut limited = self.3.create_workspace(&ctx, "limited").await?;
+            let refused = limited
+                .run_isolated(&ctx, &self.0, Job::new(["true"]))
+                .await
+                .unwrap_err();
+            ensure!(
+                refused.downcast_ref() == Some(&cellar_container::unkernel::ResourceLimit::CpuTime),
+                "{refused:#}"
+            );
+            let usage = self.3.resource_usage().context("missing CPU accounting")?;
+            ensure!(usage.cpu_interruptions == 1 && usage.sampled_cpu_ns > 0);
+            ensure!(usage.guests == 0 && usage.memory_bytes == 0 && limited.generation() == 0);
+            limited.delete(&ctx).await?;
             let provider = &self.1;
             let fetch = format!("wget -T 5 -qO- http://worker.test:{}/", self.2);
             let shell = |script: &str| Job::new(["sh", "-ec", script]);
@@ -52,6 +69,13 @@ impl Cell for Probe {
                 .run_isolated(&ctx, &self.0, shell(&fetch).gateway())
                 .await?;
             ensure!(out.exit_code == 0 && out.stdout == b"ready", "{out:?}");
+            ensure!(
+                provider
+                    .resource_usage()
+                    .context("missing process CPU")?
+                    .sampled_cpu_ns
+                    > 0
+            );
             let mut ws = provider.create_workspace(&ctx, "session").await?;
             let out = ws
                 .run_isolated(&ctx, &self.0, shell("echo parent >/tmp/id"))
@@ -87,11 +111,34 @@ impl Cell for Probe {
                 )
                 .await?;
             ensure!(out.exit_code == 0 && out.stdout == b"parent\n" && ws.generation() == 3);
+            // The server opts in to the current cell's grant. No client
+            // field supplies policy or changes the selected backend.
+            let managed =
+                SandboxManager::isolated(provider.as_ref().clone(), self.0.clone())?.with_gateway();
+            let request = |command| Request {
+                name: "managed".into(),
+                expected_epoch: None,
+                command,
+            };
+            managed.execute(&ctx, request(Command::Create)).await?;
+            let exec = request(Command::Exec {
+                argv: vec![
+                    "sh".into(),
+                    "-ec".into(),
+                    format!("{fetch} > /tmp/response"),
+                ],
+            });
+            let reply = managed.execute(&ctx, exec.clone()).await?;
+            ensure!(
+                matches!(reply.result, Outcome::Executed { exit_code: 0, .. })
+                    && reply.generation == 1
+                    && !reply.resident
+            );
             let stats = provider.network_stats(&ctx)?;
             ensure!(
-                stats.leases >= 2
-                    && stats.dns_queries >= 2
-                    && stats.tcp_connections == 2
+                stats.leases >= 3
+                    && stats.dns_queries >= 3
+                    && stats.tcp_connections == 3
                     && stats.active_flows == 0,
                 "{stats:?}"
             );
@@ -133,6 +180,14 @@ impl Cell for Probe {
                 .await
                 .is_err());
             ensure!(ws.generation() == 3);
+            ensure!(managed.execute(&ctx, exec).await.is_err());
+            let download = request(Command::Download {
+                path: "/tmp/response".into(),
+            });
+            let reply = managed.execute(&ctx, download).await?;
+            ensure!(reply.generation == 1 && !reply.resident);
+            ensure!(matches!(reply.result, Outcome::File { base64 } if base64 == "cmVhZHk="));
+            managed.execute(&ctx, request(Command::Destroy)).await?;
             let out = ws.run(&ctx, shell("cat /tmp/id")).await?;
             ensure!(out.exit_code == 0 && out.stdout == b"parent\n" && ws.generation() == 4);
             ws.delete(&ctx).await?;
@@ -232,18 +287,36 @@ async fn probe(
     .scope();
     let policy =
         Gateway::default().allow_tcp("worker.test", format!("127.0.0.1:{port}").parse()?)?;
+    let limited = Arc::new(Unkernel::new(
+        Config::wasmtime(CLASS, image.clone(), Ownership::LocalChecksAndExpiry)?
+            .checkpoint_key([42; 32])
+            .resource_limits(
+                RuntimeLimits::default().cpu_time_per_guest(Duration::from_nanos(1)),
+            )?,
+    ));
     let config = Config::wasmtime(CLASS, image, Ownership::LocalChecksAndExpiry)?
         .limits(1, 96, Duration::from_secs(seconds))?
         .allow_gateway(&scope, policy)?
         .checkpoint_key([41; 32])
-        .resource_limits(RuntimeLimits::default().max_vcpus(2).total_memory_mib(512))?;
+        .resource_limits(
+            RuntimeLimits::default()
+                .max_vcpus(2)
+                .total_memory_mib(512)
+                .cpu_time_per_guest(Duration::from_secs(seconds))
+                .cpu_time_per_second(Duration::from_secs(4)),
+        )?;
     let provider = Arc::new(Unkernel::new(config));
     let host = Host::start(directory.path().into(), 1, seconds * 10 + 10, move || {
-        Arc::new(Probe(worker.clone(), provider.clone(), port))
+        Arc::new(Probe(
+            worker.clone(),
+            provider.clone(),
+            port,
+            limited.clone(),
+        ))
     })
     .await?;
     let serve = async {
-        for _ in 0..2 {
+        for _ in 0..3 {
             let (mut socket, _) = listener.accept().await?;
             let mut request = Vec::new();
             while !request.ends_with(b"\r\n\r\n") {

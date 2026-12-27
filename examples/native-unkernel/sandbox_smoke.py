@@ -43,13 +43,16 @@ def serve(host, directory, env):
                 raise RuntimeError(f"sandbox host exited with {process.returncode}")
 
 
-def run(cli, host, root):
+def run(cli, host, root, worker):
     cache = root / "cache"
     cache.mkdir(mode=0o700)
     token = secrets.token_hex(32)
     env = dict(os.environ, CELLAR_SANDBOX_TOKEN=token)
     env.pop("CELLAR_SANDBOX_KEY", None)
+    env.pop("CELLAR_SANDBOX_WORKER", None)
     node = dict(env, CELLAR_SANDBOX_KEY=secrets.token_hex(32), CELLAR_UNKERNEL_CACHE=str(cache))
+    if worker:
+        node["CELLAR_SANDBOX_WORKER"] = str(worker)
     directory = root / "cells"
     data = bytes(range(256)) * 384
     source = root / "source"
@@ -75,18 +78,38 @@ def run(cli, host, root):
         assert first["generation"] == 0
         call("create", "main", refused=True)
         call("--epoch", str(first["epoch"] + 1), "destroy", "main", refused=True)
-        assert call("upload", "main", source, "/tmp/item")["generation"] == 1
+        uploaded = call("upload", "main", source, "/tmp/item")
+        assert uploaded["generation"] == 1
+        if worker:
+            assert not uploaded["resident"]
         child = call("fork", "main", "branch")
         assert child["name"] == "branch"
         output = call("exec", "branch", "--", "sh", "-ec", "echo changed >/tmp/item; uname -s")
         assert output["result"]["exit_code"] == 0
         assert base64.b64decode(output["result"]["stdout_base64"]) == b"Linux\n"
+        if worker:
+            assert not output["resident"]
+        failed = call("exec", "main", "--", "sh", "-ec", "echo discard >/tmp/item; exit 7")
+        assert failed["generation"] == 1 and failed["result"]["exit_code"] == 7
         assert not call("hibernate", "main")["resident"]
+    if worker:
+        # A missing executable must not silently route any guest work to
+        # the host process. Metadata and the committed generation survive.
+        unavailable = dict(node, CELLAR_SANDBOX_WORKER=str(root / "absent"))
+        with serve(host, directory, unavailable) as url:
+            call("exec", "main", "--", "true", refused=True)
+            call("upload", "main", source, "/tmp/item", refused=True)
+            call("download", "main", "/tmp/item", root / "lost", refused=True)
+            assert not (root / "lost").exists()
+            assert call("inspect", "main")["generation"] == 1
     with serve(host, directory, node) as url:
         assert call("inspect", "main")["generation"] == 1
         for name, expected in [("main", data), ("branch", b"changed\n")]:
             target = root / name
-            assert call("download", name, "/tmp/item", target)["bytes"] == len(expected)
+            before = call("inspect", name)["generation"]
+            downloaded = call("download", name, "/tmp/item", target)
+            assert downloaded["bytes"] == len(expected) and downloaded["generation"] == before
+            assert call("inspect", name)["generation"] == before
             assert target.read_bytes() == expected
             call("download", name, "/tmp/item", source, refused=True)
             assert source.read_bytes() == data
@@ -100,6 +123,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--cli", type=Path, default=ROOT / "target/debug/cellar")
     parser.add_argument("--host", type=Path, default=ROOT / "target/debug/examples/unkernel-sandbox")
+    parser.add_argument("--worker", type=Path, help="run in a fresh process per command and transfer")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:
-        run(args.cli.resolve(), args.host.resolve(), Path(temp).resolve())
+        run(args.cli.resolve(), args.host.resolve(), Path(temp).resolve(), args.worker.resolve(strict=True) if args.worker else None)
