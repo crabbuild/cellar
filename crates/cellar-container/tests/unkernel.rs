@@ -346,7 +346,8 @@ impl Cell for Root {
                     );
                 }
                 #[cfg(feature = "unkernel-wasmtime")]
-                phase @ ("large-seed" | "large-rollback" | "large-reopen" | "large-restore") => {
+                phase @ ("large-mismatch" | "large-seed" | "large-rollback" | "large-reopen"
+                | "large-restore") => {
                     large_volume(&self.0, &context, phase).await?;
                 }
                 #[cfg(feature = "unkernel-wasmtime")]
@@ -877,6 +878,13 @@ async fn large_volume(provider: &Unkernel, context: &Context, phase: &str) -> Re
     let expected = format!("{:x}  /data/large\n", Sha256::digest(vec![b'x'; 2 << 20]));
     let db = context.storage()?;
     match phase {
+        "large-mismatch" => {
+            let error = provider.run(context, job("true")).await.unwrap_err();
+            ensure!(
+                format!("{error:#}").contains("volume base image mismatch"),
+                "{error:#}"
+            );
+        }
         "large-rollback" => {
             // Fail the second INSERT after the old disk has been removed.
             db.sql(
@@ -978,6 +986,23 @@ async fn multi_chunk_volume_survives_restart_and_restore() -> Result<()> {
             .join("../../tools/qualification/unkernel/unkernel.wasm"),
     )?;
     let image = Arc::new(Image::compile(&kernel)?);
+    exercise_large_volume(image.clone(), None).await?;
+    if let Some(path) = std::env::var_os("CELLAR_UNKERNEL_TEST_DISK") {
+        use sha2::{Digest, Sha256};
+        let bytes = std::fs::read(path)?;
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        let larger = Image::compile(&kernel)?.with_data_disk(&bytes, &digest)?;
+        ensure!(larger.data_disk_bytes() == 32u64 << 30);
+        exercise_large_volume(Arc::new(larger), Some(image)).await?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "unkernel-wasmtime")]
+async fn exercise_large_volume(
+    image: Arc<cellar_container::unkernel::Image>,
+    mismatch: Option<Arc<cellar_container::unkernel::Image>>,
+) -> Result<()> {
     let directory = tempfile::tempdir()?;
     for phase in [
         "large-seed",
@@ -987,6 +1012,13 @@ async fn multi_chunk_volume_survives_restart_and_restore() -> Result<()> {
     ] {
         let config = Config::wasmtime("Counter", image.clone(), Ownership::LocalChecksAndExpiry)?;
         exercise(&directory, config, 1, 120, &[(phase, 0)]).await?;
+        if phase == "large-seed" {
+            if let Some(other) = &mismatch {
+                let config =
+                    Config::wasmtime("Counter", other.clone(), Ownership::LocalChecksAndExpiry)?;
+                exercise(&directory, config, 1, 120, &[("large-mismatch", 0)]).await?;
+            }
+        }
     }
     Ok(())
 }

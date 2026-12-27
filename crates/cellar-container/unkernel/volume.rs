@@ -2,7 +2,7 @@
 
 //! Volume publication is a generation-checked SQLite write in the owning cell.
 use super::{
-    wasm::{Disk, MAX_VOLUME_MIB},
+    wasm::{Disk, Profile, MAX_VOLUME_MIB},
     Unkernel,
 };
 use crate::Validation;
@@ -61,7 +61,7 @@ fn read(db: &Storage, name: &str, snapshot: &str, limit: usize) -> Result<Option
          WHERE v.name=? AND v.snapshot=? ORDER BY v.part",
         &[name.into(), snapshot.into()],
     )?;
-    let disk = Disk::new(limit);
+    let mut disk = None;
     let mut generation = None;
     let mut expected = Vec::new();
     let mut manifest = Sha256::new();
@@ -76,14 +76,20 @@ fn read(db: &Storage, name: &str, snapshot: &str, limit: usize) -> Result<Option
             *version > 0 && *generation.get_or_insert(*version) == *version,
             "invalid volume generation"
         );
-        ensure!(*part == index && key.len() == 32, "invalid volume manifest");
+        ensure!(*part == index, "invalid volume manifest");
         if index == 0 {
-            expected.clone_from(key);
+            ensure!(key.len() == 72, "invalid data disk manifest");
+            let profile = Profile::decode(&key[..40])?;
+            manifest.update(&key[..40]);
+            expected.extend_from_slice(&key[40..]);
+            disk = Some(Disk::new(limit, profile));
         } else {
             let (SqlValue::Blob(header), SqlValue::Blob(bytes)) = (header, data) else {
                 anyhow::bail!("missing volume region")
             };
-            disk.load_region(header, bytes, key)?;
+            disk.as_ref()
+                .context("missing data disk profile")?
+                .load_region(header, bytes, key)?;
             manifest.update(key);
         }
         index += 1;
@@ -92,7 +98,7 @@ fn read(db: &Storage, name: &str, snapshot: &str, limit: usize) -> Result<Option
         generation.is_none() || expected.as_slice() == manifest.finalize().as_slice(),
         "invalid volume manifest checksum"
     );
-    Ok(generation.map(|version| (version, disk)))
+    Ok(generation.zip(disk))
 }
 
 // A failed generation check or chunk insert rolls the deletion back. Restoring
@@ -133,7 +139,8 @@ fn replace(tx: &TransactionStorage, name: &str, expected: Option<i64>, disk: Dis
         );
         Ok(())
     };
-    let mut manifest = Sha256::new();
+    let mut header = disk.profile.encode();
+    let mut manifest = Sha256::new().chain_update(&header);
     let mut part = 0i64;
     disk.finish(|key, header, data| {
         // Avoid rewriting an existing chunk. Reject corrupt content even
@@ -165,7 +172,8 @@ fn replace(tx: &TransactionStorage, name: &str, expected: Option<i64>, disk: Dis
         part += 1;
         insert_ref(part, key)
     })?;
-    insert_ref(0, manifest.finalize().to_vec())?;
+    header.extend_from_slice(&manifest.finalize());
+    insert_ref(0, header)?;
     reclaim(db)
 }
 
@@ -176,10 +184,16 @@ pub(super) struct Volume {
 }
 
 impl Volume {
-    pub(super) fn load(context: &Context, name: &str, limit: usize) -> Result<Self> {
+    pub(super) fn load(
+        context: &Context,
+        name: &str,
+        limit: usize,
+        profile: Profile,
+    ) -> Result<Self> {
         let db = open(context, name)?;
         let (generation, disk) =
-            read(&db, name, "", limit)?.unwrap_or_else(|| (0, Disk::new(limit)));
+            read(&db, name, "", limit)?.unwrap_or_else(|| (0, Disk::new(limit, profile)));
+        ensure!(disk.profile == profile, "volume base image mismatch");
         Ok(Self {
             name: name.into(),
             generation,

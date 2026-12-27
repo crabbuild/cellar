@@ -7,7 +7,7 @@ mod cow;
 mod cpu;
 mod dirty;
 mod disk;
-pub(super) use disk::{Disk, MAX_VOLUME_MIB};
+pub(super) use disk::{Disk, Profile, MAX_VOLUME_MIB};
 mod egress;
 mod files;
 mod host;

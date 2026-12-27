@@ -290,6 +290,26 @@ impl Image {
         Ok(self)
     }
 
+    /// Use a pinned gzip KWSPARS1 template for named persistent volumes.
+    /// Its logical capacity is independent of the changed-block quota.
+    pub fn with_data_disk(mut self, gzip: &[u8], sha256: &str) -> Result<Self> {
+        ensure!(
+            hex::encode(Sha256::digest(gzip)) == sha256,
+            "data disk checksum mismatch"
+        );
+        self.template = Arc::new(super::disk::Template::parse(gzip)?);
+        Ok(self)
+    }
+
+    /// Logical capacity of the attached data disk template.
+    pub fn data_disk_bytes(&self) -> u64 {
+        self.template.1.bytes
+    }
+
+    pub(in crate::unkernel) fn disk_profile(&self) -> super::Profile {
+        self.template.1
+    }
+
     pub(in crate::unkernel) fn root_id(&self) -> &str {
         self.root.as_ref().map_or("base", |(id, _)| id.as_str())
     }

@@ -126,7 +126,8 @@ On exit zero, Cellar syncs the guest, stops it and publishes the changed blocks
 in `unkernel_volumes`. A concurrent write or restore rejects a stale writer.
 A nonzero exit or interrupted command discards its private disk.
 
-Each 4 GiB disk defaults to 8 MiB of changed blocks including ext4 metadata.
+Use `Image::with_data_disk` with a pinned [1–32 GiB ext4 template](../../tools/qualification/unkernel/data_disk.py)
+or the built-in 4 GiB disk. The default changed-block quota is 8 MiB, including ext4 metadata.
 Set `Config::volume_limit_mib` to 1–256 MiB. Budget this separately from guest RAM.
 SQLite groups sparse pages into checksummed 1 MiB regions. Up to 64 snapshots
 per disk share regions. Publication and deletion reclaim unreferenced data.
