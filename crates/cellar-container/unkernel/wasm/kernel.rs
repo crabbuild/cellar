@@ -117,6 +117,30 @@ impl Image {
         self.hardware
     }
 
+    /// Compile the digest-pinned set R SMP kernel for one disposable Apple
+    /// Silicon guest. Requires the hypervisor entitlement. Boot fails when
+    /// the native CPU cannot start, including when another VM owns the process.
+    #[cfg(feature = "unkernel-hvf")]
+    pub fn compile_hvf(bytes: &[u8]) -> Result<Self> {
+        Self::load(bytes, None, 1, Profile::Hardware)
+    }
+
+    /// Reuse the hardware kernel's compiled code across process restarts.
+    /// Supply a private absolute cache directory trusted like the executable.
+    /// Each load still verifies and rewrites the original set R kernel.
+    #[cfg(feature = "unkernel-hvf")]
+    pub fn compile_hvf_cached(bytes: &[u8], directory: &std::path::Path) -> Result<Self> {
+        Self::load(bytes, Some(directory), 1, Profile::Hardware)
+    }
+
+    /// Cumulative hardware syscall exits from completed guests of this image.
+    #[cfg(feature = "unkernel-hvf")]
+    pub fn native_syscalls(&self) -> u64 {
+        self.native
+            .syscalls
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Compile the pinned set R kernel for experimental counted-loop offload.
     /// Requires Linux ARM64 and /dev/kvm. All other guest instructions are
     /// single-stepped by the kernel. Only use for qualification workloads.
@@ -149,30 +173,6 @@ impl Image {
         }
     }
 
-    /// Compile the digest-pinned set R SMP kernel for one disposable Apple
-    /// Silicon guest. Requires the hypervisor entitlement. Boot fails when
-    /// the native CPU cannot start, including when another VM owns the process.
-    #[cfg(feature = "unkernel-hvf")]
-    pub fn compile_hvf(bytes: &[u8]) -> Result<Self> {
-        Self::load(bytes, None, 1, Profile::Hardware)
-    }
-
-    /// Reuse the hardware kernel's compiled code across process restarts.
-    /// Supply a private absolute cache directory trusted like the executable.
-    /// Each load still verifies and rewrites the original set R kernel.
-    #[cfg(feature = "unkernel-hvf")]
-    pub fn compile_hvf_cached(bytes: &[u8], directory: &std::path::Path) -> Result<Self> {
-        Self::load(bytes, Some(directory), 1, Profile::Hardware)
-    }
-
-    /// Cumulative hardware syscall exits from completed guests of this image.
-    #[cfg(feature = "unkernel-hvf")]
-    pub fn native_syscalls(&self) -> u64 {
-        self.native
-            .syscalls
-            .load(std::sync::atomic::Ordering::Acquire)
-    }
-
     fn load(
         bytes: &[u8],
         directory: Option<&std::path::Path>,
@@ -180,6 +180,7 @@ impl Image {
         profile: Profile,
     ) -> Result<Self> {
         let hardware = !matches!(profile, Profile::Portable | Profile::Serial);
+
         const SET_R: &str = "ffa97f46e8530b18dd949fd2c2df3ae2519d7ed8e3f4673e2ed754f82998db6c";
         let expected = if hardware { SET_R } else { HASH };
         ensure!(
