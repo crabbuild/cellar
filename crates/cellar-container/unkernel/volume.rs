@@ -135,22 +135,35 @@ fn replace(tx: &TransactionStorage, name: &str, expected: Option<i64>, disk: Dis
     };
     let mut manifest = Sha256::new();
     let mut part = 0i64;
-    disk.finish(|key,header,data|{
+    disk.finish(|key, header, data| {
         // Avoid rewriting an existing chunk. Reject corrupt content even
         // when its key was present before this transaction.
-        let values=[SqlValue::Blob(key.clone()),SqlValue::Blob(header),SqlValue::Blob(data)];
-        let mut insert=db.sql_cursor(
-            "INSERT INTO unkernel_volume_chunks(digest,header,data) VALUES(?,?,?) ON CONFLICT(digest) DO NOTHING",
-            &values)?;
-        ensure!(insert.next_raw()?.is_none(),"unexpected volume row");
-        if insert.rows_written()==0 {
+        let values = [
+            SqlValue::Blob(key.clone()),
+            SqlValue::Blob(header),
+            SqlValue::Blob(data),
+        ];
+        let mut insert = db.sql_cursor(
+            "INSERT INTO unkernel_volume_chunks(digest,header,data)
+             VALUES(?,?,?) ON CONFLICT(digest) DO NOTHING",
+            &values,
+        )?;
+        ensure!(insert.next_raw()?.is_none(), "unexpected volume row");
+        if insert.rows_written() == 0 {
             drop(insert);
-            let (_,rows,_)=db.sql("SELECT 1 FROM unkernel_volume_chunks WHERE digest=? AND header=? AND data=?", &values)?;
-            ensure!(rows.len()==1,"corrupt shared volume region");
+            let mut existing = db.sql_cursor(
+                "SELECT 1 FROM unkernel_volume_chunks
+                 WHERE digest=? AND header=? AND data=?",
+                &values,
+            )?;
+            ensure!(
+                existing.next_raw()?.is_some(),
+                "corrupt shared volume region"
+            );
         }
         manifest.update(&key);
-        part+=1;
-        insert_ref(part,key)
+        part += 1;
+        insert_ref(part, key)
     })?;
     insert_ref(0, manifest.finalize().to_vec())?;
     reclaim(db)
