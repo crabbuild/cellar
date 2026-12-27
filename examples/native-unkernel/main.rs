@@ -2,6 +2,8 @@
 
 //! Run a Linux job in a disposable guest and keep its output in a Cellar cell.
 
+#![recursion_limit = "256"]
+
 mod checkpoint;
 mod host;
 mod workspace;

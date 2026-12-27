@@ -80,8 +80,8 @@ fn unused(bytes: &[u8]) -> bool {
 // smallest gap costs the fewest extra bytes and cannot hide a dirty block.
 fn refill_ranges(image: &[u8]) -> Vec<Range<usize>> {
     let mut ranges: Vec<Range<usize>> = Vec::with_capacity(MAX_REFILL_WRITES + 1);
-    for (index, block) in image.chunks_exact(BLOCK).enumerate() {
-        if block == BLANK {
+    for (index, block) in image.as_chunks::<BLOCK>().0.iter().enumerate() {
+        if *block == BLANK {
             continue;
         }
         let start = index * BLOCK;
