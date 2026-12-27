@@ -111,6 +111,7 @@ impl Host {
     pub(super) fn secondary(&self) -> Self {
         let (_, bus) = Bus::new();
         let mut host = Self::new(bus, self.stop.clone(), self.initrd.clone());
+        host.dirty = self.dirty.clone();
         host.disk = self.disk.clone();
         host.tasks = self.tasks.clone();
         host.meter = self.meter.secondary();

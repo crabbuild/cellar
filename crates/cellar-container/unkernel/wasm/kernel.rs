@@ -130,7 +130,6 @@ impl Image {
         let mut initial = Vec::new();
         let mut module = wasm_encoder::Module::new();
         let mut exports = ExportSection::new();
-        let mut scratch = 0;
         let mut arities = Vec::new();
         let mut params = Vec::new();
         let mut code = wasm_encoder::CodeSection::new();
@@ -177,7 +176,7 @@ impl Image {
                         }
                         RoundtripReencoder.parse_import(&mut imports, imp)?;
                     }
-                    if cpus == 1 {
+                    {
                         let pages = u64::from(super::dirty::PAGES);
                         imports.import(
                             "cellar",
@@ -193,7 +192,7 @@ impl Image {
                     }
                     module.section(&imports);
                 }
-                Payload::TypeSection(section) if cpus == 1 => {
+                Payload::TypeSection(section) => {
                     let range = section.range();
                     for ty in section.into_iter_err_on_gc_types() {
                         arities.push(ty?.params().len() as u32);
@@ -203,7 +202,7 @@ impl Image {
                         data: &bytes[range.start as usize..range.end as usize],
                     });
                 }
-                Payload::FunctionSection(section) if cpus == 1 => {
+                Payload::FunctionSection(section) => {
                     let range = section.range();
                     for ty in section {
                         params.push(arities[ty? as usize]);
@@ -213,31 +212,14 @@ impl Image {
                         data: &bytes[range.start as usize..range.end as usize],
                     });
                 }
-                Payload::GlobalSection(section) if cpus > 1 => {
-                    use wasm_encoder::{ConstExpr, GlobalSection, GlobalType, ValType};
-                    scratch = section.count();
-                    let mut globals = GlobalSection::new();
-                    RoundtripReencoder.parse_global_section(&mut globals, section)?;
-                    globals.global(
-                        GlobalType {
-                            val_type: ValType::I64,
-                            mutable: true,
-                            shared: false,
-                        },
-                        &ConstExpr::i64_const(0),
-                    );
-                    module.section(&globals);
-                }
                 Payload::CodeSectionStart { count, .. } => functions = count,
                 Payload::CodeSectionEntry(body) => {
                     // The first function initializes the shared memory before
                     // any secondary CPU starts.
-                    if cpus == 1 {
-                        super::dirty::instrument(body, params[code.len() as usize], &mut code)?;
-                    } else if code.is_empty() {
+                    if cpus > 1 && code.is_empty() {
                         code.raw(body.as_bytes());
                     } else {
-                        super::cpu::interruptible_body(body, scratch, &mut code)?;
+                        super::dirty::instrument(body, params[code.len() as usize], &mut code)?;
                     }
                     if code.len() == functions {
                         module.section(&code);
@@ -328,7 +310,7 @@ impl Image {
         ensure!(meter.sample(), "CPU budget exhausted");
         let memory = SharedMemory::new(&self.engine, MemoryType::shared(mib * 16, mib * 16)?)?;
         let mut host = Host::new(bus, stop.clone(), self.initrd.clone());
-        if self.cpus == 1 {
+        {
             let pages = mib.div_ceil(256);
             host.dirty = Some(SharedMemory::new(
                 &self.engine,

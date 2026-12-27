@@ -159,9 +159,9 @@ the committed checkpoint until they diverge. Each guest gets private RAM.
 | Recovery | Read one base and at most one delta. A resident VM can retain up to 64 MiB of sparse base pages for reuse across forks. |
 | Deletion | The last reference releases the stored data. Loaded templates remain valid until invalidated or dropped. |
 
-On Linux and macOS the single-CPU kernel tracks guest and device writes in
-4 KiB pages. Forks restore a private copy-on-write mapping and replay any
-delta. With a resident base, capture reuses clean pages. SMP, unavailable
+On Linux and macOS all CPUs and devices mark writes to 4 KiB pages.
+The boot CPU reads the shared map after the kernel parks its peers. Forks restore a private copy-on-write mapping and replay any
+delta. With a resident base, capture reuses clean pages. Unavailable
 backing storage and expired bases can require a full scan. The serialized
 format stays independent of host memory mappings.
 

@@ -1,8 +1,10 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Write barriers for the digest-pinned, single-CPU wasm32 kernel. Every
+//! Write barriers for the digest-pinned wasm32 kernels. Every
 //! Linux task imports the same second memory. One byte per 4 KiB page covers
 //! the entire wasm32 address space, independently of the guest's free map.
+//! CPUs only set flags to one. Reads and resets require the primary's
+//! checkpoint rendezvous or exclusive restore before secondaries start.
 //! Scratch locals are private to a call. No barrier calls out or suspends.
 use anyhow::Result;
 use wasm_encoder::{Encode, Instruction::*, MemArg, MemArgTarget, ValType};
@@ -30,7 +32,7 @@ pub(super) fn instrument(
     }
     let mut start = (reader.original_position() - body.range().start) as usize;
     let mut out = Vec::new();
-    (groups + 6).encode(&mut out);
+    (groups + 7).encode(&mut out);
     out.extend_from_slice(&original[declarations..start]);
     for ty in [
         ValType::I32,
@@ -39,6 +41,7 @@ pub(super) fn instrument(
         ValType::I64,
         ValType::F32,
         ValType::F64,
+        ValType::I64,
     ] {
         1u32.encode(&mut out);
         ty.encode(&mut out);
@@ -46,17 +49,105 @@ pub(super) fn instrument(
     let header = out.len();
     while !reader.eof() {
         let at = (reader.original_position() - body.range().start) as usize;
+        let mut replacement = None;
         let (arg, slot) = match reader.read()? {
-            Operator::I32Store { memarg }
+            // Epoch interruption cannot wake atomic waits. The pinned SMP
+            // kernel drops the result and rechecks the condition on wakeup.
+            Operator::MemoryAtomicWait32 { .. } => {
+                use super::cpu::MAX_WAIT_NS;
+                anyhow::ensure!(
+                    matches!(reader.read()?, Operator::Drop),
+                    "unexpected SMP wait"
+                );
+                out.extend_from_slice(&original[start..at]);
+                start = at;
+                for op in [
+                    LocalSet(addr + 3),
+                    LocalGet(addr + 3),
+                    I64Const(MAX_WAIT_NS),
+                    LocalGet(addr + 3),
+                    I64Const(MAX_WAIT_NS),
+                    I64LtU,
+                    Select,
+                ] {
+                    op.encode(&mut out);
+                }
+                continue;
+            }
+            Operator::I32AtomicRmwCmpxchg { memarg }
+            | Operator::I32AtomicRmw8CmpxchgU { memarg }
+            | Operator::I32AtomicRmw16CmpxchgU { memarg } => {
+                replacement = Some(addr + 2);
+                (memarg, addr + 1)
+            }
+            Operator::I32AtomicStore { memarg }
+            | Operator::I32AtomicStore8 { memarg }
+            | Operator::I32AtomicStore16 { memarg }
+            | Operator::I32AtomicRmwAdd { memarg }
+            | Operator::I32AtomicRmw8AddU { memarg }
+            | Operator::I32AtomicRmw16AddU { memarg }
+            | Operator::I32AtomicRmwSub { memarg }
+            | Operator::I32AtomicRmw8SubU { memarg }
+            | Operator::I32AtomicRmw16SubU { memarg }
+            | Operator::I32AtomicRmwAnd { memarg }
+            | Operator::I32AtomicRmw8AndU { memarg }
+            | Operator::I32AtomicRmw16AndU { memarg }
+            | Operator::I32AtomicRmwOr { memarg }
+            | Operator::I32AtomicRmw8OrU { memarg }
+            | Operator::I32AtomicRmw16OrU { memarg }
+            | Operator::I32AtomicRmwXor { memarg }
+            | Operator::I32AtomicRmw8XorU { memarg }
+            | Operator::I32AtomicRmw16XorU { memarg }
+            | Operator::I32AtomicRmwXchg { memarg }
+            | Operator::I32AtomicRmw8XchgU { memarg }
+            | Operator::I32AtomicRmw16XchgU { memarg }
+            | Operator::I32Store { memarg }
             | Operator::I32Store16 { memarg }
             | Operator::I32Store8 { memarg } => (memarg, addr + 1),
-            Operator::I64Store { memarg }
+            Operator::I64AtomicRmwCmpxchg { memarg }
+            | Operator::I64AtomicRmw8CmpxchgU { memarg }
+            | Operator::I64AtomicRmw16CmpxchgU { memarg }
+            | Operator::I64AtomicRmw32CmpxchgU { memarg } => {
+                replacement = Some(addr + 6);
+                (memarg, addr + 3)
+            }
+            Operator::I64AtomicStore { memarg }
+            | Operator::I64AtomicStore8 { memarg }
+            | Operator::I64AtomicStore16 { memarg }
+            | Operator::I64AtomicStore32 { memarg }
+            | Operator::I64AtomicRmwAdd { memarg }
+            | Operator::I64AtomicRmw8AddU { memarg }
+            | Operator::I64AtomicRmw16AddU { memarg }
+            | Operator::I64AtomicRmw32AddU { memarg }
+            | Operator::I64AtomicRmwSub { memarg }
+            | Operator::I64AtomicRmw8SubU { memarg }
+            | Operator::I64AtomicRmw16SubU { memarg }
+            | Operator::I64AtomicRmw32SubU { memarg }
+            | Operator::I64AtomicRmwAnd { memarg }
+            | Operator::I64AtomicRmw8AndU { memarg }
+            | Operator::I64AtomicRmw16AndU { memarg }
+            | Operator::I64AtomicRmw32AndU { memarg }
+            | Operator::I64AtomicRmwOr { memarg }
+            | Operator::I64AtomicRmw8OrU { memarg }
+            | Operator::I64AtomicRmw16OrU { memarg }
+            | Operator::I64AtomicRmw32OrU { memarg }
+            | Operator::I64AtomicRmwXor { memarg }
+            | Operator::I64AtomicRmw8XorU { memarg }
+            | Operator::I64AtomicRmw16XorU { memarg }
+            | Operator::I64AtomicRmw32XorU { memarg }
+            | Operator::I64AtomicRmwXchg { memarg }
+            | Operator::I64AtomicRmw8XchgU { memarg }
+            | Operator::I64AtomicRmw16XchgU { memarg }
+            | Operator::I64AtomicRmw32XchgU { memarg }
+            | Operator::I64Store { memarg }
             | Operator::I64Store32 { memarg }
             | Operator::I64Store16 { memarg }
             | Operator::I64Store8 { memarg } => (memarg, addr + 3),
             Operator::F32Store { memarg } => (memarg, addr + 4),
             Operator::F64Store { memarg } => (memarg, addr + 5),
-            Operator::MemoryCopy { .. } | Operator::MemoryFill { .. } => {
+            Operator::MemoryInit { .. }
+            | Operator::MemoryCopy { .. }
+            | Operator::MemoryFill { .. } => {
                 out.extend_from_slice(&original[start..at]);
                 start = at;
                 // Mark [dst >> 12, ((dst + n - 1) >> 12) + 1).
@@ -94,12 +185,15 @@ pub(super) fn instrument(
                 }
                 continue;
             }
-            // The immutable upstream digest excludes SIMD and atomic writes
+            // The immutable upstream digest excludes SIMD writes
             // in this profile. A new kernel requires a new opcode audit.
             _ => continue,
         };
         out.extend_from_slice(&original[start..at]);
         start = at;
+        if let Some(tmp) = replacement {
+            LocalSet(tmp).encode(&mut out);
+        }
         LocalSet(slot).encode(&mut out);
         let last = (1 << arg.max_align) - 1;
         // Unaligned stores can span a page even with a natural alignment hint.
@@ -130,6 +224,9 @@ pub(super) fn instrument(
         }
         LocalGet(addr).encode(&mut out);
         LocalGet(slot).encode(&mut out);
+        if let Some(tmp) = replacement {
+            LocalGet(tmp).encode(&mut out);
+        }
     }
     if out.len() == header {
         code.raw(original);
