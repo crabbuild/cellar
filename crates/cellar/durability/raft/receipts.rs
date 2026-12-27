@@ -565,10 +565,12 @@ pub(super) fn occupied_with_bindings(
     connection: &Connection,
     binding_slots: usize,
 ) -> Result<usize, ExecutionError> {
+    // The schema gives owners 1 and 4 a due key and every other row none, so
+    // the partial due index counts them without reading each receipt.
     let invocation_slots: usize = connection
         .cached_row(
             "SELECT (SELECT count(*) FROM __sys_raft_receipts) +
-                    (SELECT count(*) FROM __sys_raft_receipts WHERE rpc_owner IN (1,4)) +
+                    (SELECT count(*) FROM __sys_raft_receipts WHERE rpc_due IS NOT NULL) +
                     (SELECT count(*) FROM __sys_raft_recovery_receipts WHERE body!=zeroblob(73))",
             [],
             |row| row.get(0),
@@ -1254,7 +1256,7 @@ pub(super) fn prune(
 pub(super) fn stateless_expired(connection: &Connection, cut: u64) -> Result<bool, ExecutionError> {
     let client = crate::application::consensus::sql_ingress_identity::client();
     let oldest: Option<Vec<u8>> = connection
-        .query_row(
+        .cached_row(
             "SELECT retry_until FROM __sys_raft_receipts WHERE client_id=?1 ORDER BY sequence LIMIT 1",
             [client.bytes().as_slice()],
             |row| row.get(0),

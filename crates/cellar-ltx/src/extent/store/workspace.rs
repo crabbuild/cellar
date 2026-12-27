@@ -258,8 +258,8 @@ impl NodeWorkspace {
     }
 
     /// Refund the reservation that a quiescent owner's files do not use. `used`
-    /// counts the bytes of its main, WAL and capture files. No file may grow
-    /// until `resume` succeeds; the VFS refuses WAL growth before then.
+    /// counts the bytes of its main and WAL files. No file may grow until
+    /// `resume` succeeds; the VFS refuses WAL growth before then.
     pub fn idle(&self, used: u64) -> Result<(), StoreError> {
         let mut state = self.0.inner.state()?;
         let current = self.0.charge.load(Ordering::Relaxed);

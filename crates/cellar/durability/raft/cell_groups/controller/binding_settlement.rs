@@ -65,7 +65,7 @@ impl Reply {
 }
 
 pub(super) async fn expire_invocation(
-    shared: &Shared,
+    shared: &Arc<Shared>,
     dispatcher: &CellGroupDispatcher,
     mut options: CellSqlOptions,
     discovered: &CellExecutionAuthority,
@@ -127,8 +127,7 @@ pub(super) async fn expire_invocation(
     };
     let (reply, receiver) = oneshot::channel();
     shared
-        .requests
-        .try_send(requests::Request::ReceiptSettlement(Box::new(Request {
+        .start(invocations::Request::ReceiptSettlement(Box::new(Request {
             dispatcher: dispatcher.clone(),
             options,
             authority,
@@ -143,12 +142,7 @@ pub(super) async fn expire_invocation(
                 binding_turn: Some(turn),
             },
         })))
-        .map_err(|error| {
-            CellDispatchError::runtime(match error {
-                tokio::sync::mpsc::error::TrySendError::Closed(_) => RuntimeError::Closed,
-                tokio::sync::mpsc::error::TrySendError::Full(_) => RuntimeError::Overloaded,
-            })
-        })?;
+        .map_err(|_| CellDispatchError::runtime(RuntimeError::Closed))?;
     tokio::pin!(receiver);
     loop {
         if shared.closing.load(std::sync::atomic::Ordering::Acquire) {
@@ -188,7 +182,7 @@ impl Request {
         sql: CellGroupSqlPool,
         shared: &Shared,
         mut progress: watch::Receiver<()>,
-    ) -> requests::Completed {
+    ) -> invocations::Completed {
         let Self {
             dispatcher,
             options,
@@ -270,14 +264,14 @@ impl Request {
             reply.send(Err(CellDispatchError::runtime(
                 RuntimeError::GroupQuarantined,
             )));
-            requests::Completed::ReceiptSettlement(Box::new(Unresolved {
+            invocations::Completed::ReceiptSettlement(Box::new(Unresolved {
                 group: route.history,
                 failure,
                 _retention: retention,
             }))
         } else {
             reply.send(result);
-            requests::Completed::Settled
+            invocations::Completed::Settled
         }
     }
 }

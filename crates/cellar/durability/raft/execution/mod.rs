@@ -734,9 +734,9 @@ impl PrivateExecutor {
         }
         if let Err(error) = self
             .working
-            .as_ref()
+            .as_mut()
             .ok_or(ExecutionError::RebuildRequired)?
-            .trim(&self.options, self.base.as_ref())
+            .check_accepted(self.base.as_ref())
         {
             self.rebuild_required = true;
             return Err(ExecutionError::Storage(error));

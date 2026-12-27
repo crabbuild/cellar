@@ -111,6 +111,7 @@ mod image_pin;
 mod manifest;
 pub(crate) mod membership;
 pub use membership::CellGroupMembershipChange;
+mod commit_news;
 mod log_admission;
 pub(crate) mod log_retention;
 mod membership_observation;
@@ -158,6 +159,7 @@ pub use runtime::{
     CellGroupAdmissionUsage, CellGroupRuntime, CellGroupRuntimeEvent, CellGroupRuntimeEvents,
     CellGroupRuntimeUsage,
 };
+pub(crate) use runtime::{OnApplied, PeerSender};
 
 pub use manifest::{
     CellImageGeometry, CellManifestLeaf, EffectSummary, ManifestError, ManifestLimits,

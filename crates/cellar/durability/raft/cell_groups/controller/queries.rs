@@ -68,8 +68,7 @@ impl CellGroupController {
         })?;
         let (reply, receiver) = oneshot::channel();
         shared
-            .requests
-            .try_send(requests::Request::Query(Box::new(Request {
+            .start(invocations::Request::Query(Box::new(Request {
                 invocation,
                 options,
                 reply,
@@ -80,12 +79,7 @@ impl CellGroupController {
                     binding_turn: None,
                 }),
             })))
-            .map_err(|error| {
-                CellDispatchError::runtime(match error {
-                    tokio::sync::mpsc::error::TrySendError::Closed(_) => RuntimeError::Closed,
-                    tokio::sync::mpsc::error::TrySendError::Full(_) => RuntimeError::Overloaded,
-                })
-            })?;
+            .map_err(|_| CellDispatchError::runtime(RuntimeError::Closed))?;
         Ok(CellQueryCall {
             inner: calls::Call {
                 receiver,

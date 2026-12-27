@@ -15,7 +15,7 @@ use protobuf::Message as _;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock, RwLockReadGuard};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, Weak};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -156,6 +156,36 @@ mod applied_root_tests {
         next.keep_applied_root(Some(applied(5, None)));
         assert!(next.applied_root.is_none());
         assert_eq!(next.serving_manifest(), Some(&marker(5)));
+    }
+
+    #[test]
+    fn a_change_to_anything_that_the_checkpoint_check_reads_repeats_it() {
+        let conf = |voters| ConfState {
+            voters,
+            ..Default::default()
+        };
+        let mut cache = genesis(conf(vec![1]));
+        cache.group_manifest = Some(marker(5));
+        assert!(!cache.keeps_checkpoint(&cache), "there is no checkpoint");
+        cache.checkpoint_manifest = Some(marker(3));
+        cache.snapshot.data = vec![1, 2, 3].into();
+
+        let keeps = |change: &dyn Fn(&mut CachedGroup)| {
+            let mut next = cache.clone();
+            change(&mut next);
+            next.keeps_checkpoint(&cache)
+        };
+        assert!(keeps(&|next| next.hard_state.commit = 9));
+        assert!(keeps(&|next| next.group_manifest = Some(marker(7))));
+        assert!(!keeps(&|next| next.group_manifest = Some(marker(4))));
+        assert!(!keeps(&|next| next.group_manifest = None));
+        assert!(!keeps(&|next| next.checkpoint_manifest = Some(marker(4))));
+        assert!(!keeps(&|next| next.checkpoint_manifest = None));
+        assert!(!keeps(&|next| next.snapshot.data = vec![1, 2, 4].into()));
+        assert!(!keeps(&|next| next.snapshot.mut_metadata().index += 1));
+        assert!(!keeps(&|next| {
+            next.membership = GroupMembership::initial(&conf(vec![1, 2]))
+        }));
     }
 }
 
@@ -354,6 +384,8 @@ pub struct GroupLog<S = GroupScope> {
     pub(crate) reclaimed: Arc<AtomicBool>,
     pub(crate) archive_compaction: Arc<super::cell_groups::archive_compaction::ArchiveCompaction>,
     pub(crate) consensus_claimed: Arc<AtomicBool>,
+    pub(crate) leadership: Arc<Leadership>,
+    pub(crate) leader_advice: Arc<super::leader_advice::SharedAdvice>,
     /// This replica applies ordinary mutations in memory and writes their
     /// images later, so a verified proposal needs no image of its own.
     pub(crate) defers_images: Arc<AtomicBool>,
@@ -368,6 +400,50 @@ pub struct GroupLog<S = GroupScope> {
     pub(crate) cache: Arc<RwLock<CachedGroup>>,
     pub(crate) cache_revision: Arc<AtomicU64>,
     pub(crate) metadata_bytes: Arc<AtomicUsize>,
+}
+
+/// Where readers outside a group's owner find the fence of its leadership.
+/// They take it only under this lock, and the owner counts and withdraws it
+/// under the same lock, so its count of outstanding authorities stays exact.
+#[derive(Default)]
+pub(crate) struct Leadership {
+    fence: RwLock<Weak<AtomicU64>>,
+    /// Whether the owner's last turn left no committed entry unapplied.
+    caught_up: AtomicBool,
+}
+
+impl Leadership {
+    pub(crate) fn publish(&self, fence: &Arc<AtomicU64>) {
+        let fence = Arc::downgrade(fence);
+        *self.fence.write().unwrap_or_else(PoisonError::into_inner) = fence;
+    }
+
+    pub(crate) fn set_caught_up(&self, caught_up: bool) {
+        self.caught_up.store(caught_up, Ordering::Release);
+    }
+
+    /// Stop handing out `fence` if no authority pins it, and say whether that
+    /// was so. Readers find nothing until the owner publishes a fence again.
+    pub(crate) fn withdraw(&self, fence: &Arc<AtomicU64>) -> bool {
+        let mut published = self.fence.write().unwrap_or_else(PoisonError::into_inner);
+        let unpinned = Arc::strong_count(fence) == 1;
+        if unpinned {
+            *published = Weak::new();
+        }
+        unpinned
+    }
+
+    /// The fence and its term, while this replica leads, may execute and has
+    /// applied what it committed.
+    pub(crate) fn current(&self) -> Option<(Arc<AtomicU64>, Term)> {
+        if !self.caught_up.load(Ordering::Acquire) {
+            return None;
+        }
+        let published = self.fence.read().unwrap_or_else(PoisonError::into_inner);
+        let fence = published.upgrade()?;
+        let term = fence.load(Ordering::Acquire);
+        (term != 0).then(|| (fence, Term::new(term)))
+    }
 }
 
 impl<S: std::fmt::Debug> std::fmt::Debug for GroupLog<S> {
@@ -874,6 +950,28 @@ impl CachedGroup {
     }
 
     pub fn validate(&self, max_entries: usize) -> Result<(), LogError> {
+        self.validate_after(None, max_entries)
+    }
+
+    /// Whether a check of this state's checkpoint against `previous` would read
+    /// what the last one read. Such a state passed it, and its root only moves
+    /// forward from there, so the header need not be decoded at every write.
+    fn keeps_checkpoint(&self, previous: &Self) -> bool {
+        self.checkpoint_manifest.is_some()
+            && self.checkpoint_manifest == previous.checkpoint_manifest
+            && self.snapshot == previous.snapshot
+            && self.membership == previous.membership
+            && self
+                .group_manifest
+                .as_ref()
+                .zip(previous.group_manifest.as_ref())
+                .is_some_and(|(next, old)| {
+                    next.route() == old.route() && next.position().index >= old.position().index
+                })
+    }
+
+    /// Validate a state that `previous`, itself a valid one, changed into.
+    fn validate_after(&self, previous: Option<&Self>, max_entries: usize) -> Result<(), LogError> {
         self.validate_local_park()?;
         if self.archive_required && self.group_manifest.is_none() {
             return Err(LogError::Corrupt(
@@ -943,11 +1041,12 @@ impl CachedGroup {
             image.validate()?;
         }
         if let Some(manifest) = &self.group_manifest {
-            if super::cell_groups::checkpoint::persisted_marker(
-                &self.snapshot,
-                manifest,
-                &self.membership,
-            )? != self.checkpoint_manifest
+            if !previous.is_some_and(|previous| self.keeps_checkpoint(previous))
+                && super::cell_groups::checkpoint::persisted_marker(
+                    &self.snapshot,
+                    manifest,
+                    &self.membership,
+                )? != self.checkpoint_manifest
             {
                 return Err(LogError::Corrupt("group checkpoint selection".into()));
             }
@@ -1389,7 +1488,7 @@ impl CachedGroup {
             write.group.identity().node_identity(),
         )?;
         next.retire_applied_root();
-        next.validate(max_entries)
+        next.validate_after(Some(self), max_entries)
             .map_err(|error| LogError::Invalid(error.to_string()))?;
         Ok(next)
     }

@@ -80,9 +80,6 @@ pub(super) enum Action {
     ResolveEnrollment(ProposalId, Box<CellEnrollmentState>),
     Resume(ProposalId),
     Submit(ProposalId),
-    /// The preparation's owner is handing the entry to raft and does not wait
-    /// for this, so raft may apply the entry first.
-    HandOff(ProposalId),
     Finish(Box<CellExecutionAuthority>),
     FinishReceiptSettlement(Box<CellExecutionAuthority>),
     Reconcile(ProposalId, Box<CellReconciliationAuthority>),
@@ -153,6 +150,18 @@ struct Preparing {
     retention: StageRetention,
     activation: Option<RpcActivation>,
     waker: std::task::Waker,
+}
+
+impl Pending {
+    /// Take over the mark that `CellGroupSqlPool::hand_off` left.
+    fn observe_hand_off(&mut self) -> Result<(), ExecutionError> {
+        if !self.submitted && self.prepared.handed_off.load(Ordering::Acquire) {
+            let proposal = self.prepared.proposal();
+            self.producer.command()?.record_submission(proposal)?;
+            self.submitted = true;
+        }
+        Ok(())
+    }
 }
 
 enum Producer {
@@ -661,20 +670,6 @@ impl Cells {
                 }
                 Ok(CellSqlOutcome::Submitted)
             }
-            Action::HandOff(proposal) => {
-                let pending = self
-                    .pending
-                    .get_mut(&cell)
-                    .ok_or(ExecutionError::Uncertain)?;
-                if pending.prepared.proposal() != proposal {
-                    return Err(ExecutionError::Invalid("cell producer proposal"));
-                }
-                if !pending.submitted {
-                    pending.producer.command()?.record_submission(proposal)?;
-                    pending.submitted = true;
-                }
-                Ok(CellSqlOutcome::Submitted)
-            }
             Action::Finish(_)
             | Action::FinishReceiptSettlement(_)
             | Action::Reconcile(..)
@@ -749,6 +744,7 @@ impl Cells {
                 let prepared = CellSqlPrepared {
                     prepared,
                     _bytes: bytes,
+                    handed_off: Arc::default(),
                 };
                 self.pending.insert(
                     cell,

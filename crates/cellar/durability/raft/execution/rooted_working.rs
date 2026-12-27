@@ -32,8 +32,6 @@ pub(super) struct RootWorking {
     frozen: Option<RootState>,
     history: [u8; 32],
     reuses: u32,
-    /// Bytes of the last captured change files, kept until the next trim.
-    captured_bytes: u64,
 }
 
 impl RootWorking {
@@ -111,6 +109,7 @@ impl RootWorking {
         capture.truncate_page_n = 0;
         capture.checkpoint_interval = std::time::Duration::ZERO;
         capture.require_incremental_capture()?;
+        capture.keep_cuts_in_memory()?;
         capture.disable_disposable_close_checkpoint()?;
         let database = CommandDatabase::open(
             &path,
@@ -137,7 +136,6 @@ impl RootWorking {
             frozen: None,
             history,
             reuses: 0,
-            captured_bytes: 0,
         })
     }
 
@@ -180,7 +178,7 @@ impl RootWorking {
             .metadata(&options.directory.join("working.sqlite"))?
             .len;
         let wal = options.host.metadata(&self.capture.wal_path())?.len;
-        workspace.idle(main.saturating_add(wal).saturating_add(self.captured_bytes))?;
+        workspace.idle(main.saturating_add(wal))?;
         Ok(())
     }
 
@@ -205,24 +203,17 @@ impl RootWorking {
         self.observation.as_ref().map(ExtentObservation::work)
     }
 
-    pub fn trim(
-        &self,
-        options: &Options,
+    pub fn check_accepted(
+        &mut self,
         base: Option<&crate::raft::rooted::RootPublishedImage>,
     ) -> Result<()> {
-        self.trim_through(
-            options,
-            TXID(base.map_or(0, |base| base.image().manifest().binding().txid)),
-        )
+        self.check_accepted_through(TXID(
+            base.map_or(0, |base| base.image().manifest().binding().txid),
+        ))
     }
 
-    pub fn trim_through(&self, options: &Options, txid: TXID) -> Result<()> {
-        crate::raft::working::trim_capture(
-            &self.capture,
-            &options.host,
-            options.limits.envelope.max_files,
-            txid,
-        )
+    pub fn check_accepted_through(&mut self, txid: TXID) -> Result<()> {
+        crate::raft::working::check_accepted(&mut self.capture, txid)
     }
 
     pub fn capture(
@@ -285,7 +276,6 @@ impl RootWorking {
         let proven = matches!(before.image.commitment, ImageCommitment::Extents(base)
             if observed.proves(base.root(), decoded));
         self.observation = Some(observed);
-        self.captured_bytes = files.iter().map(|file| file.bytes.len() as u64).sum();
         self.reuses = self.reuses.saturating_add(1);
         Ok(crate::raft::working::CapturedUpdate {
             base: before.image,

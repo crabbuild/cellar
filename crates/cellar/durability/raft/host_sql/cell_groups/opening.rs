@@ -549,6 +549,7 @@ impl Cells {
         let prepared = CellSqlPrepared {
             prepared,
             _bytes: bytes,
+            handed_off: Arc::default(),
         };
         self.pending.insert(
             cell,

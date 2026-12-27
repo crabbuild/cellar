@@ -2,15 +2,15 @@
 
 //! A reopened voter cannot lend its vote to a new leader inside a lease it may
 //! have acknowledged before it opened. A genesis voter and a leadership
-//! transfer are not delayed.
+//! transfer are not delayed. The same voter shows where its messages leave.
 use crate::{
     asyncrt::ExecutionDomain,
     raft::{
         catalog::{Catalog, CatalogOptions, InitialMember, NamespaceConfig},
         cell_groups::{
             CellGroupBirth, CellGroupBirthSpec, CellGroupEffect, CellGroupRuntime,
-            CellGroupRuntimeEvents, DirectoryLimits, ManifestPageStore, ManifestTree,
-            PreparedGroupManifest, RangeDirectory,
+            CellGroupRuntimeEvent, CellGroupRuntimeEvents, DirectoryLimits, ManifestPageStore,
+            ManifestTree, PeerSender, PreparedGroupManifest, RangeDirectory,
         },
         completion::RuntimeError,
         options::{LogOpenMode, RaftRuntimeOptions, ReplicaLogOptions},
@@ -27,7 +27,14 @@ use cellar_logic::{
     },
 };
 use cellar_ltx::DirectFileSystem;
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
 
 const TICK_MS: u64 = 200;
 
@@ -333,6 +340,84 @@ async fn reopened_voter_refuses_votes_until_its_quiet_period_ends() -> anyhow::R
         .context("vote after the quiet period")?;
     assert_eq!(later.get_msg_type(), MessageType::MsgRequestVoteResponse);
     assert!(!later.reject && at >= quiet_from);
+    runtime.close().await?;
+    Ok(())
+}
+
+/// Takes a message until it is full, and leaves the later ones to the events.
+#[derive(Default)]
+struct Peers {
+    taken: Mutex<Vec<Message>>,
+    full: AtomicBool,
+}
+
+impl PeerSender for Arc<Peers> {
+    fn send(&self, event: &CellGroupRuntimeEvent) -> bool {
+        let Ok(CellGroupEffect::Message(message)) = event.effect() else {
+            return false;
+        };
+        let full = self.full.load(Ordering::Acquire);
+        if !full {
+            self.taken.lock().unwrap().push(message.clone());
+        }
+        !full
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_leaves_through_the_peer_sender_or_the_events() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
+    let log = log(&domain, root.path()).await?;
+    let (directory, birth) = birth(&domain).await?;
+    let history = birth.route().history;
+    let (runtime, mut events, _) =
+        open(&domain, &directory, &birth, &log, root.path().join("pages")).await?;
+    let peers = Arc::new(Peers::default());
+    runtime.send_through(Box::new(peers.clone()))?;
+    assert!(matches!(
+        runtime.send_through(Box::new(peers.clone())),
+        Err(RuntimeError::AlreadyAttached)
+    ));
+
+    let granted = |message: &Message| {
+        message.get_msg_type() == MessageType::MsgRequestVoteResponse && !message.reject
+    };
+    runtime
+        .step(history, vote(2, 2, MessageType::MsgRequestVote, false))
+        .await?;
+    let deadline = log.domain().mono_ms()? + 10_000;
+    while !peers.taken.lock().unwrap().iter().any(granted) {
+        assert!(log.domain().mono_ms()? < deadline, "no vote was sent");
+        domain
+            .run(async { crate::asyncrt::sleep(Duration::from_millis(1)).await })
+            .await?;
+    }
+
+    // The events are in order, so a second copy of the first vote would come
+    // before the vote that the sender leaves to them.
+    peers.full.store(true, Ordering::Release);
+    runtime
+        .step(history, vote(3, 3, MessageType::MsgRequestVote, false))
+        .await?;
+    loop {
+        let event = domain
+            .run(crate::asyncrt::timeout(
+                Duration::from_secs(10),
+                events.recv(),
+            ))
+            .await??
+            .context("runtime events closed")?;
+        if let Ok(CellGroupEffect::Message(message)) = event.effect() {
+            if granted(message) {
+                assert_eq!(message.to, 3, "a vote left twice");
+                break;
+            }
+        }
+    }
+    let taken = std::mem::take(&mut *peers.taken.lock().unwrap());
+    let voted: Vec<_> = taken.iter().filter(|m| granted(m)).map(|m| m.to).collect();
+    assert_eq!(voted, [2]);
     runtime.close().await?;
     Ok(())
 }

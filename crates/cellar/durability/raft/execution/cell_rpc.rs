@@ -681,7 +681,7 @@ impl CellPrivateExecutor {
             .as_mut()
             .ok_or(ExecutionError::RebuildRequired)?;
         working
-            .trim_cell(&self.options, self.authority.image())
+            .check_cell_accepted(self.authority.image())
             .map_err(storage)?;
         working.begin_mutation();
         working

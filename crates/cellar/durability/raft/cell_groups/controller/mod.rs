@@ -32,6 +32,7 @@ mod effects;
 mod enrollments;
 pub use effects::CellGroupEffectRegistration;
 mod failure;
+mod invocations;
 mod provision;
 mod registration;
 mod registration_inventory;
@@ -204,6 +205,7 @@ struct Shared {
     effect_turns: AtomicU64,
     effect_retries: AtomicU64,
     requests: tokio::sync::mpsc::Sender<requests::Request>,
+    invocations: OnceLock<std::sync::Weak<invocations::Invocations>>,
     archives: Mutex<BTreeMap<cellar_logic::cell_group::GroupHistory, CellGroupArchiveStatus>>,
     archive_discovery: Mutex<std::collections::BTreeSet<cellar_logic::cell_group::GroupHistory>>,
     archive_seeds: Arc<archive::seed::Jobs>,
@@ -268,7 +270,8 @@ impl Drop for Handle {
     }
 }
 
-/// One worker per node, with a bounded dynamic roster and no cell-specific tasks.
+/// One worker per node, with a bounded dynamic roster and no cell-specific
+/// tasks. An admitted invocation runs in its own task until it settles.
 /// Dropping the final public handle requests joined shutdown. An explicit close
 /// is required to observe its result. Runtime/transport/pool clones remain
 /// usable during operation; closing this owner closes all three services.
@@ -366,10 +369,9 @@ impl CellGroupController {
         }
         runtime.admit()?;
         let domain = runtime.log().domain();
-        // Both proof and both source read lanes can queue while ordinary
-        // commands and callbacks retain their slots. Forwarded reads cannot
-        // wait on other forwarding requests to release the receiving node's
-        // admission.
+        // Settlement, provisioning, archive and roster requests each have
+        // their own admission. Leave room for all of them, so that no backlog
+        // refuses another kind.
         let (requests, receiver) =
             tokio::sync::mpsc::channel(5 * limits.max_commands + limits.max_callbacks);
         let shared = Arc::new(Shared {
@@ -402,6 +404,7 @@ impl CellGroupController {
             effect_turns: AtomicU64::new(0),
             effect_retries: AtomicU64::new(0),
             requests,
+            invocations: OnceLock::new(),
             archives: Mutex::new(BTreeMap::new()),
             archive_discovery: Mutex::new(std::collections::BTreeSet::new()),
             archive_seeds: Arc::new(archive::seed::Jobs::new(limits.max_groups)),

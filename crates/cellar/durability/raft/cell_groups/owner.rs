@@ -4,6 +4,7 @@
 //! effects; this owner performs no image I/O and starts no per-cell tasks.
 
 use super::{
+    commit_news::{CommitNews, HOLD_MS},
     hibernate::{
         LocalParkChange, LocalParkRecord, ParkAcknowledgement, ParkPreparation, ParkPrepareRequest,
         MAX_PARK_NEGOTIATION_MS,
@@ -17,6 +18,7 @@ use crate::application::consensus::group_protocol::{
 use crate::raft::{
     cache::{ConsensusStorage, GroupLog, GroupWrite, SnapshotChange},
     completion::{entry_digest, entry_position, RuntimeError},
+    leader_advice::LeaderAdvice,
     options::RaftRuntimeOptions,
     storage::ReplicaLog,
 };
@@ -448,6 +450,7 @@ pub struct CellGroupOwner {
     // existing barriers; term/vote, entries and snapshots always sync first.
     deferred_commit: Option<HardState>,
     effects: VecDeque<CellGroupEffect>,
+    commit_news: CommitNews,
     deliveries: Vec<Weak<crate::raft::budget::Permit>>,
     configuration_fence: Option<ConfigurationFence>,
     apply: VecDeque<PendingApply>,
@@ -473,6 +476,8 @@ pub struct CellGroupOwner {
     // One prior self-vote or the unvoted genesis minimum selects a candidate.
     // This is only a bounded hint; campaigning needs PreVote and quorum votes.
     startup_candidate: bool,
+    // Readers outside this owner find it through the group's shared state.
+    shared_advice: Option<Arc<LeaderAdvice>>,
     // Durable ticks left after a durable-root consumer was refused while the
     // applied root led. Apply persists every root meanwhile, so a retry cannot
     // starve behind later lazy entries.
@@ -593,9 +598,11 @@ impl CellGroupOwner {
                 .map_err(|_| RuntimeError::Closed)?,
             acknowledged,
         );
+        let leader_term = Arc::new(AtomicU64::new(0));
+        group.leadership.publish(&leader_term);
         Ok(Self {
             log_admission: Default::default(),
-            leader_term: Arc::new(AtomicU64::new(0)),
+            leader_term,
             source_epoch: Arc::new(AtomicU64::new(1)),
             source_identity: (0, 0),
             source_observed: None,
@@ -617,6 +624,7 @@ impl CellGroupOwner {
             deferred_commit: None,
             persistence_admitted: Arc::new(AtomicU64::new(0)),
             effects: VecDeque::new(),
+            commit_news: CommitNews::default(),
             deliveries: Vec::new(),
             configuration_fence: None,
             apply: VecDeque::new(),
@@ -639,6 +647,7 @@ impl CellGroupOwner {
             parked: None,
             waking_after,
             startup_candidate,
+            shared_advice: None,
             durable_wanted: AtomicU8::new(0),
             flush_through: 0,
             unwritten: Unwritten::default(),
@@ -683,6 +692,7 @@ impl CellGroupOwner {
     pub(super) fn revoke_execution(&mut self) {
         self.leader_term.store(0, Ordering::Release);
         self.source_epoch.store(0, Ordering::Release);
+        self.shared_advice = None;
         self.proposals.clear();
         self.activation_proposal = None;
         self.retirement_proposal = None;
@@ -710,6 +720,15 @@ impl CellGroupOwner {
             .conf()
             .voters()
             .contains_incoming(self.node.raft.id)
+    }
+
+    /// End every authority issued so far, even if this term goes on.
+    fn renew_leader_fence(&mut self) {
+        self.leader_term.store(0, Ordering::Release);
+        self.leader_term = Arc::new(AtomicU64::new(0));
+        self.group.leadership.publish(&self.leader_term);
+        self.source_observed = None;
+        self.advance_source_epoch();
     }
 
     fn refresh_execution_fence(&mut self) {
@@ -1218,40 +1237,84 @@ impl CellGroupOwner {
             .map(ParkGeneration::new)
             .transpose()
             .map_err(|error| RuntimeError::Protocol(error.to_string()))?;
+        // Sample term, leader and the applied configuration in one owner turn.
         let cache = self.group.read()?;
         let status = self.status_at(&cache);
-        // Sample term, leader and the applied configuration in one owner turn.
-        // Outgoing-only voters and learners cannot be advised as write leaders.
-        let advice = status
-            .leader
-            .filter(|leader| {
-                include_advice
-                    && generation.is_none()
-                    && status.term.get() != 0
-                    && cache.membership.revision().get()
-                        == self.current.marker().membership_revision()
-                    && cache.conf_state.voters.contains(leader)
-            })
-            .map(|leader| {
-                Ok::<_, RuntimeError>(crate::raft::leader_advice::LeaderAdvice {
-                    history: self.current.marker().route().history,
-                    membership_revision: cache.membership.revision().get(),
-                    configuration_digest: crate::raft::host::group_membership_digest(
-                        &cache.membership,
-                        &cache.conf_state,
-                    )
-                    .map_err(|_| RuntimeError::Protocol("routing configuration digest".into()))?,
-                    term: status.term.get(),
-                    leader: MemberId::new(leader)
-                        .map_err(|_| RuntimeError::Protocol("routing leader".into()))?,
-                })
-            })
-            .transpose()?;
+        let advice = include_advice
+            .then(|| self.leader_advice(&cache))
+            .transpose()?
+            .flatten();
         Ok(crate::raft::leader_advice::RoutingObservation {
             status,
             park: generation,
             advice,
         })
+    }
+
+    /// The leader this replica can advise now. Outgoing-only voters and
+    /// learners cannot be advised as write leaders, and neither can anyone
+    /// while the group is parked or sealed.
+    fn leader_advice(
+        &self,
+        cache: &crate::raft::cache::CachedGroup,
+    ) -> Result<Option<LeaderAdvice>, RuntimeError> {
+        let marker = self.current.marker();
+        let (term, leader) = (self.node.raft.term, self.node.raft.leader_id);
+        // The revision is the position of the last configuration change.
+        let membership_revision = marker.membership_revision();
+        if self.park_fenced()
+            || marker.source_seal().is_some()
+            || term == 0
+            || cache.membership.revision().get() != membership_revision
+            || !cache.conf_state.voters.contains(&leader)
+        {
+            return Ok(None);
+        }
+        if let Some(advice) = self.shared_advice.as_deref().filter(|advice| {
+            (advice.term, advice.leader.get()) == (term, leader)
+                && advice.membership_revision == membership_revision
+        }) {
+            return Ok(Some(*advice));
+        }
+        Ok(Some(LeaderAdvice {
+            history: marker.route().history,
+            membership_revision,
+            configuration_digest: crate::raft::host::group_membership_digest(
+                &cache.membership,
+                &cache.conf_state,
+            )
+            .map_err(|_| RuntimeError::Protocol("routing configuration digest".into()))?,
+            term,
+            leader: MemberId::new(leader)
+                .map_err(|_| RuntimeError::Protocol("routing leader".into()))?,
+        }))
+    }
+
+    /// Let a mutation find its destination and its authority without a turn of
+    /// this owner. The runtime calls this after each turn, so shared state is as
+    /// recent as an answer from the owner would be.
+    pub(super) fn share_state(&mut self) {
+        let shared = self.live().and_then(|()| {
+            let cache = self.group.read()?;
+            Ok((self.leader_advice(&cache)?, self.caught_up(&cache)))
+        });
+        let (advice, caught_up) = shared.unwrap_or_default();
+        self.group.leadership.set_caught_up(caught_up);
+        if self.shared_advice.as_deref() == advice.as_ref() {
+            return;
+        }
+        self.shared_advice = advice.map(Arc::new);
+        if let Some(advice) = &self.shared_advice {
+            self.group.leader_advice.publish(advice);
+        }
+    }
+
+    /// Whether no committed entry waits for its apply. A command that would
+    /// overtake one asks this owner, which knows whether it may. The execution
+    /// fence covers the rest of this owner's readiness between two phases.
+    fn caught_up(&self, cache: &crate::raft::cache::CachedGroup) -> bool {
+        let committed = self.node.raft.raft_log.committed;
+        self.current.marker().position().index.get() >= committed.max(cache.hard_state.commit)
     }
 
     fn active_protocol_ready(&self, cache: &crate::raft::cache::CachedGroup) -> bool {
@@ -1793,7 +1856,12 @@ impl CellGroupOwner {
         .encode(route, GroupEntryLimits::default())
         .map_err(|error| RuntimeError::Invalid(error.to_string()))?;
         drop(cache);
-        let proposal = self.append_control(entry, "park preparation")?;
+        if !self.group.leadership.withdraw(&self.leader_term) {
+            return Err(RuntimeError::NotReady);
+        }
+        let proposal = self
+            .append_control(entry, "park preparation")
+            .inspect_err(|_| self.group.leadership.publish(&self.leader_term))?;
         let preparation = ParkPreparation {
             proposal,
             #[cfg(test)]
@@ -1808,10 +1876,7 @@ impl CellGroupOwner {
         }));
         // A same-term abort can mint fresh capabilities. Any old handle must
         // remain fenced even if the leader keeps its term.
-        self.leader_term.store(0, Ordering::Release);
-        self.leader_term = Arc::new(AtomicU64::new(0));
-        self.source_observed = None;
-        self.advance_source_epoch();
+        self.renew_leader_fence();
         Ok(preparation)
     }
 
@@ -2621,9 +2686,13 @@ impl CellGroupOwner {
                 )
                 .ok_or(RuntimeError::NotReady)?;
                 drop(cache);
+                if !self.group.leadership.withdraw(&self.leader_term) {
+                    return Err(RuntimeError::NotReady);
+                }
                 self.read_lease.poison(self.node.raft.term);
                 self.node.transfer_leader(target);
                 self.refresh_execution_fence();
+                self.group.leadership.publish(&self.leader_term);
                 tracing::info!(
                     local,
                     target,
@@ -3249,10 +3318,7 @@ impl CellGroupOwner {
             .map_err(|_| RuntimeError::StaleCompletion)?;
         self.parked = Some(generation);
         self.pending_park = None;
-        self.leader_term.store(0, Ordering::Release);
-        self.leader_term = Arc::new(AtomicU64::new(0));
-        self.source_observed = None;
-        self.advance_source_epoch();
+        self.renew_leader_fence();
         Ok(())
     }
 
@@ -4093,6 +4159,47 @@ impl CellGroupOwner {
     }
 
     fn messages(&mut self, messages: Vec<Message>) -> Result<(), RuntimeError> {
+        let messages = self.hold_commit_news(messages)?;
+        self.queue_messages(messages)
+    }
+
+    /// Let the next write announce an ordinary commit. A follower that has not
+    /// caught up, and any change of members, route or lifecycle, hears at once.
+    fn hold_commit_news(&mut self, messages: Vec<Message>) -> Result<Vec<Message>, RuntimeError> {
+        let Some(interval) = self.options.tick_interval_ms else {
+            return Ok(messages);
+        };
+        if messages.is_empty() || self.node.raft.state != StateRole::Leader {
+            return Ok(messages);
+        }
+        let due = self.mono_now()?.saturating_add(HOLD_MS.min(interval));
+        let ordinary = self.lazy_roots();
+        let raft = &self.node.raft;
+        let ordinary = ordinary && !raft.has_pending_conf();
+        Ok(self.commit_news.hold(messages, due, |message| {
+            let peer = raft.prs().get(message.to);
+            ordinary && peer.is_some_and(|peer| peer.state == ::raft::ProgressState::Replicate)
+        }))
+    }
+
+    pub(super) fn commit_news_due(&self) -> Option<u64> {
+        self.commit_news.due()
+    }
+
+    /// Send the commits that have waited long enough. Returns whether any left.
+    pub(super) fn announce_commits(&mut self, now: u64) -> bool {
+        let mut messages = self.commit_news.take_due(now);
+        let raft = &self.node.raft;
+        if raft.state != StateRole::Leader || self.is_parked() {
+            return false;
+        }
+        messages
+            .retain(|message| message.term == raft.term && raft.prs().get(message.to).is_some());
+        // A full queue loses this news. The next heartbeat brings it again.
+        !messages.is_empty() && self.queue_messages(messages).is_ok()
+    }
+
+    fn queue_messages(&mut self, messages: Vec<Message>) -> Result<(), RuntimeError> {
         if self.effects.len() + messages.len() > self.options.max_events {
             return Err(RuntimeError::Overloaded);
         }
@@ -5143,7 +5250,8 @@ fn raft_config(options: &RaftRuntimeOptions, member: MemberId, applied: u64) -> 
         batch_append: true,
         // Under load the next append carries a commit to the followers. The
         // last commit in flight is still announced: followers serve reads too,
-        // and those wait for it. Fixtures with manual ticks count messages.
+        // and those wait for it. `CommitNews` gives the next write a moment to
+        // do that. Fixtures with manual ticks count messages.
         skip_bcast_commit: options.tick_interval_ms.is_some(),
         ..Default::default()
     }

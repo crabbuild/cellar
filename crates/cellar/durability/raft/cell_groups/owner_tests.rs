@@ -102,8 +102,9 @@ fn appends_to_a_peer_far_behind_fit_its_message_bound() {
 
 /// The next append tells a follower of a commit. After the last one nothing
 /// else would before a heartbeat, and a read on that follower may wait for it.
+/// `CommitNews` decides when this append leaves the owner.
 #[test]
-fn followers_learn_of_the_last_commit_in_flight_at_once() {
+fn raft_announces_the_last_commit_in_flight() {
     let mut node = leader(&options());
     propose(&mut node, 2);
     node.raft.msgs.clear();

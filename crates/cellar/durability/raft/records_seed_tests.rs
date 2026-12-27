@@ -2,7 +2,7 @@
 
 //! Descriptive disk-codec fixtures confer no seed, membership or serving grant.
 use super::*;
-use crate::raft::{cache, manifest};
+use crate::raft::{cache, hosting::ImageCommitment, manifest};
 use cellar_logic::{
     cell_group::{CellRange, GroupRoute, RouteEpoch},
     consensus::MemberId,
@@ -129,5 +129,127 @@ fn seeded_mapping_refuses_receipts_without_the_durable_anchor() {
         record.mapping = mapping;
         let decoded: GroupRecord = decode(&encode(&record).unwrap()).unwrap();
         assert!(decoded.metadata_cache().is_err());
+    }
+}
+
+fn text(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap()
+}
+
+/// What `encode_group` gave before it had its own writer.
+fn serialized(mapping: &MappingRecord, cache: &CachedGroup) -> String {
+    let record = GroupRecord::from_cache(mapping.clone(), cache).unwrap();
+    text(encode(&record).unwrap())
+}
+
+#[test]
+fn direct_group_records_match_the_serialized_wire_shape() {
+    for transfer in [false, true] {
+        let (mapping, mut cache) = fixture(transfer);
+        let anchor = cache.seed_anchor.clone().unwrap();
+        let seeded = mapping.with_seed_anchor(&anchor).unwrap();
+        for index in 0..3 {
+            cache.archive_required = index == 1;
+            cache.local_park = (index == 2).then(|| {
+                serde_json::from_value(serde_json::json!({
+                    "cut": {"generation": 5, "term": 2, "membership_revision": 1},
+                    "process": vec![14u8; 16], "phase": "closed",
+                }))
+                .unwrap()
+            });
+            cache.hard_state.vote = index;
+            let direct = encode_group(&seeded, &cache).unwrap();
+            assert_eq!(text(direct), serialized(&seeded, &cache));
+        }
+
+        let mut cache = cache::genesis(cache.conf_state.clone());
+        cache.group_manifest = Some(GroupManifest::genesis(anchor.route().clone()).unwrap());
+        let direct = encode_group(&mapping, &cache).unwrap();
+        assert_eq!(text(direct), serialized(&mapping, &cache));
+    }
+
+    let history = fixture(false).0.history().unwrap();
+    let bootstrap = GroupBootstrap {
+        scope: GroupScope {
+            cluster: history.cluster,
+            namespace: history.namespace,
+            group: history.group,
+            incarnation: history.incarnation,
+            cell: "tenant \"é\\漢\"".into(),
+        },
+        member: MemberId::new(1).unwrap(),
+        birth_digest: [255; 32],
+        voters: (1..=3).map(|id| MemberId::new(id).unwrap()).collect(),
+        learners: vec![],
+    };
+    let conf = fixture(false).1.conf_state;
+    let mapping = MappingRecord::new(u64::MAX, &bootstrap, &conf).unwrap();
+    let mut cache = cache::genesis(conf);
+    let image = CommittedImage {
+        name: "image-1".into(),
+        commitment: ImageCommitment::Sha256([99; 32]),
+        length: 4096,
+        ltx_epoch: 1,
+        txid: 2,
+        checksum: u64::MAX,
+        page_size: 4096,
+    };
+    for image in [None, Some(image)] {
+        cache.applied.image = image;
+        let direct = encode_group(&mapping, &cache).unwrap();
+        assert_eq!(text(direct), serialized(&mapping, &cache));
+    }
+}
+
+#[test]
+fn direct_group_markers_match_the_serialized_wire_shape() {
+    let route = fixture(false).1.group_manifest.unwrap().route().clone();
+    let genesis = serde_json::to_value(GroupManifest::genesis(route).unwrap()).unwrap();
+    let activation = serde_json::json!({
+        "publication": vec![21u8; 32], "manifest": vec![22u8; 32], "index": 3, "term": 2
+    });
+    let page = |due: Option<u64>| {
+        serde_json::json!({
+            "digest": (0..32).map(|i| i * 8 + 7).collect::<Vec<u8>>(), "height": 9, "cells": 300,
+            "pending_calls": 1, "last_mutation_index": 8, "last_mutation_term": 2,
+            "next_due_unix_millis": due,
+        })
+    };
+    let changes = [
+        serde_json::json!({}),
+        serde_json::json!({"root": page(None)}),
+        serde_json::json!({"root": page(Some(u64::MAX))}),
+        serde_json::json!({
+            "lower": {"bound": "Key", "cell": "a \"b\" \\"}, "upper": {"bound": "Key", "cell": "é🦀"},
+        }),
+        serde_json::json!({"recovery": {
+            "request": vec![23u8; 32], "operation": vec![24u8; 16], "activation": null
+        }}),
+        serde_json::json!({"recovery": {
+            "request": vec![23u8; 32], "operation": vec![24u8; 16], "activation": activation
+        }}),
+        serde_json::json!({"seal": {
+            "transition": vec![25u8; 16], "authorization": vec![26u8; 32],
+            "payload": vec![27u8; 32], "index": 4, "term": 2,
+        }}),
+        serde_json::json!({"transfer": {
+            "operation": vec![7u8; 16], "plan": vec![8u8; 32], "sealed_sources": vec![9u8; 32],
+        }}),
+        serde_json::json!({"park": {"generation": 5, "term": 2, "membership_revision": 1}}),
+    ];
+    for change in changes {
+        let mut value = genesis.clone();
+        value["index"] = 9.into();
+        value["term"] = 2.into();
+        for (name, field) in change.as_object().unwrap() {
+            value[name] = field.clone();
+        }
+        let marker: GroupManifest = serde_json::from_value(value).unwrap();
+        let mut json = JsonWriter::new(Vec::new());
+        marker.write_json(&mut json).unwrap();
+        assert_eq!(
+            text(json.into_bytes()),
+            serde_json::to_string(&marker).unwrap()
+        );
     }
 }
