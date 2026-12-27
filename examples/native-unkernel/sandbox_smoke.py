@@ -70,6 +70,8 @@ def run(cli, host, root):
         return json.loads(result.stdout)
 
     with serve(host, directory, node) as url:
+        if probe := os.environ.get("CELLAR_COMPONENT_PROBE"):
+            subprocess.run([probe, url], cwd=ROOT, env=env, check=True, timeout=120)
         call("create", "main", authorized=False, refused=True)
         first = call("create", "main")
         assert first["generation"] == 0
