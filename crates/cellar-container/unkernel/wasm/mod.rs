@@ -17,6 +17,8 @@ mod idle;
 mod input;
 pub(super) use input::Input;
 mod kernel;
+#[cfg(feature = "unkernel-kvm")]
+mod kvm;
 mod memory;
 pub(super) use memory::Memory;
 mod port;
@@ -135,7 +137,9 @@ impl Guest {
             "unsupported hardware disk or checkpoint mode"
         );
         #[cfg(feature = "unkernel-hvf")]
-        let slot = image.hardware().then(hvf::reserve).transpose()?;
+        let slot = (image.hardware() && !image.is_kvm())
+            .then(hvf::reserve)
+            .transpose()?;
         #[cfg(feature = "unkernel-hvf")]
         let reserved_mib = if slot.is_some() {
             mib.checked_add(hvf::SHADOW_MIB).context(Validation)?
@@ -144,6 +148,10 @@ impl Guest {
         };
         #[cfg(not(feature = "unkernel-hvf"))]
         let reserved_mib = mib;
+        #[cfg(feature = "unkernel-kvm")]
+        let reserved_mib = reserved_mib
+            .checked_add(u32::from(image.is_kvm()))
+            .context(Validation)?;
         let lease = account.map(|a| a.admit(reserved_mib, cpus)).transpose()?;
         // Own the interrupt before scheduling either task. Dropping an unpolled
         // supervisor during domain shutdown must also stop a busy kernel.

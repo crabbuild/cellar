@@ -399,6 +399,13 @@ impl Unkernel {
             #[cfg(feature = "unkernel-wasmtime")]
             super::Runtime::Wasmtime(image) => {
                 if image.hardware() {
+                    #[cfg(feature = "unkernel-kvm")]
+                    if image.is_kvm() {
+                        hash.update(b"\xffkvm-loops");
+                    } else {
+                        hash.update(b"\xffhvf");
+                    }
+                    #[cfg(not(feature = "unkernel-kvm"))]
                     hash.update(b"\xffhvf");
                 }
                 if image.virtual_cpus() > 1 {
