@@ -7,6 +7,7 @@ use crate::ltx::{
     PAGE_HEADER_FLAG_SIZE, PAGE_HEADER_SIZE, TRAILER_SIZE,
 };
 use crate::CHECKSUM_FLAG;
+use std::io::Read;
 use twox_hash::XxHash32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -342,10 +343,53 @@ fn varint(bytes: &mut &[u8]) -> Result<u64, DecodeError> {
     Err(DecodeError::Format("index varint overflow"))
 }
 
+/// Read the LZ4 frame that starts here into `frame`, for [`decode_frame`] to check.
+/// A damaged length can be any number, so no block may exceed `max_length` bytes.
+pub(crate) fn read_frame(
+    reader: &mut impl Read,
+    frame: &mut Vec<u8>,
+    max_length: usize,
+) -> std::io::Result<()> {
+    let mut append = |frame: &mut Vec<u8>, length: usize| {
+        let at = frame.len();
+        frame.resize(at + length, 0);
+        reader.read_exact(&mut frame[at..])
+    };
+    frame.clear();
+    append(frame, 7)?;
+    let flags = frame[4];
+    if flags & 8 != 0 {
+        append(frame, 8)?;
+    }
+    let block_checksum = if flags & 16 != 0 { 4 } else { 0 };
+    loop {
+        append(frame, 4)?;
+        let size = frame
+            .last_chunk()
+            .map_or(0, |size| u32::from_le_bytes(*size));
+        if size == 0 {
+            break;
+        }
+        let length = (size & 0x7fff_ffff) as usize;
+        if length > max_length {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        append(frame, length + block_checksum)?;
+    }
+    if flags & 4 != 0 {
+        append(frame, 4)?;
+    }
+    Ok(())
+}
+
 /// Decode one complete LZ4 frame that holds exactly `page`, straight into it. A
 /// streaming decoder makes the same checks, but first allocates and clears two
 /// buffers of at least 64 KiB for each page.
-fn decode_frame(bytes: &[u8], page: &mut [u8], max_block: usize) -> Result<(), DecodeError> {
+pub(crate) fn decode_frame(
+    bytes: &[u8],
+    page: &mut [u8],
+    max_block: usize,
+) -> Result<(), DecodeError> {
     if bytes.len() < 7 || bytes[..4] != [4, 34, 77, 24] {
         return Err(DecodeError::Format("LZ4 frame magic"));
     }
@@ -498,6 +542,14 @@ mod tests {
         (ended && consumed && &after == b"next").then_some(page)
     }
 
+    /// What a reader decodes if exactly `bytes` are the frame before the next one.
+    fn read(bytes: &[u8], length: usize) -> Option<Vec<u8>> {
+        let next = frame(FrameInfo::new(), &[b"next"]);
+        let mut found = Vec::new();
+        read_frame(&mut Cursor::new([bytes, &next].concat()), &mut found, BLOCK).ok()?;
+        (found == bytes).then(|| decoded(&found, length))?
+    }
+
     #[test]
     fn whole_frames_decode_into_the_page() {
         for length in [512, 4096, 65_536] {
@@ -511,6 +563,7 @@ mod tests {
                         let bytes = frame(info.clone(), &[first, rest]);
                         assert_eq!(decoded(&bytes, length).as_ref(), Some(page));
                         assert_eq!(streamed(&bytes, length).as_ref(), Some(page));
+                        assert_eq!(read(&bytes, length).as_ref(), Some(page));
                         // A page holds exactly what the frame holds.
                         assert_eq!(decoded(&bytes, length - 1), None);
                         assert_eq!(decoded(&bytes, length + 1), None);
@@ -531,6 +584,7 @@ mod tests {
             let mut check = |bytes: &[u8]| {
                 let expected = streamed(bytes, LENGTH);
                 assert_eq!(decoded(bytes, LENGTH), expected);
+                assert_eq!(read(bytes, LENGTH), expected);
                 match expected {
                     Some(_) => accepted += 1,
                     None => refused += 1,
