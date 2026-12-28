@@ -169,7 +169,8 @@ pub(super) async fn invoke(provider: &Unkernel, ctx: &Context, phase: &str) -> R
                     b"payload".to_vec(),
                     5,
                 )
-                .await?;
+                .await
+                .context("one-shot TCP exchange")?;
             ensure!(
                 server.exit_code == 0 && reply == b"hello" && server.stdout == b"payload",
                 "{server:?}"
@@ -200,8 +201,14 @@ pub(super) async fn invoke(provider: &Unkernel, ctx: &Context, phase: &str) -> R
                 )
                 .await?;
             let mut stream = session.connect_tcp(ctx, 7010).await?;
-            stream.write_all(ctx, b"ping").await?;
-            stream.write_all(ctx, b"pong").await?;
+            stream
+                .write_all(ctx, b"ping")
+                .await
+                .context("first managed TCP write")?;
+            stream
+                .write_all(ctx, b"pong")
+                .await
+                .context("second managed TCP write")?;
             let mut response = Vec::new();
             while response.len() < 5 {
                 let chunk = stream.read_chunk(ctx).await?;

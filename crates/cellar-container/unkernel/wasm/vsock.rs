@@ -24,6 +24,8 @@ const REQUEST: u16 = 1;
 const RESPONSE: u16 = 2;
 const RESET: u16 = 3;
 const SHUTDOWN: u16 = 4;
+const SHUTDOWN_RCV: u32 = 1;
+const SHUTDOWN_SEND: u32 = 2;
 const DATA: u16 = 5;
 const CREDIT_UPDATE: u16 = 6;
 const CREDIT_REQUEST: u16 = 7;
@@ -39,7 +41,7 @@ enum Request {
     Send(Bytes, Ack),
     Consumed(u32),
     EndWrite(Ack),
-    Close,
+    Close { graceful: bool },
 }
 
 #[derive(Clone)]
@@ -54,6 +56,7 @@ pub(in crate::unkernel) struct Stream {
     rx: channel::UnboundedReceiver<Bytes>,
     data: Bytes,
     pending: Option<(oneshot::Receiver<()>, usize)>,
+    graceful: bool,
 }
 
 impl Client {
@@ -89,6 +92,7 @@ impl Client {
                 rx,
                 data: Bytes::new(),
                 pending: None,
+                graceful: false,
             };
             if opened.await.is_ok() {
                 return Ok(s);
@@ -105,6 +109,13 @@ impl Client {
 }
 
 impl Stream {
+    // A raw CONNECT stream can have acknowledged bytes queued for the
+    // guest. Closing it must preserve delivery, unlike aborting a tty.
+    pub(super) fn into_tcp(mut self) -> Self {
+        self.graceful = true;
+        self
+    }
+
     // Raw CONNECT carries TCP payload. The kwtty stdin EOF frame would
     // corrupt that payload. Half-close the vsock send direction instead.
     pub(in crate::unkernel) async fn end_write(&mut self) -> Result<()> {
@@ -118,7 +129,12 @@ impl Stream {
 
 impl Drop for Stream {
     fn drop(&mut self) {
-        let _ = self.tx.send((self.port, Request::Close));
+        let _ = self.tx.send((
+            self.port,
+            Request::Close {
+                graceful: self.graceful,
+            },
+        ));
     }
 }
 
@@ -181,7 +197,8 @@ impl Stream {
 struct Socket {
     // The receive window bounds unread bytes. Return credits only when
     // the Stream drains a packet, never merely because it was queued.
-    tx: channel::UnboundedSender<Bytes>,
+    tx: Option<channel::UnboundedSender<Bytes>>,
+    peer_receives: bool,
     opening: Option<Ack>,
     pending: VecDeque<(Bytes, Ack)>,
     received: u32,
@@ -269,10 +286,18 @@ impl Bus {
 
     fn packet(&mut self, port: u32, op: u16, data: &[u8]) -> Result<()> {
         let forwarded = self.sockets.get(&port).map_or(0, |s| s.consumed);
-        self.enqueue(port, PORT, op, data, forwarded)
+        self.enqueue(port, PORT, op, data, forwarded, 0)
     }
 
-    fn enqueue(&mut self, from: u32, to: u32, op: u16, data: &[u8], forwarded: u32) -> Result<()> {
+    fn enqueue(
+        &mut self,
+        from: u32,
+        to: u32,
+        op: u16,
+        data: &[u8],
+        forwarded: u32,
+        flags: u32,
+    ) -> Result<()> {
         ensure!(self.packets.len() < 4096, "vsock queue full");
         let mut pkt = Vec::with_capacity(44 + data.len());
         for field in [
@@ -284,7 +309,7 @@ impl Bus {
             to,
             data.len() as u32,
             1 | (u32::from(op) << 16),
-            if op == SHUTDOWN { 2 } else { 0 },
+            flags,
             WINDOW,
             forwarded,
         ] {
@@ -331,11 +356,11 @@ impl Bus {
             export.received = 0;
             export.sent = 0;
             export.replies.clear();
-            return self.enqueue(INPUT_PORT, peer, RESPONSE, &[], 0);
+            return self.enqueue(INPUT_PORT, peer, RESPONSE, &[], 0, 0);
         }
         if export.peer != Some(peer) {
             if op != RESET {
-                self.enqueue(INPUT_PORT, peer, RESET, &[], 0)?;
+                self.enqueue(INPUT_PORT, peer, RESET, &[], 0, 0)?;
             }
             return Ok(());
         }
@@ -343,7 +368,7 @@ impl Bus {
             RESET | SHUTDOWN => {
                 export.peer = None;
                 if op != RESET {
-                    self.enqueue(INPUT_PORT, peer, RESET, &[], export.received)?;
+                    self.enqueue(INPUT_PORT, peer, RESET, &[], export.received, 0)?;
                 }
                 return Ok(());
             }
@@ -358,10 +383,10 @@ impl Bus {
         let available = field(36).saturating_sub(export.sent.wrapping_sub(field(40))) as usize;
         let n = export.replies.len().min(available);
         if n == 0 && op != CREDIT_UPDATE {
-            self.enqueue(INPUT_PORT, peer, CREDIT_UPDATE, &[], export.received)?;
+            self.enqueue(INPUT_PORT, peer, CREDIT_UPDATE, &[], export.received, 0)?;
         }
         for part in export.replies[..n].chunks(self.max) {
-            self.enqueue(INPUT_PORT, peer, DATA, part, export.received)?;
+            self.enqueue(INPUT_PORT, peer, DATA, part, export.received, 0)?;
         }
         export.sent = export.sent.wrapping_add(n as u32);
         export.replies.drain(..n);
@@ -394,11 +419,22 @@ impl Bus {
             RESET => {
                 self.sockets.remove(&port);
             }
-            SHUTDOWN if field(32) & 2 != 0 => {
-                self.packet(port, RESET, &[])?;
-                self.sockets.remove(&port);
+            SHUTDOWN => {
+                // kwtty forwards TCP FIN as SHUTDOWN_SEND. Deliver all
+                // buffered bytes and EOF, but keep the reverse path writable.
+                if field(32) & SHUTDOWN_SEND != 0 {
+                    socket.tx = None;
+                }
+                if field(32) & SHUTDOWN_RCV != 0 {
+                    socket.peer_receives = false;
+                    socket.pending.clear();
+                }
+                if socket.tx.is_none() && !socket.peer_receives {
+                    self.packet(port, RESET, &[])?;
+                    self.sockets.remove(&port);
+                }
             }
-            SHUTDOWN | CREDIT_UPDATE => {}
+            CREDIT_UPDATE => {}
             DATA => {
                 let n = data.len() as u32;
                 ensure!(
@@ -406,8 +442,8 @@ impl Bus {
                     "vsock credit exceeded"
                 );
                 socket.received = socket.received.wrapping_add(n);
-                if n > 0 {
-                    let _ = socket.tx.send(Bytes::copy_from_slice(data));
+                if let Some(tx) = socket.tx.as_ref().filter(|_| n > 0) {
+                    let _ = tx.send(Bytes::copy_from_slice(data));
                 }
             }
             CREDIT_REQUEST => self.packet(port, CREDIT_UPDATE, &[])?,
@@ -446,7 +482,8 @@ impl Bus {
                     self.sockets.insert(
                         port,
                         Socket {
-                            tx,
+                            tx: Some(tx),
+                            peer_receives: true,
                             opening: Some(ack),
                             pending: VecDeque::new(),
                             received: 0,
@@ -458,7 +495,7 @@ impl Bus {
                     self.packet(port, REQUEST, &[])?;
                 }
                 Request::Send(bytes, ack) => {
-                    if let Some(socket) = self.sockets.get_mut(&port) {
+                    if let Some(socket) = self.sockets.get_mut(&port).filter(|s| s.peer_receives) {
                         socket.pending.push_back((bytes, ack));
                         self.flush(port)?;
                     }
@@ -470,14 +507,25 @@ impl Bus {
                     }
                 }
                 Request::EndWrite(ack) => {
-                    if self.sockets.contains_key(&port) {
-                        self.packet(port, SHUTDOWN, &[])?;
+                    if let Some(socket) = self.sockets.get(&port) {
+                        self.enqueue(port, PORT, SHUTDOWN, &[], socket.consumed, SHUTDOWN_SEND)?;
                         let _ = ack.send(());
                     }
                 }
-                Request::Close => {
-                    if self.sockets.remove(&port).is_some() {
-                        self.packet(port, RESET, &[])?;
+                Request::Close { graceful } => {
+                    if let Some(socket) = self.sockets.remove(&port) {
+                        if graceful && socket.pending.is_empty() {
+                            self.enqueue(
+                                port,
+                                PORT,
+                                SHUTDOWN,
+                                &[],
+                                socket.consumed,
+                                SHUTDOWN_SEND | SHUTDOWN_RCV,
+                            )?;
+                        } else {
+                            self.packet(port, RESET, &[])?;
+                        }
                     }
                 }
             }
@@ -548,3 +596,7 @@ impl AsyncWrite for Stream {
         Poll::Ready(Ok(()))
     }
 }
+
+#[cfg(test)]
+#[path = "vsock_tests.rs"]
+mod tests;
