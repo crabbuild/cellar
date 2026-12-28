@@ -1,4 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+"use client";
+import { useLanguage } from "./language";
+import { languages, counterSteps } from "@/content/languages";
 import { ArrowRight, Hash, Layers, Repeat2, Radio, Link2 } from "lucide-react";
 import { href, repo, type Quickstart } from "@/lib/model";
 import { CopyButton } from "./copy";
@@ -10,7 +13,35 @@ const icons = {
   streaming: Radio,
 };
 
-export function Quickstarts({ choices }: { choices: Quickstart[] }) {
+export function Quickstarts({
+  choices,
+  bindingCommands,
+  streamingCommands,
+}: {
+  choices: Quickstart[];
+  bindingCommands: string[];
+  streamingCommands: string[];
+}) {
+  const { language } = useLanguage();
+  const index = languages.indexOf(language);
+  function project(choice: Quickstart): Quickstart {
+    if (language.syntax === "rust") return choice;
+    const steps: Quickstart["steps"] = [...choice.steps];
+    if (choice.id === "streaming") {
+      steps[0] = [
+        "Start the " + language.name + " streaming app",
+        streamingCommands[index],
+        language.needs + " Use Node.js 24 or later for the WebSocket check.",
+      ];
+    } else if (choice.id === "counter") {
+      return {
+        ...choice,
+        guide: "examples/bindings",
+        steps: counterSteps(language, bindingCommands[index]),
+      };
+    }
+    return { ...choice, steps };
+  }
   return (
     <div data-visual="quickstart" className="quickstart">
       <p>
@@ -18,7 +49,7 @@ export function Quickstarts({ choices }: { choices: Quickstart[] }) {
         <a href="https://rustup.rs/">rustup</a>, C/C++ build tools and curl. Run
         one example at a time on port 9876.
       </p>
-      {choices.map((choice) => {
+      {choices.map(project).map((choice) => {
         const Icon = icons[choice.id];
         const id = "quickstart-" + choice.id;
         return (

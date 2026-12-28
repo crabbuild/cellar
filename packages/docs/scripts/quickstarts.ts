@@ -148,15 +148,18 @@ export function quickstarts(entries: Entry[]): Quickstart[] {
 }
 
 // Each command block includes the setup required by its language adapter.
-export function bindingCommands(entries: Entry[]) {
-  const guide = entries.find((e) => e.slug === "examples/bindings");
-  if (!guide) throw Error("Missing bindings guide");
+export function projectCommands(
+  entries: Entry[],
+  projectName: "bindings" | "streaming",
+) {
+  const guide = entries.find((e) => e.slug === "examples/" + projectName);
+  if (!guide) throw Error("Missing " + projectName + " guide");
   const scripts = Array.from(
     guide.md.matchAll(/^```sh\n([\s\S]*?)^```/gm),
     (m) => m[1].trim(),
   );
   return languages.map(({ project }) => {
-    const file = "examples/bindings/project-" + project + ".json";
+    const file = "examples/" + projectName + "/project-" + project + ".json";
     const matches = scripts.filter((code) =>
       code.includes(" dev " + file + " --no-watch"),
     );

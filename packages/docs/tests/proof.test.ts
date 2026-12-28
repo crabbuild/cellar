@@ -11,7 +11,7 @@ import { readExcerpt, panels } from "../scripts/code.ts";
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { languages } from "../content/languages.ts";
-import { bindingCommands, quickstarts } from "../scripts/quickstarts.ts";
+import { projectCommands, quickstarts } from "../scripts/quickstarts.ts";
 import { entries } from "../scripts/inventory.ts";
 import { primitives } from "../content/primitives.ts";
 import { recipes } from "../content/paths.ts";
@@ -207,8 +207,24 @@ test("each primitive starts with a short operation from the linked code tab", ()
   }
 });
 
+test("each language starts both documented projects with a checked-in configuration", () => {
+  for (const projectName of ["bindings", "streaming"] as const) {
+    const commands = projectCommands(entries, projectName);
+    languages.forEach(({ project }, index) => {
+      const file = "examples/" + projectName + "/project-" + project + ".json";
+      assert.ok(JSON.parse(readFileSync("../../" + file, "utf8")).primary);
+      assert.ok(commands[index].includes("dev " + file + " --no-watch"));
+      const result = spawnSync("sh", ["-n"], {
+        input: commands[index],
+        encoding: "utf8",
+      });
+      assert.equal(result.status, 0, result.stderr);
+    });
+  }
+});
+
 test("each homepage language has matching handlers, primitives and a runnable project", () => {
-  const commands = bindingCommands(entries);
+  const commands = projectCommands(entries, "bindings");
   const samples = (slug: string) =>
     panels(
       entries.find((e) => e.slug === slug)!,

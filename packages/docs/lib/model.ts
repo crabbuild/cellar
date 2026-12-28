@@ -56,6 +56,7 @@ export type Heading = {
   preview?: string;
 };
 export type CodePanel = {
+  alternatives?: Record<string, CodePanel>;
   label: string;
   path: string;
   caption: string;

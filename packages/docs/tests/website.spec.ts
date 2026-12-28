@@ -1296,3 +1296,138 @@ test("the language choice follows the counter, primitives and restart commands",
   await expect(tasks.locator(".codebar a")).toContainText("streaming/app.py");
   await expect(start.locator("code").first()).toContainText("PYO3_PYTHON");
 });
+
+test("the code language preference follows navigation, reloads and deep links", async ({
+  page,
+}) => {
+  const preference = page.getByRole("combobox", { name: "Code language" });
+  const first = page.locator("#example-code .source-example").first();
+  await page.goto("/docs/primitives/cells/");
+  await choose(page, "Code language", "Python");
+  await expect(first).toHaveAttribute("id", "example-code-1");
+  await expect(
+    page.locator(".outline-topics a[href^='#example-code-']").first(),
+  ).toHaveAttribute("href", "#example-code-1");
+  await expect(page.locator("#guide .code-variants").first()).toContainText(
+    "get_by_name",
+  );
+  await expect(page.locator("#guide .code-variants").last()).toContainText(
+    "project-python.json",
+  );
+  await expect(page.locator("#example-code-3 .codebar a")).toContainText(
+    "bindings/project-python.json",
+  );
+  await page.goto("/docs/#quickstart");
+  await expect(page.locator("#quickstart-counter code").first()).toContainText(
+    "PYO3_PYTHON",
+  );
+  await expect(
+    page.locator("#quickstart-streaming code").first(),
+  ).toContainText("project-python.json");
+  await expect(
+    page.locator('#example-code section[aria-label="Start"] pre'),
+  ).toContainText("bindings/project-python.json");
+  await choose(page, "Quickstart language", "JavaScript");
+  await expect(preference).toHaveText("JavaScript");
+  await page.reload();
+  await expect(page.locator("#quickstart-counter code").first()).toContainText(
+    "CELLAR_NODE_ENTRY",
+  );
+  await page.goto("/docs/primitives/cells/#example-code-2");
+  await expect(first).toHaveAttribute("id", "example-code-4");
+  await expect(page.locator("#example-code-2 h2")).toBeInViewport();
+  await expect(page.locator("#example-code-2 pre")).toContainText("ctx.cell(");
+  await choose(page, "Code language", "Python");
+  await expect(page.locator("#example-code-1 h2")).toBeInViewport();
+  await expect(page).toHaveURL(/#example-code$/);
+  await choose(page, "Example language", "TypeScript");
+  await expect(preference).toHaveText("TypeScript");
+  await expect(first).toHaveAttribute("id", "example-code-2");
+  await expect(page.locator("#example-code-3 .codebar a")).toContainText(
+    "bindings/project-javascript.json",
+  );
+  await page.locator(".site-header .brand").click();
+  await expect(page.locator("#handlers .codebar a")).toContainText(
+    "bindings/app.ts",
+  );
+  await page.goto("/docs/languages/rust/");
+  await expect(preference).toHaveText("TypeScript");
+  await expect(first.locator(".codebar a")).toContainText(".rs");
+  await expect(
+    page.getByRole("combobox", { name: "Example language" }),
+  ).toHaveCount(0);
+});
+
+test("mobile language preference updates snippets and startup commands together", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/#example-code-1");
+  await expect(page.locator("#handlers .codebar a")).toContainText(
+    "bindings/app.py",
+  );
+  for (const [slug, code, project] of [
+    ["storage", "await ctx.storage.apply(", "bindings"],
+    ["streams", "async def progress", "streaming"],
+    ["websocket", 'ctx.websocket(event["id"])', "streaming"],
+  ]) {
+    await page.goto("/docs/primitives/" + slug + "/");
+    await expect(
+      page.getByRole("combobox", { name: "Code language" }),
+    ).toHaveText("Python");
+    await expect(
+      page.locator("#guide .code-variants .codebar span").first(),
+    ).toHaveText("Python");
+    await expect(
+      page.locator("#guide .code-variants pre").first(),
+    ).toContainText(code);
+    await expect(
+      page.locator("#guide .code-variants pre").nth(1),
+    ).toContainText(project + "/project-python.json");
+    await expect(
+      page
+        .locator("#example-code .source-example")
+        .first()
+        .locator(".codebar a"),
+    ).toContainText(project + "/app.py");
+  }
+  await choose(page, "Code language", "JavaScript");
+  await expect(page.locator("#guide .code-variants pre").first()).toContainText(
+    "ctx.websocket(event.id)",
+  );
+  await expect(page.locator("#guide .code-variants pre").nth(1)).toContainText(
+    "project-node.json",
+  );
+  await choose(page, "Code language", "Rust");
+  await expect(page.locator("#guide .code-variants pre").nth(1)).toContainText(
+    "wsecho/project.json",
+  );
+});
+
+test("language selection works when browser storage is unavailable", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    for (const key of ["getItem", "setItem"] as const) {
+      const original = Storage.prototype[key];
+      Storage.prototype[key] = function (
+        this: Storage,
+        name: string,
+        value?: string,
+      ) {
+        if (name === "cellar.code-language")
+          throw new Error("Storage is disabled");
+        return Reflect.apply(original, this, [name, value]);
+      };
+    }
+  });
+  await page.goto("/docs/languages/?lang=python#example-code");
+  await expect(
+    page.getByRole("combobox", { name: "Code language" }),
+  ).toHaveText("Python");
+  await choose(page, "Example language", "JavaScript");
+  await expect(page).toHaveURL(/\?lang=javascript#example-code$/);
+  await expect(
+    page.locator("#example-code .source-example").first(),
+  ).toHaveAttribute("id", "example-code-3");
+});

@@ -7,6 +7,7 @@ import data from "../.generated/index-data.json";
 
 export const sha = data.sha;
 export const bindingCommands = data.bindingCommands;
+export const streamingCommands = data.streamingCommands;
 export const pages = data.pages as Item[];
 const source = loader({
   baseUrl: "/docs",

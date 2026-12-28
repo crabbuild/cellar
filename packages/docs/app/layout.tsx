@@ -2,6 +2,7 @@
 import Link from "next/link";
 import { RootProvider } from "fumadocs-ui/provider/next";
 import type { Metadata } from "next";
+import { LanguageProvider } from "@/components/language";
 import { Header } from "@/components/header";
 import { origin, sha } from "@/lib/source";
 import { repo } from "@/lib/model";
@@ -34,8 +35,10 @@ export default function Layout({ children }: { children: React.ReactNode }) {
           <a className="skip" href="#main">
             Skip to content
           </a>
-          <Header />
-          {children}
+          <LanguageProvider>
+            <Header />
+            {children}
+          </LanguageProvider>
           <footer className="site-footer">
             <span>
               Cellar <span aria-hidden> / </span> Apache 2.0

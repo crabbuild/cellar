@@ -25,7 +25,15 @@ import {
   Server,
   Terminal,
 } from "lucide-react";
-import { pages, params, getItem, getArticle, sha } from "@/lib/source";
+import {
+  bindingCommands,
+  streamingCommands,
+  pages,
+  params,
+  getItem,
+  getArticle,
+  sha,
+} from "@/lib/source";
 import {
   navGroups,
   navLabels,
@@ -38,6 +46,8 @@ import {
 } from "@/lib/model";
 import { Directory, Explorer } from "@/components/explorer";
 import { RaftLab, StorageLab, ModePicker } from "@/components/labs";
+import { languages } from "@/content/languages";
+import { LanguagePicker } from "@/components/language";
 import { SourceExamples } from "@/components/source-example";
 import { GuideFigure, RecordMap, simulations } from "@/components/visuals";
 import {
@@ -349,7 +359,13 @@ export default async function Docs({ params }: Props) {
           title: item.title,
           depth: 2,
         })),
-        content: <Quickstarts choices={quickstarts} />,
+        content: (
+          <Quickstarts
+            choices={quickstarts}
+            bindingCommands={bindingCommands}
+            streamingCommands={streamingCommands}
+          />
+        ),
       },
     );
   }
@@ -409,6 +425,11 @@ export default async function Docs({ params }: Props) {
       ),
     });
   }
+  // Only prioritize matching implementations. A Rust host and its Python
+  // test harness, for instance, are two different parts of the same example.
+  const comparable = languages.every(({ syntax }) =>
+    panels.some((panel) => panel.language === syntax),
+  );
   if (panels.length) {
     const examples = {
       id: "example-code",
@@ -468,7 +489,10 @@ export default async function Docs({ params }: Props) {
       <div className="sidebar">
         <Navigation item={item} />
       </div>
-      <PageOutline headings={toc}>
+      <PageOutline
+        headings={toc}
+        examples={comparable ? panels.map((p) => p.language) : []}
+      >
         <article>
           {quickstarts ? (
             <header className="docs-intro">
@@ -521,6 +545,16 @@ export default async function Docs({ params }: Props) {
                   <Icon size={16} aria-hidden />
                   {title}
                 </a>
+                {((id === "example-code" && comparable) ||
+                  id === "quickstart") && (
+                  <LanguagePicker
+                    label={
+                      id === "example-code"
+                        ? "Example language"
+                        : "Quickstart language"
+                    }
+                  />
+                )}
                 {id === "guide" && /class="reading-(more|block)/.test(html) && (
                   <ReadingChoice key={slug} />
                 )}

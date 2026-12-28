@@ -6,7 +6,7 @@ import { ArrowRight } from "lucide-react";
 import type { CodePanel } from "@/lib/model";
 import { InteractiveButton } from "./interactive";
 import { CodeExcerpt } from "./source-example";
-import { LanguagePicker, useLanguage } from "./home-language";
+import { LanguagePicker, useLanguage } from "./language";
 import { languages } from "@/content/languages";
 
 export function HomeExamples({

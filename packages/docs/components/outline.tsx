@@ -5,23 +5,51 @@ import {
   createContext,
   use,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type ReactNode,
 } from "react";
 import { ListTree } from "lucide-react";
+import { useLanguage } from "./language";
 import type { Heading } from "@/lib/model";
 
 const Outline = createContext<{ headings: Heading[]; current: Heading }>(null!);
 
+// Fragment numbers identify the original source, never its display position.
+export const ExampleOrder = createContext<number[]>([]);
+
 export function PageOutline({
-  headings,
+  headings: outline,
+  examples,
   children,
 }: {
   headings: Heading[];
+  examples: string[];
   children: ReactNode;
 }) {
+  const { language } = useLanguage();
+  const { headings, order } = useMemo(() => {
+    const order = examples.map((_, i) => i);
+    const start = outline.findIndex((h) => h.id === "example-code");
+    if (start < 0 || !examples.length || language.syntax === "rust")
+      return { headings: outline, order };
+    order.sort(
+      (a, b) =>
+        Number(examples[b] === language.syntax) -
+        Number(examples[a] === language.syntax),
+    );
+    const headings = outline.slice();
+    headings.splice(
+      start + 1,
+      order.length,
+      ...order.map((i) => outline[start + 1 + i]),
+    );
+    return { headings, order };
+  }, [examples, language, outline]);
+
   const [index, setIndex] = useState(0);
+  const opening = useRef(true);
   useEffect(() => {
     // A command sequence can be taller than the viewport. Track its start
     // relative to the sticky header, even when no heading is in sight.
@@ -41,19 +69,27 @@ export function PageOutline({
       line = parseFloat(getComputedStyle(root).scrollPaddingTop) + 16;
       track();
     }
-    // WebKit sometimes reloads at the top despite a fragment. Leave native
-    // scrolling and restored history positions alone if the browser moved.
+    // A browser can follow a fragment before the saved language reorders
+    // the sources. Correct that initial jump only, never a later selection.
     const hash = location.hash;
     let frame = 0;
     function checkBookmark() {
       frame = requestAnimationFrame(() => {
-        if (scrollY !== 0 || location.hash !== hash) return;
-        const target = document.querySelector("article :target");
-        if (target && target.getBoundingClientRect().top >= innerHeight)
-          target.scrollIntoView();
+        opening.current = false;
+        if (location.hash !== hash) return;
+        const target = document.getElementById(hash.slice(1));
+        if (!target?.closest("article")) return;
+        const top = target.getBoundingClientRect().top;
+        // WebKit can also reload at the top despite a fragment.
+        if (
+          (scrollY === 0 && top >= innerHeight) ||
+          (headings !== outline && (top < line - 32 || top > innerHeight - 60))
+        )
+          target.scrollIntoView({ behavior: "instant" });
       });
     }
-    if (hash) {
+    if (!hash) opening.current = false;
+    if (opening.current) {
       if (document.readyState === "complete") checkBookmark();
       else window.addEventListener("load", checkBookmark, { once: true });
     }
@@ -69,10 +105,10 @@ export function PageOutline({
       window.removeEventListener("load", checkBookmark);
       cancelAnimationFrame(frame);
     };
-  }, [headings]);
+  }, [headings, outline]);
   return (
     <Outline value={{ headings, current: headings[index] ?? headings[0] }}>
-      {children}
+      <ExampleOrder value={order}>{children}</ExampleOrder>
     </Outline>
   );
 }

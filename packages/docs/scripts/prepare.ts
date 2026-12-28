@@ -25,8 +25,10 @@ import { systems } from "../content/systems.ts";
 import { articleFlows } from "../content/article-flows.ts";
 import { inlineFlows } from "../content/inline-flows.ts";
 import { formatReading, groupTopics, expandable } from "./reading.ts";
-import { bindingCommands, quickstarts } from "./quickstarts.ts";
-import { panels } from "./code.ts";
+import { projectCommands, quickstarts } from "./quickstarts.ts";
+import { localizeGuide } from "./guide-languages.ts";
+import { languages } from "../content/languages.ts";
+import { panels, projectPanel, sourcePanel } from "./code.ts";
 import { architecture } from "../content/architecture.ts";
 import { referenceFor, type DiagramReference } from "./diagram-references.ts";
 import { architectureSvg } from "./diagram-art.ts";
@@ -273,6 +275,35 @@ function draw(
     image.compact && storeDiagram(image.compact.svg),
   );
 }
+const startup = {
+  bindings: projectCommands(entries, "bindings"),
+  streaming: projectCommands(entries, "streaming"),
+};
+
+function codeBlock(code: string, language: string, encoded?: string) {
+  const syntax =
+    highlighter.getLoadedLanguages().includes(language) && code.length < 15000
+      ? highlighter.codeToHtml(code, {
+          lang: language,
+          ...highlighting,
+        })
+      : '<pre tabindex="0"><code>' +
+        (encoded ?? code.replaceAll("&", "&amp;").replaceAll("<", "&lt;")) +
+        "</code></pre>";
+  const label = languages.find((l) => l.syntax === language)?.name ?? language;
+  return (
+    '<div class="code" data-syntax="' +
+    language.replace(/[^a-z0-9+-]/gi, "") +
+    '" data-wrap="' +
+    (language !== "text") +
+    '"><div class="codebar"><span>' +
+    label.replace(/[^a-z0-9+-]/gi, "") +
+    '</span><button type="button" data-copy>Copy</button></div>' +
+    syntax +
+    "</div>"
+  );
+}
+
 async function processPage(e: Entry) {
   const sourcePanels = panels(e, sha);
   const reference = referenceFor(e, sourcePanels);
@@ -549,23 +580,7 @@ async function processPage(e: Entry) {
           )[lang] ||
           lang ||
           "text";
-        const syntax =
-          highlighter.getLoadedLanguages().includes(language) &&
-          code.length < 15000
-            ? highlighter.codeToHtml(code, {
-                lang: language,
-                ...highlighting,
-              })
-            : '<pre tabindex="0"><code>' + encoded + "</code></pre>";
-        return (
-          '<div class="code" data-wrap="' +
-          (language !== "text") +
-          '"><div class="codebar"><span>' +
-          language.replace(/[^a-z0-9+-]/gi, "") +
-          '</span><button type="button" data-copy>Copy</button></div>' +
-          syntax +
-          "</div>"
-        );
+        return codeBlock(code, language, encoded);
       },
     )
     .replace(
@@ -587,8 +602,21 @@ async function processPage(e: Entry) {
       }
     }
   }
-  const samples = sourcePanels.map(({ code, ...item }, index) => {
+  function highlightPanel({ code, ...item }: ReturnType<typeof projectPanel>) {
     if (!tracked.has(item.path)) throw Error("Untracked example " + item.path);
+    return {
+      ...item,
+      html: highlighter.codeToHtml(code, {
+        lang: item.language,
+        ...highlighting,
+      }),
+    };
+  }
+  const comparable = languages.every(({ syntax }) =>
+    sourcePanels.some((p) => p.language === syntax),
+  );
+  const samples = sourcePanels.map((item, index) => {
+    const { code } = item;
     const symbols = code.match(/\b[a-zA-Z_]\w+(?=\()/g) ?? [];
     tokens.push(...symbols);
     body.push({
@@ -598,13 +626,49 @@ async function processPage(e: Entry) {
       section: sections[e.section],
       terms: code,
     });
-    return {
-      ...item,
-      html: highlighter.codeToHtml(code, {
-        lang: item.language,
-        ...highlighting,
+    const sample = highlightPanel(item);
+    if (!comparable) return sample;
+    if (item.path === "docs/02-quickstart.md" && item.label === "Start") {
+      const alternatives = Object.fromEntries(
+        languages.slice(1).map((lang, index) => {
+          const command = startup.bindings[index + 1];
+          const variant = sourcePanel(
+            "Start",
+            [
+              "examples/bindings/README.md",
+              command,
+              command,
+              "Start the " +
+                lang.name +
+                " counter from the repository root. " +
+                lang.needs,
+            ],
+            sha,
+          );
+          return [lang.syntax, highlightPanel(variant)];
+        }),
+      );
+      return { ...sample, alternatives };
+    }
+    if (item.label !== "Config") return sample;
+    // The alternate counter and socket handlers live in the multi-language
+    // projects. Keep the original native manifest for Rust and its deep link.
+    const directory = item.path.split("/")[1];
+    const project =
+      directory === "native-counter"
+        ? "bindings"
+        : directory === "wsecho"
+          ? "streaming"
+          : directory;
+    if (project !== "bindings" && project !== "streaming") return sample;
+    const alternatives = Object.fromEntries(
+      languages.slice(1).map((lang) => {
+        const path =
+          "examples/" + project + "/project-" + lang.project + ".json";
+        return [lang.syntax, highlightPanel(projectPanel(path, sha))];
       }),
-    };
+    );
+    return { ...sample, alternatives };
   });
   const article: Article = {
     html,
@@ -674,6 +738,13 @@ async function processPage(e: Entry) {
     );
     article.html = $.html();
   }
+  article.html = localizeGuide(
+    e.slug,
+    article.html,
+    sourcePanels,
+    startup,
+    codeBlock,
+  );
   write(
     ".generated/" + (e.slug.replaceAll("/", "__") || "index") + ".json",
     article,
@@ -714,7 +785,8 @@ const pages = entries.map(
 write(".generated/index-data.json", {
   pages,
   sha,
-  bindingCommands: bindingCommands(entries),
+  bindingCommands: startup.bindings,
+  streamingCommands: startup.streaming,
 });
 write("public/search/index.json", search);
 for (const [id, records] of Object.entries(details)) {

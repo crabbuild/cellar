@@ -360,7 +360,14 @@ function panel(
 }
 
 export function readExcerpt(id: Excerpt, label: string, sha: string) {
-  const [path, first, last, caption] = excerpts[id];
+  return sourcePanel(label, excerpts[id], sha);
+}
+
+export function sourcePanel(
+  label: string,
+  [path, first, last, caption]: readonly [string, string, string, string],
+  sha: string,
+) {
   const source = "\n" + readFileSync("../../" + path, "utf8") + "\n";
   const begin = source.indexOf("\n" + first + "\n");
   const end = source.indexOf("\n" + last + "\n", begin);
@@ -369,7 +376,7 @@ export function readExcerpt(id: Excerpt, label: string, sha: string) {
     end < begin ||
     source.lastIndexOf("\n" + first + "\n") !== begin
   )
-    throw Error("Review source markers for " + id + " in " + path);
+    throw Error("Review source markers for " + label + " in " + path);
   const lines = source.slice(begin + 1, end + last.length + 1).split("\n");
   const n = source.slice(0, begin).split("\n").length;
   const indent = Math.min(
@@ -384,6 +391,20 @@ export function readExcerpt(id: Excerpt, label: string, sha: string) {
     "#L" + n + "-L" + (n + lines.length - 1),
   );
 }
+export function projectPanel(path: string, sha: string) {
+  const code = readFileSync("../../" + path, "utf8").trim();
+  JSON.parse(code);
+  return panel(
+    "Config",
+    path,
+    code,
+    "Checked-in project for " +
+      path.split("/")[1] +
+      ". Resolve paths from the directory containing this file.",
+    sha,
+  );
+}
+
 export function panels({ slug, section }: Item, sha: string) {
   const name = slug.split("/")[1];
   const selection =
@@ -429,23 +450,24 @@ export function panels({ slug, section }: Item, sha: string) {
       (["streaming", "bindings"].includes(project)
         ? "/project-rust.json"
         : "/project.json");
-    if (existsSync("../../" + path)) {
-      const code = readFileSync("../../" + path, "utf8").trim();
-      JSON.parse(code);
-      result.push(
-        panel(
-          "Config",
-          path,
-          code,
-          "Checked-in project for " +
-            project +
-            ". Resolve paths from the directory containing this file.",
-          sha,
-        ),
-      );
-    }
+    if (existsSync("../../" + path)) result.push(projectPanel(path, sha));
   }
   // Append to keep existing example and project-file bookmarks stable.
+  if (
+    [
+      "",
+      "start/overview",
+      "start/quickstart",
+      "examples/native-counter",
+      "primitives/storage",
+    ].includes(slug)
+  ) {
+    result.push(
+      readExcerpt("pyUpdate", "Python", sha),
+      readExcerpt("tsUpdate", "TypeScript", sha),
+      readExcerpt("jsUpdate", "JavaScript", sha),
+    );
+  }
   if (selection === bindings)
     result.push(readExcerpt("jsRoute", "JavaScript", sha));
   if (selection === primitive.streams || slug === "build/streaming") {

@@ -1,15 +1,19 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 "use client";
-import { useState, Fragment } from "react";
+import { use, useState, Fragment } from "react";
 import { ArrowUpRight, Link2, ChevronsUpDown, WrapText } from "lucide-react";
+import { useLanguage } from "./language";
+import { ExampleOrder } from "./outline";
 import type { CodePanel } from "@/lib/model";
 import { InteractiveButton } from "./interactive";
 
 export function SourceExamples({ panels }: { panels: CodePanel[] }) {
-  return panels.map((panel, index) => (
+  const order = use(ExampleOrder);
+  const { language } = useLanguage();
+  return (order.length ? order : panels.map((_, i) => i)).map((index) => (
     <InlineExample
-      key={panel.link}
-      panel={panel}
+      key={index}
+      panel={panels[index].alternatives?.[language.syntax] ?? panels[index]}
       id={"example-code-" + index}
     />
   ));

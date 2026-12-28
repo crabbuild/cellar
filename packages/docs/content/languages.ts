@@ -1,5 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
+import type { Quickstart } from "../lib/model.ts";
+
 // Order matches the published #example-code-N links. These are the runtimes
 // chosen by the bindings example, not restrictions on the SDKs.
 export const languages = [
@@ -35,3 +37,26 @@ export const languages = [
   },
 ] as const;
 export type Language = (typeof languages)[number];
+
+export function counterSteps(
+  language: Language,
+  start: string,
+): Quickstart["steps"] {
+  return [
+    [
+      "Start the " + language.name + " counter from the repository root",
+      start,
+      language.needs + " Wait for the server to print ready.",
+    ],
+    [
+      "Write to alpha in a second terminal",
+      "curl -sS -X POST http://127.0.0.1:9876/bindings/COUNTERS/alpha\ncurl -sS http://127.0.0.1:9876/bindings/COUNTERS/beta",
+      "With fresh state, alpha returns a count of 1 and beta returns 0.",
+    ],
+    [
+      "Restart the server and read alpha through its alias",
+      "curl -sS http://127.0.0.1:9876/bindings/COUNTER_ALIAS/alpha",
+      "Both bindings reach the same Counter cell. Its count is still 1.",
+    ],
+  ];
+}

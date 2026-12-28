@@ -1,5 +1,6 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 "use client";
+import { LanguagePicker } from "./language";
 import { Choice } from "./controls";
 import { InteractiveButton } from "./interactive";
 import { HomeIndex } from "./home-index";
@@ -219,11 +220,11 @@ export function Header() {
   return (
     <header className="site-header" data-home={home}>
       <div className="bar">
-        <Link prefetch={false} className="brand" href="/">
+        <Link prefetch={false} className="brand" href="/" aria-label="Cellar">
           <svg width="32" height="32" aria-hidden>
             <use href="/cellar.svg#cellar-mark" width="32" height="32" />
           </svg>
-          Cellar
+          <span>Cellar</span>
         </Link>
         <nav aria-label="Primary" className="primary">
           {links.map(([name, key]) => (
@@ -243,6 +244,7 @@ export function Header() {
           ))}
         </nav>
         <div className="actions">
+          {!home && <LanguagePicker label="Code language" />}
           <InteractiveButton
             className="search-btn"
             onClick={openSearch}

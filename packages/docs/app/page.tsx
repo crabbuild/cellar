@@ -31,11 +31,7 @@ import "./home.css";
 import { FleetMap } from "@/components/fleet-map";
 import { href } from "@/lib/model";
 import { languages } from "@/content/languages";
-import {
-  HomeLanguage,
-  LanguageLinks,
-  LanguagePicker,
-} from "@/components/home-language";
+import { LanguageLinks, LanguagePicker } from "@/components/language";
 import { bindingCommands, getArticle } from "@/lib/source";
 import { HomeExamples } from "@/components/home-examples";
 import { ArticleTools } from "@/components/copy";
@@ -93,14 +89,6 @@ const icons = {
 };
 
 export default function Home() {
-  return (
-    <HomeLanguage>
-      <Landing />
-    </HomeLanguage>
-  );
-}
-
-function Landing() {
   const handlers = getArticle("languages").panels;
   return (
     <main id="main" className="landing">
