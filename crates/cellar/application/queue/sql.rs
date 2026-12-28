@@ -4,6 +4,20 @@ use super::error;
 use crate::application::storage::{SqlRow, SqlValue};
 use anyhow::Result;
 
+pub(super) const ACTIVE_BATCHES: &str = "SELECT COUNT(DISTINCT lease_id) AS count
+    FROM __sys_queue_messages INDEXED BY __sys_queue_messages_lease
+    WHERE lease_id IS NOT NULL AND leased_until>?";
+
+// Read payloads only for the rows that actually receive the new lease.
+// Expired and purged rows must stay in this ordering for reclamation.
+pub(super) const CANDIDATES: &str = "SELECT seq,enqueued_at,visible_at,attempts,
+        lease_id,lease_generation,leased_until,purge_on_settle
+    FROM __sys_queue_messages
+    WHERE dlq_target IS NULL AND (
+        (purge_on_settle=1 AND (lease_id IS NULL OR leased_until<=?1))
+        OR (purge_on_settle=0 AND visible_at<=?1 AND (lease_id IS NULL OR leased_until<=?1)))
+    ORDER BY visible_at,seq LIMIT ?2";
+
 pub(super) const NEXT_CONSUMER_LEASE: &str = "SELECT leased_until
     FROM __sys_queue_messages INDEXED BY __sys_queue_messages_lease
     WHERE lease_id IS NOT NULL AND leased_until>?
