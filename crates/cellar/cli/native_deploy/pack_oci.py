@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
 import tempfile
 
@@ -18,7 +19,23 @@ BUILD = r"""
 set -eu
 cd /work
 mkdir root
+if [ "$4" != 0 ]; then
+    dd bs="$4" count=1 iflag=fullblock of=bootstrap-sh status=none
+    echo "$5  bootstrap-sh" | sha256sum -c - >&2
+fi
 tar -xf - -C root --numeric-owner
+if [ "$4" != 0 ]; then
+    test ! -L root/bin
+    mkdir -p root/bin
+    test ! -e root/bin/sh && test ! -L root/bin/sh || {
+        echo 'refusing to replace an existing shell' >&2; exit 1;
+    }
+    install -m 755 bootstrap-sh root/bin/sh
+    # The default container entrypoint keeps kwtty alive between commands.
+    if [ ! -e root/bin/sleep ] && [ ! -L root/bin/sleep ]; then
+        ln -s sh root/bin/sleep
+    fi
+fi
 if [ "$3" = user ]; then
     test -f root/usr/bin/setpriv || { echo 'OCI USER requires /usr/bin/setpriv' >&2; exit 1; }
 fi
@@ -110,7 +127,27 @@ def launcher(config):
     return "\n".join(lines)
 
 
-def pack(image, builder, output, size):
+def bootstrap_shell(kernel):
+    """Read one executable from the pinned newc initramfs without extracting paths."""
+    with kernel.open("rb") as stream:
+        data = stream.read(32 * 1024 * 1024)
+        if stream.read(1) or hashlib.sha256(data).hexdigest() != (
+                "462be42ae29e3b0797dbb49fd55bf1a092d8b7f31c4dcd781c42038edd52d61b"):
+            raise ValueError("expected the pinned unkernel.wasm bootstrap kernel")
+    tag = b"unkernel.initrd"
+    archive = memoryview(data)[data.index(tag) + len(tag):]
+    while archive[:6] == b"070701":
+        size = int(bytes(archive[54:62]), 16)
+        name_size = int(bytes(archive[94:102]), 16)
+        name = bytes(archive[110:110 + name_size - 1])
+        archive = archive[(110 + name_size + 3) & ~3:]
+        if name == b"bin/busybox":
+            return bytes(archive[:size])
+        archive = archive[(size + 3) & ~3:]
+    raise ValueError("missing bootstrap shell")
+
+
+def pack(image, builder, output, size, bootstrap_kernel=None):
     if not 32 <= size <= 2048:
         raise ValueError("disk size must be 32 to 2048 MiB")
     if output.exists():
@@ -118,6 +155,7 @@ def pack(image, builder, output, size):
     data, = json.loads(subprocess.check_output(["docker", "image", "inspect", "--", image]))
     if (data["Os"], data["Architecture"]) != ("linux", "arm64"):
         raise ValueError("expected a linux/arm64 image with a working /bin/sh")
+    shell = bootstrap_shell(bootstrap_kernel) if bootstrap_kernel else b""
     script = base64.b64encode(launcher(data["Config"]).encode()).decode()
     cid = subprocess.check_output([
         "docker", "create", "--pull=never", "--network=none", "--platform=linux/arm64",
@@ -127,13 +165,24 @@ def pack(image, builder, output, size):
         with tempfile.NamedTemporaryFile(dir=output.parent) as disk:
             with subprocess.Popen(["docker", "export", cid], stdout=subprocess.PIPE) as source:
                 try:
-                    packed = subprocess.run([
+                    command = [
                         "docker", "run", "--rm", "--pull=never", "--network=none",
                         "--read-only", "--tmpfs", f"/work:rw,nosuid,nodev,noexec,size={size*2+64}m",
                         "--entrypoint=/bin/sh", "-i", "--", builder, "-ec", BUILD,
                         "pack", script, str(size), "user" if identity(data["Config"]) else "root",
-                    ], stdin=source.stdout, stdout=disk, check=False)
-                    if packed.returncode:
+                        str(len(shell)), hashlib.sha256(shell).hexdigest(),
+                    ]
+                    if shell:
+                        # Prefix the export stream with the exact shell bytes.
+                        # The isolated builder verifies them before reading tar.
+                        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=disk) as build:
+                            with build.stdin as pipe:
+                                pipe.write(shell)
+                                shutil.copyfileobj(source.stdout, pipe)
+                        status = build.returncode
+                    else:
+                        status = subprocess.run(command, stdin=source.stdout, stdout=disk).returncode
+                    if status:
                         # The arguments include the image environment.
                         raise RuntimeError("Docker root disk build failed")
                 finally:
@@ -157,6 +206,7 @@ if __name__ == "__main__":
     parser.add_argument("image", help="trusted local linux/arm64 image, preferably by digest")
     parser.add_argument("output", type=Path)
     parser.add_argument("--builder", default="debian:bookworm-slim", help="local builder with mke2fs")
+    parser.add_argument("--bootstrap-kernel", type=Path)
     parser.add_argument("--size-mib", type=int, default=256)
     args = parser.parse_args()
-    print(pack(args.image, args.builder, args.output, args.size_mib))
+    print(pack(args.image, args.builder, args.output, args.size_mib, args.bootstrap_kernel))

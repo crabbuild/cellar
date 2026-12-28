@@ -19,6 +19,7 @@ on:
           - qualification
           - checkpoint-transfer
           - linux-governor
+          - linux-images
           - linux-scale
           - linux-io-endurance
           - linux-kvm
@@ -125,7 +126,7 @@ jobs:
           PYTHON
           timeout 330 "$GITHUB_WORKSPACE/target/debug/examples/unkernel-kvm" smp.wasm "$RUNNER_TEMP/sum"
   unkernel_images:
-    if: inputs.mode == 'qualification' || inputs.mode == 'linux-release' || inputs.mode == 'linux-coverage'
+    if: inputs.mode == 'linux-images' || inputs.mode == 'qualification' || inputs.mode == 'linux-release' || inputs.mode == 'linux-coverage'
     name: Native unkernel images and PDF extraction
     # The sample Dockerfile installs ARM64 packages at build time.
     runs-on: ubuntu-22.04-arm
