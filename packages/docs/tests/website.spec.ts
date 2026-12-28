@@ -733,6 +733,16 @@ test("small diagrams can be read, enlarged, panned and fitted by keyboard", asyn
   const lines = figure.getByRole("list");
   await expect(lines).toBeVisible();
   await expect(lines).toContainText("Caller → Router");
+  const next = figure.getByRole("button", { name: "Next message" });
+  await next.press("Enter");
+  await expect(figure.locator("[aria-current]")).toContainText(
+    "Router → Owner",
+  );
+  await expect(figure.locator("img")).toHaveAttribute("src", /#link-1$/);
+  await figure.getByRole("button", { name: "Previous message" }).click();
+  await expect(figure.locator("[aria-current]")).toContainText(
+    "Caller → Router",
+  );
   await figure.getByRole("button", { name: "Show diagram" }).click();
   await expect(figure.locator("img")).toBeVisible();
   await figure.getByRole("button", { name: "Read as text" }).click();
@@ -877,4 +887,21 @@ test("bucket proof waits for the owner record at the same epoch", async ({
       page.locator("html").evaluate((el) => el.scrollWidth <= innerWidth),
     ).resolves.toBeTruthy();
   }
+});
+
+test("delivery connects each interactive stage to its actor", async ({
+  page,
+}) => {
+  await page.goto("/docs/architecture/async-flow/#step-3");
+  const figure = page.locator("#walkthrough");
+  await expect(figure.locator("svg.flow-picture")).toBeVisible();
+  await expect(figure.locator("#step-3")).toContainText("Consumer transaction");
+  await figure.locator("#step-4").click();
+  await expect(figure.locator(".step-description")).toContainText(
+    "Storage sync",
+  );
+  await figure.locator("#step-5").click();
+  await expect(figure.locator(".step-description")).toContainText(
+    "Subscription checkpoint",
+  );
 });

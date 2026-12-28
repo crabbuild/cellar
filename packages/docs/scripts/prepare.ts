@@ -22,6 +22,9 @@ import { describe, flowSource, layout, render, reader } from "./diagrams.ts";
 import { formatReading, groupTopics, expandable } from "./reading.ts";
 import { quickstarts } from "./quickstarts.ts";
 import { panels } from "./code.ts";
+import { architecture } from "../content/architecture.ts";
+import { referenceFor, type DiagramReference } from "./diagram-references.ts";
+import { architectureSvg } from "./diagram-art.ts";
 import { diagrams } from "../content/diagrams.ts";
 import { tours, recipes } from "../content/paths.ts";
 import {
@@ -98,13 +101,14 @@ function asset(name: string) {
   if (name.endsWith(".svg")) {
     const flow = name.match(/^docs\/diagrams\/(\w+)-flow\.svg$/)?.[1];
     const scene = flow && flows[flow];
-    const source = scene
-      ? render(flowSource(scene))
-      : data
-          .toString()
-          .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "")
-          .replace(/\s(?:on\w+|(?:xlink:)?href)="(?!#)[^"]*"/gi, "");
-    const image = describe(source, scene ? scene.name : name);
+    const spec = architecture[name.split("/").pop()!.slice(0, -4)];
+    const title =
+      data.toString().match(/<title[^>]*>([^<]+)<\/title>/)?.[1] ?? name;
+    if (!scene && !spec) throw Error("Missing web drawing for " + name);
+    const image = scene
+      ? describe(render(flowSource(scene)), scene.name)
+      : describe(architectureSvg(title, spec), title);
+    image.original = repo + "/blob/" + sha + "/" + name;
     illustrations.set(dest, image);
     writeFileSync("public" + dest, image.svg);
   } else writeFileSync("public" + dest, data);
@@ -230,14 +234,24 @@ function graph(
     throw Error("Add an illustration for " + e.slug);
   return { name: "Key points", steps: highlights };
 }
-function draw(code: string, title: string, alt?: string) {
-  const name = createHash("sha256").update(code).digest("hex").slice(0, 16);
-  const src = "/library/" + name + ".svg";
+function draw(
+  code: string,
+  title: string,
+  reference?: DiagramReference,
+  alt?: string,
+) {
   const image = layout(code, title);
+  const name = createHash("sha256")
+    .update(image.svg)
+    .digest("hex")
+    .slice(0, 16);
+  const src = "/library/" + name + ".svg";
   writeFileSync("public" + src, image.svg);
-  return reader(src, image, alt);
+  return reader(src, image, alt, reference);
 }
 async function processPage(e: Entry) {
+  const sourcePanels = panels(e, sha);
+  const reference = referenceFor(e, sourcePanels);
   const headings: Heading[] = [],
     steps: Step[] = [];
   const rows: Step[] = [],
@@ -398,7 +412,9 @@ async function processPage(e: Entry) {
     .stringify(tree)
     .replace(/<img [^>]*src="([^"]+)"[^>]*>/g, (tag, src) => {
       const image = illustrations.get(src);
-      return image ? reader(src, image) : tag;
+      return image
+        ? reader(src, image, undefined, referenceFor(e, sourcePanels, src))
+        : tag;
     })
     .replace(
       /<pre><code(?: class="language-([^"]+)")?>([\s\S]*?)<\/code><\/pre>/g,
@@ -414,7 +430,7 @@ async function processPage(e: Entry) {
         if (lang === "mermaid") {
           return (
             "<figure>" +
-            draw(code, captions.shift() ?? e.title) +
+            draw(code, captions.shift() ?? e.title, reference) +
             "<details><summary>Diagram source</summary><pre><code>" +
             encoded +
             "</code></pre></details></figure>"
@@ -470,7 +486,7 @@ async function processPage(e: Entry) {
       }
     }
   }
-  const samples = panels(e, sha).map(({ code, ...item }, index) => {
+  const samples = sourcePanels.map(({ code, ...item }, index) => {
     if (!tracked.has(item.path)) throw Error("Untracked example " + item.path);
     const symbols = code.match(/\b[a-zA-Z_]\w+(?=\()/g) ?? [];
     tokens.push(...symbols);
@@ -489,7 +505,13 @@ async function processPage(e: Entry) {
       }),
     };
   });
-  const article: Article = { html, headings, scene, panels: samples };
+  const article: Article = {
+    html,
+    headings,
+    scene,
+    panels: samples,
+    diagramReference: reference,
+  };
   if (!e.slug) {
     article.quickstarts = quickstarts(entries);
     for (const choice of article.quickstarts)
@@ -504,7 +526,7 @@ async function processPage(e: Entry) {
   const diagram = diagrams[e.slug];
   if (diagram) {
     const [caption, alt, code] = diagram;
-    article.figure = { caption, html: draw(code, caption, alt) };
+    article.figure = { caption, html: draw(code, caption, reference, alt) };
   }
   write(
     ".generated/" + (e.slug.replaceAll("/", "__") || "index") + ".json",

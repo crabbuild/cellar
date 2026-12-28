@@ -205,8 +205,15 @@ export default async function Docs({ params }: Props) {
   const item = getItem((await params).slug);
   if (!item) notFound();
   const { slug, section, title, summary, source } = item;
-  const { scene, headings, html, panels, figure, quickstarts } =
-    getArticle(slug);
+  const {
+    scene,
+    headings,
+    html,
+    panels,
+    figure,
+    quickstarts,
+    diagramReference,
+  } = getArticle(slug);
   const siblings = children(section);
   const landing = slug === section;
   const peers = landing
@@ -282,6 +289,18 @@ export default async function Docs({ params }: Props) {
         <DiagramSources topic="rpc" />
       )}
       {visual && scene.failure && <Explorer scene={scene} />}
+      {diagramReference &&
+        (visual || scene.failure) &&
+        ![
+          "architecture/multi-raft",
+          "durability/quorum",
+          "durability/s3",
+        ].includes(slug) && (
+          <div className="diagram-sources">
+            Source{" "}
+            <a href={diagramReference.link}>{diagramReference.label} ↗</a>
+          </div>
+        )}
     </div>
   );
   const views: View[] = [];

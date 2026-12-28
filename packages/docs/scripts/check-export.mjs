@@ -4,7 +4,7 @@ import { readFileSync, existsSync, statSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { href } from "../lib/model.ts";
-const { pages } = JSON.parse(
+const { pages, sha } = JSON.parse(
   readFileSync(".generated/index-data.json", "utf8"),
 );
 const routes = ["/", ...pages.map((p) => href(p.slug))];
@@ -18,7 +18,7 @@ const assets = new Set();
 let max = 0;
 let longestParagraph = 0;
 const sizes = new Map();
-const diagrams = new Set();
+const diagrams = new Map();
 for (const route of routes) {
   const file = join("out", route, "index.html");
   if (!existsSync(file)) {
@@ -57,10 +57,18 @@ for (const route of routes) {
       !(Number(img.attr("height")) > 0) ||
       figure.find("[data-zoom]").attr("href") !== src ||
       !figure.find("[data-switch]").length ||
+      !figure
+        .find("[data-reference]")
+        .attr("href")
+        ?.includes("/blob/" + sha + "/") ||
+      figure.find("[data-hop]").length !== 2 ||
       !figure.find('[role="listitem"]').text().trim()
     )
       errors.add("Incomplete illustration " + src + " on " + route);
-    diagrams.add(src);
+    const rows = figure.find('[role="listitem"]').length;
+    if (diagrams.has(src) && diagrams.get(src) !== rows)
+      errors.add("Inconsistent diagram steps " + src);
+    diagrams.set(src, rows);
   });
   if ($(".reading-more :is(h1,h2,h3,h4,h5,h6)[id]").length)
     errors.add("A section heading starts inside collapsed content " + route);
@@ -180,6 +188,10 @@ for (const file of readdirSync("out/library").filter((name) =>
   const $ = load(readFileSync(join("out", path), "utf8"), { xml: true });
   if (
     !diagrams.has(path) ||
+    $("[id^=link-]").length !== diagrams.get(path) ||
+    Array.from({ length: diagrams.get(path) }, (_, i) => i).some(
+      (i) => $("#link-" + i).length !== 1,
+    ) ||
     !$("svg > title").text().trim() ||
     !$("svg > desc").text().trim() ||
     $("script, foreignObject").length

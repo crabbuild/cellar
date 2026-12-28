@@ -12,6 +12,35 @@ function setMode(figure: HTMLElement, text: boolean) {
     : "Read as text";
 }
 
+// The SVG fragment and the selected text row use the same edge order.
+// Keep scroll changes inside the reader so the page itself stays still.
+function follow(figure: HTMLElement, delta: number) {
+  const rows = figure.querySelectorAll<HTMLElement>('[role="listitem"]');
+  const i =
+    (Number(figure.dataset.index ?? 0) + delta + rows.length) % rows.length;
+  figure.dataset.index = String(i);
+  figure.querySelector("[aria-current]")?.removeAttribute("aria-current");
+  const row = rows[i];
+  row.setAttribute("aria-current", "true");
+  const label = row.querySelector(".connection-path")!.textContent;
+  const detail = row.querySelector(".diagram-detail")?.textContent;
+  figure.querySelector(".connection-index")!.textContent =
+    i + 1 + " / " + rows.length;
+  figure.querySelector(".connection-copy")!.textContent =
+    label + (detail ? " · " + detail : "");
+  const image = figure.querySelector("img")!;
+  const src = figure.querySelector("[data-zoom]")!.getAttribute("href");
+  image.src = src + "#link-" + i;
+  const list = row.parentElement!;
+  if (list.clientHeight) {
+    const offset =
+      row.getBoundingClientRect().top - list.getBoundingClientRect().top;
+    if (offset < 0 || offset + row.offsetHeight > list.clientHeight) {
+      list.scrollTop += offset - (list.clientHeight - row.offsetHeight) / 2;
+    }
+  }
+}
+
 export function DiagramViewer() {
   const dialog = useRef<HTMLDialogElement>(null);
   const viewport = useRef<HTMLDivElement>(null);
@@ -38,15 +67,24 @@ export function DiagramViewer() {
     });
     for (const figure of document.querySelectorAll<HTMLElement>(".diagram")) {
       figure.querySelector<HTMLButtonElement>("[data-switch]")!.hidden = false;
+      const bar = figure.querySelector<HTMLElement>(".trace-bar")!;
+      if (figure.querySelectorAll('[role="listitem"]').length > 1)
+        bar.hidden = false;
       resize.observe(figure);
     }
     function click(event: MouseEvent) {
       if (!(event.target instanceof Element)) return;
+      const hop = event.target.closest<HTMLElement>("[data-hop]");
+      if (hop) {
+        follow(hop.closest<HTMLElement>(".diagram")!, Number(hop.dataset.hop));
+        return;
+      }
       const toggle = event.target.closest("[data-switch]");
       if (toggle) {
         const figure = toggle.closest<HTMLElement>(".diagram")!;
         figure.dataset.chosen = "true";
         setMode(figure, figure.dataset.mode !== "text");
+        if (figure.dataset.index) follow(figure, 0);
         return;
       }
       if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)

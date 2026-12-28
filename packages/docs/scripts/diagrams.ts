@@ -1,4 +1,6 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+import { illustrate, glyph } from "./diagram-art.ts";
+import type { DiagramReference } from "./diagram-references.ts";
 import { load } from "cheerio";
 import { renderMermaidSVG } from "beautiful-mermaid";
 import type { Scene } from "../lib/model.ts";
@@ -10,6 +12,7 @@ type Illustration = {
   height: number;
   smallest: number;
   title: string;
+  original?: string;
   rows: Row[];
   kind: "sequence" | "flow" | "illustration";
 };
@@ -138,6 +141,7 @@ export function describe(svg: string, name: string): Illustration {
   // Use the layout's actual endpoints and branch labels. Note and block
   // elements are painted in separate layers, so restore their reading order.
   $(".edge[data-from]").each((_, el) => {
+    $(el).attr("id", "link-" + rows.length);
     const a = el.attribs;
     const start = a["data-arrow-start"] === "true";
     const end = a["data-arrow-end"] === "true";
@@ -153,6 +157,10 @@ export function describe(svg: string, name: string): Illustration {
   messages.sort((a, b) => Number($(a).attr("y")) - Number($(b).attr("y")));
   for (const el of messages) {
     const parent = $(el).parent();
+    (parent.children("text").length > 1 ? $(el) : parent).attr(
+      "id",
+      "link-" + rows.length,
+    );
     const detail = $(el).text().trim();
     const path = parent.hasClass("message")
       ? label(parent.attr("data-from")!) +
@@ -194,17 +202,7 @@ export function describe(svg: string, name: string): Illustration {
         .join(". "),
     );
   }
-  // Short message labels have room inside the 140-unit actor spacing.
-  // Use the actual enlarged type when deciding whether to show the SVG.
-  if (
-    !authored &&
-    messages.length &&
-    messages.every(
-      (el) => $(el).parent().hasClass("message") && $(el).text().length <= 19,
-    )
-  ) {
-    $(".message text[font-size='11']").attr("font-size", "12.5");
-  }
+  if (!authored) illustrate($, width, height, messages.length > 0);
   const sizes = $("text")
     .toArray()
     .map((el) => Number($(el).attr("font-size")))
@@ -212,9 +210,9 @@ export function describe(svg: string, name: string): Illustration {
   return {
     svg: authored ? themeIllustration($.xml()) : $.xml(),
     kind: authored ? "illustration" : messages.length ? "sequence" : "flow",
-    width: Math.ceil(width),
-    height: Math.ceil(height),
-    smallest: Math.min(authored ? 11 : 13, ...sizes),
+    width: authored ? Math.ceil(width) : Number(root.attr("width")),
+    height: authored ? Math.ceil(height) : Number(root.attr("height")),
+    smallest: Math.min(authored && !$(".lane").length ? 11 : 14, ...sizes),
     title,
     rows,
   };
@@ -225,16 +223,26 @@ const escape = (s: string) =>
 
 // Shared by hand-written walkthroughs and imported Markdown. Use phrasing
 // elements so a standalone Markdown image remains valid inside a paragraph.
-export function reader(src: string, image: Illustration, alt?: string) {
+export function reader(
+  src: string,
+  image: Illustration,
+  alt?: string,
+  reference?: DiagramReference,
+) {
   const { width, height, smallest, title, rows, kind } = image;
   const first = rows[0];
   const description =
     alt || [title, first.path, first.detail].filter(Boolean).join(" · ");
   const lines = rows
     .map(
-      ({ path, detail }) =>
-        '<span role="listitem"><span>' +
+      ({ path, detail }, index) =>
+        '<span role="listitem"' +
+        (index === 0 ? ' aria-current="true"' : "") +
+        '><span class="connection-icon" aria-hidden="true">' +
+        glyph(path) +
+        '</span><span><span class="connection-path">' +
         escape(path) +
+        "</span>" +
         (detail
           ? '<span class="diagram-detail">' + escape(detail) + "</span>"
           : "") +
@@ -243,7 +251,9 @@ export function reader(src: string, image: Illustration, alt?: string) {
     .join("");
   // Avoid scaling a three-step sketch up to poster size. The cap still
   // gives a 10px label 14px at full width, above the text-view threshold.
-  const maxHeight = Math.min(510, Math.ceil(height * 1.4));
+  const maxHeight = Math.min(540, Math.ceil(height * 1.4));
+  const unit =
+    kind === "sequence" ? "message" : kind === "flow" ? "connection" : "path";
   return `<span class="diagram" data-kind="${kind}" data-min-font="${smallest}" style="--figure-height:${maxHeight}px">
     <a href="${escape(src)}" data-zoom aria-haspopup="dialog" aria-label="Enlarge diagram · ${escape(description)}">
       <span class="diagram-open">Enlarge <span aria-hidden="true">↗</span></span>
@@ -251,6 +261,22 @@ export function reader(src: string, image: Illustration, alt?: string) {
     </a>
     <button type="button" data-switch hidden>Read as text</button>
     <span class="diagram-lines" role="list" aria-label="${escape(title)}" tabindex="0">${lines}</span>
+    <span class="trace-bar" hidden>
+      <button type="button" data-hop="-1" aria-label="Previous ${unit}">←</button>
+      <span aria-live="polite" aria-atomic="true">
+        <span class="connection-index">1 / ${rows.length}</span>
+        <span class="connection-copy">${escape(first.path)}${first.detail ? " · " + escape(first.detail) : ""}</span>
+      </span>
+      <button type="button" data-hop="1" aria-label="Next ${unit}">→</button>
+    </span>
+    ${
+      reference || image.original
+        ? `<span class="drawing-links">
+      ${reference ? '<a data-reference href="' + escape(reference.link) + '">' + escape(reference.label) + " ↗</a>" : ""}
+      ${image.original ? '<a href="' + escape(image.original) + '">Original drawing ↗</a>' : ""}
+      </span>`
+        : ""
+    }
   </span>`;
 }
 
@@ -265,6 +291,6 @@ export function layout(code: string, title: string) {
   if (JSON.stringify(original.rows) !== JSON.stringify(stacked.rows))
     throw Error("Reflow changed the connections in " + title);
   const font = (diagram: Illustration) =>
-    diagram.smallest * Math.min(320 / diagram.width, 510 / diagram.height);
+    diagram.smallest * Math.min(320 / diagram.width, 540 / diagram.height);
   return font(stacked) > font(original) ? stacked : original;
 }

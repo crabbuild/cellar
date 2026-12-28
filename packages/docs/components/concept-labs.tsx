@@ -1,6 +1,33 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 "use client";
 
+import { RouteLine } from "./route-line";
+import {
+  Database,
+  ReceiptText,
+  CircleCheck,
+  Box,
+  Send,
+  Radio,
+  ListOrdered,
+  Inbox as InTray,
+  Clock3,
+  ArrowDown,
+  Repeat2,
+  KeyRound,
+  Server,
+  LockKeyhole,
+  Cloud,
+  Archive,
+  Activity,
+  Timer,
+  Package,
+  Layers,
+  User,
+  Crown,
+  Map,
+  Cable,
+} from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { InteractiveButton as Button, useInteractive } from "./interactive";
 
@@ -111,26 +138,36 @@ export function CellPlacement() {
           </Button>
         ))}
       </div>
+      <RouteLine
+        name="Example range lookup"
+        stops={[
+          {
+            icon: Box,
+            label: "Cart " + (selected + 1),
+            detail: "Named cell",
+            state: "active",
+          },
+          {
+            icon: Map,
+            label: "Directory",
+            detail: "Group " + (group + 1),
+            state: "active",
+          },
+          {
+            icon: Crown,
+            label: "Leader " + "ABC"[group],
+            detail: 12 / count + " cells",
+            state: "done",
+          },
+        ]}
+      />
       <svg viewBox="0 0 480 134" aria-hidden="true">
-        {sequence(6).map((i) => (
-          <path
-            key={i}
-            d={
-              "M" +
-              (40 + 80 * i) +
-              " 0 C" +
-              (40 + 80 * i) +
-              " 42 " +
-              (80 + 160 * (i % count)) +
-              " 24 " +
-              (80 + 160 * (i % count)) +
-              " 72"
-            }
-            fill="none"
-            stroke={selected % 6 === i ? blue : "var(--dot)"}
-            strokeWidth={selected % 6 === i ? 3 : 1.5}
-          />
-        ))}
+        <path
+          d={"M400 0v25H" + (80 + 160 * group) + "v37"}
+          stroke={blue}
+          fill="none"
+          strokeWidth="2"
+        />
         {sequence(3).map((i) => (
           <g key={i} transform={"translate(" + (80 + 160 * i) + " 66)"}>
             <rect
@@ -170,6 +207,28 @@ export function Skew() {
         </>
       }
     >
+      <RouteLine
+        name="Distribution of write traffic"
+        stops={[
+          {
+            icon: Box,
+            label: "Hot cell",
+            detail: hot + "% of writes",
+            state: "active",
+          },
+          {
+            icon: Server,
+            label: "Owner A",
+            detail: (hot + rest).toFixed(1) + "% total",
+            state: "active",
+          },
+          {
+            icon: Layers,
+            label: "Other nodes",
+            detail: rest.toFixed(1) + "% each",
+          },
+        ]}
+      />
       <div className="paired">
         <Range label="Nodes" min={2} max={6} value={hosts} change={setHosts} />
         <Range
@@ -278,6 +337,29 @@ export function Lifetimes() {
           d={"M" + (178 + 54 * tick) + " 0v200"}
         />
       </svg>
+      <RouteLine
+        name="Request lifetime"
+        stops={[
+          {
+            icon: Layers,
+            label: "Generation",
+            detail: tick >= 3 ? "B serves" : "A serves",
+            state: "active",
+          },
+          {
+            icon: Send,
+            label: "Response",
+            detail: tick === 0 ? "Idle" : tick === 1 ? "In flight" : "Sent",
+            state: tick > 1 ? "done" : "active",
+          },
+          {
+            icon: Clock3,
+            label: "wait_until",
+            detail: tick === 0 ? "Idle" : tick < 4 ? "Running" : "Finished",
+            state: tick >= 4 ? "done" : tick ? "active" : undefined,
+          },
+        ]}
+      />
       <Range label="Deployment timeline" max={5} value={tick} change={move} />
     </Lab>
   );
@@ -286,11 +368,63 @@ export function Lifetimes() {
 export function Receipts() {
   const [amount, set] = useState(10),
     [saved, save] = useState<number | null>(null);
+  const [outcome, record] = useState<"new" | "saved" | "replay" | "conflict">(
+    "new",
+  );
   const [result, show] = useState(
     "Send a credit. Retry it, then change the amount under the same request ID.",
   );
   return (
     <Lab id="receipts" title="Can the same credit run twice?" result={result}>
+      <RouteLine
+        name="Check the request before writing"
+        stops={[
+          {
+            icon: User,
+            label: "Credit r7",
+            detail: "Delta +" + amount,
+            state: "active",
+          },
+          {
+            icon: KeyRound,
+            label: "Receipt",
+            detail:
+              outcome === "new"
+                ? "Look up r7"
+                : outcome === "saved"
+                  ? "Inserted"
+                  : outcome === "replay"
+                    ? "Same input"
+                    : "Mismatch",
+            state:
+              outcome === "conflict"
+                ? "blocked"
+                : outcome === "new"
+                  ? "active"
+                  : "done",
+          },
+          {
+            icon: ReceiptText,
+            label: "Result",
+            detail: {
+              new: "Waiting",
+              saved: "Committed",
+              replay: "Replayed",
+              conflict: "Conflict",
+            }[outcome],
+            state:
+              outcome === "new"
+                ? undefined
+                : outcome === "conflict"
+                  ? "blocked"
+                  : "done",
+          },
+        ]}
+      />
+      <div className="lab-caption">
+        <Database size={16} />
+        One SQLite transaction
+      </div>
       <div className="ledger">
         <div>
           Balance<strong>+{saved ?? 0}</strong>
@@ -305,22 +439,31 @@ export function Receipts() {
         max={50}
         step={5}
         value={amount}
-        change={set}
+        change={(value) => {
+          set(value);
+          record("new");
+          show(
+            "Send r7 to compare the requested delta with any stored receipt.",
+          );
+        }}
       />
       <div className="lab-actions">
         <Button
           onClick={() => {
             if (saved === null) {
               save(amount);
+              record("saved");
               show(
                 "One transaction saved the balance and receipt for r7. Imagine the response was lost.",
               );
-            } else
+            } else {
+              record(amount === saved ? "replay" : "conflict");
               show(
                 amount === saved
                   ? "Replayed the receipt for r7. The balance is unchanged."
                   : "Conflict. The input differs from the receipt for r7. Use a fresh ID for a new credit.",
               );
+            }
           }}
         >
           Send r7
@@ -328,6 +471,7 @@ export function Receipts() {
         <Button
           onClick={() => {
             save(null);
+            record("new");
             set(10);
             show("The account is empty. Send a credit.");
           }}
@@ -343,68 +487,87 @@ export function Inbox() {
   const [phase, set] = useState(0);
 
   const state = [
-    "Order and outbox saved together. The projection has no copy yet.",
+    "Order and outbox committed together. The dispatcher appended the event and a consumer leased the batch.",
     "The consumer committed its effect and inbox receipt, then synced. The batch still needs acknowledgement.",
-    "The lease expired. Redelivery finds the inbox receipt, so the projection stays at one order.",
+    "The ACK never arrived. The lease expired and the new batch found the inbox receipt. The projection stays at one order.",
     "The consumer acknowledged the current batch. This delivery is settled.",
   ];
-  const rows = [
-    ["Source", "Order #8", "Outbox #8"],
-    ["Consumer", "Projection +1", "Inbox #8"],
-    [
-      "Subscription",
-      phase === 3 ? "Settled" : phase === 2 ? "New lease" : "Batch #1",
-      phase === 3 ? "ACK" : "Pending",
-    ],
-  ];
+  const delivered = phase > 0,
+    settled = phase === 3;
   return (
     <Lab id="inbox" title="Lose an acknowledgement" result={state[phase]}>
-      <svg
-        viewBox="0 0 480 201"
-        role="img"
-        aria-label={
-          "Order 8. Projection count " +
-          Number(phase > 0) +
-          ". " +
-          rows[2].slice(1).join(", ")
-        }
-      >
-        {rows.map(([label, left, right], i) => (
-          <g key={label} transform={"translate(0 " + (i * 72 + 2) + ")"}>
-            <text y="33">{label}</text>
-            <rect
-              x="135"
-              width="340"
-              height="52"
-              rx="10"
-              fill={soft}
-              stroke={
-                i === 1 && !phase
-                  ? muted
-                  : i === 2 && phase < 3
-                    ? warning
-                    : green
-              }
-              strokeDasharray={i === 1 && !phase ? "5 5" : ""}
-            />
-            <path d="M310 7V45" stroke="var(--dot)" />
-            <text textAnchor="middle" x="222" y="33">
-              {i === 1 && !phase ? "No effect" : left}
-            </text>
-            <text textAnchor="middle" x="392" y="33">
-              {i === 1 && !phase ? "Empty" : right}
-            </text>
-            {i < 2 && (
-              <path
-                d="M300 52v18m-6 -6l6 6 6-6"
-                fill="none"
-                stroke={blue}
-                strokeWidth="2"
-              />
-            )}
-          </g>
-        ))}
-      </svg>
+      <div className="delivery-map">
+        <div className="atomic-pair">
+          <strong>
+            <Database />
+            Source transaction
+          </strong>
+          <span>Order #8</span>
+          <span>Outbox event</span>
+        </div>
+        <ArrowDown aria-hidden />
+        <RouteLine
+          name="Event delivery"
+          stops={[
+            { icon: Send, label: "Dispatch", detail: "Append", state: "done" },
+            { icon: Radio, label: "Stream", detail: "Order #8", state: "done" },
+            {
+              icon: Repeat2,
+              label: "Batch",
+              detail: settled
+                ? "Settled"
+                : phase === 2
+                  ? "New lease"
+                  : "Leased",
+              state: settled ? "done" : phase === 2 ? "blocked" : "active",
+            },
+          ]}
+        />
+        <ArrowDown aria-hidden />
+        <div className="atomic-pair" data-pending={!delivered}>
+          <strong>
+            <InTray />
+            Consumer transaction
+          </strong>
+          <span>
+            {phase === 2
+              ? "Duplicate #8"
+              : delivered
+                ? "Inbox #8"
+                : "Inbox empty"}
+          </span>
+          <span>Orders · {Number(delivered)}</span>
+        </div>
+        <RouteLine
+          name="Settle the subscription"
+          stops={[
+            {
+              icon: Database,
+              label: "Sync",
+              detail: delivered ? "Durable" : "Pending",
+              state: delivered ? "done" : undefined,
+            },
+            {
+              icon: CircleCheck,
+              label: "ACK",
+              detail: settled ? "Accepted" : phase === 2 ? "Retry" : "Pending",
+              state: settled
+                ? "done"
+                : phase === 2
+                  ? "blocked"
+                  : delivered
+                    ? "active"
+                    : undefined,
+            },
+            {
+              icon: ListOrdered,
+              label: "Checkpoint",
+              detail: settled ? "Advanced" : "Unchanged",
+              state: settled ? "done" : undefined,
+            },
+          ]}
+        />
+      </div>
       <div className="lab-actions">
         <Button disabled={phase !== 0} onClick={() => set(1)}>
           Deliver &amp; sync
@@ -442,7 +605,7 @@ export function Queue() {
       title="Route a failed job"
       result={
         done
-          ? "Acknowledged. Keep a receipt in case this message arrives again."
+          ? "The queue-effects counter committed the increment and job key together. The consumer then acknowledged the message."
           : dead
             ? "Job 12 moved to the dead-letter queue. Inspect the failure before replaying."
             : "Attempt " +
@@ -450,6 +613,36 @@ export function Queue() {
               " of 3. This example allows two retries and has a dead-letter destination."
       }
     >
+      <RouteLine
+        name="Queue consumer"
+        stops={[
+          { icon: InTray, label: "JOBS", detail: "Job 12", state: "active" },
+          {
+            icon: Package,
+            label: "Consumer",
+            detail: done
+              ? "Succeeded"
+              : dead
+                ? "Exhausted"
+                : "Try " + (failures + 1) + " of 3",
+            state: done ? "done" : dead ? "blocked" : "active",
+          },
+          {
+            icon: dead ? Archive : ReceiptText,
+            label: dead ? "DEAD" : "Counter",
+            detail: done ? "Key saved" : dead ? "Job 12" : "Await effect",
+            state: done ? "done" : dead ? "blocked" : undefined,
+          },
+        ]}
+      />
+      <div className="lab-caption">
+        <Repeat2 size={16} />
+        {dead
+          ? "Retries exhausted"
+          : done
+            ? "increment_once → ack()"
+            : "On failure · retry after 1 s"}
+      </div>
       <ol className="attempts">
         {["First delivery", "Retry 1", "Retry 2", "Dead letter"].map(
           (label, i) => (
@@ -497,14 +690,37 @@ export function Alarm() {
       title="Wake a cell at its deadline"
       result={
         processed
-          ? "The handler saved completion for occurrence 17. A retry should check that receipt before repeating any effect."
+          ? "The handler saved completion for job 17. A retry should check that receipt before repeating any effect."
           : time < 5
-            ? "Occurrence 17 is stored. It becomes due in " +
+            ? "Job 17 is stored. It becomes due in " +
               (5 - time) +
               (time === 4 ? " minute." : " minutes.")
-            : "Occurrence 17 is due. Delivery can run late. The original occurrence ID still identifies the work."
+            : "Job 17 is due. Delivery can run late. The stored job ID still identifies the work."
       }
     >
+      <RouteLine
+        name="Alarm delivery"
+        stops={[
+          {
+            icon: Database,
+            label: "Job 17",
+            detail: "Persisted",
+            state: "done",
+          },
+          {
+            icon: Timer,
+            label: "Alarm",
+            detail: processed ? "Delivered" : time < 5 ? "Scheduled" : "Due",
+            state: processed ? "done" : "active",
+          },
+          {
+            icon: ReceiptText,
+            label: "Receipt",
+            detail: processed ? "done = 17" : "Pending",
+            state: processed ? "done" : undefined,
+          },
+        ]}
+      />
       <div className="paired">
         <svg
           viewBox="0 0 160 160"
@@ -545,7 +761,7 @@ export function Alarm() {
           <circle cx="80" cy="146" r="6" fill={warning} />
         </svg>
         <div>
-          <strong>Due at +5 min</strong>
+          <strong>Example deadline · +5 min</strong>
           <div className="lab-actions">
             <Button
               disabled={processed || time === 10}
@@ -588,6 +804,30 @@ export function BufferLab() {
             : "Empty. The reader waits for the next chunk."
       }
     >
+      <RouteLine
+        name="Backpressure in an example four-slot stream"
+        stops={[
+          {
+            icon: Send,
+            label: "Producer",
+            detail: size === 4 ? "Blocked" : "Can write",
+            state: size === 4 ? "blocked" : "active",
+          },
+          {
+            icon: Layers,
+            label: "Buffer",
+            detail: size + " / 4 slots",
+            state: size === 4 ? "blocked" : "active",
+          },
+          {
+            icon: Cable,
+            label: "Reader",
+            detail: size ? "Next #" + (read + 1) : "Waiting",
+            state: size ? "done" : undefined,
+          },
+        ]}
+      />
+      <div className="lab-caption">Example capacity · four chunks</div>
       <div className="lab-actions">
         <Button disabled={size === 4} onClick={() => write(written + 1)}>
           Write chunk
@@ -666,6 +906,30 @@ export function Recovery() {
           : recoverySteps[step][1]
       }
     >
+      <RouteLine
+        name="Recover before serving"
+        stops={[
+          {
+            icon: Cloud,
+            label: "History",
+            detail: step ? "Recovered" : "Missing",
+            state: step ? "done" : "blocked",
+          },
+          {
+            icon: Server,
+            label: "New owner",
+            detail:
+              step < 2 ? "No lease" : step === 2 ? "Authorized" : "Activated",
+            state: step >= 2 ? "done" : "blocked",
+          },
+          {
+            icon: step === 4 ? Activity : LockKeyhole,
+            label: "Ingress",
+            detail: step === 4 ? "Open" : "Held",
+            state: step === 4 ? "done" : "blocked",
+          },
+        ]}
+      />
       <div className="checks">
         {recoverySteps.map(([name], i) => (
           <Button
@@ -694,13 +958,21 @@ export function ArchiveChart({
   image: boolean;
   archive: boolean;
 }) {
-  const marks = [commit, commit && image, commit && image && archive];
+  const published = commit && image;
+  const covered = published && archive;
+  // This example assumes a matching receipt once the image is published.
+  const marks = [commit, published, covered, covered];
   return (
     <svg
       className="archive-chart"
-      viewBox="0 0 470 163"
+      viewBox="0 0 470 207"
       role="img"
-      aria-label={["Committed", "Published", "Verified in S3"]
+      aria-label={[
+        "Committed",
+        "Published",
+        "Verified in S3",
+        "Reply permitted",
+      ]
         .map((name, i) => name + " through " + (marks[i] ? 42 : 41))
         .join(". ")}
     >
@@ -709,7 +981,7 @@ export function ArchiveChart({
           {38 + i}
         </text>
       ))}
-      {["Raft log", "Cell image", "S3 coverage"].map((name, i) => (
+      {["Raft log", "Cell image", "S3 coverage", "S3 reply"].map((name, i) => (
         <g key={name} transform={"translate(0 " + (34 + 44 * i) + ")"}>
           <text y="21">{name}</text>
           {sequence(5).map((j) => (
@@ -719,18 +991,26 @@ export function ArchiveChart({
               width="53"
               height="29"
               rx="5"
-              fill={j === 4 && !marks[i] ? soft : i === 2 ? green : blue}
+              fill={j === 4 && !marks[i] ? soft : i >= 2 ? green : blue}
               opacity={j === 4 ? 1 : 0.62}
             />
           ))}
+          <text
+            x="430"
+            y="21"
+            textAnchor="middle"
+            fill={marks[i] ? "var(--paper)" : warning}
+          >
+            {marks[i] ? "✓" : "–"}
+          </text>
         </g>
       ))}
       <rect
         x="398"
         y="1"
         width="65"
-        height="160"
-        stroke={marks[2] ? green : warning}
+        height="204"
+        stroke={covered ? green : warning}
         strokeDasharray="5 4"
         strokeWidth="2"
         fill="none"

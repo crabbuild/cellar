@@ -156,14 +156,27 @@ function AsyncDelivery({ index, error }: State) {
         error ? warn : index >= 2 ? green : faint,
         145,
       )}
-      <text x="236" y="106" textAnchor="end">
-        Batch 8
+      <text x="212" y="110">
+        {index < 2
+          ? "Event"
+          : index < 4
+            ? "Batch"
+            : error
+              ? "Retry?"
+              : "Synced"}
       </text>
     </>
   );
 }
 function Deployment({ index, error }: State) {
-  const steps = ["Build", "Verify", "Publish", "Install", "Qualify", "Retain"];
+  const steps = [
+    "Build",
+    "Verify",
+    "Publish",
+    "Install",
+    "Roll out",
+    "Observe",
+  ];
   return (
     <>
       {["Package", "Deployment"].map((label, row) => (
@@ -236,11 +249,12 @@ function Recovery({ index, error }: State) {
             rx="4"
             fill={error && i === 3 ? warn : index > 1 ? green : faint}
           />
-          {error && i === 3 && (
-            <text x="377" y="20" fill="var(--paper)">
-              Gap
-            </text>
-          )}
+          <text x="105" y="21" fill={index > 0 ? "var(--paper)" : ink}>
+            Entry {39 + i}
+          </text>
+          <text x="377" y="21" fill={index > 1 ? "var(--paper)" : ink}>
+            {error && i === 3 ? "Gap" : index > 1 ? "Restored" : "Waiting"}
+          </text>
         </g>
       ))}
     </>
@@ -287,7 +301,7 @@ function Shutdown({ index, error }: State) {
 const pictures: Partial<Record<string, React.ComponentType<State>>> = {
   "Request routing": Routing,
   "Write durability": Write,
-  "Asynchronous delivery": AsyncDelivery,
+  "Event delivery": AsyncDelivery,
   "Native deployment": Deployment,
   "Recovery and startup": Recovery,
   "Graceful shutdown": Shutdown,
@@ -311,7 +325,7 @@ export function FlowPicture({
           <Picture index={index} error={error} />
         </svg>
       )}
-      <div className="flow-choices">
+      <div className="flow-choices" data-error={error}>
         {scene.steps.map((step, i) => (
           <Button
             key={step.label}
@@ -319,8 +333,13 @@ export function FlowPicture({
             aria-pressed={index === i}
             onClick={() => select(i)}
           >
-            <span>{i + 1}</span>
-            {step.label}
+            <span aria-hidden="true" className="stage-index">
+              {error && index === i ? "!" : i < index ? "✓" : i + 1}
+            </span>
+            <span>
+              <small>{step.actor}</small>
+              {step.label}
+            </span>
           </Button>
         ))}
       </div>

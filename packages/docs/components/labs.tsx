@@ -5,6 +5,10 @@ import { useState } from "react";
 import {
   Database,
   HardDrive,
+  FileStack,
+  LockKeyhole,
+  Send,
+  FolderOpen,
   Map,
   Crown,
   ScrollText,
@@ -393,6 +397,29 @@ export function StorageLab({ mode }: { mode: "local" | "bucket" | "fleet" }) {
       <div className="lab-body">
         {local ? (
           <>
+            <RouteLine
+              name="Local state"
+              stops={[
+                {
+                  icon: Box,
+                  label: "Counter",
+                  detail: beta ? "beta" : "alpha",
+                  state: "active",
+                },
+                {
+                  icon: FolderOpen,
+                  label: "State root",
+                  detail: "Local disk",
+                  state: "active",
+                },
+                {
+                  icon: Database,
+                  label: "SQLite",
+                  detail: "count = " + (beta ? other : count),
+                  state: "done",
+                },
+              ]}
+            />
             <div className="replicas">
               {[count, other].map((n, i) => (
                 <InteractiveButton
@@ -446,25 +473,57 @@ export function StorageLab({ mode }: { mode: "local" | "bucket" | "fleet" }) {
           </>
         ) : (
           <>
-            <div className="gate-row">
-              <span data-ok>
-                <Database />
-                SQLite
-              </span>
-              <ArrowRight />
+            <RouteLine
+              name="Write proof"
+              stops={[
+                {
+                  icon: Database,
+                  label: "SQLite",
+                  detail: "Committed",
+                  state: "done",
+                },
+                {
+                  icon: FileStack,
+                  label: "LTX",
+                  detail: "WAL capture",
+                  state: "done",
+                },
+                {
+                  icon: valid ? Send : LockKeyhole,
+                  label: "Owner",
+                  detail: valid ? "Current" : "Fenced",
+                  state: valid ? "active" : "blocked",
+                },
+              ]}
+            />
+            <div className="proof-lanes">
               {fleet && (
                 <>
-                  <span data-ok={peer}>
+                  <div data-ok={peer}>
                     <HardDrive />
-                    Peer log
-                  </span>
-                  <b>or</b>
+                    Follower log
+                    <strong>
+                      {peer ? "All disks synced" : "Sync pending"}
+                    </strong>
+                  </div>
+                  <span>or</span>
                 </>
               )}
-              <span data-ok={upload}>
+              <div data-ok={upload && valid}>
                 <Cloud />
                 Bucket
-              </span>
+                <strong>
+                  {!upload
+                    ? "Upload pending"
+                    : valid
+                      ? "Owner verified"
+                      : "Stale epoch"}
+                </strong>
+              </div>
+            </div>
+            <div className="lab-caption" data-open={ok}>
+              {ok ? <Send size={17} /> : <LockKeyhole size={17} />}Output gate ·{" "}
+              {ok ? "Release" : "Hold"}
             </div>
             <div className="toggles">
               {fleet && (

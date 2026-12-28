@@ -243,3 +243,108 @@
     display: none;
   }
 }
+.lab-caption,
+.atomic-pair strong,
+.proof-lanes,
+.proof-lanes > div {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 8px;
+}
+.lab-caption {
+  font-size: 0.9375rem;
+  color: var(--muted);
+  margin: 10px auto;
+}
+.lab-caption[data-open="false"] {
+  color: var(--warning);
+}
+.lab-caption[data-open="true"] {
+  color: var(--green);
+}
+.proof-lanes > div,
+.atomic-pair {
+  background: var(--paper);
+  border: 1px solid var(--dot);
+  color: var(--ink);
+  font-weight: 600;
+  border-radius: 10px;
+  font-size: 0.9375rem;
+}
+.proof-lanes > div {
+  flex: 1;
+  flex-direction: column;
+  gap: 3px;
+  padding: 12px 3px;
+  text-align: center;
+}
+.proof-lanes strong {
+  font-size: 0.875rem;
+  font-weight: 500;
+  color: var(--muted);
+}
+.proof-lanes [data-ok="true"] {
+  color: var(--green);
+  border-color: currentColor;
+}
+.delivery-map {
+  max-width: 560px;
+  margin: 0 auto 16px;
+}
+.delivery-map > svg {
+  margin: 5px auto;
+  display: block;
+  color: var(--blue);
+  width: 18px;
+  height: 18px;
+}
+.atomic-pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  text-align: center;
+  overflow: hidden;
+  border-color: color-mix(in srgb, var(--green) 60%, var(--line));
+}
+.atomic-pair[data-pending="true"] {
+  border: 1px dashed var(--muted);
+}
+.atomic-pair strong {
+  grid-column: 1/-1;
+  font-size: 1rem;
+  padding: 8px;
+  background: color-mix(in srgb, var(--green) 7%, var(--paper));
+  color: var(--green);
+}
+.atomic-pair strong svg {
+  width: 18px;
+  height: 18px;
+}
+.atomic-pair[data-pending="true"] strong {
+  color: var(--muted);
+  background: var(--shade);
+}
+.atomic-pair span {
+  padding: 7px 2px;
+}
+.atomic-pair span + span {
+  border-left: 1px solid var(--line);
+}
+.delivery-map .route-line:last-child {
+  margin-top: 18px;
+}
+.routing-demo > .route-line,
+.proof-demo .route-line,
+.cell-scene > .route-line {
+  padding: 14px 6px;
+  background: var(--paper);
+}
+.cell-scene .route-line :is(strong, span) {
+  font: inherit;
+  letter-spacing: normal;
+  color: inherit;
+}
+.cell-scene .route-line strong {
+  font-weight: 650;
+  color: var(--ink);
+}

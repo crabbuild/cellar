@@ -1,6 +1,8 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 "use client";
 import { InteractiveButton } from "./interactive";
+import { Server, ReceiptText, Database } from "lucide-react";
+import { RouteLine } from "./route-line";
 import { useState } from "react";
 import { ArrowLeft, ArrowRight, RotateCcw } from "lucide-react";
 
@@ -106,11 +108,11 @@ const states = [
   ],
   [
     "Replicate the write",
-    "Server B stores the changes. A verifies ownership and sends a reply.",
+    "B is the only installed follower. It syncs the log to disk, so A can release its reply.",
   ],
   [
     "The reply is lost. A goes offline.",
-    "B recovers the account and its receipt before taking ownership.",
+    "After A’s lease expires, B recovers the required history and claims a new epoch before serving.",
   ],
   [
     "Retry with the same ID",
@@ -123,6 +125,36 @@ export function CellScene() {
   const moved = step >= 3;
   return (
     <figure className="cell-scene" data-visual="write">
+      <RouteLine
+        name="Account state"
+        stops={[
+          {
+            icon: Server,
+            label: "Owner",
+            detail: moved ? "B · new epoch" : "A · original",
+            state: "active",
+          },
+          {
+            icon: Database,
+            label: "Balance",
+            detail: step ? "10" : "0",
+            state: step ? "done" : "active",
+          },
+          {
+            icon: ReceiptText,
+            label: "Receipt",
+            detail:
+              step === 4
+                ? "Replayed"
+                : moved
+                  ? "Recovered"
+                  : step
+                    ? "Saved"
+                    : "Missing",
+            state: step ? "done" : undefined,
+          },
+        ]}
+      />
       <svg
         viewBox="0 0 620 355"
         role="img"

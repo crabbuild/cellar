@@ -460,9 +460,43 @@
   font-size: 15px;
   min-height: 41px;
 }
-.flow-choices button span {
+.flow-choices button small {
+  display: block;
+  color: var(--muted);
+  font: 500 13px/1.2 var(--body);
+  margin-bottom: 3px;
+}
+.flow-choices .stage-index {
   color: var(--blue);
   font: 14px var(--mono);
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: var(--soft);
+}
+.flow-choices button[aria-pressed="true"] .stage-index {
+  background: var(--blue);
+  color: var(--paper);
+}
+.flow-choices[data-error="true"] button[aria-pressed="true"] {
+  border-color: var(--warning);
+}
+.flow-choices[data-error="true"] button[aria-pressed="true"] .stage-index {
+  background: var(--warning);
+}
+@media (max-width: 430px) {
+  .flow-choices button {
+    align-items: flex-start;
+    overflow-wrap: anywhere;
+  }
+  .flow-choices .stage-index {
+    width: 19px;
+    height: 19px;
+    font-size: 12px;
+  }
 }
 .flow-choices button:hover,
 .flow-choices button[aria-pressed="true"] {

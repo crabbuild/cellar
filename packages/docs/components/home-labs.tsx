@@ -1,6 +1,15 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 "use client";
 import Link from "next/link";
+import { RouteLine } from "./route-line";
+import {
+  Network,
+  Database,
+  Box,
+  ReceiptText,
+  ScrollText,
+  Cloud,
+} from "lucide-react";
 import { useState } from "react";
 import { ArrowRight, RotateCcw, Plus, Check, Clock3 } from "lucide-react";
 import { InteractiveButton as Button } from "./interactive";
@@ -253,6 +262,24 @@ export function IdentityDemo({ inGuide = false }: { inGuide?: boolean }) {
             fill="var(--blue)"
           />
         </svg>
+        <RouteLine
+          name="Selected cell"
+          stops={[
+            {
+              icon: Network,
+              label: "Binding",
+              detail: binding === 1 ? "Alias" : "Direct",
+              state: "active",
+            },
+            { icon: Box, label: "Name", detail: key, state: "active" },
+            {
+              icon: Database,
+              label: "SQLite",
+              detail: "count = " + counts[active],
+              state: "done",
+            },
+          ]}
+        />
         <figcaption aria-live="polite">
           <code>{'{"count":' + counts[active] + "}"}</code>{" "}
           <span>
@@ -449,6 +476,29 @@ export function ReplicationDemo() {
               </text>
             </g>
           </svg>
+          <RouteLine
+            name="Quorum and S3 evidence"
+            stops={[
+              {
+                icon: ScrollText,
+                label: "Log",
+                detail: commit ? "Committed" : "No majority",
+                state: commit ? "done" : "blocked",
+              },
+              {
+                icon: ReceiptText,
+                label: "Receipt",
+                detail: commit ? "Verified" : "Pending",
+                state: commit ? "done" : undefined,
+              },
+              {
+                icon: Cloud,
+                label: "Archive",
+                detail: ready ? "Through 42" : s3 ? "Required" : "Optional",
+                state: ready ? "done" : s3 ? "blocked" : undefined,
+              },
+            ]}
+          />
           <figcaption role="status" data-ok={result.allowed}>
             {result.allowed ? <Check size={21} /> : <Clock3 size={21} />}
             <div>

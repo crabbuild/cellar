@@ -38,7 +38,7 @@ export const primitives: Record<string, Primitive[]> = {
       "bindings",
       "concepts/modeling",
       "Resolve a business name within a namespace and call the same cell again.",
-      "Two requests name cart 42. Resolve both through the same CARTS binding so they reach the same business object.",
+      "Resolve demo through COUNTERS and COUNTER_ALIAS. Both requests reach the same Counter. OTHER_COUNTERS uses a different class.",
       "Resolve the binding and call get_by_name on the namespace. Aliases targeting the same class and scope reach the same state.",
       "Derive names from authorized identities. A routing cache cannot confer ownership.",
       "named-cell-bindings",

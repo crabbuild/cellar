@@ -9,6 +9,10 @@ import {
   flowSource,
   layout,
 } from "../scripts/diagrams.ts";
+import { readFileSync } from "node:fs";
+import { diagrams } from "../content/diagrams.ts";
+import { architecture } from "../content/architecture.ts";
+import { architectureSvg } from "../scripts/diagram-art.ts";
 import { flows } from "../scripts/inventory.ts";
 
 test("message text preserves aliases, reply direction and intervening notes", () => {
@@ -99,4 +103,52 @@ test("the web palette keeps authored arrows, labels and dark paints intact", () 
   assert.equal($("path").attr("marker-end"), "url(#cyan)");
   assert.match($("path").attr("stroke")!, /var\(.+, #22d3ee\)/);
   assert.match($("style").text(), /prefers-color-scheme: light/);
+});
+
+test("architecture drawings expose one selectable path per row", () => {
+  for (const [name, drawing] of Object.entries(architecture)) {
+    const diagram = describe(architectureSvg(name, drawing), name);
+    const $ = load(diagram.svg, { xml: true });
+    assert.equal(diagram.rows.length, drawing.paths.length, name);
+    drawing.paths.forEach((path, i) => {
+      assert.equal(diagram.rows[i].path, path.join(" → ") + ".");
+      assert.deepEqual(
+        $("#link-" + i + " text")
+          .toArray()
+          .map((node) => $(node).text()),
+        path,
+      );
+    });
+  }
+});
+
+test("binding aliases resolve to the same classes as the example manifest", () => {
+  const manifest = JSON.parse(
+    readFileSync("../../examples/bindings/project-rust.json", "utf8"),
+  );
+  const [caption, , code] = diagrams["examples/bindings"]!;
+  const { rows } = layout(code, caption);
+  for (const binding of manifest.primary.bindings) {
+    assert.ok(
+      rows.some(
+        (row) => row.path === binding.name + " → " + binding.class_name,
+      ),
+      binding.name,
+    );
+  }
+});
+
+test("the read diagram covers the consistency choices in the decision code", () => {
+  const source = readFileSync(
+    "../../crates/cellar/durability/raft/cell_groups/read_authority.rs",
+    "utf8",
+  );
+  const modes = source
+    .split("pub enum CellReadConsistency {")[1]
+    .split("\n}")[0];
+  const variants = Array.from(modes.matchAll(/^    (\w+)/gm), (m) => m[1]);
+  assert.deepEqual(
+    architecture["cell-group-read-path"].paths.map((row) => row[0]),
+    variants,
+  );
 });

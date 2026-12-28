@@ -1888,7 +1888,7 @@ td {
   overflow: hidden;
   box-shadow: var(--shadow);
 }
-.routing-demo svg,
+.routing-demo > svg,
 .proof-demo figure > svg {
   display: block;
   width: 100%;

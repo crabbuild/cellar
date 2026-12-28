@@ -97,6 +97,27 @@ async function check(routes) {
                   throw Error("Unreadable default labels in " + image.src);
               }
               const initial = visible(lines);
+              const rows = lines.querySelectorAll('[role="listitem"]');
+              if (rows.length > 1) {
+                const next = figure.querySelector('[data-hop="1"]');
+                const back = figure.querySelector('[data-hop="-1"]');
+                if (!visible(next) || !visible(back))
+                  throw Error("Missing trace controls " + image.src);
+                for (let i = 1; i <= rows.length; i++) {
+                  next.click();
+                  const index = i % rows.length;
+                  if (
+                    lines.querySelector("[aria-current=true]") !==
+                      rows[index] ||
+                    !image.src.endsWith("#link-" + index)
+                  )
+                    throw Error("Trace out of sync " + image.src);
+                }
+                back.click();
+                if (!rows[rows.length - 1].hasAttribute("aria-current"))
+                  throw Error("Reverse trace failed " + image.src);
+                next.click();
+              }
               button.click();
               check();
               if (initial === visible(lines))
