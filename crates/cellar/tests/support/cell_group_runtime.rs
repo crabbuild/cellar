@@ -1168,7 +1168,7 @@ pub(super) async fn bounded_queued_submissions(rooted: bool) -> Result<()> {
 
 pub(super) use sql::{
     change_reads, coherent_reads, cohort_invalidated, cohort_reads, follower_linearizable,
-    leader_read_retry, lease_reads, query_lifecycle, recent_source_reads,
+    leader_read_retry, lease_reads, query_lifecycle, recent_source_reads, unapplied_cell_reads,
 };
 
 pub(super) use sql::apply_images;

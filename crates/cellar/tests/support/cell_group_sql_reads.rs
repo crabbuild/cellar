@@ -7,7 +7,7 @@ use raft::prelude::Entry;
 
 #[path = "cell_group_change_reads.rs"]
 mod changes;
-pub(crate) use changes::run as change_reads;
+pub(crate) use changes::{run as change_reads, unapplied as unapplied_cell_reads};
 
 #[path = "cell_group_lease_reads.rs"]
 mod leases;

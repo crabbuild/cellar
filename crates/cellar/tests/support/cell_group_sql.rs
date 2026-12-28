@@ -603,7 +603,7 @@ mod reads;
 pub(crate) use reads::{
     authority_during_callback, change_reads, coherent as coherent_reads, cohort_invalidated,
     cohort_reads, follower_linearizable, leader_read_retry, lease_reads,
-    lifecycle as query_lifecycle, recent_source_reads,
+    lifecycle as query_lifecycle, recent_source_reads, unapplied_cell_reads,
 };
 
 #[path = "cell_group_sql_apply.rs"]
