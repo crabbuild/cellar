@@ -26,6 +26,7 @@ on:
           - linux-sandbox
           - linux-managed-load
           - linux-soak
+          - linux-endurance
           - linux-release
           - linux-release-soak
           - linux-comparison
@@ -237,6 +238,36 @@ jobs:
           if-no-files-found: error
       - name: Require CPU improvement with bounded lifecycle and RSS regression
         run: jq -e '.optimized_over_baseline.qualified' "$RUNNER_TEMP/paired.json"
+  unkernel_endurance:
+    if: inputs.mode == 'linux-endurance'
+    name: Continuous 24-hour Linux guest lifecycle
+    # The hosted job limit is six hours. Keep the entire measurement in one
+    # resident process on a dedicated runner. Never splice independent samples.
+    runs-on: [self-hosted, linux, cellar-unkernel-soak]
+    timeout-minutes: 1650
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build the pinned release host
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          python3 tools/qualification/unkernel/fetch.py
+          cargo build --release --locked -j2 -p cellar-container --features unkernel-wasmtime --example unkernel-bench
+      - name: Measure one process for a full day after cache warmup
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/qualification/unkernel/soak.py target/release/examples/unkernel-bench \
+            "$RUNNER_TEMP/soak-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --seconds 86400 --max-growth-mib 64
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: unkernel-24h-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/soak-${{ github.run_id }}-${{ github.run_attempt }}/*.json
+            ${{ runner.temp }}/soak-${{ github.run_id }}-${{ github.run_attempt }}/progress.log
+          if-no-files-found: error
   unkernel_soak:
     if: inputs.mode == 'linux-soak' || inputs.mode == 'qualification' || startsWith(inputs.mode, 'linux-release')
     name: Repeated native guest lifecycles and worker retirement
