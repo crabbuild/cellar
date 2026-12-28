@@ -442,7 +442,7 @@ body:has(dialog[open]) {
   letter-spacing: -0.048em;
   margin: 14px 0 18px;
 }
-.hero em {
+.hero h1 em {
   display: block;
   font-style: normal;
   color: var(--blue);
@@ -1119,9 +1119,9 @@ td {
 .group-line .replicas:before {
   content: "";
   position: absolute;
-  top: 18px;
-  left: 8%;
-  right: 8%;
+  top: 21px;
+  left: 12%;
+  right: 12%;
   height: 2px;
   background: var(--dot);
 }
@@ -1267,18 +1267,12 @@ td {
   font-size: 14px;
   color: var(--muted);
 }
-.replica svg {
-  background: var(--shade);
-  border-radius: 10px;
-  border: 1px solid var(--line);
-  width: 46px;
-  height: 39px;
-  padding: 8px;
+.replica > svg {
+  width: min(100%, 58px);
+  height: 44px;
 }
-.replica[data-state="leader"] svg {
-  background: #244fdb;
-  color: white;
-  border-color: transparent;
+.lab-body > .route-line {
+  margin-block: 18px;
 }
 .replica[data-state="leader"],
 .switches button[aria-pressed="true"] {
@@ -1627,10 +1621,7 @@ td {
     gap: 5px;
   }
   .replica {
-    font-size: 12px;
-  }
-  .replica svg {
-    width: 35px;
+    font-size: 13px;
   }
   .switches button {
     padding-inline: 2px;

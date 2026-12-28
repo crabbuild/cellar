@@ -6,6 +6,7 @@
   max-width: 39ch;
 }
 .fleet-map {
+  --axis: clamp(48px, 14%, 86px);
   min-width: 0;
   padding: 16px clamp(14px, 2vw, 26px);
   background: var(--paper);
@@ -53,10 +54,10 @@
 .map-servers {
   display: grid;
   grid-template-columns: repeat(5, 1fr);
-  margin: 16px 15% 2px;
+  margin: 12px var(--axis) 4px;
 }
 .map-servers button {
-  margin-inline: 4%;
+  margin-inline: 3%;
   justify-content: center;
   background: var(--panel);
   border: 1px solid var(--line);
@@ -77,20 +78,73 @@
   border-color: var(--blue);
   background: var(--soft);
 }
-.fleet-map > svg {
-  display: block;
+
+.map-title em {
+  margin-left: 10px;
+  font: 500 0.875rem var(--body);
+  color: var(--warning);
+  letter-spacing: normal;
+}
+.map-groups {
+  display: grid;
+  gap: 3px;
+}
+.map-row {
+  display: grid;
+  grid-template-columns: var(--axis) 1fr var(--axis);
+  width: 100%;
+  align-items: center;
+  min-height: 46px;
+  text-align: left;
+  font: 650 1rem/1.2 var(--body);
+  border-radius: 8px;
+}
+.map-row svg {
   width: 100%;
   height: auto;
 }
+.map-row > span:first-child {
+  padding-left: 6px;
+}
+.map-row > span:last-child {
+  text-align: center;
+}
+.map-row[aria-pressed="true"] > span:first-child,
+.map-row:hover > span:first-child {
+  color: var(--blue);
+  box-shadow: inset 3px 0 currentColor;
+}
+.map-row:hover {
+  background: var(--shade);
+}
+.map-row .ready {
+  color: var(--green);
+}
+.map-row .held {
+  color: var(--warning);
+}
+.map-proof {
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+.map-gate {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  background: color-mix(in srgb, currentColor 7%, var(--paper));
+  color: var(--warning);
+  font-weight: 600;
+  font-size: 0.9375rem;
+  border-radius: 8px;
+  padding: 8px 2px;
+  margin: 12px 0;
+}
+.map-gate[data-open="true"] {
+  color: var(--green);
+}
 .dark .replica-check {
   stroke: var(--check-light);
-}
-.map-row {
-  font-size: 21px;
-}
-.group-id,
-.group-result {
-  font: 500 16px var(--mono);
 }
 .map-legend {
   font: 500 var(--label-size)/1.4 var(--body);
@@ -102,7 +156,7 @@
 }
 .fleet-map figcaption {
   border-top: 1px solid var(--line);
-  padding-top: 16px;
+  padding-top: 6px;
 }
 .fleet-map figcaption p {
   text-wrap: pretty;
@@ -136,16 +190,19 @@
   .map-outcome strong {
     font-size: 16px;
   }
-  .map-row {
-    font:
-      650 27px Source,
-      sans-serif;
+
+  .map-title em {
+    font-size: 13px;
+    margin-left: 6px;
   }
-  .group-id,
-  .group-result {
-    font:
-      620 27px Source,
-      sans-serif;
+  .map-row {
+    font-size: 14px;
+  }
+  .map-row small {
+    font-size: 13px;
+  }
+  .map-gate {
+    font-size: 14px;
   }
   .map-legend {
     font:
@@ -165,6 +222,24 @@
   }
 }
 
+@media (max-width: 375px) {
+  .map-title em {
+    display: block;
+    margin: 2px 0 0;
+  }
+}
+@media (max-width: 365px) {
+  .fleet-map {
+    padding: 10px;
+  }
+  .map-row > span:first-child {
+    padding-left: 4px;
+  }
+  .map-gate {
+    gap: 4px;
+    font-size: 13px;
+  }
+}
 .concept .lab-body > svg,
 .concept .paired svg,
 .archive-chart {

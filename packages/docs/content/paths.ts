@@ -297,9 +297,9 @@ export const recipes: Record<string, [string, string, string]> = {
     "Owner|Route to the current authoritative activation.",
   ],
   rpc: [
-    "Caller|Encode the business operation and arguments.",
-    "Stub|Route the structured call to its cell owner.",
-    "Result|Decode the result or handle a typed failure.",
+    "Caller|POST selects increment. GET selects get. Both send an empty argument array.",
+    "Stub|The COUNTERS binding resolves the name and directs the call to the owner.",
+    "Result|Convert the structured count to JSON. If the reply is lost, check the count before another increment.",
   ],
   sandbox: [
     "Cell|Select the fixed Rust tool.",

@@ -810,3 +810,71 @@ test("a single previous page stays on the left", async ({ page }) => {
     ),
   ).toBeLessThan(1);
 });
+
+test("trace independent groups, leadership and publication on a phone", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 360, height: 800 });
+  await page.goto("/");
+  const map = page.locator(".fleet-map");
+  const path = map.locator(".map-proof");
+  await expect(path).toContainText("Carts · G1");
+  await map.getByRole("button", { name: "Server A" }).click();
+  await expect(path).toContainText("Server B");
+  await map.getByRole("button", { name: "Server B" }).click();
+  await expect(path).toContainText("No majority");
+  await map.getByRole("button", { name: /Trace Rooms/ }).click();
+  await expect(path).toContainText("Rooms · G2");
+  await expect(path).toContainText("Server C");
+  await expect(path).toContainText("Image + receipt verified");
+  await map.getByRole("switch").click();
+  await expect(path).toContainText("Committed");
+  await expect(path).toContainText("Publication pending");
+  await expect(path).toContainText("Held");
+  await map.getByRole("button", { name: "Reset" }).click();
+  await expect(path).toContainText("Server A");
+  await expect(map.getByRole("link", { name: "Receipt" })).toHaveAttribute(
+    "href",
+    /\/blob\/[a-f0-9]{40}\/crates\/cellar-logic\/raft_command.rs#L\d+-L\d+$/,
+  );
+});
+
+test("bucket proof waits for the owner record at the same epoch", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 320, height: 740 });
+  await page.goto("/docs/architecture/overview/");
+  const demo = page.locator("#trace-write");
+  const click = (name: string) =>
+    demo.getByRole("button", { name, exact: true }).click();
+  await demo.getByRole("button", { name: /Bucket/ }).click();
+  for (const answer of ["Stale epoch", "Verify owner"]) {
+    await click("Send POST");
+    await click("Commit locally");
+    await click("Upload LTX");
+    await expect(demo.getByRole("status")).toContainText("same epoch");
+    await expect(demo.locator(".gate-output")).toContainText("Reply held");
+    await expect(
+      demo.getByRole("button", { name: /Followers/ }),
+    ).toBeDisabled();
+    await click(answer);
+    if (answer === "Stale epoch") {
+      await expect(demo.getByRole("status")).toContainText("owner changed");
+      await expect(demo.locator(".gate-output")).toContainText("No success");
+      await expect(
+        demo.getByRole("button", { name: "Deliver reply" }),
+      ).toHaveCount(0);
+      await click("Start again");
+    } else {
+      await expect(demo.getByRole("status")).toContainText("gate opens");
+      await expect(demo.locator(".proof-options")).toContainText(
+        "Owner verified",
+      );
+      await click("Deliver reply");
+      await expect(demo.locator(".gate-output")).toContainText("200 OK");
+    }
+    await expect(
+      page.locator("html").evaluate((el) => el.scrollWidth <= innerWidth),
+    ).resolves.toBeTruthy();
+  }
+});

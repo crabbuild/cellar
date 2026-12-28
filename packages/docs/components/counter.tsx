@@ -7,10 +7,20 @@ import {
   ArrowRight,
   RotateCcw,
   Terminal,
+  Network,
+  HardDrive,
+  Cloud,
+  LockKeyhole,
+  LockKeyholeOpen,
+  Database,
+  Server,
+  Route,
+  FileStack,
   CircleCheck,
   CircleAlert,
 } from "lucide-react";
 import { InteractiveButton as Button } from "./interactive";
+import { RouteLine } from "./route-line";
 import { CopyButton } from "./copy";
 
 function Disk({ active }: { active: boolean }) {
@@ -74,30 +84,10 @@ export function CounterDemo() {
         </Button>
       </div>
       <p>
-        Send a POST to alpha. Switch to beta and read it with GET. Each cell
-        keeps its own count.
+        POST increments the selected cell. Try a GET on the other name to see
+        what it stored.
       </p>
       <div className="lab">
-        <div className="counter-cells" role="group" aria-label="Choose counter">
-          {cells.map((name, i) => (
-            <Button
-              key={name}
-              aria-pressed={target === i}
-              onClick={() => {
-                select(i);
-                receive("");
-              }}
-            >
-              <svg viewBox="-40 -38 80 88" aria-hidden>
-                <Disk active={target === i} />
-              </svg>
-              <span>
-                {name}
-                <strong>{counts[i]}</strong>
-              </span>
-            </Button>
-          ))}
-        </div>
         <div className="request-panel">
           <div className="request-line">
             <select
@@ -116,19 +106,62 @@ export function CounterDemo() {
               Send <ArrowRight size={16} />
             </Button>
           </div>
-          <div className="response-line" role="status">
-            {result ? (
+        </div>
+        <div className="counter-route">
+          <div className="binding">
+            <Network size={18} />
+            <code>{`COUNTERS · get_by_name("${cells[target]}")`}</code>
+          </div>
+          <Fork side={target} />
+          <div
+            className="counter-cells"
+            role="group"
+            aria-label="Choose counter"
+          >
+            {cells.map((name, i) => (
+              <Button
+                key={name}
+                aria-pressed={target === i}
+                onClick={() => {
+                  select(i);
+                  receive("");
+                }}
+              >
+                <svg viewBox="-40 -38 80 88" aria-hidden>
+                  <Disk active={target === i} />
+                </svg>
+                <span>
+                  {name}
+                  <strong>{counts[i]}</strong>
+                </span>
+              </Button>
+            ))}
+          </div>
+          <div className="storage-op">
+            <Database size={16} />
+            <code>{'get_json("count")'}</code>
+            {method === "POST" ? (
               <>
-                <strong>200 OK</strong> <code>{result}</code>
+                <ArrowRight size={15} />
+                <code>put_json</code>
               </>
             ) : (
-              <span>
-                Ready to {method === "POST" ? "increment" : "read"}{" "}
-                {cells[target]}
-              </span>
+              <span>Read only</span>
             )}
-            <small>Browser simulation</small>
           </div>
+        </div>
+        <div className="response-line" role="status">
+          {result ? (
+            <>
+              <strong>200 OK</strong> <code>{result}</code>
+            </>
+          ) : (
+            <span>
+              Ready to {method === "POST" ? "increment" : "read"}{" "}
+              {cells[target]}
+            </span>
+          )}
+          <small>Browser simulation</small>
         </div>
       </div>
       <div className="curl-label">
@@ -150,19 +183,27 @@ export function CounterDemo() {
 const stages = {
   ready: [
     "Send a request",
-    "A client wants to increment alpha. Any node can accept the request and route it to the current owner.",
+    "Simulate the counter on Fleet. Tap Followers or Bucket to choose which proof to try first.",
   ],
   routed: [
     "One owner runs the handler",
-    "The owner checks its authority and invokes the cell. Other nodes cannot write this cell concurrently.",
+    "The ingress node resolves alpha in COUNTERS. The current owner checks its epoch and runs the handler.",
   ],
   committed: [
     "SQLite committed locally",
-    "The value is now 1 on the owner. The output gate holds the response until the fleet proves the write durable.",
+    "The output gate holds the reply while followers sync the log and the owner uploads the transaction.",
+  ],
+  verifying: [
+    "The bucket has the write",
+    "The output gate holds the reply. The owner record must still name this node at the same epoch.",
+  ],
+  stale: [
+    "The owner changed",
+    "The record no longer matches this node and epoch. The gate refuses the reply and resets the activation.",
   ],
   proven: [
     "The output gate opens",
-    "The fleet proved the write durable. The owner can now release the response, but the client hasn’t received it yet.",
+    "Every installed follower synced the write. The bucket upload continues after the gate opens.",
   ],
   replied: [
     "The client received success",
@@ -170,7 +211,7 @@ const stages = {
   ],
   failed: [
     "No success without proof",
-    "The owner discards this activation and restores durable state. The write may have survived. Reconcile before retrying.",
+    "The owner discards this activation. Recovery must restore durable state. The write may have survived. Reconcile before retrying.",
   ],
   lost: [
     "The reply was lost",
@@ -185,6 +226,11 @@ const actions: Record<Stage, [string, Stage][]> = {
     ["Prove write", "proven"],
     ["Fail proof", "failed"],
   ],
+  verifying: [
+    ["Verify owner", "proven"],
+    ["Stale epoch", "stale"],
+  ],
+  stale: [],
   proven: [
     ["Deliver reply", "replied"],
     ["Lose reply", "lost"],
@@ -194,165 +240,133 @@ const actions: Record<Stage, [string, Stage][]> = {
   lost: [],
 };
 
-function Trace({ stage }: { stage: Stage }) {
+// The two arms meet the centers of the two columns, at 25% and 75%.
+function Fork({ side, join = false }: { side: number; join?: boolean }) {
+  return (
+    <svg
+      aria-hidden
+      className={join ? "fork join" : "fork"}
+      viewBox="0 0 100 26"
+      preserveAspectRatio="none"
+    >
+      {(side === 0 ? [75, 25] : [25, 75]).map((x) => (
+        <path
+          key={x}
+          data-selected={x === 25 + 50 * side}
+          d={"M50 0 V12 H" + x + " V26"}
+          vectorEffect="non-scaling-stroke"
+        />
+      ))}
+    </svg>
+  );
+}
+
+const branches = [
+  { label: "Followers", icon: HardDrive, detail: "Sync every disk" },
+  { label: "Bucket", icon: Cloud, detail: "Upload + verify" },
+] as const;
+
+function Trace({
+  stage,
+  branch,
+  pick,
+}: {
+  stage: Stage;
+  branch: number;
+  pick: (i: number) => void;
+}) {
   const proven = ["proven", "replied", "lost"].includes(stage);
   const committed = stage !== "ready" && stage !== "routed";
-  const replied = stage === "replied";
-  const active = "var(--blue)",
-    waiting = "var(--trace-line)",
-    error = "var(--warning)";
-  const success = "var(--green)";
-  const proof = proven
-    ? success
-    : stage === "failed"
-      ? error
-      : committed
-        ? active
-        : waiting;
-  const reply = replied
-    ? success
-    : stage === "lost"
-      ? error
-      : proven
-        ? active
-        : waiting;
+  const failed = stage === "failed" || stage === "stale";
+  function proofLabel(i: number) {
+    if (stage === "stale" && i === 1) return "Stale epoch";
+    if (failed) return "No proof";
+    if (stage === "verifying" && i === 1) return "Check epoch";
+    if (!proven) return branches[i].detail;
+    if (branch !== i) return "Still pending";
+    return i === 0 ? "All disks synced" : "Owner verified";
+  }
+  const Gate = proven ? LockKeyholeOpen : LockKeyhole;
+  const output =
+    stage === "replied"
+      ? "200 OK"
+      : stage === "lost"
+        ? "Reply lost"
+        : proven
+          ? "Ready to send"
+          : failed
+            ? "No success"
+            : "Reply held";
   return (
-    <svg className="write-trace" viewBox="0 0 500 205" aria-hidden>
-      <g
-        fill="none"
-        strokeWidth="2"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      >
-        <path d="M108 104h95l-6 -5m6 5l-6 5" stroke={active} />
-        <path
-          d="M293 104h94l-6 -5m6 5l-6 5"
-          stroke={proof}
-          strokeDasharray={proven ? undefined : "5 4"}
-        />
-        <path
-          d="M240 56V39q0-12-12-12H89Q77 27 77 39v16l-5-6m5 6l5-6"
-          stroke={reply}
-          strokeDasharray={replied ? undefined : "5 5"}
-        />
-      </g>
-      <path
-        d="M423 55V39q0-12-12-12H272Q260 27 260 39v16l-5-6m5 6l5-6"
-        fill="none"
-        strokeWidth="2"
-        stroke={proof}
-        strokeDasharray={proven ? undefined : "5 5"}
-      />
-      <g className="trace-labels">
-        <text x="155" y="93">
-          POST
-        </text>
-        <text x="340" y="93">
-          LTX
-        </text>
-      </g>
-      <text x="342" y="18" className="return-label">
-        {proven ? "Proven" : stage === "failed" ? "Failed" : "Proof"}
-      </text>
-      <text x="160" y="18" className="return-label">
-        {replied
-          ? "200 OK"
-          : stage === "lost"
-            ? "Reply lost"
-            : proven
-              ? "Released"
-              : "Gate closed"}
-      </text>
-      <g
-        transform="translate(77 101)"
-        stroke="currentColor"
-        strokeWidth="2"
-        strokeLinejoin="round"
-      >
-        <rect
-          x="-32"
-          y="-23"
-          width="64"
-          height="49"
-          rx="7"
-          fill="var(--soft)"
-        />
-        <rect
-          x="-32"
-          y="-28"
-          width="64"
-          height="49"
-          rx="7"
-          fill="var(--paper)"
-        />
-        <path
-          d="M-19 -12l9 8-9 8M-4 5h16"
-          fill="none"
-          strokeWidth="3"
-          strokeLinecap="round"
-        />
-      </g>
-      <g
-        transform="translate(250 96)"
-        color={stage === "failed" ? error : active}
-      >
-        <Disk active={committed} />
-      </g>
-      <g
-        transform="translate(423 99)"
-        stroke="currentColor"
-        strokeWidth="1.6"
-        strokeLinejoin="round"
-        color={stage === "failed" ? error : proven ? success : active}
-      >
-        {[18, 0, -18].map((y) => (
-          <g key={y} transform={"translate(0 " + y + ")"}>
-            <path
-              d="M-32 0v10L0 26l32-16V0Z"
-              fill={proven ? success : "var(--soft)"}
-            />
-            <path d="M-32 0L0-16 32 0 0 16Z" fill="var(--paper)" />
-          </g>
-        ))}
-        {proven && <path d="M-8-18l6 5 11-10" strokeWidth="3" fill="none" />}
-      </g>
-      <text x="77" y="166">
-        Client
-      </text>
-      <text x="250" y="166">
-        Owner
-      </text>
-      <text x="423" y="166">
-        Fleet
-      </text>
-      <g className="write-state">
-        <text x="77" y="188">
-          {replied
-            ? "count = 1"
-            : stage === "lost" || stage === "failed"
-              ? "Unknown"
+    <div
+      className="write-trace"
+      data-proof={failed ? "failed" : proven ? "proven" : "waiting"}
+    >
+      <RouteLine
+        name="Route and commit"
+        stops={[
+          {
+            icon: Route,
+            label: "Ingress",
+            detail: "Any node",
+            state: stage === "ready" ? "active" : "done",
+          },
+          {
+            icon: Server,
+            label: "Owner",
+            detail: failed
+              ? "Discarded"
               : stage === "ready"
-                ? "Ready"
-                : "Waiting"}
-        </text>
-        <text x="250" y="188">
-          {stage === "failed"
-            ? "Restore"
-            : committed
-              ? "count = 1"
-              : "count = 0"}
-        </text>
-        <text x="423" y="188">
-          {proven
-            ? "Proven"
-            : stage === "failed"
-              ? "Failed"
+                ? "Check epoch"
+                : "Cell · alpha",
+            state: failed ? "blocked" : committed ? "done" : "active",
+          },
+          {
+            icon: Database,
+            label: "SQLite",
+            detail: failed ? "Recover" : committed ? "count = 1" : "count = 0",
+            state: failed
+              ? "blocked"
               : committed
-                ? "Pending"
-                : "Idle"}
-        </text>
-      </g>
-    </svg>
+                ? "done"
+                : stage === "routed"
+                  ? "active"
+                  : undefined,
+          },
+        ]}
+      />
+      <div className="write-source">
+        <FileStack size={16} />
+        WAL → LTX
+      </div>
+      <Fork side={failed ? -1 : branch} />
+      <div
+        className="proof-options"
+        role="group"
+        aria-label="Choose which proof completes first"
+      >
+        {branches.map(({ label, icon: Icon }, i) => (
+          <Button
+            key={label}
+            aria-pressed={branch === i}
+            disabled={proven || failed || stage === "verifying"}
+            onClick={() => pick(i)}
+          >
+            <strong>
+              <Icon size={17} />
+              {label}
+            </strong>
+            <span>{proofLabel(i)}</span>
+          </Button>
+        ))}
+      </div>
+      <Fork side={failed ? -1 : branch} join />
+      <div className="gate-output">
+        <Gate size={17} />
+        Output gate <ArrowRight size={15} />
+        <strong>{output}</strong>
+      </div>
+    </div>
   );
 }
 
@@ -363,6 +377,8 @@ const phaseIndex: Record<Stage, number> = {
   routed: 1,
   committed: 2,
   failed: 2,
+  stale: 2,
+  verifying: 2,
   proven: 3,
   lost: 3,
   replied: 3,
@@ -370,8 +386,16 @@ const phaseIndex: Record<Stage, number> = {
 
 export function WritePath() {
   const [stage, step] = useState<Stage>("ready");
+  const [branch, pick] = useState(0);
   const [title, note] = stages[stage];
-  const done = !actions[stage].length;
+  const choices: [string, Stage][] =
+    stage === "committed" && branch === 1
+      ? [
+          ["Upload LTX", "verifying"],
+          ["Fail proof", "failed"],
+        ]
+      : actions[stage];
+  const done = !choices.length;
   const phase = phaseIndex[stage];
   function state(index: number) {
     if (index < phase || stage === "replied") return "complete";
@@ -387,7 +411,12 @@ export function WritePath() {
     >
       <div className="lab-head">
         <code>POST /counters/alpha</code>
-        <Button onClick={() => step("ready")}>
+        <Button
+          onClick={() => {
+            step("ready");
+            pick(0);
+          }}
+        >
           <RotateCcw size={15} /> Reset
         </Button>
       </div>
@@ -402,7 +431,7 @@ export function WritePath() {
           </li>
         ))}
       </ol>
-      <Trace stage={stage} />
+      <Trace stage={stage} branch={branch} pick={pick} />
       <div className="write-note" role="status">
         <strong>
           {done &&
@@ -413,10 +442,14 @@ export function WritePath() {
             ))}
           {title}
         </strong>
-        <p>{note}</p>
+        <p>
+          {stage === "proven" && branch === 1
+            ? "The record matches this node and epoch. The reply can leave before the last follower syncs."
+            : note}
+        </p>
       </div>
       <div className="write-actions">
-        {actions[stage].map(([label, next], i) => (
+        {choices.map(([label, next], i) => (
           <Button
             key={i}
             className={i === 0 ? "button primary-btn" : "button"}

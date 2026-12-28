@@ -1,6 +1,36 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 // First and last inclusive source markers. The importer verifies each range.
 export const excerpts = {
+  rangeLookup: [
+    "crates/cellar/durability/raft/cell_groups/directory/mod.rs",
+    "    pub async fn lookup(",
+    "    }",
+    "Look up a cell in a specific directory view to obtain the group route.",
+  ],
+  commandPermit: [
+    "crates/cellar-logic/raft_command.rs",
+    "    pub fn finish(&mut self, identity: &CommandIdentity) -> Result<OutputPermit, Refusal> {",
+    "    }",
+    "A new command needs current authority, a verified receipt and a releasable proof.",
+  ],
+  replicationLog: [
+    "crates/cellar/durability/log/mod.rs",
+    "//! The in-fleet replicated log tier. Each node sends captured LTX rows to",
+    "//! every log session is identified by `<node>/<lineage>/<generation>`.",
+    "Follow a captured LTX entry to the follower ensemble or the bucket.",
+  ],
+  ownerCheck: [
+    "crates/cellar-logic/output_gate.rs",
+    "    pub(crate) fn ownership_verified(",
+    "    }",
+    "Settle each waiting output only after the owner check returns.",
+  ],
+  abortCall: [
+    "crates/cellar/application/cells.rs",
+    "    pub fn call_with_signal(",
+    "    }",
+    "Check a signal before dispatch and race cancellation against the reply.",
+  ],
   wake: [
     "examples/alarm/main.rs",
     '                    storage.transaction_sync(|tx| {\n                        let job = tx.get_json("job")?.unwrap_or_default();',

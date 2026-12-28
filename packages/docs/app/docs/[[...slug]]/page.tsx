@@ -36,6 +36,7 @@ import { RaftLab, StorageLab, ModePicker } from "@/components/labs";
 import { SourceExample } from "@/components/source-example";
 import { GuideFigure, RecordMap, simulations } from "@/components/visuals";
 import { Views, type View } from "@/components/views";
+import { DiagramSources } from "@/components/diagram-sources";
 import { CounterDemo, WritePath } from "@/components/counter";
 import { Quickstarts } from "@/components/quickstart";
 import { ReplicationSketch } from "@/components/fleet-map";
@@ -272,6 +273,14 @@ export default async function Docs({ params }: Props) {
         ) : (
           <Explorer scene={scene} />
         ))}
+      {[
+        "architecture/multi-raft",
+        "durability/quorum",
+        "durability/s3",
+      ].includes(slug) && <DiagramSources topic="raft" />}
+      {["examples/rpc", "primitives/rpc"].includes(slug) && (
+        <DiagramSources topic="rpc" />
+      )}
       {visual && scene.failure && <Explorer scene={scene} />}
     </div>
   );
@@ -282,7 +291,12 @@ export default async function Docs({ params }: Props) {
         id: "try-counter",
         icon: "Play",
         label: "Try it",
-        content: <CounterDemo />,
+        content: (
+          <>
+            <CounterDemo />
+            <DiagramSources topic="counter" />
+          </>
+        ),
       },
       {
         id: "quickstart",
@@ -297,7 +311,12 @@ export default async function Docs({ params }: Props) {
       id: "trace-write",
       icon: "Route",
       label: "Write path",
-      content: <WritePath />,
+      content: (
+        <>
+          <WritePath />
+          <DiagramSources topic="fleet" />
+        </>
+      ),
     });
   }
   if (landing && !visual) {

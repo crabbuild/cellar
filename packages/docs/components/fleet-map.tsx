@@ -3,115 +3,21 @@
 
 import Link from "next/link";
 import { useState } from "react";
-import { Crown, Power, RotateCcw } from "lucide-react";
+import { RouteLine } from "./route-line";
+import {
+  Crown,
+  Power,
+  RotateCcw,
+  Map,
+  ScrollText,
+  Database,
+  LockKeyhole,
+  Send,
+  ArrowRight,
+} from "lucide-react";
 import { InteractiveButton as Button } from "./interactive";
 import { nodes, placements } from "@/lib/placement";
-
-const colors = [
-  ["#2753dc", "#83bdff", "#143bba"],
-  ["#6541cb", "#c0a3ff", "#472a9f"],
-  ["#087767", "#62dfcd", "#065649"],
-];
-
-function Replica({
-  group,
-  leader,
-  online,
-  x,
-  y,
-}: {
-  group: number;
-  leader: boolean;
-  online: boolean;
-  x: number;
-  y: number;
-}) {
-  const color = online ? colors[group][0] : "var(--muted)";
-  return (
-    <g transform={"translate(" + x + " " + y + ")"}>
-      <ellipse
-        cy="20"
-        rx="35"
-        ry="14"
-        fill={color}
-        opacity=".14"
-        filter="url(#tile-soft)"
-      />
-      {[10, 0].map((z) => (
-        <g key={z} transform={"translate(0 " + z + ")"} strokeLinejoin="round">
-          <path
-            d="M-35 -2V6Q-35 9 -30 11L-5 23Q0 25 5 23L30 11Q35 9 35 6V-2Z"
-            fill={
-              !online
-                ? "var(--line)"
-                : leader
-                  ? colors[group][2]
-                  : colors[group][1]
-            }
-            stroke={color}
-          />
-          <path
-            d="M-32 -6L-5 -19Q0 -21 5 -19L32 -6Q39 -2 32 2L5 15Q0 17 -5 15L-32 2Q-39 -2 -32 -6Z"
-            fill={
-              !online
-                ? "var(--shade)"
-                : leader
-                  ? "url(#tile-" + group + ")"
-                  : "var(--paper)"
-            }
-            stroke={color}
-            strokeWidth="1.5"
-          />
-          <path d="M4 24v-8" stroke={color} />
-          <path
-            d="M22 11l7-3"
-            stroke="white"
-            strokeWidth="1.6"
-            strokeLinecap="round"
-          />
-        </g>
-      ))}
-      {!online ? (
-        <path
-          d="M-6 -10l12 12M6 -10l-12 12"
-          stroke={color}
-          strokeWidth="3"
-          strokeLinecap="round"
-        />
-      ) : leader ? (
-        <Crown x="-11" y="-15" size="22" stroke="white" strokeWidth="2.5" />
-      ) : (
-        <path
-          style={{ "--check-light": colors[group][1] } as React.CSSProperties}
-          className="replica-check"
-          d="M-9 -4l6 5 12-11"
-          fill="none"
-          stroke={color}
-          strokeWidth="3.5"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        />
-      )}
-    </g>
-  );
-}
-
-function TileGradients() {
-  return (
-    <defs>
-      <filter id="tile-soft" x="-60%" y="-100%" width="220%" height="300%">
-        <feGaussianBlur stdDeviation="5" />
-      </filter>
-      {colors.map(([base, light, dark], i) => (
-        <linearGradient key={base} id={"tile-" + i} x2="0.6" y2="1">
-          <stop stopColor={light} />
-          <stop offset=".65" stopColor={base} />
-          <stop offset="1" stopColor={dark} />
-        </linearGradient>
-      ))}
-    </defs>
-  );
-}
+import { Replica, TileGradients, colors } from "./replica";
 
 export function ReplicationSketch() {
   return (
@@ -145,10 +51,13 @@ export function ReplicationSketch() {
   );
 }
 
-export function FleetMap() {
+export function FleetMap({ children }: { children: React.ReactNode }) {
   const [offline, setOffline] = useState<number[]>([]);
   const [published, publish] = useState(true);
+  const [selected, select] = useState(0);
   const view = placements(offline);
+  const group = view[selected];
+  const canReply = group.quorum && published;
   const blocked = view.filter((g) => !g.quorum).map((g) => g.name);
   const capable = view.length - blocked.length;
   const status =
@@ -163,12 +72,12 @@ export function FleetMap() {
     capable === 0
       ? "Restore at least two voters in the same group."
       : !published
-        ? "A majority can commit, but the reply waits for a durable image and receipt."
+        ? "A majority can commit. Replies wait for the durable image and a verified receipt."
         : blocked.length
           ? "Fewer than two voters remain for " +
             blocked.join(" and ") +
             ". Other groups keep their own quorum."
-          : "Each group needs 2 of 3 voters to commit, then a durable image and receipt to reply.";
+          : "Each group needs 2 of 3 voters to commit. Select a group to trace its reply.";
   return (
     <figure
       className="fleet-map"
@@ -184,11 +93,13 @@ export function FleetMap() {
           <Link prefetch={false} href="/docs/durability/quorum/">
             Quorum
           </Link>
+          <em>Experimental</em>
         </strong>
         <Button
           onClick={() => {
             setOffline([]);
             publish(true);
+            select(0);
           }}
         >
           <RotateCcw size={14} />
@@ -221,50 +132,53 @@ export function FleetMap() {
           </Button>
         ))}
       </div>
-      <svg
-        viewBox="0 0 600 254"
-        role="img"
-        aria-label={view
-          .map(
-            (g) =>
-              g.name +
-              " · " +
-              g.voters.length +
-              " of 3 voters, " +
-              (g.leader === null ? "no quorum" : "leader " + nodes[g.leader]),
-          )
-          .join(". ")}
-      >
+      <svg width="0" height="0" aria-hidden style={{ position: "absolute" }}>
         <TileGradients />
-        {nodes.map((node, i) => (
-          <g key={node} transform={"translate(" + (132 + i * 84) + " 0)"}>
-            <rect
-              x="-39"
-              y="4"
-              width="78"
-              height="246"
-              rx="15"
-              fill={offline.includes(i) ? "var(--line)" : "var(--soft)"}
-              opacity=".52"
-            />
-            <path d="M0 6V247" stroke="var(--dot)" strokeDasharray="3 6" />
-            {[41, 122, 203].map((y) => (
-              <circle key={y} cy={y} r="3" fill="var(--dot)" />
-            ))}
-          </g>
-        ))}
-        {view.map(({ name, quorum, leader, members, voters }, i) => {
-          const y = 41 + 81 * i;
-          return (
-            <g key={name} className="map-row">
-              <text x="2" y={y + 1} fontWeight="650" fill="var(--ink)">
-                {name}
-              </text>
-              <text x="2" y={y + 23} className="group-id" fill="var(--muted)">
-                G{i + 1}
-              </text>
+      </svg>
+      <div className="map-groups" role="group" aria-label="Trace a group">
+        {view.map(({ name, members, voters, quorum, leader }, i) => (
+          <Button
+            key={name}
+            className="map-row"
+            aria-pressed={selected === i}
+            onClick={() => select(i)}
+            aria-description={
+              "Voters " +
+              members
+                .map(
+                  (id) => nodes[id] + (offline.includes(id) ? " offline" : ""),
+                )
+                .join(", ") +
+              ". " +
+              (leader === null ? "No majority" : "Leader " + nodes[leader])
+            }
+          >
+            <span>
+              <span className="sr-only">Trace </span>
+              {name}
+              <small>G{i + 1}</small>
+            </span>
+            <svg viewBox="0 0 420 84" aria-hidden>
+              {nodes.map((node, n) => (
+                <g key={node} transform={"translate(" + (42 + n * 84) + " 0)"}>
+                  <rect
+                    x="-39"
+                    width="78"
+                    height="84"
+                    rx="11"
+                    fill={offline.includes(n) ? "var(--line)" : "var(--soft)"}
+                    opacity=".63"
+                  />
+                  <circle cy="37" r="3" fill="var(--dot)" />
+                </g>
+              ))}
               <path
-                d={"M" + (132 + i * 84) + " " + y + "h168"}
+                d={
+                  "M" +
+                  (42 + Math.min(...members) * 84) +
+                  " 37H" +
+                  (42 + Math.max(...members) * 84)
+                }
                 stroke="var(--dot)"
                 strokeWidth="3"
                 strokeDasharray="4 4"
@@ -275,14 +189,7 @@ export function FleetMap() {
                   .map((node) => (
                     <path
                       key={node}
-                      d={
-                        "M" +
-                        (132 + leader * 84) +
-                        " " +
-                        y +
-                        "H" +
-                        (132 + node * 84)
-                      }
+                      d={"M" + (42 + leader * 84) + " 37H" + (42 + node * 84)}
                       stroke={colors[i][0]}
                       strokeWidth="3"
                       className="signal"
@@ -292,40 +199,67 @@ export function FleetMap() {
                 <Replica
                   key={node}
                   group={i}
-                  x={132 + node * 84}
-                  y={y}
+                  x={42 + node * 84}
+                  y={37}
                   leader={node === leader}
                   online={!offline.includes(node)}
                 />
               ))}
-              <text
-                x="561"
-                y={y + 2}
-                fontWeight="700"
-                fill={quorum ? "var(--ink)" : "var(--warning)"}
-                textAnchor="middle"
-              >
-                {voters.length}/3
-              </text>
-              <text
-                x="561"
-                y={y + 24}
-                textAnchor="middle"
-                className="group-result"
-                fill={quorum && published ? "var(--green)" : "var(--warning)"}
-              >
+            </svg>
+            <span>
+              {voters.length}/3
+              <small className={quorum && published ? "ready" : "held"}>
                 {quorum ? (published ? "Ready" : "Held") : "Paused"}
-              </text>
-            </g>
-          );
-        })}
-      </svg>
+              </small>
+            </span>
+          </Button>
+        ))}
+      </div>
       <div className="map-legend">
         <span>
           <Crown size={15} />
           Leader
         </span>
         <span>Toggle A–E to stop a server</span>
+      </div>
+      <div className="map-proof" aria-live="polite">
+        <RouteLine
+          name="Route a new command"
+          stops={[
+            {
+              icon: Map,
+              label: "Directory",
+              detail: group.name + " · G" + (selected + 1),
+              state: "active",
+            },
+            {
+              icon: Crown,
+              label: "Leader",
+              detail:
+                group.leader === null
+                  ? "Unavailable"
+                  : "Server " + nodes[group.leader],
+              state: group.quorum ? "active" : "blocked",
+            },
+            {
+              icon: ScrollText,
+              label: "Group log",
+              detail: group.quorum ? "Committed" : "No majority",
+              state: group.quorum ? "done" : "blocked",
+            },
+          ]}
+        />
+        <div className="map-gate" data-open={canReply}>
+          <Database size={16} />{" "}
+          {canReply
+            ? "Image + receipt verified"
+            : group.quorum
+              ? "Publication pending"
+              : "No new image"}
+          <ArrowRight size={15} />
+          {canReply ? <Send size={15} /> : <LockKeyhole size={15} />}{" "}
+          {canReply ? "Reply" : "Held"}
+        </div>
       </div>
       <figcaption>
         <div className="map-outcome">
@@ -341,11 +275,12 @@ export function FleetMap() {
           </Button>
         </div>
         <p role="status">{detail}</p>
+        <small>
+          Simulation with fixed voters, valid authority and caught-up replicas
+          after elections.
+        </small>
+        {children}
       </figcaption>
-      <small>
-        Quorum simulation with fixed voters, valid authority and caught-up
-        replicas after elections.
-      </small>
     </figure>
   );
 }

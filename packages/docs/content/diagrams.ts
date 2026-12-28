@@ -42,13 +42,17 @@ const guides: Record<string, Diagram> = {
  E --> F[Read result]`,
   ],
   "primitives/rpc": [
-    "One typed round trip",
-    "The caller encodes the request, the owner executes the operation and the caller decodes a result or typed error.",
+    "POST /rpc/alpha · counter example",
+    "The endpoint calls increment with an empty argument array. The owner updates count in one SQLite transaction. The reply waits at the output gate before returning as JSON.",
     `sequenceDiagram
- Caller->>Router: Operation and encoded input
- Router->>Owner: Invoke registered operation
- Owner-->>Router: Result or typed failure
- Router-->>Caller: Owned response`,
+ Caller->>Router: POST /rpc/alpha
+ Router->>Owner: COUNTERS · alpha
+ Owner->>Counter: increment with []
+ Counter->>SQLite: Read and add one
+ SQLite-->>Counter: Commit count
+ Counter-->>Owner: RPC result
+ Owner-->>Router: After output gate
+ Router-->>Caller: JSON count`,
   ],
   "primitives/service": [
     "Two services, two owners",
@@ -345,14 +349,15 @@ const guides: Record<string, Diagram> = {
  Stock-->>OrderB: Out of stock`,
   ],
   "architecture/overview": [
-    "Where decisions and I/O meet",
-    "The actor feeds events into the pure decision core. Adapters execute effects and report completion.",
+    "How the actor releases a bucket-backed write",
+    "The actor sends a durability event to on_event. The core requests an ownership check. The adapter verifies the same node and epoch before the core permits release.",
     `sequenceDiagram
- Host->>Actor: Incoming event
- Actor->>Core: State and event
- Core-->>Actor: New state and effects
- Actor->>Adapter: Schedule I/O
- Adapter-->>Actor: Completion event`,
+ Actor->>Core: DurableReached
+ Core-->>Actor: VerifyOwnership
+ Actor->>Store: Read owner record
+ Store-->>Actor: Node and epoch
+ Actor->>Core: OwnershipVerified
+ Core-->>Actor: Release held output`,
   ],
   "build/event-delivery": [
     "Two local transactions and a delivery",

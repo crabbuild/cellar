@@ -1,0 +1,245 @@
+/* Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. */
+.route-line {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  text-align: center;
+  font: 500 0.875rem/1.25 var(--body);
+  color: var(--muted);
+}
+.route-line li {
+  display: grid;
+  position: relative;
+  align-content: start;
+  justify-items: center;
+  gap: 2px;
+}
+.route-line strong {
+  color: var(--ink);
+  font-size: 0.9375rem;
+  font-weight: 650;
+}
+.route-line [data-state="active"] {
+  color: var(--blue);
+}
+.route-line [data-state="done"] {
+  color: var(--green);
+}
+.route-line [data-state="blocked"] {
+  color: var(--warning);
+}
+.route-line svg {
+  margin-bottom: 4px;
+}
+.route-line li + li::before,
+.route-line li + li::after {
+  content: "";
+  position: absolute;
+  left: calc(-50% + 23px);
+  top: 11px;
+  width: calc(100% - 46px);
+  border-top: 1.5px dashed currentColor;
+}
+.route-line li + li::after {
+  width: 7px;
+  height: 7px;
+  top: 8px;
+  left: calc(50% - 30px);
+  border: solid currentColor;
+  border-width: 1.5px 1.5px 0 0;
+  transform: rotate(45deg);
+}
+.route-line li + li[data-state]::before {
+  border-top-style: solid;
+}
+@media (max-width: 380px) {
+  .route-line strong {
+    font-size: 0.875rem;
+  }
+  .route-line {
+    font-size: 0.8125rem;
+  }
+}
+.counter-route,
+.write-trace {
+  --path-color: var(--blue);
+  padding: 16px clamp(6px, 1.3vw, 18px);
+}
+.counter-route {
+  border-top: 1px solid var(--line);
+}
+.binding,
+.storage-op,
+.gate-output,
+.write-source,
+.proof-options strong {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 7px;
+  font-weight: 600;
+}
+.binding,
+.gate-output,
+.write-source {
+  color: var(--path-color);
+  background: var(--paper);
+  border: 1px solid color-mix(in srgb, currentColor 40%, var(--line));
+  width: fit-content;
+  padding: 7px 12px;
+  font-size: 15px;
+  border-radius: 8px;
+  margin: auto;
+}
+.binding code,
+.storage-op code {
+  font: 14px/1.45 var(--mono);
+}
+.storage-op {
+  color: var(--muted);
+  font-size: 14px;
+  margin-top: 14px;
+}
+.fork {
+  width: 100%;
+  height: 26px;
+  display: block;
+  color: var(--path-color);
+  fill: none;
+  stroke: var(--dot);
+  stroke-width: 1.5;
+  stroke-dasharray: 4 3;
+}
+.fork [data-selected="true"] {
+  stroke: currentColor;
+  stroke-dasharray: none;
+  stroke-width: 2;
+}
+.join {
+  transform: scaleY(-1);
+}
+.write-trace[data-proof="proven"] {
+  --path-color: var(--green);
+}
+.write-trace[data-proof="failed"] {
+  --path-color: var(--warning);
+}
+.write-source {
+  margin-top: 14px;
+  position: relative;
+}
+.write-trace .route-line {
+  position: relative;
+  padding-bottom: 4px;
+}
+.write-trace .route-line::after {
+  content: "";
+  position: absolute;
+  bottom: -32px;
+  left: 50%;
+  right: 16.66%;
+  height: 30px;
+  border: solid var(--muted);
+  border-width: 0 1.5px 1.5px 0;
+  border-radius: 0 0 8px;
+}
+.proof-options {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  justify-items: center;
+}
+.proof-options button {
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  color: var(--muted);
+  font-size: 0.875rem;
+  line-height: 1.3;
+  gap: 4px;
+  width: calc(100% - 10px);
+  background: var(--paper);
+  border: 1px solid var(--dot);
+  border-radius: 10px;
+  padding: 9px 2px;
+}
+.proof-options button:disabled {
+  opacity: 1;
+}
+.proof-options button[aria-pressed="true"],
+.proof-options button:enabled:hover {
+  color: var(--path-color);
+  border-color: currentColor;
+  background: color-mix(in srgb, currentColor 7%, var(--paper));
+}
+.proof-options strong {
+  font-size: 1rem;
+}
+.gate-output strong {
+  font-weight: 650;
+}
+@media (max-width: 480px) {
+  .binding code,
+  .storage-op code {
+    font-size: 13px;
+  }
+  .binding,
+  .storage-op {
+    gap: 5px;
+  }
+  .binding {
+    padding-inline: 6px;
+  }
+  .proof-options button {
+    font-size: 13px;
+  }
+  .proof-options strong {
+    font-size: 15px;
+  }
+}
+@media (max-width: 350px) {
+  .binding code,
+  .storage-op code {
+    font-size: 12px;
+  }
+  .gate-output {
+    font-size: 14px;
+  }
+}
+.diagram-sources {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 12px;
+  color: var(--muted);
+  font-size: 0.9375rem;
+  font-weight: 500;
+  margin-top: 10px;
+}
+.diagram-sources svg {
+  margin-right: -7px;
+}
+.diagram-sources a {
+  color: var(--blue);
+  align-content: center;
+  min-height: 32px;
+}
+.diagram-sources a:hover {
+  text-decoration: underline;
+}
+@media (max-width: 640px), (pointer: coarse) {
+  .diagram-sources {
+    font-size: 0.875rem;
+    column-gap: 10px;
+    margin-top: 2px;
+  }
+  .diagram-sources a {
+    min-height: 44px;
+  }
+}
+@media (max-width: 372px) {
+  .diagram-sources {
+    column-gap: 8px;
+  }
+  .diagram-sources svg {
+    display: none;
+  }
+}

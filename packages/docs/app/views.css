@@ -186,13 +186,16 @@
   font-size: 15px;
   font-weight: 550;
 }
+.demo-title button {
+  flex-shrink: 0;
+}
 .demo-title button:hover {
   color: var(--blue);
 }
 .counter-demo .lab {
   margin: 15px 0 18px;
 }
-.counter-cells,
+.counter-route,
 .write-trace {
   background:
     radial-gradient(var(--line) 0.85px, transparent 1px) center / 13px 13px,
@@ -202,10 +205,10 @@
 .counter-cells {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  padding: 20px clamp(14px, 2.5vw, 36px);
-  gap: clamp(12px, 2vw, 28px);
+  justify-items: center;
 }
 .counter-cells button {
+  width: calc(100% - 12px);
   border-radius: 12px;
   border: 1px solid var(--dot);
   background: var(--paper);
@@ -259,9 +262,9 @@
   margin-left: auto;
 }
 .response-line {
-  margin-top: 12px;
+  padding: 12px var(--panel-space);
   font-size: 16px;
-  min-height: 27px;
+  min-height: 52px;
   color: var(--muted);
 }
 .response-line strong {
@@ -305,28 +308,6 @@
 .trace-steps [data-state="failed"] {
   color: var(--warning);
   border-color: currentColor;
-}
-.write-trace {
-  --trace-line: color-mix(in srgb, var(--muted) 75%, var(--paper));
-  display: block;
-  width: 100%;
-  max-height: 234px;
-  color: var(--blue);
-  padding: 7px 0;
-}
-.write-trace text {
-  font: 650 17px var(--display);
-  fill: var(--ink);
-  text-anchor: middle;
-}
-.write-trace .trace-labels text {
-  font: 14px var(--mono);
-  fill: var(--blue);
-}
-.write-trace .write-state text,
-.write-trace .return-label {
-  font: 15px var(--mono);
-  fill: var(--muted);
 }
 .write-note {
   padding: 16px var(--panel-space) 0;
@@ -385,9 +366,6 @@
   .counter-demo h2 {
     font-size: 21px;
   }
-  .counter-cells {
-    padding: 16px 12px;
-  }
   .counter-cells button {
     font-size: 13px;
     gap: 7px;
@@ -418,7 +396,7 @@
   }
   .response-line {
     flex-wrap: wrap;
-    margin-top: 10px;
+    padding-inline: 12px;
   }
   .response-line small {
     font-size: 13px;
@@ -435,16 +413,6 @@
   }
   .write-actions .button {
     padding: 9px 11px;
-  }
-  .write-trace .trace-labels text,
-  .write-trace .write-state text,
-  .write-trace .return-label {
-    font:
-      550 21px Source,
-      sans-serif;
-  }
-  .write-trace text {
-    font-size: 22px;
   }
   .directory .dir-grid {
     gap: 0;

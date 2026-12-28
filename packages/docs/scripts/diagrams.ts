@@ -194,6 +194,17 @@ export function describe(svg: string, name: string): Illustration {
         .join(". "),
     );
   }
+  // Short message labels have room inside the 140-unit actor spacing.
+  // Use the actual enlarged type when deciding whether to show the SVG.
+  if (
+    !authored &&
+    messages.length &&
+    messages.every(
+      (el) => $(el).parent().hasClass("message") && $(el).text().length <= 19,
+    )
+  ) {
+    $(".message text[font-size='11']").attr("font-size", "12.5");
+  }
   const sizes = $("text")
     .toArray()
     .map((el) => Number($(el).attr("font-size")))

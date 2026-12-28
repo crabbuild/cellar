@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { IdentityDemo, ReplicationDemo } from "@/components/home-labs";
 import { UseCases } from "@/components/use-cases";
+import { DiagramSources } from "@/components/diagram-sources";
 import { FleetMap } from "@/components/fleet-map";
 import { href } from "@/lib/model";
 import { getArticle } from "@/lib/source";
@@ -95,7 +96,9 @@ export default function Home() {
               </a>
             </div>
           </div>
-          <FleetMap />
+          <FleetMap>
+            <DiagramSources topic="raft" />
+          </FleetMap>
         </div>
       </div>
       <Views

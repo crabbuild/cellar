@@ -10,6 +10,7 @@ import "./visuals.css";
 import "./quickstart.css";
 import "./views.css";
 import "./diagrams.css";
+import "./routes.css";
 
 export const metadata: Metadata = {
   metadataBase: new URL(origin),

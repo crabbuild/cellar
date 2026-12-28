@@ -5,6 +5,11 @@ import { useState } from "react";
 import {
   Database,
   HardDrive,
+  Map,
+  Crown,
+  ScrollText,
+  ReceiptText,
+  Box,
   Cloud,
   Check,
   Clock3,
@@ -12,6 +17,8 @@ import {
   Power,
   ArrowRight,
 } from "lucide-react";
+import { RouteLine } from "./route-line";
+import { Replica, TileGradients } from "./replica";
 import { ArchiveChart } from "./concept-labs";
 import { majority, raftProof } from "@/lib/proof";
 import { href } from "@/lib/model";
@@ -84,6 +91,11 @@ export function RaftLab({ mode }: { mode: "multi-raft" | "quorum" | "s3" }) {
     choose(0);
   };
   const viewGroups = topology ? [0, 1] : [0];
+  const selectedGroup = group === 2 ? 1 : 0;
+  const leader = lead(selectedGroup);
+  const committed = votes >= majority(total);
+  const published = committed && image;
+  const covered = published && stored;
   return (
     <section
       className="lab"
@@ -134,12 +146,47 @@ export function RaftLab({ mode }: { mode: "multi-raft" | "quorum" | "s3" }) {
         )}
         <p className="lab-help">
           {topology
-            ? "Select a cell, then switch nodes off to simulate a failure and a new election."
-            : "Toggle voters to explore a new command at log position 42."}
+            ? "Choose a cell, then turn off its leader to trigger an election."
+            : "Toggle voters to test a new command at log position 42. A majority needs " +
+              majority(total) +
+              " votes."}
         </p>
+        {topology && (
+          <RouteLine
+            name="Look up a cell"
+            stops={[
+              {
+                icon: Box,
+                label: "Cell",
+                detail: ["Cart alpha", "Cart beta", "Room 7"][group],
+                state: "active",
+              },
+              {
+                icon: Map,
+                label: "Directory",
+                detail: "Group " + (selectedGroup + 1),
+                state: "active",
+              },
+              {
+                icon: Crown,
+                label: "Leader",
+                detail: leader === -1 ? "Unavailable" : "Node N" + (leader + 1),
+                state: committed ? "done" : "blocked",
+              },
+            ]}
+          />
+        )}
         <div className="topology">
+          <svg
+            width="0"
+            height="0"
+            aria-hidden
+            style={{ position: "absolute" }}
+          >
+            <TileGradients />
+          </svg>
           {viewGroups.map((g) => {
-            const active = group === 2 ? g === 1 : g === 0;
+            const active = g === selectedGroup;
             return (
               <div className="group-line" key={g} data-selected={active}>
                 <div className="row between">
@@ -167,7 +214,15 @@ export function RaftLab({ mode }: { mode: "multi-raft" | "quorum" | "s3" }) {
                             : "voter"
                       }
                     >
-                      <HardDrive size={20} />
+                      <svg viewBox="-42 -25 84 65" aria-hidden>
+                        <Replica
+                          group={g}
+                          x={0}
+                          y={0}
+                          leader={lead(g) === id}
+                          online={!offline.includes(id)}
+                        />
+                      </svg>
                       <span>
                         {offline.includes(id)
                           ? "Offline"
@@ -205,15 +260,12 @@ export function RaftLab({ mode }: { mode: "multi-raft" | "quorum" | "s3" }) {
           <Result
             ok={votes >= majority(total)}
             title={
-              votes >= 2
-                ? "Group " +
-                  (group === 2 ? 2 : 1) +
-                  " routes to N" +
-                  (lead(group === 2 ? 1 : 0) + 1)
+              committed
+                ? "Group " + (selectedGroup + 1) + " routes to N" + (leader + 1)
                 : "No group can elect a leader"
             }
             text={
-              votes < 2
+              !committed
                 ? "Both groups use the same three nodes here. Each needs two voters. Restore a node before admitting another write."
                 : group === 2
                   ? "Room 7 has its own group log. The same machines also host the two cart replicas."
@@ -229,17 +281,39 @@ export function RaftLab({ mode }: { mode: "multi-raft" | "quorum" | "s3" }) {
                 archive={stored}
               />
             ) : (
-              <div className="gate-row">
-                <span data-ok={votes >= majority(total)}>
-                  {majority(total)} votes needed
-                </span>
-                <ArrowRight />
-                <span data-ok={image && votes >= majority(total)}>Image</span>
-                <ArrowRight />
-                <span data-ok={stored && image && votes >= majority(total)}>
-                  S3 · {stored && image && votes >= majority(total) ? 42 : 41}
-                </span>
-              </div>
+              <RouteLine
+                name="Proof for log position 42"
+                stops={[
+                  {
+                    icon: ScrollText,
+                    label: "Group log",
+                    detail: committed
+                      ? "Committed"
+                      : majority(total) + " needed",
+                    state: committed ? "done" : "blocked",
+                  },
+                  {
+                    icon: ReceiptText,
+                    label: "Receipt",
+                    detail: published ? "Verified" : "Await image",
+                    state: published
+                      ? "done"
+                      : committed
+                        ? "blocked"
+                        : undefined,
+                  },
+                  {
+                    icon: Cloud,
+                    label: min ? "S3 required" : "Optional S3",
+                    detail: "Through " + (covered ? 42 : 41),
+                    state: covered
+                      ? "done"
+                      : min && published
+                        ? "blocked"
+                        : undefined,
+                  },
+                ]}
+              />
             )}
             <div className="toggles">
               <Toggle
@@ -277,8 +351,8 @@ export function RaftLab({ mode }: { mode: "multi-raft" | "quorum" | "s3" }) {
           </>
         )}
         <p className="small">
-          Simulation · Fixed membership, successful elections when possible and
-          no other failures. Each change evaluates a fresh scenario.
+          Experimental · Each simulation assumes fixed voters, valid authority
+          and a successful election whenever a majority is available.
         </p>
       </div>
     </section>

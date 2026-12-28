@@ -62,9 +62,9 @@ export const primitives: Record<string, Primitive[]> = {
       "rpc",
       calls,
       "Send a structured operation to a cell’s owner and follow the result back to the caller.",
-      "A checkout asks inventory to reserve two books. Include the book, quantity and reservation ID in the operation input.",
-      "Register matching operation contracts for typed calls. Encode the input and await the owned result within the invocation.",
-      "Signals and request-response operations have different confirmation boundaries. A lost reply can hide committed work.",
+      "POST /rpc/alpha selects increment. GET selects get. Both pass an empty array of arguments.",
+      "The COUNTERS stub calls the owner of alpha. Only increment opens a SQLite transaction to update the count.",
+      "The example uses call. With call_with_signal, an abort can end the wait after a write commits. Check the outcome before retrying.",
       "http-rpc",
     ],
     [

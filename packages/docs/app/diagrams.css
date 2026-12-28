@@ -189,3 +189,12 @@
     padding: 0;
   }
 }
+
+/* Keep the complete exchange together on phones, including the final reply. */
+@media screen and (scripting: enabled) {
+  .guide-figure
+    .diagram[data-kind="sequence"]
+    .diagram-lines:not(:has([role="listitem"]:nth-child(10))) {
+    max-height: none;
+  }
+}
