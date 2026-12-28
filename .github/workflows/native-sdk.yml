@@ -19,6 +19,7 @@ on:
           - qualification
           - checkpoint-transfer
           - linux-governor
+          - linux-gateway-macos
           - linux-scale
           - linux-kvm
           - linux-supplement
@@ -627,7 +628,7 @@ jobs:
             workspaces::workspace_smp | tee "$RUNNER_TEMP/governor.log"
           grep -F 'test result: ok. 2 passed;' "$RUNNER_TEMP/governor.log"
   unkernel_gateway_macos:
-    if: inputs.mode == 'qualification' || inputs.mode == 'linux-release'
+    if: inputs.mode == 'linux-gateway-macos' || inputs.mode == 'qualification' || inputs.mode == 'linux-release'
     name: Concurrent native Linux gateways on Apple silicon
     runs-on: macos-15
     timeout-minutes: 90
