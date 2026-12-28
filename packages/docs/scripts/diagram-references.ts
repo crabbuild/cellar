@@ -25,6 +25,14 @@ const actor: Reference = ["crates/cellar-logic/lib.rs", "pub fn on_event("];
 const references: Record<string, Reference> = {
   "contribute/delivery": [".github/workflows/native-sdk.yml"],
   "architecture/overview": actor,
+  "architecture/multi-raft": [
+    "crates/cellar-logic/raft_command.rs",
+    "pub fn finish(",
+  ],
+  "concepts/cells": [
+    "examples/multi-tenant/main.rs",
+    "let receipt_key = format!",
+  ],
   "deploy/packaging": ["crates/cellar/cli/deploy/mod.rs"],
   "examples/durable-streams": [
     "examples/durable-streams/application.rs",

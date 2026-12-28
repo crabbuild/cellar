@@ -74,6 +74,10 @@ const primitive: Record<string, Tabs> = {
   containers: { Startup: "container", Process: "exec" },
   sandbox: { Journal: "sandbox", Gateway: "gateway" },
 };
+export function primitiveSource(id: string, sha: string) {
+  const [label, key] = Object.entries(primitive[id])[0];
+  return readExcerpt(key, label, sha).code;
+}
 const examples: Record<string, Tabs> = {
   "native-counter": counter,
   bindings,
@@ -213,13 +217,20 @@ const guides: Record<string, Tabs> = {
   "build/event-delivery": events,
   "build/streaming": { SSE: "stream", WebSocket: "socket", Client: "client" },
   languages: adapters,
-  "languages/rust": { Cell: "handler", Register: "host", Axum: "axum" },
+  "languages/rust": {
+    Counter: "rustCounter",
+    Cell: "handler",
+    Register: "host",
+    Axum: "axum",
+  },
   "languages/python": {
+    Counter: "pythonCounter",
     Update: "pyUpdate",
     Retry: "pythonReceipt",
     FastAPI: "fastapi",
   },
   "languages/javascript": {
+    Counter: "jsCounter",
     V8: "javascript",
     Node: "node",
     Conflicts: "tsUpdate",
@@ -263,6 +274,27 @@ const guides: Record<string, Tabs> = {
     Service: "service",
   },
   "reference/configuration": ops,
+  "design/fleet-durability": fleet,
+  "design/event-delivery": events,
+  "design/http-hosting": { Router: "axum", Handler: "handler" },
+  "design/cell-primitives": {
+    Transaction: "receipt",
+    Alarm: "alarm",
+    Queue: "queueJob",
+  },
+  "design/filesystem": primitive.filesystem,
+  "design/multi-raft/primitives": {
+    Alarm: "wake",
+    Inbox: "inbox",
+    Queue: "queueJob",
+  },
+  "design/multi-raft/recovery": { Enrollment: "enroll", Receipt: "verify" },
+  "design/typed-rpc": { Call: "rpc", Handler: "counter" },
+  "design/language-runtimes": adapters,
+  "design/decisions/001-native-applications": {
+    Register: "host",
+    Handler: "handler",
+  },
   "design/multi-raft": {
     ...raft,
     Consistency: "readOptions",

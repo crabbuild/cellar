@@ -9,6 +9,7 @@ import {
 } from "node:fs";
 import { dirname, join, normalize } from "node:path";
 import { createHash } from "node:crypto";
+import { load } from "cheerio";
 import { unified } from "unified";
 import parse from "remark-parse";
 import gfm from "remark-gfm";
@@ -406,6 +407,37 @@ async function processPage(e: Entry) {
     )
       tokens.push(toString(node));
   });
+  // Design status is already shown above the view switcher. Retain every
+  // resource link and any qualification notes alongside the guide.
+  if (
+    e.section === "design" &&
+    ["Experimental", "Implemented", "Proposed"].includes(e.kind ?? "")
+  ) {
+    for (const node of tree.children) {
+      if (node.type !== "element" || node.tagName !== "p") continue;
+      const [label, kind, separator] = node.children;
+      if (label?.type !== "text") continue;
+      // The header already states the purpose. Keep any links in the original.
+      if (label.value.startsWith("Purpose: ")) {
+        if (node.children.length === 1 && !node.properties.id) {
+          node.children = [];
+          node.tagName = "span";
+        } else label.value = label.value.slice(9);
+      }
+      if (
+        label.value === "Status: " &&
+        kind?.type === "element" &&
+        toString(kind) === e.kind &&
+        separator?.type === "text" &&
+        separator.value.startsWith(" · ")
+      ) {
+        node.children.splice(0, 2);
+        separator.value = separator.value.slice(3);
+        node.properties.className = ["guide-resources"];
+      }
+      if (node.properties.className) break;
+    }
+  }
   formatReading(tree);
   groupTopics(tree);
   const html = processor
@@ -458,14 +490,15 @@ async function processPage(e: Entry) {
             : '<pre tabindex="0"><code>' + encoded + "</code></pre>";
         const block =
           '<div class="code" data-wrap="' +
-          (language === "bash") +
+          (language === "bash" ||
+            (language !== "text" && code.split("\n").length <= 10)) +
           '"><div class="codebar"><span>' +
           language.replace(/[^a-z0-9+-]/gi, "") +
           '</span><button type="button" data-copy>Copy</button></div>' +
           syntax +
           "</div>";
         const lines = code.split("\n").length;
-        return lines > 14 ? expandable(block, lines + " lines") : block;
+        return lines > 10 ? expandable(block, lines + " lines") : block;
       },
     )
     .replace(
@@ -527,6 +560,33 @@ async function processPage(e: Entry) {
   if (diagram) {
     const [caption, alt, code] = diagram;
     article.figure = { caption, html: draw(code, caption, reference, alt) };
+  } else if (
+    scene.name === "Section explorer" &&
+    html.includes('class="diagram"') &&
+    (["design", "languages", "build", "deploy", "contribute"].includes(
+      e.section,
+    ) ||
+      /^reference\/(crates|tools)\//.test(e.slug) ||
+      [
+        "operate/observability",
+        "operate/readiness",
+        "operate/testing",
+      ].includes(e.slug))
+  ) {
+    // Technical records already include a hand-authored figure. Present it
+    // once, and keep a two-way link at its original place in the text.
+    const $ = load(html, {}, false);
+    const picture = $(".diagram").first();
+    const topic = picture.closest(".guide-topic").find("summary h2").first();
+    const anchor = topic.attr("id") ?? "guide";
+    const label = topic.text().trim() || "Read the guide";
+    article.overview = { html: $.html(picture), anchor, label };
+    picture.replaceWith(
+      $('<a class="open-overview" href="#walkthrough"></a>').text(
+        "View diagram →",
+      ),
+    );
+    article.html = $.html();
   }
   write(
     ".generated/" + (e.slug.replaceAll("/", "__") || "index") + ".json",

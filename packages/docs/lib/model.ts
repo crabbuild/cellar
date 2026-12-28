@@ -72,6 +72,7 @@ export type Quickstart = {
 export type Article = {
   quickstarts?: Quickstart[];
   diagramReference?: { link: string; label: string };
+  overview?: { html: string; anchor: string; label: string };
   figure?: { caption: string; html: string };
   panels: CodePanel[];
   html: string;

@@ -212,6 +212,7 @@ export default async function Docs({ params }: Props) {
     panels,
     figure,
     quickstarts,
+    overview,
     diagramReference,
   } = getArticle(slug);
   const siblings = children(section);
@@ -269,12 +270,25 @@ export default async function Docs({ params }: Props) {
     <ModePicker />
   ) : null;
   const record =
-    !visual && !figure && !landing && scene.name === "Section explorer";
+    !visual &&
+    !figure &&
+    !overview &&
+    !landing &&
+    scene.name === "Section explorer";
   const walkthrough = (
     <div id="walkthrough">
       {visual ??
         (figure ? (
           <GuideFigure scene={scene} figure={figure} />
+        ) : overview ? (
+          <figure className="lab guide-figure" data-visual="overview">
+            <div dangerouslySetInnerHTML={{ __html: overview.html }} />
+            <figcaption className="continue-guide">
+              <a href={"#" + overview.anchor}>
+                {overview.label} <ArrowRight size={16} aria-hidden />
+              </a>
+            </figcaption>
+          </figure>
         ) : record ? (
           <RecordMap headings={headings} />
         ) : (
@@ -362,7 +376,7 @@ export default async function Docs({ params }: Props) {
       icon: visual ? "Play" : "Boxes",
       label: visual
         ? "Try it"
-        : figure
+        : figure || overview
           ? "Diagram"
           : record
             ? "Section map"
@@ -371,7 +385,7 @@ export default async function Docs({ params }: Props) {
     });
   }
   if (panels.length) {
-    views.push({
+    const codeView: View = {
       id: "example-code",
       icon: "Braces",
       label: "Code",
@@ -385,7 +399,10 @@ export default async function Docs({ params }: Props) {
           <SourceExample panels={panels} />
         </>
       ),
-    });
+    };
+    // A language guide opens on its shortest working example.
+    if (record && section === "languages") views.unshift(codeView);
+    else views.push(codeView);
   }
   if (html) {
     views.push({

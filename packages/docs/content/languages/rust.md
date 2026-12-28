@@ -4,11 +4,17 @@ Define a handler, register its factory and package both in a native executable.
 
 ## Register an application
 
-Import application types from `cellar::sdk`. A registry connects the entrypoint to factories. The gateway resolves the cell name through the declared namespace. The cell handler receives the current context and invocation.
+Import types from `cellar::sdk`. Register a factory for each class. The gateway resolves the name and forwards the request.
+
+See [the registration](https://cellule.dev/docs/languages/rust/#example-code-2) and [the handler](https://cellule.dev/docs/languages/rust/#example-code-1).
 
 ## Pick the HTTP owner
 
-Start with the [native counter](../../../../examples/native-counter/README.md) for a process-owning host. Choose [Axum](../../../../examples/axum-counter/README.md) for router middleware and OpenAPI. Use an [embedded node](../../../../examples/embedded-node/README.md) to own listeners, executors and supervision directly.
+| Host | Use it when |
+| --- | --- |
+| [Native counter](../../../../examples/native-counter/README.md) | Cellar runs the process |
+| [Axum](../../../../examples/axum-counter/README.md) | Your router owns middleware and OpenAPI |
+| [Embedded node](../../../../examples/embedded-node/README.md) | You own listeners, executors and supervision |
 
 ## Exercise the boundary
 

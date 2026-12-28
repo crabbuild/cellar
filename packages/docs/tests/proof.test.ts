@@ -187,3 +187,21 @@ test("illustrations target real pages and cover distinct primitive contracts", (
     }
   }
 });
+
+test("each primitive starts with a short operation from the linked code tab", () => {
+  for (const item of entries.filter((e) => e.slug.startsWith("primitives/"))) {
+    const first = panels(item, "test")[0];
+    const sample = item.md
+      .split("## Try it locally")[0]
+      .match(/```rust\n([\s\S]+?)\n```/);
+    assert.ok(sample, item.slug);
+    const compact = (s: string) =>
+      s
+        .split("\n")
+        .map((l) => l.trim())
+        .join("\n");
+    assert.ok(sample[1].split("\n").length <= 9, item.slug);
+    assert.ok(compact(first.code).includes(compact(sample[1])), item.slug);
+    assert.match(item.md, /\(#example-code-0\)/);
+  }
+});

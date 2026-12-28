@@ -598,3 +598,68 @@
     padding-inline: 0;
   }
 }
+
+/* The diagram and its context live in separate views on technical records. */
+.continue-guide {
+  border-top: 1px solid var(--line);
+  padding: 3px var(--panel-space);
+  background: var(--panel);
+}
+.continue-guide a,
+.article-content a.open-overview {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  font-weight: 600;
+  color: var(--blue);
+}
+.continue-guide svg {
+  flex: none;
+}
+.continue-guide a:hover {
+  text-decoration: underline;
+}
+.article-content .guide-resources {
+  font-size: 16px;
+  color: var(--muted);
+}
+.article-content > p,
+.article-content .guide-topic > p {
+  max-width: 63ch;
+  line-height: 1.58;
+}
+.article-content .guide-topic > :is(p, ul, ol) {
+  margin-block: 10px;
+}
+.article-content .guide-topic > summary + .permalink + p {
+  margin-top: 0;
+}
+.article-content .guide-topic p:has(> a[href="#example-code-0"]:only-child) {
+  font-size: 16px;
+  margin-block: 0;
+}
+
+.article-content .guide-topic > .code {
+  margin-block: 14px 10px;
+}
+.article-content .guide-topic > .code .codebar {
+  padding-block: 1px;
+}
+.article-content .guide-topic > .code .codebar span {
+  text-transform: capitalize;
+}
+.article-content a[href="#example-code-0"] {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+}
+@media (max-width: 640px) {
+  .article-content .guide-topic > .code pre {
+    font: 13px/1.6 var(--mono);
+    padding: 13px 12px;
+  }
+  .article-content .guide-topic > .code .codebar {
+    padding-inline: 12px;
+  }
+}

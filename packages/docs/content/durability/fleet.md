@@ -6,17 +6,35 @@ The exact replica policy and disk placement determine what failures the deployme
 
 ## Follow a write
 
-The actor routes a command to the current owner. SQLite produces an update, which the runtime captures in LTX. The configured follower path persists the required log position. If peer proof is unavailable, the bucket path can supply proof. Releasing success still requires current authority.
+SQLite commits locally. Cellar captures the changes in LTX and tracks the required log position.
+
+```mermaid
+flowchart TD
+  A[Owner log] --> B[Installed followers]
+  A --> C[Bucket upload]
+  B -->|All required disks synced| D[Peer proof]
+  C -->|Position covered| E[Verify owner and epoch]
+  E -->|Match| F[Bucket proof]
+  E -->|Mismatch| G[Withhold success]
+```
+
+Either proof can satisfy durability. The owner still needs authority to reply. The bucket upload continues even after a follower-backed reply.
 
 ## Replace an owner
 
-Before installing a replacement lease, the node must recover the required predecessor log. A follower can hold the only remaining witness to an acknowledged update. Expiry alone cannot authorize discarding that history. Without sufficient evidence, recovery must refuse admission.
+Recover the predecessor log before installing the replacement lease. A follower may hold the last copy of an acknowledged update.
+
+If history is missing, refuse admission even after the old lease expires.
 
 ## Plan the drill
 
-Run the [distributed fleet example](../../../../examples/distributed-fleet/README.md) with isolated data. Keep a client ledger, stop an owner, check the preserved acknowledged values and test new writes after handoff. Repeat with delayed storage. A three-node exercise on one machine tests process behavior only.
+Use isolated data with the [distributed fleet example](../../../../examples/distributed-fleet/README.md).
 
-Fleet peer proof follows the log policy. Majority calculations belong to [Raft Quorum](quorum.md).
+1. Record every acknowledged value in a client ledger.
+2. Stop the owner and compare recovered values with that ledger.
+3. Submit a new write after handoff. Repeat with delayed storage.
+
+A single machine tests process failures only. Fleet follows its log policy. [Raft Quorum](quorum.md) uses a majority.
 
 [Topology](../../../../docs/13-fleet-topology.md) · [Operator runbooks](../../../../docs/17-operations.md) · [Backup policy](../../../../docs/18-recovery-backup.md)
 

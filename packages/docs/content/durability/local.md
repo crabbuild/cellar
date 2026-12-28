@@ -19,7 +19,13 @@ curl -sS -X POST http://127.0.0.1:9876/counters/alpha
 curl -sS http://127.0.0.1:9876/counters/beta
 ```
 
-On fresh state alpha returns 1 and beta returns 0. Stop the process, restart with the same project, then read alpha with GET. A second POST would change the value.
+On fresh state, `alpha` returns 1 and `beta` returns 0.
+
+Restart with the same project. Read `alpha` again with GET to leave the count unchanged.
+
+```sh
+curl -sS http://127.0.0.1:9876/counters/alpha
+```
 
 ## Preserve local state
 

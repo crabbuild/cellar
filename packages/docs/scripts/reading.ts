@@ -2,6 +2,7 @@
 import type { Element, ElementContent, Root } from "hast";
 import { toString } from "hast-util-to-string";
 
+const paragraphWords = 26;
 const sentences = new Intl.Segmenter("en", { granularity: "sentence" });
 const count = (text: string) => text.match(/\S+/g)?.length ?? 0;
 function element(
@@ -29,47 +30,54 @@ function disclosure(label: string, children: ElementContent[]) {
 function paragraphs(node: Element): Element[] {
   const text = toString(node);
   if (
-    count(text) <= 44 ||
+    count(text) <= paragraphWords ||
     node.children.some((n) => n.type === "element" && n.tagName === "img")
   )
     return [node];
+  // Keep adjacent short sentences together, but start a fresh paragraph
+  // before a long sentence. Never split a sentence at a comma or colon.
   const stops = new Set<number>();
-  for (const s of sentences.segment(text))
-    stops.add(s.index + s.segment.length);
+  let pending = 0,
+    sentenceCount = 0;
+  // Soft wraps in Markdown are spaces, not sentence boundaries.
+  for (const { segment, index } of sentences.segment(
+    text.replace(/\s/g, " "),
+  )) {
+    const len = count(segment);
+    if (pending && (pending + len > paragraphWords || sentenceCount === 2)) {
+      stops.add(index);
+      pending = 0;
+      sentenceCount = 0;
+    }
+    pending += len;
+    sentenceCount++;
+  }
   const groups: Element[] = [];
   let children: ElementContent[] = [],
-    offset = 0,
-    words = 0;
+    offset = 0;
+  const split = () => {
+    if (children.length) groups.push(element("p", children));
+    children = [];
+  };
   for (const child of node.children) {
+    if (stops.has(offset)) split();
     const value = toString(child);
-    if (child.type !== "text") {
-      children.push(child);
-      words += count(value);
-    } else {
+    if (child.type === "text") {
       let from = 0;
-      for (const match of child.value.matchAll(/\S+\s*/g)) {
-        words++;
+      for (const match of value.matchAll(/\s+/g)) {
         const end = match.index + match[0].length;
-        if (!/\s$/.test(match[0]) || offset + end >= text.length) continue;
-        const sentence = stops.has(offset + end);
-        const clause = /[;:]\s+$/.test(match[0]);
-        if ((sentence && words >= 19) || (clause && words >= 44)) {
-          children.push({ type: "text", value: value.slice(from, end) });
-          groups.push(element("p", children));
-          children = [];
-          words = 0;
-          from = end;
-        }
+        if (!stops.has(offset + end)) continue;
+        children.push({ type: "text", value: value.slice(from, end) });
+        split();
+        from = end;
       }
       if (from < value.length)
         children.push({ type: "text", value: value.slice(from) });
-    }
+    } else children.push(child);
     offset += value.length;
   }
-  if (!groups.length) return [node];
-  if (words < 7 && count(toString(groups.at(-1)!)) <= 45)
-    groups.at(-1)!.children.push(...children);
-  else if (children.length) groups.push(element("p", children));
+  split();
+  if (groups.length < 2) return [node];
   groups[0].properties = node.properties;
   return groups;
 }
@@ -93,14 +101,16 @@ function formatList(list: Element) {
     );
     const length = start === -1 ? item.children.length : start;
     const lead = element("p", item.children.slice(0, length));
-    if (count(toString(lead)) > 44) item.children.splice(0, length, lead);
+    if (count(toString(lead)) > paragraphWords)
+      item.children.splice(0, length, lead);
     format(item);
   }
   const items = list.children.filter(
     (c) => c.type === "element" && c.tagName === "li",
   );
-  if (items.length <= 10 || list.properties.id) return [list];
-  const preview = 6;
+  const dense = count(toString(list)) > 110;
+  if (items.length <= (dense ? 5 : 9) || list.properties.id) return [list];
+  const preview = dense ? 3 : 6;
   const rest = element(list.tagName, items.slice(preview));
   rest.properties = { ...list.properties };
   if (list.tagName === "ol")
@@ -149,14 +159,11 @@ function format(parent: Root | Element) {
     // Never put a heading, anchored paragraph, image or code block behind a fold.
     if (
       prose.length >= 4 &&
-      total > 160 &&
+      total > 92 &&
       !prose.some((p) => p.properties.id)
     ) {
       const rest = prose.slice(2);
-      result.push(
-        ...prose.slice(0, 2),
-        disclosure("More details · " + rest.length + " paragraphs", rest),
-      );
+      result.push(...prose.slice(0, 2), disclosure("More details", rest));
     } else result.push(...prose);
     prose = [];
   }
@@ -169,6 +176,16 @@ function format(parent: Root | Element) {
         (parent.type === "root" || n.value.includes("\n")))
     )
       continue;
+    // An image becomes an interactive figure after the Markdown pass.
+    // Keep its transcript separate from article prose.
+    if (
+      n.type === "element" &&
+      n.tagName === "p" &&
+      n.children.length === 1 &&
+      n.children[0].type === "element" &&
+      n.children[0].tagName === "img"
+    )
+      n.tagName = "figure";
     if (n.type === "element" && n.tagName === "p" && toString(n).trim()) {
       const group = inventory(n);
       if (group) {
@@ -195,10 +212,17 @@ function format(parent: Root | Element) {
           for (const row of rows)
             if (row.type === "element")
               for (const td of row.children) {
-                if (td.type === "element" && count(toString(td)) > 60)
+                if (
+                  td.type === "element" &&
+                  count(toString(td)) > paragraphWords
+                )
                   td.children = paragraphs(element("p", td.children));
               }
-          if (rows.length > 10) n.properties.dataRows = rows.length;
+          if (
+            rows.length > 8 ||
+            (rows.length > 3 && count(toString(body)) > 120)
+          )
+            n.properties.dataRows = rows.length;
         }
       }
     }
@@ -231,16 +255,22 @@ export function groupTopics(tree: Root) {
   let topic: Element | undefined;
   const children = tree.children;
   tree.children = [];
-  for (const child of children) {
+  for (const [index, child] of children.entries()) {
     if (child.type === "doctype" || child.type === "mdxjsEsm") {
       tree.children.push(child);
     } else if (child.type === "element" && heading(child)) {
-      // Give a short introduction a worked example. If it already contains
-      // a diagram, commands or a table, start with the topic list instead.
+      // A comparison table can be the key to the drawing above it. Keep
+      // them together. Longer introductions start with closed topics.
+      const next = children[index + 1];
+      const comparison = next?.type === "element" && next.tagName === "table";
       const first =
         !topic &&
-        !tree.children.some(
-          (n) => n.type === "element" && !["span", "p"].includes(n.tagName),
+        count(toString(tree)) <= 34 &&
+        tree.children.every(
+          (n) =>
+            n.type !== "element" ||
+            ["span", "p"].includes(n.tagName) ||
+            (comparison && n.tagName === "figure"),
         );
       topic = element("details", [element("summary", [child])], "guide-topic");
       // A link inside a summary creates nested interactive controls.

@@ -4,7 +4,9 @@ Run trusted Python inside the native host and use the current invocation to reac
 
 ## Build a handler
 
-Use the [Python example](../../../../examples/python/README.md) to prepare CPython 3.14 and the package environment. Register a module with the adapter. Work with the supplied context inside the invocation and keep durable data in the named cell. A Python global belongs to the process and can disappear at restart.
+Prepare CPython 3.14 with the [Python example](../../../../examples/python/README.md) and register your module.
+
+Use the invocation context for durable data. A process restart clears Python globals.
 
 ## Add HTTP routes
 

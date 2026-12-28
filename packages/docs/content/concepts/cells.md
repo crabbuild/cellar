@@ -6,21 +6,30 @@ A cart cell can keep line items, applied discounts and a checkout receipt togeth
 
 ## Find a cell
 
-A binding resolves a namespace. Inside that scope, the same stable name selects the same logical cell even after its owner changes. In the [bindings example](../../../../examples/bindings/README.md), COUNTERS and COUNTER_ALIAS reach the same state. OTHER_COUNTERS selects another class, so the same name starts with separate data.
+A namespace and a stable name identify one cell, even when the owner changes.
+
+```rust
+let namespace = context.namespace(binding)?;
+let cell = namespace.get_by_name(name);
+```
+
+In the [bindings example](../../../../examples/bindings/README.md), `COUNTERS` and `COUNTER_ALIAS` share a class. `OTHER_COUNTERS` keeps a separate count.
 
 ## Decide what changes together
 
-If checkout must freeze the cart and write a receipt atomically, keep both in that cell transaction. A shipment cell has its own transaction. To tell it about the checkout, record an outbox obligation with the order and let the receiver deduplicate the event.
+Freeze the cart and save its receipt in one transaction. Include an outbox event if another cell needs to ship the order.
+
+The shipment cell checks the event ID before creating a shipment.
 
 ## Place and recover the cell
 
-A node hosts cells and executes application code. Nodes in a fleet coordinate routing and recovery. An activation holds authority for a limited lifetime. Replacing an owner requires the right history and a new valid authority before the replacement admits work.
+The owner runs the cell while its activation is valid. A replacement must recover the required history and gain authority before accepting work.
 
 [Model an aggregate](../../../../docs/04-cell-modeling.md) · [Understand lifetimes](../../../../docs/05-sdk-and-lifetimes.md) · [Follow a request](https://cellule.dev/docs/architecture/routing-flow/)
 
 ## Inspect the identity mapping
 
-The [bindings project](../../../../examples/bindings/project-rust.json) exposes two aliases for Counter and a separate class for OtherCounter. This excerpt shows the shape of a single namespace entry in the project’s bindings array.
+Each entry in the [bindings project](../../../../examples/bindings/project-rust.json) maps an alias to a class.
 
 ```json
 {
@@ -54,14 +63,30 @@ curl -fsS "$base/COUNTERS/cart-43"
 | OTHER_COUNTERS/cart-42 | 0 | Another class gives the same name independent state |
 | COUNTERS/cart-43 | 0 | A different name selects a second cell in the original class |
 
-For repeated runs compare the difference from the original count. A process restart preserves the durable state for a name. A new class or business ID changes which state you are looking at.
+After a restart, compare the change from your previous count. A different class or name selects a different cell.
 
 ## Design an account boundary
 
-Start with an invariant, such as preventing an account balance from becoming negative. Put the balance, processed-operation receipts and any ledger entries required to enforce the invariant in the same account. Resolve tenant membership before selecting the account name. The [multi-tenant example](../../../../examples/multi-tenant/README.md) checks the tenant before constructing its identity.
+Keep the balance, ledger entries and receipts together so a debit can check the balance atomically.
 
-A transfer touches two accounts. Record the debit and a durable intent to credit the destination together. Carry a stable transfer ID to the receiver. Apply a credit once under that ID and retain its receipt. Keep the transfer pending while its outcome is unknown.
+The [multi-tenant example](../../../../examples/multi-tenant/README.md) checks access before selecting the account.
 
-A compensating credit needs its own identity and a rule that makes it mutually exclusive with completion.
+A transfer between accounts needs two local commits. Use the same transfer ID at both ends.
 
-Use [transactions](../../../../docs/06-storage-transactions.md) for the local change and [event delivery](../../../../docs/26-event-delivery.md) for the obligation that crosses the boundary. If a design requires both balances to change under one synchronous local invariant, revisit the aggregate before implementing the protocol.
+```mermaid
+sequenceDiagram
+  Client->>Source: Transfer 10 · t7
+  Source->>Source: Commit debit and outbox
+  Source->>Target: Request credit · t7
+  Target->>Target: Save credit and receipt together
+  Target-->>Source: Return receipt for t7
+  Source-->>Client: Confirm transfer
+```
+
+- **Lost reply** — Keep the transfer pending. Reconcile using the same ID.
+- **Repeated delivery** — Return the saved receipt without a second credit.
+- **Compensation** — Give it a separate ID and prevent completion from racing the refund.
+
+If both balances must change atomically, revisit the cell boundary.
+
+[Local transactions](../../../../docs/06-storage-transactions.md) · [Event delivery](../../../../docs/26-event-delivery.md)

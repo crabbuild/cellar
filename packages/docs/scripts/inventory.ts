@@ -9,6 +9,7 @@ import {
   type Scene,
   type Section,
 } from "../lib/model.ts";
+import { primitiveSource } from "./code.ts";
 import { walkthrough } from "../content/exercises.ts";
 import { signature } from "./signatures.ts";
 import { introductions } from "../content/introductions.ts";
@@ -290,7 +291,7 @@ for (const [group, rows] of Object.entries(primitives)) {
           e.id === "python-" + key),
     );
     const md = [
-      ...walkthrough(id),
+      ...walkthrough(id, primitiveSource(id, sha)),
       ...markdown,
       "## Failure and recovery",
       boundary,
@@ -320,13 +321,18 @@ for (const [group, rows] of Object.entries(primitives)) {
                 ? "Python"
                 : "Rust · " + e.id),
           ["Permission", "Proof", "Ordering", "Recovery"]
-            .map(
-              (label, i) =>
+            .map((label, i) => {
+              const rule = [e.permission, e.proof, e.ordering, e.recovery][i];
+              const parts = rule.split("; ");
+              if (parts.length === 1 || rule.split(/\s+/).length <= 26)
+                return "- **" + label + "** — " + rule;
+              return (
                 "- **" +
                 label +
-                "** — " +
-                [e.permission, e.proof, e.ordering, e.recovery][i],
-            )
+                "**\n" +
+                parts.map((part) => "  - " + part).join("\n")
+              );
+            })
             .join("\n"),
           e.symbols.map((s) => "`" + s + "`").join(" · "),
           e.owners.map((s) => "[" + s + "](/source/" + s + ")").join(" · "),

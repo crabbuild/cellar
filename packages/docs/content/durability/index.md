@@ -14,7 +14,11 @@ For Raft, choose how much proof the caller needs for each command.
 
 ## Two separate decisions
 
-Bucket and Fleet describe the ordinary ownership and replication paths. Local development uses a private storage backend for testing. Quorum and S3 are the two values of the Raft command durability contract. The namespace minimum can raise the effective requirement. A Raft command cannot use an ordinary Fleet follower acknowledgement in place of a quorum.
+- **Local** uses a private store for development.
+- **Bucket and Fleet** use the ordinary cell owner and replication path.
+- **Quorum and S3** use Raft. A namespace can raise the minimum proof.
+
+A Fleet follower acknowledgement cannot replace a Raft majority.
 
 ## Match the loss model
 

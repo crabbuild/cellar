@@ -31,6 +31,7 @@ export function SourceExample({
   return (
     <section
       id={anchor}
+      data-visual="source"
       className="source-example article-content"
       aria-label={guides ? "Primitive recipes" : "Code example"}
     >

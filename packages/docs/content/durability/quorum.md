@@ -4,12 +4,14 @@ A Raft write can return after commit and durable image publication while the arc
 
 ## What two of three means
 
-In a stable three-voter group, the leader and one other voter can form a majority. Two learners cannot. A healthy node in a different group has no vote in this log. The diagram assumes a ready leader, current membership and durable replication of the same current-term entry.
+The ready leader needs one other voter to persist the same current-term entry. Learners and voters in other groups don’t count.
 
-1. The leader checks the command identity and executes the registered operation on a private image.
-2. The leader replicates the resulting changes and receipt. Followers apply the committed changes without running the business callback.
-3. Raft establishes commit. The serving path still needs durable image publication and the applicable output checks.
-4. A Quorum response can now return if the namespace minimum permits it. The archive can lag this command.
+1. Check the command ID and run the handler on a private image.
+2. Replicate the change and receipt. Commit with a majority.
+3. Apply the entry and publish the durable image.
+4. Verify the receipt, authority and required proof before replying.
+
+Followers apply committed changes without rerunning the handler. A Quorum reply can precede the archive if the namespace permits it.
 
 ## Request contract
 
@@ -25,15 +27,22 @@ Keep the cell and input stable too. Each of the two example cells owns its own r
 
 ## Lose a voter or a reply
 
-Losing a follower can leave a majority. Losing the leader requires election and readiness before another leader can admit work. Without a majority, a new command cannot commit. A timeout after submission does not tell the caller which stage completed. Reconcile with the original identity and input.
+| Failure | What to do |
+| --- | --- |
+| One follower lost | Check that the remaining voters form a majority |
+| Leader lost | Wait for an elected leader to become ready |
+| Majority lost | Restore quorum before attempting new writes |
+| Reply lost | Reconcile the same command ID and input |
 
-If the namespace minimum is S3, the caller still waits for [archive proof](s3.md). With a Quorum minimum, losing every replica before archive coverage may lose an acknowledged update. Qualify the intended failure domains.
+An S3 minimum requires [archive proof](s3.md). With Quorum, losing every replica before archival can lose an acknowledged update.
 
-[Read the command contract](../../../../docs/design/multi-raft/README.md) · [Inspect the host](../../../../crates/cellar/durability/raft/README.md)
+[Command contract](../../../../docs/design/multi-raft/README.md) · [Host implementation](../../../../crates/cellar/durability/raft/README.md)
 
 ## Verify a lost reply without counting twice
 
-Start the [local group](../architecture/multi-raft.md#build-a-three-member-lab) in another terminal. Use this sequence on an otherwise idle counter. The working directory is private to the current client. It retains the retry fields on disk before the first POST. The bearer stays in the lab’s original token file.
+Start the [local group](../architecture/multi-raft.md#build-a-three-member-lab) in another terminal. Leave the counter idle during this test.
+
+Save the retry fields before the first POST. Keep the bearer token in its original file.
 
 ```sh
 work=$(mktemp -d)
@@ -43,7 +52,9 @@ printf '%s\n' 7 > "$work/delta"
 printf 'Retain this retry directory: %s\n' "$work"
 ```
 
-Run the next block using the same `work`. Keep the first receipt for comparison. The second call uses the other HTTP implementation and the same immutable command. To simulate a lost reply, imagine that only the second result was visible to the caller.
+Reuse `work` and keep both receipts. The second call sends the same command through the other HTTP implementation.
+
+Compare the results as if the first reply had been lost.
 
 ```sh
 submit_counter() {

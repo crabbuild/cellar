@@ -103,6 +103,24 @@ export const excerpts = {
     "  });",
     "A TypeScript handler wraps the incoming request for the nested fetch and re-encodes the result for ingress.",
   ],
+  rustCounter: [
+    "examples/bindings/main.rs",
+    "                    let updated = storage.transaction_sync(|tx| {",
+    "                    })?;",
+    "The counter checks its limit and saves the new value in one transaction.",
+  ],
+  pythonCounter: [
+    "examples/bindings/app.py",
+    "                await ctx.storage.apply(",
+    "                )",
+    "The update succeeds only if the stored count still matches the snapshot.",
+  ],
+  jsCounter: [
+    "examples/javascript/app.ts",
+    "      const amount = Amount.parse(req.json());",
+    "      return jsonResponse({count: count + amount});",
+    "The TypeScript handler validates the amount, checks the snapshot and waits for storage sync before replying.",
+  ],
   rustUpdate: [
     "examples/bindings/main.rs",
     "                    let updated = storage.transaction_sync(|tx| {",

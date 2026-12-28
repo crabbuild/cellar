@@ -4,7 +4,12 @@ Choose embedded V8 or a Node.js process for your handler and see how it calls ba
 
 ## Choose a backend
 
-Use the [V8 example](../../../../examples/javascript/README.md) for bundled npm logic. Use the [Node.js example](../../../../examples/node/README.md) when the application relies on native addons, Node built-ins or server rendering. The two paths have separate prerequisites and deployment artifacts.
+| Runtime | Use it for |
+| --- | --- |
+| [Embedded V8](../../../../examples/javascript/README.md) | Bundled npm logic |
+| [Node.js](../../../../examples/node/README.md) | Native addons, Node built-ins or server rendering |
+
+Build and ship the artifacts for the runtime you selected.
 
 ## Keep authority scoped
 

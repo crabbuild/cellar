@@ -905,3 +905,40 @@ test("delivery connects each interactive stage to its actor", async ({
     "Subscription checkpoint",
   );
 });
+
+test("guide snippets fit on a phone and link to the full example", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 375, height: 812 });
+  await page.goto("/docs/primitives/transactions/#guide");
+  const code = page.locator("#guide .guide-topic").first().locator("pre");
+  await expect(code).toBeVisible();
+  await expect(code).toContainText("tx.put_json(&receipt_key");
+  expect(
+    await code.evaluate((el) => el.scrollWidth - el.clientWidth),
+  ).toBeLessThanOrEqual(1);
+  await page.getByRole("link", { name: "View the full example" }).click();
+  await expect(page.locator("#example-code-0")).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await expect(page.locator("#example-code pre")).toContainText(
+    "storage.transaction_sync",
+  );
+});
+
+test("a design opens with its diagram and keeps a return link in the guide", async ({
+  page,
+}) => {
+  await page.goto("/docs/design/event-delivery/");
+  const diagram = page.locator('[data-visual="overview"]');
+  await expect(diagram).toBeVisible();
+  await diagram.locator(".continue-guide a").click();
+  await expect(page.locator("#guide")).toBeVisible();
+  await page
+    .getByRole("link", { name: "View diagram", exact: false })
+    .first()
+    .click();
+  await expect(diagram).toBeVisible();
+  await expect(page.locator(".diagram")).toHaveCount(1);
+});

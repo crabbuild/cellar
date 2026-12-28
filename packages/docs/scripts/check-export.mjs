@@ -84,6 +84,8 @@ for (const route of routes) {
   $(".article-content p").each((_, paragraph) => {
     const words = $(paragraph).text().trim().split(/\s+/).length;
     longestParagraph = Math.max(longestParagraph, words);
+    if (words > 40)
+      errors.add("Review a " + words + "-word paragraph on " + route);
   });
   if (
     $("h1").length !== 1 ||
@@ -98,6 +100,16 @@ for (const route of routes) {
     )
       errors.add("Missing concept demo or diagram " + route);
     const sample = $("#example-code");
+    if (route.startsWith("/docs/primitives/")) {
+      const topic = $("#how-to-use-it").closest("details");
+      const excerpt = topic.find(".code pre").first().text().trim();
+      if (
+        !excerpt ||
+        excerpt.split("\n").length > 9 ||
+        !topic.find('a[href="#example-code-0"]').length
+      )
+        errors.add("Missing compact example on " + route);
+    }
     if (
       !sample.find("pre code").text().trim() ||
       !/#L\d+-L\d+$/.test(sample.find(".codebar a").attr("href") ?? "")

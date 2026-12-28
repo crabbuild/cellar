@@ -2,13 +2,25 @@
 
 Explore the experimental design that splits a fleet into independent Raft groups. Take a node offline to test quorum.
 
-A physical node can participate in many Raft groups. Each group orders its own history. Multiple logical cells can share that history while keeping separate SQLite databases, versions and command receipts.
+Cells in one group share a log. Each cell keeps its own SQLite database, versions and receipts.
 
 ## Follow a named command
 
-The namespace maps a cell to a physical group. A request can enter through a follower, but only the ready leader can execute a new command. The leader applies business logic privately and proposes the resulting state change and receipt. Followers apply committed images or LTX changes. They do not rerun the business callback.
+A follower can receive the request. The ready leader runs the command on a private image.
 
-The [Raft counter](../../../../examples/raft-counter/README.md) hosts two cells in one three-voter group on a single machine. The illustration adds a second group to show how leaders and progress can differ across the same nodes.
+```mermaid
+sequenceDiagram
+  Client->>Leader: Cell name and command ID
+  Leader->>Leader: Prepare change and receipt
+  Leader->>Voters: Replicate log entry
+  Voters-->>Leader: Majority persisted
+  Leader->>Leader: Commit, apply and publish
+  Leader-->>Client: Reply after proof
+```
+
+Followers apply the committed changes without rerunning the handler.
+
+The [Raft counter](../../../../examples/raft-counter/README.md) runs one three-voter group on a single machine. The simulator adds a second group to compare leaders.
 
 ## What is shared?
 
@@ -25,7 +37,17 @@ The [Raft counter](../../../../examples/raft-counter/README.md) hosts two cells 
 
 ## Read the right version
 
-A stale read can observe an older committed image. An AtLeast read needs the requested version. A linearizable read requires a fresh quorum barrier and a queryable image that covers it. A replica status sample cannot replace that barrier.
+Choose the weakest read that meets your consistency requirement.
+
+| Read mode | What the reader needs |
+| --- | --- |
+| `Stale` | A local committed image |
+| `RecentSource` | A source observation within the age limit |
+| `AtLeast` | A valid version token and a matching or newer image |
+| `Linearizable` | A leader barrier and an image that covers it |
+| `LinearizableAfter` | A newer cell version, then a strong read |
+
+A replica status sample cannot establish the leader barrier. [Compare the five read paths](../../../../crates/cellar/durability/raft/cell_groups/read_authority.rs).
 
 ## Change membership carefully
 

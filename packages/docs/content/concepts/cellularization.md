@@ -27,16 +27,18 @@ See [cell identity](cells.md) for namespace bindings and [modeling](../../../../
 
 ## Distribute the cells
 
-On the Multi-Raft path, several logical cells can share a physical replication group. The group orders commands. Each cell keeps its own SQLite state and receipts.
+Several cells can share a Raft log. Each keeps its own SQLite database and receipts.
 
-| Layer | What changes independently? |
+| Layer | Responsibility |
 | --- | --- |
-| Cell | A cart can change without rewriting another cart |
-| Group | Each log advances with its own leader and majority |
-| Node | One machine can host leaders and followers of different groups |
-| Control plane | The fleet coordinates placement and ownership as nodes change |
+| Cell | Commit one cart’s changes |
+| Group | Order commands through a leader and voting majority |
+| Node | Host replicas for multiple groups |
+| Control plane | Coordinate placement and ownership |
 
-A group that loses its majority cannot commit a new command. Other groups can progress if they retain their own majority and satisfy the serving checks. Shared hardware can still create correlated failures or contention.
+A group without a majority stops committing commands. Other groups can continue if they have a majority and meet their own serving checks.
+
+Shared hardware can still cause contention or correlated failures.
 
 ## Find the next bottleneck
 

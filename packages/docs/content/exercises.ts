@@ -8,6 +8,7 @@ type Exercise = {
   expect: string;
   investigate: string;
   design: string;
+  lines: [first: string, last: string];
 };
 const url = "http://127.0.0.1:9876";
 const get = (path: string) => "curl -sS -i " + url + path;
@@ -53,7 +54,8 @@ export const exercises: Record<string, Exercise> = {
     project: bindings,
     requests: aliases,
     design:
-      "The entrypoint receives HTTP traffic before a particular counter exists. Its factory gives the host a way to construct an activated Counter on demand. Registering the same implementation under two class names creates two independent sets of names. Request-local values belong in the handler. Keep durable counters in storage because the runtime can evict an idle activation.",
+      "Register one factory under two class names. Each class gets its own namespace.",
+    lines: ['.cell("Counter"', '.cell("OtherCounter"'],
     expect:
       "On fresh state the first two responses report count 1. The last reports 0. Compare the returned identity fields. The first two requests use aliases for the same class and name.",
     investigate:
@@ -63,7 +65,8 @@ export const exercises: Record<string, Exercise> = {
     project: bindings,
     requests: aliases,
     design:
-      "A service may rename a public binding without moving its cells. The namespace target and business name determine which object the caller reaches. Use an allowlist at ingress and derive tenant identity from the authenticated principal. Only then resolve the cell. Cache a logical name when appropriate, never a host address as the permanent owner.",
+      "Validate the binding and name first. Then resolve the cell and forward the request to its owner.",
+    lines: ["let namespace = context.namespace", "Ok(Output::Http(cell.fetch"],
     expect:
       "COUNTERS/demo and COUNTER_ALIAS/demo return the same count and cell identity. OTHER_COUNTERS/demo starts at zero even though its final path component is identical.",
     investigate:
@@ -75,7 +78,8 @@ export const exercises: Record<string, Exercise> = {
     prerequisite:
       "The process drill needs Python 3 and free loopback ports 9901–9903 and 9911–9913. Use the project toolchain and run from the checkout root. The new directory retains test disks and a local bearer token.",
     design:
-      "Register initialization, command and query contracts with distinct digests. The leader receives a stable client identity and sequence, normalizes the input and executes the command against private state. A query observes a published version. The fixture uses fixed digest bytes for demonstration. In a real release, bind the digest to the reviewed operation contract and retain compatibility with stored receipts.",
+      "The group leader runs the command on a private image. Read the current value there before applying the delta.",
+    lines: ["let value: i64", ".query_row("],
     expect:
       "The drill verifies both HTTP hosts, keeps the original business result across restart, rejects a token from the wrong cell and upgrades a retained command to archive coverage.",
     investigate:
@@ -89,7 +93,8 @@ export const exercises: Record<string, Exercise> = {
       get("/counters/alpha"),
     ),
     design:
-      "A structured call supplies a method and a value. This example uses an empty argument array and restricts the method choice to increment or get. A typed RPC deployment additionally registers the method descriptors and checks input and output contracts. Preserve business IDs across transport retries in either model.",
+      "Call the named counter with a method and structured arguments. The router selects `increment` for POST and `get` for GET.",
+    lines: ["let value = context", ".await?;"],
     expect:
       "All three calls return count 1 on a new counter. The last call uses HTTP to read the value that the first RPC wrote.",
     investigate:
@@ -103,7 +108,8 @@ export const exercises: Record<string, Exercise> = {
       get("/counters/beta"),
     ),
     design:
-      "The team API owns the public endpoint. Its LEDGER binding selects a second script in the same deployment graph. That script owns COUNTERS and decides how to turn an HTTP path into a cell name. Keep this separation when two teams need different public routes or independent implementation ownership.",
+      "Forward the request through `LEDGER`. The ledger service owns the counter binding.",
+    lines: ["Ok(Output::Http(", "))"],
     expect:
       "The API reads alpha as 1 and beta as 0. Inspect Config to find the primary script, the target service and the cohosted ledger’s namespace.",
     investigate:
@@ -115,7 +121,11 @@ export const exercises: Record<string, Exercise> = {
       "cellar-example-embedded -- examples/.cellar/embedded-walkthrough",
     requests: calls(post("/counters/alpha"), get("/counters/alpha")),
     design:
-      "Separate the number of active HTTP requests from the number allowed to enter each cell. A high global ceiling can still overload one popular name. A small per-cell limit protects other names, while a handler budget bounds time spent on a single invocation. The explicit values shown here are an example for one host.",
+      "Set separate limits for the host and each cell. Bound the time a handler can spend on one invocation.",
+    lines: [
+      "config.runtime.max_stateless_requests",
+      "config.runtime.handler_budget",
+    ],
     expect:
       "Wait for the embedded listener, then check the POST and GET agree. Stop with Ctrl-C and inspect the joined drain report. All three drain flags must be true and the pending dispatch count must reach zero.",
     investigate:
@@ -129,7 +139,8 @@ export const exercises: Record<string, Exercise> = {
       get("/counters/beta"),
     ),
     design:
-      "Use one key for a small aggregate and SQL when you need indexed queries across rows in the same cell. The example treats an absent count as zero. For a typed business record, distinguish absence from malformed data and fail the operation when a stored value cannot be decoded. Keep a schema version alongside data that evolves.",
+      "Read the count from this cell’s storage. A new counter starts at zero.",
+    lines: ["let storage = context.storage", ".unwrap_or(0);"],
     expect:
       "The first two requests return count 1, the last returns 0. Stop and restart the same command, then repeat only the GET requests. Reopening the same directory preserves both counts.",
     investigate:
@@ -139,7 +150,8 @@ export const exercises: Record<string, Exercise> = {
     project: "multi-tenant",
     requests: calls(tenantPost(10), tenantPost(10), tenantPost(11)),
     design:
-      "The account stores the balance and the original response under a receipt key in one synchronous transaction. Check the key before touching the balance and compare the original delta. An equal request can return its earlier result even after the current balance has changed. Keep receipts at least as long as callers can retry.",
+      "Check the request ID and delta first. For a new credit, save the balance and receipt in the same transaction.",
+    lines: ['tx.put_json("balance"', "tx.put_json(&receipt_key"],
     expect:
       "On a fresh account the first request credits 10. The second returns the original receipt with balance 10. The third reuses the ID with a different delta and returns HTTP 409. The bearer string is the local tutorial identity.",
     investigate:
@@ -148,7 +160,8 @@ export const exercises: Record<string, Exercise> = {
   "cell-storage": {
     command: test("native_cell_storage"),
     design:
-      "Enable the required capabilities on the class before resolving a store. An invocation handle belongs to the outer scope. Inside storage.tx, reacquire each handle from tx. This lets the runtime distinguish a write in the active savepoint from an escaped reference to an older scope.",
+      "Open each store through the transaction. A rollback discards all four changes.",
+    lines: ["tx.kv()?.put_json", "tx.workflow()?.create"],
     expect:
       "The fixture inserts an issue, changes KV, writes a file and creates a workflow, then explicitly returns an error. The assertions require all four writes to be absent afterward. The following successful branch verifies persistence.",
     investigate:
@@ -157,7 +170,8 @@ export const exercises: Record<string, Exercise> = {
   "event-log": {
     command: test("native_event_log"),
     design:
-      "Use the local log when history belongs to one cell. Store the business mutation and its event in the same transaction. Page through the log with the returned cursor and a positive bounded limit. For independent delivery, subscriptions or processing by another owner, choose a durable stream.",
+      "Write the business record and the log entry together. Use the returned cursor for the next page.",
+    lines: ["let writer = tx.event_log", "let cursor = writer.read"],
     expect:
       "In the fixture, one commits at sequence 1. A child appends a record at 2 and then rolls back. The parent can still commit two at 2 and tri at 3. A writer retained after the transaction is refused.",
     investigate:
@@ -171,7 +185,8 @@ export const exercises: Record<string, Exercise> = {
       get("/notebooks/alpha"),
     ),
     design:
-      "Open the file through the active transaction, append the encoded bytes and read metadata before closing the descriptor. Store the receipt in the same transaction. The synchronization call follows the transaction because durability can require asynchronous work after the local update finishes.",
+      "Append through the transaction’s file handle. Read the metadata before closing the file and saving the receipt.",
+    lines: ["file.write_all", "file.close"],
     expect:
       "Both POSTs return the same first receipt. The file contains one line, 11 bytes including its newline, and the entry counter is 1. The sample bounds each notebook to 128 entries.",
     investigate:
@@ -185,7 +200,8 @@ export const exercises: Record<string, Exercise> = {
       post("/sql", '{"message":""}'),
     ),
     design:
-      "The guestbook is a bound database with its own owner. Bind the message as a parameter and keep ordering and row limits in the statement. This example orders by descending ID and returns at most 100 rows. For deeper pagination, carry the last seen ID into the next bounded query.",
+      "Pass the guestbook message as a parameter. The bound database commits independently of the calling cell.",
+    lines: ["database", ".await?;"],
     expect:
       "The valid POST and GET return the inserted message with its generated ID. The empty message fails validation with HTTP 400. Another successful insert appears at the front of the list.",
     investigate:
@@ -195,7 +211,8 @@ export const exercises: Record<string, Exercise> = {
     project: "kv",
     requests: calls(put("/kv/demo", "hello KV"), get("/kv/demo"), get("/kv")),
     design:
-      "A KV binding is useful when many callers need the same lookup, such as a tenant setting. The example assigns a 60-second expiration. Read the value in the expected representation and handle a missing key on every request. Listings return names and continuation state independently of value reads.",
+      "Read a page of keys and pass its cursor to the next request. A key can expire between requests.",
+    lines: ["let cursor = url", ".map("],
     expect:
       "The PUT reports the TTL, GET returns hello KV and the listing includes demo. When complete is false, URL-encode the returned cursor and pass it back to the same listing endpoint.",
     investigate:
@@ -209,7 +226,8 @@ export const exercises: Record<string, Exercise> = {
       get("/blobs/missing"),
     ),
     design:
-      "The object key locates bytes in the bucket. Store a version or ETag with the business reference when the reader must retrieve a particular upload. Use a unique staging key per attempt, verify the result and then record it in the owning cell. Large transfers should stream instead of collecting the complete body in memory.",
+      "Upload the request body to the bucket. Keep the returned version or ETag when the record must identify a specific upload.",
+    lines: ["let bytes = support::bytes", ".await?;"],
     expect:
       "The sample uploads ten bytes, reports object metadata and returns exactly hello Blob. The last GET should return 404 on a fresh store.",
     investigate:
@@ -219,7 +237,8 @@ export const exercises: Record<string, Exercise> = {
     project: "async",
     requests: calls(post("/async/demo"), "sleep 1", get("/async/demo")),
     design:
-      "Retain only the data and authority the future needs. The response can leave while the future is pending, so the immediate response cannot report its eventual outcome. The event driver tracks completion during a graceful drain. Choose an alarm or a queue if the work has to resume after an abrupt exit.",
+      "Inside `wait_until`, use the retained context to read the completion count. A process failure can interrupt this work.",
+    lines: ["let storage = background", ".unwrap_or(0);"],
     expect:
       "The POST may report 0 or 1 depending on scheduling. The later GET should eventually show completed equal to 1 on a fresh name. Read again if the delayed task is still running.",
     investigate:
@@ -229,7 +248,8 @@ export const exercises: Record<string, Exercise> = {
     project: "alarm",
     requests: calls(post("/alarms/demo"), "sleep 1", get("/alarms/demo")),
     design:
-      "The example commits pending state with an absolute wake-up time roughly 500 ms ahead. When the alarm arrives, the handler compares the job ID with the last completed ID. It writes the effect and that ID in one transaction.",
+      "Save the job number, pending state and deadline together. The alarm handler uses the job number to detect repeat delivery.",
+    lines: ['tx.put_json("job"', "tx.set_alarm"],
     expect:
       "POST normally shows pending. Poll GET until the status becomes fired and the alarm is null. A delayed wake is possible under load. Read the saved status before deciding to schedule another occurrence.",
     investigate:
@@ -239,7 +259,8 @@ export const exercises: Record<string, Exercise> = {
     project: "cron",
     requests: calls(get("/cron"), "sleep 65", get("/cron")),
     design:
-      "The trigger belongs to the application schedule. The handler sends a derived key to a specific cell and that cell performs the business mutation. Deriving the key from the scheduled instant makes a delayed retry refer to the original period.",
+      "Combine the cron expression and scheduled time into one key. A retry sends that same key to `increment_once`.",
+    lines: ["let args =", ");"],
     expect:
       "The count should increase across a minute boundary. A positive first value is possible if the process started just before the boundary. GET reads the durable counter and does not trigger another schedule.",
     investigate:
@@ -255,7 +276,8 @@ export const exercises: Record<string, Exercise> = {
       get("/queues"),
     ),
     design:
-      "The producer accepts work before the consumer performs it. Pass the stable job ID to the effect owner and wait for its durable result before acknowledging the message. A crash between effect and acknowledgement can deliver the same job again. The owner’s receipt protects the business effect.",
+      "Send a job with a stable ID. The producer can return 202 before the consumer applies the effect.",
+    lines: ["producer", ".await?;"],
     expect:
       "Each enqueue returns HTTP 202. The first job retries once and eventually increments the sink to 1. Once both deliveries settle the count remains 1 and the source backlog drops to zero.",
     investigate:
@@ -264,7 +286,8 @@ export const exercises: Record<string, Exercise> = {
   "cell-queue": {
     command: test("native_node") + " -E 'test(recovers_unsettled_claim)'",
     design:
-      "Use a cell queue when the same cell owns the job and its result. In an automatic queue, acknowledge the delivery receipt explicitly. In a manual queue, pop the job in the transaction that saves the result. A rollback restores the job.",
+      "Enqueue the job inside the transaction that changes the cell’s state. The same cell owns the result.",
+    lines: ["let job = tx", ".enqueue_at"],
     expect:
       "The Fleet and Bucket tests restart with an unsettled claim and verify that the cell can resume delivery.",
     investigate:
@@ -273,7 +296,8 @@ export const exercises: Record<string, Exercise> = {
   "cell-workflow": {
     command: test("native_cell_storage"),
     design:
-      "A cell-local workflow stores application state and a revision inside the cell. A callback presents the revision it observed. A transition succeeds only when the stored revision still matches. Store any associated rows or files in that same transaction. Arrange an alarm when a future deadline needs to wake the cell.",
+      "Pass the revision you read. Once this transition succeeds, a competing update using the old revision will fail.",
+    lines: ["let cancelled =", ")?;"],
     expect:
       "The fixture cancels merge:1 and attempts completion with the old revision. That stale completion must raise RevisionConflict. The test also covers removing a terminal instance, recreating its name and advancing work on an alarm.",
     investigate:
@@ -287,7 +311,8 @@ export const exercises: Record<string, Exercise> = {
       get("/blobs/report-report1"),
     ),
     design:
-      "Give the workflow a stable instance ID and every replayable step a stable name. The report first records structured input, then produces bytes and delivers them to object storage. Keep external effects idempotent under the same workflow and step identity, including after a timeout.",
+      "Give the report step a stable name so a resumed workflow can reuse its recorded result.",
+    lines: ["let prepared = step", ".await?;"],
     expect:
       "Creation returns 202 with report1. Poll the status until Complete before reading the Blob. A GET that races the producer may initially find no object.",
     investigate:
@@ -303,7 +328,8 @@ export const exercises: Record<string, Exercise> = {
       get("/events"),
     ),
     design:
-      "Resolve the typed stream before opening the transaction. Commit the order and tx.emit together so either both persist or both roll back. The caller sees the result of accepting the order. Publication and projection each have their own progress. The Alternative tab shows the older SQL and alarm recipe, which implements delivery itself.",
+      "Save the order and emit the event in one transaction. The dispatcher can publish it after commit.",
+    lines: ['tx.put_json("order"', "tx.emit"],
     expect:
       "On fresh data the first POST creates the order with HTTP 201. A repeat returns duplicate with HTTP 200. A changed amount returns conflict with HTTP 409. Poll the order until pending_rows reaches zero and verify the event appears in history.",
     investigate:
@@ -313,7 +339,8 @@ export const exercises: Record<string, Exercise> = {
     command: streamStart,
     requests: calls(confirm, get("/events"), get("/subscription")),
     design:
-      "Declare the event family, schema version and business key in the producer and consumer. A cursor represents a position in a particular history. Persist the cursor only after processing the corresponding records. A subscription is appropriate when several workers coordinate a checkpoint and ownership of outstanding batches.",
+      "Define the event payload. Give the event family a version and use the order ID as its key.",
+    lines: ["struct OrderConfirmed", "}"],
     expect:
       "Poll /events until the order appears. Read the cursor from the response and pass it back as the cursor query parameter, URL-encoded. Reading history alone leaves the projection subscription untouched.",
     investigate:
@@ -331,7 +358,8 @@ export const exercises: Record<string, Exercise> = {
       get("/projection"),
     ),
     design:
-      "A subscription grants a batch for processing. For each record the consumer checks a stable inbox name and applies the effect only on first acceptance. It synchronizes receipts and effects before advancing the remote checkpoint. Preserve an explicit fetch ID when a fetch response can disappear.",
+      "Limit the batch by record count and bytes. Save and sync each effect with its inbox receipt before acknowledging the batch.",
+    lines: ["let options = BatchOptions", "};"],
     expect:
       "The retry path applies one fresh effect while leaving the checkpoint at zero. Processing the delivered record again acknowledges it with zero fresh effects. The final projection contains one order totaling 1200 cents. Repeat empty polls if publication is still pending.",
     investigate:
@@ -341,7 +369,8 @@ export const exercises: Record<string, Exercise> = {
     project: "hello",
     requests: calls(get("/hello"), post("/hello")),
     design:
-      "Accept the expected HTTP methods before consuming a request body or opening storage. Convert application errors into deliberate status codes at ingress. For large responses, choose a streaming body with explicit cancellation instead of building the entire response as one value.",
+      "Reject unsupported methods before processing the request. This handler accepts only GET.",
+    lines: ["support::method(", "support::method("],
     expect:
       "GET returns 200 and a JSON greeting with hello set to Cellar and language set to Rust. POST returns 405 and a description of the allowed method.",
     investigate:
@@ -350,7 +379,8 @@ export const exercises: Record<string, Exercise> = {
   events: {
     command: test("native_events"),
     design:
-      "Listen for cancellation while the event owns the request. A disconnected client can stop waiting while a routed operation is completing. Release readers, timers and pending work belonging to the request. Keep any durable outcome queryable under an application ID beyond the connection lifetime.",
+      "Read the request’s abort signal to detect a disconnect. Reconcile any writes that may already have committed.",
+    lines: ["let signal = owner", ".expect("],
     expect:
       "The fixture observes the incoming signal during disconnect, checks its event target and abort reason and verifies lifecycle cleanup. It also exercises background work and timer retirement.",
     investigate:
@@ -360,7 +390,8 @@ export const exercises: Record<string, Exercise> = {
     project: "streaming/project-rust",
     requests: "curl -N " + url + "/events",
     design:
-      "Construct the readable and writable ends first. Return the readable body to the caller while the retained producer writes progress records. Each awaited write gives the reader a chance to catch up. End every SSE event with a blank line and finish the writer after the final event.",
+      "Create a response stream and hand the writer to its producer. Await each write so a slow reader can limit production.",
+    lines: ["let pipe =", "let producer ="],
     expect:
       "The terminal shows progress events with IDs followed by a done event carrying complete. The -N option disables curl output buffering so you can see the boundaries as they arrive.",
     investigate:
@@ -374,7 +405,8 @@ export const exercises: Record<string, Exercise> = {
       get("/rooms/demo"),
     ),
     design:
-      "Accept the server half of a pair and return the client half as the upgrade response. Hibernating handlers receive message events with a socket ID. Resolve the socket in the active invocation. Put room membership or message history in durable storage if the application promises to recover it.",
+      "Accept the server socket for hibernation before returning the client socket in the upgrade response.",
+    lines: ["let pair =", "))"],
     expect:
       "The client helper receives native Rust hello. The state endpoint reports one message after a single successful exchange on fresh data. An ordinary GET without upgrade headers to the other room returns 426.",
     investigate:
@@ -383,7 +415,8 @@ export const exercises: Record<string, Exercise> = {
   sockets: {
     command: test("native_sockets"),
     design:
-      "Decide whether the protocol starts in TLS or upgrades later. Check the host’s egress policy and limit addresses to intended destinations. The code panel shows the start of a private FleetCare diagnostic. The integration target below supplies its own test peers and does not need the illustrated rustfs hostname.",
+      "Open the connection and wait for it to be ready before writing bytes.",
+    lines: ["let socket =", "socket.opened"],
     expect:
       "The test covers connection leases, policy checks, half-close and event cleanup. Treat a successful open, an accepted write and an application reply as distinct outcomes.",
     investigate:
@@ -393,7 +426,8 @@ export const exercises: Record<string, Exercise> = {
     project: "static-assets",
     requests: calls(get("/"), get("/assets-binding/index.html")),
     design:
-      "The project declares where files are staged and which routes enter the worker first. The explicit binding path lets application code choose the asset after routing. Use this for a route that needs application logic before returning a file. Keep API paths outside broad SPA fallbacks.",
+      "Rewrite the URL to the root path, then fetch it through the `ASSETS` binding.",
+    lines: ["url.set_path", "))"],
     expect:
       "Compare the bodies of the root request and the explicit binding request. Both reach the packaged index. Inspect the Content-Type before wiring a client that expects JSON on a neighboring API route.",
     investigate:
@@ -402,7 +436,8 @@ export const exercises: Record<string, Exercise> = {
   cache: {
     command: test("native_assets_cache"),
     design:
-      "The current Cache API is a compatibility surface. A valid put consumes the response body, match_request returns None and delete reports false. Use a fresh response for the caller after a body has been drained. Budget for an origin fetch on every request. Store business data in a real storage primitive.",
+      "A cache put consumes the response body. Keep a separate copy if the client also needs it.",
+    lines: ["let cache = context.caches", ".await?;"],
     expect:
       "The compatibility test exercises request validation, response body ownership and the always-miss behavior. A successful put followed by a miss is the expected result for this implementation.",
     investigate:
@@ -411,7 +446,8 @@ export const exercises: Record<string, Exercise> = {
   "html-rewriter": {
     command: test("native_html_rewriter"),
     design:
-      "Select the elements to transform before passing a response into the rewriter. In FleetCare the main selector updates an attribute. The small diagnostic reads the final text for comparison. For a live page, forward the transformed body incrementally and keep all handler state within the event.",
+      "Register a selector for `main`. The handler sets a tenant attribute as the HTML passes through the transform.",
+    lines: ["let rewriter =", ");"],
     expect:
       "The example expects a main element with data-tenant set to 0. The integration target exercises the transformation directly, including input that arrives in separate chunks.",
     investigate:
@@ -421,7 +457,8 @@ export const exercises: Record<string, Exercise> = {
     project: "webapi",
     requests: calls(get("/webapi"), get("/webapi?sample=one")),
     design:
-      "Choose a representation that can express the value the recipient needs. JSON is useful for interoperable request bodies. A structured clone carries richer data across a supported boundary. Keep raw bytes intact for hashes, binary payloads and protocol checks. Compute digests over the agreed bytes before any text transcoding.",
+      "Compress the bytes with gzip and verify that decompression restores the original value.",
+    lines: ["let compressed =", ");"],
     expect:
       "The HTTP tab produces a pathname of /webapi, the x-example value rust and a SHA-256 digest of the fixed cellar bytes. The query parameter does not alter the pathname. The Codecs tab shows a separate compression round trip.",
     investigate:
@@ -431,7 +468,8 @@ export const exercises: Record<string, Exercise> = {
     project: "facets",
     requests: facet,
     design:
-      "The worker loader receives already compiled Rust code with registered factories. Explicit startup policy controls the available outbound authority. The example loads the Leaf class without outbound access and passes it to a named facet. A root can decide which entrypoints to grant to each child.",
+      "Set outbound permissions before loading the compiled worker. This example denies outbound access.",
+    lines: ["let mut code =", "let worker ="],
     expect:
       "The first POST starts a child and increments its count. The following reads report 1 for demo and 0 for another. The two roots can use the same worker implementation while keeping distinct child state.",
     investigate:
@@ -441,7 +479,8 @@ export const exercises: Record<string, Exercise> = {
     project: "facets",
     requests: facet,
     design:
-      "Choose a stable parent and child name before writing data. A facet named counter under demo belongs to that parent. The same child name under another resolves to separate storage. The startup closure constructs the worker on demand. Persist the state required to reopen a child after eviction.",
+      "Inside the parent’s startup closure, load the worker and select the class that will serve the child.",
+    lines: ["let worker =", "Ok(Startup::new"],
     expect:
       "A fresh demo reports 1 twice. Another reports 0. Stop the host, restart the same project without resetting local state and read demo again. Its previous count should still be present.",
     investigate:
@@ -458,7 +497,8 @@ export const exercises: Record<string, Exercise> = {
       get("/sandboxes/alice/exec"),
     ),
     design:
-      "Serialize the cold start, check whether the workload is already running and wait for the declared port. Only then forward traffic. The Process tab runs one fixed application tool with bounded output. Keep durable job identity in cell storage because replacing a process can discard its local disk.",
+      "Wait for port 8080 before forwarding the request. The example allows 20 seconds for startup.",
+    lines: ["container.start(", ".await?;"],
     expect:
       "Alice and Bob report distinct identities. The fixed POST tool returns an exit code and captured streams. GET on the exec endpoint returns 405. Stop the host cleanly to release managed processes.",
     investigate:
@@ -467,7 +507,8 @@ export const exercises: Record<string, Exercise> = {
   sandbox: {
     command: test("supervision", "cellar-container"),
     design:
-      "Choose a provider using the capabilities the workload actually uses. A binding record associates a provider resource with an application generation. Serialize lifecycle work against that record. Before applying maintenance, compare the stored checkpoint so a delayed action cannot silently change the replacement generation.",
+      "Check the stored provider identity before running maintenance. A stale checkpoint must stop the operation.",
+    lines: ["let journal =", ");"],
     expect:
       "The local supervision fixtures check uncertain operations, background retirement and replacement generations. They exercise provider lifecycle behavior without asking you to create a hosted sandbox.",
     investigate:
@@ -475,27 +516,47 @@ export const exercises: Record<string, Exercise> = {
   },
 };
 const fence = (text: string) => "\x60\x60\x60sh\n" + text + "\n\x60\x60\x60";
-export function walkthrough(id: string) {
+export function walkthrough(id: string, source: string) {
   const x = exercises[id];
   if (!x) throw Error("Missing exercise for " + id);
+  // The guide shows a single operation from the same example as the Code tab.
+  const [first, last] = x.lines;
+  const lines = source.split("\n");
+  const start = lines.findIndex((s) => s.trimStart().startsWith(first));
+  const end = lines.findIndex(
+    (s, i) => i >= start && s.trimStart().startsWith(last),
+  );
+  if (
+    start < 0 ||
+    end < start ||
+    end - start >= 9 ||
+    lines.filter((s) => s.trimStart().startsWith(first)).length !== 1
+  )
+    throw Error("Review guide excerpt for " + id);
+  const sample = lines.slice(start, end + 1);
+  const indent = Math.min(
+    ...sample.filter((s) => s.trim()).map((s) => s.search(/\S/)),
+  );
   const project = x.project?.includes("/") ? x.project : x.project + "/project";
   const command =
     x.command ??
     native + "cellar -- dev examples/" + project + ".json --no-watch";
-  const start =
+  const setup =
     x.prerequisite ??
     (command.startsWith("cargo nextest")
       ? fixture
-      : "From the repository root, use the [quickstart toolchain](/docs/start/quickstart/#1-run-the-counter). Start one example at a time on port 9876. The expected values assume fresh local state. A restart reuses existing data.");
+      : "Use the [quickstart toolchain](/docs/start/quickstart/#1-run-the-counter) from the repository root. Start one example on port 9876.\n\nCounts assume fresh state. A restart keeps the data.");
   return [
     "## How to use it",
     x.design,
+    "```rust\n" + sample.map((s) => s.slice(indent)).join("\n") + "\n```",
+    "[View the full example](#example-code-0)",
     "## Try it locally",
-    start,
+    setup,
     fence(command),
     ...(x.requests
       ? [
-          "Wait for the listener to be ready. In a second terminal, run the following requests.",
+          "When the listener is ready, open another terminal.",
           fence(x.requests),
         ]
       : []),

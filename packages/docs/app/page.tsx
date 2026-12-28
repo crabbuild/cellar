@@ -80,8 +80,8 @@ export default function Home() {
               One database <em>per cell.</em>
             </h1>
             <p>
-              Model each account, room or job as a named cell in Rust. Cellar
-              routes requests to its owner and keeps its SQLite state durable.
+              Give each account, room or job a name. Cellar routes requests to
+              the Rust code that owns its SQLite database.
             </p>
             <div className="row ctas">
               <Link
@@ -118,8 +118,8 @@ export default function Home() {
                     <br />a restart?
                   </h2>
                   <p>
-                    Run a local counter. Write once, restart the process and
-                    read the same name. The count should still be there.
+                    Increment a counter, restart the process and read it again.
+                    The count survives.
                   </p>
                   <Link
                     prefetch={false}
@@ -203,10 +203,8 @@ export default function Home() {
               <section className="wrap library" id="guides">
                 <h2>Is Cellar a good fit?</h2>
                 <p className="fit-summary">
-                  Cellar works best when each account, room or job can enforce
-                  its own rules. Independent cells can run on different servers.
-                  A transaction stays within one cell, so changes across cells
-                  need coordination.{" "}
+                  Keep each business rule and the data it needs in one cell.
+                  Changes across cells require coordination.{" "}
                   <Link
                     prefetch={false}
                     href="/docs/concepts/modeling/"

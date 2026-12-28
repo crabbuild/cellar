@@ -74,3 +74,42 @@ test("a section keeps its headings, details and link outside the toggle", () => 
   assert.equal($(".guide-topic > a").attr("href"), "#one");
   assert.equal($(".guide-topic:not([open]) p").text(), "End");
 });
+
+test("split at sentence boundaries across soft wraps and emphasis", () => {
+  const s =
+    "**Your original request may have succeeded even when its response never reached the caller.**\nRead the [saved receipt](#receipt) before sending a second request with the same identifier and input.";
+  const $ = format(s);
+  assert.equal($("p").length, 2);
+  assert.equal($("p").first().find("strong").length, 1);
+  assert.equal($("p").last().find("a").attr("href"), "#receipt");
+  assert.equal(
+    $("p").text().trim(),
+    s
+      .replaceAll("**", "")
+      .replace("[saved receipt](#receipt)", "saved receipt"),
+  );
+});
+
+test("a large opening figure stays separate from the first topic", () => {
+  const tree = processor.runSync(
+    processor.parse("![Flow](flow.svg)\n\n## One\n\nExample\n\n## Two\n\nDone"),
+  );
+  formatReading(tree);
+  groupTopics(tree);
+  const $ = load(processor.stringify(tree));
+  assert.equal($("body > figure > img").attr("src"), "flow.svg");
+  assert.equal($(".guide-topic[open]").length, 0);
+});
+
+test("a diagram keeps its first comparison table visible", () => {
+  const tree = processor.runSync(
+    processor.parse(
+      "![Commit](path.svg)\n\n## Storage\n\n| Where | Why |\n| --- | --- |\n| Cell | Atomic |\n\n## Setup\n\nRun",
+    ),
+  );
+  formatReading(tree);
+  groupTopics(tree);
+  const $ = load(processor.stringify(tree));
+  assert.equal($(".guide-topic[open] table").length, 1);
+  assert.equal($(".guide-topic[open]").length, 1);
+});
