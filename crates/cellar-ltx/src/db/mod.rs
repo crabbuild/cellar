@@ -69,7 +69,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 mod extents;
 mod image;
 mod overlay;
+mod staged;
 mod wal_index;
+
+pub use staged::StagedCuts;
 
 /// Maps a `rusqlite::Error` into the crate error type.
 fn sql_err(e: rusqlite::Error) -> Error {
@@ -130,6 +133,12 @@ struct CheckpointPragma {
     backfilled: i64,
 }
 
+fn run_hook(hook: internal::Hook) {
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 impl std::fmt::Display for CheckpointMode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let s = match self {
@@ -155,6 +164,20 @@ struct SyncInfo {
     snapshotting: bool,
     /// Reason for the snapshot, for logging and diagnostics.
     reason: String,
+}
+
+impl SyncInfo {
+    /// A whole image at the start of the WAL with this `header`.
+    fn image(header: &[u8; WAL_HEADER_SIZE], reason: &str) -> Self {
+        Self {
+            offset: WAL_HEADER_SIZE as i64,
+            salt1: be_u32(&header[16..]),
+            salt2: be_u32(&header[20..]),
+            snapshotting: true,
+            reason: reason.to_string(),
+            ..Self::default()
+        }
+    }
 }
 
 /// Databases larger than this many pages (4 MiB at 4 KiB) must outgrow
@@ -186,7 +209,8 @@ fn snapshot_reason_code(reason: &str) -> u8 {
         "last page does not exist in last ltx file, wal overwritten by another process" => 4,
         "full or restart checkpoint detected, snapshotting" => 5,
         "checkpoint boundary snapshot" => 6,
-        "WAL restarted before passive checkpoint barrier" => 8,
+        "WAL restarted before passive checkpoint barrier"
+        | "WAL restarted during a failed checkpoint" => 8,
         _ => 7,
     }
 }
@@ -427,6 +451,11 @@ pub struct Db {
     /// kept counting, so a Queue owner paid a writer barrier, a sealing
     /// write, and a fresh LTX per round until a restart succeeded.
     checkpointed_wal_offset: i64,
+    /// The WAL header from before the read lock was last given up, for as long
+    /// as a commit from that time may lack a cut. Another connection can copy
+    /// such a commit into the database and restart the WAL. The WAL then has no
+    /// trace of it, and only a whole image covers it.
+    unlocked_header: Option<[u8; WAL_HEADER_SIZE]>,
     /// The schema version `ensure_control_tables` last verified. The
     /// self-heal exists for a swept `sqlite_schema`, and any sweep bumps
     /// SQLite's schema version, so an unchanged version proves the tables
@@ -746,6 +775,7 @@ impl Db {
             last_synced_wal_offset: 0,
             last_db_pages: 0,
             checkpointed_wal_offset: 0,
+            unlocked_header: None,
             verified_schema_version: None,
             last_l0_header: None,
             pos_cache: None,
@@ -849,25 +879,20 @@ impl Db {
         ltx_file_path(&self.meta_path.to_string_lossy(), level, min_txid, max_txid)
     }
 
-    /// Measure one staged L0 on the handle used for the read. The caller
-    /// must reserve the exact length before any payload is allocated.
+    /// The staged L0 cuts of this database, for a reader that must not hold up
+    /// the next capture.
+    pub fn staged_cuts(&self) -> StagedCuts {
+        StagedCuts::new(self.host.clone(), &self.meta_path)
+    }
+
+    /// Measure one staged L0 on the handle used for the read. See
+    /// [`StagedCuts::read_if`].
     pub fn read_l0_if(
         &self,
         txid: TXID,
         reserve: impl FnOnce(u64) -> bool,
     ) -> Result<Option<Vec<u8>>> {
-        let path = self.ltx_path(0, txid, txid);
-        let mut file = self.host.open(Path::new(&path))?;
-        let len = file.file_len()?;
-        if !reserve(len) {
-            return Ok(None);
-        }
-        let size = usize::try_from(len).map_err(|_| std::io::Error::other("L0 too large"))?;
-        let bytes = file.read_exact_at(0, size)?;
-        if bytes.len() != size || file.file_len()? != len {
-            return Err(std::io::Error::other("staged L0 changed during read").into());
-        }
-        Ok(Some(bytes))
+        self.staged_cuts().read_if(txid, reserve)
     }
 
     /// Reads one local LTX file through the host filesystem.
@@ -893,20 +918,7 @@ impl Db {
         if self.read_lock_held {
             return Ok(());
         }
-        self.rtx_conn
-            .prepare_cached("BEGIN")
-            .and_then(|mut statement| statement.execute([]))
-            .map_err(sql_err)?;
-        // Execute a read query to obtain the read lock. On failure, roll back.
-        if let Err(e) = self
-            .rtx_conn
-            .query_row("SELECT COUNT(1) FROM __sys_ltx_seq", [], |r| {
-                r.get::<_, i64>(0)
-            })
-        {
-            let _ = self.rtx_conn.execute_batch("ROLLBACK");
-            return Err(sql_err(e));
-        }
+        begin_read(&self.rtx_conn)?;
         self.read_lock_held = true;
         Ok(())
     }
@@ -1398,6 +1410,9 @@ impl Db {
         let schema_done = crate::host::telemetry_us();
         self.last_sync_timing.schema_check_us = schema_done.saturating_sub(phase);
 
+        // A no-op, unless a checkpoint could not take the lock again.
+        self.acquire_read_lock()?;
+
         // Ensure the WAL has at least one frame (db.go:1017-1020).
         self.ensure_wal_exists()?;
         self.last_sync_timing.wal_exists_us =
@@ -1448,6 +1463,9 @@ impl Db {
         }
         let phase = crate::host::telemetry_us();
         let synced = self.sync_inner(info, inline)?;
+        if self.read_lock_held {
+            self.unlocked_header = None;
+        }
         self.last_sync_timing.encode_write_us = crate::host::telemetry_us()
             .saturating_sub(phase)
             .saturating_sub(self.last_sync_timing.fsync_us);
@@ -1604,9 +1622,8 @@ impl Db {
             info.salt1 = salt1;
             info.salt2 = salt2;
 
-            let detected =
-                self.detect_full_checkpoint(&[(salt1, salt2), (hdr.wal_salt1, hdr.wal_salt2)])?;
-            if detected {
+            let previous = (hdr.wal_salt1, hdr.wal_salt2);
+            if self.detect_full_checkpoint((salt1, salt2), previous)? {
                 info.reason = "full or restart checkpoint detected, snapshotting".to_string();
             } else {
                 info.snapshotting = false;
@@ -1682,16 +1699,37 @@ impl Db {
     }
 
     /// Detects whether a FULL or RESTART checkpoint occurred (we may have missed
-    /// frames). Ported from `DB.detectFullCheckpoint` (db.go:1477-1507).
-    fn detect_full_checkpoint(&self, known_salts: &[(u32, u32)]) -> Result<bool> {
-        let wal_bytes = self.read_wal_bytes()?;
-        let rd = WalReader::new(&wal_bytes).map_err(Error::from)?;
-        let last_known = known_salts.last().copied().unwrap_or((0, 0));
-        let mut m = rd.frame_salts_until(last_known);
-        for s in known_salts {
-            m.remove(s);
-        }
-        Ok(!m.is_empty())
+    /// frames): the WAL then has frames of a generation between the two known
+    /// ones. Ported from `DB.detectFullCheckpoint` (db.go:1477-1507).
+    ///
+    /// It reads frame headers in place. After a checkpoint of our own, the
+    /// second one already belongs to `previous`, and the rest of the file can be
+    /// megabytes of its stale frames.
+    fn detect_full_checkpoint(
+        &mut self,
+        current: (u32, u32),
+        previous: (u32, u32),
+    ) -> Result<bool> {
+        let header = self.wal_header_bytes()?;
+        WalReader::new(&header)?;
+        let frame_size = u64::from(self.page_size) + WAL_FRAME_HEADER_SIZE as u64;
+        Ok(self.with_wal_file(|file| {
+            let length = file.file_len()?;
+            let mut offset = WAL_HEADER_SIZE as u64;
+            let mut frame = [0; WAL_FRAME_HEADER_SIZE];
+            while offset + WAL_FRAME_HEADER_SIZE as u64 <= length {
+                file.read_exact_into_at(offset, &mut frame)?;
+                let salts = (be_u32(&frame[8..]), be_u32(&frame[12..]));
+                if salts == previous {
+                    return Ok(false);
+                }
+                if salts != current {
+                    return Ok(true);
+                }
+                offset += frame_size;
+            }
+            Ok(false)
+        })?)
     }
 
     /// Scan a geometrically growing prefix. SQLite may leave a long stale
@@ -1716,11 +1754,14 @@ impl Db {
                 return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
             }
 
+            // Most cuts end within the first three steps, which read 7 frames.
+            let expected = (complete_end - start).min(7 * frame_size);
             let mut image = WalImage {
-                bytes: vec![0; WAL_HEADER_SIZE],
+                bytes: Vec::with_capacity(WAL_HEADER_SIZE + expected),
                 tail_base: if start == WAL_HEADER_SIZE { 0 } else { start },
                 file_len,
             };
+            image.bytes.resize(WAL_HEADER_SIZE, 0);
             file.read_exact_into_at(0, &mut image.bytes)?;
             let mut pages = WalPageMap::default();
             let mut offset = info.offset;
@@ -1879,6 +1920,16 @@ impl Db {
                 }
             }
         };
+
+        // The read lock itself still allows one restart. So only a look after the
+        // scan can tell that the WAL had every commit from before it.
+        if let Some(unlocked) = self.unlocked_header.filter(|_| !info.snapshotting) {
+            let header = self.wal_header_bytes()?;
+            if header != unlocked {
+                let reason = "WAL restarted during a failed checkpoint";
+                return self.sync_inner(SyncInfo::image(&header, reason), inline);
+            }
+        }
 
         self.last_sync_timing.wal_read_us = crate::host::telemetry_us().saturating_sub(phase);
         self.last_sync_timing.wal_read_bytes = read_bytes as u64;
@@ -2293,7 +2344,7 @@ impl Db {
     /// the synchronous `Db`. `&mut self` serializes `sync`, `checkpoint`, and
     /// `snapshot`, and one blocking thread owns the `Db`.
     pub fn checkpoint(&mut self, mode: CheckpointMode) -> Result<()> {
-        let result = self.checkpoint_with_passive_hooks(mode, None, None, None);
+        let result = self.checkpoint_with_hooks(mode, internal::CheckpointHooks::default());
         // Only now: an image on the way settles only what was copied before it.
         self.owes_sync |= self.durability == CaptureDurability::Replicated;
         result
@@ -2328,18 +2379,17 @@ impl Db {
         self.sync_outcome.check()
     }
 
-    fn checkpoint_with_passive_hooks(
+    fn checkpoint_with_hooks(
         &mut self,
         mode: CheckpointMode,
-        passive_hook: Option<Box<dyn FnOnce() + Send>>,
-        passive_unlocked_hook: Option<Box<dyn FnOnce() + Send>>,
-        post_barrier_hook: Option<Box<dyn FnOnce() + Send>>,
+        mut hooks: internal::CheckpointHooks,
     ) -> Result<()> {
         // Self-heal, as in `sync`: `checkpoint` writes to both control tables
         // and re-acquires the read lock through `__sys_ltx_seq`, and the
         // invariant is that the tables exist before any control-table
         // statement — not only before a capture.
         self.ensure_control_tables()?;
+        self.acquire_read_lock()?;
 
         // Read the WAL header before the checkpoint to detect a restart.
         let hdr = self.wal_header_bytes()?;
@@ -2359,10 +2409,11 @@ impl Db {
         // short write transaction on the dedicated read-lock connection, then
         // sync again to seal every commit before running the checkpoint on the
         // main connection. Keep the barrier until the checkpoint completes.
+        self.unlocked_header = Some(hdr);
         let pragma = if mode == CheckpointMode::Passive {
-            self.exec_passive_checkpoint_with_barrier(hdr, passive_hook, passive_unlocked_hook)?
+            self.exec_passive_checkpoint_with_barrier(hdr, &mut hooks)?
         } else {
-            self.exec_checkpoint(mode)?
+            self.exec_checkpoint(mode, hooks.unlocked.take())?
         };
         self.last_sync_timing.checkpoint_runs = 1;
         self.last_sync_timing.checkpoint_wal_frames = pragma.wal_frames.max(0) as u64;
@@ -2374,9 +2425,7 @@ impl Db {
         // unpinned one does not retry at all.
         self.checkpointed_wal_offset =
             WAL_HEADER_SIZE as i64 + pragma.backfilled.max(0) * frame_size;
-        if let Some(hook) = post_barrier_hook {
-            hook();
-        }
+        run_hook(hooks.locked);
 
         // Force a write so a restarted WAL has a new header and at least one
         // frame that verify can read.
@@ -2416,16 +2465,11 @@ impl Db {
             if mode == CheckpointMode::Truncate
                 || (mode != CheckpointMode::Passive && pragma.wal_frames > pre_checkpoint_frame_n)
             {
-                let info = SyncInfo {
-                    offset: WAL_HEADER_SIZE as i64,
-                    salt1: be_u32(&other[16..]),
-                    salt2: be_u32(&other[20..]),
-                    snapshotting: true,
-                    reason: "checkpoint boundary snapshot".to_string(),
-                    ..Default::default()
-                };
+                let info = SyncInfo::image(&other, "checkpoint boundary snapshot");
                 self.sync_inner(info, None)?;
             } else {
+                // The checkpoint copied nothing that lacked a cut.
+                self.unlocked_header = None;
                 self.verify_and_sync(None, None)?;
             }
             Ok(())
@@ -2435,6 +2479,7 @@ impl Db {
         post?;
         rb?;
 
+        self.unlocked_header = None;
         self.synced_since_checkpoint = false;
         Ok(())
     }
@@ -2448,13 +2493,10 @@ impl Db {
     fn exec_passive_checkpoint_with_barrier(
         &mut self,
         pre_checkpoint_header: [u8; WAL_HEADER_SIZE],
-        hook: Option<Box<dyn FnOnce() + Send>>,
-        unlocked_hook: Option<Box<dyn FnOnce() + Send>>,
+        hooks: &mut internal::CheckpointHooks,
     ) -> Result<CheckpointPragma> {
         self.release_read_lock()?;
-        if let Some(hook) = unlocked_hook {
-            hook();
-        }
+        run_hook(hooks.unlocked.take());
 
         let result = (|| -> Result<CheckpointPragma> {
             self.rtx_conn
@@ -2478,36 +2520,36 @@ impl Db {
             // LTX file only when another checkpoint wins this narrow gap.
             let barrier_header = self.wal_header_bytes()?;
             if barrier_header != pre_checkpoint_header {
-                let info = SyncInfo {
-                    offset: WAL_HEADER_SIZE as i64,
-                    salt1: be_u32(&barrier_header[16..]),
-                    salt2: be_u32(&barrier_header[20..]),
-                    snapshotting: true,
-                    reason: "WAL restarted before passive checkpoint barrier".to_string(),
-                    ..Default::default()
-                };
-                self.sync_inner(info, None)?;
+                let reason = "WAL restarted before passive checkpoint barrier";
+                self.sync_inner(SyncInfo::image(&barrier_header, reason), None)?;
             } else {
                 // Commits can land between the earlier sync and acquisition of
                 // the barrier. This second sync seals them before the
                 // checkpoint.
                 self.verify_and_sync(None, None)?;
             }
-            if let Some(hook) = hook {
-                hook();
-            }
-            self.run_checkpoint_pragma(CheckpointMode::Passive)
+            run_hook(hooks.sealed.take());
+            let pragma = self.run_checkpoint_pragma(CheckpointMode::Passive)?;
+            // Without any reader, a commit right after the barrier could be
+            // checkpointed too, and the WAL restarted again, before a capture.
+            begin_read(&self.conn)?;
+            Ok(pragma)
         })();
 
         // Release the writer barrier before restoring the long-lived read lock.
         // Preserve the operation error if both the operation and cleanup fail.
         let rollback_result = rollback(&self.rtx_conn);
+        run_hook(hooks.released.take());
         let reacquire_result = self.acquire_read_lock();
+        let handover_result = rollback(&self.conn);
         match result {
             Err(error) => Err(error),
             Ok(pragma) => {
                 rollback_result?;
                 reacquire_result?;
+                handover_result?;
+                // The barrier sealed every commit from before it.
+                self.unlocked_header = None;
                 Ok(pragma)
             }
         }
@@ -2518,10 +2560,15 @@ impl Db {
     ///
     /// Ported from `DB.execCheckpoint` (db.go:1875-1919). The exact
     /// release→checkpoint→re-acquire sequence is load-bearing.
-    fn exec_checkpoint(&mut self, mode: CheckpointMode) -> Result<CheckpointPragma> {
+    fn exec_checkpoint(
+        &mut self,
+        mode: CheckpointMode,
+        unlocked: internal::Hook,
+    ) -> Result<CheckpointPragma> {
         // Ensure the read lock is removed before the checkpoint; defer the
         // re-acquire so it runs even on early return.
         self.release_read_lock()?;
+        run_hook(unlocked);
 
         let result = self.run_checkpoint_pragma(mode);
 
@@ -2710,6 +2757,22 @@ fn is_disk_full_error(err_msg: &str) -> bool {
         || s.contains("disk quota exceeded")
         || s.contains("enospc")
         || s.contains("edquot")
+}
+
+/// Starts a read of the WAL that keeps other connections from restarting it
+/// over frames that they have not checkpointed. `BEGIN` alone takes no lock.
+fn begin_read(conn: &Connection) -> Result<()> {
+    conn.prepare_cached("BEGIN")
+        .and_then(|mut statement| statement.execute([]))
+        .map_err(sql_err)?;
+    let read = conn.query_row("SELECT COUNT(1) FROM __sys_ltx_seq", [], |row| {
+        row.get::<_, i64>(0)
+    });
+    if let Err(error) = read {
+        let _ = conn.execute_batch("ROLLBACK");
+        return Err(sql_err(error));
+    }
+    Ok(())
 }
 
 /// Rolls back the connection's current transaction, swallowing the
@@ -2965,6 +3028,22 @@ pub mod internal {
 
     use super::*;
 
+    pub type Hook = Option<Box<dyn FnOnce() + Send>>;
+
+    /// What a test does at the points of a checkpoint where another connection
+    /// can act. Production passes none.
+    #[derive(Default)]
+    pub struct CheckpointHooks {
+        /// The read lock is given up, and nothing holds back a writer yet.
+        pub unlocked: Hook,
+        /// The barrier of a passive checkpoint has sealed the WAL.
+        pub sealed: Hook,
+        /// That barrier is gone, and the read lock is not back yet.
+        pub released: Hook,
+        /// The read lock is back.
+        pub locked: Hook,
+    }
+
     pub struct VerifyInfo {
         inner: SyncInfo,
         pub offset: i64,
@@ -3060,18 +3139,36 @@ pub mod internal {
         db.ltx_level_dir(level)
     }
 
+    pub fn checkpoint_with_hooks(
+        db: &mut Db,
+        mode: CheckpointMode,
+        hooks: CheckpointHooks,
+    ) -> Result<()> {
+        db.checkpoint_with_hooks(mode, hooks)
+    }
+
     pub fn checkpoint_passive_with_barrier_hook(
         db: &mut Db,
         hook: Box<dyn FnOnce() + Send>,
     ) -> Result<()> {
-        db.checkpoint_with_passive_hooks(CheckpointMode::Passive, Some(hook), None, None)
+        let sealed = Some(hook);
+        let hooks = CheckpointHooks {
+            sealed,
+            ..Default::default()
+        };
+        db.checkpoint_with_hooks(CheckpointMode::Passive, hooks)
     }
 
     pub fn checkpoint_passive_with_unlocked_hook(
         db: &mut Db,
         hook: Box<dyn FnOnce() + Send>,
     ) -> Result<()> {
-        db.checkpoint_with_passive_hooks(CheckpointMode::Passive, None, Some(hook), None)
+        let unlocked = Some(hook);
+        let hooks = CheckpointHooks {
+            unlocked,
+            ..Default::default()
+        };
+        db.checkpoint_with_hooks(CheckpointMode::Passive, hooks)
     }
 
     /// Run a passive checkpoint with `hook` invoked after the writer barrier
@@ -3081,7 +3178,12 @@ pub mod internal {
         db: &mut Db,
         hook: Box<dyn FnOnce() + Send>,
     ) -> Result<()> {
-        db.checkpoint_with_passive_hooks(CheckpointMode::Passive, None, None, Some(hook))
+        let locked = Some(hook);
+        let hooks = CheckpointHooks {
+            locked,
+            ..Default::default()
+        };
+        db.checkpoint_with_hooks(CheckpointMode::Passive, hooks)
     }
 
     pub fn be_u32(bytes: &[u8]) -> u32 {
