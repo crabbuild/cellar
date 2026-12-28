@@ -505,6 +505,18 @@ async fn cron_api_persists_acceptance_and_deduplicates_without_repeating_the_wri
     assert_eq!(get(&app, path).await.1["revision"], after["revision"]);
     let (_, operations) = get(&app, "/api/v1/fleets/alpha/operations").await;
     assert_eq!(operations["items"].as_array().unwrap().len(), 2);
+    // An error of the bucket does not tell whether it made the write.
+    rusqlite::Connection::open(dir.path().join("alpha.sqlite"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER fail_write BEFORE INSERT ON __sys_local_objects
+             BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+        )
+        .unwrap();
+    body["operation_id"] = json!("failed-cron");
+    body["expected_revision"] = after["revision"].clone();
+    let (_, failed) = event_request(&app, path, CONFIGURE_TOKEN, body).await;
+    assert_eq!(failed["operation"]["status"], "outcome_unknown", "{failed}");
     domain.shutdown().await;
 }
 
@@ -1384,40 +1396,57 @@ async fn a_continued_destruction_is_never_recorded_as_refused() {
     domain.shutdown().await;
 }
 
-#[tokio::test]
-async fn a_late_refusal_does_not_hide_that_the_destruction_went_on() {
+/// The receipt of a destruction that goes on.
+fn accepted_destruction(id: &str) -> Value {
     use sha2::{Digest, Sha256};
-    use tokio::sync::oneshot;
-    let (dir, app, domain) = fixture().await;
-    let listener = domain.run(lease(&dir)).await.unwrap();
-    let id = "1".repeat(32);
-    let accepted = json!({"result":{
+    json!({"result":{
         "operation":id,"operator":format!("dashboard-{:x}", Sha256::digest(b"alpha:keeper")),
         "source":"Customer:one","incarnation":"b".repeat(32),"generation":"1",
         "reason":"remove test source","data_loss_acknowledgment":"discard test data",
         "state":"checking","captured_rows":"0","captured_bytes":"0",
         "discarded_rows":"0","discarded_bytes":"0",
-    }});
-    let (begun, first_begun) = oneshot::channel();
-    let (recorded, second_recorded) = oneshot::channel();
-    let node = async {
-        let first = receive(&listener).await;
-        begun.send(()).unwrap();
-        answer(receive(&listener).await, 200, accepted).await;
-        second_recorded.await.unwrap();
-        answer(first, 409, proven_refusal()).await;
-    };
-    let second = async {
-        first_begun.await.unwrap();
-        let change = destruction(&id, true);
-        let (_, reply) = event_request(&app, OUTBOX, KEEPER_TOKEN, change).await;
+    }})
+}
+
+#[tokio::test]
+async fn a_refusal_does_not_settle_a_destruction_that_two_requests_ask_for() {
+    use tokio::sync::oneshot;
+    let (dir, app, domain) = fixture().await;
+    let listener = domain.run(lease(&dir)).await.unwrap();
+    // The second request gets its answer while the first one still waits. One of
+    // them is refused, and the other one makes the change.
+    for (id, first_refused, after_second) in [
+        ("1".repeat(32), true, "accepted"),
+        ("2".repeat(32), false, "outcome_unknown"),
+    ] {
+        let reply_to = async |stream, refused| {
+            if refused {
+                answer(stream, 409, proven_refusal()).await;
+            } else {
+                answer(stream, 200, accepted_destruction(&id)).await;
+            }
+        };
+        let (begun, first_begun) = oneshot::channel();
+        let (recorded, second_recorded) = oneshot::channel();
+        let node = async {
+            let first = receive(&listener).await;
+            begun.send(()).unwrap();
+            reply_to(receive(&listener).await, !first_refused).await;
+            second_recorded.await.unwrap();
+            reply_to(first, first_refused).await;
+        };
+        let second = async {
+            first_begun.await.unwrap();
+            let change = destruction(&id, true);
+            let (_, reply) = event_request(&app, OUTBOX, KEEPER_TOKEN, change).await;
+            assert_eq!(reply["operation"]["status"], after_second, "{reply}");
+            recorded.send(()).unwrap();
+        };
+        let first = event_request(&app, OUTBOX, KEEPER_TOKEN, destruction(&id, false));
+        let ((_, reply), (), ()) = tokio::join!(first, second, node);
+        assert_eq!(reply["failure"].is_string(), first_refused, "{reply}");
         assert_eq!(reply["operation"]["status"], "accepted", "{reply}");
-        recorded.send(()).unwrap();
-    };
-    let first = event_request(&app, OUTBOX, KEEPER_TOKEN, destruction(&id, false));
-    let ((_, reply), (), ()) = tokio::join!(first, second, node);
-    assert!(reply["failure"].is_string(), "{reply}");
-    assert_eq!(reply["operation"]["status"], "accepted", "{reply}");
+    }
     domain.shutdown().await;
 }
 

@@ -301,7 +301,7 @@ pub(crate) async fn invoke(
         size <= MAX_RPC_BYTES,
         "source operator arguments are too large"
     );
-    let mut commits = context.storage()?.watch_commits();
+    let commits = context.storage()?.watch_commits();
     let result = async {
         let request: Request =
             serde_json::from_value(crate::application::decode_rpc(&args)?.to_json()?)?;
@@ -319,13 +319,11 @@ pub(crate) async fn invoke(
             if result["state"] == "deleted" {
                 return Ok(result);
             }
-            // The closure is accepted, maybe by an earlier request with this
-            // operation. What fails from here on does not refuse it.
-            commits = crate::storage::CommitWatch::blind();
             let db = context.storage()?;
             // An explicit replay resumes an interrupted closure without waiting
             // for its persisted outage backoff. Terminal replays above never
-            // re-arm work against a recreated successor.
+            // re-arm work against a recreated successor. This commits, so what
+            // fails later never reads as a refusal of the accepted closure.
             super::source_destruction::schedule(&db, crate::asyncrt::wall_ms())?;
             db.sync().await?;
             super::source_destruction::verify(&context).await?;

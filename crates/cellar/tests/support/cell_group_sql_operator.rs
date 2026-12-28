@@ -77,8 +77,9 @@ pub(super) async fn before(
         json!({"exec":{"sql":"INSERT INTO operator_data VALUES(99); SELECT * FROM missing_table;","rows":true}}),
     ] {
         let (status, result) = send(cluster, 0, body).await?;
+        // A shared group cannot prove yet that a failed command changed nothing.
         ensure!(
-            status == 400 && result["error"].is_string(),
+            status == 400 && result["error"].is_string() && result.get("outcome").is_none(),
             "SQL operator refusal: {status}: {result}"
         );
     }

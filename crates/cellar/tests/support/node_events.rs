@@ -2633,12 +2633,15 @@ async fn source_destruction_requires_retired_destinations_and_recovers_closed_ad
     let command = json!({"op":"destroy","change":{"source":scope,"incarnation":incarnation,
         "operation":"000000000000000000000000000000aa","reason":"source lifecycle qualification",
         "data_loss_acknowledgment":"discard this proven obligation only after its exact destination is retired"}});
-    let denied = operator(&client, &owner, &scope, &command, "outbox").await?;
-    // The source is closed by now, so this error must not read as a refusal.
-    ensure!(
-        denied["error"]["code"] == "PendingDelivery" && denied.get("outcome").is_none(),
-        "live destination destruction reply: {denied}"
-    );
+    // The first request closes the source, and a repeat takes that closure up again.
+    // So neither error may read as a refusal.
+    for attempt in ["first", "repeated"] {
+        let denied = operator(&client, &owner, &scope, &command, "outbox").await?;
+        ensure!(
+            denied["error"]["code"] == "PendingDelivery" && denied.get("outcome").is_none(),
+            "{attempt} live destination destruction reply: {denied}"
+        );
+    }
     let status = operator(
         &client,
         &owner,

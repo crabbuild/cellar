@@ -562,6 +562,37 @@ async fn exercise(mode: DurabilityMode) -> Result<()> {
         );
         assert_eq!(FailedChange::of(&error), FailedChange::Refused);
     }
+    // These nodes can run this deployment, but it reads a stream that does not exist.
+    // A node notices that while it prepares the streams, and may have made some by then.
+    let mut unprepared = config;
+    unprepared.stream_bindings = serde_json::from_value(json!([{
+        "environment": "ORDERS", "principal": "native-counter", "grant": "orders", "read": true,
+        "resource": {
+            "tenant": "tenant", "application": "shop", "name": "orders", "family": "orders",
+            "id": "00000000000000000000000000000001",
+        },
+    }]))?;
+    let artifact = cellar::native_deploy::executable_identity(
+        &executable,
+        cellar::native_deploy::current_target(),
+    )?;
+    cellar::native_deploy::Package {
+        primary: unprepared.manifest(vec![artifact.clone()])?,
+        cohosted: Vec::new(),
+    }
+    .publish(
+        &bucket,
+        &std::collections::BTreeMap::from([(artifact.sha256, executable.clone())]),
+    )
+    .await?;
+    for node in fleet.nodes(PageRequest::default()).await?.items {
+        let error = fleet
+            .node_action(&node.id, &node.generation, NodeAction::Reload)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("NotInitialized"), "{error}");
+        assert_eq!(FailedChange::of(&error), FailedChange::Unknown);
+    }
     // Move ownership through the real graceful drain. The surviving process
     // restores the committed SQLite state from the retained replication path.
     first.stop(&client).await?;
