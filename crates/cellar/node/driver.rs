@@ -587,7 +587,10 @@ where
     // to wait for. It waits for a closed set of work instead: first for what
     // it had accepted, then once more for what began in the meantime, such as
     // background work of a nested call. The core settles anything newer cell
-    // by cell, because it admits no request to a cell that it hands off.
+    // by cell, because it admits no request to a cell that it hands off. A
+    // preserve stop hands off nothing: it ends every cell at once, and with it
+    // the calls of an event that still runs. It refuses its peers before the
+    // second wait, which then lasts until no work is left.
     macro_rules! close_running_work {
         () => {{
             for calls in [
@@ -786,8 +789,11 @@ where
                     }
                 }
             }
-            let work = application_work.snapshot();
+            // A request can leave an event behind, and an event a queued call.
+            // Read them in this order to miss neither.
             let public = app.public_in_flight();
+            let late_requests = application_work.late_requests();
+            let work = application_work.snapshot();
             let dispatches = pending_dispatches!();
             if work.retired_events != previous_work.retired_events
                 || public < previous_public
@@ -799,10 +805,14 @@ where
             previous_public = public;
             previous_dispatches = dispatches;
             queues_received |= queued_dispatches!() == 0;
-            let finished = public == 0
-                && queues_received
-                && application_work.cohort_pending(accepted_events) == 0
-                && accepted_calls.is_empty();
+            let finished = if application_work.peers_refused() {
+                public + late_requests + work.pending_events + dispatches == 0
+            } else {
+                public == 0
+                    && queues_received
+                    && application_work.cohort_pending(accepted_events) == 0
+                    && accepted_calls.is_empty()
+            };
             if admitted.is_none() && finished {
                 admitted = Some(true);
             }
@@ -818,6 +828,9 @@ where
                     match settle_deadline {
                         None => {
                             accepted_events = close_running_work!();
+                            if shutdown_mode == ShutdownMode::Preserve {
+                                application_work.refuse_peers();
+                            }
                             let left = handoff_deadline.saturating_duration_since(now);
                             settle_deadline = Some(now + left / 2);
                             continue;
@@ -946,6 +959,7 @@ where
                 accepted_events = application_work.cohort_pending(accepted_events),
                 accepted_calls = accepted_calls.len(),
                 application_events = application_work.snapshot().pending_events,
+                late_requests = application_work.late_requests(),
                 do_calls = do_calls.len(),
                 gate_calls = gate_calls.len(),
                 service_calls = service_calls.len(),

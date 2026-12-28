@@ -429,6 +429,7 @@ async fn stop_with_an_accepted_request(
     client: &reqwest::Client,
     label: &'static str,
     data_dir: &std::path::Path,
+    mode: ShutdownMode,
 ) -> anyhow::Result<(
     Host,
     tokio::task::JoinHandle<reqwest::Result<reqwest::Response>>,
@@ -441,7 +442,7 @@ async fn stop_with_an_accepted_request(
         .context("held application entry observer closed")?;
     let (unused, _) = oneshot::channel();
     std::mem::replace(&mut host.stop, unused)
-        .send(ShutdownMode::Handoff)
+        .send(mode)
         .map_err(|_| anyhow::anyhow!("the driver does not listen for a stop"))?;
     tokio::time::timeout(Duration::from_secs(3), async {
         while !host.app.is_draining() {
@@ -450,6 +451,18 @@ async fn stop_with_an_accepted_request(
     })
     .await?;
     Ok((host, accepted))
+}
+
+/// What a request from a peer counts as while its handler runs.
+fn peer_event(
+    app: &AppHandle,
+) -> Option<(
+    crate::actor::PublicRequestGuard,
+    crate::host_services::ApplicationWorkGuard,
+)> {
+    let request = app.admit_peer_application()?;
+    let services = app.runtime.as_ref()?.host_services();
+    Some((request, services.application_work_registry().enter()))
 }
 
 /// Wait until the stopping node has handed off its cells.
@@ -464,14 +477,15 @@ async fn a_steady_load_from_peers_does_not_delay_the_handoff() -> anyhow::Result
     let directory = tempfile::tempdir()?;
     let client = client()?;
     let (host, accepted) =
-        stop_with_an_accepted_request(&client, "loaded", directory.path()).await?;
+        stop_with_an_accepted_request(&client, "loaded", directory.path(), ShutdownMode::Handoff)
+            .await?;
     // Each request begins before the previous one ends, so the node never has
     // an instant without work. Peers go on until the cells have left.
     let app = host.app.clone();
     let load = host.domain.spawn(async move {
-        let mut running = app.admit_peer_application();
+        let mut running = peer_event(&app);
         while app.drain_status().await.occupied > 0 {
-            let next = app.admit_peer_application();
+            let next = peer_event(&app);
             tokio::time::sleep(Duration::from_millis(10)).await;
             running = next;
         }
@@ -498,13 +512,10 @@ async fn a_steady_load_from_peers_does_not_delay_the_handoff() -> anyhow::Result
 async fn a_long_request_from_a_peer_leaves_time_for_the_handoff() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
     let client = client()?;
-    let (host, accepted) = stop_with_an_accepted_request(&client, "long", directory.path()).await?;
-    let app = host.app.clone();
-    let late = host
-        .domain
-        .run(async move { app.admit_peer_application() })
-        .await?
-        .context("a stopping node refused a request from a peer")?;
+    let (host, accepted) =
+        stop_with_an_accepted_request(&client, "long", directory.path(), ShutdownMode::Handoff)
+            .await?;
+    let late = peer_event(&host.app).context("a stopping node refused a request from a peer")?;
     host.signals.release.add_permits(1);
     assert_eq!(accepted.await??.text().await?, "long:1");
     // The stop has five seconds and gives such a request half of the rest.
@@ -513,6 +524,65 @@ async fn a_long_request_from_a_peer_leaves_time_for_the_handoff() -> anyhow::Res
         .context("a request that came after the stop used up the time of the handoff")?;
     drop(late);
     stopped(host.task, ShutdownMode::Handoff).await?;
+    host.domain.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unfinished_upload_from_a_peer_does_not_hold_a_drained_node() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let client = client()?;
+    let (host, accepted) =
+        stop_with_an_accepted_request(&client, "upload", directory.path(), ShutdownMode::Handoff)
+            .await?;
+    // No handler runs for it, because the rest of its body is still missing.
+    let upload = host
+        .app
+        .admit_peer_application()
+        .context("a stopping node refused a request from a peer")?;
+    host.signals.release.add_permits(1);
+    assert_eq!(accepted.await??.text().await?, "upload:1");
+    stopped(host.task, ShutdownMode::Handoff).await?;
+    drop(upload);
+    host.domain.shutdown().await;
+    Ok(())
+}
+
+/// A preserve stop ends every cell at once. By then it takes no new requests
+/// from peers, and what still runs can call its cells until it ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_preserve_stop_refuses_its_peers_and_lets_running_work_end() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let client = client()?;
+    let (host, accepted) =
+        stop_with_an_accepted_request(&client, "kept", directory.path(), ShutdownMode::Preserve)
+            .await?;
+    let running = peer_event(&host.app).context("a stopping node refused a request from a peer")?;
+    host.signals.release.add_permits(1);
+    assert_eq!(accepted.await??.text().await?, "kept:1");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while host.app.admit_peer_application().is_some() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .context("a preserve stop went on taking requests from peers")?;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let app = host.app.clone();
+    let route = host
+        .domain
+        .run(async move {
+            let resident = app.presence().await.context("the core has stopped")?;
+            let cell = resident.cells[0].id.clone();
+            let routed = app.request(cell.clone()).await;
+            let routed = routed.map_err(|error| anyhow::anyhow!("a call failed: {error:?}"))?;
+            drop(app.activity(routed.request, cell));
+            anyhow::Ok(routed.route)
+        })
+        .await??;
+    assert_eq!(route, cellar_logic::Route::Local);
+    drop(running);
+    stopped(host.task, ShutdownMode::Preserve).await?;
     host.domain.shutdown().await;
     Ok(())
 }

@@ -83,7 +83,7 @@ While it drains, the node answers new public requests with 503, `Retry-After` an
 - **Handoff needs a receiver.** Keep at least one ready node that is not draining.
   If every node stops at once, the last one waits for a successor that never comes.
 - **Preserve keeps ownership.** No other node takes the cells, so start the same
-  node again soon.
+  node again soon. Once its accepted work is done, the node refuses its peers too.
 
 ## Read the shutdown report
 
