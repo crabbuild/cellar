@@ -1431,3 +1431,89 @@ test("language selection works when browser storage is unavailable", async ({
     page.locator("#example-code .source-example").first(),
   ).toHaveAttribute("id", "example-code-3");
 });
+
+test("selecting a component, a transcript row and an expanded step shares one trace", async ({
+  page,
+}) => {
+  await page.goto("/docs/architecture/#walkthrough");
+  const map = page.locator("#walkthrough .diagram[data-system]");
+  const node = (name: string) =>
+    map.getByRole("button", { name: "Trace " + name, exact: true });
+  const path = map.locator(".connection-copy");
+  await node("SQLite").click();
+  await expect(path).toHaveText("Handler → SQLite");
+  await node("SQLite").click();
+  await expect(path).toHaveText("SQLite → Output gate");
+  await node("SQLite").click();
+  await expect(path).toHaveText("SQLite → Capture");
+  await node("Owner record").press("ArrowRight");
+  await expect(node("Node lease")).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(path).toHaveText("Node lease → Owner");
+  await map.getByRole("button", { name: "Read as text" }).click();
+  const rows = map.getByRole("listitem");
+  await rows.nth(3).getByRole("button").click();
+  await expect(rows.nth(3)).toHaveAttribute("aria-current", "true");
+  await rows.nth(3).getByRole("button").press("ArrowDown");
+  await expect(rows.nth(4).getByRole("button")).toBeFocused();
+  await map.getByRole("button", { name: "Show diagram" }).click();
+  await expect(path).toHaveText("Handler → SQLite");
+  await map.getByRole("link", { name: /Enlarge diagram/ }).click();
+  const viewer = page.getByRole("dialog");
+  await expect(viewer.getByRole("img")).toHaveAttribute("src", /#link-4$/);
+  await viewer.getByRole("button", { name: "Next connection" }).click();
+  await expect(viewer.locator(".connection-copy")).toHaveText(
+    "SQLite → Output gate",
+  );
+  await expect(viewer.getByRole("img")).toHaveAttribute("src", /#link-5$/);
+  await page.keyboard.press("Escape");
+  await expect(map.locator("img")).toHaveAttribute("src", /#link-5$/);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await node("Owner record").click();
+  await expect(path).toHaveText("Owner record → Owner");
+  await expect(map.locator("img")).toHaveAttribute("width", "320");
+});
+
+test("diagram playback is opt-in and pauses on manual selection", async ({
+  page,
+}) => {
+  await page.clock.install();
+  await page.goto("/docs/primitives/limits/#walkthrough");
+  const map = page.locator(".guide-figure .diagram");
+  const button = (name: string) =>
+    map.getByRole("button", { name, exact: true });
+  const counter = map.locator(".connection-index");
+  await button("Play diagram").click();
+  await expect(button("Pause diagram")).toBeVisible();
+  await page.clock.fastForward(3600);
+  await expect(counter).toHaveText("2 / 5");
+  await button("Trace Check saved changes").click();
+  await expect(counter).toHaveText("5 / 5");
+  await expect(button("Play diagram")).toBeVisible();
+  await button("Play diagram").click();
+  await expect(counter).toHaveText("1 / 5");
+  await button("Pause diagram").click();
+  await page.clock.fastForward(4000);
+  await expect(counter).toHaveText("1 / 5");
+  await button("Next connection").press("End");
+  await expect(counter).toHaveText("5 / 5");
+  await button("Previous connection").press("Home");
+  await expect(counter).toHaveText("1 / 5");
+});
+
+test("arrow keys follow the displayed path when the card grid reflows", async ({
+  page,
+}) => {
+  await page.goto("/docs/architecture/routing-flow/#step-2");
+  await expect(page.locator("#step-2")).toHaveAttribute("aria-pressed", "true");
+  await page.locator("#step-2").press("ArrowRight");
+  await expect(page.locator("#step-3")).toBeFocused();
+  await page.setViewportSize({ width: 320, height: 760 });
+  await page.locator("#step-3").press("ArrowRight");
+  await expect(page.locator("#step-4")).toHaveAttribute("aria-pressed", "true");
+  await expect(page).toHaveURL(/#step-4$/);
+  await page.keyboard.press("Home");
+  await expect(page.locator("#step-0")).toBeFocused();
+  await page.keyboard.press("End");
+  await expect(page.locator("#step-5")).toBeFocused();
+});

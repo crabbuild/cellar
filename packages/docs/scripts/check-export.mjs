@@ -161,7 +161,7 @@ for (const route of routes) {
   if (/^\/docs\/(primitives|examples)\/[^/]+\/$/.test(route)) {
     if (
       route.startsWith("/docs/primitives/") &&
-      !$("#walkthrough :is(.concept, .guide-figure [data-zoom] img)").length
+      !$("#walkthrough :is(.concept, .guide-figure [data-zoom] + img)").length
     )
       errors.add("Missing concept demo or diagram " + route);
     const sample = $("#example-code");

@@ -7,37 +7,43 @@ import { Minus, Plus, X } from "lucide-react";
 // and one viewer serve the entire article, including collapsed topics.
 function setMode(figure: HTMLElement, text: boolean) {
   figure.dataset.mode = text ? "text" : "image";
-  figure.querySelector("[data-switch]")!.textContent = text
+  figure.querySelector("[data-switch] span")!.textContent = text
     ? "Show diagram"
     : "Read as text";
 }
 
-// The SVG fragment and the selected text row use the same edge order.
-// Keep scroll changes inside the reader so the page itself stays still.
-function follow(figure: HTMLElement, delta: number) {
+// The inline and enlarged views share the source list and selected edge.
+// Only the caption, SVG fragment and progress indicator change on each hop.
+function select(
+  figure: HTMLElement,
+  index: number,
+  viewer?: HTMLDialogElement,
+) {
   const rows = figure.querySelectorAll<HTMLElement>('[role="listitem"]');
-  const i =
-    (Number(figure.dataset.index ?? 0) + delta + rows.length) % rows.length;
+  const i = (index + rows.length) % rows.length;
   figure.dataset.index = String(i);
-  figure.querySelector("[aria-current]")?.removeAttribute("aria-current");
+  const previous = figure.querySelector<HTMLElement>("[aria-current]")!;
+  previous.removeAttribute("aria-current");
+  previous.querySelector("button")!.tabIndex = -1;
   const row = rows[i];
   row.setAttribute("aria-current", "true");
+  row.querySelector("button")!.tabIndex = 0;
   const label = row.querySelector(".connection-path")!.textContent;
   const detail = row.querySelector(".diagram-detail")?.textContent;
-  figure.querySelector(".connection-index")!.textContent =
-    i + 1 + " / " + rows.length;
-  const explanation = figure.querySelector(".connection-explanation");
-  if (explanation) explanation.textContent = detail ?? "";
-  figure.querySelector(".connection-copy")!.textContent =
-    label + (detail && !explanation ? " · " + detail : "");
-  const image = figure.querySelector("img")!;
-  figure
-    .querySelector<HTMLElement>(".trace-bar")!
-    .style.setProperty("--progress", ((i + 1) * 100) / rows.length + "%");
-  const src = image.getAttribute("src")!.split("#")[0];
-  image.src = src + "#link-" + i;
+  for (const view of viewer ? [figure, viewer] : [figure]) {
+    const bar = view.querySelector<HTMLElement>(".trace-bar")!;
+    bar.querySelector(".connection-index")!.textContent =
+      i + 1 + " / " + rows.length;
+    const explanation = bar.querySelector(".connection-explanation");
+    if (explanation) explanation.textContent = detail ?? "";
+    bar.querySelector(".connection-copy")!.textContent =
+      label + (detail && !explanation ? " · " + detail : "");
+    bar.style.setProperty("--progress", ((i + 1) * 100) / rows.length + "%");
+    const image = view.querySelector("img")!;
+    image.src = image.getAttribute("src")!.split("#")[0] + "#link-" + i;
+  }
   const list = row.parentElement!;
-  if (list.clientHeight) {
+  if (list.clientHeight && !viewer) {
     const offset =
       row.getBoundingClientRect().top - list.getBoundingClientRect().top;
     if (offset < 0 || offset + row.offsetHeight > list.clientHeight) {
@@ -46,13 +52,63 @@ function follow(figure: HTMLElement, delta: number) {
   }
 }
 
+function playing(button: HTMLElement, on: boolean) {
+  button.toggleAttribute("data-playing", on);
+  button.title = on ? "Pause diagram" : "Play diagram";
+  button.setAttribute("aria-label", button.title);
+}
+
 export function DiagramViewer() {
   const dialog = useRef<HTMLDialogElement>(null);
   const viewport = useRef<HTMLDivElement>(null);
+  const caption = useRef<HTMLDivElement>(null);
+  const title = useRef<HTMLSpanElement>(null);
+  const drag = useRef<{ x: number; y: number } | null>(null);
   const [scale, setScale] = useState(1.5);
   useEffect(() => {
     const modal = dialog.current!;
     const area = viewport.current!;
+    let expanded: HTMLElement | undefined;
+    let player: HTMLElement | undefined;
+    let timer: number;
+    function stop() {
+      window.clearTimeout(timer);
+      if (player) playing(player, false);
+      player = undefined;
+    }
+    function close() {
+      stop();
+      expanded = undefined;
+      caption.current?.replaceChildren();
+      area.replaceChildren();
+    }
+    function move(figure: HTMLElement, index: number) {
+      select(figure, index, expanded === figure ? modal : undefined);
+    }
+    function play(figure: HTMLElement, button: HTMLElement) {
+      const pause = button === player;
+      stop();
+      if (pause) return;
+      const last = figure.querySelectorAll("[data-pick]").length - 1;
+      const advance = () => {
+        const { top, bottom } = button.getBoundingClientRect();
+        if (
+          document.hidden ||
+          !button.isConnected ||
+          bottom < 0 ||
+          top > innerHeight
+        )
+          return stop();
+        const next = Number(figure.dataset.index ?? 0) + 1;
+        move(figure, next);
+        if (next >= last) stop();
+        else timer = window.setTimeout(advance, 3500);
+      };
+      if (Number(figure.dataset.index) === last) move(figure, 0);
+      player = button;
+      playing(button, true);
+      timer = window.setTimeout(advance, 3500);
+    }
     const resize = new ResizeObserver((entries) => {
       for (const { target, contentRect } of entries) {
         if (!(target instanceof HTMLElement) || !contentRect.width) continue;
@@ -62,6 +118,7 @@ export function DiagramViewer() {
           const small =
             contentRect.width * Number(target.dataset.minFont) <
             12 * Number(wide);
+          target.toggleAttribute("data-narrow", small);
           const width = small ? narrow : wide;
           if (image.getAttribute("width") !== width) {
             const src = small
@@ -87,35 +144,68 @@ export function DiagramViewer() {
     for (const figure of document.querySelectorAll<HTMLElement>(".diagram")) {
       figure.querySelector<HTMLButtonElement>("[data-switch]")!.hidden = false;
       figure.querySelector<HTMLElement>(".trace-bar")!.inert = false;
+      for (const button of figure.querySelectorAll<HTMLButtonElement>(
+        "[data-pick]",
+      ))
+        button.disabled = false;
       resize.observe(figure);
     }
     function click(event: MouseEvent) {
       if (!(event.target instanceof Element)) return;
-      const hop = event.target.closest<HTMLElement>("[data-hop]");
-      if (hop) {
-        follow(hop.closest<HTMLElement>(".diagram")!, Number(hop.dataset.hop));
-        return;
-      }
-      const toggle = event.target.closest("[data-switch]");
-      if (toggle) {
-        const figure = toggle.closest<HTMLElement>(".diagram")!;
+      const figure = expanded ?? event.target.closest<HTMLElement>(".diagram");
+      if (!figure) return;
+      const run = event.target.closest<HTMLElement>("[data-play]");
+      if (run) return play(figure, run);
+      const button = event.target.closest<HTMLElement>(
+        "[data-hop],[data-pick],[data-switch],[data-node]",
+      );
+      if (button) {
+        stop();
+        const { hop, pick, node } = button.dataset;
+        if (node) {
+          const links = node.split(",").map(Number);
+          const previous = links.indexOf(Number(figure.dataset.index ?? 0));
+          return move(figure, links[(previous + 1) % links.length]);
+        }
+        if (hop)
+          return move(figure, Number(figure.dataset.index ?? 0) + Number(hop));
+        if (pick !== undefined) return move(figure, Number(pick));
         figure.dataset.chosen = "true";
         setMode(figure, figure.dataset.mode !== "text");
-        if (figure.dataset.index) follow(figure, 0);
+        if (figure.dataset.index) move(figure, Number(figure.dataset.index));
         return;
       }
       if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)
         return;
-      const image = event.target.closest("[data-zoom]")?.querySelector("img");
+      const image = event.target
+        .closest(".diagram-surface")
+        ?.querySelector("img");
       if (!image) return;
       event.preventDefault();
+      stop();
+      expanded = figure;
       const copy = image.cloneNode() as HTMLImageElement;
       copy.loading = "eager";
+      copy.draggable = false;
       copy.style.setProperty("--size", image.getAttribute("width") + "px");
       area.replaceChildren(copy);
+      title.current!.textContent = figure
+        .querySelector(".diagram-lines")!
+        .getAttribute("aria-label");
+      caption.current!.replaceChildren(
+        figure.querySelector(".trace-bar")!.cloneNode(true),
+      );
       modal.showModal();
       area.scrollTo(0, 0);
-      setScale(1.5);
+      // Fit the mobile layout when present. Keep long sequence messages
+      // legible at the original magnification, with native touch panning.
+      const w = Number(copy.getAttribute("width")),
+        h = Number(copy.getAttribute("height"));
+      setScale(
+        copy.dataset.compact
+          ? Math.min(1.5, area.clientWidth / w, area.clientHeight / h)
+          : 1.5,
+      );
     }
     function key(event: KeyboardEvent) {
       if (
@@ -125,17 +215,94 @@ export function DiagramViewer() {
         event.metaKey
       )
         return;
-      const trigger = event.target.closest("[data-hop]");
-      if (!trigger || !["ArrowLeft", "ArrowRight"].includes(event.key)) return;
-      event.preventDefault();
-      follow(
-        trigger.closest<HTMLElement>(".diagram")!,
-        event.key === "ArrowRight" ? 1 : -1,
+      const target = event.target.closest<HTMLButtonElement>("[data-node]");
+      if (target) {
+        const keys = [
+          "ArrowRight",
+          "ArrowDown",
+          "ArrowLeft",
+          "ArrowUp",
+          "Home",
+          "End",
+        ];
+        if (!keys.includes(event.key)) return;
+        event.preventDefault();
+        const items = Array.from(
+          target.parentElement!.querySelectorAll("button"),
+        );
+        const delta = keys.indexOf(event.key) < 2 ? 1 : -1;
+        const to =
+          event.key === "Home"
+            ? 0
+            : event.key === "End"
+              ? -1
+              : (items.indexOf(target) + delta) % items.length;
+        items.at(to)!.focus();
+        return;
+      }
+      const trigger = event.target.closest<HTMLElement>(
+        "[data-hop],[data-pick],[data-play]",
       );
+      if (!trigger) return;
+      const figure = expanded ?? trigger.closest<HTMLElement>(".diagram");
+      if (!figure) return;
+      const current = Number(figure.dataset.index ?? 0);
+      const pick = trigger.hasAttribute("data-pick");
+      let next;
+      switch (event.key) {
+        case "Home":
+          next = 0;
+          break;
+        case "End":
+          next = -1;
+          break;
+        case "ArrowRight":
+          next = current + 1;
+          break;
+        case "ArrowLeft":
+          next = current - 1;
+          break;
+        case "ArrowUp":
+          if (!pick) return;
+          next = current - 1;
+          break;
+        case "ArrowDown":
+          if (!pick) return;
+          next = current + 1;
+          break;
+        default:
+          return;
+      }
+      event.preventDefault();
+      stop();
+      move(figure, next);
+      if (pick)
+        figure
+          .querySelector<HTMLButtonElement>("[aria-current] button")!
+          .focus({ preventScroll: true });
     }
+    function focus(event: FocusEvent) {
+      const item = event.target;
+      if (
+        !(item instanceof HTMLButtonElement) ||
+        !item.hasAttribute("data-node")
+      )
+        return;
+      item.parentElement!.querySelector<HTMLButtonElement>(
+        'button[tabindex="0"]',
+      )!.tabIndex = -1;
+      item.tabIndex = 0;
+    }
+    document.addEventListener("focusin", focus);
+    modal.addEventListener("close", close);
+    document.addEventListener("visibilitychange", stop);
     document.addEventListener("keydown", key);
     document.addEventListener("click", click);
     return () => {
+      stop();
+      document.removeEventListener("focusin", focus);
+      modal.removeEventListener("close", close);
+      document.removeEventListener("visibilitychange", stop);
       resize.disconnect();
       document.removeEventListener("keydown", key);
       document.removeEventListener("click", click);
@@ -163,6 +330,7 @@ export function DiagramViewer() {
       }}
     >
       <div className="zoom-tools">
+        <span className="zoom-title" ref={title} />
         <button
           type="button"
           aria-label="Zoom out"
@@ -197,8 +365,31 @@ export function DiagramViewer() {
         aria-label="Diagram"
         tabIndex={0}
         ref={viewport}
+        onPointerDown={(e) => {
+          const box = e.currentTarget;
+          if (e.pointerType !== "mouse" || e.button !== 0 || e.target === box)
+            return;
+          drag.current = {
+            x: e.clientX + box.scrollLeft,
+            y: e.clientY + box.scrollTop,
+          };
+          box.setPointerCapture(e.pointerId);
+        }}
+        onPointerMove={(e) => {
+          const box = e.currentTarget;
+          if (drag.current && box.hasPointerCapture(e.pointerId)) {
+            box.scrollTo(
+              drag.current.x - e.clientX,
+              drag.current.y - e.clientY,
+            );
+          }
+        }}
+        onLostPointerCapture={() => {
+          drag.current = null;
+        }}
         style={{ "--scale": scale } as React.CSSProperties}
       />
+      <div className="zoom-caption" ref={caption} />
     </dialog>
   );
 }

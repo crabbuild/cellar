@@ -140,6 +140,26 @@ async function check(routes) {
               const initial = visible(lines);
               const rows = lines.querySelectorAll('[role="listitem"]');
               if (rows.length > 1) {
+                for (const target of figure.querySelectorAll("[data-node]")) {
+                  if (!visible(target)) continue;
+                  const box = target.getBoundingClientRect(),
+                    frame = image.getBoundingClientRect();
+                  if (
+                    box.left < frame.left - 1 ||
+                    box.top < frame.top - 1 ||
+                    box.right > frame.right + 1 ||
+                    box.bottom > frame.bottom + 1
+                  )
+                    throw Error("Component outside the drawing " + image.src);
+                  target.click();
+                  const index = Number(figure.dataset.index);
+                  if (
+                    !target.dataset.node.split(",").includes(String(index)) ||
+                    !rows[index].hasAttribute("aria-current")
+                  )
+                    throw Error("Disconnected component " + image.src);
+                }
+                rows[0].querySelector("button").click();
                 const next = figure.querySelector('[data-hop="1"]');
                 const back = figure.querySelector('[data-hop="-1"]');
                 if (!visible(next) || !visible(back))

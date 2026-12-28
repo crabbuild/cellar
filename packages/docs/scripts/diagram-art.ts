@@ -89,11 +89,42 @@ export function stamp(label: string, x: number, y: number, scale = 1) {
 export const paper = `
   <defs>
     <pattern id="grid" width="16" height="16" patternUnits="userSpaceOnUse">
-      <circle cx="8" cy="8" r=".83" fill="var(--border)" opacity=".38"/>
+      <circle cx="8" cy="8" r=".83" fill="var(--border)" opacity=".27"/>
     </pattern>
   </defs>
   <rect width="100%" height="100%" fill="url(#grid)"/>
 `;
+
+// The same endpoint grammar is used in both layouts. Semantic destinations
+// (a decision, a rejection or durable state) retain their own hue.
+export const tracePaint = `
+<defs>
+  <linearGradient id="arrival" x2="0" y2="1">
+    <stop stop-color="#305fe9"/><stop offset="1" stop-color="#1b43c1"/>
+  </linearGradient>
+  <marker id="departure" viewBox="0 0 10 10" refX="0" refY="5" orient="auto" markerWidth="7" markerHeight="7" markerUnits="userSpaceOnUse">
+    <circle cx="5" cy="5" r="4" stroke="var(--focus)" stroke-width="2" fill="var(--card)"/>
+  </marker>
+</defs>
+<style>
+.node {--signal:url(#arrival)}
+.node.state,.node.end {--signal:#06735f}
+.node.control,.node.branch {--signal:#6740b9}
+.node.warn {--signal:#a14e0f}
+.node .chip {fill:var(--wash)}
+.link .wire {stroke-linecap:round;stroke-linejoin:round}
+:is(.link:target,:root:not(:has(:target)) #link-0) .wire {marker-start:url(#departure)}
+</style>`;
+
+export function lightEndpoints(i: number, from: string, to: string) {
+  const selected = `:is(:root:has(#link-${i}:target)${i === 0 ? ",:root:not(:has(:target))" : ""})`;
+  return `
+  ${selected} #${from} .box{stroke:var(--focus);stroke-width:2.2}
+  ${selected} #${to}{color:#fff}
+  ${selected} #${to} .box{fill:var(--signal);stroke:var(--signal);stroke-width:1.4}
+  ${selected} #${to} text{fill:#fff}
+  ${selected} #${to} .chip{fill:#fff;fill-opacity:.17}`;
+}
 
 // Keep sequence lifelines, notes and branch boxes in their original order.
 // Enlarge the geometry while keeping all label and icon aspect ratios intact.
@@ -145,8 +176,8 @@ export function illustrate($: CheerioAPI, width: number, height: number) {
     .actor text {fill:var(--fg);font-weight:600}
     .message text{fill:var(--fg);stroke-width:4px}
     .message[data-line-style="dashed"] text {fill:var(--end)}
-    text:target,.message:target text {font-weight:700;fill:var(--accent)}
-    .message:target line,.message:target path{stroke:var(--accent);stroke-width:2.2}
+    text:target,.message:target text,svg:not(:has(:target)) .message#link-0 text {font-weight:700;fill:var(--accent)}
+    :is(.message:target,svg:not(:has(:target)) .message#link-0) :is(line,path){stroke:var(--accent);stroke-width:2.2}
     .note:target rect,.block:target rect{stroke:var(--accent);stroke-width:2}
     @media(prefers-color-scheme:dark){:root{--end:#82e5cc}}
   </style>`);

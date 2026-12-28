@@ -70,8 +70,8 @@ function wires(columns: number, index: number, error: boolean) {
     const row = Math.floor(i / columns),
       col = i % columns;
     return [
-      ((row % 2 === 0 ? col + 0.5 : columns - col - 0.5) * 600) / columns,
-      ((row + 0.5) * 300) / (6 / columns),
+      ((row % 2 === 0 ? col + 0.5 : columns - col - 0.5) * 100) / columns,
+      ((row + 0.5) * 100) / (6 / columns),
     ];
   };
   return Array.from({ length: 5 }, (_, i) => {
@@ -88,12 +88,21 @@ function wires(columns: number, index: number, error: boolean) {
             : "pending"
         }
       >
-        <path d={`M${x} ${y}L${u} ${v}`} vectorEffect="non-scaling-stroke" />
-        <path
-          transform={`translate(${(x + u) / 2} ${(y + v) / 2}) rotate(${u === x ? 90 : u < x ? 180 : 0})`}
-          d="M-4 -5L2 0L-4 5"
-          vectorEffect="non-scaling-stroke"
-        />
+        <line x1={x + "%"} y1={y + "%"} x2={u + "%"} y2={v + "%"} />
+        {/* Use percentages for the centers, but draw each arrow in CSS
+            pixels. The arrowhead stays round at every card aspect ratio. */}
+        <svg
+          x={(x + u) / 2 + "%"}
+          y={(y + v) / 2 + "%"}
+          width="1"
+          height="1"
+          overflow="visible"
+        >
+          <path
+            transform={`rotate(${u === x ? 90 : u < x ? 180 : 0})`}
+            d="M-2 -4 L2 0 L-2 4"
+          />
+        </svg>
       </g>
     );
   });
@@ -112,13 +121,7 @@ export function FlowPicture({
   return (
     <div className="flow-layout">
       <div className="flow-choices" data-error={error}>
-        <svg
-          className="flow-picture"
-          viewBox="0 0 600 300"
-          preserveAspectRatio="none"
-          fill="none"
-          aria-hidden="true"
-        >
+        <svg className="flow-picture" fill="none" aria-hidden="true">
           <g className="landscape">{wires(3, index, error)}</g>
           <g className="portrait">{wires(2, index, error)}</g>
         </svg>
@@ -131,6 +134,24 @@ export function FlowPicture({
               id={"step-" + i}
               aria-pressed={index === i}
               onClick={() => select(i)}
+              onKeyDown={(event) => {
+                if (event.metaKey || event.ctrlKey || event.altKey) return;
+                const keys: Record<string, number> = {
+                  ArrowRight: i + 1,
+                  ArrowLeft: i - 1,
+                  Home: 0,
+                  End: scene.steps.length - 1,
+                };
+                const next = keys[event.key];
+                if (next === undefined) return;
+                event.preventDefault();
+                if (scene.steps[next]) {
+                  select(next);
+                  event.currentTarget.parentElement
+                    ?.querySelector<HTMLButtonElement>("#step-" + next)
+                    ?.focus();
+                }
+              }}
               data-complete={i < index}
             >
               <span className="stage-head">

@@ -1,4 +1,16 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import {
+  ChevronLeft,
+  ChevronRight,
+  List,
+  Expand,
+  Play,
+  Pause,
+  Workflow,
+  type LucideIcon,
+} from "lucide-react";
 import { flowFigure } from "./connections.ts";
 import { systemFigure } from "./system-map.ts";
 import type { SystemMap } from "../content/systems.ts";
@@ -192,6 +204,53 @@ export function describe(svg: string, name: string): Illustration {
 const escape = (s: string) =>
   s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;");
 
+const controlIcon = (icon: LucideIcon, size = 17) =>
+  renderToStaticMarkup(
+    createElement(icon, { size, "aria-hidden": true, strokeWidth: 1.9 }),
+  );
+
+// Keep the standalone SVG script-free. Project its actual node rectangles
+// onto the HTML image, including the side gutters introduced by object-fit.
+// A repeated node in a row diagram belongs only to that row.
+function targets(
+  drawing: Pick<Illustration, "svg" | "width" | "height">,
+  maxHeight: number,
+  layout: "wide" | "narrow",
+) {
+  const { svg, width, height } = drawing;
+  const $ = load(svg, { xml: true });
+  const links = $(".link").toArray();
+  const percent = (value: number) => Number((value * 100).toFixed(3)) + "%";
+  const buttons = $(".node[data-id]")
+    .toArray()
+    .map((el, i) => {
+      const node = $(el),
+        box = node.children(".box").first(),
+        id = node.attr("data-id")!;
+      const row = node.closest(".link").get(0);
+      const indices = links.flatMap((link, index) => {
+        const matches = row
+          ? row === link
+          : $(link).attr("data-from") === id || $(link).attr("data-to") === id;
+        return matches ? [index] : [];
+      });
+      const label = node
+        .children("text:not(.note)")
+        .toArray()
+        .map((n) => $(n).text())
+        .join(" ");
+      if (!indices.length || !box.length || !label)
+        throw Error("Missing target for " + id);
+      const edges = ["x", "y", "width", "height"].map((key, n) =>
+        percent(Number(box.attr(key)) / (n % 2 ? height : width)),
+      );
+      const [x, y, w, h] = edges;
+      return `<button type="button" tabindex="${i ? -1 : 0}" data-node="${indices.join(",")}" aria-label="Trace ${escape(label)}" style="left:${x};top:${y};width:${w};height:${h}"></button>`;
+    });
+  if (!buttons.length) return "";
+  return `<span class="diagram-targets" role="group" aria-label="Select a component to trace its connections" data-layout="${layout}" style="max-width:${(maxHeight * width) / height}px">${buttons.join("")}</span>`;
+}
+
 // Shared by hand-written walkthroughs and imported Markdown. Use phrasing
 // elements so a standalone Markdown image remains valid inside a paragraph.
 export function reader(
@@ -210,7 +269,11 @@ export function reader(
       ({ path, detail }, index) =>
         '<span role="listitem"' +
         (index === 0 ? ' aria-current="true"' : "") +
-        '><span class="connection-icon" aria-hidden="true">' +
+        '><button type="button" data-pick="' +
+        index +
+        '" tabindex="' +
+        (index === 0 ? 0 : -1) +
+        '" disabled><span class="connection-icon" aria-hidden="true">' +
         glyph(path) +
         '</span><span><span class="connection-path">' +
         escape(path) +
@@ -218,7 +281,7 @@ export function reader(
         (detail
           ? '<span class="diagram-detail">' + escape(detail) + "</span>"
           : "") +
-        "</span></span>",
+        "</span></button></span>",
     )
     .join("");
   // Avoid scaling a three-step sketch up to poster size. The cap still
@@ -228,21 +291,30 @@ export function reader(
     : Math.min(540, Math.ceil(height * 1.4));
   const unit =
     kind === "sequence" ? "message" : kind === "flow" ? "connection" : "path";
+  const hotspots =
+    kind === "flow" && rows.length > 1
+      ? targets(image, maxHeight, "wide") +
+        (image.compact ? targets(image.compact, maxHeight, "narrow") : "")
+      : "";
   return `<span class="diagram" data-kind="${kind}"${image.system ? ' data-system="true"' : ""} data-min-font="${smallest}" style="--figure-height:${maxHeight}px">
-    <a href="${escape(src)}" data-zoom aria-haspopup="dialog" aria-label="Enlarge diagram · ${escape(description)}">
-      <span class="diagram-open">Enlarge <span aria-hidden="true">↗</span></span>
+    <span class="diagram-surface"><a href="${escape(src)}" data-zoom aria-haspopup="dialog" aria-label="Enlarge diagram · ${escape(description)}">
+      ${controlIcon(Expand)} Enlarge</a>
       <img loading="lazy" ${compactSrc && image.compact ? `data-compact="${escape(compactSrc)}" data-narrow="${image.compact.width}" data-wide="${width}" data-tall="${image.compact.height}" data-height="${height}"` : ""} src="${escape(src)}" alt="${escape(description)}" width="${width}" height="${height}">
-    </a>
-    <button type="button" data-switch hidden>Read as text</button>
+    ${hotspots}</span>
+    ${hotspots ? '<span class="trace-hint">Select a component to trace its connections</span>' : ""}
+    <button type="button" data-switch hidden>${controlIcon(List)}${controlIcon(Workflow)}<span>Read as text</span></button>
     <span class="diagram-lines" role="list" aria-label="${escape(title)}" tabindex="0">${lines}</span>
     <span class="trace-bar" style="--progress:${100 / rows.length}%" ${rows.length > 1 ? "inert" : "hidden"}>
-      <button type="button" data-hop="-1" aria-label="Previous ${unit}">←</button>
-      <span aria-live="polite" aria-atomic="true">
+      <span class="trace-caption" aria-live="polite" aria-atomic="true">
         <span class="connection-index">1 / ${rows.length}</span>
         <span class="connection-copy">${escape(first.path)}${first.detail && !image.system ? " · " + escape(first.detail) : ""}</span>
         ${image.system ? '<span class="connection-explanation">' + escape(first.detail ?? "") + "</span>" : ""}
       </span>
-      <button type="button" data-hop="1" aria-label="Next ${unit}">→</button>
+      <span class="trace-actions">
+        <button type="button" data-hop="-1" aria-label="Previous ${unit}">${controlIcon(ChevronLeft, 20)}</button>
+        <button type="button" data-play aria-label="Play diagram" title="Play diagram">${controlIcon(Play, 16)}${controlIcon(Pause, 16)}</button>
+        <button type="button" data-hop="1" aria-label="Next ${unit}">${controlIcon(ChevronRight, 20)}</button>
+      </span>
     </span>
     ${
       reference || image.original

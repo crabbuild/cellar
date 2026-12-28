@@ -2,7 +2,7 @@
 import type { Flow } from "../content/diagrams.ts";
 import type { Scene } from "../lib/model.ts";
 import { escapeXml, picture, palette } from "./system-map.ts";
-import { stamp } from "./diagram-art.ts";
+import { stamp, tracePaint, lightEndpoints } from "./diagram-art.ts";
 import { drawFlow } from "./feature-flows.ts";
 
 export function sceneFlow(scene: Scene): Flow {
@@ -128,7 +128,9 @@ function connections(title: string, flow: Flow, compact: boolean) {
     })
     .join("");
   const highlight = `<style>
- :is(.link:target,:root:not(:has(:target)) #link-0) .box{stroke:currentColor;stroke-width:1.6;fill:var(--wash)}
+ :is(.link:target,:root:not(:has(:target)) #link-0) .box{stroke:var(--focus);stroke-width:2;fill:var(--wash)}
+ :is(.link:target,:root:not(:has(:target)) #link-0) .wire {stroke-width:2.6}
+ :is(.link:target,:root:not(:has(:target)) #link-0) .node {color:var(--focus)}
  :is(.link:target,:root:not(:has(:target)) #link-0) text.note{fill:var(--focus);font-weight:600}
  </style>`;
   return {
@@ -282,11 +284,9 @@ function layered(
       badge = `<rect class="box" x="${cx - w / 2}" y="${cy - 14}" width="${w}" height="28" rx="14"/>${label([via], cx, cy, 14, "note")}`;
     }
     links.push(
-      `<g class="link" id="link-${i}"><path class="wire" d="${d}"/>${badge}</g>`,
+      `<g class="link" id="link-${i}" data-from="${escapeXml(from)}" data-to="${escapeXml(to)}"><path class="wire" d="${d}"/>${badge}</g>`,
     );
-    active.push(
-      `:is(:root:has(#link-${i}:target)${i === 0 ? ",:root:not(:has(:target))" : ""}) :is(#n${a.id},#n${b.id}) .box{stroke:var(--focus);stroke-width:2;fill:var(--wash)}`,
-    );
+    active.push(lightEndpoints(i, "n" + a.id, "n" + b.id));
   }
   const rows = flow.map(([from, to, detail]) => ({
     path: from + " → " + to,
@@ -299,6 +299,7 @@ function layered(
       width,
       y + margin,
       palette +
+        tracePaint +
         `<style>.node:not(.data) .box{stroke:currentColor;fill:var(--wash)}${active.join("")}</style>` +
         links.join("") +
         nodes.join(""),

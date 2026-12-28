@@ -433,7 +433,7 @@
 }
 .flow-choices button {
   margin: 16px;
-  min-height: 126px;
+  min-height: 132px;
   min-width: 0;
   display: flex;
   position: relative;
@@ -473,30 +473,73 @@
   margin-bottom: 5px;
   color: var(--blue);
 }
-.stage-index {
-  font: 500 13px var(--mono);
+.stage-head > svg {
+  padding: 6px;
+  width: 32px;
+  height: 32px;
+  border-radius: 10px;
+  background: color-mix(in srgb, currentColor 9%, transparent);
 }
-.flow-choices button:hover {
+.stage-index {
+  font: 500 14px var(--mono);
+}
+.flow-choices button:enabled:hover {
   border-color: var(--blue);
+  box-shadow: 0 5px 18px #17377012;
 }
 .flow-choices button[data-complete="true"] {
-  border-color: color-mix(in srgb, var(--green) 48%, var(--paper));
+  border-color: color-mix(in srgb, var(--green) 44%, var(--paper));
 }
 .flow-choices [data-complete="true"] .stage-head {
   color: var(--green);
 }
-.flow-choices button[aria-pressed="true"] {
-  border-color: var(--blue);
+.flow-choices button[aria-pressed="true"],
+.flow-choices button[aria-pressed="true"]:enabled:hover {
+  --stage-start: #305fe9;
+  --stage-end: #1b43c1;
+  background: linear-gradient(166deg, var(--stage-start), var(--stage-end));
+  color: #fff;
+  border-color: var(--stage-start);
+  box-shadow: 0 5px 15px color-mix(in srgb, var(--stage-end) 18%, transparent);
+}
+.flow-choices [aria-pressed="true"] .stage-head {
+  color: inherit;
+}
+.flow-choices [aria-pressed="true"] small {
+  color: #fff;
+  font-weight: 500;
+}
+.flow-choices [aria-pressed="true"] .stage-head > svg {
+  background: #ffffff29;
+}
+.flow-choices[data-error="true"] button[aria-pressed="true"],
+.flow-choices[data-error="true"] button[aria-pressed="true"]:enabled:hover {
+  --stage-start: #ab510f;
+  --stage-end: #843808;
+}
+.lab:has(.flow-layout) .lab-head small {
+  font: 500 14px/1.2 var(--mono);
+  color: var(--accent);
+  border-radius: 7px;
+  padding: 5px 9px;
   background: var(--soft);
-  box-shadow: 0 0 0 1px var(--blue);
 }
-.flow-choices[data-error="true"] button[aria-pressed="true"] {
-  border-color: var(--warning);
-  background: color-mix(in srgb, var(--warning) 9%, var(--paper));
-  box-shadow: 0 0 0 1px var(--warning);
+.lab:has(.flow-layout) .flow-buttons button {
+  min-height: 44px;
+  border-radius: 10px;
+  padding: 6px 12px;
+  font-size: 15px;
+  justify-content: center;
 }
-.flow-choices[data-error="true"] button[aria-pressed="true"] .stage-head {
-  color: var(--warning);
+.lab:has(.flow-layout) .flow-buttons button:last-child {
+  background: var(--soft);
+  min-width: 78px;
+}
+.lab:has(.flow-layout) .flow-buttons button:hover:enabled {
+  box-shadow: inset 0 0 0 1px currentColor;
+}
+.lab:has(.flow-layout) .flow-buttons .failure[aria-pressed="true"] {
+  background: color-mix(in srgb, currentColor 8%, var(--paper));
 }
 .flow-picture {
   position: absolute;
@@ -509,7 +552,7 @@
   stroke-linejoin: round;
   stroke-linecap: round;
 }
-.flow-picture .pending path:first-child {
+.flow-picture .pending line {
   stroke: var(--dot);
 }
 .flow-picture .traced {
@@ -537,7 +580,15 @@
     overflow-wrap: anywhere;
   }
   .flow-choices button small {
-    font-size: 13px;
+    font-size: 14px;
+  }
+  .stage-head > svg {
+    width: 28px;
+    height: 28px;
+    padding: 5px;
+  }
+  .stage-head {
+    margin-bottom: 3px;
   }
   .flow-choices #step-2 {
     grid-area: 2/2;
@@ -583,7 +634,7 @@
 .binding-board {
   --tracks: minmax(0, 35fr) minmax(34px, 17fr) minmax(0, 48fr);
   padding: clamp(14px, 4.8cqi, 34px);
-  font: 500 clamp(12px, 2.45cqi, 15px)/1.4 var(--mono);
+  font: 500 clamp(13px, 2.45cqi, 15px)/1.4 var(--mono);
 }
 .binding-heading,
 .binding-lane {
@@ -654,7 +705,7 @@
   font: 600 1.06em var(--mono);
 }
 .binding-pair .binding-dest[aria-pressed="true"] {
-  background: #224ed7;
+  background: linear-gradient(166deg, #305fe9, #1b43c1);
   border-color: #416cfa;
   color: white;
   box-shadow: 0 6px 16px #163fd322;
@@ -667,6 +718,39 @@
 }
 .binding-pair button:hover {
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--blue) 12%, transparent);
+}
+/* A single packet travels from the binding to the selected cell, only
+   when the destination, alias or counter changes. */
+.request-pulse {
+  opacity: 0;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .request-pulse {
+    stroke-dasharray: 9 100;
+    animation: send-request 0.64s ease-in-out;
+  }
+  @keyframes send-request {
+    0% {
+      stroke-dashoffset: 9;
+      opacity: 0;
+    }
+    20%,
+    80% {
+      opacity: 1;
+    }
+    100% {
+      stroke-dashoffset: -100;
+      opacity: 0;
+    }
+  }
+  .binding-dest[aria-pressed="true"] b {
+    animation: arrive 0.28s ease-out 0.51s;
+  }
+  @keyframes arrive {
+    50% {
+      transform: scale(1.12);
+    }
+  }
 }
 .binding-links,
 .proof-bus {
@@ -705,8 +789,8 @@
     --tracks: minmax(0, 38fr) minmax(28px, 13fr) minmax(0, 49fr);
   }
   .binding-heading {
-    letter-spacing: 0.06em;
-    font-size: 11px;
+    letter-spacing: 0.04em;
+    font-size: 12px;
   }
   .binding-dest svg {
     display: none;
@@ -719,7 +803,12 @@
     gap: 2px;
   }
   .binding-pair button {
-    height: 58px;
+    min-height: 58px;
+    padding-block: 6px;
+    overflow-wrap: anywhere;
+  }
+  .binding-pair .binding-dest {
+    overflow-wrap: anywhere;
   }
   .binding-heading span:nth-child(2),
   .binding-heading span:last-child {
@@ -899,6 +988,22 @@
   }
   .proof-store {
     padding: 14px 2px;
+    gap: 3px;
+  }
+}
+
+@media (max-width: 560px) {
+  .lab:has(.flow-layout) .flow-buttons button {
+    padding: 5px;
+    font-size: 14px;
+  }
+  .lab:has(.flow-layout) .flow-buttons button:last-child {
+    min-width: 60px;
+  }
+}
+@media (max-width: 360px) {
+  .lab:has(.flow-layout) .flow-buttons button {
+    padding-inline: 2px;
     gap: 3px;
   }
 }

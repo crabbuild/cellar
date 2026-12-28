@@ -1,7 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 import type { Flow } from "../content/diagrams.ts";
 import { picture } from "./system-map.ts";
-import { stamp, paper } from "./diagram-art.ts";
+import { stamp, paper, lightEndpoints, tracePaint } from "./diagram-art.ts";
 
 // Place the three irregular branch layouts with explicit connection ports.
 type Node = [
@@ -95,7 +95,7 @@ const drawings: Record<string, Drawing> = {
 
 const skin = `
 <style>
-:root {--sheet:#f7faff;--ink:#122746;--card:#fff;--wire:#839ac0;--border:#a8bddd;--accent:#214fda;--blue:#e9f0ff;--teal:#08745e;--mint:#e6f7f1;--violet:#673fb5;--lavender:#f2eeff;--amber:#a15511;--cream:#fff4e5}
+:root {--focus:var(--accent);--sheet:#f7faff;--ink:#122746;--card:#fff;--wire:#839ac0;--border:#a8bddd;--accent:#214fda;--blue:#e9f0ff;--teal:#08745e;--mint:#e6f7f1;--violet:#673fb5;--lavender:#f2eeff;--amber:#a15511;--cream:#fff4e5}
 @media(prefers-color-scheme:dark){
  :root{--sheet:#112039;--ink:#edf4ff;--card:#1b3151;--wire:#829aba;--border:#546d96;--accent:#99bbff;--blue:#213e73;--teal:#7de5c9;--mint:#0f3b3a;--violet:#cbb3ff;--lavender:#342a54;--amber:#ffcb88;--cream:#48331f}
 }
@@ -174,7 +174,7 @@ export function drawFlow(
       const width = Math.max(46, detail.length * 7.5 + (compact ? 14 : 24));
       badge = `<rect x="${x - width / 2}" y="${y - 14}" width="${width}" height="28" rx="14"/><text x="${x}" y="${y + 5}" text-anchor="middle" font-size="14">${escape(detail)}</text>`;
     }
-    return `<g class="link" id="link-${i}"><path d="${d}" transform="scale(${scale} 1)" vector-effect="non-scaling-stroke"/>${badge}</g>`;
+    return `<g class="link" id="link-${i}" data-from="${from}" data-to="${to}"><path class="wire" d="${d}" transform="scale(${scale} 1)" vector-effect="non-scaling-stroke"/>${badge}</g>`;
   });
   const nodes = Object.entries(spec.nodes).map(
     ([id, [x, y, w, icon, tone]]) => {
@@ -182,12 +182,15 @@ export function drawFlow(
       if (!name) throw Error("Missing " + key + " node " + id);
       const left = (x - w / 2) * scale;
       const caption = compact ? lines(name, w * scale) : [name];
-      return `<g class="node ${tone ?? ""}" data-id="${id}">
+      return `<g class="node ${tone ?? ""}" id="part-${id}" data-id="${id}">
       <rect class="box" x="${left}" y="${y - 30}" width="${w * scale}" height="60" rx="11"/>
-      ${compact ? "" : stamp(icon, left + 27, y, 1.12)}
+      ${compact ? "" : `<rect class="chip" x="${left + 10}" y="${y - 16}" width="32" height="32" rx="9" style="--wash:var(--card)"/>` + stamp(icon, left + 26, y, 1.05)}
       ${caption.map((line, i) => `<text x="${x * scale + (compact ? 0 : 13)}" y="${y + (compact ? 5 : 6) + (i - (caption.length - 1) / 2) * 17}" text-anchor="middle" font-size="${compact ? 14 : 16}">${escape(line)}</text>`).join("")}
     </g>`;
     },
+  );
+  const active = spec.paths.map(([a, b], i) =>
+    lightEndpoints(i, "part-" + a, "part-" + b),
   );
   const style = compact
     ? skin.replaceAll(
@@ -201,7 +204,14 @@ export function drawFlow(
       rows,
       width,
       spec.height,
-      style + paper + links.join("") + nodes.join(""),
+      style +
+        paper +
+        tracePaint +
+        "<style>" +
+        active.join("") +
+        "</style>" +
+        links.join("") +
+        nodes.join(""),
     ),
     rows,
   };

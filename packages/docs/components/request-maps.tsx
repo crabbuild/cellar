@@ -86,13 +86,26 @@ export function BindingMap({
                   />
                 ))}
                 {selected && (
-                  <path
-                    d={incoming[binding] + outgoing[active % 2]}
+                  <g
                     stroke="var(--blue)"
                     strokeWidth="2.5"
-                    vectorEffect="non-scaling-stroke"
-                    className="signal"
-                  />
+                    strokeLinecap="round"
+                  >
+                    <path
+                      d={incoming[binding] + outgoing[active % 2]}
+                      vectorEffect="non-scaling-stroke"
+                    />
+                    <path
+                      key={binding + "-" + active + "-" + counts[active]}
+                      d={
+                        incoming[binding] +
+                        outgoing[active % 2].slice("M50 60".length)
+                      }
+                      pathLength="100"
+                      className="request-pulse"
+                      strokeWidth="5"
+                    />
+                  </g>
                 )}
               </svg>
               <i data-lit={selected} />

@@ -232,3 +232,26 @@ test("system diagrams keep each connection, component and identifier in both lay
     }
   }
 });
+
+test("interactive targets follow only connected edges in both SVG layouts", () => {
+  for (const system of Object.values(systems)) {
+    const image = layout(system, system.title);
+    const $ = load(
+      reader("/full.svg", image, undefined, undefined, "/compact.svg"),
+    );
+    const parts = system.bands.flatMap((band) => band.rows.flat());
+    for (const size of ["wide", "narrow"]) {
+      const buttons = $('[data-layout="' + size + '"] button');
+      assert.equal(buttons.length, parts.length, system.title);
+      buttons.each((i, button) => {
+        const [id, label] = parts[i];
+        const links = system.links.flatMap(([from, to], n) =>
+          id === from || id === to ? [n] : [],
+        );
+        assert.equal($(button).attr("data-node"), links.join(","));
+        assert.equal($(button).attr("aria-label"), "Trace " + label);
+        assert.doesNotMatch($(button).attr("style")!, /NaN|Infinity/);
+      });
+    }
+  }
+});

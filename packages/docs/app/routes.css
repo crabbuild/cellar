@@ -28,22 +28,29 @@
   color: var(--warning);
 }
 .route-line svg {
-  margin-bottom: 4px;
+  width: 36px;
+  height: 36px;
+  padding: 7px;
+  margin-bottom: 5px;
+  background: color-mix(in srgb, currentColor 8%, transparent);
+  border: 1px solid color-mix(in srgb, currentColor 19%, transparent);
+  border-radius: 12px;
 }
 .route-line li + li::before,
 .route-line li + li::after {
   content: "";
   position: absolute;
-  left: calc(-50% + 23px);
-  top: 11px;
-  width: calc(100% - 46px);
+  left: calc(-50% + 27px);
+  top: 18px;
+  width: calc(100% - 54px);
   border-top: 1.5px dashed currentColor;
+  opacity: 0.7;
 }
 .route-line li + li::after {
   width: 7px;
   height: 7px;
-  top: 8px;
-  left: calc(50% - 30px);
+  top: 15px;
+  left: calc(50% - 34px);
   border: solid currentColor;
   border-width: 1.5px 1.5px 0 0;
   transform: rotate(45deg);
