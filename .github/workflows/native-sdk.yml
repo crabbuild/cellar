@@ -27,6 +27,7 @@ on:
           - linux-contracts
           - linux-contracts-arm64
           - linux-sandbox
+          - linux-fleet
           - linux-soak
           - linux-release
           - linux-release-soak
@@ -339,7 +340,7 @@ jobs:
           path: ${{ runner.temp }}/soak.json
           if-no-files-found: error
   unkernel_sandbox:
-    if: inputs.mode == 'linux-sandbox' || inputs.mode == 'qualification' || inputs.mode == 'linux-release' || inputs.mode == 'linux-coverage'
+    if: inputs.mode == 'linux-fleet' || inputs.mode == 'linux-sandbox' || inputs.mode == 'qualification' || inputs.mode == 'linux-release' || inputs.mode == 'linux-coverage'
     name: Fleet-managed Linux sandboxes and CLI
     env:
       CELLAR_COMPONENT_PROBE: target/debug/examples/unkernel-component
@@ -405,6 +406,13 @@ jobs:
           sed -i '/let image = Image::compile_cached_with_cpus(.*kernel.*cache, cpus)?;/a\    eprintln!("companion cached={}", image.cache_hit());' examples/native-unkernel/worker.rs
           cargo build --locked -p cellar-main -p cellar-container --features cellar-container/unkernel-component-probe --example unkernel-component \
             --bin cellar --bin cellar-sandboxd --example unkernel-sandbox --example unkernel-worker
+          "$CELLAR_LINUX_TEST_WORKER" "$PWD/tools/qualification/unkernel/unkernel.wasm" "$CELLAR_LINUX_TEST_CACHE" 180 --self-test
+          cat > "$RUNNER_TEMP/timed-worker" <<'WRAPPER'
+          #!/bin/bash
+          exec /usr/bin/time -f 'companion status=%x cpu=%U elapsed=%e maxrss=%M' "$(dirname "$1")/../../../target/debug/examples/unkernel-worker" "$@"
+          WRAPPER
+          chmod 700 "$RUNNER_TEMP/timed-worker"
+          export CELLAR_LINUX_TEST_WORKER="$RUNNER_TEMP/timed-worker"
           cargo test --locked -p cellar-container --features unkernel-wasmtime --test unkernel -- \
             --ignored --nocapture --exact workspaces::managed::managed_sandbox_recovers_after_fencing_and_reclaims_idle_capacity 2>&1 \
             | tee "$RUNNER_TEMP/managed-sandbox-trace.log"
