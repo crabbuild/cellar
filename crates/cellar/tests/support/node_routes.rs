@@ -109,6 +109,7 @@ async fn a_route_in_use(directory: &Path) -> Result<()> {
             let (mut config, mut services) =
                 inputs(name, &directory, core, Some(bucket), 0).await?;
             config.actor.lease_ttl_ms = LEASE.as_millis() as u64;
+            config.startup.recovery_retry_backoff = LEASE;
             config.actor.core.max_cached_routes = 16;
             config.maintenance.fleet_sample_period = Duration::from_secs(60);
             services
