@@ -732,11 +732,16 @@ impl NativeWorker {
         }
         let _installed = self.cells.install();
         if let Some(scope) = &scope {
-            if self
-                .activations
-                .get(scope)
-                .is_some_and(|activation| activation.resources.failure.lock().unwrap().is_some())
-            {
+            let failed = self.activations.get(scope).is_some_and(|activation| {
+                // SQLite destroyed a transaction of this instance, which can
+                // still remember what the database lost. Like a failed critical
+                // section, that costs the instance and not the cell.
+                if let Some(error) = storage::sql_critical_error(scope) {
+                    activation.fail(error);
+                }
+                activation.resources.failure.lock().unwrap().is_some()
+            });
+            if failed {
                 // An activation reset can invalidate the prior turn's view.
                 verified_name = None;
                 self.retire_facet_descendants(scope);

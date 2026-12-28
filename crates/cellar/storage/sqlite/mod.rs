@@ -1148,10 +1148,45 @@ pub fn close(scope: &str) {
 
 /// Discard resources owned by a failed native instance before constructing
 /// its replacement on the same resident database and ownership epoch.
+///
+/// The replacement starts from the committed state. A transaction that the old
+/// instance left open ends here, because a retired instance no longer reaches
+/// the database. An earlier critical error ends with it: it guards the old
+/// instance's view, and SQLite has undone that transaction. If SQLite cannot
+/// roll back, the cell keeps refusing.
 pub(crate) fn reset_native_resources(scope: &str) {
     close_sync_list_cursors(scope);
     close_sql_cursors(scope);
     close_sql_statement_cache(scope);
+    let rolled_back = with(scope, |connection| {
+        if connection.is_autocommit() {
+            return Ok(());
+        }
+        as_storage_transaction(|| connection.execute_batch("ROLLBACK"))
+    });
+    match rolled_back {
+        Some(Ok(())) => {
+            sql_critical_errors(|errors| errors.borrow_mut().remove(scope));
+            publish_alarm_if_transaction_dirty(scope);
+        }
+        Some(Err(error)) => {
+            poison_transaction(scope, format!("a cell reset could not roll back: {error}"));
+        }
+        None => {}
+    }
+}
+
+/// Keep the database of `scope` at its present size, or let it grow again. A
+/// write that needs a new page then fails as it does on a full disk.
+#[cfg(test)]
+pub(crate) fn fill_disk_for_test(scope: &str, full: bool) -> rusqlite::Result<()> {
+    let pages = if full { 1 } else { 1 << 30 };
+    with(scope, |connection| {
+        without_sql_authorizer(connection, || {
+            connection.pragma_update(None, "max_page_count", pages)
+        })
+    })
+    .expect("the test cell is resident")
 }
 
 fn with<T>(scope: &str, f: impl FnOnce(&Connection) -> T) -> Option<T> {
