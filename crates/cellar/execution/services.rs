@@ -50,8 +50,9 @@ pub struct ApplicationWorkSnapshot {
 #[derive(Default)]
 pub(crate) struct ApplicationWork {
     pending: [AtomicUsize; 2],
-    /// The cohort that new events join.
-    open: AtomicUsize,
+    /// How many cohorts were closed. New events join the one that this number
+    /// names modulo two.
+    closed: AtomicUsize,
     retired: AtomicU64,
     /// Requests from peers that came after a stop began. They are not events,
     /// because one can still wait for its body when all cells have left.
@@ -63,11 +64,12 @@ pub(crate) struct ApplicationWork {
 impl ApplicationWork {
     pub(crate) fn enter(self: &Arc<Self>) -> ApplicationWorkGuard {
         loop {
-            let cohort = self.open.load(Ordering::SeqCst);
+            let closed = self.closed.load(Ordering::SeqCst);
+            let cohort = closed % 2;
             self.pending[cohort].fetch_add(1, Ordering::SeqCst);
             // If the cohort closed in between, a stop may have seen it empty
             // already. Join the open one, so a closed cohort never grows.
-            if self.open.load(Ordering::SeqCst) == cohort {
+            if self.closed.load(Ordering::SeqCst) == closed {
                 return ApplicationWorkGuard {
                     work: self.clone(),
                     cohort,
@@ -80,7 +82,7 @@ impl ApplicationWork {
     /// Close the open cohort and return it. Later events join the other one,
     /// so the cohort that was closed before must have ended.
     pub(crate) fn close_cohort(&self) -> usize {
-        self.open.fetch_xor(1, Ordering::SeqCst)
+        self.closed.fetch_add(1, Ordering::SeqCst) % 2
     }
 
     /// Events of one cohort that have not ended.
@@ -89,13 +91,19 @@ impl ApplicationWork {
     }
 
     pub(crate) fn snapshot(&self) -> ApplicationWorkSnapshot {
-        // An event of the closed cohort can start one in the open cohort and
-        // end between the two reads. This order still sees one of them.
-        let open = self.open.load(Ordering::SeqCst);
-        let closed_events = self.cohort_pending(open ^ 1);
-        ApplicationWorkSnapshot {
-            pending_events: closed_events + self.cohort_pending(open),
-            retired_events: self.retired.load(Ordering::SeqCst),
+        loop {
+            // An event of the closed cohort can start one in the open cohort
+            // and end between the two reads. This order still sees one of them,
+            // as long as no cohort closes in between.
+            let closed = self.closed.load(Ordering::SeqCst);
+            let pending_events =
+                self.cohort_pending((closed + 1) % 2) + self.cohort_pending(closed % 2);
+            if self.closed.load(Ordering::SeqCst) == closed {
+                return ApplicationWorkSnapshot {
+                    pending_events,
+                    retired_events: self.retired.load(Ordering::SeqCst),
+                };
+            }
         }
     }
 

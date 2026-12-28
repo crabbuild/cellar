@@ -424,7 +424,7 @@ async fn caller_stops_drain_admitted_cells_and_facets_without_exiting_or_stoppin
 }
 
 /// Hold a request inside its handler and stop the node, which must wait for it.
-/// Return the request once the node refuses new ones.
+/// Return the request once newer events are not among those that it waits for.
 async fn stop_with_an_accepted_request(
     client: &reqwest::Client,
     label: &'static str,
@@ -444,13 +444,25 @@ async fn stop_with_an_accepted_request(
     std::mem::replace(&mut host.stop, unused)
         .send(mode)
         .map_err(|_| anyhow::anyhow!("the driver does not listen for a stop"))?;
+    let work = application_work(&host.app).context("the node has no runtime")?;
     tokio::time::timeout(Duration::from_secs(3), async {
-        while !host.app.is_draining() {
+        loop {
+            let probe = work.enter();
+            if work.cohort_pending(1) > 0 {
+                break;
+            }
+            drop(probe);
             tokio::task::yield_now().await;
         }
     })
     .await?;
+    assert!(host.app.is_draining());
     Ok((host, accepted))
+}
+
+fn application_work(app: &AppHandle) -> Option<Arc<crate::host_services::ApplicationWork>> {
+    let services = app.runtime.as_ref()?.host_services();
+    Some(services.application_work_registry())
 }
 
 /// What a request from a peer counts as while its handler runs.
@@ -461,8 +473,7 @@ fn peer_event(
     crate::host_services::ApplicationWorkGuard,
 )> {
     let request = app.admit_peer_application()?;
-    let services = app.runtime.as_ref()?.host_services();
-    Some((request, services.application_work_registry().enter()))
+    Some((request, application_work(app)?.enter()))
 }
 
 /// Wait until the stopping node has handed off its cells.
@@ -530,26 +541,43 @@ async fn a_long_request_from_a_peer_leaves_time_for_the_handoff() -> anyhow::Res
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unfinished_upload_from_a_peer_does_not_hold_a_drained_node() -> anyhow::Result<()> {
-    let directory = tempfile::tempdir()?;
     let client = client()?;
-    let (host, accepted) =
-        stop_with_an_accepted_request(&client, "upload", directory.path(), ShutdownMode::Handoff)
-            .await?;
-    // No handler runs for it, because the rest of its body is still missing.
-    let upload = host
-        .app
-        .admit_peer_application()
-        .context("a stopping node refused a request from a peer")?;
-    host.signals.release.add_permits(1);
-    assert_eq!(accepted.await??.text().await?, "upload:1");
-    stopped(host.task, ShutdownMode::Handoff).await?;
-    drop(upload);
-    host.domain.shutdown().await;
+    for mode in [ShutdownMode::Handoff, ShutdownMode::Preserve] {
+        let directory = tempfile::tempdir()?;
+        let (host, accepted) =
+            stop_with_an_accepted_request(&client, "upload", directory.path(), mode).await?;
+        // No handler runs for it, because the rest of its body is missing.
+        let upload = host
+            .app
+            .admit_peer_application()
+            .context("a stopping node refused a request from a peer")?;
+        host.signals.release.add_permits(1);
+        assert_eq!(accepted.await??.text().await?, "upload:1");
+        stopped(host.task, mode).await?;
+        drop(upload);
+        host.domain.shutdown().await;
+    }
     Ok(())
 }
 
+/// Whether a cell of the node still takes the calls of a running event.
+async fn cell_answers(host: &Host) -> anyhow::Result<bool> {
+    let app = host.app.clone();
+    host.domain
+        .run(async move {
+            let resident = app.presence().await.context("the core has stopped")?;
+            let cell = resident.cells[0].id.clone();
+            let routed = app.request(cell.clone()).await;
+            let routed = routed.map_err(|error| anyhow::anyhow!("a call failed: {error:?}"))?;
+            drop(app.activity(routed.request, cell));
+            Ok(routed.route == cellar_logic::Route::Local)
+        })
+        .await?
+}
+
 /// A preserve stop ends every cell at once. By then it takes no new requests
-/// from peers, and what still runs can call its cells until it ends.
+/// from peers, and what still runs can call its cells until it ends. That also
+/// holds for an event that begins only now, such as one that another started.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_preserve_stop_refuses_its_peers_and_lets_running_work_end() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
@@ -567,21 +595,12 @@ async fn a_preserve_stop_refuses_its_peers_and_lets_running_work_end() -> anyhow
     })
     .await
     .context("a preserve stop went on taking requests from peers")?;
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let app = host.app.clone();
-    let route = host
-        .domain
-        .run(async move {
-            let resident = app.presence().await.context("the core has stopped")?;
-            let cell = resident.cells[0].id.clone();
-            let routed = app.request(cell.clone()).await;
-            let routed = routed.map_err(|error| anyhow::anyhow!("a call failed: {error:?}"))?;
-            drop(app.activity(routed.request, cell));
-            anyhow::Ok(routed.route)
-        })
-        .await??;
-    assert_eq!(route, cellar_logic::Route::Local);
+    let work = application_work(&host.app).context("the node has no runtime")?;
+    let started = work.enter();
     drop(running);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(cell_answers(&host).await?, "a running event lost its cells");
+    drop(started);
     stopped(host.task, ShutdownMode::Preserve).await?;
     host.domain.shutdown().await;
     Ok(())

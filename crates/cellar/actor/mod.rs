@@ -1953,23 +1953,31 @@ impl AppHandle {
     /// that comes later has its own count, because a stop would never end if it
     /// waited for as long as peers send requests.
     pub(crate) fn admit_peer_application(&self) -> Option<PublicRequestGuard> {
-        let stopping = self
-            .is_draining()
-            .then(|| self.application_work())
-            .flatten();
-        let refused = || {
-            self.maintenance_closed() || stopping.as_ref().is_some_and(|work| work.peers_refused())
-        };
-        if refused() {
-            return None;
+        loop {
+            let draining = self.draining.load(Ordering::SeqCst);
+            let stopping = draining.then(|| self.application_work()).flatten();
+            let refused = || {
+                self.maintenance_closed()
+                    || stopping.as_ref().is_some_and(|work| work.peers_refused())
+            };
+            if refused() {
+                return None;
+            }
+            let in_flight = match &stopping {
+                Some(work) => work.late_request_counter(),
+                None => self.public_in_flight.clone(),
+            };
+            in_flight.fetch_add(1, Ordering::SeqCst);
+            let guard = PublicRequestGuard { in_flight };
+            if refused() {
+                return None;
+            }
+            // If a stop began in between, it may have found no request already.
+            // Then this one is late and goes by the rules for late requests.
+            if self.draining.load(Ordering::SeqCst) == draining {
+                return Some(guard);
+            }
         }
-        let in_flight = match &stopping {
-            Some(work) => work.late_request_counter(),
-            None => self.public_in_flight.clone(),
-        };
-        in_flight.fetch_add(1, Ordering::SeqCst);
-        let guard = PublicRequestGuard { in_flight };
-        (!refused()).then_some(guard)
     }
 
     pub fn fleet_ready(&self) -> bool {

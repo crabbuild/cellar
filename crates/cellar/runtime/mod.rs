@@ -2118,6 +2118,7 @@ impl RuntimeManager {
                 crate::host_gates::abort_request_for_shutdown(request_id);
             }
             let result = receive.await.context("cell isolate dropped alarm result")?;
+            let stored = matches!(&result, Ok((_, Some(_))));
             let (alarm, wrote) = match result {
                 // A handler that returned settled its claim inside its completion
                 // turn (`Answer::Alarm`), so the snapshot and the delta it replied
@@ -2168,8 +2169,11 @@ impl RuntimeManager {
             // A handler that ended has consumed or moved its alarm, unless the
             // database could not record that, for example on a full disk. The
             // next firing would follow at once and repeat all else that the
-            // handler does, so it waits.
-            if alarm.source().is_some()
+            // handler does, so it waits. After a success that stored something
+            // it does not: one deadline can stand for several pieces of work,
+            // such as sandboxes to clean up, and each firing does one of them.
+            if !stored
+                && alarm.source().is_some()
                 && alarm.at_ms() == Some(scheduled_ms)
                 && alarm.same_installation(fired)
             {

@@ -10,6 +10,7 @@ use cellar::engine_api::{
 use cellar::fleet::LoadedDeployment;
 use cellar::generation::{DeploymentGraph, Generation, GenerationOptions};
 use cellar::runtime::RuntimeManager;
+use cellar::sdk::ExecutionDomain;
 use futures_util::TryStreamExt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -314,17 +315,22 @@ async fn fetch(runtime: &RuntimeManager, path: &str) -> Result<HttpResponse> {
         .await
 }
 
-/// Arms an alarm that is due at once, and answers it.
-struct Reminder;
+/// Arms an alarm that is due at once, and answers it. The answer stores
+/// something if the flag is set.
+struct Reminder(Arc<AtomicBool>);
 
 impl Cell for Reminder {
     fn invoke(self: Arc<Self>, context: Context, event: Invocation) -> HandlerFuture<Output> {
         Box::pin(async move {
-            let Invocation::Fetch(_) = event else {
-                return Ok(Output::Done);
-            };
-            context.storage()?.set_alarm(0)?;
-            Ok(response("armed"))
+            let storage = context.storage()?;
+            if matches!(event, Invocation::Fetch(_)) {
+                storage.set_alarm(0)?;
+                return Ok(response("armed"));
+            }
+            if self.0.load(Ordering::SeqCst) {
+                storage.put_json("answered", &serde_json::json!(true))?;
+            }
+            Ok(Output::Done)
         })
     }
 }
@@ -334,10 +340,18 @@ impl Cell for Reminder {
 /// outside its cell.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_alarm_that_storage_cannot_settle_waits_before_it_fires_again() -> Result<()> {
+    let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
+    let result = domain.run(fire_an_alarm_that_stays()).await;
+    domain.shutdown().await;
+    result?
+}
+
+async fn fire_an_alarm_that_stays() -> Result<()> {
     const CELL: &str = "Counter:test";
-    cellar::asyncrt::set_host_handle(tokio::runtime::Handle::current());
+    let stores = Arc::new(AtomicBool::new(false));
+    let flag = stores.clone();
     let application = Registry::new(|_, _| Box::pin(async { Ok(Output::Done) }))
-        .cell("Counter", |_, _| Ok(Arc::new(Reminder)))?;
+        .cell("Counter", move |_, _| Ok(Arc::new(Reminder(flag.clone()))))?;
     let directory = tempfile::tempdir()?;
     let bucket = cellar::bucket::Bucket::open_dev(&directory.path().join("bucket.sqlite"))?;
     let flusher = Arc::new(cellar::wake::WakeFlusher::new());
@@ -400,8 +414,25 @@ async fn an_alarm_that_storage_cannot_settle_waits_before_it_fires_again() -> Re
         waited >= 500,
         "the alarm could fire again after {waited} ms"
     );
+
+    // Work that shares one deadline, such as several sandboxes to clean up,
+    // goes on at once, because each firing stores what it has done. A busy
+    // machine can take long for one of them, but not for each.
+    stores.store(true, Ordering::SeqCst);
+    let mut fastest = u64::MAX;
+    for operation in 2..12 {
+        let started = cellar::asyncrt::mono_ms();
+        let (left, ..) = runtime.fire_alarm(operation, CELL.into(), 0).await?;
+        assert_eq!(left.at_ms(), Some(0));
+        fastest = fastest.min(cellar::asyncrt::mono_ms() - started);
+        if fastest < 500 {
+            break;
+        }
+    }
+    assert!(fastest < 500, "work that makes progress had to wait");
+
     database.execute_batch("DROP TRIGGER full_disk")?;
-    let (left, ..) = runtime.fire_alarm(2, CELL.into(), 0).await?;
+    let (left, ..) = runtime.fire_alarm(12, CELL.into(), 0).await?;
     assert_eq!(left.at_ms(), None);
     Ok(())
 }

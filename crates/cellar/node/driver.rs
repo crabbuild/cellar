@@ -590,7 +590,9 @@ where
     // by cell, because it admits no request to a cell that it hands off. A
     // preserve stop hands off nothing: it ends every cell at once, and with it
     // the calls of an event that still runs. It refuses its peers before the
-    // second wait, which then lasts until no work is left.
+    // second wait, which then lasts until no work is left. That also refuses a
+    // call which a running event makes by way of another node, because nothing
+    // tells it from a new request.
     macro_rules! close_running_work {
         () => {{
             for calls in [
