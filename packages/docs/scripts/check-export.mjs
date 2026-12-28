@@ -31,6 +31,45 @@ for (const route of routes) {
   const $ = load(html);
   children.set(route, new Set());
   if (route.startsWith("/docs/")) {
+    const chapters = $("article > .doc-chapter");
+    const outline = $(".outline-topics a[data-depth='2']");
+    if (
+      !chapters.length ||
+      chapters.length !== outline.length ||
+      chapters
+        .toArray()
+        .some(
+          (chapter, i) =>
+            outline.eq(i).attr("href") !== "#" + chapter.attribs.id,
+        )
+    )
+      errors.add("Reading order differs from page outline " + route);
+    if (
+      $(
+        "[data-view], .view-links, .source-tabs, .quick-choices, details.guide-topic",
+      ).length
+    )
+      errors.add("A section is still behind a selector " + route);
+    const slug =
+      route.slice("/docs/".length, -1).replaceAll("/", "__") || "index";
+    const { panels } = JSON.parse(
+      readFileSync(".generated/" + slug + ".json", "utf8"),
+    );
+    const sources = $("#example-code .source-example");
+    if (sources.length !== panels.length)
+      errors.add("Incorrect inline sample count " + route);
+    sources.each((index, node) => {
+      const sample = $(node);
+      if (
+        sample.attr("id") !== "example-code-" + index ||
+        !sample.find("pre code").text().trim() ||
+        !sample.find("h2 a[href='#example-code-" + index + "']").length ||
+        !sample.find(".codebar [data-copy]").length ||
+        sample.find(".codebar a").attr("href") !== panels[index]?.link ||
+        sample.find("h2").text() !== panels[index]?.label
+      )
+        errors.add("Incomplete inline code sample " + route + " #" + index);
+    });
     const current = $(".side-links [aria-current]");
     if (
       current.length !== 1 ||
@@ -72,8 +111,14 @@ for (const route of routes) {
   });
   if ($(".reading-more :is(h1,h2,h3,h4,h5,h6)[id]").length)
     errors.add("A section heading starts inside collapsed content " + route);
-  if ($(".guide-topic > summary :is(a,button,select,input,textarea)").length)
-    errors.add("Interactive element inside a topic toggle " + route);
+  if (
+    $(
+      ".guide-topic > summary, details .guide-topic, details .source-example, details .quick-project, .reading-block .code, .reading-more :is(.code, .diagram)",
+    ).length
+  )
+    errors.add(
+      "A topic, example or diagram is hidden inside a disclosure " + route,
+    );
   $('input[type="checkbox"]').each((_, checkbox) => {
     if (
       !$(checkbox).attr("aria-label")?.trim() &&
@@ -101,7 +146,7 @@ for (const route of routes) {
       errors.add("Missing concept demo or diagram " + route);
     const sample = $("#example-code");
     if (route.startsWith("/docs/primitives/")) {
-      const topic = $("#how-to-use-it").closest("details");
+      const topic = $("#how-to-use-it").closest(".guide-topic");
       const excerpt = topic.find(".code pre").first().text().trim();
       if (
         !excerpt ||
@@ -156,14 +201,14 @@ for (const route of routes) {
   });
   max = Math.max(max, total);
 }
-// Search can open a non-default tab directly. Check both directions so
+// Search can jump directly to every inline example. Check both directions so
 // added or reordered samples cannot silently disappear from the index.
-const tabs = new Set();
+const samples = new Set();
 for (const [path, targets] of ids)
   if (path !== "/")
     for (const id of targets)
-      if (/^example-code-\d+$/.test(id)) tabs.add(path + "#" + id);
-const tabCount = tabs.size;
+      if (/^example-code-\d+$/.test(id)) samples.add(path + "#" + id);
+const sampleCount = samples.size;
 for (const file of readdirSync("out/search")) {
   if (!/-\d+\.json$/.test(file)) continue;
   const records = JSON.parse(readFileSync(join("out/search", file), "utf8"));
@@ -172,11 +217,11 @@ for (const file of readdirSync("out/search")) {
     const targets = ids.get(pathname);
     if (!targets || (hash && !targets.has(decodeURIComponent(hash.slice(1)))))
       errors.add("Broken search destination " + url);
-    if (url.includes("#example-code-") && !tabs.delete(url))
+    if (url.includes("#example-code-") && !samples.delete(url))
       errors.add("Missing or duplicate search destination " + url);
   }
 }
-for (const url of tabs) errors.add("Unindexed example " + url);
+for (const url of samples) errors.add("Unindexed example " + url);
 const reachable = new Set(["/"]);
 for (const route of reachable)
   for (const next of children.get(route) ?? []) reachable.add(next);
@@ -214,8 +259,8 @@ const search = gzipSync(readFileSync("out/search/index.json")).length;
 console.log(
   routes.length +
     " pages, " +
-    tabCount +
-    " searchable code tabs, " +
+    sampleCount +
+    " searchable code examples, " +
     diagrams.size +
     " diagrams, " +
     anchors.length +

@@ -49,7 +49,7 @@ test("a long numbered list resumes at the right number and preserves nested entr
   assert.equal($("details ol ul li").text(), "subtask");
 });
 
-test("a section keeps its headings, details and link outside the toggle", () => {
+test("guide sections keep headings and their permalinks in the reading flow", () => {
   const tree = processor.runSync(
     processor.parse("Intro\n\n## One\n\nText\n\n### Example\n\n## Two\n\nEnd"),
   );
@@ -68,11 +68,11 @@ test("a section keeps its headings, details and link outside the toggle", () => 
   const $ = load(processor.stringify(tree));
   assert.equal($("body > p").text(), "Intro");
   assert.equal($(".guide-topic").length, 2);
-  assert.equal($(".guide-topic[open] #example").length, 1);
-  assert.equal($(".guide-topic > summary #one").text(), "One");
-  assert.equal($(".guide-topic > summary a").length, 0);
-  assert.equal($(".guide-topic > a").attr("href"), "#one");
-  assert.equal($(".guide-topic:not([open]) p").text(), "End");
+  assert.equal($("section.guide-topic #example").length, 1);
+  assert.equal($(".guide-topic > h2#one").text(), "One#");
+  assert.equal($(".guide-topic > summary,details.guide-topic").length, 0);
+  assert.equal($(".guide-topic > h2 > a").attr("href"), "#one");
+  assert.equal($(".guide-topic:last-child p").text(), "End");
 });
 
 test("split at sentence boundaries across soft wraps and emphasis", () => {
@@ -98,7 +98,7 @@ test("a large opening figure stays separate from the first topic", () => {
   groupTopics(tree);
   const $ = load(processor.stringify(tree));
   assert.equal($("body > figure > img").attr("src"), "flow.svg");
-  assert.equal($(".guide-topic[open]").length, 0);
+  assert.equal($("figure + section.guide-topic #one").length, 1);
 });
 
 test("a diagram keeps its first comparison table visible", () => {
@@ -110,6 +110,6 @@ test("a diagram keeps its first comparison table visible", () => {
   formatReading(tree);
   groupTopics(tree);
   const $ = load(processor.stringify(tree));
-  assert.equal($(".guide-topic[open] table").length, 1);
-  assert.equal($(".guide-topic[open]").length, 1);
+  assert.equal($("figure + section.guide-topic table").length, 1);
+  assert.equal($("section.guide-topic").length, 2);
 });

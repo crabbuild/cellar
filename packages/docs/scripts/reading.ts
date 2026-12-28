@@ -240,7 +240,7 @@ export function expandable(content: string, label: string) {
   return (
     '<div class="reading-block" data-expanded="false">' +
     content +
-    '<button type="button" class="reading-expand" aria-expanded="false" hidden><span>Show all ' +
+    '<button type="button" class="reading-expand" aria-expanded="false" disabled><span>Show all ' +
     label +
     "</span><span>Collapse</span></button></div>"
   );
@@ -251,39 +251,14 @@ export function expandable(content: string, label: string) {
 export function groupTopics(tree: Root) {
   const heading = (node: Root["children"][number]) =>
     node.type === "element" && node.tagName === "h2";
-  if (tree.children.filter(heading).length < 2) return;
   let topic: Element | undefined;
   const children = tree.children;
   tree.children = [];
-  for (const [index, child] of children.entries()) {
+  for (const child of children) {
     if (child.type === "doctype" || child.type === "mdxjsEsm") {
       tree.children.push(child);
     } else if (child.type === "element" && heading(child)) {
-      // A comparison table can be the key to the drawing above it. Keep
-      // them together. Longer introductions start with closed topics.
-      const next = children[index + 1];
-      const comparison = next?.type === "element" && next.tagName === "table";
-      const first =
-        !topic &&
-        count(toString(tree)) <= 34 &&
-        tree.children.every(
-          (n) =>
-            n.type !== "element" ||
-            ["span", "p"].includes(n.tagName) ||
-            (comparison && n.tagName === "figure"),
-        );
-      topic = element("details", [element("summary", [child])], "guide-topic");
-      // A link inside a summary creates nested interactive controls.
-      const last = child.children.at(-1);
-      if (
-        last?.type === "element" &&
-        last.tagName === "a" &&
-        last.properties.href === "#" + child.properties.id
-      ) {
-        child.children.pop();
-        topic.children.push(last);
-      }
-      topic.properties.open = first;
+      topic = element("section", [child], "guide-topic");
       tree.children.push(topic);
     } else if (topic) {
       topic.children.push(child);

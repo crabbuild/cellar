@@ -20,7 +20,7 @@ Check the adapter reference for each feature. Similar method names do not prove 
 
 ## Read the same write three ways
 
-Each counter in the tabs above accepts a POST that increments by one. The implementations share an upper bound of 9,007,199,254,740,991 so the value can make a round trip through JavaScript. Trace the interval between reading a value and deciding to persist its replacement.
+Each [counter example](https://cellule.dev/docs/languages/#example-code) accepts a POST that increments by one. The implementations share an upper bound of 9,007,199,254,740,991 so the value can make a round trip through JavaScript. Trace the interval between reading a value and deciding to persist its replacement.
 
 | Handler | Where the check happens | What the caller can conclude |
 | --- | --- | --- |

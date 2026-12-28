@@ -24,7 +24,7 @@ Verify independent names, restart the native application and read the original s
 
 ## Trace a request through the native host
 
-Use the tabs above to follow a request from the project to SQLite. The project selects `v1`. The executable registers both versions, so selecting one of them does not require discovering a plugin at runtime.
+Use the [code examples](https://cellule.dev/docs/languages/rust/#example-code) to follow a request from the project to SQLite. The project selects `v1`. The executable registers both versions, so selecting one of them does not require discovering a plugin at runtime.
 
 The entrypoint resolves a name through `COUNTERS` and forwards the request to the selected cell. The handler reads `count` from that cell. Only POST increments it.
 

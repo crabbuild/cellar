@@ -67,9 +67,7 @@ export function DiagramViewer() {
     });
     for (const figure of document.querySelectorAll<HTMLElement>(".diagram")) {
       figure.querySelector<HTMLButtonElement>("[data-switch]")!.hidden = false;
-      const bar = figure.querySelector<HTMLElement>(".trace-bar")!;
-      if (figure.querySelectorAll('[role="listitem"]').length > 1)
-        bar.hidden = false;
+      figure.querySelector<HTMLElement>(".trace-bar")!.inert = false;
       resize.observe(figure);
     }
     function click(event: MouseEvent) {

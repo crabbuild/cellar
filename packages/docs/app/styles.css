@@ -1,7 +1,6 @@
 /* Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. */
 @import "tailwindcss" source(none);
 @source "../components";
-@source "../node_modules/fumadocs-ui/dist/components/toc";
 
 @font-face {
   font-family: Space;
@@ -651,8 +650,7 @@ body:has(dialog[open]) {
 }
 .sub-links :is(a, summary):hover,
 .sub-links [aria-current="page"],
-.doc-outline a:hover,
-.doc-outline [data-active="true"] {
+.doc-outline a:hover {
   color: var(--blue);
 }
 .sub-links [aria-current="page"] {
@@ -1518,37 +1516,15 @@ td {
   min-width: 0;
   scroll-margin-top: 100px;
 }
-.source-tabs,
 .source-example .codebar a,
 .expand-code {
   display: flex;
   align-items: center;
   gap: 8px;
 }
-.source-tabs {
-  flex-wrap: wrap;
-  color: var(--muted);
-  margin-bottom: 10px;
-  gap: 5px;
-  font-size: 15px;
-  font-weight: 600;
-}
-.source-tabs > svg {
-  margin-right: 5px;
-}
-.source-tabs button {
-  padding: 5px 10px;
-  border-radius: 6px;
-  scroll-margin-top: 108px;
-}
-.source-tabs button:hover,
-.source-tabs button[aria-pressed="true"],
 .wrap-code[aria-pressed="true"] {
   color: var(--blue);
   background: var(--shade);
-}
-.source-tabs button[aria-pressed="true"] {
-  box-shadow: inset 0 0 0 1px var(--line);
 }
 .source-example .code {
   margin: 0;
@@ -1607,20 +1583,7 @@ td {
   color: var(--muted);
   margin: 12px 0;
 }
-#walkthrough {
-  scroll-margin-top: 100px;
-}
 @media (max-width: 640px) {
-  .source-tabs {
-    font-size: 14px;
-    gap: 4px;
-  }
-  .source-tabs button {
-    padding: 6px;
-  }
-  .source-tabs > svg {
-    display: none;
-  }
   .source-example pre {
     font-size: 14px;
     padding: 14px;
@@ -1920,12 +1883,9 @@ td {
   .start-panel {
     padding: 42px 0;
   }
-  .start-panel .source-tabs button {
-    font-size: 14px;
-  }
 }
 
-/* Preserve complete records while giving long examples a compact reading view. */
+/* Preserve complete records while giving long tables a compact reading view. */
 .reading-more {
   border-left: 2px solid var(--dot);
   margin: 14px 0 20px;
@@ -1947,11 +1907,11 @@ td {
 .reading-block {
   margin: 18px 0;
 }
-.reading-block .table-wrap,
-.reading-block .code {
+.reading-block .table-wrap {
+  border-radius: 10px 10px 0 0;
   margin: 0;
 }
-.reading-block[data-expanded="false"] :is(.table-wrap, pre) {
+.reading-block[data-expanded="false"] .table-wrap {
   max-height: min(46vh, 350px);
   overflow: auto;
 }
@@ -1960,7 +1920,7 @@ td {
   top: 0;
   background: var(--shade);
 }
-.reading-expand:not([hidden]) {
+.reading-expand {
   display: block;
   width: 100%;
   padding: 8px;
@@ -1969,8 +1929,14 @@ td {
   border-top: 0;
   border-radius: 0 0 10px 10px;
 }
-.reading-block:has(.reading-expand:not([hidden])) :is(.table-wrap, .code) {
-  border-radius: 10px 10px 0 0;
+/* Keep the space for table controls while a bookmarked page hydrates. */
+@media (scripting: none) {
+  .reading-expand {
+    display: none;
+  }
+  .reading-block .table-wrap {
+    border-radius: 10px;
+  }
 }
 .reading-expand[aria-expanded="false"] span:last-child,
 .reading-expand[aria-expanded="true"] span:first-child {
@@ -1984,11 +1950,11 @@ td {
   margin-top: 13px;
 }
 @media print {
-  .reading-block[data-expanded="false"] :is(.table-wrap, pre) {
+  .reading-block[data-expanded="false"] .table-wrap {
     max-height: none;
     overflow: visible;
   }
-  .reading-expand:not([hidden]) {
+  .reading-expand {
     display: none;
   }
   .reading-more::details-content {

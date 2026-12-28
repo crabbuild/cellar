@@ -45,7 +45,7 @@ Once it has a covering bucket proof, the actor emits `VerifyOwnership` for the c
 
 ### Distinguish overload from a stalled upload
 
-The Timeout tab shows the deadline calculation. A queued write gets one budget after the later of its start and the most recent node proof, capped at six budgets from its start. Once the covering capture begins, the budget runs from that capture. An earlier request deadline can still end the client’s wait.
+The [timeout example](https://cellule.dev/docs/durability/bucket/#example-code-1) shows the deadline calculation. A queued write gets one budget after the later of its start and the most recent node proof, capped at six budgets from its start. Once the covering capture begins, the budget runs from that capture. An earlier request deadline can still end the client’s wait.
 
 Use this small calculation to check a timeline. Inputs are monotonic milliseconds relative to the same clock. The numbers illustrate one budget, independent of deployment defaults.
 

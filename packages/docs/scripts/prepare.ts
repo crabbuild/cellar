@@ -407,7 +407,7 @@ async function processPage(e: Entry) {
     )
       tokens.push(toString(node));
   });
-  // Design status is already shown above the view switcher. Retain every
+  // Design status is already shown below the page title. Retain every
   // resource link and any qualification notes alongside the guide.
   if (
     e.section === "design" &&
@@ -488,17 +488,15 @@ async function processPage(e: Entry) {
                 ...highlighting,
               })
             : '<pre tabindex="0"><code>' + encoded + "</code></pre>";
-        const block =
+        return (
           '<div class="code" data-wrap="' +
-          (language === "bash" ||
-            (language !== "text" && code.split("\n").length <= 10)) +
+          (language !== "text") +
           '"><div class="codebar"><span>' +
           language.replace(/[^a-z0-9+-]/gi, "") +
           '</span><button type="button" data-copy>Copy</button></div>' +
           syntax +
-          "</div>";
-        const lines = code.split("\n").length;
-        return lines > 10 ? expandable(block, lines + " lines") : block;
+          "</div>"
+        );
       },
     )
     .replace(
@@ -577,7 +575,12 @@ async function processPage(e: Entry) {
     // once, and keep a two-way link at its original place in the text.
     const $ = load(html, {}, false);
     const picture = $(".diagram").first();
-    const topic = picture.closest(".guide-topic").find("summary h2").first();
+    const topic = picture
+      .closest(".guide-topic")
+      .children("h2")
+      .first()
+      .clone();
+    topic.find(".permalink").remove();
     const anchor = topic.attr("id") ?? "guide";
     const label = topic.text().trim() || "Read the guide";
     article.overview = { html: $.html(picture), anchor, label };

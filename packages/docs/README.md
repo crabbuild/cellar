@@ -44,13 +44,13 @@ port 3000. Restart it after changes to imported guides or the content inventory.
   counter, multi-tenant account, queue and streaming guides. Check all three
   steps and their expected results when an example changes.
 - Pick complete source ranges in [excerpts.ts](content/excerpts.ts) and assign
-  tabs by route in [code.ts](scripts/code.ts). Use a unique opening marker
+  examples by route in [code.ts](scripts/code.ts). Use a unique opening marker
   and the first matching closing marker. Preparation reads the actual file
   and links to its revision and lines. Review the snippet in context when
   markers change.
 - [prepare.ts](scripts/prepare.ts) imports GitHub-flavored Markdown, resolves
   links, renders code and Mermaid, and generates article data and search
-  indexes. Fumadocs resolves routes and provides the theme and page outline.
+  indexes. Fumadocs resolves routes and provides the theme.
 - Put the task in the opening paragraph of a local guide, the action in a
   primitive definition or [the route introduction](content/introductions.ts)
   for an imported page. The directory and search use the same copy. Search loads
@@ -75,10 +75,11 @@ can be enlarged. Keep paths and labels short enough for a phone.
 paragraphs at sentence boundaries, groups extra detail, and adds filters to
 long SDK and source inventories.
 
-Give each task a second-level heading and
-keep essential caveats beside the relevant step. The [reader](components/views.tsx)
-opens the view and topic addressed by a fragment. Keep every fragment in the
-static document so links still work with scripting disabled.
+Give each task a second-level heading and keep essential caveats beside the
+relevant step. The [page template](app/docs/[[...slug]]/page.tsx) renders the
+diagrams, guide and source examples in reading order. Derive both
+[outlines](components/outline.tsx) from that order. Keep each target in the
+static document so readers can follow links without JavaScript.
 
 ### Simulations
 
@@ -100,7 +101,7 @@ responsibilities from the runtime guarantees for each example.
 
 The [other simulations](components/home-labs.tsx) model binding aliases and
 fixed-membership command proofs in the browser. They issue no live requests
-to a fleet. The home recipe tabs reuse the corresponding primitive snippets.
+to a fleet. The homepage recipes reuse the primitive snippets.
 
 ## Check the exported site
 
@@ -120,14 +121,14 @@ npm run check:browser
 Export checks cover routes, visuals, IDs, search and fragment destinations,
 local assets, metadata and size limits.
 
-The browser sweep limits each default docs page to three 360 × 800 phone
-screens. The scrolling homepage has the same limit per section and a
-one-screen introduction. Its section links must match the reading order.
+The browser sweep compares the outline to the order of sections on each page
+and checks that every target is visible. Allow up to three 360 × 800 phone
+screens for the first docs example, diagram or directory. Each homepage
+section has the same limit, with one screen for the introduction.
 
-The sweep checks every view and homepage section for
-horizontal overflow, runs axe on the expanded content, tries the second step
-of each explorer, decodes all illustrations and switches every diagram
-between its visual and text views.
+The sweep checks horizontal overflow, runs axe on each expanded section,
+tries the second step of each explorer, decodes all illustrations and
+switches every diagram between its visual and text views.
 
 The cross-browser suite covers the labs, search, keyboard access, copy buttons,
 theme, redirects and representative automated accessibility scans. Use the

@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { repo } from "../lib/model.ts";
 import { root, sha, tracked, type Entry } from "./inventory.ts";
 
-// Use the example excerpt when the chart illustrates a code tab. Architecture
+// Use the example excerpt when the chart illustrates a code example. Architecture
 // and reference records often need a lower-level implementation boundary.
 type Reference = [file: string, marker?: string];
 const app = "crates/cellar/application/";

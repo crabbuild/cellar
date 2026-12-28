@@ -10,7 +10,7 @@ const { pages } = JSON.parse(
 const routes = ["/", ...pages.map((page) => href(page.slug))];
 const browser = await chromium.launch();
 const failures = [];
-let checkedViews = 0;
+let checkedSections = 0;
 let checkedDiagrams = 0;
 async function check(routes) {
   const context = await browser.newContext({
@@ -38,57 +38,62 @@ async function check(routes) {
           }),
         );
       });
-      // Docs have one default view. Home is a continuous walkthrough with
-      // the same reading budget for each chapter and a one-screen hero.
+      // Both the homepage and the docs are continuous articles. Check
+      // reading order before expanding optional details for the audit.
       const home = path === "/";
-      let views;
-      if (home) {
-        const chapters = await page
-          .locator("main > section")
-          .evaluateAll((items) =>
-            items.map((item) => {
-              const { top, bottom, height } = item.getBoundingClientRect();
-              return { id: item.id, top, bottom, height };
-            }),
-          );
-        views = chapters.map((c) => c.id);
-        expect(views).toEqual(
-          await page
-            .locator(".chapter-rail a")
-            .evaluateAll((links) => links.map((link) => link.hash.slice(1))),
+      const chapters = await page
+        .locator(home ? "main > section" : "article > .doc-chapter")
+        .evaluateAll((items) =>
+          items.map((item) => {
+            const { top, bottom, height } = item.getBoundingClientRect();
+            return { id: item.id, top, bottom, height };
+          }),
         );
-        for (const [i, chapter] of chapters.entries()) {
-          expect(chapter.height, chapter.id).toBeGreaterThan(0);
+      const ids = chapters.map((c) => c.id);
+      expect(ids.length).toBeGreaterThan(0);
+      expect(ids).toEqual(
+        await page
+          .locator(home ? ".chapter-rail a" : ".mobile-toc a[data-depth='2']")
+          .evaluateAll((links) => links.map((link) => link.hash.slice(1))),
+      );
+      for (const [i, chapter] of chapters.entries()) {
+        expect(chapter.height, chapter.id).toBeGreaterThan(0);
+        if (home)
           expect(chapter.height, chapter.id).toBeLessThanOrEqual(
             i ? 3 * 800 : 800,
           );
-          if (i)
-            expect(chapter.top, chapter.id).toBeGreaterThanOrEqual(
-              chapters[i - 1].bottom,
-            );
-        }
-      } else {
-        expect(
-          await page.evaluate(() => document.documentElement.scrollHeight),
-        ).toBeLessThanOrEqual(3 * 800);
-        views = await page
-          .locator("[data-view]")
-          .evaluateAll((items) => items.map((item) => item.dataset.view));
+        if (i)
+          expect(chapter.top, chapter.id).toBeGreaterThanOrEqual(
+            chapters[i - 1].bottom,
+          );
       }
-      expect(views.length).toBeGreaterThan(0);
+      if (!home) {
+        // Keep the first example, demo or directory within three phone
+        // screens. Full articles and source listings continue below it.
+        expect(
+          await visual.evaluate((el) => el.getBoundingClientRect().bottom),
+        ).toBeLessThanOrEqual(3 * 800);
+        const hidden = await page
+          .locator(".mobile-toc a")
+          .evaluateAll((links) =>
+            links
+              .filter(
+                (link) =>
+                  !document.getElementById(link.hash.slice(1))?.getClientRects()
+                    .length,
+              )
+              .map((link) => link.hash),
+          );
+        expect(hidden, "Unreachable sections").toEqual([]);
+      }
       const illustrations = await page
         .locator('img[src^="/library/"][src$=".svg"]')
         .count();
       let visited = 0;
-      for (const view of views) {
-        const selector = home ? "#" + view : '[data-view="' + view + '"]';
+      for (const view of ids) {
+        const selector = "#" + view;
         const pane = page.locator(selector);
-        if (!home && !(await pane.isVisible())) {
-          await page.locator('.view-links a[href="#' + view + '"]').click();
-        }
         await expect(pane).toBeVisible();
-        if (!home)
-          await expect(page.locator("[data-view]:visible")).toHaveCount(1);
         expect(
           await page.evaluate(() => document.documentElement.scrollWidth),
           view,
@@ -96,14 +101,14 @@ async function check(routes) {
         const expand = pane.locator(".reading-choice");
         if (await expand.count()) await expand.click();
         const { violations } = await new AxeBuilder({ page })
-          .include(home ? selector : '[data-view][data-active="true"]')
+          .include(selector)
           .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
           .analyze();
         for (const { id, nodes } of violations)
           failures.push(
             path + "#" + view + " " + id + " " + nodes[0].target.join(" "),
           );
-        checkedViews++;
+        checkedSections++;
         // Check every placement, including figures in previously collapsed
         // topics. Exercise both visual and text forms, then restore the default.
         const placements = await pane
@@ -194,8 +199,8 @@ console.log(
   "Reviewed " +
     routes.length +
     " mobile pages and " +
-    checkedViews +
-    " views, including " +
+    checkedSections +
+    " sections, including " +
     checkedDiagrams +
     " diagram placements in Chromium.",
 );

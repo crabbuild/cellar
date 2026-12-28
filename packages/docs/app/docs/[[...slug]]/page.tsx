@@ -1,4 +1,5 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+import type { ReactNode } from "react";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import {
@@ -14,6 +15,9 @@ import {
   Command,
   Database,
   FileText,
+  Play,
+  Route,
+  Boxes,
   FlaskConical,
   Layers,
   Library,
@@ -28,14 +32,19 @@ import {
   sections,
   href,
   repo,
+  type Heading,
   type Item,
   type Section,
 } from "@/lib/model";
-import { Directory, Explorer, Outline } from "@/components/explorer";
+import { Directory, Explorer } from "@/components/explorer";
 import { RaftLab, StorageLab, ModePicker } from "@/components/labs";
-import { SourceExample } from "@/components/source-example";
+import { SourceExamples } from "@/components/source-example";
 import { GuideFigure, RecordMap, simulations } from "@/components/visuals";
-import { Views, type View } from "@/components/views";
+import {
+  PageOutline,
+  MobileOutline,
+  DesktopOutline,
+} from "@/components/outline";
 import { DiagramSources } from "@/components/diagram-sources";
 import { CounterDemo, WritePath } from "@/components/counter";
 import { Quickstarts } from "@/components/quickstart";
@@ -227,17 +236,6 @@ export default async function Docs({ params }: Props) {
     ? siblings
     : opening.map((s) => pages.find((i) => i.slug === s)!);
   const mode = slug.split("/")[1];
-  const toc = quickstarts
-    ? [
-        { title: "Try a counter", id: "try-counter", depth: 2 },
-        { title: "Run locally", id: "quickstart", depth: 2 },
-        { title: "Guides", id: "guides", depth: 2 },
-        { title: "Inside the counter", id: "inside-the-counter", depth: 2 },
-        ...headings,
-      ]
-    : headings.length > 45
-      ? headings.filter((h) => h.depth === 2)
-      : headings;
   const Simulation = simulations[slug];
   const visual = Simulation ? (
     <Simulation />
@@ -276,7 +274,7 @@ export default async function Docs({ params }: Props) {
     !landing &&
     scene.name === "Section explorer";
   const walkthrough = (
-    <div id="walkthrough">
+    <>
       {visual ??
         (figure ? (
           <GuideFigure scene={scene} figure={figure} />
@@ -315,15 +313,25 @@ export default async function Docs({ params }: Props) {
             <a href={diagramReference.link}>{diagramReference.label} ↗</a>
           </div>
         )}
-    </div>
+    </>
   );
-  const views: View[] = [];
+  // Build both outlines from the sections in reading order. Keep every
+  // fragment in the exported HTML so search and browser history work natively.
+  const chapters: {
+    id: string;
+    title: string;
+    icon: typeof Library;
+    alias?: string;
+    topics?: Heading[];
+    content: ReactNode;
+  }[] = [];
+
   if (quickstarts) {
-    views.push(
+    chapters.push(
       {
         id: "try-counter",
-        icon: "Play",
-        label: "Try it",
+        title: "Try a counter",
+        icon: Play,
         content: (
           <>
             <CounterDemo />
@@ -333,17 +341,23 @@ export default async function Docs({ params }: Props) {
       },
       {
         id: "quickstart",
-        icon: "Terminal",
-        label: "Run locally",
+        alias: "quickstart-title",
+        title: "Run locally",
+        icon: Terminal,
+        topics: quickstarts.map((item) => ({
+          id: "quickstart-" + item.id,
+          title: item.title,
+          depth: 2,
+        })),
         content: <Quickstarts choices={quickstarts} />,
       },
     );
   }
   if (slug === "architecture" || slug === "architecture/overview") {
-    views.push({
+    chapters.push({
       id: "trace-write",
-      icon: "Route",
-      label: "Write path",
+      title: "Write path",
+      icon: Route,
       content: (
         <>
           <WritePath />
@@ -352,30 +366,20 @@ export default async function Docs({ params }: Props) {
       ),
     });
   }
-  if (landing && !visual) {
-    views.push({
+  if (landing && !visual && !quickstarts) {
+    chapters.push({
       id: "all-pages",
-      icon: "Library",
-      label: quickstarts ? "Guides" : "Directory",
-      content: (
-        <div id="all-pages">
-          {quickstarts && (
-            <h2 id="guides" className="intro-heading">
-              Guides
-            </h2>
-          )}
-          <Directory items={directory} filters={directory.length > 15} />
-          {quickstarts && walkthrough}
-        </div>
-      ),
+      title: "Directory",
+      icon: Library,
+      content: <Directory items={directory} filters={directory.length > 15} />,
     });
   }
   if (!quickstarts) {
-    views.push({
+    chapters.push({
       id: "walkthrough",
-      icon: visual ? "Play" : "Boxes",
-      label: visual
-        ? "Try it"
+      icon: visual ? Play : Boxes,
+      title: visual
+        ? "Interactive example"
         : figure || overview
           ? "Diagram"
           : record
@@ -384,44 +388,60 @@ export default async function Docs({ params }: Props) {
       content: walkthrough,
     });
   }
-  if (panels.length) {
-    const codeView: View = {
-      id: "example-code",
-      icon: "Braces",
-      label: "Code",
-      content: (
-        <>
-          {quickstarts && (
-            <h2 id="inside-the-counter" className="intro-heading">
-              Inside the counter
-            </h2>
-          )}
-          <SourceExample panels={panels} />
-        </>
-      ),
-    };
-    // A language guide opens on its shortest working example.
-    if (record && section === "languages") views.unshift(codeView);
-    else views.push(codeView);
-  }
   if (html) {
-    views.push({
+    chapters.push({
       id: "guide",
-      icon: "BookOpen",
-      label: quickstarts ? "Case study" : "Guide",
+      title: quickstarts ? "Case study" : "Guide",
+      icon: BookOpen,
+      topics: headings,
       content: (
-        <div id="guide">
-          {/class="(guide-topic|reading-(more|block))/.test(html) && (
-            <ReadingChoice key={slug} />
-          )}
-          <div
-            className="article-content"
-            dangerouslySetInnerHTML={{ __html: html }}
-          />
-        </div>
+        <div
+          className="article-content"
+          dangerouslySetInnerHTML={{ __html: html }}
+        />
       ),
     });
   }
+  if (panels.length) {
+    const examples = {
+      id: "example-code",
+      alias: quickstarts ? "inside-the-counter" : undefined,
+      title: quickstarts ? "Inside the counter" : "Code examples",
+      icon: Braces,
+      topics: panels.map(({ label }, i) => ({
+        title: label,
+        id: "example-code-" + i,
+        depth: 2,
+      })),
+      content: <SourceExamples panels={panels} />,
+    };
+    // Lead language records with the working implementation. Keep the
+    // counter walkthrough together before starting unrelated topics.
+    if (record && section === "languages") chapters.unshift(examples);
+    else if (quickstarts) chapters.splice(1, 0, examples);
+    else chapters.push(examples);
+  }
+  if (quickstarts) {
+    chapters.push(
+      {
+        id: "all-pages",
+        alias: "guides",
+        title: "Guides",
+        icon: Library,
+        content: <Directory items={directory} />,
+      },
+      {
+        id: "walkthrough",
+        title: "Suggested path",
+        icon: Route,
+        content: walkthrough,
+      },
+    );
+  }
+  const toc = chapters.flatMap(({ id, title, topics = [] }) => [
+    { id, title, depth: 2 },
+    ...topics.map((h) => ({ id: h.id, title: h.title, depth: h.depth + 1 })),
+  ]);
   const status = section === "design" && !landing && (
     <aside className="notice">
       <strong>
@@ -441,123 +461,125 @@ export default async function Docs({ params }: Props) {
       <div className="sidebar">
         <Navigation item={item} />
       </div>
-      <article>
-        {quickstarts ? (
-          <header className="docs-intro">
-            <div>
+      <PageOutline headings={toc}>
+        <article>
+          {quickstarts ? (
+            <header className="docs-intro">
+              <div>
+                <h1>{title}</h1>
+                <p className="summary">{summary}</p>
+              </div>
+              <ReplicationSketch />
+            </header>
+          ) : (
+            <>
+              <nav className="crumb" aria-label="Breadcrumb">
+                <Link prefetch={false} href="/docs/">
+                  Docs
+                </Link>
+                {section && !landing && (
+                  <>
+                    <ChevronRight size={14} />
+                    <a href={href(section)}>{sections[section]}</a>
+                  </>
+                )}
+                {item.group && (
+                  <>
+                    <ChevronRight size={14} />
+                    {item.group}
+                  </>
+                )}
+              </nav>
               <h1>{title}</h1>
               <p className="summary">{summary}</p>
+            </>
+          )}
+          {section === "primitives" && item.tags && (
+            <code className="signature">{item.tags[0]}</code>
+          )}
+          {section === "examples" && item.tags && (
+            <div className="meta-tags">{item.tags.join(" · ")}</div>
+          )}
+          {status}
+          <MobileOutline />
+          {chapters.map(({ id, alias, title, icon: Icon, content }) => (
+            <section
+              key={id}
+              id={id}
+              className="doc-chapter"
+              aria-label={title}
+            >
+              <div className="chapter-heading">
+                <a href={"#" + id} className="chapter-label" id={alias}>
+                  <Icon size={16} aria-hidden />
+                  {title}
+                </a>
+                {id === "guide" && /class="reading-(more|block)/.test(html) && (
+                  <ReadingChoice key={slug} />
+                )}
+              </div>
+              {content}
+            </section>
+          ))}
+          {section === "durability" && (
+            <nav className="mode-links" aria-label="Write models">
+              {modes.map((m) => (
+                <a
+                  key={m}
+                  href={href("durability/" + m)}
+                  aria-current={mode === m ? "page" : undefined}
+                >
+                  {m === "s3" ? "S3" : m[0].toUpperCase() + m.slice(1)}
+                </a>
+              ))}
+            </nav>
+          )}
+          {original && (
+            <div className="doc-source">
+              <a href={repo + "/blob/" + sha + "/" + source}>
+                View source <ArrowUpRight size={14} />
+              </a>
+              <a href={repo + "/edit/main/" + source}>
+                Edit this page <ArrowUpRight size={14} />
+              </a>
             </div>
-            <ReplicationSketch />
-          </header>
-        ) : (
-          <>
-            <nav className="crumb" aria-label="Breadcrumb">
-              <Link prefetch={false} href="/docs/">
-                Docs
-              </Link>
-              {section && !landing && (
-                <>
-                  <ChevronRight size={14} />
-                  <a href={href(section)}>{sections[section]}</a>
-                </>
+          )}
+          {(prev || next) && (
+            <nav className="pagination" aria-label="Adjacent pages">
+              {prev && (
+                <a rel="prev" href={href(prev.slug)}>
+                  <ArrowLeft size={16} />
+                  <span>
+                    <small>Previous</small>
+                    {prev.title}
+                  </span>
+                </a>
               )}
-              {item.group && (
-                <>
-                  <ChevronRight size={14} />
-                  {item.group}
-                </>
+              {next && (
+                <a rel="next" href={href(next.slug)}>
+                  <span>
+                    <small>Next</small>
+                    {next.title}
+                  </span>
+                  <ArrowRight size={16} />
+                </a>
               )}
             </nav>
-            <h1>{title}</h1>
-            <p className="summary">{summary}</p>
-          </>
-        )}
-        {section === "primitives" && item.tags && (
-          <code className="signature">{item.tags[0]}</code>
-        )}
-        {section === "examples" && item.tags && (
-          <div className="meta-tags">{item.tags.join(" · ")}</div>
-        )}
-        {status}
-        {!quickstarts && toc.length > 0 && (
-          <details className="mobile-toc">
-            <summary>On this page</summary>
-            {toc.map((h) => (
-              <a key={h.id} href={"#" + h.id}>
-                {h.title}
-              </a>
-            ))}
-          </details>
-        )}
-        <Views
-          key={slug}
-          views={views}
-          exercise={section === "primitives" && !landing}
-        />
-        {section === "durability" && (
-          <nav className="mode-links" aria-label="Write models">
-            {modes.map((m) => (
-              <a
-                key={m}
-                href={href("durability/" + m)}
-                aria-current={mode === m ? "page" : undefined}
-              >
-                {m === "s3" ? "S3" : m[0].toUpperCase() + m.slice(1)}
-              </a>
+          )}
+          <ArticleTools />
+        </article>
+        <aside className="doc-outline">
+          <DesktopOutline />
+          <nav className="shortcuts" aria-label="Related reading">
+            <strong>Related reading</strong>
+            {related[section].map((key) => (
+              <Link key={key} prefetch={false} href={href(key)}>
+                {pages.find((page) => page.slug === key)!.title}
+              </Link>
             ))}
           </nav>
-        )}
-        {original && (
-          <div className="doc-source">
-            <a href={repo + "/blob/" + sha + "/" + source}>
-              View source <ArrowUpRight size={14} />
-            </a>
-            <a href={repo + "/edit/main/" + source}>
-              Edit this page <ArrowUpRight size={14} />
-            </a>
-          </div>
-        )}
-        {(prev || next) && (
-          <nav className="pagination" aria-label="Adjacent pages">
-            {prev && (
-              <a rel="prev" href={href(prev.slug)}>
-                <ArrowLeft size={16} />
-                <span>
-                  <small>Previous</small>
-                  {prev.title}
-                </span>
-              </a>
-            )}
-            {next && (
-              <a rel="next" href={href(next.slug)}>
-                <span>
-                  <small>Next</small>
-                  {next.title}
-                </span>
-                <ArrowRight size={16} />
-              </a>
-            )}
-          </nav>
-        )}
-        <ArticleTools />
-      </article>
-      <aside className="doc-outline">
-        {toc.length > 0 && (
-          <div className="outline-topics">
-            <strong>{quickstarts ? "On this page" : "Guide topics"}</strong>
-            <Outline headings={toc} />
-          </div>
-        )}
-        <nav className="shortcuts" aria-label="Related reading">
-          <strong>Related reading</strong>
-          {related[section].map((key) => (
-            <Link key={key} prefetch={false} href={href(key)}>
-              {pages.find((page) => page.slug === key)!.title}
-            </Link>
-          ))}
-        </nav>
-      </aside>
+        </aside>
+      </PageOutline>
     </main>
   );
 }

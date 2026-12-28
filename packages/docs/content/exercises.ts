@@ -460,7 +460,7 @@ export const exercises: Record<string, Exercise> = {
       "Compress the bytes with gzip and verify that decompression restores the original value.",
     lines: ["let compressed =", ");"],
     expect:
-      "The HTTP tab produces a pathname of /webapi, the x-example value rust and a SHA-256 digest of the fixed cellar bytes. The query parameter does not alter the pathname. The Codecs tab shows a separate compression round trip.",
+      "The HTTP example produces a pathname of /webapi, the x-example value rust and a SHA-256 digest of the fixed cellar bytes. The query parameter does not alter the pathname. The Codecs example shows a separate compression round trip.",
     investigate:
       "If a digest changes, compare the exact byte lengths, encoding, trailing newline and normalization rules on both sides. A decompressor may expand a small input considerably, so apply a decoded size budget as well as an input limit.",
   },
@@ -519,7 +519,7 @@ const fence = (text: string) => "\x60\x60\x60sh\n" + text + "\n\x60\x60\x60";
 export function walkthrough(id: string, source: string) {
   const x = exercises[id];
   if (!x) throw Error("Missing exercise for " + id);
-  // The guide shows a single operation from the same example as the Code tab.
+  // The guide shows a single operation from the same example as the full source excerpt.
   const [first, last] = x.lines;
   const lines = source.split("\n");
   const start = lines.findIndex((s) => s.trimStart().startsWith(first));

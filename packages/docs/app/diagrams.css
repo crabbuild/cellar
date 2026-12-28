@@ -180,6 +180,15 @@
   background: var(--paper);
   border-top: 1px solid var(--line);
 }
+/* Reserve the step controls before hydration to avoid shifting anchors. */
+.trace-bar[inert] {
+  visibility: hidden;
+}
+@media (scripting: none) {
+  .trace-bar[inert] {
+    display: none;
+  }
+}
 .trace-bar button {
   width: 44px;
   height: 44px;

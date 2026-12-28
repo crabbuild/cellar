@@ -1,7 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 "use client";
 import { useState, useEffect, Fragment } from "react";
-import { ArrowUpRight, Code2, ChevronsUpDown, WrapText } from "lucide-react";
+import { ArrowUpRight, Link2, ChevronsUpDown, WrapText } from "lucide-react";
 import type { CodePanel } from "@/lib/model";
 import { InteractiveButton } from "./interactive";
 
@@ -24,36 +24,33 @@ export function useSourceSelection(panels: CodePanel[], anchor: string) {
   return { selected, choose, wrap, setWrap };
 }
 
-export function SourceExample({ panels }: { panels: CodePanel[] }) {
-  const { selected, choose, ...wrapping } = useSourceSelection(
-    panels,
-    "example-code",
-  );
+export function SourceExamples({ panels }: { panels: CodePanel[] }) {
+  return panels.map((panel, index) => (
+    <InlineExample
+      key={panel.link}
+      panel={panel}
+      id={"example-code-" + index}
+    />
+  ));
+}
+
+function InlineExample({ panel, id }: { panel: CodePanel; id: string }) {
+  const [wrap, setWrap] = useState(true);
   return (
     <section
-      id="example-code"
+      id={id}
       data-visual="source"
       className="source-example article-content"
-      aria-label="Code example"
+      aria-label={panel.label}
     >
-      <div
-        className="source-tabs"
-        role="group"
-        aria-label="Choose source example"
-      >
-        <Code2 size={17} />
-        {panels.map((tab, index) => (
-          <InteractiveButton
-            id={"example-code-" + index}
-            key={tab.label}
-            aria-pressed={selected === index}
-            onClick={() => choose(index)}
-          >
-            {tab.label}
-          </InteractiveButton>
-        ))}
-      </div>
-      <CodeExcerpt key={selected} current={panels[selected]} {...wrapping} />
+      <h2>
+        <a href={"#" + id}>
+          {panel.label}
+          <Link2 size={16} aria-hidden />
+        </a>
+      </h2>
+      <p>{panel.caption}</p>
+      <CodeExcerpt current={panel} wrap={wrap} setWrap={setWrap} inline />
     </section>
   );
 }
@@ -61,15 +58,17 @@ export function SourceExample({ panels }: { panels: CodePanel[] }) {
 export function CodeExcerpt({
   current,
   guide,
+  inline = false,
   wrap,
   setWrap,
 }: {
   current: CodePanel;
   guide?: string;
+  inline?: boolean;
   wrap: boolean;
   setWrap: (value: boolean) => void;
 }) {
-  const [open, expand] = useState(false);
+  const [open, expand] = useState(inline);
   const long = (current.html.match(/class="line"/g)?.length ?? 0) > 12;
   return (
     <>
@@ -111,10 +110,12 @@ export function CodeExcerpt({
           </InteractiveButton>
         )}
       </div>
-      <p aria-live="polite">
-        {current.caption}{" "}
-        {guide && <a href={guide}>Try the {current.label} example</a>}
-      </p>
+      {!inline && (
+        <p aria-live="polite">
+          {current.caption}{" "}
+          {guide && <a href={guide}>Try the {current.label} example</a>}
+        </p>
+      )}
     </>
   );
 }

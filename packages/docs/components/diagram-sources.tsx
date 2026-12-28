@@ -19,7 +19,7 @@ const sources = {
   rpc: { Endpoint: "rpc", Handler: "counter", Cancellation: "abortCall" },
 } satisfies Record<string, Record<string, Excerpt>>;
 
-// Resolve the same checked ranges used by the code tabs, at export time.
+// Resolve the same checked ranges used by the code examples, at export time.
 export function DiagramSources({ topic }: { topic: keyof typeof sources }) {
   return (
     <div className="diagram-sources">

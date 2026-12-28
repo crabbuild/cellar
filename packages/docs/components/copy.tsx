@@ -97,7 +97,7 @@ export function ArticleTools() {
     document
       .querySelectorAll<HTMLButtonElement>(".reading-expand")
       .forEach((button) => {
-        button.hidden = false;
+        button.disabled = false;
       });
     const filters = Array.from(
       document.querySelectorAll<HTMLInputElement>(".symbol-filter input"),
@@ -160,9 +160,7 @@ export function ReadingChoice() {
       aria-pressed={full}
       onClick={() => {
         document
-          .querySelectorAll<HTMLDetailsElement>(
-            "article .reading-more, article .guide-topic",
-          )
+          .querySelectorAll<HTMLDetailsElement>("article .reading-more")
           .forEach((group) => {
             group.open = !full;
           });

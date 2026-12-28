@@ -47,7 +47,7 @@ Consider a cell with a bucket snapshot through position 40. Its owner commits 41
 3. Complete the protocol’s sealing and recovery work before admitting a successor. A partial witness keeps admission closed.
 4. Compare the recovered business state with the client ledger. Reconcile uncertain operations by ID before submitting new ones.
 
-The Fencing tab shows why the ordinary gate behaves differently for a follower proof. Sealing a member during takeover prevents the prior owner from satisfying the required follower acknowledgements. When the runtime instead uses a bucket proof, it must verify ownership before releasing the response.
+The [fencing check](https://cellule.dev/docs/durability/fleet/#example-code-1) shows why the ordinary gate behaves differently for a follower proof. Sealing a member during takeover prevents the prior owner from satisfying the required follower acknowledgements. When the runtime instead uses a bucket proof, it must verify ownership before releasing the response.
 
 ## Compare both paths on one machine
 

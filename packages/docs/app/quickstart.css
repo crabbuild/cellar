@@ -30,14 +30,6 @@
     transform: translateY(-3px);
   }
 }
-.intro-heading,
-.quickstart h2 {
-  font-size: 27px;
-  margin-bottom: 10px;
-}
-.intro-heading {
-  margin-top: 46px;
-}
 .quickstart p {
   line-height: 1.5;
   color: var(--muted);
@@ -49,34 +41,6 @@
   text-decoration: underline;
   text-underline-offset: 3px;
   text-decoration-color: var(--dot);
-}
-.quick-choices {
-  display: flex;
-  column-gap: clamp(12px, 2.3vw, 32px);
-  border-bottom: 1px solid var(--line);
-  margin: 14px 0 24px;
-}
-.quick-choices button {
-  position: relative;
-  display: flex;
-  gap: 8px;
-  align-items: center;
-  color: var(--muted);
-  padding: 11px 1px;
-  font-size: 16px;
-  line-height: 1.4;
-  font-weight: 560;
-}
-.quick-choices button:hover,
-.quick-choices button[aria-pressed="true"] {
-  color: var(--blue);
-}
-.quick-choices button[aria-pressed="true"]::after {
-  content: "";
-  position: absolute;
-  inset: auto 0 -1px;
-  height: 2px;
-  background: currentColor;
 }
 .quick-steps {
   counter-reset: step;
@@ -158,15 +122,6 @@
   }
   .docs-intro .summary {
     font-size: 18px;
-  }
-  .quick-choices {
-    justify-content: space-between;
-    column-gap: 5px;
-  }
-  .quick-choices button {
-    font-size: 15px;
-    flex-direction: column;
-    gap: 5px;
   }
   .quick-steps li {
     padding-left: 23px;

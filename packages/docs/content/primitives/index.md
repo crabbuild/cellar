@@ -17,6 +17,6 @@ Pick a building block by what needs to commit together and who should resume unf
 
 ## Review a primitive across runtimes
 
-Compare the counter tabs above. The Rust handler reads and updates storage inside one synchronous transaction. The other two handlers pass a previously observed snapshot to the host as a condition of writing. Both approaches protect the increment from a stale read. Neither gives this example a durable operation ID.
+Compare the [counter examples](https://cellule.dev/docs/primitives/#example-code). The Rust handler reads and updates storage inside one synchronous transaction. The other two handlers pass a previously observed snapshot to the host as a condition of writing. Both approaches protect the increment from a stale read. Neither gives this example a durable operation ID.
 
 Use each guide’s local exercise to check observable behavior. For shared Raft groups, also inspect the permission, ordering and recovery requirements where listed. The [Multi-Raft guide](../architecture/multi-raft.md) explains how a shared physical log relates to a logical cell’s own history.

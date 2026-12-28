@@ -8,7 +8,7 @@ import { repo } from "@/lib/model";
 import "./styles.css";
 import "./visuals.css";
 import "./quickstart.css";
-import "./views.css";
+import "./reader.css";
 import "./diagrams.css";
 import "./routes.css";
 

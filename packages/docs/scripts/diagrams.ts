@@ -261,7 +261,7 @@ export function reader(
     </a>
     <button type="button" data-switch hidden>Read as text</button>
     <span class="diagram-lines" role="list" aria-label="${escape(title)}" tabindex="0">${lines}</span>
-    <span class="trace-bar" hidden>
+    <span class="trace-bar" ${rows.length > 1 ? "inert" : "hidden"}>
       <button type="button" data-hop="-1" aria-label="Previous ${unit}">←</button>
       <span aria-live="polite" aria-atomic="true">
         <span class="connection-index">1 / ${rows.length}</span>

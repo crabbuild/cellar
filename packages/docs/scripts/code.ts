@@ -4,38 +4,42 @@ import { excerpts, type Excerpt } from "../content/excerpts.ts";
 import { primitives } from "../content/primitives.ts";
 import { repo, type Item } from "../lib/model.ts";
 
-type Tabs = Record<string, Excerpt>;
-const counter: Tabs = { Handler: "count", Routing: "route", Start: "start" };
-const bindings: Tabs = {
+type Excerpts = Record<string, Excerpt>;
+const counter: Excerpts = {
+  Handler: "count",
+  Routing: "route",
+  Start: "start",
+};
+const bindings: Excerpts = {
   Rust: "aliases",
   Python: "pyRoute",
   TypeScript: "tsRoute",
 };
-const adapters: Tabs = {
+const adapters: Excerpts = {
   Rust: "rustUpdate",
   Python: "pyUpdate",
   TypeScript: "tsUpdate",
 };
-const raft: Tabs = {
+const raft: Excerpts = {
   Command: "increment",
   Query: "query",
   Placement: "namespace",
   Enrollment: "enroll",
 };
-const events: Tabs = {
+const events: Excerpts = {
   Schema: "schema",
   Emit: "order",
   Consume: "inbox",
   Acknowledge: "ack",
 };
-const ops: Tabs = {
+const ops: Excerpts = {
   Limits: "limits",
   Deadlines: "proof",
   Shutdown: "shutdown",
 };
-const fleet: Tabs = { Proof: "sources", Fencing: "gate", Drill: "launch" };
-const storage: Tabs = { Transaction: "receipt", Isolation: "identity" };
-const primitive: Record<string, Tabs> = {
+const fleet: Excerpts = { Proof: "sources", Fencing: "gate", Drill: "launch" };
+const storage: Excerpts = { Transaction: "receipt", Isolation: "identity" };
+const primitive: Record<string, Excerpts> = {
   handlers: { Register: "register", Invoke: "handler" },
   cells: bindings,
   consensus: raft,
@@ -78,7 +82,7 @@ export function primitiveSource(id: string, sha: string) {
   const [label, key] = Object.entries(primitive[id])[0];
   return readExcerpt(key, label, sha).code;
 }
-const examples: Record<string, Tabs> = {
+const examples: Record<string, Excerpts> = {
   "native-counter": counter,
   bindings,
   hello: primitive.http,
@@ -125,7 +129,7 @@ const examples: Record<string, Tabs> = {
   "primitive-coverage": { Batch: "coverage" },
   "primitive-guest-storage": { Fixture: "guest" },
 };
-const guides: Record<string, Tabs> = {
+const guides: Record<string, Excerpts> = {
   "reference/crates/cellar-container/compatibility": {
     Capabilities: "capabilities",
     Provider: "provider",
@@ -377,19 +381,19 @@ export function readExcerpt(id: Excerpt, label: string, sha: string) {
 }
 export function panels({ slug, section }: Item, sha: string) {
   const name = slug.split("/")[1];
-  const tabs =
+  const selection =
     guides[slug] ??
     (section === "primitives"
       ? primitive[name]
       : section === "examples"
         ? (examples[name] ?? primitive[name])
         : undefined);
-  if (!tabs) {
+  if (!selection) {
     if (section === "primitives" || section === "examples")
       throw Error("Add a code example to " + slug);
     return [];
   }
-  const result = Object.entries(tabs).map(([label, id]) =>
+  const result = Object.entries(selection).map(([label, id]) =>
     readExcerpt(id, label, sha),
   );
   const project =

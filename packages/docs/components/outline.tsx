@@ -1,0 +1,171 @@
+// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+"use client";
+
+import {
+  createContext,
+  use,
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import { ListTree } from "lucide-react";
+import type { Heading } from "@/lib/model";
+
+const Outline = createContext<{ headings: Heading[]; current: Heading }>(null!);
+
+export function PageOutline({
+  headings,
+  children,
+}: {
+  headings: Heading[];
+  children: ReactNode;
+}) {
+  const [index, setIndex] = useState(0);
+  useEffect(() => {
+    // A command sequence can be taller than the viewport. Track its start
+    // relative to the sticky header, even when no heading is in sight.
+    const sections = headings.map(({ id }) => document.getElementById(id)!);
+    const root = document.documentElement;
+    let line = 0;
+    function track() {
+      const end = scrollY + innerHeight >= root.scrollHeight - 2;
+      const active = end
+        ? sections.length - 1
+        : sections.findLastIndex(
+            (section) => section.getBoundingClientRect().top <= line,
+          );
+      setIndex(Math.max(0, active));
+    }
+    function measure() {
+      line = parseFloat(getComputedStyle(root).scrollPaddingTop) + 16;
+      track();
+    }
+    // WebKit sometimes reloads at the top despite a fragment. Leave native
+    // scrolling and restored history positions alone if the browser moved.
+    const hash = location.hash;
+    let frame = 0;
+    function checkBookmark() {
+      frame = requestAnimationFrame(() => {
+        if (scrollY !== 0 || location.hash !== hash) return;
+        const target = document.querySelector("article :target");
+        if (target && target.getBoundingClientRect().top >= innerHeight)
+          target.scrollIntoView();
+      });
+    }
+    if (hash) {
+      if (document.readyState === "complete") checkBookmark();
+      else window.addEventListener("load", checkBookmark, { once: true });
+    }
+    const resize = new ResizeObserver(measure);
+    resize.observe(document.body);
+    measure();
+    window.addEventListener("scroll", track);
+    window.addEventListener("resize", measure);
+    return () => {
+      window.removeEventListener("scroll", track);
+      window.removeEventListener("resize", measure);
+      resize.disconnect();
+      window.removeEventListener("load", checkBookmark);
+      cancelAnimationFrame(frame);
+    };
+  }, [headings]);
+  return (
+    <Outline value={{ headings, current: headings[index] ?? headings[0] }}>
+      {children}
+    </Outline>
+  );
+}
+
+function OutlineLinks({ close }: { close?: () => void }) {
+  const { headings, current } = use(Outline);
+  return headings.map(({ id, title, depth }) => (
+    <a
+      key={id}
+      href={"#" + id}
+      data-depth={depth}
+      aria-current={id === current.id ? "location" : undefined}
+      onClick={close}
+    >
+      {title}
+    </a>
+  ));
+}
+
+export function DesktopOutline() {
+  const { current } = use(Outline);
+  const root = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const rail = root.current?.closest<HTMLElement>(".doc-outline");
+    const link = root.current?.querySelector("[aria-current]");
+    if (!link || !rail || !rail.clientHeight) return;
+    const top =
+      link.getBoundingClientRect().top - rail.getBoundingClientRect().top;
+    if (top < 0 || top + link.clientHeight > rail.clientHeight)
+      rail.scrollTop += top - rail.clientHeight / 2;
+  }, [current]);
+  return (
+    <nav ref={root} className="outline-topics" aria-label="On this page">
+      <strong>On this page</strong>
+      <OutlineLinks />
+    </nav>
+  );
+}
+
+export function MobileOutline() {
+  const { headings, current } = use(Outline);
+  const ref = useRef<HTMLDetailsElement>(null);
+  useEffect(() => {
+    function closeOutside(event: Event) {
+      const menu = ref.current;
+      if (
+        menu?.open &&
+        event.target instanceof Node &&
+        !menu.contains(event.target)
+      )
+        menu.open = false;
+    }
+    document.addEventListener("pointerdown", closeOutside);
+    document.addEventListener("focusin", closeOutside);
+    return () => {
+      document.removeEventListener("pointerdown", closeOutside);
+      document.removeEventListener("focusin", closeOutside);
+    };
+  }, []);
+  return (
+    <details
+      className="mobile-toc"
+      ref={ref}
+      onKeyDown={(event) => {
+        if (event.key === "Escape" && event.currentTarget.open) {
+          event.currentTarget.open = false;
+          event.currentTarget.querySelector("summary")?.focus();
+        }
+      }}
+      onToggle={(event) => {
+        const menu = event.currentTarget;
+        if (!menu.open) return;
+        const list = menu.querySelector("nav")!;
+        const link = list.querySelector<HTMLElement>("[aria-current]");
+        list.scrollTop = link ? link.offsetTop - list.clientHeight / 2 : 0;
+      }}
+    >
+      <summary>
+        <ListTree size={16} />
+        On this page
+        <span>
+          {current === headings[0]
+            ? headings.length + " sections"
+            : current.title}
+        </span>
+      </summary>
+      <nav aria-label="On this page">
+        <OutlineLinks
+          close={() => {
+            if (ref.current) ref.current.open = false;
+          }}
+        />
+      </nav>
+    </details>
+  );
+}

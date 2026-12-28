@@ -249,17 +249,25 @@ test("read without scripts", async ({ browser, baseURL }) => {
   await expect(page.locator("#handlers pre")).toContainText("transaction_sync");
   await expect(page.locator("#quickstart pre:visible")).toHaveCount(3);
   await page.goto("/docs/");
-  await expect(page.locator(".quick-steps")).toBeVisible();
-  await expect(page.locator(".quick-steps")).toContainText(
+  await expect(page.locator(".quick-steps:visible")).toHaveCount(4);
+  await expect(page.locator("#quickstart-counter .quick-steps")).toContainText(
     "dev examples/native-counter",
   );
-  await expect(page.locator(".quick-steps")).toContainText("counters/beta");
+  await expect(page.locator("#quickstart-counter .quick-steps")).toContainText(
+    "counters/beta",
+  );
   await page.goto("/docs/durability/quorum/");
   await expect(page.locator("article h2").first()).toContainText(
     "What two of three means",
   );
-  await expect(page.locator("pre").first()).toContainText("x-command-id");
-  await expect(page.locator("pre").first()).toBeVisible();
+  await expect(page.locator("#example-code-0 pre")).toContainText(
+    "x-command-id",
+  );
+  await expect(page.locator("#example-code-0 pre")).toBeVisible();
+  await expect(page.locator("#example-code pre:visible")).toHaveCount(4);
+  await expect(
+    page.locator("#guide .guide-topic:visible").last(),
+  ).toBeVisible();
   await page.goto("/docs/examples/");
   await expect(page.locator(".directory .dir-grid a").last()).toBeVisible();
   const { pages } = JSON.parse(
@@ -307,10 +315,8 @@ test("keyboard diagram expansion and counter example", async ({ page }) => {
   await expect(page.getByText("alpha · 1")).toBeVisible();
   await page.getByRole("link", { name: "Run this counter locally" }).click();
   await expect(page).toHaveURL(/#1-run-the-counter$/);
-  await page
-    .locator(".guide-topic > summary")
-    .filter({ hasText: "See how it works" })
-    .click();
+  await expect(page.locator("[id='3-see-how-it-works']")).toBeVisible();
+  await expect(page.locator("#guide .diagram").first()).toBeVisible();
   const image = page.locator("[data-zoom]").first();
   await image.focus();
   await page.keyboard.press("Enter");
@@ -318,36 +324,77 @@ test("keyboard diagram expansion and counter example", async ({ page }) => {
   await page.keyboard.press("Escape");
   await expect(image).toBeFocused();
 });
-test("quickstarts switch projects and preserve the selected task in a shared link", async ({
+test("a bookmark below tables or diagrams keeps the right outline entry", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1366, height: 900 });
+  for (const [path, hash] of [
+    ["reference/cli", "#sql"],
+    ["primitives/cells", "#example-code"],
+  ]) {
+    await page.goto("/docs/" + path + "/" + hash);
+    await expect(page.locator(".search-btn")).toBeEnabled();
+    await expect(page.locator(hash)).toBeInViewport();
+    await expect(
+      page.locator(".outline-topics a[aria-current]"),
+    ).toHaveAttribute("href", hash);
+  }
+});
+
+test("the mobile outline follows consecutive examples taller than the screen", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 360, height: 720 });
+  await page.goto("/docs/#quickstart-title");
+  await expect(page.locator("#quickstart-title")).toBeInViewport();
+  for (const id of ["counter", "retries", "queues", "streaming"]) {
+    const target = "#quickstart-" + id;
+    await page.locator(target).evaluate((section) => section.scrollIntoView());
+    await expect(page.locator(".mobile-toc a[aria-current]")).toHaveAttribute(
+      "href",
+      target,
+    );
+  }
+  await expect(page).toHaveURL(/#quickstart-title$/);
+});
+
+test("quickstarts share one page and have individual links for each project", async ({
   page,
 }) => {
   await page.goto("/docs/");
-  await page.locator(".view-links a[href='#quickstart']").click();
+  await page.locator(".outline-topics a[href='#quickstart']").click();
   const start = page.locator("#quickstart");
-  const commands = start.locator("pre");
+  await expect(start.locator(".quick-project:visible")).toHaveCount(4);
+  await expect(start.locator("pre:visible")).toHaveCount(12);
   for (const [title, project, check, guide] of [
     ["Counter", "native-counter", "counters/alpha", "start/quickstart"],
     ["Safe retries", "multi-tenant", "credit1", "examples/multi-tenant"],
     ["Queues", "queues", "queue-effects", "examples/queues"],
     ["Streaming", "streaming", "rooms/demo/state", "examples/streaming"],
   ]) {
-    const button = start.getByRole("button", { name: title, exact: true });
-    await button.click();
-    await expect(button).toHaveAttribute("aria-pressed", "true");
+    const projectSection = start.getByRole("region", {
+      name: title,
+      exact: true,
+    });
+    const commands = projectSection.locator("pre:visible");
+    await projectSection.locator("h2 a").click();
+    await expect(projectSection.locator("h2")).toBeInViewport();
     await expect(commands).toHaveCount(3);
     await expect(commands.first()).toContainText(
       "dev examples/" + project + "/",
     );
     await expect(commands.last()).toContainText(check);
-    await expect(start.locator("a.text-link")).toHaveAttribute(
+    await expect(projectSection.locator("a.text-link")).toHaveAttribute(
       "href",
       "/docs/" + guide + "/",
     );
   }
   await expect(page).toHaveURL(/#quickstart-streaming$/);
   await page.reload();
-  await expect(commands.nth(1)).toContainText("curl -N");
-  await start.locator("a.text-link").click();
+  const streaming = start.locator("#quickstart-streaming");
+  await expect(streaming.locator("h2")).toBeInViewport();
+  await expect(streaming.locator("pre").nth(1)).toContainText("curl -N");
+  await streaming.locator("a.text-link").click();
   await expect(page).toHaveURL(/\/docs\/examples\/streaming\/$/);
   await page.goto("/docs/");
   await page
@@ -378,7 +425,7 @@ test("copy exactly the displayed command", async ({ page }) => {
     );
   }
   await page.goto("/docs/#quickstart-retries");
-  const credit = page.locator("#quickstart .quick-command").nth(1);
+  const credit = page.locator("#quickstart-retries .quick-command").nth(1);
   await expect(credit).toContainText("credit1");
   await credit.getByRole("button", { name: "Copy" }).click();
   await expect(page.locator("body")).toHaveAttribute(
@@ -386,8 +433,8 @@ test("copy exactly the displayed command", async ({ page }) => {
     await credit.locator("code").innerText(),
   );
   await page.goto("/docs/start/quickstart/");
-  await page.locator(".view-links a[href='#example-code']").click();
-  const first = page.locator(".code").first();
+  await page.locator(".outline-topics a[href='#example-code']").click();
+  const first = page.locator("#example-code .code").first();
   await first.getByRole("button", { name: "Copy" }).click();
   await expect(first.getByText("Copied")).toBeVisible();
   await expect(page.locator("body")).toHaveAttribute(
@@ -451,30 +498,34 @@ test("read and share language examples, expand the project and reach the exercis
   page,
 }) => {
   await page.goto("/docs/primitives/cells/");
-  await page.locator(".view-links a[href='#example-code']").click();
+  await page.locator(".outline-topics a[href='#example-code']").click();
   const code = page.locator("#example-code");
-  await code.getByRole("button", { name: "Python" }).click();
-  await expect(code.locator("pre")).toContainText("get_by_name");
-  await expect(code.locator(".codebar a")).toHaveAttribute(
+  await expect(code.locator(".source-example:visible")).toHaveCount(4);
+  const python = code.locator("#example-code-1");
+  await expect(python.locator("pre")).toContainText("get_by_name");
+  await expect(python.locator(".codebar a")).toHaveAttribute(
     "href",
     /bindings\/app\.py#L\d+-L\d+$/,
   );
-  await code.getByRole("button", { name: "TypeScript" }).click();
+  await code.locator("#example-code-2 h2 a").click();
   await expect(page).toHaveURL(/#example-code-2$/);
   await page.reload();
-  await expect(code.locator("pre")).toContainText("ctx.cell(");
-  await code.getByRole("button", { name: "Config" }).click();
-  await expect(code.locator("pre")).toContainText("COUNTER_ALIAS");
-  await code.getByRole("button", { name: "Show full excerpt" }).click();
+  await expect(code.locator("#example-code-2 h2")).toBeInViewport();
+  await expect(code.locator("#example-code-2 pre")).toContainText("ctx.cell(");
+  const config = code.locator("#example-code-3");
+  await expect(config.locator("pre")).toContainText("COUNTER_ALIAS");
+  await config.getByRole("button", { name: "Collapse code" }).click();
   await expect(
-    code.getByRole("button", { name: "Collapse code" }),
+    config.getByRole("button", { name: "Show full excerpt" }),
+  ).toHaveAttribute("aria-expanded", "false");
+  await config.getByRole("button", { name: "Show full excerpt" }).click();
+  await expect(
+    config.getByRole("button", { name: "Collapse code" }),
   ).toHaveAttribute("aria-expanded", "true");
-  await code.getByRole("button", { name: "Wrap lines" }).click();
-  await expect(code.locator(".code")).toHaveAttribute("data-wrap", "false");
-  await page
-    .getByRole("navigation", { name: "Jump to content" })
-    .getByText("Try it locally")
-    .click();
+  await config.getByRole("button", { name: "Wrap lines" }).click();
+  await expect(config.locator(".code")).toHaveAttribute("data-wrap", "false");
+  await expect(python.locator(".code")).toHaveAttribute("data-wrap", "true");
+  await page.locator(".outline-topics a[href='#try-it-locally']").click();
   await expect(page.locator("#try-it-locally")).toBeInViewport();
 });
 
@@ -533,7 +584,7 @@ test("filter the SDK index and expand a long reference table", async ({
   page,
 }) => {
   await page.goto("/docs/primitives/containers/");
-  await page.locator(".view-links a[href='#guide']").click();
+  await page.locator(".outline-topics a[href='#guide']").click();
   await page.locator("#shared-group-contract").click();
   const group = page.locator(".symbol-filter").first();
   await group.locator("summary").click();
@@ -555,7 +606,7 @@ test("filter the SDK index and expand a long reference table", async ({
   await group.getByRole("searchbox").clear();
   await expect(group.locator("li:visible").first()).toBeVisible();
   await page.goto("/docs/reference/configuration/");
-  await page.locator(".view-links a[href='#guide']").click();
+  await page.locator(".outline-topics a[href='#guide']").click();
   await page.locator("#actor").click();
   const block = page
     .locator(".reading-block")
@@ -768,7 +819,7 @@ test("send requests to separate cells and reuse the local command", async ({
   await demo.getByText("Reset").click();
   await expect(demo.getByRole("button", { name: /alpha/ })).toContainText("0");
   await demo.getByText("Start the server").click();
-  await expect(page.locator(".quick-steps")).toBeVisible();
+  await expect(page.locator(".quick-steps:visible")).toHaveCount(4);
 });
 
 test("distinguish a failed proof, a lost response and success", async ({
@@ -807,38 +858,43 @@ test("distinguish a failed proof, a lost response and success", async ({
   }
 });
 
-test("section links, browser history and deep links reveal the right view", async ({
+test("section links and history move between visible chapters and preserve demo state", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 1366, height: 820 });
   await page.goto("/docs/start/quickstart/");
+  await page.getByText("POST +1").click();
   await page.locator("aside a[href='#3-see-how-it-works']").click();
-  await expect(page.locator("[id='3-see-how-it-works']")).toBeInViewport();
+  const topic = page.locator("[id='3-see-how-it-works']");
+  await expect(topic).toBeInViewport();
   await expect(page.locator("[data-zoom]").first()).toBeVisible();
-  await page.locator(".view-links a[href='#example-code']").click();
-  await expect(page.locator("#example-code")).toBeVisible();
+  await page.locator(".outline-topics a[href='#example-code']").click();
+  await expect(page.locator("#example-code .chapter-label")).toBeInViewport();
+  await expect(page.locator("#guide .diagram").first()).toBeVisible();
   await page.goBack();
-  await expect(page.locator("[data-zoom]").first()).toBeVisible();
+  await expect(topic).toBeInViewport();
   await page.goForward();
-  await expect(page.locator("#example-code")).toBeVisible();
+  await expect(page.locator("#example-code .chapter-label")).toBeInViewport();
+  await expect(page.locator("#walkthrough")).toContainText("alpha · 1");
   await page.setViewportSize({ width: 375, height: 800 });
   await page.goto("/docs/reference/cli/#sql");
+  const menu = page.locator(".mobile-toc");
   await expect(page.locator("#sql")).toBeInViewport();
-  await page.locator(".mobile-toc summary").click();
-  await page.locator(".mobile-toc a[href='#shared-flags']").click();
-  await expect(page.locator(".mobile-toc")).not.toHaveAttribute("open", "");
+  await expect(menu.locator("summary")).toBeInViewport();
+  await menu.locator("summary").click();
+  await menu.locator("a[href='#shared-flags']").click();
+  await expect(menu).not.toHaveAttribute("open", "");
   await expect(page.locator("#shared-flags")).toBeInViewport();
-  await page.locator("#shared-flags").click();
-  await expect(page.locator(".guide-topic").first()).not.toHaveAttribute(
-    "open",
-    "",
-  );
-  await page.locator(".mobile-toc summary").click();
-  await page.locator(".mobile-toc a[href='#shared-flags']").click();
-  await expect(page.locator(".guide-topic").first()).toHaveAttribute(
-    "open",
-    "",
-  );
+  await expect(page.locator("#sql")).toBeVisible();
+  await page.locator("#sql").evaluate((el) => el.scrollIntoView());
+  await expect(page).toHaveURL(/#shared-flags$/);
+  await menu.locator("summary").click();
+  await menu.locator("a[href='#shared-flags']").click();
+  await expect(page.locator("#shared-flags")).toBeInViewport();
+  await menu.locator("summary").click();
+  await page.keyboard.press("Escape");
+  await expect(menu).not.toHaveAttribute("open", "");
+  await expect(menu.locator("summary")).toBeFocused();
 });
 
 test("directory pages survive reload and filters always start from page one", async ({
@@ -1056,11 +1112,9 @@ test("guide snippets fit on a phone and link to the full example", async ({
     await code.evaluate((el) => el.scrollWidth - el.clientWidth),
   ).toBeLessThanOrEqual(1);
   await page.getByRole("link", { name: "View the full example" }).click();
-  await expect(page.locator("#example-code-0")).toHaveAttribute(
-    "aria-pressed",
-    "true",
-  );
-  await expect(page.locator("#example-code pre")).toContainText(
+  await expect(page).toHaveURL(/#example-code-0$/);
+  await expect(page.locator("#example-code-0 h2")).toBeInViewport();
+  await expect(page.locator("#example-code-0 pre")).toContainText(
     "storage.transaction_sync",
   );
 });
@@ -1072,11 +1126,11 @@ test("a design opens with its diagram and keeps a return link in the guide", asy
   const diagram = page.locator('[data-visual="overview"]');
   await expect(diagram).toBeVisible();
   await diagram.locator(".continue-guide a").click();
-  await expect(page.locator("#guide")).toBeVisible();
+  await expect(page.locator("#guide")).toBeInViewport();
   await page
     .getByRole("link", { name: "View diagram", exact: false })
     .first()
     .click();
-  await expect(diagram).toBeVisible();
+  await expect(diagram).toBeInViewport();
   await expect(page.locator(".diagram")).toHaveCount(1);
 });

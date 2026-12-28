@@ -50,8 +50,8 @@ The payload here is a JSON integer between 1 and 100. Passing `{"amount":3}` fai
 
 ## Review the concurrency boundary
 
-Read the V8 tab from `storage.read` through `storage.sync`. Two requests can each observe 0. Adding 3 and 4 in independent, unconditional writes could leave the total at 4. Supplying the read snapshot under `checks` lets the host reject the stale update.
+Read the [V8 example](https://cellule.dev/docs/languages/javascript/#example-code-1) from `storage.read` through `storage.sync`. Two requests can each observe 0. Adding 3 and 4 in independent, unconditional writes could leave the total at 4. Supplying the read snapshot under `checks` lets the host reject the stale update.
 
-The Conflicts tab shows how the bindings example distinguishes a failed check from an unknown failure. A lost reply needs application-level reconciliation.
+The [conflict handler](https://cellule.dev/docs/languages/javascript/#example-code-3) shows how the bindings example distinguishes a failed check from an unknown failure. A lost reply needs application-level reconciliation.
 
 If the compiler reports a missing bundle, rebuild the JavaScript inputs before invoking Cargo. Repeat the bundle and native builds after changing SDK code or dependencies. If your package loads a native Node addon, follow the separate [Node packaging steps](../../../../examples/node/README.md) and verify the runtime directory on the deployment target.

@@ -21,4 +21,4 @@ Look for the active version in the registrations and the namespace used for disp
 | What do epoch, activation and proof mean? | [Glossary](../../../../docs/24-glossary.md) |
 | Has a proposed behavior been qualified? | [Designs and decisions](../../../../docs/design/README.md) |
 
-When comparing a report with a current implementation, record the revision of each. The source links in example tabs include the exact file and range used for that build.
+When comparing a report with a current implementation, record the revision of each. The source links in code examples include the exact file and range used for that build.

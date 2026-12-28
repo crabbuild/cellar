@@ -15,7 +15,7 @@ Followers apply committed changes without rerunning the handler. A Quorum reply 
 
 ## Request contract
 
-The [three-voter counter](../../../../examples/raft-counter/README.md) defines these headers for its own HTTP clients. The Request tab shows a client command and a retry with the same ID.
+The [three-voter counter](../../../../examples/raft-counter/README.md) defines these headers for its own HTTP clients. The [request example](https://cellule.dev/docs/durability/quorum/#example-code-0) shows a client command and a retry with the same ID.
 
 | Header | What to send | On a retry |
 | --- | --- | --- |
@@ -85,4 +85,4 @@ The comparison should print `true`. A fresh counter returns 7 twice. A reused co
 | An ambiguous result | Dispatch may have reached the leader | Preserve the ID, input and original deadline, then reconcile |
 | The deadline has expired | The original retry guarantee is bounded | Inspect business evidence before deciding on another mutation |
 
-The output gate advances through committed, applied and queryable states. The Release tab shows the threshold in the decision core. When independent archive recovery is a requirement, continue with [the stronger retry](s3.md#upgrade-the-same-command) before the original deadline expires.
+The output gate advances through committed, applied and queryable states. The [release check](https://cellule.dev/docs/durability/quorum/#example-code-2) shows the threshold in the decision core. When independent archive recovery is a requirement, continue with [the stronger retry](s3.md#upgrade-the-same-command) before the original deadline expires.

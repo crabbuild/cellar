@@ -65,7 +65,6 @@ export function CounterDemo() {
   }
   return (
     <section
-      id="try-counter"
       data-visual="counter"
       className="counter-demo"
       aria-label="Counter simulation"
@@ -405,7 +404,6 @@ export function WritePath() {
   return (
     <section
       className="lab write-path"
-      id="trace-write"
       data-visual="write-path"
       aria-label="Fleet write simulation"
     >

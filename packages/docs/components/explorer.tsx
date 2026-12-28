@@ -11,9 +11,7 @@ import {
   RotateCcw,
   ArrowUpRight,
 } from "lucide-react";
-import { TOCProvider } from "fumadocs-ui/components/toc";
-import { TOCItem, TOCItems } from "fumadocs-ui/components/toc/default";
-import type { Heading, Item, Scene } from "@/lib/model";
+import type { Item, Scene } from "@/lib/model";
 import { href } from "@/lib/model";
 
 export function Explorer({ scene }: { scene: Scene }) {
@@ -319,22 +317,5 @@ export function Directory({
         </div>
       ))}
     </section>
-  );
-}
-export function Outline({ headings }: { headings: Heading[] }) {
-  const toc = headings.map((h) => ({
-    title: h.title,
-    url: "#" + h.id,
-    depth: h.depth,
-  }));
-  if (!toc.length) return null;
-  return (
-    <TOCProvider toc={toc}>
-      <TOCItems thumbBox={false}>
-        {toc.map((item) => (
-          <TOCItem item={item} key={item.url} />
-        ))}
-      </TOCItems>
-    </TOCProvider>
   );
 }
