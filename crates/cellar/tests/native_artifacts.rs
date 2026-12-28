@@ -18,6 +18,7 @@ fn native_event_host_protocol_refuses_unsupported_executables() -> Result<()> {
     let mut native = cellar::protocol::NativeDeployment {
         host_protocol: 2,
         application_version: "test".into(),
+        pglite_databases: Vec::new(),
         python: Vec::new(),
         node: Vec::new(),
         artifacts: vec![cellar::protocol::NativeArtifact {
@@ -826,5 +827,47 @@ fn candidate_checks_pinned_registrations_without_publication() -> Result<()> {
     let result = invoke(&pin, &[])?;
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("size mismatch"));
+    Ok(())
+}
+
+#[test]
+fn postgres_requires_an_explicit_compatible_native_binding() -> Result<()> {
+    let project = |bindings: serde_json::Value| -> Result<_> {
+        let config: ApplicationConfig = serde_json::from_value(json!({
+            "script_name":"reports","application_version":"1","bindings":bindings,
+        }))?;
+        config.manifest(vec![cellar::protocol::NativeArtifact {
+            target: current_target().into(),
+            sha256: "a".repeat(64),
+            bytes: 1,
+        }])
+    };
+    let sqlite = json!({"name":"DB","type":"sql","database_id":"reports"});
+    let pg = json!({"name":"REPORTS","type":"sql","database_id":"reports","engine":"pglite"});
+    for engine in [json!(null), json!("postgres"), json!(true)] {
+        let mut bad = pg.clone();
+        bad["engine"] = engine;
+        assert!(project(json!([bad])).is_err());
+    }
+    assert!(project(json!([sqlite, pg])).is_err());
+    let mut manifest = project(json!([sqlite]))?;
+    validate_execution_manifest(&manifest)?;
+    manifest.raw_metadata["bindings"][0]["engine"] = json!("pglite");
+    assert!(validate_execution_manifest(&manifest).is_err());
+    let result = project(json!([pg]));
+    if cfg!(all(feature = "pglite", unix)) {
+        let mut manifest = result?;
+        validate_execution_manifest(&manifest)?;
+        assert_eq!(
+            manifest.native.as_ref().unwrap().pglite_databases,
+            ["reports"]
+        );
+        manifest
+            .required_features
+            .retain(|f| f != cellar::protocol::FEATURE_PGLITE_V1);
+        assert!(validate_execution_manifest(&manifest).is_err());
+    } else {
+        assert!(result.is_err());
+    }
     Ok(())
 }

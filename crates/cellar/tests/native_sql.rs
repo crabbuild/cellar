@@ -950,3 +950,7 @@ async fn run_native_sql_test() -> Result<()> {
     gate_router.await?;
     Ok(())
 }
+
+#[cfg(all(feature = "pglite", unix))]
+#[path = "support/postgres_binding.rs"]
+mod postgres_binding;

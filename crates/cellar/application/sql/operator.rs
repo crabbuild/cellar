@@ -10,6 +10,10 @@ pub(crate) const METHOD: &str = "__sqlOperator";
 
 impl DatabaseCell {
     pub(super) fn operator(&self, body: &Value) -> anyhow::Result<Value> {
+        anyhow::ensure!(
+            body.get("engine").is_none_or(|v| v == "sqlite"),
+            "SQL engine mismatch, expected SQLite"
+        );
         if body.is_null() {
             return Err(Error::new("SQL_ERROR", "invalid request body").into());
         }

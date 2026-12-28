@@ -1426,7 +1426,18 @@ impl NativeCellFactory {
             facet: None,
             trace: None,
             vars: self.vars.clone(),
-            sql_bindings: Arc::new(self.config.sql_bindings.iter().cloned().collect()),
+            sql_bindings: Arc::new(
+                self.config
+                    .sql_bindings
+                    .iter()
+                    .map(|(name, id)| {
+                        (
+                            name.clone(),
+                            crate::application::sql::Database::new(id.clone()),
+                        )
+                    })
+                    .collect(),
+            ),
             kv_bindings: Arc::new(self.config.kv_bindings.iter().cloned().collect()),
             queue_bindings: Arc::new(
                 self.config

@@ -591,6 +591,8 @@ impl StatelessVerb {
 }
 
 struct CellHandle {
+    #[cfg(all(feature = "pglite", unix))]
+    postgres: Option<crate::postgres::Client>,
     epoch: u64,
     /// The application generation whose isolate holds this cell, reported
     /// when the cell leaves for a swap.
@@ -1335,6 +1337,22 @@ impl RuntimeManager {
         cell: &str,
         spec: &cellar_logic::RestoreSpec,
     ) -> anyhow::Result<cellar_logic::RestoreOutcome> {
+        let generation = self.generation();
+        let pg = generation.pglite_scopes.contains(cell);
+        crate::cell_runtime::sql_engine::validate(self, cell, spec, pg).await?;
+        #[cfg(all(feature = "pglite", unix))]
+        if pg {
+            let binary = match &generation.pglite_helper {
+                Some(path) => path.clone(),
+                None => std::env::current_exe()?.with_file_name("cellar-pglite"),
+            };
+            let restored = self.postgres.restore(self, cell, spec, binary).await?;
+            self.retirements.restored(cell, spec.epoch);
+            return Ok(cellar_logic::RestoreOutcome {
+                restored,
+                alarm: None,
+            });
+        }
         let path = self.db_path(cell, spec.epoch);
         self.facets.register(cell, spec);
         if let Some(replication) = &self.replication {
@@ -1412,6 +1430,11 @@ impl RuntimeManager {
             keep.len() == cells.len(),
             "clean reload resident inventory contains duplicates"
         );
+        #[cfg(all(feature = "pglite", unix))]
+        let keep = keep
+            .into_iter()
+            .filter(|(cell, epoch)| self.postgres.lookup(cell, *epoch).is_none())
+            .collect();
         let mut closes = futures_util::stream::iter(cells.iter().cloned())
             .map(|cell| {
                 let runtime = self.clone();
@@ -1421,6 +1444,10 @@ impl RuntimeManager {
                     // Keep it registered until the final capture proves the
                     // stopped database position present in the bucket.
                     runtime.swap_out_cell(&cell.id, cell.epoch).await?;
+                    #[cfg(all(feature = "pglite", unix))]
+                    if runtime.postgres.stop(&cell.id, cell.epoch).await? {
+                        return anyhow::Ok(());
+                    }
                     for facet in runtime.facets.stopping(&cell.id, cell.epoch) {
                         replication.close_for_reload(&facet, cell.epoch).await?;
                         runtime.facets.stopped(&cell.id, cell.epoch, &facet);
@@ -1464,7 +1491,16 @@ impl RuntimeManager {
                 .map(|handle| (handle.residency.slot().clone(), handle.generation))
                 .collect()
         };
+        #[cfg(all(feature = "pglite", unix))]
+        let postgres = self.postgres.lookup(cell, epoch);
         for (slot, generation) in slots {
+            #[cfg(all(feature = "pglite", unix))]
+            if let Some(client) = postgres.as_ref() {
+                // The backend outlives a generation swap. Its serialized
+                // queue is the turn barrier for already dispatched SQL.
+                client.drain().await?;
+                continue;
+            }
             // Taking the isolate for this turn is the barrier: an event of
             // this cell either finished its turn before it or has not
             // started one, so closing its SQLite cannot land mid-handler.
@@ -1528,6 +1564,16 @@ impl RuntimeManager {
             .map(|(class, _)| class)
             .ok_or_else(|| anyhow!("cell scope has no class: {cell}"))?;
         let generation = self.generation();
+        #[cfg(all(feature = "pglite", unix))]
+        let postgres = self.postgres.lookup(&cell, epoch);
+        #[cfg(all(feature = "pglite", unix))]
+        let external = postgres.is_some();
+        #[cfg(not(all(feature = "pglite", unix)))]
+        let external = false;
+        anyhow::ensure!(
+            generation.pglite_scopes.contains(&cell) == external,
+            "SQL engine changed during activation"
+        );
         let configured = generation.cell_config(class);
         let retained_local = if fresh && configured.is_none() && self.replication.is_none() {
             let path = db_path.clone();
@@ -1611,33 +1657,42 @@ impl RuntimeManager {
         // The activation's own answer, not a guess from an absent handle: a
         // cell removed between restore and adoption must not be opened
         // plainly over a sparse or missing file.
-        let paged_vfs = match self.replication.as_ref() {
-            Some(replication) => match replication.ltx().activation_vfs(&cell, epoch) {
-                Ok(vfs) => vfs,
+        let (residency, alarm) = if external {
+            // Retain placement for the ordinary eviction and deployment
+            // lifecycle. This reserved cell has no SQLite connection.
+            (
+                residency,
+                cellar_logic::wake::AlarmSnapshot::without_wake(None),
+            )
+        } else {
+            let paged_vfs = match self.replication.as_ref() {
+                Some(replication) => match replication.ltx().activation_vfs(&cell, epoch) {
+                    Ok(vfs) => vfs,
+                    Err(error) => {
+                        startup_timing.emit("error", "storage_open");
+                        return Err(error);
+                    }
+                },
+                None => None,
+            };
+            let adopted = residency
+                .adopt(
+                    &cell,
+                    CellStorage {
+                        path: path_text(&db_path),
+                        epoch,
+                        replicated_wake: self.wake.is_some(),
+                        replicated: self.replication.is_some(),
+                        vfs: paged_vfs.as_deref(),
+                    },
+                )
+                .await;
+            match adopted {
+                Ok(adopted) => adopted,
                 Err(error) => {
                     startup_timing.emit("error", "storage_open");
                     return Err(error);
                 }
-            },
-            None => None,
-        };
-        let adopted = residency
-            .adopt(
-                &cell,
-                CellStorage {
-                    path: path_text(&db_path),
-                    epoch,
-                    replicated_wake: self.wake.is_some(),
-                    replicated: self.replication.is_some(),
-                    vfs: paged_vfs.as_deref(),
-                },
-            )
-            .await;
-        let (residency, alarm) = match adopted {
-            Ok(adopted) => adopted,
-            Err(error) => {
-                startup_timing.emit("error", "storage_open");
-                return Err(error);
             }
         };
         (self.alarm_observer)(cell.clone(), alarm);
@@ -1651,6 +1706,8 @@ impl RuntimeManager {
             cells.starting.insert(
                 cell.clone(),
                 CellHandle {
+                    #[cfg(all(feature = "pglite", unix))]
+                    postgres,
                     epoch,
                     generation: generation.id,
                     startup_us,
@@ -1750,6 +1807,12 @@ impl RuntimeManager {
             }
         }
         for handle in stopped {
+            #[cfg(all(feature = "pglite", unix))]
+            if handle.postgres.is_some() {
+                // No SQLite connection was adopted. The owner below joins
+                // the private backend after completing submitted work.
+                continue;
+            }
             // Give the cell back rather than shutting the isolate down: it
             // serves other cells. Taking the isolate for this turn is the
             // barrier — an event of this cell either finished its turn
@@ -1768,6 +1831,11 @@ impl RuntimeManager {
             // the isolate its place back — and what lets `retire` reclaim
             // the isolate once no cell is left in it.
             drop(handle);
+        }
+        #[cfg(all(feature = "pglite", unix))]
+        if self.postgres.stop(cell, epoch).await? {
+            self.facets.forget(cell, epoch);
+            return container;
         }
         // After the give-back, so the root cannot start another facet call,
         // and before the facet streams stop, so no write reaches a file that
@@ -1891,6 +1959,15 @@ impl RuntimeManager {
                 });
             }
         };
+        #[cfg(all(feature = "pglite", unix))]
+        if let Some(pg) = self.postgres_client(&cell)? {
+            anyhow::ensure!(
+                name.as_deref()
+                    .is_none_or(|db| crate::engine_api::sql_cell_scope(db) == cell),
+                "PostgreSQL database scope mismatch"
+            );
+            return pg.operator(&method, body).await;
+        }
         let AdmittedCellRequest {
             affiliation,
             permit,
@@ -2388,6 +2465,41 @@ impl RuntimeManager {
             lifetime: lifetime.clone(),
             completed: false,
         });
+        #[cfg(all(feature = "pglite", unix))]
+        if let Some(pg) = self.postgres_client(&cell)? {
+            anyhow::ensure!(
+                name.as_deref()
+                    .is_some_and(|db| crate::engine_api::sql_cell_scope(db) == cell),
+                "PostgreSQL database scope mismatch"
+            );
+            let _reservation = reservation;
+            let _retire = RequestCancellationGuard::new(cancellation.clone());
+            let request = pg.rpc(&method, args, deadline_ms);
+            let result = if let Some(lifetime) = &cancellation {
+                let disconnect = async move {
+                    if let Some(receiver) = cancel {
+                        if receiver.await.is_ok() {
+                            return;
+                        }
+                    }
+                    std::future::pending::<()>().await
+                };
+                // Dropping the receiver withdraws waiting work. Once a
+                // transaction starts the owner finishes its proof separately.
+                asyncrt::select_biased! {
+                    "revoked PostgreSQL requests must leave admission before execution";
+                    _=lifetime.authority.cancelled()=>Err(crate::application::rpc::Failure::new(crate::application::rpc::Code::Cancelled).into()),
+                    result=request=>result,
+                    _=disconnect=>Err(anyhow!("the client disconnected during PostgreSQL dispatch")),
+                }
+            } else {
+                request.await
+            };
+            if let Some(registration) = registration.as_mut() {
+                registration.complete();
+            }
+            return result;
+        }
         let (reply, receive) = tokio::sync::oneshot::channel();
         let job = CellJob::Rpc {
             cancellation: cancellation
@@ -2574,6 +2686,19 @@ impl RuntimeManager {
     }
 
     /// The isolate a published cell's events run in.
+    #[cfg(all(feature = "pglite", unix))]
+    fn postgres_client(&self, cell: &str) -> anyhow::Result<Option<crate::postgres::Client>> {
+        if !cell.starts_with(crate::deploy::SQL_CLASS) {
+            return Ok(None);
+        }
+        let cells = self.cells.lock().expect("cell registry poisoned");
+        let handle = cells
+            .published
+            .get(cell)
+            .context("cell runtime is not published")?;
+        Ok(handle.postgres.clone())
+    }
+
     fn cell_isolate(&self, cell: &str) -> anyhow::Result<crate::pool::Affiliation> {
         // The affiliation is taken UNDER the registry lock, while the
         // cell's Residency provably pins the slot, and it is held by the

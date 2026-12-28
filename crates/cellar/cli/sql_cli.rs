@@ -148,7 +148,7 @@ pub async fn run(arguments: Vec<String>) -> anyhow::Result<()> {
                     .with_context(|| format!("read {}", file.display()))?,
                 (None, None) => unreachable!("parse refuses neither --command nor --file"),
             };
-            let result = database.exec(&source).await?;
+            let result = database.exec(&source, declaration).await?;
             // The rows, not only the count: an operator running a SELECT is
             // asking for its result, and `wrangler sql execute` prints it.
             for (index, set) in result
@@ -231,9 +231,7 @@ pub async fn run(arguments: Vec<String>) -> anyhow::Result<()> {
                 return out.finish();
             }
             for migration in pending {
-                database
-                    .apply(&migration, &declaration.migrations_table)
-                    .await?;
+                database.apply(&migration, declaration).await?;
                 // Applying is an action, not data: its progress belongs on
                 // stderr so a redirect of the listing stays parseable.
                 note!("Applied {}", migration.name);
@@ -251,7 +249,16 @@ struct Migration {
 /// One entrance into the fleet: a node's address and the identity a request
 /// to it must be signed for.
 impl Reachable {
-    async fn exec(&self, source: &str) -> anyhow::Result<Value> {
+    async fn exec(
+        &self,
+        source: &str,
+        declaration: &crate::deploy::SqlDeclaration,
+    ) -> anyhow::Result<Value> {
+        if declaration.engine == crate::application::sql::Engine::Pglite {
+            return self
+                .call(serde_json::json!({"engine":"pglite","exec":{"sql":source}}))
+                .await;
+        }
         // `rows: true` is the CLI's difference from the Worker binding's
         // exec(): the operator asked to see the result, not only the count.
         self.call(serde_json::json!({ "exec": { "sql": source, "rows": true } }))
@@ -274,9 +281,13 @@ impl Reachable {
             )
         })?;
         let on_disk = read_migrations(directory)?;
-        let history = self
-            .call(serde_json::json!({"migrations": {"table": declaration.migrations_table}}))
-            .await?;
+        let history = if declaration.engine == crate::application::sql::Engine::Pglite {
+            self.call(serde_json::json!({"engine":"pglite","migrations":{}}))
+                .await?
+        } else {
+            self.call(serde_json::json!({"migrations": {"table": declaration.migrations_table}}))
+                .await?
+        };
         let applied = history
             .get("names")
             .and_then(Value::as_array)
@@ -297,7 +308,17 @@ impl Reachable {
     /// the name reaches the bookkeeping row as a bound parameter, and a file
     /// that ends in a comment or an unterminated statement is refused by the
     /// cell rather than repaired by a guess here.
-    async fn apply(&self, migration: &Migration, table: &str) -> anyhow::Result<()> {
+    async fn apply(
+        &self,
+        migration: &Migration,
+        declaration: &crate::deploy::SqlDeclaration,
+    ) -> anyhow::Result<()> {
+        if declaration.engine == crate::application::sql::Engine::Pglite {
+            self.call(serde_json::json!({"engine":"pglite","migrate":{"name":migration.name,"sql":migration.sql}})).await
+                .with_context(||format!("apply {}",migration.name))?;
+            return Ok(());
+        }
+        let table = &declaration.migrations_table;
         self.call(serde_json::json!({
             "migrate": { "name": migration.name, "sql": migration.sql, "table": table },
         }))

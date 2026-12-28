@@ -110,6 +110,8 @@ name = "python-fastapi-deployment"
 path = "../../examples/python-fastapi/deploy.rs"
 
 [features]
+# The pinned native library is linked only into the separate helper.
+pglite = ["dep:cellar-pglite"]
 # Enables exact reply-loss and archive-settlement probes for qualification.
 qualification-sql-reply-loss = []
 
@@ -123,6 +125,7 @@ bytes.workspace = true
 cellar-egress.workspace = true
 cellar-logic.workspace = true
 cellar-native.workspace = true
+cellar-pglite = { workspace = true, optional = true }
 cellar-ltx = { workspace = true, features = ["s3"] }
 encoding_rs.workspace = true
 ed25519-dalek.workspace = true

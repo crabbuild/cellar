@@ -95,6 +95,9 @@ pub mod drain_token;
 pub mod engine_api;
 #[path = "cli/environment.rs"]
 pub mod env_vars;
+#[cfg(all(feature = "pglite", unix))]
+#[path = "durability/postgres/mod.rs"]
+mod postgres;
 #[path = "cli/sql_cli.rs"]
 pub mod sql_cli;
 #[cfg(cellar_internal_tests)]

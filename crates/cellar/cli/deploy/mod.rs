@@ -1188,6 +1188,7 @@ pub struct SqlProject {
 }
 
 pub struct SqlDeclaration {
+    pub engine: crate::application::sql::Engine,
     pub database_name: String,
     /// Cloudflare's stable resource ID when present, otherwise the database
     /// name for a cellar-only project.
@@ -1223,7 +1224,7 @@ pub fn read_sql_project(given: Option<PathBuf>) -> anyhow::Result<SqlProject> {
         .as_object()
         .ok_or_else(|| anyhow!("{} is not a JSON object", path.display()))?;
     if object.contains_key("primary") {
-        return Ok(native_sql_project(&root, object));
+        return native_sql_project(&root, object);
     }
     object
         .get("name")
@@ -1264,7 +1265,12 @@ pub fn read_sql_project(given: Option<PathBuf>) -> anyhow::Result<SqlProject> {
                 }
                 Some(_) => bail!("sql database {name:?} has a non-string `migrations_dir`"),
             };
+            anyhow::ensure!(
+                entry.get("engine").is_none_or(|v| v == "sqlite"),
+                "only native Rust projects support PGlite"
+            );
             databases.push(SqlDeclaration {
+                engine: crate::application::sql::Engine::Sqlite,
                 database_name: name.to_string(),
                 database_identity,
                 migrations_dir: Some(migrations_dir),
@@ -1311,33 +1317,73 @@ pub fn read_sql_project(given: Option<PathBuf>) -> anyhow::Result<SqlProject> {
     Ok(SqlProject { databases: unique })
 }
 
-/// The SQL bindings of a native `project.json`. A binding names only its
-/// `database_id`, so that is also the name an operator types. The format has
-/// no `migrations_dir`: `migrations/` belongs to the project's one database,
-/// and to none of them if there are several.
-fn native_sql_project(root: &Path, project: &serde_json::Map<String, Value>) -> SqlProject {
-    let cohosted = project.get("cohosted").and_then(Value::as_array);
-    let identities: std::collections::BTreeSet<_> = project
+/// A PostgreSQL database has an independent migration directory. Resolve
+/// aliases before deciding whether a default directory is unambiguous.
+fn native_sql_project(
+    root: &Path,
+    project: &serde_json::Map<String, Value>,
+) -> anyhow::Result<SqlProject> {
+    use crate::application::sql::Engine;
+    let bindings = project
         .get("primary")
         .into_iter()
-        .chain(cohosted.into_iter().flatten())
-        .filter_map(|application| application.get("bindings")?.as_array())
+        .chain(
+            project
+                .get("cohosted")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten(),
+        )
+        .filter_map(|app| app.get("bindings")?.as_array())
         .flatten()
-        .filter(|binding| binding.get("type").and_then(Value::as_str) == Some("sql"))
-        .filter_map(|binding| binding.get("database_id")?.as_str())
-        .collect();
-    let migrations_dir = (identities.len() == 1).then(|| root.join("migrations"));
-    SqlProject {
-        databases: identities
-            .into_iter()
-            .map(|identity| SqlDeclaration {
-                database_name: identity.to_owned(),
-                database_identity: identity.to_owned(),
-                migrations_dir: migrations_dir.clone(),
-                migrations_table: cellar_native::sql::MIGRATIONS_TABLE.to_string(),
+        .filter(|binding| binding["type"] == "sql")
+        .cloned()
+        .collect::<Vec<_>>();
+    let pg = crate::protocol::pglite_databases(&bindings)?;
+    let mut databases = std::collections::BTreeMap::new();
+    for binding in &bindings {
+        let id = binding["database_id"]
+            .as_str()
+            .context("native SQL binding requires database_id")?;
+        let directory = binding
+            .get("migrations_dir")
+            .map(|value| {
+                let path = value.as_str().context("invalid migrations_dir")?;
+                Ok::<_, anyhow::Error>(root.join(project_relative_path(path, "migrations_dir")?))
             })
-            .collect(),
+            .transpose()?;
+        if let Some(prior) = databases.insert(id.to_owned(), directory.clone()) {
+            anyhow::ensure!(
+                prior == directory,
+                "database {id} aliases disagree on migrations_dir"
+            );
+        }
     }
+    let sqlite_count = databases.len() - pg.len();
+    let databases = databases
+        .into_iter()
+        .map(|(id, directory)| {
+            let postgres = pg.contains(&id);
+            SqlDeclaration {
+                engine: if postgres {
+                    Engine::Pglite
+                } else {
+                    Engine::Sqlite
+                },
+                database_name: id.clone(),
+                database_identity: id,
+                migrations_dir: directory.or_else(|| {
+                    if postgres {
+                        (pg.len() == 1).then(|| root.join("migrations-postgres"))
+                    } else {
+                        (sqlite_count == 1).then(|| root.join("migrations"))
+                    }
+                }),
+                migrations_table: cellar_native::sql::MIGRATIONS_TABLE.to_string(),
+            }
+        })
+        .collect();
+    Ok(SqlProject { databases })
 }
 
 /// A path may name the config itself or the directory holding it; with no
@@ -1554,6 +1600,10 @@ fn read_project(path: &Path, root: &Path, overrides: &VarOverrides) -> anyhow::R
         bail!("`{class}` is a runtime class; rename the Durable Object class");
     }
     for database in sql_databases {
+        anyhow::ensure!(
+            database.get("engine").is_none_or(|v| v == "sqlite"),
+            "only native Rust projects support PGlite"
+        );
         let binding = database
             .get("binding")
             .and_then(Value::as_str)

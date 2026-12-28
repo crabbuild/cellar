@@ -85,6 +85,7 @@ pub struct WorkerConfig {
     /// `sql_databases`: (environment name, stable database identity). The
     /// identity addresses the cell that holds the database; see [[sql]].
     pub(crate) sql_bindings: Vec<(String, String)>,
+    pub(crate) pglite_scopes: Arc<std::collections::BTreeSet<String>>,
     /// `kv_namespaces`: (environment name, namespace identity). The identity is
     /// the config's `id` verbatim, and it addresses the namespace's cells; see
     /// [[kv]].
@@ -198,6 +199,7 @@ impl WorkerConfig {
             )),
             source_recovery: false,
             native_application: None,
+            pglite_scopes: Arc::default(),
             src,
             main_module_name: ENTRY_MODULE_NAME.to_string(),
             script_name,

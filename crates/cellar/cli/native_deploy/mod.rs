@@ -237,6 +237,7 @@ impl ApplicationConfig {
             host_protocol: NATIVE_HOST_PROTOCOL,
             application_version: self.application_version.clone(),
             artifacts,
+            pglite_databases: crate::protocol::pglite_databases(&bindings)?,
             python: Vec::new(),
             node: Vec::new(),
         };
@@ -258,6 +259,15 @@ impl ApplicationConfig {
             required_features: vec![FEATURE_NATIVE_V1.into()],
             raw_metadata: metadata.into(),
         };
+        if manifest
+            .native
+            .as_ref()
+            .is_some_and(|n| !n.pglite_databases.is_empty())
+        {
+            manifest
+                .required_features
+                .push(crate::protocol::FEATURE_PGLITE_V1.into());
+        }
         for (kind, feature) in [
             ("sql", crate::protocol::FEATURE_SQL_V1),
             ("kv", crate::protocol::FEATURE_KV_V1),
@@ -369,6 +379,14 @@ impl Package {
                 "native manifest deployment identity mismatch"
             );
         }
+        let bindings = std::iter::once(&self.primary)
+            .chain(&self.cohosted)
+            .filter_map(|manifest| manifest.raw_metadata["bindings"].as_array())
+            .flatten()
+            .filter(|binding| binding["type"] == "sql")
+            .cloned()
+            .collect::<Vec<_>>();
+        crate::protocol::pglite_databases(&bindings)?;
         Ok(())
     }
 

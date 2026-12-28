@@ -65,7 +65,7 @@ pub(crate) struct NativeWorker {
     activations: HashMap<String, Arc<Activation>>,
     facets: HashMap<String, Arc<crate::application::FacetContext>>,
     vars: Arc<HashMap<String, String>>,
-    sql_bindings: Arc<HashMap<String, String>>,
+    sql_bindings: Arc<HashMap<String, crate::application::sql::Database>>,
     kv_bindings: Arc<HashMap<String, String>>,
     queue_bindings: Arc<HashMap<String, crate::application::queue::Producer>>,
     workflow_bindings: Arc<HashMap<String, crate::application::workflow::Workflow>>,
@@ -279,7 +279,23 @@ impl NativeWorker {
         let raft_cell_classes = Arc::new(raft_cell_classes);
         let registry = Arc::new(ContextRegistry::default());
         let vars = Arc::new(config.vars.iter().cloned().collect());
-        let sql_bindings = Arc::new(config.sql_bindings.iter().cloned().collect());
+        let sql_bindings = Arc::new(
+            config
+                .sql_bindings
+                .iter()
+                .map(|(name, id)| {
+                    let mut db = crate::application::sql::Database::new(id.clone());
+                    if !config.pglite_scopes.is_empty()
+                        && config
+                            .pglite_scopes
+                            .contains(&crate::engine_api::sql_cell_scope(id))
+                    {
+                        db.engine = crate::application::sql::Engine::Pglite;
+                    }
+                    (name.clone(), db)
+                })
+                .collect(),
+        );
         let kv_bindings = Arc::new(config.kv_bindings.iter().cloned().collect());
         let workflow_bindings = Arc::new(
             config

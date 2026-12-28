@@ -43,6 +43,7 @@ flowchart LR
 | Design | It explains | Status |
 | --- | --- | --- |
 | [Fleet durability](fleet-durability.md) | Replying after follower disks hold a write | Implemented |
+| [Optional PGlite databases](pglite-wal.md) | Selecting PostgreSQL per SQL binding and proving writes through physical WAL | Experimental |
 | [Multi-Raft](multi-raft/README.md) | When to choose quorum durability, and how to use it | Experimental |
 | [Cell groups](multi-raft/cell-groups.md) | How many cells share one Raft group | Experimental |
 | [Primitives on shared groups](multi-raft/primitives.md) | How alarms, queues, sockets and containers survive a leader change | Experimental |
@@ -57,7 +58,6 @@ flowchart LR
 | --- | --- | --- |
 | [Mounted filesystem](mounted-filesystem.md) | Opening a cell's files through an operating system mount | Proposed |
 | [Cloud deployment](cloud-deployment.md) | Provisioning and autoscaling nodes on any cloud | Proposed |
-| [Optional PGlite databases](pglite-wal.md) | Selecting PostgreSQL per SQL binding and proving writes through physical WAL | Proposed |
 
 [Decision records](../adr/README.md) hold the constraints that outlive one design. The
 [documentation standard](../25-documentation-maintenance.md#write-a-design-document)
