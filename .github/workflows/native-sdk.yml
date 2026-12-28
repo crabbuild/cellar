@@ -372,6 +372,7 @@ jobs:
             --ignored --exact multi_chunk_volume_survives_restart_and_restore | tee "$RUNNER_TEMP/volumes.log"
           grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/volumes.log"
       - name: Recover through an isolated worker on the surviving fleet node
+        id: fleet
         env:
           CELLAR_LINUX_TEST_WORKER: ${{ github.workspace }}/target/debug/examples/unkernel-worker
           CELLAR_LINUX_TEST_CACHE: ${{ runner.temp }}/fleet-worker-cache
@@ -384,6 +385,25 @@ jobs:
             --ignored --nocapture --exact workspaces::managed::managed_sandbox_recovers_after_fencing_and_reclaims_idle_capacity 2>&1 \
             | tee "$RUNNER_TEMP/managed-sandbox.log"
           grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/managed-sandbox.log"
+      - name: Trace a failed synthetic worker session on the verification branch
+        if: failure() && steps.fleet.outcome == 'failure'
+        env:
+          CELLAR_LINUX_TEST_WORKER: ${{ github.workspace }}/target/debug/examples/unkernel-worker
+          CELLAR_LINUX_TEST_CACHE: ${{ runner.temp }}/fleet-worker-cache
+          CELLAR_LINUX_LEASE_STORE: ${{ runner.temp }}/trace-leases.sqlite
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Rebuild only after failure. Keep diagnostics out of shipped workers.
+          sed -i 's/\.stderr(Stdio::null())/.stderr(Stdio::inherit())/' crates/cellar-container/unkernel/worker/mod.rs
+          sed -i '/let body = Action {/i\        eprintln!("managed {name} {:?}", std::mem::discriminant(&command));' crates/cellar-container/tests/support/managed.rs
+          sed -i '/let image = Image::compile_cached_with_cpus(.*kernel.*cache, cpus)?;/a\    eprintln!("companion cached={}", image.cache_hit());' examples/native-unkernel/worker.rs
+          cargo build --locked -p cellar-main -p cellar-container --features cellar-container/unkernel-component-probe --example unkernel-component \
+            --bin cellar --bin cellar-sandboxd --example unkernel-sandbox --example unkernel-worker
+          cargo test --locked -p cellar-container --features unkernel-wasmtime --test unkernel -- \
+            --ignored --nocapture --exact workspaces::managed::managed_sandbox_recovers_after_fencing_and_reclaims_idle_capacity 2>&1 \
+            | tee "$RUNNER_TEMP/managed-sandbox-trace.log"
+          grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/managed-sandbox-trace.log"
       - name: Check admission bounds and dropped-call accounting
         run: |
           cargo test --locked -p cellar-container --features unkernel-wasmtime --lib -- \
