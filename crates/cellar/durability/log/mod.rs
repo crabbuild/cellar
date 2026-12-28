@@ -8298,6 +8298,16 @@ impl NodeLogManager {
                 // A BUCKET read on purpose: the hazard is a peer's
                 // recovery CAS fencing this record, which the
                 // in-process copy cannot see.
+                //
+                // The hazard of this node's own seal is in process. It lists
+                // the bundles after it sets `closing`, so its list holds this
+                // one only if the PUT ended before. A flush that began just
+                // before `closing` can end after the list. Crediting it would
+                // acknowledge rows that the sealed record calls complete, so
+                // they take the per-cell path instead.
+                if self.closing.load(Ordering::SeqCst) {
+                    return BundleOutcome::Retry;
+                }
                 let credit = log_tier::bundle_credit_allowed(
                     read_record(&self.bucket, &self.session)
                         .await

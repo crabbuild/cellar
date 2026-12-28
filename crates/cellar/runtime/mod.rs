@@ -1708,18 +1708,21 @@ impl RuntimeManager {
         // No facet opens once the stop begins. The facet loop below stops the
         // streams that opened before, and those whose open already ran.
         self.facets.begin_stop(cell, epoch);
-        if let Some(engine) = crate::container::engine_if_ready() {
-            // Only an idle eviction keeps the cell on this node, so only it
-            // keeps the container: the next activation here reconnects.
-            let release = match &mode {
-                StopMode::Evict {
-                    preserve_local: true,
-                    ..
-                } => crate::container::Release::Keep,
-                _ => crate::container::Release::Destroy,
-            };
-            engine.release(cell, release).await?;
-        }
+        let container = match crate::container::engine_if_ready() {
+            Some(engine) => {
+                // Only an idle eviction keeps the cell on this node, so only it
+                // keeps the container: the next activation here reconnects.
+                let release = match &mode {
+                    StopMode::Evict {
+                        preserve_local: true,
+                        ..
+                    } => crate::container::Release::Keep,
+                    _ => crate::container::Release::Destroy,
+                };
+                engine.release(cell, release).await
+            }
+            None => Ok(()),
+        };
         let mut stopped = Vec::new();
         {
             let mut cells = self.cells.lock().expect("cell registry poisoned");
@@ -1768,6 +1771,13 @@ impl RuntimeManager {
         crate::host_facets::release_root_facets(cell, epoch, crate::host_facets::RootRelease::Stop)
             .await
             .map_err(anyhow::Error::msg)?;
+        // The caller stops the cell again, or restarts it in place. Neither
+        // may find the old runtime, so a container that stays reports itself
+        // only now, and the restarted root opens its facets again.
+        if let Err(error) = container {
+            self.facets.resume(cell, epoch);
+            return Err(error);
+        }
         let Some(replication) = &self.replication else {
             self.facets.forget(cell, epoch);
             return Ok(());

@@ -658,6 +658,84 @@ async fn dead_leader_sweep_retries_its_own_failed_recovery_at_once() -> anyhow::
     .await
 }
 
+/// The seal lists the bundles only after it began to close the log. An upload
+/// that ends later can be missing from the list, so it proves nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upload_that_outlives_the_start_of_a_close_is_not_credited() -> anyhow::Result<()> {
+    use cellar_ltx::{bundle, ltx, TXID};
+    let flushed = |txid| {
+        let header = ltx::Header {
+            version: ltx::VERSION,
+            flags: ltx::HEADER_FLAG_NO_CHECKSUM,
+            page_size: 4096,
+            commit: 1,
+            min_txid: TXID(txid),
+            max_txid: TXID(txid),
+            ..Default::default()
+        };
+        anyhow::Ok(vec![bundle::BundleEntry {
+            cell: "Counter:late".into(),
+            cell_epoch: 1,
+            txid,
+            bytes: ltx::encode_file(&header, &[(1, vec![0; 4096])], 0)?,
+        }])
+    };
+    with_throttled_log(async |manager, throttle| {
+        let (node, lineage, generation) = session_parts(&manager.session)?;
+        let mut lease = tombstone(node, lineage);
+        lease.generation = generation.into();
+        let open = crate::ownership_store::NodeLogWire {
+            state: "open".into(),
+            ..sealed_log()
+        };
+        install_shipper(manager, log_from_wire(&open)?);
+        lease.log = Some(open);
+        manager
+            .bucket
+            .put(&lease_key(node), serde_json::to_vec(&lease)?)
+            .await?;
+        let outcome = manager.put_bundle(flushed(1)?).await;
+        anyhow::ensure!(matches!(outcome, BundleOutcome::Credited));
+
+        throttle.config_mut(|cfg| cfg.wait_put_per_call = std::time::Duration::from_millis(300));
+        let close = async {
+            crate::asyncrt::sleep(std::time::Duration::from_millis(50)).await;
+            manager.closing.store(true, Ordering::SeqCst);
+        };
+        let (outcome, ()) =
+            futures_util::future::join(manager.put_bundle(flushed(2)?), close).await;
+        anyhow::ensure!(
+            matches!(outcome, BundleOutcome::Retry),
+            "a closing log took credit for a late bundle"
+        );
+        Ok(())
+    })
+    .await
+}
+
+/// A flush needs an ensemble only for its epoch, so this one has no members.
+fn install_shipper(manager: &NodeLogManager, record: log_tier::LogRecord) {
+    *manager.inner.lock().unwrap() = Some(Arc::new(FleetShipper {
+        transport_budget: manager.transport_budget.clone(),
+        eligible_until: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
+        followers: manager.followers,
+        node: manager.session.clone(),
+        transport: manager.transport.clone(),
+        live_log: manager.live_log.clone(),
+        activated: Default::default(),
+        epoch: record.epoch,
+        record,
+        members: Vec::new(),
+        lanes: Vec::new(),
+        pipeline: 1,
+        seq: Default::default(),
+        degraded: Default::default(),
+        outstanding: Default::default(),
+        policy: manager.policy.clone(),
+        stream: None,
+    }));
+}
+
 #[test]
 fn saturation_retains_index_charges_until_gc() {
     let budget = WorkPool::new(512);
