@@ -6,6 +6,7 @@ import { href, type Item, type Article } from "./model";
 import data from "../.generated/index-data.json";
 
 export const sha = data.sha;
+export const bindingCommands = data.bindingCommands;
 export const pages = data.pages as Item[];
 const source = loader({
   baseUrl: "/docs",

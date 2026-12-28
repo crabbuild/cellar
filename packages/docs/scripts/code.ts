@@ -19,6 +19,7 @@ const adapters: Excerpts = {
   Rust: "rustUpdate",
   Python: "pyUpdate",
   TypeScript: "tsUpdate",
+  JavaScript: "jsUpdate",
 };
 const raft: Excerpts = {
   Command: "increment",
@@ -234,12 +235,16 @@ const guides: Record<string, Excerpts> = {
     FastAPI: "fastapi",
   },
   "languages/javascript": {
-    Counter: "jsCounter",
+    Counter: "jsUpdate",
     V8: "javascript",
     Node: "node",
-    Conflicts: "tsUpdate",
+    Routing: "jsRoute",
   },
-  "languages/typescript": { Routing: "tsRoute", Storage: "tsUpdate" },
+  "languages/typescript": {
+    Routing: "tsRoute",
+    Storage: "tsUpdate",
+    Counter: "typedCounter",
+  },
   durability: { Ordinary: "sources", Raft: "stronger" },
   "durability/local": counter,
   "durability/bucket": { Ownership: "gate", Timeout: "proof" },
@@ -439,6 +444,27 @@ export function panels({ slug, section }: Item, sha: string) {
         ),
       );
     }
+  }
+  // Append to keep existing example and project-file bookmarks stable.
+  if (selection === bindings)
+    result.push(readExcerpt("jsRoute", "JavaScript", sha));
+  if (selection === primitive.streams || slug === "build/streaming") {
+    result.push(
+      readExcerpt("pyStream", "Python SSE", sha),
+      readExcerpt("tsStream", "TypeScript SSE", sha),
+      readExcerpt("jsStream", "JavaScript SSE", sha),
+    );
+  }
+  if (
+    selection === primitive.websocket ||
+    slug === "build/streaming" ||
+    slug === "examples/streaming"
+  ) {
+    result.push(
+      readExcerpt("pySocket", "Python WebSocket", sha),
+      readExcerpt("tsSocket", "TypeScript WebSocket", sha),
+      readExcerpt("jsSocket", "JavaScript WebSocket", sha),
+    );
   }
   return result;
 }

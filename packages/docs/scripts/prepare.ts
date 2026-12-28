@@ -25,7 +25,7 @@ import { systems } from "../content/systems.ts";
 import { articleFlows } from "../content/article-flows.ts";
 import { inlineFlows } from "../content/inline-flows.ts";
 import { formatReading, groupTopics, expandable } from "./reading.ts";
-import { quickstarts } from "./quickstarts.ts";
+import { bindingCommands, quickstarts } from "./quickstarts.ts";
 import { panels } from "./code.ts";
 import { architecture } from "../content/architecture.ts";
 import { referenceFor, type DiagramReference } from "./diagram-references.ts";
@@ -711,7 +711,11 @@ const pages = entries.map(
     source,
   }),
 );
-write(".generated/index-data.json", { pages, sha });
+write(".generated/index-data.json", {
+  pages,
+  sha,
+  bindingCommands: bindingCommands(entries),
+});
 write("public/search/index.json", search);
 for (const [id, records] of Object.entries(details)) {
   // Split the large engineering archive into bounded, independently fetchable files.

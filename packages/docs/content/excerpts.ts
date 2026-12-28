@@ -115,7 +115,19 @@ export const excerpts = {
     "                )",
     "The update succeeds only if the stored count still matches the snapshot.",
   ],
-  jsCounter: [
+  jsRoute: [
+    "examples/bindings/app.js",
+    "  const [, binding, name] = route;",
+    "  });",
+    "Check the binding and name, then forward the request to the cell that owns the count.",
+  ],
+  jsUpdate: [
+    "examples/bindings/app.js",
+    "      try {",
+    "      count += 1;",
+    "Apply the increment only if the snapshot still matches. A lost response leaves the outcome unknown.",
+  ],
+  typedCounter: [
     "examples/javascript/app.ts",
     "      const amount = Amount.parse(req.json());",
     "      return jsonResponse({count: count + amount});",
@@ -330,6 +342,42 @@ export const excerpts = {
     "fn progress(context: &Context) -> Result<Output> {",
     "    ))\n}",
     "Connect a bounded producer to the HTTP response. Await each chunk and explicitly finish the writer.",
+  ],
+  pyStream: [
+    "examples/streaming/app.py",
+    "async def progress():",
+    '    yield sse_event("complete", event="done")',
+    "Yield three progress events and a final completion event. Event IDs belong to this response.",
+  ],
+  jsStream: [
+    "examples/streaming/app.js",
+    "async function* progress() {",
+    "}",
+    "Send each progress event as it becomes available, then signal completion.",
+  ],
+  tsStream: [
+    "examples/streaming/app.ts",
+    "async function* progress() {",
+    "}",
+    "The SDK encodes each yielded value as a server-sent event for this response.",
+  ],
+  pySocket: [
+    "examples/streaming/app.py",
+    "    async def websocket_message(self, event, ctx):",
+    '        await ctx.websocket(event["id"]).send(event["data"])',
+    "Use the current callback context to update the message count and echo the frame.",
+  ],
+  jsSocket: [
+    "examples/streaming/app.js",
+    "  async websocket_message(event, ctx) {",
+    "  }",
+    "Save the message count before echoing the frame through the socket identified by the event.",
+  ],
+  tsSocket: [
+    "examples/streaming/app.ts",
+    "  async websocket_message(",
+    "  }",
+    "Check the stored count, sync the update and send the frame using the current callback context.",
   ],
   socket: [
     "examples/wsecho/main.rs",

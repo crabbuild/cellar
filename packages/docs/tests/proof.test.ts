@@ -10,7 +10,8 @@ import { exercises } from "../content/exercises.ts";
 import { readExcerpt, panels } from "../scripts/code.ts";
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { quickstarts } from "../scripts/quickstarts.ts";
+import { languages } from "../content/languages.ts";
+import { bindingCommands, quickstarts } from "../scripts/quickstarts.ts";
 import { entries } from "../scripts/inventory.ts";
 import { primitives } from "../content/primitives.ts";
 import { recipes } from "../content/paths.ts";
@@ -204,4 +205,50 @@ test("each primitive starts with a short operation from the linked code tab", ()
     assert.ok(compact(first.code).includes(compact(sample[1])), item.slug);
     assert.match(item.md, /\(#example-code-0\)/);
   }
+});
+
+test("each homepage language has matching handlers, primitives and a runnable project", () => {
+  const commands = bindingCommands(entries);
+  const samples = (slug: string) =>
+    panels(
+      entries.find((e) => e.slug === slug)!,
+      "test",
+    );
+  const handlers = samples("languages");
+  assert.deepEqual(
+    handlers.map((p) => p.label),
+    languages.map((l) => l.name),
+  );
+  languages.forEach(({ name, project, syntax }, index) => {
+    const handler = handlers[index];
+    assert.equal(handler.language, syntax);
+    assert.equal(
+      samples("languages/" + name.toLowerCase())[0].language,
+      syntax,
+    );
+    for (const slug of [
+      "primitives/cells",
+      "primitives/streams",
+      "primitives/websocket",
+    ]) {
+      assert.ok(
+        samples(slug).some((p) => p.language === syntax),
+        slug + " needs " + name,
+      );
+    }
+    const file = "examples/bindings/project-" + project + ".json";
+    const config = JSON.parse(readFileSync("../../" + file, "utf8"));
+    assert.ok(commands[index].includes("dev " + file + " --no-watch"));
+    const syntaxCheck = spawnSync("sh", ["-n"], {
+      input: commands[index],
+      encoding: "utf8",
+    });
+    assert.equal(syntaxCheck.status, 0, syntaxCheck.stderr);
+    const bindings = config.primary.bindings;
+    for (const id of ["COUNTERS", "COUNTER_ALIAS"])
+      assert.equal(
+        bindings.find((b: { name: string }) => b.name === id)?.class_name,
+        "Counter",
+      );
+  });
 });

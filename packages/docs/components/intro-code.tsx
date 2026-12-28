@@ -1,31 +1,35 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+"use client";
 import { Terminal } from "lucide-react";
 import { CopyButton } from "./copy";
+import { languages } from "@/content/languages";
+import { useLanguage } from "./home-language";
 
-const commands = [
-  [
-    "Start from the repository root",
-    "cargo run -p cellar-main --bin cellar --locked -- " +
-      String.fromCharCode(92) +
-      "\n  dev examples/native-counter/project.json",
-    "Wait for the server to print ready.",
-  ],
-  [
-    "Write to alpha in a second terminal",
-    "curl -sS -X POST http://127.0.0.1:9876/counters/alpha\ncurl -sS http://127.0.0.1:9876/counters/beta",
-    "With fresh state, alpha returns 1 and beta returns 0.",
-  ],
-  [
-    "Restart the server and read alpha",
-    "curl -sS http://127.0.0.1:9876/counters/alpha",
-    'After the restart, alpha still returns {"count":1}.',
-  ],
-];
-
-export function IntroCode() {
+export function IntroCode({ commands }: { commands: string[] }) {
+  const { language } = useLanguage();
+  const steps = [
+    [
+      "Start the " + language.name + " counter from the repository root",
+      commands[languages.indexOf(language)],
+      language.needs + " Wait for the server to print ready.",
+    ],
+    [
+      "Write to alpha in a second terminal",
+      "curl -sS -X POST http://127.0.0.1:9876/bindings/COUNTERS/alpha\ncurl -sS http://127.0.0.1:9876/bindings/COUNTERS/beta",
+      "With fresh state, alpha returns a count of 1 and beta returns 0.",
+    ],
+    [
+      "Restart the server and read alpha through its alias",
+      "curl -sS http://127.0.0.1:9876/bindings/COUNTER_ALIAS/alpha",
+      "Both bindings reach the same Counter cell. Its count is still 1.",
+    ],
+  ];
   return (
-    <ol className="terminal" aria-label="Run the native counter">
-      {commands.map(([label, command, detail]) => (
+    <ol
+      className="terminal"
+      aria-label={"Run the " + language.name + " counter"}
+    >
+      {steps.map(([label, command, detail]) => (
         <li key={label}>
           <div className="row">
             <Terminal size={16} aria-hidden /> {label}

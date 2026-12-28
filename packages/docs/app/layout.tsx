@@ -16,11 +16,11 @@ import "./controls.css";
 export const metadata: Metadata = {
   metadataBase: new URL(origin),
   title: {
-    default: "Cellar — Durable cells for Rust",
+    default: "Cellar — Build apps with stateful cells",
     template: "%s · Cellar",
   },
   description:
-    "Cellar is an open-source Rust framework and control plane for building large-scale distributed applications with cell-based architecture.",
+    "Build stateful applications in Rust, Python, TypeScript or JavaScript. Cellar routes requests to named cells, each with its own SQLite database.",
   icons: { icon: "/cellar.svg" },
 };
 export default function Layout({ children }: { children: React.ReactNode }) {

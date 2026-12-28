@@ -1,15 +1,15 @@
 # Languages and runtimes
 
-Compare native Rust handlers with trusted Python and JavaScript code hosted by Cellar.
+Write handlers in Rust, Python, TypeScript or JavaScript. Compare the same counter in all four languages.
 
-The native host owns routing, activation, state and output proof across these application models.
+Cellar handles routing, activation and durability in the native host. TypeScript compiles to JavaScript before it runs.
 
 | Path | Packaging boundary | Best starting point |
 | --- | --- | --- |
 | [Rust](rust.md) | Compiled application and registered factories | [Native counter](../../../../examples/native-counter/README.md) |
 | [Python](python.md) | Embedded CPython and verified dependency environment | [FastAPI orders](../../../../examples/python-fastapi/README.md) |
-| [JavaScript and TypeScript](javascript.md) | Embedded V8 bundle or Node.js runtime | [TypeScript counter](../../../../examples/javascript/README.md) |
-| [Node.js](../../../../examples/node/README.md) | Verified runtime directory, Node built-ins and native modules | [Node application](../../../../examples/node/README.md) |
+| [TypeScript](../../../cellar-sdk/README.md) | Compile to JavaScript for embedded V8 or Node.js | [TypeScript counter](../../../../examples/javascript/README.md) |
+| [JavaScript](javascript.md) | Embedded V8 bundle or Node.js process | [JavaScript counter](../../../../examples/bindings/README.md#javascript-on-nodejs) |
 | [Workers compatibility](../../../cellar-cloudflare/README.md) | Experimental subset over a native Cellar host | [Compatibility profiles](../../../../crates/cellar-container/compatibility.md) |
 
 ## Compare the same task
@@ -18,7 +18,7 @@ The [bindings walkthrough](../../../../examples/bindings/README.md) compares ali
 
 Check the adapter reference for each feature. Similar method names do not prove identical callback support or shared-group qualification. The [guest operation layer](../../../../crates/cellar-guest/README.md) explains how Python and JavaScript calls cross the host boundary.
 
-## Read the same write three ways
+## Read the same write in four languages
 
 Each [counter example](https://cellule.dev/docs/languages/#example-code) accepts a POST that increments by one. The implementations share an upper bound of 9,007,199,254,740,991 so the value can make a round trip through JavaScript. Trace the interval between reading a value and deciding to persist its replacement.
 
@@ -27,6 +27,7 @@ Each [counter example](https://cellule.dev/docs/languages/#example-code) accepts
 | Rust | The read, upper bound and put run inside `transaction_sync` | Returning `None` at the limit leaves the previous count intact |
 | Python | The saved snapshot is supplied to `storage.apply` | A definite conflict means this checked increment failed |
 | TypeScript | The native batch compares `checks.count` and applies `puts.count` atomically | A stale snapshot cannot overwrite the newer count |
+| JavaScript | The same batch runs through the JavaScript SDK | The handler returns 409 only for a known conflict or a counter at its limit |
 
 Suppose two POSTs read 12 and both compute 13. With a checked write, the second writer cannot silently replace the first writer’s 13 with its own 13 using the original snapshot. The caller still needs to decide what to do with a definite conflict.
 

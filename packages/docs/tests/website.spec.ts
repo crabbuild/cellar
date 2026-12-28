@@ -262,6 +262,15 @@ test("read without scripts", async ({ browser, baseURL }) => {
   await page.goto("/#handlers");
   await expect(page.locator("main > section:visible")).toHaveCount(9);
   await expect(page.locator("#handlers pre")).toContainText("transaction_sync");
+  await expect(page.locator(".hero-languages a")).toHaveCount(4);
+  await page
+    .locator(".hero-languages")
+    .getByText("JavaScript", { exact: true })
+    .click();
+  await expect(page.locator("#example-code-3 .codebar a")).toContainText(
+    "bindings/app.js",
+  );
+  await page.goto("/#quickstart");
   await expect(page.locator("#quickstart pre:visible")).toHaveCount(3);
   await page.goto("/docs/");
   await expect(page.locator(".quick-steps:visible")).toHaveCount(4);
@@ -515,7 +524,11 @@ test("read and share language examples, expand the project and reach the exercis
   await page.goto("/docs/primitives/cells/");
   await page.locator(".outline-topics a[href='#example-code']").click();
   const code = page.locator("#example-code");
-  await expect(code.locator(".source-example:visible")).toHaveCount(4);
+  await expect(code.locator(".source-example:visible")).toHaveCount(5);
+  await expect(code.locator("#example-code-4 .codebar a")).toHaveAttribute(
+    "href",
+    /bindings\/app\.js#L\d+-L\d+$/,
+  );
   const python = code.locator("#example-code-1");
   await expect(python.locator("pre")).toContainText("get_by_name");
   await expect(python.locator(".codebar a")).toHaveAttribute(
@@ -1232,4 +1245,54 @@ test("architecture keeps the selected control-plane check across screen sizes", 
   await expect(image).toHaveAttribute("src", compact + "#link-1");
   await map.getByRole("button", { name: "Read as text" }).click();
   await expect(map.locator("[aria-current]")).toContainText("ownership record");
+});
+
+test("the language choice follows the counter, primitives and restart commands", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/");
+  await expect(page).toHaveTitle(/Build apps with stateful cells/);
+  const list = page.getByRole("navigation", { name: "Cell handler examples" });
+  const handler = page.locator("#handlers");
+  const start = page.locator("#quickstart");
+  const tasks = page.locator("#recipe");
+  await expect(
+    handler.locator("button[aria-pressed=true]").first(),
+  ).toBeEnabled();
+  for (const [name, file, project] of [
+    ["Python", "app.py", "python"],
+    ["JavaScript", "app.js", "node"],
+    ["TypeScript", "app.ts", "javascript"],
+    ["Rust", "main.rs", "rust"],
+  ]) {
+    await list.getByRole("link", { name, exact: true }).click();
+    await expect(
+      handler.getByRole("button", { name: new RegExp("^" + name) }),
+    ).toHaveAttribute("aria-pressed", "true");
+    await expect(handler.locator(".codebar a")).toContainText(
+      "bindings/" + file,
+    );
+    await expect(tasks.locator(".codebar a")).toContainText(file);
+    await expect(start.locator("li").first()).toContainText(
+      "project-" + project + ".json",
+    );
+    await expect(start.locator("li").last()).toContainText(
+      "COUNTER_ALIAS/alpha",
+    );
+  }
+  await start.getByRole("combobox", { name: "Language Rust" }).click();
+  await page.getByRole("option", { name: "JavaScript", exact: true }).click();
+  await expect(start.locator("code").first()).toContainText(
+    "CELLAR_NODE_ENTRY",
+  );
+  await tasks.getByRole("button", { name: "Streaming" }).click();
+  await page.reload();
+  await expect(tasks.locator(".codebar a")).toContainText("streaming/app.js");
+  await expect(tasks.locator("pre")).toContainText("yield sseEvent");
+  await expect(handler.locator(".codebar a")).toContainText("bindings/app.js");
+  await tasks.getByRole("combobox", { name: "Language JavaScript" }).click();
+  await page.getByRole("option", { name: "Python", exact: true }).click();
+  await expect(tasks.locator(".codebar a")).toContainText("streaming/app.py");
+  await expect(start.locator("code").first()).toContainText("PYO3_PYTHON");
 });

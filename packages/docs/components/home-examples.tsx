@@ -1,11 +1,13 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 "use client";
 
-import type { ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { ArrowRight } from "lucide-react";
 import type { CodePanel } from "@/lib/model";
 import { InteractiveButton } from "./interactive";
-import { CodeExcerpt, useSourceSelection } from "./source-example";
+import { CodeExcerpt } from "./source-example";
+import { LanguagePicker, useLanguage } from "./home-language";
+import { languages } from "@/content/languages";
 
 export function HomeExamples({
   panels,
@@ -13,13 +15,43 @@ export function HomeExamples({
   anchor,
   more,
 }: {
-  panels: (CodePanel & { icon: ReactNode; detail: string; guide?: string })[];
+  panels: (CodePanel & {
+    icon: ReactNode;
+    detail: string;
+    guide?: string;
+    variants?: (CodePanel & { guide: string; detail: string })[];
+  })[];
   children: ReactNode;
-  anchor: string;
+  anchor: "example-code" | "recipe";
   more: ReactNode;
 }) {
-  const { selected, choose, ...wrapping } = useSourceSelection(panels, anchor);
-  const current = panels[selected];
+  const { language, choose } = useLanguage();
+  const [wrap, setWrap] = useState(true);
+  const [task, setTask] = useState(0);
+  const recipes = anchor === "recipe";
+  useEffect(() => {
+    if (!recipes) return;
+    function follow() {
+      const match = location.hash.match(/^#recipe-(\d+)$/);
+      if (match) setTask(Number(match[1]));
+    }
+    follow();
+    window.addEventListener("hashchange", follow);
+    return () => window.removeEventListener("hashchange", follow);
+  }, [recipes]);
+
+  // Use only the checked-in implementations for each language. Keep the
+  // original task number in links when a language offers fewer examples.
+  const options = panels.flatMap((panel, index) => {
+    if (!recipes || panel.language === language.syntax)
+      return [{ ...panel, index }];
+    const source = panel.variants?.find((v) => v.language === language.syntax);
+    return source ? [{ ...panel, ...source, label: panel.label, index }] : [];
+  });
+  const current =
+    options.find((p) =>
+      recipes ? p.index === task : p.language === language.syntax,
+    ) ?? options[0];
   return (
     <div
       id={anchor}
@@ -28,17 +60,25 @@ export function HomeExamples({
     >
       <div>
         {children}
+        {recipes && <LanguagePicker anchor="recipes" />}
         <div
           className="example-choices"
+          data-grid={recipes && options.length > 4}
           role="group"
           aria-label="Choose source example"
         >
-          {panels.map(({ icon, label, detail }, index) => (
+          {options.map(({ icon, label, detail, index }) => (
             <InteractiveButton
               key={label}
               id={anchor + "-" + index}
-              aria-pressed={index === selected}
-              onClick={() => choose(index)}
+              aria-pressed={index === current.index}
+              onClick={() => {
+                if (recipes) setTask(index);
+                choose(
+                  recipes ? language : languages[index],
+                  anchor + "-" + index,
+                );
+              }}
             >
               {icon}
               <span>
@@ -53,10 +93,11 @@ export function HomeExamples({
       </div>
       <div className="source-example article-content">
         <CodeExcerpt
-          key={selected}
+          key={current.link}
           current={current}
           guide={current.guide}
-          {...wrapping}
+          wrap={wrap}
+          setWrap={setWrap}
         />
       </div>
     </div>

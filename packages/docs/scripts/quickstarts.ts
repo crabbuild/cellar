@@ -1,5 +1,6 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 import type { Quickstart } from "../lib/model.ts";
+import { languages } from "../content/languages.ts";
 import type { Entry } from "./inventory.ts";
 
 // Use the commands developers see in the full guides. Fail the build if an
@@ -144,4 +145,23 @@ export function quickstarts(entries: Entry[]): Quickstart[] {
       ],
     },
   ];
+}
+
+// Each command block includes the setup required by its language adapter.
+export function bindingCommands(entries: Entry[]) {
+  const guide = entries.find((e) => e.slug === "examples/bindings");
+  if (!guide) throw Error("Missing bindings guide");
+  const scripts = Array.from(
+    guide.md.matchAll(/^```sh\n([\s\S]*?)^```/gm),
+    (m) => m[1].trim(),
+  );
+  return languages.map(({ project }) => {
+    const file = "examples/bindings/project-" + project + ".json";
+    const matches = scripts.filter((code) =>
+      code.includes(" dev " + file + " --no-watch"),
+    );
+    if (matches.length !== 1)
+      throw Error("Review startup instructions for " + file);
+    return matches[0];
+  });
 }

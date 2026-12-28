@@ -1,28 +1,9 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 "use client";
-import { useState, useEffect, Fragment } from "react";
+import { useState, Fragment } from "react";
 import { ArrowUpRight, Link2, ChevronsUpDown, WrapText } from "lucide-react";
 import type { CodePanel } from "@/lib/model";
 import { InteractiveButton } from "./interactive";
-
-export function useSourceSelection(panels: CodePanel[], anchor: string) {
-  const [selected, select] = useState(0);
-  const [wrap, setWrap] = useState(true);
-  useEffect(() => {
-    function follow() {
-      const match = location.hash.match(new RegExp("^#" + anchor + "-(\\d+)$"));
-      if (match && panels[Number(match[1])]) select(Number(match[1]));
-    }
-    follow();
-    window.addEventListener("hashchange", follow);
-    return () => window.removeEventListener("hashchange", follow);
-  }, [panels, anchor]);
-  function choose(index: number) {
-    select(index);
-    history.replaceState(null, "", "#" + anchor + "-" + index);
-  }
-  return { selected, choose, wrap, setWrap };
-}
 
 export function SourceExamples({ panels }: { panels: CodePanel[] }) {
   return panels.map((panel, index) => (

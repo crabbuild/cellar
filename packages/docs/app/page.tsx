@@ -21,6 +21,7 @@ import {
   Cog,
   FileCode2,
   FileJson2,
+  FileCode,
 } from "lucide-react";
 import { IdentityDemo, ReplicationDemo } from "@/components/home-labs";
 import { UseCases } from "@/components/use-cases";
@@ -29,7 +30,13 @@ import { CellNetwork } from "@/components/cell-network";
 import "./home.css";
 import { FleetMap } from "@/components/fleet-map";
 import { href } from "@/lib/model";
-import { getArticle } from "@/lib/source";
+import { languages } from "@/content/languages";
+import {
+  HomeLanguage,
+  LanguageLinks,
+  LanguagePicker,
+} from "@/components/home-language";
+import { bindingCommands, getArticle } from "@/lib/source";
 import { HomeExamples } from "@/components/home-examples";
 import { ArticleTools } from "@/components/copy";
 import { HomeIndex } from "@/components/home-index";
@@ -75,14 +82,26 @@ const examples = [
   ["websocket", "WebSockets", "Accept a socket", Cable],
   ["event-stream", "Events", "Define a stream event", Radio],
   ["filesystem", "Files", "Append to a file", FileStack],
+  ["cells", "Cells", "Route a request", Route],
+  ["streams", "Streaming", "Send live updates", Radio],
 ] as const;
-const languages = {
-  Rust: ["Native transaction", Cog],
-  Python: ["Snapshot check in CPython", FileCode2],
-  TypeScript: ["Snapshot check in JavaScript", FileJson2],
-} as const;
+const icons = {
+  Rust: Cog,
+  Python: FileCode2,
+  TypeScript: FileJson2,
+  JavaScript: FileCode,
+};
 
 export default function Home() {
+  return (
+    <HomeLanguage>
+      <Landing />
+    </HomeLanguage>
+  );
+}
+
+function Landing() {
+  const handlers = getArticle("languages").panels;
   return (
     <main id="main" className="landing">
       <HomeIndex />
@@ -97,13 +116,13 @@ export default function Home() {
             <ArrowUpRight size={14} />
           </Link>
           <h1 id="headline">
-            Durable cells <em>for Rust.</em>
+            Build apps with <em>stateful cells.</em>
           </h1>
           <p>
-            Cellar gives each named cell its own SQLite database. Write a
-            handler and call it by name. Cellar routes requests and recovers
-            state.
+            Cellar runs your code in named cells, gives each cell its own SQLite
+            database, and handles routing and recovery.
           </p>
+          <LanguageLinks />
           <div className="row ctas">
             <Link
               prefetch={false}
@@ -129,10 +148,16 @@ export default function Home() {
       >
         <HomeExamples
           anchor="example-code"
-          panels={getArticle("languages").panels.map((panel) => {
-            const [detail, Icon] =
-              languages[panel.label as keyof typeof languages];
-            return { ...panel, detail, icon: <Icon size={21} /> };
+          panels={languages.map(({ name, syntax, runtime }) => {
+            const panel = handlers.find((p) => p.language === syntax);
+            if (!panel) throw Error("Missing " + name + " counter");
+            const Icon = icons[name];
+            return {
+              ...panel,
+              detail: runtime,
+              icon: <Icon size={21} />,
+              guide: href("languages/" + name.toLowerCase()),
+            };
           })}
           more={
             <Link
@@ -147,8 +172,9 @@ export default function Home() {
           <span className="eyebrow">Handlers</span>
           <h2 id="handlers-title">Write a cell handler.</h2>
           <p>
-            Two requests increment the same counter. Use a transaction in Rust
-            or check for a stale snapshot in the language adapters.
+            Increment a counter without losing a concurrent update. Rust uses a
+            transaction. The other three handlers check a snapshot before
+            writing.
           </p>
         </HomeExamples>
       </section>
@@ -156,13 +182,24 @@ export default function Home() {
       <section id="recipes" aria-labelledby="recipes-title">
         <HomeExamples
           anchor="recipe"
-          panels={examples.map(([id, label, detail, Icon]) => ({
-            ...getArticle("primitives/" + id).panels[0],
-            label,
-            icon: <Icon size={21} />,
-            detail,
-            guide: href("primitives/" + id) + "#try-it-locally",
-          }))}
+          panels={examples.map(([id, label, detail, Icon]) => {
+            const slug = "primitives/" + id;
+            const panels = getArticle(slug).panels;
+            return {
+              ...panels[0],
+              label,
+              detail,
+              icon: <Icon size={21} />,
+              guide: href(slug) + "#try-it-locally",
+              variants: panels
+                .map((p, i) => ({
+                  ...p,
+                  guide: href(slug) + "#example-code-" + i,
+                  detail: id === "websocket" ? "Echo a message" : detail,
+                }))
+                .filter((p) => ["js", "ts", "python"].includes(p.language)),
+            };
+          })}
           more={
             <Link
               prefetch={false}
@@ -175,7 +212,7 @@ export default function Home() {
         >
           <span className="eyebrow">Primitives</span>
           <h2 id="recipes-title">What can a cell do?</h2>
-          <p>Pick a task to see the Rust code from a working example.</p>
+          <p>Choose a language to see tasks from working examples.</p>
         </HomeExamples>
       </section>
 
@@ -213,18 +250,19 @@ export default function Home() {
             <span className="eyebrow">Quickstart</span>
             <h2 id="start-title">Try a restart on your machine.</h2>
             <p>
-              Run the native counter from a checkout of Cellar. Stop it with
-              Ctrl-C, repeat the start command, then read the same cell.
+              Start the counter from a Cellar checkout. Stop it with Ctrl-C,
+              repeat the first command block and read the same cell.
             </p>
+            <LanguagePicker anchor="quickstart" />
             <Link
               prefetch={false}
               className="text-link"
-              href="/docs/start/quickstart/"
+              href="/docs/examples/bindings/"
             >
               Open the walkthrough <ArrowRight size={16} />
             </Link>
           </div>
-          <IntroCode />
+          <IntroCode commands={bindingCommands} />
         </div>
       </section>
 
