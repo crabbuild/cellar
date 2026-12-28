@@ -1,0 +1,21 @@
+{
+  "name": "perf-cells",
+  "main": "index.js",
+  "compatibility_date": "2026-01-01",
+  "durable_objects": {
+    "bindings": [{ "name": "ENTITIES", "class_name": "Entity" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Entity"] }],
+  "queues": {
+    "producers": [{ "binding": "JOBS", "queue": "jobs" }],
+    "consumers": [{
+      "queue": "jobs",
+      "max_batch_size": 8,
+      "max_batch_timeout": 0,
+      "max_retries": 1,
+      "max_concurrency": 2,
+      "retry_delay": 1
+    }]
+  },
+  "workflows": [{ "binding": "FLOW", "name": "echo", "class_name": "Echo" }]
+}

@@ -11,6 +11,8 @@ use std::sync::Arc;
 mod deployment;
 mod embedded;
 mod object_clients;
+#[path = "cello/services.rs"]
+mod services;
 
 #[global_allocator]
 static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
@@ -26,11 +28,46 @@ impl Cell for Entity {
                 bail!("performance cells accept HTTP requests");
             };
             let storage = context.storage()?;
+            let primitive = request
+                .headers
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case("x-cellar-primitive"))
+                .map(|(_, value)| value.as_str());
+            let sql = match primitive {
+                None => false,
+                Some("sql") => true,
+                Some("sql-init") if request.method == "POST" => {
+                    storage.sql(
+                        "CREATE TABLE counter(id INTEGER PRIMARY KEY, writes INTEGER NOT NULL, payload TEXT NOT NULL)",
+                        &[],
+                    )?;
+                    true
+                }
+                _ => bail!("invalid performance primitive"),
+            };
             let verify_payload = request.method == "GET"
                 && request.headers.iter().any(|(key, value)| {
                     key.eq_ignore_ascii_case("x-cellar-verify-payload") && value == "sha256"
                 });
             let state = match request.method.as_str() {
+                "POST" | "GET" if sql => {
+                    let (_, rows, _) = if request.method == "POST" {
+                        let body = request.into_body_reader(&context)?.bytes(&context).await?;
+                        storage.sql(
+                            "INSERT INTO counter VALUES(1,1,?) ON CONFLICT(id) DO UPDATE SET writes=writes+1,payload=excluded.payload RETURNING writes,payload",
+                            &[String::from_utf8(body)?.into()],
+                        )?
+                    } else {
+                        storage.sql("SELECT writes,payload FROM counter WHERE id=1", &[])?
+                    };
+                    let [row] = rows.as_slice() else {
+                        bail!("expected one counter row");
+                    };
+                    let [writes, payload] = row.as_slice() else {
+                        bail!("expected writes and payload");
+                    };
+                    serde_json::json!({"writes": writes, "payload": payload})
+                }
                 "POST" => {
                     let body = request.into_body_reader(&context)?.bytes(&context).await?;
                     let payload = String::from_utf8(body)?;
@@ -59,6 +96,9 @@ impl Cell for Entity {
                 "payload_bytes": payload.len(),
                 "node": self.node.as_ref(),
             });
+            if sql {
+                result["primitive"] = "sql".into();
+            }
             if verify_payload {
                 // Recompute from the actual stored payload only for recovery audits.
                 result["payload_sha256"] =
@@ -97,6 +137,9 @@ fn application(node: Arc<str>) -> Result<Arc<dyn Application>> {
 }
 
 fn main() -> Result<()> {
+    if embedded::setting("CELLAR_PERF_SERVICES", false)? {
+        return embedded::run(services::graph(), services::application);
+    }
     embedded::run(deployment::graph(), application)
 }
 

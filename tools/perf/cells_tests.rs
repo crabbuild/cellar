@@ -14,6 +14,15 @@ use cellar::sdk::ExecutionDomain;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn payload_audit_distinguishes_same_length_values_without_mutating_state() -> Result<()> {
+    audit_counter(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sql_counter_returns_the_committed_row_and_audits_without_writing() -> Result<()> {
+    audit_counter(true).await
+}
+
+async fn audit_counter(sql: bool) -> Result<()> {
     let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
     let result = domain
         .run(async {
@@ -46,14 +55,20 @@ async fn payload_audit_distinguishes_same_length_values_without_mutating_state()
                 .await?;
             runtime.start_cell(scope.into(), 1, true).await?;
             runtime.publish_cell(scope, 1)?;
-            let request = |method: &str, body: &str, audit: bool| RuntimeFetch {
+            let request = |method: &str, body: &str, audit: bool, init: bool| RuntimeFetch {
                 url: "http://counter/cells/audit".into(),
                 method: method.into(),
                 body: body.as_bytes().to_vec().into(),
-                headers: if audit {
-                    vec![("X-Cellar-Verify-Payload".into(), "sha256".into())]
-                } else {
-                    Vec::new()
+                headers: {
+                    let mut headers = Vec::new();
+                    if sql {
+                        let mode = if init { "sql-init" } else { "sql" };
+                        headers.push(("X-Cellar-Primitive".into(), mode.into()));
+                    }
+                    if audit {
+                        headers.push(("X-Cellar-Verify-Payload".into(), "sha256".into()));
+                    }
+                    headers
                 },
                 request_id: None,
                 order: None,
@@ -80,13 +95,14 @@ async fn payload_audit_distinguishes_same_length_values_without_mutating_state()
             ]
             .into_iter()
             .enumerate()
+            .skip(usize::from(sql))
             {
                 if writes != 0 {
                     let written = runtime
                         .fetch_cell(
                             scope.into(),
                             Some("audit".into()),
-                            request("POST", payload, false),
+                            request("POST", payload, false, writes == 1),
                             None,
                         )
                         .await?;
@@ -98,7 +114,7 @@ async fn payload_audit_distinguishes_same_length_values_without_mutating_state()
                     .fetch_cell(
                         scope.into(),
                         Some("audit".into()),
-                        request("GET", "", false),
+                        request("GET", "", false, false),
                         None,
                     )
                     .await?;
@@ -115,7 +131,7 @@ async fn payload_audit_distinguishes_same_length_values_without_mutating_state()
                     .fetch_cell(
                         scope.into(),
                         Some("audit".into()),
-                        request("GET", "", true),
+                        request("GET", "", true, false),
                         None,
                     )
                     .await;
@@ -126,6 +142,7 @@ async fn payload_audit_distinguishes_same_length_values_without_mutating_state()
                 assert_eq!(value["writes"], writes);
                 assert_eq!(value["payload_bytes"], payload.len());
                 assert_eq!(value["payload_sha256"], digest);
+                assert_eq!(value["primitive"].as_str(), sql.then_some("sql"));
             }
             Ok::<_, anyhow::Error>(())
         })

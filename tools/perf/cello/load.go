@@ -18,11 +18,13 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
 
 var ips []string
+var primitive string
 
 const keys = 96
 
@@ -36,6 +38,7 @@ var client = &http.Client{
 }
 
 type Response struct {
+	Primitive     string
 	Writes        int
 	PayloadBytes  int `json:"payload_bytes"`
 	Node          string
@@ -74,6 +77,13 @@ func call(key, via int, write, audit bool, dataIn []byte) (int, time.Duration) {
 	if audit {
 		req.Header.Set("x-cellar-verify-payload", "sha256")
 	}
+	if primitive == "sql" {
+		mode := "sql"
+		if write && counts[key] == 0 {
+			mode = "sql-init"
+		}
+		req.Header.Set("x-cellar-primitive", mode)
+	}
 	t := time.Now()
 	res, err := client.Do(req)
 	if err != nil {
@@ -87,6 +97,7 @@ func call(key, via int, write, audit bool, dataIn []byte) (int, time.Duration) {
 	}
 	var val Response
 	if res.StatusCode != 200 || json.Unmarshal(data, &val) != nil || val.PayloadBytes != 256 ||
+		(primitive == "sql" && val.Primitive != "sql") || (primitive == "kv" && val.Primitive != "") ||
 		val.Node != fmt.Sprintf("n%d", owner[key]+1) || val.Node != res.Header.Get("x-cellar-owner") ||
 		(!write && val.Writes != counts[key]) ||
 		(audit && val.PayloadSHA256 != fmt.Sprintf("%x", sha256.Sum256(payloads[key]))) {
@@ -102,10 +113,18 @@ type sample struct {
 	remote      bool
 }
 
+// Share one sequence across all clients. Each triple visits the owner and
+// both peers, even if a slow client stops midway through a warm-up. Rotate
+// the order so a fixed dispatch order doesn't pin clients to one route.
+func routeOffset(index uint64) int {
+	return int((index%3 + (index/3)%3) % 3)
+}
+
 func run(name string, c int, seconds time.Duration, warm bool) {
 	hot := name == "serial" || name == "hot"
 	write := name != "read"
 	var wg sync.WaitGroup
+	var routed atomic.Uint64
 	samples := make([][]sample, c)
 	phase := fmt.Sprintf("%s-%t", name, warm)
 	startCPU := cpu()
@@ -122,7 +141,7 @@ func run(name string, c int, seconds time.Duration, warm bool) {
 				}
 				via := owner[key]
 				if name == "routed" || name == "read" {
-					via = (via + j/(keys/c) + id/3) % 3
+					via = (via + routeOffset(routed.Add(1)-1)) % 3
 				}
 				var sent []byte
 				if write {
@@ -207,8 +226,8 @@ func emit(value any) {
 }
 
 func main() {
-	if len(os.Args) != 7 {
-		panic("usage: load seconds rotation full|serial ip1 ip2 ip3")
+	if len(os.Args) != 8 {
+		panic("usage: load seconds rotation full|serial kv|sql ip1 ip2 ip3")
 	}
 	secs, err := strconv.Atoi(os.Args[1])
 	if err != nil || secs < 1 || secs > 300 {
@@ -221,7 +240,11 @@ func main() {
 	if os.Args[3] != "full" && os.Args[3] != "serial" {
 		panic("bad suite")
 	}
-	ips = os.Args[4:]
+	primitive = os.Args[4]
+	if primitive != "kv" && primitive != "sql" {
+		panic("bad storage primitive")
+	}
+	ips = os.Args[5:]
 	for _, ip := range ips {
 		if net.ParseIP(ip).To4() == nil {
 			panic("expected IPv4")
@@ -243,5 +266,5 @@ func main() {
 		run(v.name, v.c, time.Duration(secs)*time.Second, false)
 	}
 	all(false)
-	emit(map[string]any{"verified_entities": len(counts), "final_counts": counts})
+	emit(map[string]any{"primitive": primitive, "verified_entities": len(counts), "final_counts": counts})
 }
