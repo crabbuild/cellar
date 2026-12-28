@@ -29,6 +29,7 @@ on:
           - linux-release
           - linux-release-soak
           - linux-comparison
+          - linux-paired-matrix
           - linux-hvf
           - nightly
           - consumer-replay
@@ -194,6 +195,46 @@ jobs:
         with:
           name: unkernel-hvf
           path: ${{ runner.temp }}/hvf.json
+          if-no-files-found: error
+  paired_linux_profiles:
+    if: inputs.mode == 'linux-paired-matrix'
+    name: Paired Linux workloads on ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-22.04 }
+          - { arch: aarch64, runner: ubuntu-22.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build once and run each guest CPU count on this host
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          python3 -m unittest tools.qualification.unkernel.test_compare
+          python3 tools/qualification/unkernel/fetch.py
+          cargo build --release --locked -j2 -p cellar-container --features unkernel-wasmtime --example unkernel-compare
+          scratch=$(mktemp -d)
+          for count in 1 2 4 8 16; do
+            report="$RUNNER_TEMP/paired-$count.json"
+            python3 tools/qualification/unkernel/compare.py --scratch "$scratch" --cpus "$count" --rounds 20 > "$report"
+            jq -e --argjson n "$count" '.cpus == $n and .memory_mib == 256 and
+              (.summary | keys) == ["cellar","optimized","wasmkernel"] and
+              all(.summary[]; .observations == 40) and
+              (.relative_to_wasmkernel | keys) == ["cellar","optimized"]' "$report"
+            jq '{host,cpus,relative_to_wasmkernel}' "$report"
+          done
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: paired-linux-${{ matrix.arch }}
+          path: ${{ runner.temp }}/paired-*.json
           if-no-files-found: error
   unkernel_comparison:
     if: inputs.mode == 'linux-comparison' || inputs.mode == 'linux-release'
