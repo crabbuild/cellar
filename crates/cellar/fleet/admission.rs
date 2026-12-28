@@ -294,8 +294,13 @@ pub(crate) async fn prepare(
         })
         .collect::<Result<_>>()?;
     let request = Reservation::make(&wire, log.epoch, guard, targets)?;
-    for target in request.binding.targets.keys() {
-        Registry::grant(bucket, target, &profile.digest, &request).await?;
+    // The next renewal of the owner's lease ends this reservation, so the
+    // targets do not wait for each other. Take every answer: a grant that is
+    // dropped can still land.
+    let targets = request.binding.targets.keys();
+    let grants = targets.map(|target| Registry::grant(bucket, target, &profile.digest, &request));
+    for granted in futures_util::future::join_all(grants).await {
+        granted?;
     }
     log.binding = Some(request.binding);
     Ok(())
@@ -356,8 +361,10 @@ pub(crate) async fn verify(bucket: &Bucket, wire: &NodeLeaseWire) -> Result<()> 
     )?;
     ensure!(request.binding == *binding, "invalid reservation identity");
     if log.state != "sealed" {
-        for (target, disk) in &binding.targets {
-            let (state, _) = Registry::read(bucket, target, disk, policy).await?;
+        // A follower checks this with every append, while the leader waits.
+        let targets = binding.targets.iter();
+        let reads = targets.map(|(target, disk)| Registry::read(bucket, target, disk, policy));
+        for (state, _) in futures_util::future::try_join_all(reads).await? {
             ensure!(
                 state.incoming.get(&binding.intent) == Some(&request),
                 "missing incoming reservation"

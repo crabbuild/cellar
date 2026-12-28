@@ -630,6 +630,8 @@ pub struct InFlight {
     pub(crate) unrefed_ops: std::collections::HashSet<u64>,
     /// The alarm bookkeeping this entry still owes, if it is one.
     pub(crate) alarm: Option<AlarmClaim>,
+    /// Hears of every alarm that a turn of this event moves.
+    pub(crate) alarms: Option<crate::runtime::AlarmReporter>,
     pub(crate) started: Instant,
     /// The propagation context for this entry. A rejected foreign context
     /// stays here with `sampled` clear, so continuations can forward it
@@ -739,6 +741,7 @@ impl InFlight {
     /// other way still owes that record, and `turn_finish_alarm` samples again
     /// after writing it.
     pub(crate) fn fail_in_turn(&mut self, error: anyhow::Error) {
+        self.report_alarms();
         let error = match self.gate_positions() {
             Ok(positions) => fail_in_turn_error(error, positions),
             Err(sample) => sample,
@@ -774,6 +777,16 @@ impl InFlight {
                 claim.now_ms,
                 counts_against_limit && claim.counts_against_limit,
             );
+        }
+    }
+
+    /// Tell the host which alarms this turn has moved so far. The turn does it
+    /// before it answers, so nobody with an answer finds the host behind.
+    pub(crate) fn report_alarms(&self) {
+        if let Some(report) = &self.alarms {
+            for (scope, alarm) in storage::take_alarm_moves() {
+                report(scope, alarm);
+            }
         }
     }
 

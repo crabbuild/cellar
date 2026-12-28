@@ -37,6 +37,47 @@ async fn shutdown_deadline_with_outstanding_shipping_round_refuses_complete_drai
     shipping_round(true).await
 }
 
+/// Publish a bundle whose only row the files of its cell hold as well.
+async fn covered_bundle(pair: &Pair, directory: &Path) -> Result<String> {
+    use cellar_ltx::{bundle, ltx, TXID};
+    let header = ltx::Header {
+        version: ltx::VERSION,
+        flags: ltx::HEADER_FLAG_NO_CHECKSUM,
+        page_size: 4096,
+        commit: 1,
+        min_txid: TXID(1),
+        max_txid: TXID(1),
+        ..Default::default()
+    };
+    let row = bundle::BundleEntry {
+        cell: "Counter:covered".into(),
+        cell_epoch: 1,
+        txid: 1,
+        bytes: ltx::encode_file(&header, &[(1, vec![0; 4096])], 0)?,
+    };
+    let replica = Replication::start(
+        &directory.join("covered"),
+        ReplicaStorage::new(
+            pair.bucket.store.clone(),
+            ReplicaStorageOptions {
+                prefix: pair.bucket.prefix.clone(),
+                ..Default::default()
+            },
+        )?,
+        ReplicationOptions {
+            compaction: None,
+            ..Default::default()
+        },
+    )?;
+    replica
+        .ltx()
+        .upload_raw_l0(&row.cell, 1, 1, 1, &row.bytes)
+        .await?;
+    let key = format!("log/{}/bundle/e1-00000000.ltxb", pair.session);
+    pair.bucket.put(&key, bundle::encode(&[row])?).await?;
+    Ok(key)
+}
+
 async fn shipping_round(deadline: bool) -> Result<()> {
     let directory = tempfile::tempdir()?;
     let mut pair = pair(
@@ -49,6 +90,7 @@ async fn shipping_round(deadline: bool) -> Result<()> {
     let domain = pair.domain.clone();
     let result = domain
         .run(async {
+            let bundle = covered_bundle(&pair, directory.path()).await?;
             // The real synchronous submission reserves a round before returning
             // its future. Never poll or apply this round: it cannot authorize a
             // fleet acknowledgement, and cancellation must release its reservation.
@@ -98,6 +140,10 @@ async fn shipping_round(deadline: bool) -> Result<()> {
             ensure!(
                 wire["log"]["state"] == if deadline { "open" } else { "sealed" },
                 "shipping reservation produced an incorrect shutdown state: {wire}"
+            );
+            ensure!(
+                pair.bucket.get(&bundle).await?.is_some() == deadline,
+                "a stop kept the bundle of a sealed log, or took that of an open one"
             );
             Ok::<_, anyhow::Error>(())
         })

@@ -548,19 +548,6 @@ impl CaptureScan {
         }
     }
 
-    /// Preview the next bounded window for the queue group-commit delay.
-    /// Always recheck eligibility when actually collecting handles.
-    pub fn any<T>(
-        &self,
-        cells: &BTreeMap<(String, Epoch), T>,
-        predicate: impl FnMut((&(String, Epoch), &T)) -> bool,
-    ) -> bool {
-        cells
-            .range::<(String, Epoch), _>(self.bounds())
-            .take(Self::VISITS)
-            .any(predicate)
-    }
-
     pub fn next_page<T: Clone>(
         &mut self,
         cells: &BTreeMap<(String, Epoch), T>,

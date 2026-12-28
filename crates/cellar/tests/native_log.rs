@@ -676,6 +676,10 @@ fn unreadable_retained_bundle_cannot_be_certified_as_an_empty_fold() -> Result<(
                 pair.log.close_gracefully().await;
                 let (after, _) = pair.bucket.get(&node_key).await?.context("missing node after close")?;
                 let after: serde_json::Value = serde_json::from_slice(&after)?;
+                ensure!(
+                    pair.bucket.get(&key).await?.is_some(),
+                    "a close that left the log open took a bundle"
+                );
                 // Remove only the injected private fixture object before joining.
                 pair.bucket.delete(&key).await?;
                 Ok::<_, anyhow::Error>((first.is_err(), second.is_err(), recorded,

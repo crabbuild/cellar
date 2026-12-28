@@ -415,6 +415,7 @@ pub(crate) async fn clean(context: &Context) -> Result<()> {
         return db.tx(|tx| {
             same_closure(tx, &captured)?;
             if complete {
+                crate::storage::facet_incarnations::forget(&scope, &name)?;
                 tx.system_sql(
                     "DELETE FROM __sys_cell_facet_names WHERE name=?",
                     &[name.into()],

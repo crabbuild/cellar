@@ -3,6 +3,13 @@
 //! Conditional operator edits share the namespace's revision and transaction.
 use super::*;
 
+/// How many revisions one write sets aside.
+const BLOCK: i64 = 1024;
+
+/// Revisions that the stored counter already covers and that no put has used.
+#[derive(Default)]
+pub(super) struct Revisions(std::ops::Range<i64>);
+
 pub(super) fn raft_revision(
     history: &super::super::consensus::CellHistory,
     revision: i64,
@@ -45,16 +52,30 @@ impl NamespaceCell {
         }
     }
 
-    pub(super) fn next_revision(&self) -> Result<i64> {
-        let row = self
-            .exec(
-                "INSERT INTO __sys_kv_meta(name,value) VALUES ('revision',1) ON CONFLICT(name) DO UPDATE SET value=value+1 WHERE value<9223372036854775807 RETURNING value",
-                &[],
-            )?
-            .into_iter()
+    /// Take the next revision inside the transaction that stores it.
+    ///
+    /// A revision only has to be new. The stored counter therefore moves on by
+    /// a block at a time, and most puts change no page but their own. A new
+    /// activation skips the rest of the old block. A Raft command keeps nothing
+    /// in memory, because another replica can run the next one.
+    pub(super) fn next_revision(&self, revisions: &mut Revisions) -> Result<i64> {
+        if revisions.0.is_empty() {
+            let block = if self.storage.is_raft() { 1 } else { BLOCK };
+            let row = self
+                .exec(
+                    "INSERT INTO __sys_kv_meta(name,value) VALUES ('revision',?) ON CONFLICT(name) DO UPDATE SET value=value+excluded.value WHERE value<9223372036854775807-excluded.value RETURNING value",
+                    &[block.into()],
+                )?
+                .into_iter()
+                .next()
+                .ok_or_else(|| error("namespace revision range exhausted"))?;
+            let last = integer(&row, "value")?;
+            revisions.0 = last - block + 1..last + 1;
+        }
+        revisions
+            .0
             .next()
-            .ok_or_else(|| error("namespace revision range exhausted"))?;
-        integer(&row, "value")
+            .ok_or_else(|| error("namespace revision range exhausted"))
     }
 }
 

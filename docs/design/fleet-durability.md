@@ -121,7 +121,7 @@ curl -s http://10.0.1.11:8081/state \
 | `reason` | What it means | What to do |
 | --- | --- | --- |
 | `at_target` | Two followers confirm each write | Nothing |
-| `below_target` | One follower confirms each write | Add a third node for two copies |
+| `below_target` | One follower confirms each write | Add a third node, or check the one that failed |
 | `degraded` | A follower failed, so writes wait for the bucket | Check that node's disk and the peer network |
 | `no_followers` | No peer has joined | Start another node, or check `--advertise` |
 | `bucket_only` | `CELLAR_DURABILITY=bucket` is set | Nothing |
@@ -141,8 +141,9 @@ stateDiagram-v2
     Fleet --> Bucket: any follower fails
 ```
 
-A new follower starts empty. The owner therefore uploads everything it has shipped
-before it records the new set.
+A new follower starts empty, so the owner first uploads everything it has shipped. While
+others serve, one that failed sits out for 2 s, and for up to a minute if it keeps failing.
+If both hang at once, the owner may be cut off itself, so it takes others only if they answer.
 
 ## When the owner is lost
 
@@ -173,9 +174,8 @@ No node can claim a cell until its previous owner's log is sealed.
 | Object store unreachable past the node lease (`CELLAR_TTL_MS`) | Nodes fence themselves. No acknowledged write is lost | Same |
 | Object-store data lost | Restore from a [backup](../18-recovery-backup.md) | Same |
 
-A blocked recovery writes a `log/…loss.json` record and keeps the affected cells
-unavailable. It continues if a follower returns with its disk. Never delete these
-records to make a cell start.
+A blocked recovery writes a `log/…loss.json` record and keeps the affected cells unavailable. It
+continues if a follower returns with its disk. Never delete these records to make a cell start.
 
 ## Guarantees
 
@@ -242,7 +242,7 @@ for a single command with `Context::fleet_command`.
 | Concern | Source |
 | --- | --- |
 | Follower counts, confirmation and sealing rules | [log_tier.rs](../../crates/cellar-logic/log_tier.rs) |
-| Slow-follower removal | [log_evict.rs](../../crates/cellar-logic/log_evict.rs) |
+| Choice and removal of followers | [recruitment.rs](../../crates/cellar/durability/log/recruitment.rs), [log_evict.rs](../../crates/cellar-logic/log_evict.rs) |
 | Output gate | [output_gate.rs](../../crates/cellar-logic/output_gate.rs) |
 | Log shipping, maintenance and recovery | [durability/log](../../crates/cellar/durability/log/mod.rs) |
 | Log options and environment variables | [options.rs](../../crates/cellar/durability/log/options.rs) |

@@ -33,6 +33,9 @@ before the reply leaves. Otherwise the reply waits for the object-store upload.
  3 or more     2            both followers, or the upload
 ```
 
+An owner picks the live nodes that follow the fewest other owners. So a node stores
+the logs of about two others, however large the fleet is.
+
 An ordinary fleet does not look at zones when it picks followers:
 
 - **One node in each zone** puts every follower in another zone.

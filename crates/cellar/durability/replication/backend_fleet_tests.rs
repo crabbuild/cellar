@@ -317,6 +317,7 @@ async fn reordered_replies_and_empty_rounds_cannot_cross_a_failed_head() -> anyh
                 let mut ledger = cellar_logic::log_tier::ShipLedger::default();
                 ledger.observe_epoch(1);
                 let mut queue = ShipQueue::new();
+                let mut rounds = Rounds::default();
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 queue.push_back(Box::pin(async move {
                     round(ShipRoundCompletion::Append(ShipCompletion::unreserved(
@@ -332,15 +333,15 @@ async fn reordered_replies_and_empty_rounds_cannot_cross_a_failed_head() -> anyh
                 assert!(queue.next().now_or_never().is_none());
                 tx.send(success.then_some(1)).unwrap();
                 let head = queue.next().await.unwrap();
-                apply_ordered(&mut ledger, &mut queue, &cells, head);
+                apply_ordered(&mut ledger, &mut queue, &cells, &mut rounds, head);
                 assert_eq!(queue.len(), if success { 2 } else { 0 });
                 if success {
                     let empty = queue.next().await.unwrap();
-                    apply_ordered(&mut ledger, &mut queue, &cells, empty);
+                    apply_ordered(&mut ledger, &mut queue, &cells, &mut rounds, empty);
                     ledger.advance(|_| true);
                     assert_eq!(ledger.covered_seq(), 1);
                     let last = queue.next().await.unwrap();
-                    apply_ordered(&mut ledger, &mut queue, &cells, last);
+                    apply_ordered(&mut ledger, &mut queue, &cells, &mut rounds, last);
                 }
                 ledger.advance(|_| true);
                 assert_eq!(ledger.covered_seq(), if success { 2 } else { 0 });
