@@ -2,17 +2,32 @@
 
 //! Repeated progress must not requeue SQL for the same live pending producer.
 use super::*;
-use cellar::raft::hosting::{RaftPerformanceSnapshot, VersionKeys, VersionSigningKey};
+use cellar::raft::hosting::{
+    RaftOperationPerformance, RaftPerformanceSnapshot, VersionKeys, VersionSigningKey,
+};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-pub(super) fn calls(snapshot: &RaftPerformanceSnapshot, name: &str) -> Result<u64> {
+fn operation<'a>(
+    snapshot: &'a RaftPerformanceSnapshot,
+    name: &str,
+) -> Result<&'a RaftOperationPerformance> {
     anyhow::ensure!(snapshot.available && !snapshot.saturated);
-    let operation = snapshot
+    snapshot
         .operations
         .iter()
         .find(|operation| operation.name == name)
-        .context("SQL operation counter")?;
+        .context("SQL operation counter")
+}
+
+pub(super) fn calls(snapshot: &RaftPerformanceSnapshot, name: &str) -> Result<u64> {
+    let operation = operation(snapshot, name)?;
     Ok(operation.succeeded + operation.failed)
+}
+
+/// Whether a call of this operation has started and not ended yet.
+pub(super) fn running(snapshot: &RaftPerformanceSnapshot, name: &str) -> Result<bool> {
+    let operation = operation(snapshot, name)?;
+    Ok(operation.started > operation.succeeded + operation.failed + operation.abandoned)
 }
 
 pub(crate) async fn pending_progress(rooted: bool) -> Result<()> {

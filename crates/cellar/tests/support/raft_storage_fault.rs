@@ -65,6 +65,8 @@ pub struct Gate {
     pub dependency_cut: Mutex<Option<(std::path::PathBuf, u64)>>,
     /// Optional sync selection, installed before arming and cleared on release.
     pub sync_when: Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
+    /// Optional file selection for `HOLD_EXTENT_READ`, with the same lifetime.
+    pub read_when: Mutex<Option<Arc<dyn Fn(&Path) -> bool + Send + Sync>>>,
 }
 
 impl Gate {
@@ -81,6 +83,7 @@ impl Gate {
             image_read_paths: Mutex::new(vec![]),
             dependency_cut: Mutex::new(None),
             sync_when: Mutex::new(None),
+            read_when: Mutex::new(None),
         })
     }
 
@@ -111,6 +114,7 @@ impl Drop for Release {
     fn drop(&mut self) {
         self.0.mode.store(OFF, Ordering::Release);
         self.0.sync_when.lock().unwrap().take();
+        self.0.read_when.lock().unwrap().take();
         self.0.log_sync_prefix.lock().unwrap().take();
         *self.0.released.lock().unwrap() = true;
         self.0.release.notify_all();
@@ -244,7 +248,11 @@ impl HostFileIo for FaultFile {
                 .file_name()
                 .is_some_and(|name| name.to_string_lossy().starts_with(prefix))
         };
-        let extent = mode == HOLD_EXTENT_READ && named("e-")
+        let chosen = || {
+            let read_when = self.gate.read_when.lock().unwrap().clone();
+            read_when.is_none_or(|when| when(&self.path))
+        };
+        let extent = mode == HOLD_EXTENT_READ && named("e-") && chosen()
             || mode == HOLD_ROOT_READ && HELD_ROOT_READ.get() && named("r-");
         if !self.log
             && (mode == HOLD_IMAGE_READ && selected || extent)
