@@ -35,7 +35,6 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 pub use block::Distro;
 use cellar::asyncrt;
 pub use kernel::Image;
-pub(super) use kernel::HASH as KERNEL_HASH;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -131,8 +130,9 @@ impl Guest {
         let mib = config.memory_mib;
         let cpus = image.virtual_cpus();
         anyhow::ensure!(
-            !image.hardware() || (boot.restore.is_none() && !boot.prepared && boot.disk.is_none()),
-            "hardware guests require disposable storage and a fresh boot"
+            (!image.hardware() || boot.disk.is_none())
+                && (image.checkpoints() || (boot.restore.is_none() && !boot.prepared)),
+            "unsupported hardware disk or checkpoint mode"
         );
         #[cfg(feature = "unkernel-hvf")]
         let slot = image.hardware().then(hvf::reserve).transpose()?;
