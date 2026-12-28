@@ -102,7 +102,7 @@ pub(in crate::unkernel) const MAX_VOLUME_MIB: usize = 32 * 1024;
 struct Overlay {
     regions: BTreeMap<u32, Region>,
     count: usize,
-    source: Option<cellar::sdk::Storage>,
+    source: Option<Box<dyn RegionSource>>,
     spill: Option<std::fs::File>,
     cached: Option<(u32, Box<[u8]>)>,
     small: Pages,
@@ -155,29 +155,45 @@ fn first(n: u32) -> u32 {
     n / REGION * REGION
 }
 
-impl Overlay {
-    fn load_clean(&mut self, at: u32, key: [u8; 32]) -> Result<()> {
-        if self.cached.as_ref().is_some_and(|(index, _)| *index == at) {
-            return Ok(());
-        }
+// Keep the cell activation graph out of every guest's Send and Sync proofs.
+// The source owns its storage handle and can only fetch immutable chunks.
+trait RegionSource: Send {
+    fn read_region(&self, key: &[u8; 32]) -> Result<(Vec<u8>, Vec<u8>)>;
+}
+
+impl RegionSource for cellar::sdk::Storage {
+    fn read_region(&self, key: &[u8; 32]) -> Result<(Vec<u8>, Vec<u8>)> {
         use cellar::sdk::storage::SqlValue;
-        let db = self.source.as_ref().context("missing chunk store")?;
-        let mut cursor = db.sql_cursor(
+        let mut cursor = self.sql_cursor(
             "SELECT header,data FROM unkernel_volume_chunks WHERE digest=?",
             &[SqlValue::Blob(key.to_vec())],
         )?;
         let row = cursor
             .next_raw()?
             .context("volume region no longer available")?;
-        let [SqlValue::Blob(header), SqlValue::Blob(data)] = row.as_slice() else {
+        let columns: [SqlValue; 2] = row
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("invalid volume region"))?;
+        let [SqlValue::Blob(header), SqlValue::Blob(data)] = columns else {
             anyhow::bail!("invalid volume region")
         };
-        verify(header, data, &key)?;
+        Ok((header, data))
+    }
+}
+
+impl Overlay {
+    fn load_clean(&mut self, at: u32, key: [u8; 32]) -> Result<()> {
+        if self.cached.as_ref().is_some_and(|(index, _)| *index == at) {
+            return Ok(());
+        }
+        let source = self.source.as_ref().context("missing chunk store")?;
+        let (header, data) = source.read_region(&key)?;
+        verify(&header, &data, &key)?;
         let region = &self.regions[&at];
-        ensure!(*header == region.header(at), "changed volume header");
+        ensure!(header == region.header(at), "changed volume header");
         let mut buffer = vec![0; REGION as usize * PAGE].into_boxed_slice();
-        let mut blocks = data.chunks_exact(PAGE);
-        for (i, page) in buffer.chunks_exact_mut(PAGE).enumerate() {
+        let mut blocks = data.as_chunks::<PAGE>().0.iter();
+        for (i, page) in buffer.as_chunks_mut::<PAGE>().0.iter_mut().enumerate() {
             if region.has(i as u32) {
                 page.copy_from_slice(blocks.next().context("missing block")?);
             }
@@ -299,7 +315,7 @@ impl Disk {
         );
         let large = self.limit > 8 * REGION as usize;
         if let Some(db) = source.filter(|_| large) {
-            pages.source = Some(db.clone());
+            pages.source.get_or_insert_with(|| Box::new(db.clone()));
             pages.count += bytes.len() / PAGE;
             pages.regions.insert(
                 at,
@@ -442,6 +458,45 @@ mod tests {
         bytes: SIZE,
         digest: [0; 32],
     };
+
+    #[test]
+    fn clean_regions_verify_sources_before_caching_sparse_pages() -> Result<()> {
+        struct Source(Vec<u8>, Vec<u8>);
+
+        impl RegionSource for Source {
+            fn read_region(&self, _: &[u8; 32]) -> Result<(Vec<u8>, Vec<u8>)> {
+                Ok((self.0.clone(), self.1.clone()))
+            }
+        }
+
+        let mut map = [0u8; 32];
+        map[0] = 0b101;
+        let mut region = Region { map, key: None };
+        let header = region.header(REGION);
+        let data = [vec![3; PAGE], vec![7; PAGE]].concat();
+        let key = Sha256::new()
+            .chain_update(&header)
+            .chain_update(&data)
+            .finalize()
+            .into();
+        region.key = Some(key);
+        let mut overlay = Overlay {
+            source: Some(Box::new(Source(header.clone(), vec![0; data.len()]))),
+            regions: BTreeMap::from([(REGION, region)]),
+            ..Overlay::default()
+        };
+        assert!(overlay.load_clean(REGION, key).is_err());
+        assert!(overlay.cached.is_none());
+        overlay.source = Some(Box::new(Source(header, data)));
+        overlay.load_clean(REGION, key)?;
+        let (_, cached) = overlay.cached.as_ref().unwrap();
+        let (pages, tail) = cached.as_chunks::<PAGE>();
+        assert!(tail.is_empty());
+        assert_eq!(pages[0], [3; PAGE]);
+        assert_eq!(pages[1], ZERO);
+        assert_eq!(pages[2], [7; PAGE]);
+        Ok(())
+    }
 
     #[test]
     fn sparse_high_offsets_survive_region_restore() -> Result<()> {
