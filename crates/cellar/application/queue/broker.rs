@@ -260,9 +260,9 @@ impl Broker {
             }
             None => self.storage.delete_alarm(),
             Some(deadline) if wait => {
-                crate::native_worker::queue_alarm_wait(context, deadline).await
+                crate::native_worker::queue_alarm_wait(context, deadline, at).await
             }
-            Some(deadline) => self.storage.set_alarm(deadline),
+            Some(deadline) => crate::native_worker::queue_alarm(context, deadline, at),
         }
     }
 

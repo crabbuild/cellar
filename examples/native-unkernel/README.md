@@ -377,6 +377,7 @@ unused pages once and records
 
 | SDK workflow mode | Minimum duration | Coverage |
 | --- | --- | --- |
+| `linux-managed-load` | 3 minutes | Two cells sharing a sandbox name, stale epochs, failed-command rollback and resource reclamation |
 | `linux-soak` | 15 minutes | Worker retirement, cache reuse and repeated guest lifecycles |
 | `linux-coverage` | Workload dependent | Scale tests, managed worker recovery, dashboard leases and ARM64 image compatibility |
 | `linux-scale` | Workload dependent | Worker revocation, SMP forks, disk restore, large streams and gateway stress |

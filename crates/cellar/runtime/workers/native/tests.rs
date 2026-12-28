@@ -14,6 +14,9 @@ use tokio::sync::{oneshot, Notify};
 #[path = "storage_authority_tests.rs"]
 mod storage_authority_tests;
 
+#[path = "storage_reset_tests.rs"]
+mod storage_reset_tests;
+
 #[path = "stream_clock_tests.rs"]
 mod stream_clock_tests;
 
@@ -430,8 +433,7 @@ async fn check_shared_worker_pool() -> Result<()> {
     assert!(entry.finished());
     assert!(ops.is_empty());
     assert_eq!(signals.background_done.load(Ordering::SeqCst), 1);
-    slot.turn(|worker| worker.turn_abandon_input_gates(&entry))
-        .await;
+    crate::host_gates::abandon_context_input_gates(&entry.context);
     entry.abandon();
     drop(entry);
     drop(affiliation);
@@ -602,6 +604,7 @@ async fn source_recovery_retains_unavailable_application_alarms_without_consumin
                         claim: AlarmDispatch::Due,
                         reply,
                     },
+                    None,
                     None,
                 );
                 if let Some(mut entry) = entry {

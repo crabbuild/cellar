@@ -174,6 +174,19 @@ enum CapacitySampleWire {
 }
 
 impl NodeLeaseWire {
+    pub(crate) fn into_record(self, etag: String) -> NodeLeaseRecord {
+        NodeLeaseRecord {
+            lineage: Some(self.lineage),
+            log_state: log_state_from_wire(&self.log),
+            node: self.node,
+            addr: self.addr,
+            expires_ms: self.expires_ms,
+            peer_protocol: self.peer_protocol,
+            generation: self.generation,
+            etag,
+        }
+    }
+
     fn into_capacity_peer(self) -> CapacityPeer {
         CapacityPeer {
             native_container_slots: self.load.native_container_slots,
@@ -400,6 +413,16 @@ fn capacity_record_is_recent(last_modified_secs: i64, now_ms: u64, lease_ttl_ms:
     last_modified_secs >= (now_ms.saturating_sub(window_ms) / 1_000) as i64
 }
 
+/// Whether a listing shows that a node record was written less than one lease
+/// lifetime ago, so that the lease in it cannot have run out. A time ahead of
+/// this node's clock tells no age, and answers no.
+pub(crate) fn written_within_a_lease(modified_ms: i64, now_ms: u64, lease_ttl_ms: u64) -> bool {
+    u64::try_from(modified_ms)
+        .ok()
+        .and_then(|modified_ms| now_ms.checked_sub(modified_ms))
+        .is_some_and(|age_ms| age_ms < lease_ttl_ms)
+}
+
 pub fn now_ms() -> u64 {
     crate::asyncrt::wall_ms().max(0) as u64
 }
@@ -587,6 +610,14 @@ pub fn node_is_shedding() -> bool {
         .is_some_and(|load| load.pressured.load(std::sync::atomic::Ordering::Relaxed))
 }
 
+/// This node's lease record while the lease runs, for a peer that asks.
+pub(crate) fn live_lease() -> Option<bytes::Bytes> {
+    let load = crate::asyncrt::services().node_load()?;
+    let lease = load.lease.lock().unwrap();
+    let (expires_ms, record) = lease.as_ref()?;
+    (*expires_ms > now_ms()).then(|| record.clone())
+}
+
 #[derive(Debug, Default)]
 pub struct LiveLoad {
     /// Keep telemetry together: a torn RSS/in-use pair reads as allocator retention.
@@ -618,6 +649,8 @@ pub struct LiveLoad {
     /// Set for the rest of the process once a drain begins, so a peer never
     /// hands a cell to a node that is giving its own away.
     pub draining: AtomicBool,
+    /// This node's lease record as the store last confirmed it, and its expiry.
+    lease: Mutex<Option<(u64, bytes::Bytes)>>,
 }
 
 impl LiveLoad {
@@ -882,23 +915,6 @@ impl BucketOwnership {
         // Include every epoch and the permanent retirement marker. The
         // store lists path components, so a sibling cell cannot match.
         self.bucket.list_any(&format!("cells/{cell}/ltx/")).await
-    }
-
-    /// Only a cell with no prior history may enter the fresh-claim path.
-    /// A concurrent creator can publish both its record and LTX between our
-    /// GET and LIST. Resolve that race with a second authoritative read.
-    pub(crate) async fn read_owner_for_claim(
-        &self,
-        cell: &str,
-    ) -> anyhow::Result<Option<OwnerRecord>> {
-        let record = self.read_owner(cell).await?;
-        if record.is_some() || !self.has_cell_history(cell).await? {
-            return Ok(record);
-        }
-        let owner = self.read_owner(cell).await?.with_context(|| {
-            format!("refusing fresh claim: cells/{cell}/own.json missing with retained LTX history")
-        })?;
-        Ok(Some(owner))
     }
 
     pub async fn read_node_lease(&self, owner: &str) -> anyhow::Result<Option<NodeLeaseRecord>> {
@@ -1350,16 +1366,19 @@ impl BucketOwnership {
         guard: CasGuard,
         epoch: u64,
     ) -> anyhow::Result<CasOutcome> {
-        self.cas_owner_classified(cell, guard, epoch)
+        self.claim_owner(cell, guard, epoch, std::future::ready(Ok(())))
             .await
             .map_err(LeaseCasError::into_error)
     }
 
-    pub(crate) async fn cas_owner_classified(
+    /// Claim a cell, unless `admitted` refuses that. The owner record stays as
+    /// it is until this answer is known.
+    pub(crate) async fn claim_owner(
         &self,
         cell: &str,
         guard: CasGuard,
         epoch: u64,
+        admitted: impl std::future::Future<Output = anyhow::Result<()>>,
     ) -> Result<CasOutcome, LeaseCasError> {
         // A release can now skip the decoder's node-name check.
         crate::machine::validate_node_name(&self.node).map_err(LeaseCasError::NotCommitted)?;
@@ -1391,19 +1410,32 @@ impl BucketOwnership {
         .map_err(|error| LeaseCasError::NotCommitted(error.into()))?;
         let etag = match &guard {
             CasGuard::Absent => {
-                // Placement can delay the claim long after the initial read.
-                // Reject before creating epoch one if history appeared. The
-                // actor rereads the owner to follow a winner or refuse loss.
-                if self
-                    .has_cell_history(cell)
-                    .await
-                    .map_err(LeaseCasError::NotCommitted)?
-                {
-                    return Ok(CasOutcome::Rejected);
+                // Only a cell without history may start at epoch one. The
+                // lookup did not ask for it, and placement can delay the
+                // claim long after the lookup. Neither question needs the
+                // other's answer, so ask both at once.
+                let ((), history) =
+                    futures_util::future::try_join(admitted, self.has_cell_history(cell))
+                        .await
+                        .map_err(LeaseCasError::NotCommitted)?;
+                if history {
+                    // A creator publishes its record before its first row.
+                    // So either a second read finds that record, and the
+                    // actor follows its owner, or the record was lost.
+                    return match self.read_owner(cell).await {
+                        Ok(Some(_)) => Ok(CasOutcome::Rejected),
+                        Ok(None) => Err(LeaseCasError::NotCommitted(anyhow::anyhow!(
+                            "refusing fresh claim: {key} missing with retained LTX history"
+                        ))),
+                        Err(error) => Err(LeaseCasError::NotCommitted(error)),
+                    };
                 }
                 None
             }
-            CasGuard::Match(etag) => Some(etag.as_str()),
+            CasGuard::Match(etag) => {
+                admitted.await.map_err(LeaseCasError::NotCommitted)?;
+                Some(etag.as_str())
+            }
         };
         match self
             .bucket
@@ -1565,6 +1597,8 @@ impl BucketOwnership {
             log,
         })
         .map_err(|error| LeaseCasError::NotCommitted(error.into()))?;
+        let body = bytes::Bytes::from(body);
+        let lease = (record.expires_ms, body.clone());
         let etag = match &guard {
             CasGuard::Absent => None,
             CasGuard::Match(etag) => Some(etag.clone()),
@@ -1608,10 +1642,16 @@ impl BucketOwnership {
         })?;
         match applied {
             Some(etag) => {
+                *self.live.lease.lock().unwrap() = Some(lease);
                 self.applied.send_replace((etag.clone(), log_seq));
                 Ok(LeaseCasOutcome::Applied { etag })
             }
-            None => Ok(LeaseCasOutcome::Rejected),
+            None => {
+                // The record is not the one that this node knows, so no peer
+                // may hear of the lease that it believed to hold.
+                *self.live.lease.lock().unwrap() = None;
+                Ok(LeaseCasOutcome::Rejected)
+            }
         }
     }
 
@@ -1811,16 +1851,7 @@ pub(crate) async fn load_node_lease(
     let key = format!("nodes/{owner}.json");
     Ok(load_json::<NodeLeaseWire>(bucket, &key)
         .await?
-        .map(|(lease, etag)| NodeLeaseRecord {
-            lineage: Some(lease.lineage),
-            log_state: log_state_from_wire(&lease.log),
-            node: lease.node,
-            addr: lease.addr,
-            expires_ms: lease.expires_ms,
-            peer_protocol: lease.peer_protocol,
-            generation: lease.generation,
-            etag,
-        }))
+        .map(|(lease, etag)| lease.into_record(etag)))
 }
 
 async fn published_sample(bucket: &Bucket) -> anyhow::Result<Option<CapacitySample>> {

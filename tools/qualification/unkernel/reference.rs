@@ -7,6 +7,8 @@ use wasmkernel_sandbox::{Config, Exit, KernelSet, Kernels, Limits, Sandbox, Sand
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+const WORKLOADS: [&str; 3] = ["head -c 65536 /dev/zero >/tmp/bench && [ \"$(wc -c </tmp/bench)\" -eq 65536 ] && echo ok", "sha256sum /tmp/bench | grep -q ^de2f256064a0af797747c2b97505dc0b9f3df0de4f489eac731c23ae9ca9cc31 && echo ok", "gzip -c /tmp/bench >/tmp/bench.gz && gzip -dc /tmp/bench.gz >/tmp/unpacked && cmp /tmp/bench /tmp/unpacked && echo ok"];
+
 fn check(machine: &Sandbox, command: &str, expected: &[u8]) -> Result<()> {
     let result = machine.run(command, Limits::default())?;
     if result.exit != Exit::Status(0) || result.stdout != expected || !result.stderr.is_empty() {
@@ -42,14 +44,22 @@ fn main() -> Result<()> {
             "sh -ec 'i=0; while [ $i -lt 1000 ]; do i=$((i+1)); done; echo $i'",
             b"1000\n",
         )?;
-        timings.push((warm, start.elapsed().as_micros()));
+        let shell = start.elapsed().as_micros();
+        let mut times = [0; 3];
+        for (time, script) in times.iter_mut().zip(WORKLOADS) {
+            let command = format!("sh -ec '{script}'");
+            let start = Instant::now();
+            check(&session, &command, b"ok\n")?;
+            *time = start.elapsed().as_micros();
+        }
+        timings.push((warm, shell, times));
     }
     session.close()?;
     let parent = runtime.open("parent")?;
     check(&parent, "echo parent >/tmp/id", b"")?;
     parent.save()?;
     let mut samples = Vec::new();
-    for (warm, shell_us) in timings {
+    for (warm, shell_us, [file, hash, compression]) in timings {
         let start = Instant::now();
         let fresh = runtime.open("fresh")?;
         check(&fresh, "uname -s", b"Linux\n")?;
@@ -76,7 +86,10 @@ fn main() -> Result<()> {
             handle,
             fork_commit,
             restore_commit,
-            shell_us
+            shell_us,
+            file,
+            hash,
+            compression
         ]));
     }
     parent.close()?;

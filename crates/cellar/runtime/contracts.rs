@@ -734,11 +734,13 @@ pub(crate) fn is_facet_cell(cell: &str) -> bool {
 /// coordinates, `<root>/facets/<h>` locally and `cells/<root>/facets/<h>/`
 /// in the bucket, one level per name of the facet's path, so no scan of
 /// cells sees a facet and deleting a facet with everything below it is
-/// deleting one prefix. `<h>` is the first 16 bytes of the name's SHA-256
-/// in hex: a name can be any string of up to 256 bytes, and the charset a
-/// path segment allows is narrower. Workerd's own server names a facet
-/// file by a small id from a per-object index; a hash needs no index to
-/// replicate beside the root.
+/// deleting one prefix. A facet that was deleted and created again sits one
+/// level below its name, at its incarnation (`storage::facet_incarnations`),
+/// so no row of the deleted one can enter its stream. `<h>` is the first 16
+/// bytes of the name's SHA-256 in hex: a name can be any string of up to 256
+/// bytes, and the charset a path segment allows is narrower. Workerd's own
+/// server names a facet file by a small id from a per-object index; a hash
+/// needs no index to replicate beside the root.
 pub(crate) fn facet_cell(root: &str, names: &[String]) -> String {
     use sha2::Digest;
     let mut cell = root.to_string();

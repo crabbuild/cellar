@@ -52,3 +52,48 @@ fn fragmented_requests_walk_read_and_reject_writes() -> Result<()> {
     assert!(server.feed(&[0; 7], &mut replies).is_err());
     Ok(())
 }
+
+#[test]
+fn private_files_allow_sparse_writes_but_enforce_the_share_cap() -> Result<()> {
+    let input = Input::private(vec![("x".into(), vec![1, 2])])?;
+    let mut server = Server::new(input.clone());
+    server.bind(2, 1).unwrap();
+    let mut payload = 2u32.to_le_bytes().to_vec();
+    payload.extend(4u64.to_le_bytes());
+    payload.extend(2u32.to_le_bytes());
+    payload.extend([7, 8]);
+    let mut reply = Vec::new();
+    server.feed(&frame(118, &payload), &mut reply)?;
+    assert_eq!(reply, frame(119, &2u32.to_le_bytes()));
+    payload[4..12].copy_from_slice(&(8u64 << 20).to_le_bytes());
+    reply.clear();
+    server.feed(&frame(118, &payload), &mut reply)?;
+    assert_eq!(reply, frame(7, &28u32.to_le_bytes()));
+    assert_eq!(
+        input.contents()?,
+        vec![("x".into(), vec![1, 2, 0, 0, 7, 8])]
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn host_grants_pin_the_original_file_and_reject_links() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let file = directory.path().join("x");
+    std::fs::write(&file, b"abc")?;
+    std::os::unix::fs::symlink("x", directory.path().join("link"))?;
+    let root = std::fs::File::open(directory.path())?;
+    for name in ["..", "../x", "link", "."] {
+        assert!(Input::live(&root, &[name.to_owned()], true).is_err());
+    }
+    let input = Input::live(&root, &["x".into()], true)?;
+    let old = directory.path().join("old");
+    std::fs::rename(&file, &old)?;
+    std::fs::write(&file, b"new")?;
+    super::share::change(&mut input.files.lock().unwrap(), 0, 0, Some(b"xyz"))?;
+    assert_eq!(std::fs::read(old)?, b"xyz");
+    assert_eq!(std::fs::read(file)?, b"new");
+    Ok(())
+}

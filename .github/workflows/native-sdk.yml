@@ -21,7 +21,9 @@ on:
           - linux-governor
           - linux-scale
           - linux-coverage
+          - linux-contracts
           - linux-sandbox
+          - linux-managed-load
           - linux-soak
           - linux-release
           - linux-release-soak
@@ -150,12 +152,12 @@ jobs:
           set -euo pipefail
           python3 tools/qualification/unkernel/compare.py --scratch "$(mktemp -d)" --rounds 20 \
             > "$RUNNER_TEMP/paired.json"
-          jq -e '(.runs | keys) == ["cellar","wasmkernel"] and
+          jq -e '(.runs | keys) == ["cellar","optimized","wasmkernel"] and
             all(.summary[]; .observations == 40 and .shell_loop_us.p50 > 0 and
                 .mean_peak_mib > 0 and .mean_cpu_seconds > 0) and
             all(.runs[]; length == 2 and all(.[]; (.samples | length) == 20 and .peak_rss_bytes > 0))' \
             "$RUNNER_TEMP/paired.json"
-          jq '.summary' "$RUNNER_TEMP/paired.json"
+          jq '.summary, .optimized_over_baseline' "$RUNNER_TEMP/paired.json"
       - uses: actions/upload-artifact@v6
         with:
           name: unkernel-paired-release
@@ -170,6 +172,8 @@ jobs:
           name: unkernel-codegen-release
           path: ${{ runner.temp }}/codegen.json
           if-no-files-found: error
+      - name: Require CPU improvement with bounded lifecycle and RSS regression
+        run: jq -e '.optimized_over_baseline.qualified' "$RUNNER_TEMP/paired.json"
   unkernel_soak:
     if: inputs.mode == 'linux-soak' || inputs.mode == 'qualification' || startsWith(inputs.mode, 'linux-release')
     name: Repeated native guest lifecycles and worker retirement
@@ -240,6 +244,48 @@ jobs:
           name: unkernel-soak
           path: ${{ runner.temp }}/soak.json
           if-no-files-found: error
+  unkernel_managed_load:
+    if: inputs.mode == 'linux-managed-load' || inputs.mode == 'linux-sandbox' || inputs.mode == 'qualification' || inputs.mode == 'linux-release' || inputs.mode == 'linux-coverage'
+    name: Managed Linux admission, isolation and rollback
+    runs-on: ubuntu-22.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Prepare the pinned toolchain and guest kernel
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          python3 tools/qualification/unkernel/fetch.py
+      - name: Check admission bounds and dropped-call accounting
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p cellar-container --features unkernel-wasmtime --lib -- \
+            workspace::request::tests workspace::activity::tests | tee "$RUNNER_TEMP/managed-unit.log"
+          grep -F 'dropped_and_failed_calls_leave_distinct_counts ... ok' "$RUNNER_TEMP/managed-unit.log"
+          grep -F 'sandbox_admission_checks_raw_and_encoded_lengths ... ok' "$RUNNER_TEMP/managed-unit.log"
+          grep -F 'sandbox_admission_rejects_invalid_operations ... ok' "$RUNNER_TEMP/managed-unit.log"
+      - name: Exercise concurrent cells through failed commands and stale epochs
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p cellar-container --features unkernel-wasmtime --test unkernel -- \
+            --ignored --nocapture --exact workspaces::managed::load::sustained_managed_isolation_and_rollback \
+            | tee "$RUNNER_TEMP/managed-load.log"
+          grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/managed-load.log"
+          sed -n 's/.*managed_load //p' "$RUNNER_TEMP/managed-load.log" > "$RUNNER_TEMP/managed-load.json"
+          jq -se 'length == 1 and (.[0] |
+            .waves >= 3 and .load.sandbox_in_flight == 0 and
+            .load.sandbox_finished == (6 + 8 * .waves) and
+            .load.sandbox_nonzero == (2 * .waves) and .load.sandbox_fenced == (2 * .waves) and
+            .usage.guests == 0 and .usage.vcpus == 0 and .usage.memory_bytes == 0 and
+            .usage.checkpoint_bytes == 0)' "$RUNNER_TEMP/managed-load.json"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: managed-load
+          path: ${{ runner.temp }}/managed-load.json
+          if-no-files-found: error
   unkernel_sandbox:
     if: inputs.mode == 'linux-sandbox' || inputs.mode == 'qualification' || inputs.mode == 'linux-release' || inputs.mode == 'linux-coverage'
     name: Fleet-managed Linux sandboxes and CLI
@@ -284,24 +330,6 @@ jobs:
             --ignored --nocapture --exact workspaces::managed::managed_sandbox_recovers_after_fencing_and_reclaims_idle_capacity 2>&1 \
             | tee "$RUNNER_TEMP/managed-sandbox.log"
           grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/managed-sandbox.log"
-      - name: Check admission bounds and dropped-call accounting
-        run: |
-          cargo test --locked -p cellar-container --features unkernel-wasmtime --lib -- \
-            workspace::request::tests workspace::activity::tests
-      - name: Exercise concurrent cells through failed commands and stale epochs
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo test --locked -p cellar-container --features unkernel-wasmtime --test unkernel -- \
-            --ignored --nocapture --exact workspaces::managed::load::sustained_managed_isolation_and_rollback \
-            | tee "$RUNNER_TEMP/managed-load.log"
-          grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/managed-load.log"
-          sed -n 's/.*managed_load //p' "$RUNNER_TEMP/managed-load.log" > "$RUNNER_TEMP/managed-load.json"
-          jq -se 'length == 1 and .[0].waves >= 3 and .[0].load.sandbox_in_flight == 0' "$RUNNER_TEMP/managed-load.json"
-      - uses: actions/upload-artifact@v6
-        with:
-          name: managed-load
-          path: ${{ runner.temp }}/managed-load.json
       - uses: actions/setup-node@v6
         with:
           node-version: '24.13.1'
@@ -427,6 +455,59 @@ jobs:
             ${{ runner.temp }}/gateway.jsonl
             ${{ runner.temp }}/volume-rotation.json
           if-no-files-found: warn
+  linux_contracts:
+    if: inputs.mode == 'linux-contracts' || inputs.mode == 'linux-release'
+    name: Managed Linux release contracts (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: aarch64, runner: ubuntu-22.04-arm }
+          - { arch: x86_64, runner: ubuntu-22.04 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Verify architecture and build the native sandbox contracts
+        run: |
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          python3 tools/qualification/unkernel/fetch.py
+          # Serialize fat-LTO links for the integration harness and its binaries.
+          free -h
+          df -h .
+          /usr/bin/time -v cargo test --release --locked -j1 -p cellar-container --features unkernel-wasmtime --test unkernel --no-run
+      - name: Check embedded files, managed handles and loopback gateway policy
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --release --locked -j1 -p cellar-container --features unkernel-wasmtime --test unkernel -- \
+            --ignored --exact --test-threads=1 embedded_wasmtime_without_node \
+            gateway_dhcp_dns_tcp_udp_and_cell_policy workspaces::sandbox::sandbox_sdk_end_to_end \
+            | tee "$RUNNER_TEMP/contracts.log"
+          grep -F 'test result: ok. 3 passed;' "$RUNNER_TEMP/contracts.log"
+      - name: Require 10,000 managed operations with generation checks and rollback
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --release --locked -j1 -p cellar-container --features unkernel-wasmtime --test unkernel -- \
+            --ignored --exact --nocapture workspaces::managed::load::managed_release_isolation_and_rollback \
+            2>&1 | tee "$RUNNER_TEMP/managed.log"
+          grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/managed.log"
+          sed -n 's/.*managed_load //p' "$RUNNER_TEMP/managed.log" > "$RUNNER_TEMP/managed.json"
+          jq -se 'length == 1 and .[0].waves >= 1250 and .[0].load.sandbox_finished >= 10006 and
+            .[0].load.sandbox_in_flight == 0 and .[0].usage.guests == 0' "$RUNNER_TEMP/managed.json"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: managed-contracts-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/contracts.log
+            ${{ runner.temp }}/managed.log
+            ${{ runner.temp }}/managed.json
+          if-no-files-found: error
   unkernel_governor:
     if: inputs.mode == 'linux-governor' || inputs.mode == 'qualification' || inputs.mode == 'linux-release'
     name: Native Linux resource pressure

@@ -391,6 +391,31 @@ mod tests {
     }
 
     #[test]
+    fn only_a_fresh_alarm_serves_a_deadline() -> anyhow::Result<()> {
+        let cells = Cells::default();
+        let _installed = cells.install();
+        let directory = tempfile::tempdir()?;
+        open_cell(&directory, 1)?;
+        assert!(!alarm_serves(SCOPE, 100, 50)?);
+        set_alarm(SCOPE, 100)?;
+        assert!(alarm_serves(SCOPE, 100, 50)?);
+        assert!(!alarm_serves(SCOPE, 99, 50)?);
+        assert!(!alarm_serves(SCOPE, 101, 50)?);
+        // An overdue alarm fires as soon as a new one would.
+        assert!(alarm_serves(SCOPE, 130, 130)?);
+        assert!(!alarm_serves(SCOPE, 131, 130)?);
+        // While it fires, new work needs an alarm of its own.
+        begin_alarm_handler(SCOPE, 100);
+        assert!(!alarm_serves(SCOPE, 130, 130)?);
+        // The retry of a failed alarm is not a schedule of the application.
+        finish_alarm_handler(SCOPE, false, 130);
+        let retry_at = get_alarm(SCOPE).expect("a failed alarm is retried");
+        assert!(!alarm_serves(SCOPE, retry_at, 130)?);
+        close(SCOPE);
+        Ok(())
+    }
+
+    #[test]
     fn generation_exhaustion_and_invalid_deadline_leave_prior_obligation_intact(
     ) -> anyhow::Result<()> {
         let cells = Cells::default();

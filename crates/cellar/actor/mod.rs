@@ -10,6 +10,7 @@ use crate::engine_api::HttpResponse;
 use crate::node_lifecycle::FenceReport;
 use crate::ownership_store::{now_ms, BucketOwnership, LeaseCasError};
 use crate::peer_auth::{self, PeerAuth};
+use crate::peer_lease;
 use crate::runtime::sandbox_execution::NativePlacement;
 use crate::runtime::RuntimeManager;
 use crate::ws_registry::WsBatch;
@@ -47,7 +48,7 @@ type EvictionReply = oneshot::Sender<Result<EvictSuccess, EvictError>>;
 
 pub(crate) const DEFAULT_OPERATION_DEADLINE_MS: u64 = 15_000;
 /// How long a graceful handoff keeps refreshing an uncovered alarm's wake
-/// entry before it gives up and lets the drain deadline decide.
+/// entry before it tells the core, which then asks for it again.
 const HANDOFF_ALARM_COVERAGE_MS: u64 = 5_000;
 
 /// The shell's deadline for one actor operation. Queue leases include this
@@ -225,16 +226,6 @@ impl Ownership {
         }
     }
 
-    async fn read_owner_for_claim(&self, cell: &str) -> Result<Option<OwnerRecord>, Failure> {
-        match self {
-            Self::Memory(_) => self.read_owner(cell).await,
-            Self::Bucket(bucket) => bucket.read_owner_for_claim(cell).await.map_err(|error| {
-                eprintln!("cellar ownership lookup failed: {error:#}");
-                Failure::Definite
-            }),
-        }
-    }
-
     async fn read_node_lease(&self, owner: &str) -> Result<Option<NodeLeaseRecord>, Failure> {
         match self {
             Self::Memory(memory) => Ok(memory.lock().await.leases.get(owner).cloned()),
@@ -278,14 +269,21 @@ impl Ownership {
         }
     }
 
-    async fn cas_owner(
+    /// Claim a cell, unless `admitted` refuses that.
+    async fn claim_owner(
         &self,
         cell: &str,
         guard: CasGuard,
         epoch: u64,
+        admitted: impl std::future::Future<Output = anyhow::Result<()>>,
     ) -> Result<CasOutcome, Failure> {
+        let refused = |error: anyhow::Error| {
+            eprintln!("cellar ownership claim refused for {cell}: {error:#}");
+            Failure::Definite
+        };
         match self {
             Self::Memory(memory) => {
+                admitted.await.map_err(refused)?;
                 let mut memory = memory.lock().await;
                 let allowed = match guard {
                     CasGuard::Absent => !memory.owners.contains_key(cell),
@@ -315,13 +313,10 @@ impl Ownership {
                 })
             }
             Self::Bucket(bucket) => bucket
-                .cas_owner_classified(cell, guard, epoch)
+                .claim_owner(cell, guard, epoch, admitted)
                 .await
                 .map_err(|error| match error {
-                    LeaseCasError::NotCommitted(error) => {
-                        eprintln!("cellar ownership claim refused before write: {error:#}");
-                        Failure::Definite
-                    }
+                    LeaseCasError::NotCommitted(error) => refused(error),
                     LeaseCasError::Ambiguous(error) => {
                         eprintln!("cellar ownership CAS ambiguous: {error:#}");
                         Failure::Ambiguous
@@ -576,6 +571,11 @@ pub enum Message {
         capacity_sample_ms: Option<u64>,
         reply: oneshot::Sender<()>,
     },
+    DoubtRemote {
+        cell: String,
+        node: String,
+        epoch: u64,
+    },
     OwnedCells {
         after: Option<String>,
         limit: usize,
@@ -810,8 +810,8 @@ impl Drop for IngressAbortGuard {
     }
 }
 
-/// One public HTTP request admitted before shutdown closed the gate. Peer
-/// requests do not hold this guard because the handoff must keep serving them.
+/// One request from a client or a peer. A stopping node waits for those that it
+/// admitted before the stop, refuses new clients and still serves its peers.
 pub struct PublicRequestGuard {
     in_flight: Arc<AtomicUsize>,
 }
@@ -1396,16 +1396,10 @@ impl AppHandle {
         &self,
         cell: String,
         capacity_handoff: bool,
-        authority: Option<&crate::runtime::RpcAuthority>,
+        native_container: Option<NativePlacement>,
     ) -> Result<Routed, RequestError> {
-        let placement = authority.and_then(crate::runtime::RpcAuthority::native_placement);
-        self.request_with_mode(
-            cell,
-            capacity_handoff && placement.is_some(),
-            None,
-            placement,
-        )
-        .await
+        self.request_with_mode(cell, capacity_handoff, None, native_container)
+            .await
     }
 
     pub async fn capacity_request(&self, cell: String) -> Result<Routed, RequestError> {
@@ -1838,6 +1832,10 @@ impl AppHandle {
         receive
     }
 
+    pub(crate) fn doubt_remote(&self, cell: String, node: String, epoch: u64) {
+        let _ = self.tx.send(Message::DoubtRemote { cell, node, epoch });
+    }
+
     pub async fn owned_cells(
         &self,
         after: Option<String>,
@@ -1919,6 +1917,13 @@ impl AppHandle {
                     .map(|(cell, generation)| (cell, serde_json::Value::from(generation)))
                     .collect::<serde_json::Map<_, _>>(),
             });
+            // Calls between cells that this node has in flight. It refuses more
+            // of them at the limits of its runtime policy.
+            let services = runtime.host_services();
+            state["rpc"] = serde_json::json!({
+                "outbound": services.outbound_rpc_usage(),
+                "inbound": services.inbound_rpc_usage(),
+            });
         }
         state.to_string()
     }
@@ -1937,18 +1942,42 @@ impl AppHandle {
         self.draining.load(Ordering::SeqCst) || self.maintenance_closed()
     }
 
+    fn application_work(&self) -> Option<Arc<crate::host_services::ApplicationWork>> {
+        let runtime = self.runtime.as_ref()?;
+        Some(runtime.host_services().application_work_registry())
+    }
+
+    /// Admit a request from a peer, which a stopping node still serves.
+    ///
+    /// A stop waits until every request in `public_in_flight` has ended. One
+    /// that comes later has its own count, because a stop would never end if it
+    /// waited for as long as peers send requests.
     pub(crate) fn admit_peer_application(&self) -> Option<PublicRequestGuard> {
-        if self.maintenance_closed() {
-            return None;
+        loop {
+            let draining = self.draining.load(Ordering::SeqCst);
+            let stopping = draining.then(|| self.application_work()).flatten();
+            let refused = || {
+                self.maintenance_closed()
+                    || stopping.as_ref().is_some_and(|work| work.peers_refused())
+            };
+            if refused() {
+                return None;
+            }
+            let in_flight = match &stopping {
+                Some(work) => work.late_request_counter(),
+                None => self.public_in_flight.clone(),
+            };
+            in_flight.fetch_add(1, Ordering::SeqCst);
+            let guard = PublicRequestGuard { in_flight };
+            if refused() {
+                return None;
+            }
+            // If a stop began in between, it may have found no request already.
+            // Then this one is late and goes by the rules for late requests.
+            if self.draining.load(Ordering::SeqCst) == draining {
+                return Some(guard);
+            }
         }
-        self.public_in_flight.fetch_add(1, Ordering::SeqCst);
-        if self.maintenance_closed() {
-            self.public_in_flight.fetch_sub(1, Ordering::SeqCst);
-            return None;
-        }
-        Some(PublicRequestGuard {
-            in_flight: self.public_in_flight.clone(),
-        })
     }
 
     pub fn fleet_ready(&self) -> bool {
@@ -2460,19 +2489,25 @@ impl Actor {
         let Some(host) = self.host.clone() else {
             return;
         };
+        let Some(mut maintenance) = crate::wake_entry::schedule_maintenance(&cell, alarm) else {
+            return;
+        };
         let ownership = self.ownership.clone();
         let node = self.state.node().to_string();
         let deadline = std::time::Duration::from_millis(self.operation_deadline_ms);
         let Ok(task) = crate::asyncrt::try_spawn(async move {
-            match crate::asyncrt::timeout(
-                deadline,
-                crate::wake_entry::maintain_wake_entry(&cell, alarm, &host, &ownership, &node),
-            )
-            .await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => tracing::warn!(%cell, %error, "wake maintenance deferred"),
-                Err(_) => tracing::warn!(%cell, "wake maintenance timed out; a later scan retries"),
+            while let Some(alarm) = maintenance.next().await {
+                // Boxed, so that the many tasks that only wait stay small.
+                let work = Box::pin(crate::wake_entry::maintain_wake_entry(
+                    &cell, alarm, &host, &ownership, &node, deadline,
+                ));
+                if let Err(error) = work.await {
+                    tracing::warn!(%cell, %error, "wake maintenance deferred");
+                    maintenance.retry();
+                }
+            }
+            if let Some(epoch) = maintenance.given_up {
+                crate::wake_entry::forget_wake_entry(&cell, epoch);
             }
         }) else {
             // Closing the actor's owner refuses maintenance, just as it
@@ -3407,6 +3442,9 @@ impl Actor {
                 );
                 let _ = reply.send(());
             }
+            Message::DoubtRemote { cell, node, epoch } => {
+                self.drive(Event::DoubtRemote { cell, node, epoch }, out);
+            }
             Message::OwnedCells {
                 after,
                 limit,
@@ -3548,6 +3586,73 @@ impl Actor {
         }
     }
 
+    /// Store the wake entry of an alarm that keeps its cell from leaving, and
+    /// report the alarm to the core.
+    fn cover_alarm(&self, cell: String, immediate: &mut VecDeque<Event>, out: &mut StepOutput) {
+        // The arm gate can finish after the core's earlier alarm observation.
+        // Read the cache under the same registry ordering as the reporter. An
+        // uncovered alarm needs more than another cache read: the successor
+        // stays dormant after adoption, so await the wake entry PUT before
+        // telling the core this cell can leave.
+        let Some(runtime) = self.host.clone() else {
+            return;
+        };
+        let report = |cell, alarm, covered| Event::AlarmObserved {
+            cell,
+            alarm,
+            covered,
+            now_ms: now_ms(),
+            now_mono_ms: crate::asyncrt::mono_ms(),
+        };
+        let mut alarm = match runtime.alarm_observation(&cell) {
+            Some((alarm, false)) if alarm.at_ms().is_some() => alarm,
+            Some((alarm, covered)) => {
+                immediate.push_back(report(cell, alarm, covered));
+                return;
+            }
+            None => return,
+        };
+        out.spawn_scoped(async move {
+            let at_ms = alarm.at_ms();
+            let started = crate::asyncrt::mono_ms();
+            // One refresh is not enough for an object that re-arms its alarm
+            // continuously (the `@cloudflare/containers` class does, every
+            // second on the Sandbox SDK): a completed PUT can cover the
+            // previous installation while the latest remains uncovered. A
+            // single attempt could hold the cell for the whole drain window.
+            // Keep refreshing the latest snapshot until it is covered.
+            let mut attempts = 0u32;
+            let (observed, covered) = loop {
+                attempts += 1;
+                let (observed, covered) = runtime
+                    .refresh_handoff_alarm_coverage(&cell, alarm)
+                    .await
+                    .unwrap_or((alarm, false));
+                let settled = covered || observed.at_ms().is_none();
+                if settled
+                    || crate::asyncrt::mono_ms().saturating_sub(started)
+                        >= HANDOFF_ALARM_COVERAGE_MS
+                {
+                    break (observed, covered);
+                }
+                crate::asyncrt::sleep(std::time::Duration::from_millis(100)).await;
+                alarm = runtime
+                    .alarm_observation(&cell)
+                    .map_or(alarm, |(alarm, _)| alarm);
+            };
+            tracing::info!(
+                event = "handoff_alarm_coverage",
+                %cell,
+                at_ms,
+                covered,
+                attempts,
+                elapsed_ms = crate::asyncrt::mono_ms().saturating_sub(started),
+                "refreshed alarm coverage for graceful handoff"
+            );
+            CompletedEffect::plain(report(cell, observed, covered))
+        });
+    }
+
     fn drive(&mut self, first: Event, out: &mut StepOutput) {
         let mut events = VecDeque::from([first]);
         while let Some(event) = events.pop_front() {
@@ -3657,7 +3762,7 @@ impl Actor {
                 let timing_cell = cell.clone();
                 out.spawn_scoped(async move {
                     let started = crate::asyncrt::mono_ms();
-                    let result = ownership.read_owner_for_claim(&cell).await;
+                    let result = ownership.read_owner(&cell).await;
                     CompletedEffect::timed(
                         Event::OwnerRead {
                             op,
@@ -3687,6 +3792,19 @@ impl Actor {
                         RouteStage::NodeLeaseLookup,
                         started,
                     )
+                });
+            }
+            Effect::RefreshNodeLease { op, owner, addr } => {
+                let ownership = self.ownership.clone();
+                let (http, auth) = (self.peer_http.clone(), self.peer_auth.clone());
+                out.spawn_scoped(async move {
+                    let stored = ownership.read_node_lease(&owner);
+                    let result = peer_lease::refresh(&http, &auth, &owner, &addr, stored).await;
+                    CompletedEffect::plain(Event::NodeLeaseRefreshed {
+                        op,
+                        now_ms: now_ms(),
+                        result,
+                    })
                 });
             }
             Effect::RecoverNodeLog {
@@ -3767,17 +3885,13 @@ impl Actor {
                 let timing_cell = cell.clone();
                 out.spawn_scoped(async move {
                     let started = crate::asyncrt::mono_ms();
-                    let admitted = match &host {
-                        Some(host) => host.admit_claim(&cell).await,
-                        None => Ok(()),
-                    };
-                    let result = match admitted {
-                        Ok(()) => ownership.cas_owner(&cell, guard, epoch).await,
-                        Err(error) => {
-                            eprintln!("cellar ownership claim refused for {cell}: {error:#}");
-                            Err(Failure::Definite)
+                    let admitted = async {
+                        match &host {
+                            Some(host) => host.admit_claim(&cell).await,
+                            None => Ok(()),
                         }
                     };
+                    let result = ownership.claim_owner(&cell, guard, epoch, admitted).await;
                     CompletedEffect::timed(
                         Event::OwnerCasCompleted { op, result },
                         timing_cell,
@@ -3803,6 +3917,10 @@ impl Actor {
                 let ownership = self.ownership.clone();
                 out.spawn_scoped(async move {
                     let result = ownership.release_owner(&cell, epoch).await;
+                    if matches!(result, Ok(CasOutcome::Applied)) {
+                        // The next owner stores entries of its own epoch.
+                        crate::wake_entry::forget_wake_entry(&cell, epoch);
+                    }
                     CompletedEffect::plain(Event::OwnerReleased { op, result })
                 });
             }
@@ -4006,76 +4124,9 @@ impl Actor {
                         });
                     }
                 }
-                // The arm gate can finish after the core's earlier alarm
-                // observation. Refresh once when the cell enters the handoff
-                // cohort, under the same registry ordering as the reporter.
-                // An uncovered alarm needs more than another cache read: the
-                // successor stays dormant after adoption, so await the wake
-                // entry PUT before telling the core this cell can leave.
-                if let Some(runtime) = self.host.clone() {
-                    match runtime.alarm_observation(&cell) {
-                        Some((mut alarm, false)) if alarm.at_ms().is_some() => {
-                            let at_ms = alarm.at_ms().unwrap();
-                            out.spawn_scoped(async move {
-                                let started = crate::asyncrt::mono_ms();
-                                // One refresh is not enough for an object
-                                // that re-arms its alarm continuously (the
-                                // `@cloudflare/containers` class does, every
-                                // second on the Sandbox SDK): a completed
-                                // PUT can cover the previous installation
-                                // while the latest remains uncovered. A
-                                // single attempt could hold the cell for
-                                // the whole drain window. Keep refreshing
-                                // the latest snapshot until it is covered.
-                                let mut attempts = 0u32;
-                                let (observed, covered) = loop {
-                                    attempts += 1;
-                                    let (observed, covered) = runtime
-                                        .refresh_handoff_alarm_coverage(&cell, alarm)
-                                        .await
-                                        .unwrap_or((alarm, false));
-                                    let settled = covered || observed.at_ms().is_none();
-                                    if settled
-                                        || crate::asyncrt::mono_ms().saturating_sub(started)
-                                            >= HANDOFF_ALARM_COVERAGE_MS
-                                    {
-                                        break (observed, covered);
-                                    }
-                                    crate::asyncrt::sleep(std::time::Duration::from_millis(100))
-                                        .await;
-                                    alarm = runtime
-                                        .alarm_observation(&cell)
-                                        .map_or(alarm, |(alarm, _)| alarm);
-                                };
-                                tracing::info!(
-                                    event = "handoff_alarm_coverage",
-                                    %cell,
-                                    at_ms,
-                                    covered,
-                                    attempts,
-                                    elapsed_ms = crate::asyncrt::mono_ms().saturating_sub(started),
-                                    "refreshed alarm coverage for graceful handoff"
-                                );
-                                CompletedEffect::plain(Event::AlarmObserved {
-                                    cell,
-                                    alarm: observed,
-                                    covered,
-                                    now_ms: now_ms(),
-                                    now_mono_ms: crate::asyncrt::mono_ms(),
-                                })
-                            });
-                        }
-                        Some((alarm, covered)) => immediate.push_back(Event::AlarmObserved {
-                            cell,
-                            alarm,
-                            covered,
-                            now_ms: now_ms(),
-                            now_mono_ms: crate::asyncrt::mono_ms(),
-                        }),
-                        None => {}
-                    }
-                }
+                self.cover_alarm(cell, immediate, out);
             }
+            Effect::CoverAlarm { cell } => self.cover_alarm(cell, immediate, out),
             Effect::Restore { op, cell, spec } => {
                 self.route_effect_started(&cell);
                 if let Some(runtime) = self.host.clone() {
@@ -4230,8 +4281,13 @@ impl Actor {
                     // The drain keeps it off the core, which owns the lease timers.
                     // `spawn_detached` only keeps the seeded DST schedule stable
                     // (see `StepOutput::spawn_detached`).
+                    // The core gives up on the whole eviction at the deadline.
+                    let limit = std::time::Duration::from_millis(self.operation_deadline_ms / 3);
                     out.spawn_detached(async move {
-                        let proved = runtime.ensure_durable(&cell, epoch, revocable).await;
+                        let (proved, ()) = futures_util::join!(
+                            runtime.ensure_durable(&cell, epoch, revocable),
+                            crate::wake_entry::finish_maintenance(&cell, limit),
+                        );
                         let result = proved.map_err(|error| {
                             eprintln!(
                                 "cellar durability proof failed for {cell} epoch {epoch}: {error:#}"
@@ -4434,7 +4490,7 @@ impl Actor {
                         // A fenced cell's wake entry belongs to whoever takes the
                         // cell over; a retained local belief would collide with
                         // the new owner's arm/consume traffic on the same key.
-                        crate::wake_entry::forget_wake_entry(&cell);
+                        crate::wake_entry::forget_wake_entry(&cell, epoch);
                     }
                     // Keep the persistence decision whole. A cleanup still has
                     // authority, so it makes the closed image a proved local
@@ -4563,7 +4619,7 @@ impl Actor {
                             // longer this node's to track, and a stale local
                             // belief would collide with the owner's own
                             // arm/consume traffic on the same key.
-                            crate::wake_entry::forget_wake_entry(&cell);
+                            crate::wake_entry::forget_wake_entry(&cell, *epoch);
                         }
                         Ok(Route::Local) => {
                             self.finish_route(&cell, "resident_after_wait", "", None);

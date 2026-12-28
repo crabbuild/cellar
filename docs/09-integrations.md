@@ -214,6 +214,8 @@ let response = child.fetch(&context, request).await?;
 - The closure runs once, on the first call after the parent activates.
 - The facet moves with its parent and recovers with it.
 - `abort` stops it and keeps its data. `delete` erases its database and its own facets.
+- The parent records a deletion durably before any data goes, so a later facet of the
+  same name always starts empty. Call `delete` outside a storage transaction.
 
 Use an ordinary [named cell](07-routing-rpc.md) when others must reach it. The
 [facets example](../examples/facets/README.md) is a complete application.
