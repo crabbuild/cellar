@@ -269,22 +269,22 @@
 .named-cell {
   width: 11.3%;
 }
-[data-cell="account"] {
+[data-cell="routing"] {
   left: 12%;
   top: 9%;
   --cell: #285de7;
 }
-[data-cell="room"] {
+[data-cell="recovery"] {
   left: 88%;
   top: 9%;
   --cell: #7651cf;
 }
-[data-cell="order"] {
+[data-cell="state"] {
   left: 27%;
   top: 50%;
   --cell: #078576;
 }
-[data-cell="agent"] {
+[data-cell="durability"] {
   left: 73%;
   top: 50%;
   --cell: #cf5723;
@@ -382,20 +382,20 @@
   .named-cell span svg {
     display: none;
   }
-  [data-cell="account"],
-  [data-cell="order"] {
+  [data-cell="routing"],
+  [data-cell="state"] {
     left: 15%;
   }
-  [data-cell="room"],
-  [data-cell="agent"] {
+  [data-cell="recovery"],
+  [data-cell="durability"] {
     left: 85%;
   }
-  [data-cell="account"],
-  [data-cell="room"] {
+  [data-cell="routing"],
+  [data-cell="recovery"] {
     top: 11%;
   }
-  [data-cell="order"],
-  [data-cell="agent"] {
+  [data-cell="state"],
+  [data-cell="durability"] {
     top: 63%;
   }
 }

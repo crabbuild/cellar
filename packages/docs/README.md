@@ -81,13 +81,20 @@ diagrams, guide and source examples in reading order. Derive both
 [outlines](components/outline.tsx) from that order. Keep each target in the
 static document so readers can follow links without JavaScript.
 
+The order, placement and limit diagrams have [dedicated layouts](scripts/feature-flows.ts).
+Keep labels and connections in the Mermaid source. The generator checks the
+endpoints and renders both screen sizes with the same step order.
+
 ### Simulations
 
-The [counter](components/counter.tsx) models GET and POST for two independent
-names in browser memory. Reloading resets both. Follow the same request in
-the [write diagram](http://127.0.0.1:8787/docs/architecture/) to compare a
-failed proof with a lost reply. Use the local quickstart to exercise the
-real handler.
+The [counter](components/counter.tsx) keeps two named counters in memory until reload.
+Compare a failed proof with a lost reply in the
+[write diagram](http://127.0.0.1:8787/docs/architecture/).
+Run the local quickstart to exercise the real handler.
+
+The [routing demo](components/request-maps.tsx) follows the
+[bindings manifest](../../examples/bindings/project-rust.json).
+Picking a binding or destination updates the same route as the keyboard controls.
 
 The [homepage map](components/fleet-map.tsx) shows overlapping, fixed three-voter groups.
 Each switch models a new command after election and catch-up with valid authority.

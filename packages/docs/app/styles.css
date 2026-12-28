@@ -85,8 +85,7 @@ body > main {
   border-radius: 3px;
 }
 button,
-summary,
-select {
+summary {
   cursor: pointer;
 }
 button:disabled {
@@ -344,7 +343,7 @@ body:has(dialog[open]) {
   padding: 10px 22px;
   color: var(--muted);
 }
-.scopes select {
+.scopes [data-slot="select-trigger"] {
   font-weight: 600;
   margin-left: 6px;
   color: var(--blue);
@@ -956,7 +955,7 @@ td {
   font-size: 15px;
 }
 .filters input,
-.filters select {
+.filters [data-slot="select-trigger"] {
   border: 1px solid var(--line);
   border-radius: 8px;
   max-width: 100%;
@@ -968,10 +967,10 @@ td {
   min-width: 140px;
   flex: 1;
 }
-.filters select {
+.filters [data-slot="select-trigger"] {
   max-width: min(210px, 100%);
 }
-.filters button {
+.filters button:not([data-slot]) {
   padding: 6px;
   color: var(--blue);
 }
@@ -1221,27 +1220,6 @@ td {
 .toggle {
   font-size: 15px;
   gap: 7px;
-}
-.toggle span {
-  display: block;
-  width: 30px;
-  padding: 3px;
-  border-radius: 30px;
-  background: var(--muted);
-}
-.toggle span:before {
-  content: "";
-  display: block;
-  width: 12px;
-  height: 12px;
-  border-radius: 100%;
-  background: var(--paper);
-}
-.toggle[aria-checked="true"] span {
-  background: var(--blue);
-}
-.toggle[aria-checked="true"] span:before {
-  margin-left: auto;
 }
 .verdict {
   align-items: flex-start;
@@ -1600,8 +1578,7 @@ td {
 .reset-demo,
 .mini-choice,
 .model-options,
-.proof-demo figcaption,
-.demo-switch {
+.proof-demo figcaption {
   display: flex;
   align-items: center;
 }
@@ -1660,19 +1637,13 @@ td {
   font-weight: 600;
   margin: 22px 0 15px;
 }
-.model-options select,
+.model-options [data-slot="select-trigger"],
 .mini-choice {
   border: 1px solid var(--line);
   border-radius: 9px;
   margin-top: 5px;
   min-height: 42px;
   background: var(--paper);
-}
-.model-options select {
-  display: block;
-  font: 14px var(--mono);
-  padding: 0 8px;
-  color: var(--ink);
 }
 .mini-choice {
   width: fit-content;
@@ -1684,7 +1655,7 @@ td {
   font: 14px/1.6 var(--mono);
   color: var(--muted);
 }
-.mini-choice button[aria-pressed="true"] {
+.mini-choice button[data-state="on"] {
   background: var(--soft);
   color: var(--blue);
 }
@@ -1692,8 +1663,7 @@ td {
   gap: 20px;
   margin: 20px 0;
 }
-.reset-demo,
-.demo-switch {
+.reset-demo {
   gap: 7px;
   font-size: 16px;
   color: var(--muted);
@@ -1762,7 +1732,7 @@ td {
 .proof-demo .mini-choice button {
   color: #c5d6f5;
 }
-.proof-demo .mini-choice button[aria-pressed="true"] {
+.proof-demo .mini-choice button[data-state="on"] {
   color: #0f2445;
   background: #c1d9ff;
 }
@@ -1774,42 +1744,9 @@ td {
   font-size: 16px;
   max-width: 314px;
 }
-.vote-range input {
-  grid-column: 1/-1;
-  width: 100%;
-  accent-color: #92bbff;
-  cursor: pointer;
-}
 .vote-range output {
   font-family: var(--mono);
   font-size: 14px;
-}
-.demo-switch {
-  color: #eef4ff;
-  gap: 10px;
-  margin: 15px 0 22px;
-}
-.demo-switch:enabled:hover {
-  color: #a9c8ff;
-}
-.demo-switch span {
-  width: 36px;
-  border: 1px solid #7895bf;
-  border-radius: 16px;
-  padding: 3px;
-  display: flex;
-}
-.demo-switch span::before {
-  content: "";
-  display: block;
-  width: 13px;
-  height: 13px;
-  border-radius: 50%;
-  background: #f1f5ff;
-}
-.demo-switch[aria-checked="true"] span {
-  background: #386dcf;
-  justify-content: end;
 }
 .proof-demo figcaption {
   margin: 8px 0 14px;
@@ -1862,9 +1799,6 @@ td {
 @media (max-width: 620px) {
   .model-options {
     gap: 10px;
-  }
-  .model-options select {
-    font-size: 13px;
   }
   .mini-choice button {
     padding-inline: 10px;

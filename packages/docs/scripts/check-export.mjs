@@ -29,6 +29,8 @@ for (const route of routes) {
   if (/\/(Users|home)\/[\w.-]+\//.test(html))
     errors.add("Local home directory in " + route);
   const $ = load(html);
+  if ($('select, input[type="range"]').length)
+    errors.add("Native picker on " + route);
   children.set(route, new Set());
   if (route.startsWith("/docs/")) {
     const chapters = $("article > .doc-chapter");
@@ -108,6 +110,17 @@ for (const route of routes) {
     if (diagrams.has(src) && diagrams.get(src) !== rows)
       errors.add("Inconsistent diagram steps " + src);
     diagrams.set(src, rows);
+    const narrow = img.attr("data-compact");
+    if (narrow) {
+      if (
+        !existsSync(join("out", narrow)) ||
+        !(Number(img.attr("data-narrow")) > 0) ||
+        img.attr("data-wide") !== img.attr("width")
+      )
+        errors.add("Incomplete compact diagram " + narrow);
+      diagrams.set(narrow, rows);
+      assets.add(narrow);
+    }
   });
   if ($(".reading-more :is(h1,h2,h3,h4,h5,h6)[id]").length)
     errors.add("A section heading starts inside collapsed content " + route);

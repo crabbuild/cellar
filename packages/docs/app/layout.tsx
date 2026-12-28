@@ -11,11 +11,12 @@ import "./quickstart.css";
 import "./reader.css";
 import "./diagrams.css";
 import "./routes.css";
+import "./controls.css";
 
 export const metadata: Metadata = {
   metadataBase: new URL(origin),
   title: {
-    default: "Cellar — Cell-based distributed applications",
+    default: "Cellar — Durable cells for Rust",
     template: "%s · Cellar",
   },
   description:

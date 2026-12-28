@@ -4,7 +4,7 @@ import {
   ArrowRight,
   ArrowUpRight,
   Box,
-  LayoutGrid,
+  Route,
   Boxes,
   Database,
   Layers,
@@ -97,11 +97,12 @@ export default function Home() {
             <ArrowUpRight size={14} />
           </Link>
           <h1 id="headline">
-            One database <em>per cell.</em>
+            Durable cells <em>for Rust.</em>
           </h1>
           <p>
-            Give every account, room, or agent its own SQLite database. Write
-            your logic in Rust. Cellar handles routing and recovery.
+            Cellar gives each named cell its own SQLite database. Write a
+            handler and call it by name. Cellar routes requests and recovers
+            state.
           </p>
           <div className="row ctas">
             <Link
@@ -111,15 +112,14 @@ export default function Home() {
             >
               Get started <ArrowRight size={17} />
             </Link>
-            <a className="button" href="#use-cases">
-              <LayoutGrid size={16} /> Explore use cases
+            <a className="button" href="#cells">
+              <Route size={16} /> Trace a request
             </a>
           </div>
         </div>
         <CellNetwork />
       </section>
 
-      <UseCases />
       <IdentityDemo />
 
       <section
@@ -145,10 +145,10 @@ export default function Home() {
           }
         >
           <span className="eyebrow">Handlers</span>
-          <h2 id="handlers-title">Two writes arrive at once.</h2>
+          <h2 id="handlers-title">Write a cell handler.</h2>
           <p>
-            Both callers want to increment the same counter. Read and write in
-            one transaction, or reject a write if its snapshot is stale.
+            Two requests increment the same counter. Use a transaction in Rust
+            or check for a stale snapshot in the language adapters.
           </p>
         </HomeExamples>
       </section>
@@ -187,8 +187,8 @@ export default function Home() {
       >
         <div className="wrap start-panel fleet-layout">
           <div className="fleet-intro">
-            <span className="eyebrow">Server outages</span>
-            <h2 id="fleet-title">Take a server offline.</h2>
+            <span className="eyebrow">Multi-Raft</span>
+            <h2 id="fleet-title">How does a fleet fail over?</h2>
             <p>
               Each group needs two of its three voters to commit. Turn off A and
               B, then compare Carts with Rooms.
@@ -228,6 +228,7 @@ export default function Home() {
         </div>
       </section>
 
+      <UseCases />
       <section
         className="wrap library"
         id="guides"
@@ -235,10 +236,10 @@ export default function Home() {
       >
         <div className="chapter-heading">
           <span className="eyebrow">Guides</span>
-          <h2 id="guides-title">Where does a cell end?</h2>
+          <h2 id="guides-title">Explore Cellar.</h2>
           <p>
-            Keep a business rule and the data it needs in one cell. Changes
-            across cells require coordination.
+            Start with a cell’s state boundary. Then follow a request from the
+            SDK to the machine that owns the cell.
           </p>
           <Link
             prefetch={false}

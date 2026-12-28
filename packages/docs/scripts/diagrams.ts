@@ -1,4 +1,5 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+import { drawFlow } from "./feature-flows.ts";
 import { illustrate, glyph } from "./diagram-art.ts";
 import type { DiagramReference } from "./diagram-references.ts";
 import { load } from "cheerio";
@@ -13,6 +14,7 @@ type Illustration = {
   smallest: number;
   title: string;
   original?: string;
+  compact?: { width: number; svg: string };
   rows: Row[];
   kind: "sequence" | "flow" | "illustration";
 };
@@ -114,7 +116,11 @@ function themeIllustration(svg: string) {
   );
 }
 
-export function describe(svg: string, name: string): Illustration {
+export function describe(
+  svg: string,
+  name: string,
+  featured?: string,
+): Illustration {
   if (/<script|\son\w+=|<foreignObject/i.test(svg))
     throw Error("Unsupported SVG " + name);
   const $ = load(svg, { xml: true });
@@ -202,12 +208,22 @@ export function describe(svg: string, name: string): Illustration {
         .join(". "),
     );
   }
-  if (!authored) illustrate($, width, height, messages.length > 0);
+  let compact;
+  if (featured) {
+    const narrow = load($.xml(), { xml: true });
+    drawFlow(narrow, featured, true);
+    compact = {
+      width: Number(narrow("svg").first().attr("width")),
+      svg: narrow.xml(),
+    };
+    drawFlow($, featured, false);
+  } else if (!authored) illustrate($, width, height, messages.length > 0);
   const sizes = $("text")
     .toArray()
     .map((el) => Number($(el).attr("font-size")))
     .filter(Boolean);
   return {
+    compact,
     svg: authored ? themeIllustration($.xml()) : $.xml(),
     kind: authored ? "illustration" : messages.length ? "sequence" : "flow",
     width: authored ? Math.ceil(width) : Number(root.attr("width")),
@@ -228,6 +244,7 @@ export function reader(
   image: Illustration,
   alt?: string,
   reference?: DiagramReference,
+  compactSrc?: string,
 ) {
   const { width, height, smallest, title, rows, kind } = image;
   const first = rows[0];
@@ -257,11 +274,11 @@ export function reader(
   return `<span class="diagram" data-kind="${kind}" data-min-font="${smallest}" style="--figure-height:${maxHeight}px">
     <a href="${escape(src)}" data-zoom aria-haspopup="dialog" aria-label="Enlarge diagram · ${escape(description)}">
       <span class="diagram-open">Enlarge <span aria-hidden="true">↗</span></span>
-      <img loading="lazy" src="${escape(src)}" alt="${escape(description)}" width="${width}" height="${height}">
+      <img loading="lazy" ${compactSrc && image.compact ? `data-compact="${escape(compactSrc)}" data-narrow="${image.compact.width}" data-wide="${width}"` : ""} src="${escape(src)}" alt="${escape(description)}" width="${width}" height="${height}">
     </a>
     <button type="button" data-switch hidden>Read as text</button>
     <span class="diagram-lines" role="list" aria-label="${escape(title)}" tabindex="0">${lines}</span>
-    <span class="trace-bar" ${rows.length > 1 ? "inert" : "hidden"}>
+    <span class="trace-bar" style="--progress:${100 / rows.length}%" ${rows.length > 1 ? "inert" : "hidden"}>
       <button type="button" data-hop="-1" aria-label="Previous ${unit}">←</button>
       <span aria-live="polite" aria-atomic="true">
         <span class="connection-index">1 / ${rows.length}</span>
@@ -282,8 +299,9 @@ export function reader(
 
 // A long left-to-right chain can make the labels smaller than the surrounding
 // code. Prefer a vertical layout when it increases the fitted type size.
-export function layout(code: string, title: string) {
-  const original = describe(render(code), title);
+export function layout(code: string, title: string, featured?: string) {
+  const original = describe(render(code), title, featured);
+  if (featured) return original;
   const vertical = code.replace(/^(\s*(?:graph|flowchart)\s+)LR\b/, "$1TD");
   if (vertical === code || original.width <= 3 * original.height)
     return original;

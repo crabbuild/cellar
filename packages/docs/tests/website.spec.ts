@@ -1,7 +1,16 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 import { readFileSync } from "node:fs";
-import { test, expect } from "@playwright/test";
+import { test, expect, type Page } from "@playwright/test";
 import AxeBuilder from "@axe-core/playwright";
+
+async function choose(page: Page, label: string, text: string) {
+  const trigger = page.getByRole("combobox", { name: label });
+  await trigger.click();
+  const option = page.getByRole("option", { name: text, exact: true });
+  await expect(option).toBeInViewport();
+  await option.click();
+  await expect(trigger).toHaveText(text);
+}
 
 test("home, independent group failures, publication and theme", async ({
   page,
@@ -28,7 +37,7 @@ test("home, independent group failures, publication and theme", async ({
     "dev examples/native-counter",
   );
 });
-test("homepage routes named cells to examples and the identity demo", async ({
+test("homepage links the Cellar runtime to its guides and routing demo", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 390, height: 844 });
@@ -36,17 +45,17 @@ test("homepage routes named cells to examples and the identity demo", async ({
   const search = page.getByRole("button", { name: "Search docs" });
   await expect(search).toBeEnabled();
   const network = page.getByRole("navigation", {
-    name: "Explore example cells",
+    name: "Explore Cellar architecture",
   });
   for (const [name, slug] of [
-    ["account/42", "multi-tenant"],
-    ["order/81", "durable-streams"],
-    ["agent/03", "durable-agent"],
-    ["room/07", "wsecho"],
+    ["Routing", "architecture/routing-flow"],
+    ["SQLite", "primitives/cell-storage"],
+    ["Durability", "durability"],
+    ["Recovery", "operate/recovery"],
   ]) {
-    const link = network.getByRole("link", { name });
+    const link = network.getByRole("link", { name, exact: true });
     await expect(link).toBeInViewport({ ratio: 0.95 });
-    await expect(link).toHaveAttribute("href", "/docs/examples/" + slug + "/");
+    await expect(link).toHaveAttribute("href", "/docs/" + slug + "/");
   }
   await network.getByRole("link", { name: "Try routing requests" }).click();
   await expect(page).toHaveURL(/\/#cells$/);
@@ -55,8 +64,8 @@ test("homepage routes named cells to examples and the identity demo", async ({
   ).toBeInViewport();
   await page.goBack();
   await expect(page.locator("#use-cases")).toBeVisible();
-  await network.getByRole("link", { name: "room/07" }).click();
-  await expect(page).toHaveURL(/\/docs\/examples\/wsecho\/$/);
+  await network.getByRole("link", { name: "SQLite" }).click();
+  await expect(page).toHaveURL(/\/docs\/primitives\/cell-storage\/$/);
 });
 
 test("homepage chapters stay in the document during keyboard navigation and scrolling", async ({
@@ -70,7 +79,7 @@ test("homepage chapters stay in the document during keyboard navigation and scro
   await expect(page).toHaveURL(/#handlers$/);
   await expect(handlers).toHaveAttribute("aria-current", "location");
   await expect(
-    page.getByRole("heading", { name: "Two writes arrive at once." }),
+    page.getByRole("heading", { name: "Write a cell handler." }),
   ).toBeInViewport();
   await page
     .locator("#handlers")
@@ -92,13 +101,13 @@ test("homepage chapters stay in the document during keyboard navigation and scro
       .evaluateAll((nodes) => nodes.map((n) => n.id)),
   ).resolves.toEqual([
     "overview",
-    "use-cases",
     "cells",
     "handlers",
     "recipes",
     "durability",
     "fleet",
     "quickstart",
+    "use-cases",
     "guides",
   ]);
   await page.getByRole("link", { name: "Back to top" }).click();
@@ -180,7 +189,7 @@ test("local, bucket and fleet have different gates", async ({ page }) => {
 });
 test("search, example filters and portable deep links", async ({ page }) => {
   await page.goto("/docs/examples/");
-  await page.getByLabel("Runtime or requirement").selectOption("Python");
+  await choose(page, "Runtime or requirement", "Python");
   await page.getByLabel("Filter by topic or name").fill("FastAPI");
   await page.reload();
   await expect(page.locator(".directory .dir-grid a").first()).toContainText(
@@ -193,7 +202,7 @@ test("search, example filters and portable deep links", async ({ page }) => {
   await dialog.locator("input").press("Enter");
   await expect(page.locator("h1")).toHaveText("Outbox and inbox");
   await page.keyboard.press("Control+k");
-  await dialog.locator("select").selectOption("durability");
+  await choose(page, "Search in", "Durability · full text");
   await dialog.locator("input").fill("reconcile");
   await expect(dialog.locator("a").first()).toBeVisible();
   await page.keyboard.press("Escape");
@@ -483,14 +492,14 @@ test("separate experimental designs from decision records", async ({
   page,
 }) => {
   await page.goto("/docs/design/");
-  const kind = page.getByLabel("Record type");
-  await kind.selectOption("Experimental");
+  const kind = page.getByRole("combobox", { name: "Record type" });
+  await choose(page, "Record type", "Experimental");
   await expect(page.locator(".dir-grid a").first()).toContainText(
     "Experimental",
   );
-  await kind.selectOption("Decision");
+  await choose(page, "Record type", "Decision");
   await page.reload();
-  await expect(kind).toHaveValue("Decision");
+  await expect(kind).toHaveText("Decision");
   await expect(page.locator(".dir-grid a").first()).toBeVisible();
 });
 
@@ -535,14 +544,14 @@ test("route aliases to the same cell and keep the other class independent", asyn
   await page.goto("/#cells");
   const model = page.locator("#cells");
   await model.getByRole("button", { name: "Increment alpha" }).click();
-  await model.getByLabel("Binding").selectOption("1");
+  await choose(page, "Binding", "COUNTER_ALIAS");
   await expect(model.locator("figcaption")).toContainText('"count":1');
   await expect(model.locator(".diagram-bar")).toContainText(
     "COUNTER_ALIAS/alpha",
   );
-  await model.getByLabel("Binding").selectOption("2");
+  await choose(page, "Binding", "OTHER_COUNTERS");
   await expect(model.locator("figcaption")).toContainText('"count":0');
-  await model.getByRole("button", { name: "beta", exact: true }).click();
+  await model.getByRole("radio", { name: "beta", exact: true }).click();
   await model.getByRole("button", { name: "Increment beta" }).click();
   await expect(model.getByRole("img")).toHaveAttribute(
     "aria-label",
@@ -550,6 +559,32 @@ test("route aliases to the same cell and keep the other class independent", asyn
   );
   await model.getByText("Reset").click();
   await expect(model.locator("figcaption")).toContainText('"count":0');
+});
+
+test("keyboard selection, node clicks and the binding menu share one route", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/docs/concepts/cells/");
+  const board = page.locator(".binding-board");
+  const trigger = page.getByRole("combobox", { name: "Binding" });
+  await trigger.press("Enter");
+  await expect(page.getByRole("listbox")).toBeInViewport();
+  await expect(
+    page.getByRole("option", { name: "COUNTERS", exact: true }),
+  ).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await expect(
+    page.getByRole("option", { name: "COUNTER_ALIAS", exact: true }),
+  ).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(trigger).toHaveText("COUNTER_ALIAS");
+  await expect(trigger).toBeFocused();
+  await board.getByRole("button", { name: /OtherCounter.*beta/ }).click();
+  await expect(trigger).toHaveText("OTHER_COUNTERS");
+  await expect(page.getByRole("radio", { name: "beta" })).toBeChecked();
+  await board.getByRole("button", { name: "COUNTERS", exact: true }).click();
+  await expect(page.locator(".diagram-bar")).toContainText("COUNTERS/beta");
 });
 
 test("change proof requirements and open a primitive exercise from home", async ({
@@ -560,12 +595,16 @@ test("change proof requirements and open a primitive exercise from home", async 
   await expect(proof.locator("figcaption")).toContainText(
     "Quorum proof satisfied",
   );
-  await proof.getByRole("button", { name: "S3", exact: true }).click();
+  await proof.getByRole("radio", { name: "S3", exact: true }).click();
   await expect(proof.locator("figcaption")).toContainText(
     "Waiting for S3 coverage",
   );
   await proof.getByRole("switch").click();
   await expect(proof.locator("figcaption")).toContainText("S3 proof satisfied");
+  await proof
+    .getByRole("button", { name: "Set acknowledgement count to 3" })
+    .click();
+  await expect(proof.getByRole("slider")).toHaveAttribute("aria-valuenow", "3");
   await proof.getByRole("slider").press("Home");
   await expect(proof.locator("figcaption")).toContainText("No majority");
   await page
@@ -649,7 +688,10 @@ test("business scenarios connect application responsibilities with runnable exam
   page,
 }) => {
   await page.goto("/");
-  await page.getByRole("link", { name: "Explore use cases" }).click();
+  await page
+    .getByRole("navigation", { name: "On this page" })
+    .getByRole("link", { name: "Use cases", exact: true })
+    .click();
   const section = page.locator("#use-cases");
   await expect(section.getByRole("article")).toHaveCount(3);
   for (const [label, slug, detail, action, result] of [
@@ -807,7 +849,7 @@ test("send requests to separate cells and reuse the local command", async ({
   await send.click();
   await expect(demo.getByRole("status")).toContainText('{"count":1}');
   await demo.getByRole("button", { name: /beta/ }).click();
-  await demo.getByLabel("HTTP method").selectOption("GET");
+  await choose(page, "HTTP method", "GET");
   await expect(demo.locator("pre")).toHaveText(
     "curl -sS http://127.0.0.1:9876/counters/beta",
   );
@@ -1133,4 +1175,35 @@ test("a design opens with its diagram and keeps a return link in the guide", asy
     .click();
   await expect(diagram).toBeInViewport();
   await expect(page.locator(".diagram")).toHaveCount(1);
+});
+
+test("the limits diagram keeps the chosen branch across phone, text and desktop layouts", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/docs/primitives/limits/");
+  const figure = page.locator(".guide-figure .diagram");
+  const image = figure.locator("img");
+  await expect(image).toHaveAttribute("width", "320");
+  await expect(image).toBeVisible();
+  const full = await figure.locator("[data-zoom]").getAttribute("href");
+  const small = await image.getAttribute("data-compact");
+  expect(small).toBeTruthy();
+  expect(small).not.toBe(full);
+  await expect(image).toHaveAttribute("src", small!);
+  await figure.getByRole("button", { name: "Previous connection" }).click();
+  await expect(image).toHaveAttribute("src", small + "#link-4");
+  await expect(figure.locator(".connection-copy")).toContainText("Exhausted");
+  await figure.getByRole("button", { name: "Read as text" }).click();
+  await expect(figure.locator("[aria-current]")).toContainText(
+    "Check saved changes",
+  );
+  await page.setViewportSize({ width: 1366, height: 950 });
+  await expect(image).toHaveAttribute("width", "624");
+  await expect(image).toBeHidden();
+  await figure.getByRole("button", { name: "Show diagram" }).click();
+  await expect(image).toHaveAttribute("src", full + "#link-4");
+  await expect(image).toBeVisible();
+  await figure.getByRole("button", { name: "Next connection" }).click();
+  await expect(figure.locator(".connection-index")).toHaveText("1 / 5");
 });

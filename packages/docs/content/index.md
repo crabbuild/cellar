@@ -4,13 +4,13 @@ Cellar is a Rust framework for distributed applications. Each named cell runs yo
 
 ## How an order survives a failure
 
-Give each order a stable name. Cellar routes requests to the machine that owns that cell. Save the order, its receipt and the intent to publish an event in one transaction.
+Give each order a stable name. Cellar routes requests to the machine that owns that cell. One transaction saves the order and queues its event in the outbox.
 
 ```mermaid
 flowchart TD
     A[Confirm order] --> B[Order transaction]
-    B --> C[Order and receipt]
-    B --> D[Delivery obligation]
+    B --> C[Order record]
+    B --> D[Outbox entry]
     C --> E[Reply after proof]
     D --> F[Stream]
     F --> G[Projection and inbox]

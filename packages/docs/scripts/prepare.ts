@@ -235,20 +235,27 @@ function graph(
     throw Error("Add an illustration for " + e.slug);
   return { name: "Key points", steps: highlights };
 }
+function storeDiagram(svg: string) {
+  const name = createHash("sha256").update(svg).digest("hex").slice(0, 16);
+  const src = "/library/" + name + ".svg";
+  writeFileSync("public" + src, svg);
+  return src;
+}
 function draw(
   code: string,
   title: string,
   reference?: DiagramReference,
   alt?: string,
+  featured?: string,
 ) {
-  const image = layout(code, title);
-  const name = createHash("sha256")
-    .update(image.svg)
-    .digest("hex")
-    .slice(0, 16);
-  const src = "/library/" + name + ".svg";
-  writeFileSync("public" + src, image.svg);
-  return reader(src, image, alt, reference);
+  const image = layout(code, title, featured);
+  return reader(
+    storeDiagram(image.svg),
+    image,
+    alt,
+    reference,
+    image.compact && storeDiagram(image.compact.svg),
+  );
 }
 async function processPage(e: Entry) {
   const sourcePanels = panels(e, sha);
@@ -462,7 +469,13 @@ async function processPage(e: Entry) {
         if (lang === "mermaid") {
           return (
             "<figure>" +
-            draw(code, captions.shift() ?? e.title, reference) +
+            draw(
+              code,
+              captions.shift() ?? e.title,
+              reference,
+              undefined,
+              e.slug === "" ? "order" : undefined,
+            ) +
             "<details><summary>Diagram source</summary><pre><code>" +
             encoded +
             "</code></pre></details></figure>"
@@ -557,7 +570,20 @@ async function processPage(e: Entry) {
   const diagram = diagrams[e.slug];
   if (diagram) {
     const [caption, alt, code] = diagram;
-    article.figure = { caption, html: draw(code, caption, reference, alt) };
+    article.figure = {
+      caption,
+      html: draw(
+        code,
+        caption,
+        reference,
+        alt,
+        e.slug === "primitives/limits"
+          ? "limits"
+          : e.slug === "start/overview"
+            ? "placement"
+            : undefined,
+      ),
+    };
   } else if (
     scene.name === "Section explorer" &&
     html.includes('class="diagram"') &&

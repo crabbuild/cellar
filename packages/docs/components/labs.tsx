@@ -1,5 +1,6 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 "use client";
+import { SwitchControl } from "./controls";
 import { InteractiveButton } from "./interactive";
 import { useState } from "react";
 import {
@@ -55,17 +56,7 @@ function Toggle({
   toggle: () => void;
   label: string;
 }) {
-  return (
-    <InteractiveButton
-      className="toggle"
-      role="switch"
-      aria-checked={on}
-      onClick={toggle}
-    >
-      <span />
-      {label}
-    </InteractiveButton>
-  );
+  return <SwitchControl label={label} checked={on} onChange={toggle} />;
 }
 export function RaftLab({ mode }: { mode: "multi-raft" | "quorum" | "s3" }) {
   const topology = mode === "multi-raft",

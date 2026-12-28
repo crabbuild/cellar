@@ -128,7 +128,7 @@
 .request-line {
   gap: 14px;
 }
-.request-line select {
+.request-line [data-slot="select-trigger"] {
   font: 600 15px/1.4 var(--display);
   background: var(--soft);
   color: var(--blue);
@@ -233,7 +233,7 @@
   .request-line code {
     font-size: 13px;
   }
-  .request-line select {
+  .request-line [data-slot="select-trigger"] {
     font-size: 14px;
     padding: 8px 4px;
   }
@@ -290,7 +290,7 @@
   }
 }
 @media (max-width: 640px) {
-  .filters select {
+  .filters [data-slot="select-trigger"] {
     flex: 1 1 40%;
     min-width: 0;
     text-overflow: ellipsis;
@@ -359,8 +359,6 @@
     min-width: 44px;
   }
   .expand-code,
-  .lab-range input,
-  .vote-range input,
   .sub-links a,
   .sub-links summary,
   .side-main,
@@ -382,11 +380,9 @@
   .directory-pages button,
   .reset-demo,
   .filters button,
-  .demo-switch,
-  .map-outcome button,
   .demo-title button,
   .request-line .button,
-  .request-line select,
+  .request-line [data-slot="select-trigger"],
   .quick-command .copy,
   .guide-figure summary,
   .article-content figure summary {
@@ -493,7 +489,7 @@
 .doc-chapter .lab {
   margin-bottom: 16px;
 }
-.chapter-heading {
+.doc-chapter .chapter-heading {
   display: flex;
   gap: 6px 12px;
   align-items: center;
@@ -740,7 +736,7 @@
   .doc-chapter:first-of-type {
     margin-top: 18px;
   }
-  .chapter-heading {
+  .doc-chapter .chapter-heading {
     margin-bottom: 8px;
   }
   .doc-chapter .reading-choice {

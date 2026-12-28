@@ -1,5 +1,6 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 "use client";
+import { Choice } from "./controls";
 import { FlowPicture } from "./flow-picture";
 import { InteractiveButton, useInteractive } from "./interactive";
 import { useState, useEffect } from "react";
@@ -237,32 +238,26 @@ export function Directory({
             onChange={(e) => update(e.target.value, tag, group)}
           />
           {groups.length > 0 && (
-            <select
-              disabled={!ready}
-              aria-label="Topic"
+            <Choice
+              label="Topic"
               value={group}
-              onChange={(e) => update(q, tag, e.target.value)}
-            >
-              <option value="">All topics</option>
-              {groups.map((g) => (
-                <option key={g}>{g}</option>
-              ))}
-            </select>
+              onChange={(value) => update(q, tag, value)}
+              options={[
+                ["", "All topics"],
+                ...groups.map((g): [string, string] => [g, g]),
+              ]}
+            />
           )}
           {tags.length > 0 && tags.length < 15 && (
-            <select
-              disabled={!ready}
-              aria-label={records ? "Record type" : "Runtime or requirement"}
+            <Choice
+              label={records ? "Record type" : "Runtime or requirement"}
               value={tag}
-              onChange={(e) => update(q, e.target.value, group)}
-            >
-              <option value="">
-                {records ? "All records" : "All platforms"}
-              </option>
-              {tags.map((t) => (
-                <option key={t}>{t}</option>
-              ))}
-            </select>
+              onChange={(value) => update(q, value, group)}
+              options={[
+                ["", records ? "All records" : "All platforms"],
+                ...tags.map((t): [string, string] => [t, t]),
+              ]}
+            />
           )}
           <InteractiveButton onClick={() => update("", "", "")}>
             Reset

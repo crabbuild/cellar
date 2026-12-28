@@ -1,5 +1,6 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 "use client";
+import { SwitchControl } from "./controls";
 
 import Link from "next/link";
 import { useState } from "react";
@@ -162,8 +163,8 @@ export function FleetMap({ children }: { children: React.ReactNode }) {
               {nodes.map((node, n) => (
                 <g key={node} transform={"translate(" + (42 + n * 84) + " 0)"}>
                   <rect
-                    x="-39"
-                    width="78"
+                    x="-37"
+                    width="74"
                     height="84"
                     rx="11"
                     fill={offline.includes(n) ? "var(--line)" : "var(--soft)"}
@@ -196,14 +197,18 @@ export function FleetMap({ children }: { children: React.ReactNode }) {
                     />
                   ))}
               {members.map((node) => (
-                <Replica
+                <g
                   key={node}
-                  group={i}
-                  x={42 + node * 84}
-                  y={37}
-                  leader={node === leader}
-                  online={!offline.includes(node)}
-                />
+                  transform={`translate(${42 + node * 84} 37) scale(.78)`}
+                >
+                  <Replica
+                    group={i}
+                    x={0}
+                    y={0}
+                    leader={node === leader}
+                    online={!offline.includes(node)}
+                  />
+                </g>
               ))}
             </svg>
             <span>
@@ -264,15 +269,11 @@ export function FleetMap({ children }: { children: React.ReactNode }) {
       <figcaption>
         <div className="map-outcome">
           <strong>{status}</strong>
-          <Button
-            className="toggle"
-            role="switch"
-            aria-checked={published}
-            onClick={() => publish(!published)}
-          >
-            <span />
-            Publish images
-          </Button>
+          <SwitchControl
+            checked={published}
+            onChange={publish}
+            label="Publish images"
+          />
         </div>
         <p role="status">{detail}</p>
         <small>

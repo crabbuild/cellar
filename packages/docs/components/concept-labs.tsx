@@ -1,5 +1,6 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 "use client";
+import { RangeControl } from "./controls";
 
 import { RouteLine } from "./route-line";
 import {
@@ -29,7 +30,7 @@ import {
   Cable,
 } from "lucide-react";
 import { useState, type ReactNode } from "react";
-import { InteractiveButton as Button, useInteractive } from "./interactive";
+import { InteractiveButton as Button } from "./interactive";
 
 function Lab({
   title,
@@ -70,25 +71,22 @@ function Range({
   step?: number;
   unit?: string;
 }) {
-  const ready = useInteractive();
   return (
-    <label className="lab-range">
+    <div className="lab-range">
       {label}
       <b>
         {value}
         {unit}
       </b>
-      <input
-        aria-label={label}
-        disabled={!ready}
-        type="range"
+      <RangeControl
+        label={label}
+        value={value}
         min={min}
         max={max}
         step={step}
-        value={value}
-        onChange={(e) => change(e.target.valueAsNumber)}
+        onChange={change}
       />
-    </label>
+    </div>
   );
 }
 

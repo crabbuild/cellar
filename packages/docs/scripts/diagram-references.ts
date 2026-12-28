@@ -23,6 +23,15 @@ const python: Reference = ["crates/cellar-python/runtime/mod.rs"];
 const admin: Reference = ["crates/cellar-admin/lib.rs", "pub struct Console"];
 const actor: Reference = ["crates/cellar-logic/lib.rs", "pub fn on_event("];
 const references: Record<string, Reference> = {
+  "": [
+    "examples/durable-streams/application.rs",
+    "fn confirm(&self, context: &Context, event:",
+  ],
+  "start/overview": ["crates/cellar-logic/lib.rs", "fn begin_cold_route("],
+  "primitives/limits": [
+    "crates/cellar/runtime/invocation/context/mod.rs",
+    "fn charge_subrequest(",
+  ],
   "contribute/delivery": [".github/workflows/native-sdk.yml"],
   "architecture/overview": actor,
   "architecture/multi-raft": [
@@ -30,8 +39,8 @@ const references: Record<string, Reference> = {
     "pub fn finish(",
   ],
   "concepts/cells": [
-    "examples/multi-tenant/main.rs",
-    "let receipt_key = format!",
+    "examples/bindings/project-rust.json",
+    '"name": "COUNTER_ALIAS"',
   ],
   "deploy/packaging": ["crates/cellar/cli/deploy/mod.rs"],
   "examples/durable-streams": [

@@ -5,13 +5,13 @@ import { useEffect, useState } from "react";
 
 const chapters = [
   ["overview", "Overview"],
-  ["use-cases", "Use cases"],
   ["cells", "Cell identity"],
   ["handlers", "Handlers"],
   ["recipes", "Primitives"],
   ["durability", "Durability"],
-  ["fleet", "Server outages"],
+  ["fleet", "Multi-Raft"],
   ["quickstart", "Quickstart"],
+  ["use-cases", "Use cases"],
   ["guides", "Guides"],
 ];
 

@@ -1,5 +1,6 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 "use client";
+import { Choice } from "./controls";
 
 import Link from "next/link";
 import { useState } from "react";
@@ -89,17 +90,18 @@ export function CounterDemo() {
       <div className="lab">
         <div className="request-panel">
           <div className="request-line">
-            <select
-              aria-label="HTTP method"
+            <Choice
+              label="HTTP method"
               value={method}
-              onChange={(e) => {
-                choose(e.target.value);
+              onChange={(value) => {
+                choose(value);
                 receive("");
               }}
-            >
-              <option>POST</option>
-              <option>GET</option>
-            </select>
+              options={[
+                ["POST", "POST"],
+                ["GET", "GET"],
+              ]}
+            />
             <code>{path}</code>
             <Button className="button primary-btn" onClick={send}>
               Send <ArrowRight size={16} />

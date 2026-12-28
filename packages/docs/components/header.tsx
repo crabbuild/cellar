@@ -1,5 +1,6 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 "use client";
+import { Choice } from "./controls";
 import { InteractiveButton } from "./interactive";
 import { HomeIndex } from "./home-index";
 import Link from "next/link";
@@ -115,17 +116,21 @@ function SearchBox({ close }: { close: () => void }) {
       </div>
       <div className="scopes">
         <label>
-          Search in{" "}
-          <select value={scope} onChange={(e) => setScope(e.target.value)}>
-            <option value="index">All titles, headings & symbols</option>
-            {Object.entries(sections)
-              .filter(([k]) => k)
-              .map(([key, name]) => (
-                <option key={key} value={key}>
-                  {name} · full text
-                </option>
-              ))}
-          </select>
+          Search in
+          <Choice
+            label="Search in"
+            value={scope}
+            onChange={setScope}
+            options={[
+              ["index", "All titles, headings & symbols"],
+              ...Object.entries(sections)
+                .filter(([key]) => key)
+                .map(([key, name]): [string, string] => [
+                  key,
+                  name + " · full text",
+                ]),
+            ]}
+          />
         </label>
       </div>
       <div className="hits">

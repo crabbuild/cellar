@@ -152,3 +152,42 @@ test("the read diagram covers the consistency choices in the decision code", () 
     variants,
   );
 });
+
+test("compact flows preserve the authored branches and fit phone widths", () => {
+  const order = readFileSync("content/index.md", "utf8")
+    .split("```mermaid")[1]
+    .split("```")[0]
+    .trim();
+  for (const [name, code] of [
+    ["order", order],
+    ["limits", diagrams["primitives/limits"]![2]],
+    ["placement", diagrams["start/overview"]![2]],
+  ]) {
+    const drawing = layout(code, name, name);
+    const rows = describe(render(code), name).rows;
+    assert.deepEqual(drawing.rows, rows);
+    assert.ok(drawing.compact);
+    assert.ok((280 / drawing.compact.width) * drawing.smallest >= 12);
+    for (const { svg, width } of [drawing, drawing.compact]) {
+      const $ = load(svg, { xml: true });
+      assert.equal($(".link").length, rows.length);
+      rows.forEach((row, i) => {
+        const link = $("#link-" + i);
+        assert.equal(link.find("path").length, 1);
+        assert.equal(link.find("text").text(), row.detail ?? "");
+      });
+      $("rect.box, .link rect").each((_, el) => {
+        const x = Number(el.attribs.x),
+          y = Number(el.attribs.y);
+        assert.ok(x >= 8 && x + Number(el.attribs.width) <= width - 8);
+        assert.ok(
+          y >= 8 && y + Number(el.attribs.height) <= drawing.height - 8,
+        );
+      });
+    }
+  }
+  assert.throws(
+    () => layout(order.replace("B --> D", "A --> D"), "Changed order", "order"),
+    /Review edge/,
+  );
+});

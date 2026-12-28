@@ -29,7 +29,10 @@ function follow(figure: HTMLElement, delta: number) {
   figure.querySelector(".connection-copy")!.textContent =
     label + (detail ? " · " + detail : "");
   const image = figure.querySelector("img")!;
-  const src = figure.querySelector("[data-zoom]")!.getAttribute("href");
+  figure
+    .querySelector<HTMLElement>(".trace-bar")!
+    .style.setProperty("--progress", ((i + 1) * 100) / rows.length + "%");
+  const src = image.getAttribute("src")!.split("#")[0];
   image.src = src + "#link-" + i;
   const list = row.parentElement!;
   if (list.clientHeight) {
@@ -50,13 +53,23 @@ export function DiagramViewer() {
     const area = viewport.current!;
     const resize = new ResizeObserver((entries) => {
       for (const { target, contentRect } of entries) {
-        if (
-          !(target instanceof HTMLElement) ||
-          !contentRect.width ||
-          target.dataset.chosen
-        )
-          continue;
+        if (!(target instanceof HTMLElement) || !contentRect.width) continue;
         const image = target.querySelector("img")!;
+        const { compact, narrow, wide } = image.dataset;
+        if (compact && wide && narrow) {
+          const small =
+            contentRect.width * Number(target.dataset.minFont) <
+            12 * Number(wide);
+          const width = small ? narrow : wide;
+          if (image.getAttribute("width") !== width) {
+            const src = small
+              ? compact
+              : target.querySelector("[data-zoom]")!.getAttribute("href")!;
+            image.setAttribute("width", width);
+            image.src = src + new URL(image.src).hash;
+          }
+        }
+        if (target.dataset.chosen) continue;
         const fit = Math.min(
           contentRect.width / Number(image.getAttribute("width")),
           parseFloat(target.style.getPropertyValue("--figure-height")) /

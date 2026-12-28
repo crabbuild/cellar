@@ -176,9 +176,19 @@
   grid-template-columns: 44px minmax(0, 1fr) 44px;
   align-items: center;
   gap: 8px;
-  padding: 8px 12px;
+  position: relative;
+  padding: 12px 16px;
   background: var(--paper);
   border-top: 1px solid var(--line);
+}
+.trace-bar::before {
+  content: "";
+  position: absolute;
+  inset: -1px auto auto 0;
+  width: var(--progress);
+  height: 2px;
+  background: var(--blue);
+  transition: width 180ms ease-out;
 }
 /* Reserve the step controls before hydration to avoid shifting anchors. */
 .trace-bar[inert] {
@@ -212,7 +222,11 @@
 }
 .connection-index {
   color: var(--blue);
+  background: var(--soft);
+  padding: 4px 9px;
+  border-radius: 7px;
   font: 13px var(--mono);
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 .connection-copy {
@@ -260,6 +274,12 @@
   }
   .trace-bar:not([hidden]) {
     padding: 7px 9px;
+  }
+  .diagram[data-mode="image"] .trace-bar > span {
+    min-height: 70px;
+    flex-direction: column;
+    flex-wrap: nowrap;
+    line-height: 1.25;
   }
   .diagram[data-mode="text"] .connection-copy {
     position: absolute;

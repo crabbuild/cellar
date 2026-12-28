@@ -1,18 +1,27 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
-import {
-  Bot,
-  MessagesSquare,
-  Package,
-  Wallet,
-  ArrowUpRight,
-} from "lucide-react";
+import { Route, Database, Layers, History, ArrowUpRight } from "lucide-react";
 import { href } from "@/lib/model";
 
-const cells = [
-  { id: "account", name: "42", example: "multi-tenant", Icon: Wallet },
-  { id: "order", name: "81", example: "durable-streams", Icon: Package },
-  { id: "agent", name: "03", example: "durable-agent", Icon: Bot },
-  { id: "room", name: "07", example: "wsecho", Icon: MessagesSquare },
+const concepts = [
+  {
+    id: "routing",
+    label: "Routing",
+    guide: "architecture/routing-flow",
+    Icon: Route,
+  },
+  {
+    id: "state",
+    label: "SQLite",
+    guide: "primitives/cell-storage",
+    Icon: Database,
+  },
+  { id: "durability", label: "Durability", guide: "durability", Icon: Layers },
+  {
+    id: "recovery",
+    label: "Recovery",
+    guide: "operate/recovery",
+    Icon: History,
+  },
 ];
 
 // Each plate uses the same projected surface. The white plates form both
@@ -203,8 +212,8 @@ export function CellNetwork() {
   return (
     <nav
       className="network"
-      aria-label="Explore example cells"
-      data-visual="named-cells"
+      aria-label="Explore Cellar architecture"
+      data-visual="architecture"
     >
       <Routes />
       <Routes compact />
@@ -216,13 +225,13 @@ export function CellNetwork() {
       >
         <Stack />
       </a>
-      {cells.map(({ id, name, example, Icon }) => (
+      {concepts.map(({ id, label, guide, Icon }) => (
         <a
           key={id}
-          href={href("examples/" + example)}
+          href={href(guide)}
           className="named-cell"
           data-cell={id}
-          aria-label={`${id}/${name} example`}
+          aria-label={label}
         >
           <svg viewBox="-120 -68 240 166" aria-hidden="true">
             <use href="#cell-plate" />
@@ -237,7 +246,7 @@ export function CellNetwork() {
             />
           </svg>
           <span>
-            {id}/{name}
+            {label}
             <ArrowUpRight size={13} />
           </span>
         </a>
