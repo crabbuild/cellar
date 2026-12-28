@@ -866,6 +866,10 @@ pub struct State {
     /// released, pumped at most `max_releases` at a time. Sticky -- a
     /// draining node never goes back to serving.
     draining: bool,
+    /// Handoffs that were in flight when the drain began. Idle evictions and
+    /// balancing moves have limits of their own, so there can be more of them
+    /// than `max_releases`. The drain adds none until there are fewer.
+    drain_inherited: usize,
     /// Number of cell-table entries inspected by the shutdown release pump.
     /// Instrumentation uses this to enforce a structural work bound instead
     /// of timing a host whose speed is unrelated to the decision.
@@ -1086,6 +1090,7 @@ impl State {
             config,
             fenced: false,
             draining: false,
+            drain_inherited: 0,
             #[cfg(cellar_internal_tests)]
             drain_table_visits: 0,
             quiescing_cells: BTreeSet::new(),
@@ -1734,10 +1739,10 @@ impl State {
             ));
         }
         let handoffs = self.handoffs_in_flight();
-        if self.draining && handoffs > self.config.max_releases {
+        let ceiling = self.config.max_releases.max(self.drain_inherited);
+        if self.draining && handoffs > ceiling {
             return Err(format!(
-                "handoffs {handoffs} exceeds release ceiling {}",
-                self.config.max_releases
+                "handoffs {handoffs} exceeds release ceiling {ceiling}"
             ));
         }
         if self.activation_permits.len() > self.config.max_activations {
@@ -6460,7 +6465,10 @@ impl State {
     /// thousands turns its own shutdown into the restore storm the eviction
     /// bound exists to prevent, and trips the `validate` ceiling besides.
     fn release_all(&mut self, effects: &mut Vec<Effect>) {
-        self.draining = true;
+        if !self.draining {
+            self.draining = true;
+            self.drain_inherited = self.handoffs_in_flight();
+        }
         self.pump_release(effects);
     }
 
@@ -6769,6 +6777,14 @@ impl State {
             .is_none_or(|alarm| matches!(alarm, AlarmState::Armed { covered: true, .. }))
         {
             return Err(EvictRefusal::AlarmUncovered);
+        }
+        // A drain counts a cell against its ceiling until the successor has
+        // it, long after the eviction gave its permit back. An idle cell or
+        // an operator must not take that permit for one cell more: the drain
+        // reaches every cell in its turn.
+        if self.draining && !cell.quiescing && self.handoffs_in_flight() >= self.config.max_releases
+        {
+            return Err(EvictRefusal::ConcurrencyLimit);
         }
         // The permit is taken here, so the ceiling holds here. A balancing
         // batch reserves more cells than permits, and the pump promotes

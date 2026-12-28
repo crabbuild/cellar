@@ -3,8 +3,8 @@
 //! Settled routing history must not retain every business identity ever seen.
 
 use cellar_logic::{
-    on_event, CasOutcome, Config, Effect, Event, Failure, NodeLeaseRecord, OwnerRecord,
-    OwnershipOnEvict, Phase, RestoreOutcome, Route, State, Timer,
+    on_event, AdoptedCell, CasOutcome, Config, Effect, Event, EvictError, EvictRefusal, Failure,
+    NodeLeaseRecord, OwnerRecord, OwnershipOnEvict, Phase, RestoreOutcome, Route, State, Timer,
 };
 use std::collections::VecDeque;
 
@@ -1080,13 +1080,10 @@ fn a_zero_route_cache_retains_authority_for_resident_and_dormant_cells() {
     assert_eq!(state.phase(cell), Some(&Phase::Dormant { epoch: 8 }));
 }
 
-#[test]
-fn terminal_adoption_failures_advance_drain_progress_without_counting_stale_replies() {
-    let mut limits = config();
-    limits.max_releases = 1;
-    limits.ownership_on_evict = OwnershipOnEvict::Sticky;
+/// A node with this many idle resident cells.
+fn residents(limits: Config, count: u64) -> State {
     let mut state = State::new("owner", limits);
-    for request_id in 1..=3 {
+    for request_id in 1..=count {
         let cell = format!("Account:drain-{request_id}");
         let op = request(&mut state, request_id, &cell);
         on_event(
@@ -1133,6 +1130,15 @@ fn terminal_adoption_failures_advance_drain_progress_without_counting_stale_repl
             },
         );
     }
+    state
+}
+
+#[test]
+fn terminal_adoption_failures_advance_drain_progress_without_counting_stale_replies() {
+    let mut limits = config();
+    limits.max_releases = 1;
+    limits.ownership_on_evict = OwnershipOnEvict::Sticky;
+    let mut state = residents(limits, 3);
     let mut effects = on_event(&mut state, Event::ReleaseAll);
     for expected in 1..=3 {
         assert_eq!(state.settled_handoffs(), expected - 1);
@@ -1197,6 +1203,108 @@ fn terminal_adoption_failures_advance_drain_progress_without_counting_stale_repl
     }
     assert_eq!(state.owned_cells(), 0);
     assert_eq!(state.handoffs_in_flight(), 0);
+}
+
+/// What the host reports when this step of a handoff succeeds.
+fn done(effect: &Effect) -> Option<Event> {
+    Some(match *effect {
+        Effect::EnsureDurable { op, .. } => Event::DurabilityChecked { op, result: Ok(()) },
+        Effect::StopRuntime { op, .. } => Event::RuntimeStopped { op },
+        Effect::ReleaseOwner { op, .. } => Event::OwnerReleased {
+            op,
+            result: Ok(CasOutcome::Applied),
+        },
+        Effect::AdoptReleased {
+            op, released_epoch, ..
+        } => Event::SuccessorAdopted {
+            op,
+            result: Ok(AdoptedCell {
+                node: "peer".into(),
+                addr: "peer".into(),
+                epoch: released_epoch + 1,
+                peer_protocol: 1,
+            }),
+        },
+        _ => return None,
+    })
+}
+
+/// Finish every handoff, and look at the number in flight after each step.
+fn drain(state: &mut State, effects: Vec<Effect>, mut check: impl FnMut(usize)) {
+    let mut steps: VecDeque<Event> = effects.iter().filter_map(done).collect();
+    while let Some(step) = steps.pop_front() {
+        steps.extend(on_event(state, step).iter().filter_map(done));
+        check(state.handoffs_in_flight());
+    }
+    assert_eq!(state.owned_cells(), 0);
+}
+
+/// A drain counts a cell until its successor has it. The eviction gives its
+/// permit back earlier, and no other cell may take it then.
+#[test]
+fn a_drain_at_its_ceiling_lets_no_other_cell_leave() {
+    let mut limits = config();
+    limits.max_releases = 2;
+    limits.idle_evict_ms = Some(0);
+    let mut state = residents(limits, 5);
+    let mut effects = on_event(&mut state, Event::ReleaseAll);
+    for _ in ["the final proof", "the stop"] {
+        let step = effects.iter().find_map(done).unwrap();
+        effects.retain(|effect| done(effect).is_some());
+        effects.remove(0);
+        effects.splice(0..0, on_event(&mut state, step));
+    }
+    assert_eq!((state.releasing(), state.evicting()), (1, 1));
+    let resident = (1..=5)
+        .map(|id| format!("Account:drain-{id}"))
+        .find(|cell| matches!(state.phase(cell), Some(Phase::Resident { .. })))
+        .unwrap();
+    let asked = Event::EvictRequested {
+        request: 900,
+        cell: resident,
+        now_mono_ms: 0,
+    };
+    let refused = Err(EvictError::Refused(EvictRefusal::ConcurrencyLimit));
+    assert_eq!(
+        on_event(&mut state, asked),
+        [Effect::EvictionAdmission {
+            request: 900,
+            result: refused
+        }]
+    );
+    drain(&mut state, effects, |handoffs| assert!(handoffs <= 2));
+    assert_eq!(state.handed_off(), 5);
+}
+
+/// Idle evictions have a limit of their own, so a drain can begin with more
+/// cells on their way than it may send at once.
+#[test]
+fn a_drain_adds_no_handoff_to_an_excess_that_it_inherits() {
+    let mut limits = config();
+    limits.max_releases = 1;
+    limits.idle_evict_ms = Some(0);
+    let mut state = residents(limits, 5);
+    let load = cellar_logic::pressure::Load {
+        resident_cells: 5,
+        rss_bytes: 0,
+        in_use_bytes: 0,
+        cgroup_working_set_bytes: None,
+        cgroup_current_bytes: None,
+        container_reserved_bytes: 0,
+    };
+    let sampled = Event::LoadSampled {
+        load,
+        now_mono_ms: 1,
+    };
+    let mut effects = on_event(&mut state, sampled);
+    assert_eq!(state.handoffs_in_flight(), 4);
+    effects.extend(on_event(&mut state, Event::ReleaseAll));
+    let mut before = state.handoffs_in_flight();
+    assert_eq!(before, 4);
+    drain(&mut state, effects, |handoffs| {
+        assert!(handoffs <= before.max(1));
+        before = handoffs;
+    });
 }
 
 #[test]
