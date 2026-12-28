@@ -561,6 +561,9 @@ struct Cell {
     /// A failed dispatch advanced the observed source without settling its
     /// wake entry. The next settlement must reconcile even at the same time.
     alarm_reconcile_pending: bool,
+    /// The drain asked for the wake entry of this alarm. It asks once until
+    /// the next report.
+    cover_asked: bool,
     alarm_wake: bool,
     /// Startup, rather than a request or alarm, demands this activation.
     resume_demand: bool,
@@ -794,6 +797,7 @@ impl Default for Cell {
             alarm: None,
             alarm_source: None,
             alarm_reconcile_pending: false,
+            cover_asked: false,
             alarm_wake: false,
             resume_demand: false,
             confirming: false,
@@ -3761,6 +3765,7 @@ impl State {
                 covered,
             }
         });
+        cell.cover_asked = false;
         let discovered = cell.alarm_wake;
         if cell.alarm.is_none() {
             cell.alarm_wake = false;
@@ -3833,14 +3838,19 @@ impl State {
             self.put_cell(id.to_string(), cell);
             return;
         }
+        let leaving = cell.quiescing || matches!(cell.phase, Phase::EnsuringDurability { .. });
         let epoch = match cell.phase {
             // The drain has nominated this cell and is waiting for it to go
             // idle. A handler started now would hold it `Firing` instead
             // (the `@cloudflare/containers` class sleeps for minutes inside
             // its alarm), which `begin_eviction` refuses until the deadline.
+            // Once its eviction has begun, the handler would call the cell
+            // back, and a chain of alarms would do so every time.
             // The alarm stays armed and covered for the successor; the
             // timer below keeps it live should the cell stay after all.
-            Phase::Resident { .. } if self.draining && cell.quiescing => {
+            Phase::Resident { .. } | Phase::EnsuringDurability { .. }
+                if self.draining && leaving =>
+            {
                 effects.push(Effect::ScheduleTimer {
                     timer: Timer::CellAlarm {
                         cell: id.to_string(),
@@ -4069,6 +4079,7 @@ impl State {
                     generation,
                     covered: covered && observed.is_none_or(|(_, staged_covered)| staged_covered),
                 });
+                cell.cover_asked = false;
                 self.put_cell(id.clone(), cell);
                 effects.push(Effect::ScheduleTimer {
                     timer: Timer::CellAlarm {
@@ -6520,7 +6531,14 @@ impl State {
         // ordinary eviction state without spending another handoff permit.
         let quiescing: Vec<CellId> = self.quiescing_cells.iter().cloned().collect();
         for id in quiescing {
-            let _ = self.begin_eviction(&id, true, effects);
+            if self.begin_eviction(&id, true, effects) != Err(EvictRefusal::AlarmUncovered) {
+                continue;
+            }
+            let cell = self.cells.get_mut(&id).expect("refused cell exists");
+            let armed = matches!(cell.alarm, Some(AlarmState::Armed { .. }));
+            if armed && !std::mem::replace(&mut cell.cover_asked, true) {
+                effects.push(Effect::CoverAlarm { cell: id });
+            }
         }
 
         // A full batch cannot nominate another cell. Stop before rebuilding
@@ -6617,6 +6635,7 @@ impl State {
                 _ => None,
             };
             cell.quiescing = true;
+            cell.cover_asked = true;
             self.quiescing_cells.insert(id.clone());
             let websockets = cell.websockets.keys().copied().collect();
             self.cancel_cell_outputs(&id, effects);

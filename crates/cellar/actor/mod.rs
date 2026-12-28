@@ -48,7 +48,7 @@ type EvictionReply = oneshot::Sender<Result<EvictSuccess, EvictError>>;
 
 pub(crate) const DEFAULT_OPERATION_DEADLINE_MS: u64 = 15_000;
 /// How long a graceful handoff keeps refreshing an uncovered alarm's wake
-/// entry before it gives up and lets the drain deadline decide.
+/// entry before it tells the core, which then asks for it again.
 const HANDOFF_ALARM_COVERAGE_MS: u64 = 5_000;
 
 /// The shell's deadline for one actor operation. Queue leases include this
@@ -3586,6 +3586,73 @@ impl Actor {
         }
     }
 
+    /// Store the wake entry of an alarm that keeps its cell from leaving, and
+    /// report the alarm to the core.
+    fn cover_alarm(&self, cell: String, immediate: &mut VecDeque<Event>, out: &mut StepOutput) {
+        // The arm gate can finish after the core's earlier alarm observation.
+        // Read the cache under the same registry ordering as the reporter. An
+        // uncovered alarm needs more than another cache read: the successor
+        // stays dormant after adoption, so await the wake entry PUT before
+        // telling the core this cell can leave.
+        let Some(runtime) = self.host.clone() else {
+            return;
+        };
+        let report = |cell, alarm, covered| Event::AlarmObserved {
+            cell,
+            alarm,
+            covered,
+            now_ms: now_ms(),
+            now_mono_ms: crate::asyncrt::mono_ms(),
+        };
+        let mut alarm = match runtime.alarm_observation(&cell) {
+            Some((alarm, false)) if alarm.at_ms().is_some() => alarm,
+            Some((alarm, covered)) => {
+                immediate.push_back(report(cell, alarm, covered));
+                return;
+            }
+            None => return,
+        };
+        out.spawn_scoped(async move {
+            let at_ms = alarm.at_ms();
+            let started = crate::asyncrt::mono_ms();
+            // One refresh is not enough for an object that re-arms its alarm
+            // continuously (the `@cloudflare/containers` class does, every
+            // second on the Sandbox SDK): a completed PUT can cover the
+            // previous installation while the latest remains uncovered. A
+            // single attempt could hold the cell for the whole drain window.
+            // Keep refreshing the latest snapshot until it is covered.
+            let mut attempts = 0u32;
+            let (observed, covered) = loop {
+                attempts += 1;
+                let (observed, covered) = runtime
+                    .refresh_handoff_alarm_coverage(&cell, alarm)
+                    .await
+                    .unwrap_or((alarm, false));
+                let settled = covered || observed.at_ms().is_none();
+                if settled
+                    || crate::asyncrt::mono_ms().saturating_sub(started)
+                        >= HANDOFF_ALARM_COVERAGE_MS
+                {
+                    break (observed, covered);
+                }
+                crate::asyncrt::sleep(std::time::Duration::from_millis(100)).await;
+                alarm = runtime
+                    .alarm_observation(&cell)
+                    .map_or(alarm, |(alarm, _)| alarm);
+            };
+            tracing::info!(
+                event = "handoff_alarm_coverage",
+                %cell,
+                at_ms,
+                covered,
+                attempts,
+                elapsed_ms = crate::asyncrt::mono_ms().saturating_sub(started),
+                "refreshed alarm coverage for graceful handoff"
+            );
+            CompletedEffect::plain(report(cell, observed, covered))
+        });
+    }
+
     fn drive(&mut self, first: Event, out: &mut StepOutput) {
         let mut events = VecDeque::from([first]);
         while let Some(event) = events.pop_front() {
@@ -4057,76 +4124,9 @@ impl Actor {
                         });
                     }
                 }
-                // The arm gate can finish after the core's earlier alarm
-                // observation. Refresh once when the cell enters the handoff
-                // cohort, under the same registry ordering as the reporter.
-                // An uncovered alarm needs more than another cache read: the
-                // successor stays dormant after adoption, so await the wake
-                // entry PUT before telling the core this cell can leave.
-                if let Some(runtime) = self.host.clone() {
-                    match runtime.alarm_observation(&cell) {
-                        Some((mut alarm, false)) if alarm.at_ms().is_some() => {
-                            let at_ms = alarm.at_ms().unwrap();
-                            out.spawn_scoped(async move {
-                                let started = crate::asyncrt::mono_ms();
-                                // One refresh is not enough for an object
-                                // that re-arms its alarm continuously (the
-                                // `@cloudflare/containers` class does, every
-                                // second on the Sandbox SDK): a completed
-                                // PUT can cover the previous installation
-                                // while the latest remains uncovered. A
-                                // single attempt could hold the cell for
-                                // the whole drain window. Keep refreshing
-                                // the latest snapshot until it is covered.
-                                let mut attempts = 0u32;
-                                let (observed, covered) = loop {
-                                    attempts += 1;
-                                    let (observed, covered) = runtime
-                                        .refresh_handoff_alarm_coverage(&cell, alarm)
-                                        .await
-                                        .unwrap_or((alarm, false));
-                                    let settled = covered || observed.at_ms().is_none();
-                                    if settled
-                                        || crate::asyncrt::mono_ms().saturating_sub(started)
-                                            >= HANDOFF_ALARM_COVERAGE_MS
-                                    {
-                                        break (observed, covered);
-                                    }
-                                    crate::asyncrt::sleep(std::time::Duration::from_millis(100))
-                                        .await;
-                                    alarm = runtime
-                                        .alarm_observation(&cell)
-                                        .map_or(alarm, |(alarm, _)| alarm);
-                                };
-                                tracing::info!(
-                                    event = "handoff_alarm_coverage",
-                                    %cell,
-                                    at_ms,
-                                    covered,
-                                    attempts,
-                                    elapsed_ms = crate::asyncrt::mono_ms().saturating_sub(started),
-                                    "refreshed alarm coverage for graceful handoff"
-                                );
-                                CompletedEffect::plain(Event::AlarmObserved {
-                                    cell,
-                                    alarm: observed,
-                                    covered,
-                                    now_ms: now_ms(),
-                                    now_mono_ms: crate::asyncrt::mono_ms(),
-                                })
-                            });
-                        }
-                        Some((alarm, covered)) => immediate.push_back(Event::AlarmObserved {
-                            cell,
-                            alarm,
-                            covered,
-                            now_ms: now_ms(),
-                            now_mono_ms: crate::asyncrt::mono_ms(),
-                        }),
-                        None => {}
-                    }
-                }
+                self.cover_alarm(cell, immediate, out);
             }
+            Effect::CoverAlarm { cell } => self.cover_alarm(cell, immediate, out),
             Effect::Restore { op, cell, spec } => {
                 self.route_effect_started(&cell);
                 if let Some(runtime) = self.host.clone() {

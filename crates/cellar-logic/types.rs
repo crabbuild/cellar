@@ -1182,6 +1182,12 @@ pub enum Effect {
         cell: CellId,
         alarm: wake::AlarmSnapshot,
     },
+    /// Store the wake entry of the cell's newest alarm now, and answer with
+    /// `AlarmObserved`. The drain waits for nothing else to give the cell
+    /// away. The upkeep that `ReconcileWakeEntry` starts is in no hurry.
+    CoverAlarm {
+        cell: CellId,
+    },
     /// Publish an evicted cell as unowned, keeping its epoch, so the next
     /// node to want it can take it without waiting for this one to notice.
     ReleaseOwner {
@@ -1204,7 +1210,8 @@ pub enum Effect {
     },
     /// Interrupt the activity which existed when a cell entered its shutdown
     /// handoff batch. The shell maps core request IDs to handler/body aborts
-    /// and closes sockets with a restart status.
+    /// and closes sockets with a restart status. It also covers the cell's
+    /// alarm, as for `CoverAlarm`.
     CancelCellActivity {
         cell: CellId,
         requests: Vec<RequestId>,
