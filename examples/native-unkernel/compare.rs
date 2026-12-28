@@ -1,6 +1,9 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! Paired offline workloads. See tools/qualification/unkernel/compare.py.
+// Match the host while proving Send and Sync for the comparison cell.
+#![recursion_limit = "256"]
+
 mod host;
 
 use anyhow::{ensure, Context as _, Result};
