@@ -1,8 +1,9 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+use super::super::{recruitment, Member, NodeLogManager, OwnLog, LEASE_CHANGED, OPEN_ATTEMPTS};
 use super::super::{AppendReq, DurabilityOwner, Entry, FollowerStore, LogOptions, LogTransport};
-use super::super::{NodeLogManager, OwnLog, LEASE_CHANGED, OPEN_ATTEMPTS};
 use super::*;
 use crate::ownership_store::{now_ms, NodeLogWire};
+use cellar_logic::log_evict::{EvictionPolicy, FollowerHealth};
 use futures_util::stream::BoxStream;
 use object_store::path::Path;
 use object_store::{GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore};
@@ -450,6 +451,49 @@ fn protected_fleet_excludes_stale_topology_and_reused_disk_names() -> anyhow::Re
     lease.profile = Some(profile.digest.clone());
     lease.lineage = "f".repeat(32);
     assert_eq!(profile.expiry(&lease, 101), None);
+    Ok(())
+}
+
+/// Nodes "c" and "d" share a zone, so each of them needs "b" for a legal pair.
+#[test]
+fn a_follower_that_fails_rests_if_the_policy_can_do_without() -> anyhow::Result<()> {
+    let (mut profile, mut lease) = deployment_of(&["b", "c"])?;
+    let mut disk = profile.policy.nodes["c"].clone();
+    disk.host = "d".into();
+    disk.disk = format!("{:032x}", 4);
+    profile.policy.nodes.insert("d".into(), disk);
+    lease.load.sampled_ms = 100;
+    let peers = ["b", "c", "d"].map(|node| {
+        let mut lease = lease.clone();
+        lease.node = node.into();
+        lease.lineage = profile.policy.nodes[node].disk.clone();
+        lease
+    });
+    let names = |serving: &[Member], health: &FollowerHealth, mono_ms| {
+        let found = recruitment::candidates("a", &peers, &profile, serving, health, 120, mono_ms);
+        found.into_keys().collect::<Vec<_>>()
+    };
+    let policy = EvictionPolicy::default();
+    let mut health = FollowerHealth::default();
+    assert_eq!(names(&[], &health, 1_000), ["b", "c", "d"]);
+    health.append_failed(&policy, "c", 1_000);
+    assert_eq!(names(&[], &health, 1_000), ["b", "d"]);
+    // Nobody can replace "b". It gets one more try at once, then every few
+    // seconds.
+    health.append_failed(&policy, "b", 3_000);
+    assert_eq!(names(&[], &health, 3_000), ["b", "c", "d"]);
+    health.reset();
+    health.append_failed(&policy, "b", 4_000);
+    assert_eq!(names(&[], &health, 4_000), ["c", "d"]);
+    assert_eq!(names(&[], &health, 8_000), ["b", "c", "d"]);
+    // A follower that serves stays, unless it cannot take appends at all.
+    let serving = [Member {
+        node: "b".into(),
+        addr: "worker".into(),
+    }];
+    assert_eq!(names(&serving, &health, 4_000), ["b", "c", "d"]);
+    health.append_incapable(&policy, "b", 4_000);
+    assert_eq!(names(&serving, &health, 4_000), ["c", "d"]);
     Ok(())
 }
 

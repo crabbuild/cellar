@@ -1,24 +1,25 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Which live nodes an owner in an ordinary fleet streams its log to.
-//!
-//! Every owner names its followers in its lease. The leases that a pass reads
-//! to find live peers therefore also tell how many owners each peer serves.
+//! Which live nodes an owner streams its log to.
 
-use super::Member;
+use super::{Member, Profile};
 use crate::ownership_store::NodeLeaseWire;
 use cellar_logic::fleet_placement::{spread, Follower};
 use cellar_logic::log_evict::FollowerHealth;
-use std::collections::BTreeMap;
+use cellar_logic::log_tier::FollowerPolicy;
+use std::collections::{BTreeMap, BTreeSet};
 
-/// Choose up to `target` followers for `owner`.
+/// Choose the followers for `owner` in an ordinary fleet.
+///
+/// Every owner names its followers in its lease. The leases that a pass reads
+/// to find live peers therefore also tell how many owners each peer serves.
 pub(super) fn choose(
     owner: &str,
     peers: &[NodeLeaseWire],
+    followers: FollowerPolicy,
     health: &FollowerHealth,
     now_ms: u64,
     mono_ms: u64,
-    target: usize,
 ) -> Vec<Member> {
     let live = || {
         peers
@@ -33,24 +34,58 @@ pub(super) fn choose(
             }
         }
     }
+    let suffice = |nodes: &BTreeSet<&str>| nodes.len() >= followers.minimum();
+    let ready = health.recruits(live().map(|peer| peer.node.as_str()), suffice, mono_ms);
     let nodes = live()
-        // Only a follower that cannot serve appends at all sits out a term. A
-        // gray one stays a candidate, because the latency rule can judge it
-        // again and the swap rate cap is what bounds flapping.
-        .filter(|peer| !health.quarantined(&peer.node, mono_ms))
+        .filter(|peer| ready.contains(peer.node.as_str()))
         .map(|peer| Follower {
             name: &peer.node,
             doubtful: health.doubtful(&peer.node, mono_ms),
             owners: owners.get(peer.node.as_str()).copied().unwrap_or(0),
         })
         .collect();
-    let chosen = spread(owner, nodes, target);
+    let chosen = spread(owner, nodes, followers.target());
     live()
         .filter(|peer| chosen.contains(&peer.node.as_str()))
         .map(|peer| Member {
             node: peer.node.clone(),
             addr: peer.addr.clone(),
         })
+        .collect()
+}
+
+/// The nodes from which the policy of a protected fleet may choose now.
+/// `serving` are the followers of an active ensemble.
+pub(super) fn candidates<'a>(
+    owner: &'a str,
+    peers: &'a [NodeLeaseWire],
+    profile: &'a Profile,
+    serving: &[Member],
+    health: &FollowerHealth,
+    now_ms: u64,
+    mono_ms: u64,
+) -> BTreeMap<&'a str, &'a NodeLeaseWire> {
+    let known = || {
+        peers
+            .iter()
+            .filter(|peer| peer.node != owner && profile.expiry(peer, now_ms).is_some())
+    };
+    let suffice = |nodes: &BTreeSet<&'a str>| {
+        let nodes = nodes.iter().map(|&node| (node, false));
+        !profile.select(owner, nodes).is_empty()
+    };
+    let mut ready = health.recruits(known().map(|peer| peer.node.as_str()), suffice, mono_ms);
+    // An idle ensemble confirms nothing, so a member that failed before it
+    // opened can still look as if it had to rest.
+    ready.extend(
+        known()
+            .map(|peer| peer.node.as_str())
+            .filter(|node| serving.iter().any(|member| member.node == *node))
+            .filter(|node| !health.quarantined(node, mono_ms)),
+    );
+    known()
+        .map(|peer| (peer.node.as_str(), peer))
+        .filter(|(node, _)| ready.contains(node))
         .collect()
 }
 
@@ -88,13 +123,24 @@ mod tests {
     }
 
     fn chosen(peers: &[NodeLeaseWire], health: &FollowerHealth) -> Vec<String> {
-        let mut names = choose("owner", peers, health, NOW, NOW, 2)
-            .into_iter()
-            .map(|member| {
-                assert_eq!(member.addr, format!("{}:8081", member.node));
-                member.node
-            })
-            .collect::<Vec<_>>();
+        chosen_at(peers, health, NOW)
+    }
+
+    fn chosen_at(peers: &[NodeLeaseWire], health: &FollowerHealth, mono_ms: u64) -> Vec<String> {
+        let mut names = choose(
+            "owner",
+            peers,
+            FollowerPolicy::ORDINARY,
+            health,
+            NOW,
+            mono_ms,
+        )
+        .into_iter()
+        .map(|member| {
+            assert_eq!(member.addr, format!("{}:8081", member.node));
+            member.node
+        })
+        .collect::<Vec<_>>();
         names.sort();
         names
     }
@@ -136,5 +182,8 @@ mod tests {
         let peers = ["a", "b", "c", "d"].map(|name| lease(name, NOW + 1, &[]));
         assert_eq!(chosen(&peers, &health), ["c", "d"]);
         assert_eq!(chosen(&peers[..2], &health), ["b"]);
+        // In a fleet of three, the other follower serves alone for a while.
+        assert_eq!(chosen(&peers[1..3], &health), ["c"]);
+        assert_eq!(chosen_at(&peers[1..3], &health, NOW + 2_000), ["b", "c"]);
     }
 }

@@ -5,7 +5,7 @@ use cellar_logic::{
     log_evict::{EvictionPolicy, FollowerHealth},
     log_tier::FollowerPolicy,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn peer(name: &str) -> Candidate<'_> {
     Candidate {
@@ -378,4 +378,129 @@ fn a_follower_that_failed_is_the_last_choice_but_still_one() {
     assert!(health.doubtful("a", 1_000 + policy.quarantine_ms - 1));
     assert!(!health.doubtful("a", 1_000 + policy.quarantine_ms));
     assert!(!health.quarantined("a", 2_000));
+}
+
+/// An owner whose followers "a" and "b" serve until `cut` is out of reach. It
+/// writes all the time and looks for followers every 100 ms. Returns how often
+/// an opening took a follower that failed at once, and for how long there was
+/// no ensemble.
+fn followers_out_of_reach(cut: &[&str], healed_ms: u64, end_ms: u64) -> (u32, u64, Vec<String>) {
+    let policy = EvictionPolicy::default();
+    let mut health = FollowerHealth::default();
+    let mut members: BTreeSet<&str> = ["a", "b"].into();
+    let (mut doomed, mut without_ms) = (0, 0);
+    for now_ms in (0..end_ms).step_by(100) {
+        let reached = |name: &str| now_ms >= healed_ms || !cut.contains(&name);
+        let may_take = health.recruits(["a", "b"], |nodes| !nodes.is_empty(), now_ms);
+        if may_take.len() > members.len() {
+            members = may_take;
+            health.reset();
+            doomed += u32::from(members.iter().any(|name| !reached(name)));
+        }
+        without_ms += if members.is_empty() { 100 } else { 0 };
+        let failed: Vec<_> = members.iter().filter(|name| !reached(name)).collect();
+        for name in members.iter().filter(|name| reached(name)) {
+            health.append_confirmed(name);
+        }
+        // Several appends were on their way.
+        for name in failed.iter().chain(&failed) {
+            health.append_failed(&policy, name, now_ms);
+        }
+        if !failed.is_empty() {
+            members.clear();
+        }
+    }
+    let members = members.into_iter().map(str::to_owned).collect();
+    (doomed, without_ms, members)
+}
+
+#[test]
+fn a_follower_out_of_reach_does_not_cost_the_others() {
+    // It never comes back. Each try waits twice as long as the one before, so
+    // the fifth comes after 62 s. Then there is one per minute.
+    let (doomed, without_ms, members) = followers_out_of_reach(&["b"], u64::MAX, 600_000);
+    assert_eq!(doomed, 5 + 8);
+    assert!(without_ms <= 100 * u64::from(doomed + 1), "{without_ms}");
+    assert_eq!(members, ["a"]);
+    // It comes back within a minute.
+    for healed_ms in [1_000, 5_000, 20_000, 60_000, 300_000] {
+        let back_ms = healed_ms + healed_ms.clamp(2_000, 60_000) + 1_000;
+        let (_, _, members) = followers_out_of_reach(&["b"], healed_ms, back_ms);
+        assert_eq!(members, ["a", "b"], "healed at {healed_ms}");
+    }
+}
+
+#[test]
+fn an_owner_that_lost_all_followers_keeps_trying() {
+    let (doomed, _, _) = followers_out_of_reach(&["a", "b"], u64::MAX, 600_000);
+    assert!(
+        (55..=65).contains(&doomed),
+        "one every ten seconds: {doomed}"
+    );
+    for healed_ms in [100, 1_000, 5_000, 20_000, 300_000] {
+        let back_ms = healed_ms + 10_100;
+        let (_, _, members) = followers_out_of_reach(&["a", "b"], healed_ms, back_ms);
+        assert_eq!(members, ["a", "b"], "healed at {healed_ms}");
+    }
+}
+
+#[test]
+fn a_follower_that_worked_until_now_returns_at_once_if_nobody_else_serves() {
+    let policy = EvictionPolicy::default();
+    let mut health = FollowerHealth::default();
+    let may_take = |health: &FollowerHealth, names: &[&'static str], minimum, now_ms| {
+        let suffice = |nodes: &BTreeSet<&str>| nodes.len() >= minimum;
+        let taken = health.recruits(names.iter().copied(), suffice, now_ms);
+        taken.into_iter().collect::<Vec<_>>()
+    };
+    // A two-node fleet whose only follower stumbles once a minute.
+    for minute in 1..=20 {
+        let now_ms = minute * 60_000;
+        health.append_failed(&policy, "b", now_ms);
+        assert_eq!(may_take(&health, &["b"], 1, now_ms), ["b"]);
+        health.reset();
+        health.append_confirmed("b");
+    }
+    let now_ms = 21 * 60_000;
+    health.append_failed(&policy, "b", now_ms);
+    // Another one can serve, unless the policy needs both.
+    assert_eq!(may_take(&health, &["a", "b"], 1, now_ms), ["a"]);
+    assert_eq!(may_take(&health, &["a", "b"], 2, now_ms), ["a", "b"]);
+    // The next ensemble fails for the same reason.
+    health.reset();
+    health.append_failed(&policy, "b", now_ms + 500);
+    assert_eq!(
+        may_take(&health, &["b"], 1, now_ms + 500),
+        Vec::<&str>::new()
+    );
+    assert_eq!(may_take(&health, &["a", "b"], 2, now_ms + 500), ["a"]);
+    assert_eq!(may_take(&health, &["b"], 1, now_ms + 4_500), ["b"]);
+    // A stumble of "a" does not bring back the one that keeps failing.
+    health.append_failed(&policy, "a", now_ms + 600);
+    assert_eq!(may_take(&health, &["a", "b"], 1, now_ms + 600), ["a"]);
+    // An incapable node is no choice at all.
+    health.append_incapable(&policy, "a", now_ms + 700);
+    assert_eq!(
+        may_take(&health, &["a", "b"], 1, now_ms + 700),
+        Vec::<&str>::new()
+    );
+}
+
+/// The latency rule can judge a slow follower again, so it is not shut out by
+/// a clock. An append that hangs is a failure.
+#[test]
+fn a_slow_follower_does_not_rest_but_one_that_hangs_does() {
+    let policy = EvictionPolicy::default();
+    let evicted_ms = policy.backstop_ms;
+    for (answered, left) in [(true, vec!["a", "b"]), (false, vec!["a"])] {
+        let mut health = FollowerHealth::default();
+        health.append_started("b", 0);
+        if answered {
+            health.append_completed("b", evicted_ms, evicted_ms);
+        }
+        health.evicted(&policy, "b", evicted_ms);
+        assert!(health.doubtful("b", evicted_ms));
+        let taken = health.recruits(["a", "b"], |nodes| !nodes.is_empty(), evicted_ms);
+        assert_eq!(taken.into_iter().collect::<Vec<_>>(), left);
+    }
 }

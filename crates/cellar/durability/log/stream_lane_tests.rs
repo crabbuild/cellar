@@ -364,6 +364,39 @@ async fn a_follower_that_refuses_is_the_last_choice_for_a_while() -> anyhow::Res
     .await
 }
 
+/// A follower that fails in one ensemble after another has to rest.
+#[tokio::test]
+async fn a_confirmed_round_ends_a_row_of_failures() -> anyhow::Result<()> {
+    in_domain(async {
+        let served = Follower::Answers(usize::MAX);
+        let mut lane = lane(NEVER_MS, HedgeMode::Fixed(0), &[served])?;
+        let first = std::mem::take(&mut lane.first);
+        let fails_in_an_ensemble = || {
+            let mut health = lane.health.lock().unwrap();
+            health.append_failed(&lane.policy, FOLLOWER, mono_ms());
+            health.reset();
+        };
+        let rests = || {
+            let health = lane.health.lock().unwrap();
+            let suffice = |nodes: &BTreeSet<&str>| !nodes.is_empty();
+            let ready = health.recruits([FOLLOWER], suffice, mono_ms());
+            ready.is_empty()
+        };
+        fails_in_an_ensemble();
+        assert!(!rests(), "one lost append is no outage");
+        fails_in_an_ensemble();
+        assert!(rests());
+        confirmed("a served round", first, 1).await?;
+        assert!(!rests());
+        fails_in_an_ensemble();
+        assert!(!rests(), "this is the first of a new row");
+        drop(lane.jobs);
+        soon("the lane", lane.task).await??;
+        Ok(())
+    })
+    .await
+}
+
 #[tokio::test]
 async fn a_stop_ends_every_wait_for_a_silent_follower() -> anyhow::Result<()> {
     in_domain(async {

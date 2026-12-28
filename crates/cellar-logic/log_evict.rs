@@ -16,11 +16,12 @@
 //! excluding the evicted member: slowness is transient and the latency rule
 //! can judge it again. A member that cannot serve appends at all is a
 //! different case and does sit out a term, because no latency verdict can
-//! see it.
+//! see it. One whose appends fail rests while others can serve.
 //! The executor feeds observations and performs the swap; nothing here
 //! performs I/O or reads a clock.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::VecDeque;
 
 use crate::NodeId;
@@ -156,6 +157,56 @@ impl MemberHealth {
     }
 }
 
+/// How long a follower rests after a failed append. Each further failure in a
+/// row doubles the time.
+const REST_MS: u64 = 2_000;
+/// The longest rest while others can serve.
+const LONGEST_REST_MS: u64 = 60_000;
+/// The longest rest of a follower that no ensemble can open without.
+const LONGEST_REST_NEEDED_MS: u64 = 10_000;
+
+/// What its own appends say about a follower.
+#[derive(Clone, Copy, Debug, Default)]
+struct Doubt {
+    /// Until when a rebuild prefers other nodes to it.
+    until: u64,
+    /// In how many ensembles it failed since it last confirmed an append.
+    failures: u32,
+    /// When it failed in the last of them.
+    failed_ms: u64,
+}
+
+/// Whether a rebuild may take a follower. Later variants are worse.
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+enum Trust {
+    /// It did not fail, or it has rested.
+    Ready,
+    /// It worked until it failed a moment ago.
+    Stumbled,
+    /// It keeps failing. If it is needed, it is time for another try.
+    Due,
+    Resting,
+}
+
+impl Doubt {
+    fn trust(&self, now_ms: u64) -> Trust {
+        let Some(repeated) = self.failures.checked_sub(1) else {
+            return Trust::Ready;
+        };
+        let rest_ms = REST_MS << repeated.min(16);
+        let rested_ms = now_ms.saturating_sub(self.failed_ms);
+        if rested_ms >= rest_ms.min(LONGEST_REST_MS) {
+            Trust::Ready
+        } else if repeated == 0 {
+            Trust::Stumbled
+        } else if rested_ms >= rest_ms.min(LONGEST_REST_NEEDED_MS) {
+            Trust::Due
+        } else {
+            Trust::Resting
+        }
+    }
+}
+
 /// The tracker for one ensemble's followers. Survives shipper swaps on the
 /// executor side; `reset` starts a fresh ensemble's bookkeeping while the
 /// quarantine and doubt ledgers persist across it.
@@ -163,9 +214,11 @@ impl MemberHealth {
 pub struct FollowerHealth {
     members: BTreeMap<NodeId, MemberHealth>,
     quarantined_until: BTreeMap<NodeId, u64>,
-    /// Members that failed an append or were evicted, and until when a
-    /// rebuild prefers other nodes to them.
-    doubted_until: BTreeMap<NodeId, u64>,
+    /// Members that failed an append or were evicted.
+    doubts: BTreeMap<NodeId, Doubt>,
+    /// Members that failed in this ensemble. Several appends can fail for one
+    /// reason, which counts once.
+    failed: BTreeSet<NodeId>,
     last_swap_ms: Option<u64>,
 }
 
@@ -174,6 +227,7 @@ impl FollowerHealth {
     /// doubt ledgers — they are exactly the memory that stops flapping.
     pub fn reset(&mut self) {
         self.members.clear();
+        self.failed.clear();
     }
 
     /// Return the completion time and latency for each recorded append.
@@ -304,9 +358,14 @@ impl FollowerHealth {
     /// member cannot be judged by the latency rule at all.
     ///
     /// The member is only doubted, which costs a fleet without a spare
-    /// nothing: see `doubtful`.
+    /// nothing: see `doubtful`. One whose append hangs has failed it, which is
+    /// more than slowness: see `recruits`.
     pub fn evicted(&mut self, policy: &EvictionPolicy, member: &str, now_ms: u64) {
-        self.doubt(policy, member, now_ms);
+        if self.hangs(policy, member, now_ms) {
+            self.append_failed(policy, member, now_ms);
+        } else {
+            self.doubt(policy, member, now_ms);
+        }
         self.members.remove(member);
         self.last_swap_ms = Some(now_ms);
     }
@@ -315,24 +374,88 @@ impl FollowerHealth {
     /// node that died looks live for some seconds more, and a rebuild that
     /// took the same node again would only fail again.
     pub fn append_failed(&mut self, policy: &EvictionPolicy, member: &str, now_ms: u64) {
-        self.doubt(policy, member, now_ms);
+        let counted = !self.failed.insert(member.to_string());
+        let doubt = self.doubt(policy, member, now_ms);
+        if !counted {
+            doubt.failures = doubt.failures.saturating_add(1);
+            doubt.failed_ms = now_ms;
+        }
     }
 
-    fn doubt(&mut self, policy: &EvictionPolicy, member: &str, now_ms: u64) {
-        self.doubted_until.retain(|_, until| *until > now_ms);
-        self.doubted_until.insert(
-            member.to_string(),
-            now_ms.saturating_add(policy.quarantine_ms),
-        );
+    /// `member` confirmed an append, which ends its row of failures. One that
+    /// failed in the same ensemble is no better for it.
+    pub fn append_confirmed(&mut self, member: &str) {
+        if let Some(doubt) = self.doubts.get_mut(member) {
+            if !self.failed.contains(member) {
+                doubt.failures = 0;
+            }
+        }
+    }
+
+    fn doubt(&mut self, policy: &EvictionPolicy, member: &str, now_ms: u64) -> &mut Doubt {
+        self.doubts.retain(|_, doubt| doubt.until > now_ms);
+        let doubt = self.doubts.entry(member.to_string()).or_default();
+        doubt.until = now_ms.saturating_add(policy.quarantine_ms);
+        doubt
+    }
+
+    fn doubt_of(&self, candidate: &str, now_ms: u64) -> Option<&Doubt> {
+        let doubt = self.doubts.get(candidate)?;
+        (doubt.until > now_ms).then_some(doubt)
+    }
+
+    /// Has an append to `member` been outstanding past the backstop?
+    fn hangs(&self, policy: &EvictionPolicy, member: &str, now_ms: u64) -> bool {
+        self.members
+            .get(member)
+            .and_then(|health| health.outstanding_since)
+            .is_some_and(|since| now_ms.saturating_sub(since) >= policy.backstop_ms)
     }
 
     /// Should a rebuild prefer other nodes to this one? Unlike a quarantine
     /// this excludes nobody: a small fleet has no spare, and a follower that
     /// was slow once is better than none.
     pub fn doubtful(&self, candidate: &str, now_ms: u64) -> bool {
-        self.doubted_until
-            .get(candidate)
-            .is_some_and(|until| *until > now_ms)
+        self.doubt_of(candidate, now_ms).is_some()
+    }
+
+    /// Which of these live nodes a rebuild may take now. `suffice` tells
+    /// whether an ensemble can open with no others than the given ones.
+    ///
+    /// An ensemble closes as soon as an append to one member fails, and its
+    /// writes wait for the bucket until the next one is open. The lease of a
+    /// node that died looks live for some seconds more, and the lease of a
+    /// node that only its peers cannot reach looks live for good. So while
+    /// others suffice, a follower that failed rests, for longer each time it
+    /// fails again.
+    ///
+    /// Without it there may be no ensemble to protect. A follower that worked
+    /// until it failed is then taken at once, because one lost append is no
+    /// outage. Any other one gets a try every few seconds.
+    pub fn recruits<'a>(
+        &self,
+        candidates: impl IntoIterator<Item = &'a str>,
+        suffice: impl Fn(&BTreeSet<&'a str>) -> bool,
+        now_ms: u64,
+    ) -> BTreeSet<&'a str> {
+        let trusted: Vec<(Trust, &str)> = candidates
+            .into_iter()
+            .filter(|candidate| !self.quarantined(candidate, now_ms))
+            .map(|candidate| {
+                let doubt = self.doubt_of(candidate, now_ms);
+                let trust = doubt.map_or(Trust::Ready, |doubt| doubt.trust(now_ms));
+                (trust, candidate)
+            })
+            .collect();
+        let up_to = |limit: Trust| -> BTreeSet<&str> {
+            let nodes = trusted.iter().filter(|(trust, _)| *trust <= limit);
+            nodes.map(|(_, candidate)| *candidate).collect()
+        };
+        [Trust::Ready, Trust::Stumbled]
+            .into_iter()
+            .map(up_to)
+            .find(|nodes| suffice(nodes))
+            .unwrap_or_else(|| up_to(Trust::Due))
     }
 
     /// The member answered an append with a protocol-level rejection a
@@ -413,12 +536,9 @@ impl FollowerHealth {
         now_ms: u64,
     ) -> bool {
         members.len() >= 2
-            && members.iter().all(|member| {
-                self.members
-                    .get(member)
-                    .and_then(|health| health.outstanding_since)
-                    .is_some_and(|since| now_ms.saturating_sub(since) >= policy.backstop_ms)
-            })
+            && members
+                .iter()
+                .all(|member| self.hangs(policy, member, now_ms))
     }
 
     /// Does this member owe an idle probe? Quiet means no append in flight

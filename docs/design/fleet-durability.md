@@ -121,7 +121,7 @@ curl -s http://10.0.1.11:8081/state \
 | `reason` | What it means | What to do |
 | --- | --- | --- |
 | `at_target` | Two followers confirm each write | Nothing |
-| `below_target` | One follower confirms each write | Add a third node for two copies |
+| `below_target` | One follower confirms each write | Add a third node, or check the one that failed |
 | `degraded` | A follower failed, so writes wait for the bucket | Check that node's disk and the peer network |
 | `no_followers` | No peer has joined | Start another node, or check `--advertise` |
 | `bucket_only` | `CELLAR_DURABILITY=bucket` is set | Nothing |
@@ -141,8 +141,8 @@ stateDiagram-v2
     Fleet --> Bucket: any follower fails
 ```
 
-A new follower starts empty. The owner therefore uploads everything it has shipped
-before it records the new set.
+A new follower starts empty, so the owner first uploads everything it has shipped. While
+others serve, one that failed sits out for 2 s, and for up to a minute if it keeps failing.
 
 ## When the owner is lost
 

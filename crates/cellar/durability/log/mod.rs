@@ -3549,6 +3549,7 @@ fn resolve_append(
     let last = batch.last_seq();
     let outcome = match resp {
         AppendSend::Answered(resp) if append_confirms(batch.first.req.epoch, last, &resp) => {
+            health.lock().unwrap().append_confirmed(&member.node);
             Some(resp.end)
         }
         AppendSend::Incapable(error) => {
@@ -6604,8 +6605,8 @@ impl NodeLogManager {
             log_tier::Shortfall::NoEligiblePeer => warn!(
                 live_peers,
                 "fleet durability requested and no peer is eligible; writes \
-                 wait for the bucket. Every live peer is quarantined for \
-                 incapability or has not been recruited yet"
+                 wait for the bucket. Every live peer failed its last \
+                 appends, cannot serve them, or has not been recruited yet"
             ),
         }
     }
@@ -6764,15 +6765,16 @@ impl NodeLogManager {
             eligible_until = owner.and_then(|w| profile.expiry(w, now)).unwrap_or(0);
             let current = self.inner.lock().unwrap().clone();
             compared_epoch = current.as_ref().map(|s| s.epoch);
-            let candidates = peers
-                .iter()
-                .filter(|peer| {
-                    peer.node != self.node
-                        && profile.expiry(peer, now).is_some()
-                        && !self.health.lock().unwrap().quarantined(&peer.node, mono)
-                })
-                .map(|peer| (peer.node.as_str(), peer))
-                .collect::<BTreeMap<_, _>>();
+            let active = current.as_ref().filter(|s| s.is_active());
+            let candidates = recruitment::candidates(
+                &self.node,
+                &peers,
+                profile,
+                active.map_or(&[], |s| &s.members),
+                &self.health.lock().unwrap(),
+                now,
+                mono,
+            );
             self.balance.lock().unwrap().observe(
                 mono,
                 !self.healthy() || self.ensemble_width() < self.followers.target(),
@@ -6803,14 +6805,7 @@ impl NodeLogManager {
             // Replication factor and the in-sync floor are separate numbers:
             // recruit to the target, serve on one.
             let health = self.health.lock().unwrap();
-            recruitment::choose(
-                &self.node,
-                &peers,
-                &health,
-                now,
-                mono,
-                self.followers.target(),
-            )
+            recruitment::choose(&self.node, &peers, self.followers, &health, now, mono)
         };
         // Peer discovery is intentionally outside the transition guard.
         // Recheck the lifecycle after that await, then keep the snapshot,
@@ -8205,10 +8200,11 @@ fn spawn_maintenance(
                 let stepped = crate::ltx_repl::Shipper::epoch(&*watcher) != epoch_before;
                 repair_interval = if watcher.peer_shortfall.load(Ordering::SeqCst) {
                     // No live peer would improve the ensemble: a lone node,
-                    // a two-node fleet, or every peer quarantined. Each pass
-                    // lists `nodes/` and reads every lease, so widen the wait
-                    // up to the maintenance tick instead of paying that every
-                    // second. A peer that starts is recruited within the cap.
+                    // a two-node fleet, or every other peer rests or is
+                    // quarantined. Each pass lists `nodes/` and reads every
+                    // lease, so widen the wait up to the maintenance tick
+                    // instead of paying that every second. A peer that starts
+                    // is recruited within the cap.
                     (repair_interval * 2).min(SHORTFALL_RETRY_CAP)
                 } else if watcher.healthy() {
                     REPAIR_RETRY
