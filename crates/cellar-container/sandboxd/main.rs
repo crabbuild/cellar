@@ -1,6 +1,8 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! A private, supervised Cellar Linux service. Only trusted workloads.
+#![recursion_limit = "256"]
+
 mod deployment;
 mod server;
 
