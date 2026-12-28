@@ -3,6 +3,17 @@
 //! Safe pooled retry requires an actual returned, unserialized request.
 use super::*;
 
+/// A window that stays open for the whole test.
+fn open_window() -> anyhow::Result<ReuseWindow> {
+    let domain = crate::asyncrt::services().domain_token();
+    let domain = domain.context("the test has no domain")?;
+    Ok(ReuseWindow {
+        expires_ms: domain.mono_ms()?.saturating_add(600_000),
+        renewal_ms: None,
+        domain,
+    })
+}
+
 #[tokio::test]
 async fn receiving_rpc_tunnel_and_upload_quotas_refuse_without_blocking_cleanup(
 ) -> anyhow::Result<()> {
@@ -339,7 +350,7 @@ async fn dead_tunnel_returns_exact_unsent_request_for_safe_retry() -> anyhow::Re
                 &key,
                 TunnelSender {
                     inner: sender,
-                    reuse: None,
+                    reuse: open_window()?,
                 },
                 request,
             )
@@ -406,7 +417,7 @@ async fn idle_tunnel_churn_evicts_old_peers_at_the_global_bound() -> anyhow::Res
                     &key(index),
                     TunnelSender {
                         inner: sender,
-                        reuse: None,
+                        reuse: open_window()?,
                     },
                 );
             }
@@ -418,11 +429,16 @@ async fn idle_tunnel_churn_evicts_old_peers_at_the_global_bound() -> anyhow::Res
             let retained = newest.is_some();
             drop(oldest);
             drop(newest);
-            drop(pool);
             drop(owners);
             for driver in drivers {
                 driver.await?;
             }
+            // Every peer is gone. As many uses as the pool has tunnels must
+            // drop them, although none of these uses asks for their peers.
+            for _ in 0..=pool.tunnels.len() {
+                assert!(pool.checkout(&key(TUNNEL_POOL_CAP + 1)).is_none());
+            }
+            assert!(pool.tunnels.is_empty(), "closed tunnels stay in the pool");
             anyhow::ensure!(
                 evicted,
                 "idle pool retained more than {TUNNEL_POOL_CAP} distinct live peer tunnels"
@@ -499,7 +515,7 @@ async fn submitted_rpc_reply_loss_cannot_enter_the_unsent_retry_path() -> anyhow
                 &key,
                 TunnelSender {
                     inner: sender,
-                    reuse: None,
+                    reuse: open_window()?,
                 },
             );
             let identity = crate::engine_api::next_request_id();
@@ -516,6 +532,7 @@ async fn submitted_rpc_reply_loss_cannot_enter_the_unsent_retry_path() -> anyhow
                     RpcControl {
                         reservation: None,
                         request_id: Some(identity),
+                        capacity_handoff: false,
                         authority: None,
                         deadline_ms: Some(crate::asyncrt::mono_ms() + 1000),
                     },
@@ -635,6 +652,7 @@ async fn changed_peer_cannot_reuse_authenticated_tunnel(change_target: bool) -> 
                     RpcControl {
                         reservation: None,
                         request_id: None,
+                        capacity_handoff: false,
                         authority: None,
                         deadline_ms: None,
                     },

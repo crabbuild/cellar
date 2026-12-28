@@ -20,6 +20,7 @@ mod kernel;
 mod memory;
 pub(super) use memory::Memory;
 mod port;
+mod share;
 mod tty;
 mod vsock;
 

@@ -70,7 +70,7 @@ Invocation::Alarm { .. } => {
 
 | Concern | Behavior |
 | --- | --- |
-| Durability | On a bucket-backed host, the response waits until the wake is stored. An acknowledged alarm survives eviction, restart and owner loss. |
+| Durability | On a bucket-backed host, the response waits until the bucket holds a wake that is due in time. A stored wake also serves later alarms. An acknowledged alarm survives eviction, restart and owner loss. |
 | Time | Never before the deadline. Later when the owner is busy or recovering. |
 | Settlement | `Ok` consumes the alarm. An alarm that the handler sets or deletes takes priority. |
 | Retry | An error or a panic retries with [backoff](../crates/cellar-logic/alarm.rs). After six failed retries the alarm is deleted, so keep the job itself in cell state. |
@@ -213,7 +213,8 @@ stateDiagram-v2
 | Settlement | `Ok` acknowledges every message you did not retry. An error retries every message you did not acknowledge. The first decision for a message wins. |
 | Retry delay | The `retry` argument, else `retry_delay`, else none. Use `message.attempts` to build your own backoff. |
 | Retry limit | `max_retries`, then `dead_letter_queue`. Without a dead-letter queue the message is deleted. |
-| After a crash | The lease expires and counts as a failed attempt. A late settlement of the old lease is refused. |
+| After a crash | The lease lasts as long as a delivery may take, a little over 5 minutes by default, and holds a place of `max_concurrency`. Then it counts as a failed attempt. A smaller `CELLAR_HANDLER_BUDGET_S` shortens it. |
+| Late settlement | Refused, because its lease has expired. |
 | Lost `send` reply | The message may be stored, and sending again creates a second one. Put a business key in the body. |
 | Retention | Old messages and dead letters are deleted by age. See `retention_ms` in [`Limits`](../crates/cellar-logic/queue.rs). |
 

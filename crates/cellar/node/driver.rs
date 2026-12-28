@@ -276,21 +276,14 @@ where
     let mut queue_calls: FuturesUnordered<DoCallFuture> = FuturesUnordered::new();
     let mut facet_calls: FuturesUnordered<DoCallFuture> = FuturesUnordered::new();
     let mut asset_calls: FuturesUnordered<AssetCallFuture> = FuturesUnordered::new();
+    // The calls that a stop waits for, whichever set held them before.
+    let mut accepted_calls: FuturesUnordered<DoCallFuture> = FuturesUnordered::new();
     let application_work = crate::asyncrt::services().application_work_registry();
-    // Queued requests are work too: a channel receive and the future it
-    // creates must not expose an empty interval to the shutdown barrier.
-    macro_rules! pending_dispatches {
+    macro_rules! queued_dispatches {
         () => {
-            ingress_calls.len()
-                + external_ingress
-                    .as_ref()
-                    .map_or(0, |receiver| receiver.len())
-                + do_calls.len()
-                + gate_calls.len()
-                + service_calls.len()
-                + queue_calls.len()
-                + facet_calls.len()
-                + asset_calls.len()
+            external_ingress
+                .as_ref()
+                .map_or(0, |receiver| receiver.len())
                 + do_call_rx.len()
                 + gate_rx.len()
                 + rpc_call_rx.len()
@@ -299,6 +292,21 @@ where
                 + queue_dispatch_rx.len()
                 + facet_rx.len()
                 + asset_call_rx.len()
+        };
+    }
+    // Queued requests are work too: a channel receive and the future it
+    // creates must not expose an empty interval to the shutdown barrier.
+    macro_rules! pending_dispatches {
+        () => {
+            ingress_calls.len()
+                + do_calls.len()
+                + gate_calls.len()
+                + service_calls.len()
+                + queue_calls.len()
+                + facet_calls.len()
+                + asset_calls.len()
+                + accepted_calls.len()
+                + queued_dispatches!()
         };
     }
     let mut websockets: FuturesUnordered<WebSocketFuture> = FuturesUnordered::new();
@@ -336,6 +344,8 @@ where
             .then(|| lifecycle.maintenance_receiver())
             .flatten()
     });
+    let mut public_acceptor = super::accept::Acceptor::new(HttpSurface::Public);
+    let mut internal_acceptor = super::accept::Acceptor::new(HttpSurface::Internal);
     let mut maintenance = super::maintenance::Driver::new(lifecycle);
     let mut maintenance_tick = crate::asyncrt::interval(std::time::Duration::from_millis(5));
     maintenance_tick.set_missed_tick_behavior(crate::asyncrt::MissedTickBehavior::Skip);
@@ -357,15 +367,14 @@ where
                 activated?;
                 resources_ready = true;
             }
-            connection = async {
+            stream = async {
                 match &listener {
-                    Some(listener) => listener.accept().await,
+                    Some(listener) => public_acceptor.accept(|| listener.accept()).await,
                     None => std::future::pending().await,
                 }
             }, if resources_ready => {
-                let (stream, _) = connection?;
                 connections.push(serve_http_connection(
-                    stream,
+                    stream?,
                     HttpSurface::Public,
                     app.clone(),
                     shutdown_tx.clone(),
@@ -373,10 +382,9 @@ where
                     connection_grace,
                 ));
             }
-            connection = internal_listener.accept() => {
-                let (stream, _) = connection?;
+            stream = internal_acceptor.accept(|| internal_listener.accept()) => {
                 connections.push(serve_http_connection(
-                    stream,
+                    stream?,
                     HttpSurface::Internal,
                     app.clone(),
                     shutdown_tx.clone(),
@@ -386,7 +394,7 @@ where
             }
             call = receive_ingress(&mut external_ingress), if resources_ready && external_ingress.is_some() => {
                 match call {
-                    Some(call) => ingress_calls.push(Box::pin(call.dispatch(app.clone()))),
+                    Some(call) => ingress_calls.push(on_runtime(call.dispatch(app.clone()))),
                     None => external_ingress = None,
                 }
             }
@@ -396,61 +404,61 @@ where
                 let Some(call) = call else {
                     anyhow::bail!("Durable Object call channel closed");
                 };
-                do_calls.push(Box::pin(dispatch_do_call(app.clone(), call)));
+                do_calls.push(on_runtime(dispatch_do_call(app.clone(), call)));
             }
             Some(()) = do_calls.next(), if !do_calls.is_empty() => {}
             req = gate_rx.recv() => {
                 let Some(req) = req else {
                     anyhow::bail!("output-gate channel closed");
                 };
-                gate_calls.push(Box::pin(dispatch_gate(app.clone(), req)));
+                gate_calls.push(on_runtime(dispatch_gate(app.clone(), req)));
             }
             Some(()) = gate_calls.next(), if !gate_calls.is_empty() => {}
             call = service_call_rx.recv() => {
                 let Some(call) = call else {
                     anyhow::bail!("service call channel closed");
                 };
-                service_calls.push(Box::pin(dispatch_service_call(app.clone(), call)));
+                service_calls.push(on_runtime(dispatch_service_call(app.clone(), call)));
             }
             call = service_rpc_rx.recv() => {
                 let Some(call) = call else {
                     anyhow::bail!("service RPC channel closed");
                 };
-                service_calls.push(Box::pin(dispatch_service_rpc(app.clone(), call)));
+                service_calls.push(on_runtime(dispatch_service_rpc(app.clone(), call)));
             }
             Some(()) = service_calls.next(), if !service_calls.is_empty() => {}
             facet = facet_rx.recv() => {
                 let Some(facet) = facet else {
                     anyhow::bail!("facet dispatch channel closed");
                 };
-                facet_calls.push(Box::pin(dispatch_facet(app.clone(), facet)));
+                facet_calls.push(on_runtime(dispatch_facet(app.clone(), facet)));
             }
             Some(()) = facet_calls.next(), if !facet_calls.is_empty() => {}
             call = queue_dispatch_rx.recv() => {
                 let Some(call) = call else {
                     anyhow::bail!("Queue dispatch channel closed");
                 };
-                queue_calls.push(Box::pin(dispatch_queue_batch(app.clone(), call)));
+                queue_calls.push(on_runtime(dispatch_queue_batch(app.clone(), call)));
             }
             Some(()) = queue_calls.next(), if !queue_calls.is_empty() => {}
             call = rpc_call_rx.recv() => {
                 let Some(call) = call else {
                     anyhow::bail!("Durable Object RPC channel closed");
                 };
-                do_calls.push(Box::pin(dispatch_rpc_call(app.clone(), call)));
+                do_calls.push(on_runtime(dispatch_rpc_call(app.clone(), call)));
             }
             call = asset_call_rx.recv() => {
                 let Some(call) = call else {
                     anyhow::bail!("asset call channel closed");
                 };
-                asset_calls.push(Box::pin(dispatch_asset_call(app.clone(), call)));
+                asset_calls.push(on_runtime(dispatch_asset_call(app.clone(), call)));
             }
             Some(()) = asset_calls.next(), if !asset_calls.is_empty() => {}
             socket = websocket_rx.recv() => {
                 let Some(socket) = socket else {
                     anyhow::bail!("WebSocket channel closed");
                 };
-                websockets.push(socket);
+                websockets.push(on_runtime(socket));
             }
             Some(()) = websockets.next(), if !websockets.is_empty() => {}
             _ = erasure_tick.tick() => {
@@ -495,7 +503,7 @@ where
                     anyhow::bail!("outbound WebSocket channel closed");
                 };
                 let app = app.clone();
-                websockets.push(Box::pin(async move {
+                websockets.push(on_runtime(async move {
                     if let Err(error) = outbound_websocket_task(app, outbound).await {
                         tracing::warn!("cellar outbound WebSocket failed: {error:#}");
                     }
@@ -575,6 +583,33 @@ where
     // cells outside the current batch must remain reachable during handoff.
     app.draining
         .store(true, std::sync::atomic::Ordering::SeqCst);
+    // Peers keep sending requests, so a loaded node never has an idle instant
+    // to wait for. It waits for a closed set of work instead: first for what
+    // it had accepted, then once more for what began in the meantime, such as
+    // background work of a nested call. The core settles anything newer cell
+    // by cell, because it admits no request to a cell that it hands off. A
+    // preserve stop hands off nothing: it ends every cell at once, and with it
+    // the calls of an event that still runs. It refuses its peers before the
+    // second wait, which then lasts until no work is left. That also refuses a
+    // call which a running event makes by way of another node, because nothing
+    // tells it from a new request.
+    macro_rules! close_running_work {
+        () => {{
+            for calls in [
+                &mut ingress_calls,
+                &mut do_calls,
+                &mut gate_calls,
+                &mut service_calls,
+                &mut queue_calls,
+                &mut facet_calls,
+                &mut asset_calls,
+            ] {
+                accepted_calls.extend(std::mem::take(calls));
+            }
+            application_work.close_cohort()
+        }};
+    }
+    let mut accepted_events = close_running_work!();
     let stall_window = std::time::Duration::from_millis(drain_ms);
     // New drain-time connections need a fresh watch version. A receiver cloned
     // from `connection_drain` after its signal would close immediately, before
@@ -717,6 +752,12 @@ where
         let mut pre_drain_deadline = bounded_stall_deadline(stall_window, handoff_deadline);
         let mut pre_drain_tick = tokio::time::interval(std::time::Duration::from_millis(5));
         let mut admitted = None;
+        // Set while the stop waits the second time, which must not use up the
+        // time that the handoff needs.
+        let mut settle_deadline = None;
+        // A call that was queued when the stop began has been received once
+        // the queues were empty.
+        let mut queues_received = false;
         let mut token_finished = false;
         let mut previous_work = application_work.snapshot();
         let mut previous_public = app.public_in_flight();
@@ -750,8 +791,11 @@ where
                     }
                 }
             }
-            let work = application_work.snapshot();
+            // A request can leave an event behind, and an event a queued call.
+            // Read them in this order to miss neither.
             let public = app.public_in_flight();
+            let late_requests = application_work.late_requests();
+            let work = application_work.snapshot();
             let dispatches = pending_dispatches!();
             if work.retired_events != previous_work.retired_events
                 || public < previous_public
@@ -762,14 +806,16 @@ where
             previous_work = work;
             previous_public = public;
             previous_dispatches = dispatches;
-            let quiescent = public == 0 && work.pending_events == 0 && dispatches == 0;
-            // Peers remain served while waiting for the drain token. Recheck
-            // quiescence if they introduce work after the prior idle sample.
-            if admitted == Some(true) && !quiescent {
-                admitted = None;
-                pre_drain_deadline = bounded_stall_deadline(stall_window, handoff_deadline);
-            }
-            if admitted.is_none() && quiescent {
+            queues_received |= queued_dispatches!() == 0;
+            let finished = if application_work.peers_refused() {
+                public + late_requests + work.pending_events + dispatches == 0
+            } else {
+                public == 0
+                    && queues_received
+                    && application_work.cohort_pending(accepted_events) == 0
+                    && accepted_calls.is_empty()
+            };
+            if admitted.is_none() && finished {
                 admitted = Some(true);
             }
             if let Some(admitted_drained) = admitted {
@@ -777,7 +823,23 @@ where
                 #[cfg(all(test, cellar_internal_tests))]
                 let token_ready = token_ready && shutdown_accept_failure_recovered_for_test;
                 if token_ready {
-                    break admitted_drained;
+                    if !admitted_drained {
+                        break false;
+                    }
+                    let now = tokio::time::Instant::now();
+                    match settle_deadline {
+                        None => {
+                            accepted_events = close_running_work!();
+                            if shutdown_mode == ShutdownMode::Preserve {
+                                application_work.refuse_peers();
+                            }
+                            let left = handoff_deadline.saturating_duration_since(now);
+                            settle_deadline = Some(now + left / 2);
+                            continue;
+                        }
+                        Some(deadline) if finished || now >= deadline => break true,
+                        Some(_) => {}
+                    }
                 }
             }
             crate::asyncrt::select! {
@@ -805,9 +867,10 @@ where
                     let _ = connection.received.send(());
                 }
                 Some(_) = drain_connections.next(), if !drain_connections.is_empty() => {}
+                Some(()) = accepted_calls.next(), if !accepted_calls.is_empty() => {}
                 call = receive_ingress(&mut external_ingress), if external_ingress.is_some() => {
                     match call {
-                        Some(call) => ingress_calls.push(Box::pin(call.dispatch(app.clone()))),
+                        Some(call) => ingress_calls.push(on_runtime(call.dispatch(app.clone()))),
                         None => external_ingress = None,
                     }
                 }
@@ -817,68 +880,68 @@ where
                     let Some(call) = call else {
                         anyhow::bail!("Durable Object call channel closed during shutdown pre-drain");
                     };
-                    do_calls.push(Box::pin(dispatch_do_call(app.clone(), call)));
+                    do_calls.push(on_runtime(dispatch_do_call(app.clone(), call)));
                 }
                 Some(_) = do_calls.next(), if !do_calls.is_empty() => {}
                 req = gate_rx.recv() => {
                     let Some(req) = req else {
                         anyhow::bail!("output-gate channel closed during shutdown pre-drain");
                     };
-                    gate_calls.push(Box::pin(dispatch_gate(app.clone(), req)));
+                    gate_calls.push(on_runtime(dispatch_gate(app.clone(), req)));
                 }
                 Some(_) = gate_calls.next(), if !gate_calls.is_empty() => {}
                 call = service_call_rx.recv() => {
                     let Some(call) = call else {
                         anyhow::bail!("service call channel closed during shutdown pre-drain");
                     };
-                    service_calls.push(Box::pin(dispatch_service_call(app.clone(), call)));
+                    service_calls.push(on_runtime(dispatch_service_call(app.clone(), call)));
                 }
                 call = service_rpc_rx.recv() => {
                     let Some(call) = call else {
                         anyhow::bail!("service RPC channel closed during shutdown pre-drain");
                     };
-                    service_calls.push(Box::pin(dispatch_service_rpc(app.clone(), call)));
+                    service_calls.push(on_runtime(dispatch_service_rpc(app.clone(), call)));
                 }
                 Some(_) = service_calls.next(), if !service_calls.is_empty() => {}
                 facet = facet_rx.recv() => {
                     let Some(facet) = facet else {
                         anyhow::bail!("facet dispatch channel closed");
                     };
-                    facet_calls.push(Box::pin(dispatch_facet(app.clone(), facet)));
+                    facet_calls.push(on_runtime(dispatch_facet(app.clone(), facet)));
                 }
                 Some(()) = facet_calls.next(), if !facet_calls.is_empty() => {}
                 call = queue_dispatch_rx.recv() => {
                     let Some(call) = call else {
                         anyhow::bail!("Queue dispatch channel closed during shutdown pre-drain");
                     };
-                    queue_calls.push(Box::pin(dispatch_queue_batch(app.clone(), call)));
+                    queue_calls.push(on_runtime(dispatch_queue_batch(app.clone(), call)));
                 }
                 Some(_) = queue_calls.next(), if !queue_calls.is_empty() => {}
                 call = rpc_call_rx.recv() => {
                     let Some(call) = call else {
                         anyhow::bail!("Durable Object RPC channel closed during shutdown pre-drain");
                     };
-                    do_calls.push(Box::pin(dispatch_rpc_call(app.clone(), call)));
+                    do_calls.push(on_runtime(dispatch_rpc_call(app.clone(), call)));
                 }
                 call = asset_call_rx.recv() => {
                     let Some(call) = call else {
                         anyhow::bail!("asset call channel closed during shutdown pre-drain");
                     };
-                    asset_calls.push(Box::pin(dispatch_asset_call(app.clone(), call)));
+                    asset_calls.push(on_runtime(dispatch_asset_call(app.clone(), call)));
                 }
                 Some(_) = asset_calls.next(), if !asset_calls.is_empty() => {}
                 socket = websocket_rx.recv() => {
                     let Some(socket) = socket else {
                         anyhow::bail!("WebSocket channel closed during shutdown pre-drain");
                     };
-                    websockets.push(socket);
+                    websockets.push(on_runtime(socket));
                 }
                 outbound = outbound_ws_rx.recv() => {
                     let Some(outbound) = outbound else {
                         anyhow::bail!("outbound WebSocket channel closed during shutdown pre-drain");
                     };
                     let app = app.clone();
-                    websockets.push(Box::pin(async move {
+                    websockets.push(on_runtime(async move {
                         if let Err(error) = outbound_websocket_task(app, outbound).await {
                             tracing::warn!("cellar outbound WebSocket failed: {error:#}");
                         }
@@ -895,7 +958,10 @@ where
             tracing::warn!(
                 event = "shutdown_pre_drain_forced",
                 public_in_flight = app.public_in_flight(),
+                accepted_events = application_work.cohort_pending(accepted_events),
+                accepted_calls = accepted_calls.len(),
                 application_events = application_work.snapshot().pending_events,
+                late_requests = application_work.late_requests(),
                 do_calls = do_calls.len(),
                 gate_calls = gate_calls.len(),
                 service_calls = service_calls.len(),
@@ -1039,9 +1105,10 @@ where
                     let _ = connection.received.send(());
                 }
                 Some(_) = drain_connections.next(), if !drain_connections.is_empty() => {}
+                Some(()) = accepted_calls.next(), if !accepted_calls.is_empty() => {}
                 call = receive_ingress(&mut external_ingress), if external_ingress.is_some() => {
                     match call {
-                        Some(call) => ingress_calls.push(Box::pin(call.dispatch(app.clone()))),
+                        Some(call) => ingress_calls.push(on_runtime(call.dispatch(app.clone()))),
                         None => external_ingress = None,
                     }
                 }
@@ -1051,68 +1118,68 @@ where
                     let Some(call) = call else {
                         anyhow::bail!("Durable Object call channel closed during shutdown");
                     };
-                    do_calls.push(Box::pin(dispatch_do_call(app.clone(), call)));
+                    do_calls.push(on_runtime(dispatch_do_call(app.clone(), call)));
                 }
                 Some(_) = do_calls.next(), if !do_calls.is_empty() => {}
                 req = gate_rx.recv() => {
                     let Some(req) = req else {
                         anyhow::bail!("output-gate channel closed during shutdown");
                     };
-                    gate_calls.push(Box::pin(dispatch_gate(app.clone(), req)));
+                    gate_calls.push(on_runtime(dispatch_gate(app.clone(), req)));
                 }
                 Some(_) = gate_calls.next(), if !gate_calls.is_empty() => {}
                 call = service_call_rx.recv() => {
                     let Some(call) = call else {
                         anyhow::bail!("service call channel closed during shutdown");
                     };
-                    service_calls.push(Box::pin(dispatch_service_call(app.clone(), call)));
+                    service_calls.push(on_runtime(dispatch_service_call(app.clone(), call)));
                 }
                 call = service_rpc_rx.recv() => {
                     let Some(call) = call else {
                         anyhow::bail!("service RPC channel closed during shutdown");
                     };
-                    service_calls.push(Box::pin(dispatch_service_rpc(app.clone(), call)));
+                    service_calls.push(on_runtime(dispatch_service_rpc(app.clone(), call)));
                 }
                 Some(_) = service_calls.next(), if !service_calls.is_empty() => {}
                 facet = facet_rx.recv() => {
                     let Some(facet) = facet else {
                         anyhow::bail!("facet dispatch channel closed");
                     };
-                    facet_calls.push(Box::pin(dispatch_facet(app.clone(), facet)));
+                    facet_calls.push(on_runtime(dispatch_facet(app.clone(), facet)));
                 }
                 Some(()) = facet_calls.next(), if !facet_calls.is_empty() => {}
                 call = queue_dispatch_rx.recv() => {
                     let Some(call) = call else {
                         anyhow::bail!("Queue dispatch channel closed during shutdown");
                     };
-                    queue_calls.push(Box::pin(dispatch_queue_batch(app.clone(), call)));
+                    queue_calls.push(on_runtime(dispatch_queue_batch(app.clone(), call)));
                 }
                 Some(_) = queue_calls.next(), if !queue_calls.is_empty() => {}
                 call = rpc_call_rx.recv() => {
                     let Some(call) = call else {
                         anyhow::bail!("Durable Object RPC channel closed during shutdown");
                     };
-                    do_calls.push(Box::pin(dispatch_rpc_call(app.clone(), call)));
+                    do_calls.push(on_runtime(dispatch_rpc_call(app.clone(), call)));
                 }
                 call = asset_call_rx.recv() => {
                     let Some(call) = call else {
                         anyhow::bail!("asset call channel closed during shutdown");
                     };
-                    asset_calls.push(Box::pin(dispatch_asset_call(app.clone(), call)));
+                    asset_calls.push(on_runtime(dispatch_asset_call(app.clone(), call)));
                 }
                 Some(_) = asset_calls.next(), if !asset_calls.is_empty() => {}
                 socket = websocket_rx.recv() => {
                     let Some(socket) = socket else {
                         anyhow::bail!("WebSocket channel closed during shutdown");
                     };
-                    websockets.push(socket);
+                    websockets.push(on_runtime(socket));
                 }
                 outbound = outbound_ws_rx.recv() => {
                     let Some(outbound) = outbound else {
                         anyhow::bail!("outbound WebSocket channel closed during shutdown");
                     };
                     let app = app.clone();
-                    websockets.push(Box::pin(async move {
+                    websockets.push(on_runtime(async move {
                         if let Err(error) = outbound_websocket_task(app, outbound).await {
                             tracing::warn!("cellar outbound WebSocket failed: {error:#}");
                         }
@@ -1217,14 +1284,12 @@ where
     // to the host supervisor. A quiet node can drain in milliseconds; without
     // this wait, the supervisor could close the domain while a diagnostic
     // response or WebSocket close frame is still being written. The watches
-    // above already told each
-    // connection to close after the response it is serving, so this drains
-    // fast; the grace only bounds a stuck peer. The dispatch sets (do_calls,
-    // gate_calls, service_calls, asset_calls) are NOT polled here: a
-    // connection whose response depends on one stalls for the grace and is
-    // then cut, so a drain-window internal route must never dispatch into a
-    // cell. Today none does — /state, /health, and /peer/abort answer from the
-    // shell.
+    // above already told each connection to close after the response it is
+    // serving, so this drains fast; the grace only bounds a stuck peer. The
+    // dispatch sets (do_calls, gate_calls, service_calls, asset_calls) run on
+    // the runtime, so a response that depends on one can still arrive within
+    // the grace. Nothing new reaches a cell here: /state, /health, and
+    // /peer/abort answer from the shell.
     // The backstop for a handoff cut by its deadline: a cell left behind
     // must not leave its container running until the next start of this
     // node reaps it. Idempotent after the preserve drain's own call.
@@ -1388,6 +1453,32 @@ where
 #[cfg(all(test, not(cellar_internal_tests)))]
 #[path = "driver_tests.rs"]
 mod tests;
+
+/// Run one dispatch on the runtime, and wait for it here.
+///
+/// The driver is one task. Dispatches polled inside it would share one core,
+/// so routing and reply work would limit the whole node. The wait keeps the
+/// pending count exact, because it ends after the dispatch dropped everything
+/// it held. Dropping the wait cancels the dispatch.
+fn on_runtime(dispatch: impl std::future::Future<Output = ()> + Send + 'static) -> DoCallFuture {
+    struct CancelOnDrop(crate::asyncrt::TaskHandle<()>);
+
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    // A domain that closes during this poll refuses the dispatch. Its caller
+    // sees a closed reply channel, as after any other cancellation.
+    let task = crate::asyncrt::try_spawn(dispatch).map(CancelOnDrop);
+    Box::pin(async move {
+        let Ok(mut task) = task else { return };
+        if let Err(error) = (&mut task.0).await {
+            assert!(task.0.was_cancelled(), "a dispatch panicked: {error}");
+        }
+    })
+}
 
 async fn receive_ingress(
     receiver: &mut Option<mpsc::UnboundedReceiver<super::ingress::IngressCall>>,

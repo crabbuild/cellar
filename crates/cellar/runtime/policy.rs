@@ -66,6 +66,11 @@ pub struct RuntimePolicy {
     pub handler_budget: Duration,
 }
 
+/// As many calls as the default byte budgets hold, since each call reserves
+/// 64 KiB for control data. A lower count would refuse the calls of a busy
+/// fleet, or of one that waits for its bucket, while the budget is almost empty.
+const DEFAULT_MAX_RPC_REQUESTS: usize = 4096;
+
 impl Default for RuntimePolicy {
     /// Library defaults are bounded and never read the process environment.
     fn default() -> Self {
@@ -74,15 +79,16 @@ impl Default for RuntimePolicy {
             max_stateless_requests: Some(64),
             max_cells_per_worker: 32,
             max_cell_requests: crate::runtime::DEFAULT_MAX_CELL_REQUESTS,
-            max_outbound_rpc_requests: 128,
+            max_outbound_rpc_requests: DEFAULT_MAX_RPC_REQUESTS,
             max_outbound_rpc_bytes: 256 * 1024 * 1024,
-            max_inbound_rpc_requests: 128,
+            max_inbound_rpc_requests: DEFAULT_MAX_RPC_REQUESTS,
             max_inbound_rpc_bytes: 256 * 1024 * 1024,
             max_native_rpc_decode_bytes: 256 * 1024 * 1024,
             max_rpc_response_bytes: 256 * 1024 * 1024,
             max_native_rpc_stack_bytes: 1024 * 1024,
-            max_inbound_rpc_tunnels: 256,
-            max_rpc_tunnels_per_peer: 64,
+            // A tunnel carries one call at a time.
+            max_inbound_rpc_tunnels: DEFAULT_MAX_RPC_REQUESTS,
+            max_rpc_tunnels_per_peer: DEFAULT_MAX_RPC_REQUESTS / 4,
             rpc_tunnel_idle_timeout: Duration::from_secs(30),
             admission_wait: Duration::from_secs(1),
             handler_budget: Duration::from_secs(300),

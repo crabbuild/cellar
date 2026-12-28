@@ -28,11 +28,12 @@ enum End {
 
 impl<'a> Activity<'a> {
     pub(super) fn begin(metrics: &'a Mutex<LinuxRuntimeLoad>) -> Self {
+        let start = asyncrt::instant();
         let mut load = metrics.lock().unwrap();
         load.sandbox_in_flight = load.sandbox_in_flight.saturating_add(1);
         Self {
             metrics,
-            start: asyncrt::instant(),
+            start,
             outcome: End::Dropped,
         }
     }
@@ -51,7 +52,9 @@ impl<'a> Activity<'a> {
 
 impl Drop for Activity<'_> {
     fn drop(&mut self) {
-        let elapsed = asyncrt::instant().saturating_duration_since(self.start);
+        // Cancellation can drop the future after its execution domain exits.
+        // The captured monotonic instant still measures that entire lifetime.
+        let elapsed = self.start.elapsed();
         let mut load = self.metrics.lock().unwrap();
         load.sandbox_in_flight -= 1;
         load.sandbox_finished = load.sandbox_finished.saturating_add(1);
@@ -73,12 +76,21 @@ impl Drop for Activity<'_> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn dropped_and_failed_calls_leave_distinct_counts() {
+    #[tokio::test]
+    async fn dropped_and_failed_calls_leave_distinct_counts() {
         let metrics = Mutex::new(LinuxRuntimeLoad::default());
-        let abandoned = Activity::begin(&metrics);
-        Activity::begin(&metrics).finish(&Err(WorkspaceFenced.into()));
-        Activity::begin(&metrics).finish(&Err(anyhow::anyhow!("fixture")));
+        let domain = asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+        let abandoned = domain
+            .run(async {
+                let pending = Activity::begin(&metrics);
+                Activity::begin(&metrics).finish(&Err(WorkspaceFenced.into()));
+                Activity::begin(&metrics).finish(&Err(anyhow::anyhow!("fixture")));
+                pending
+            })
+            .await
+            .unwrap();
+        domain.shutdown().await;
+        drop(domain);
         assert_eq!(metrics.lock().unwrap().sandbox_in_flight, 1);
         drop(abandoned);
         let load = metrics.lock().unwrap();

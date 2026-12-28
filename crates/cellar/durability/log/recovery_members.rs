@@ -9,13 +9,19 @@ use super::{
 use anyhow::{Context, Result};
 use cellar_logic::NodeLeaseRecord;
 use futures_util::future::join_all;
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use futures_util::stream::{FuturesUnordered, StreamExt};
+use std::{collections::BTreeSet, future::Future, sync::Arc, time::Duration};
 use tracing::warn;
 
 // Bound simultaneous streams and temporary snapshots even for a larger
 // recorded ensemble. Finish the group before merging so a slow disk merge
 // cannot leave a sibling's socket unpolled past its idle deadline.
 pub(super) const MEMBER_READS: usize = 2;
+
+/// How long a recovery waits for the other members once it has one complete
+/// log. Every member holds every acknowledged frame, so the others can only
+/// add frames that nobody was told about, and one of them may be frozen.
+const STRAGGLER_GRACE: Duration = Duration::from_secs(2);
 
 fn windows(ensemble: &BTreeSet<String>) -> impl Iterator<Item = Vec<&str>> {
     let mut members = ensemble.iter().map(String::as_str);
@@ -39,6 +45,37 @@ struct Observation {
     tail: Option<tail_stream::Snapshot>,
     seal_ms: u64,
     transfer_ms: u64,
+}
+
+/// Read a group at the same time and answer in its order. `None` stands for a
+/// member that was still silent when the recovery stopped waiting for it.
+async fn observe_group<F: Future<Output = Observation>>(
+    reads: impl Iterator<Item = F>,
+    mut complete: bool,
+) -> Vec<Option<Observation>> {
+    let mut pending: FuturesUnordered<_> = reads
+        .enumerate()
+        .map(|(index, read)| async move { (index, read.await) })
+        .collect();
+    let mut observed = Vec::new();
+    observed.resize_with(pending.len(), || None);
+    let mut deadline = None;
+    loop {
+        if complete && deadline.is_none() {
+            deadline = Some(mono_ms().saturating_add(STRAGGLER_GRACE.as_millis() as u64));
+        }
+        let next = match deadline {
+            None => pending.next().await,
+            Some(deadline) => crate::asyncrt::timeout_at(deadline, pending.next())
+                .await
+                .unwrap_or(None),
+        };
+        let Some((index, observation)) = next else {
+            return observed;
+        };
+        complete |= matches!(observation.evidence, Evidence::Complete);
+        observed[index] = Some(observation);
+    }
 }
 
 pub(super) struct Gather {
@@ -189,10 +226,19 @@ impl NodeLogManager {
             // Ownership loss drops every in-flight future in the group.
             let observations = self
                 .recovery_wait(rows.cancellation(), Some((dead, beat)), async {
-                    Ok(join_all(reads).await)
+                    Ok(observe_group(reads, complete > 0).await)
                 })
                 .await?;
             for (member, observed) in group.into_iter().zip(observations) {
+                let Some(observed) = observed else {
+                    warn!(
+                        dead,
+                        member, "recovery has a complete log and leaves out a silent member"
+                    );
+                    witnesses.observe(member, None);
+                    inconclusive += 1;
+                    continue;
+                };
                 seal_ms = seal_ms.saturating_add(observed.seal_ms);
                 transfer_ms = transfer_ms.saturating_add(observed.transfer_ms);
                 witnesses.observe(member, observed.lease.as_ref());

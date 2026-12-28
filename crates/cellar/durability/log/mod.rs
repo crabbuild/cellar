@@ -34,6 +34,7 @@ use std::sync::Mutex;
 
 use anyhow::anyhow;
 use anyhow::Context;
+use cellar_logic::log_evict::Search;
 use cellar_logic::log_tier;
 use cellar_logic::log_tier::LogState;
 use tracing::info;
@@ -75,8 +76,11 @@ mod recovery_bundles;
 mod recovery_members;
 mod recovery_progress;
 mod recovery_rows;
+mod recruitment;
 mod reply_reader;
 mod startup_retry;
+#[cfg(test)]
+mod stream_lane_tests;
 mod tail_stream;
 
 pub use tail_stream::serve_tail_stream;
@@ -132,6 +136,10 @@ const STREAM_FRAME_CAP: usize = 64 * 1024 * 1024;
 // This limit applies to their HTTP bodies and ordered reply frames only.
 const CONTROL_REPLY_CAP: usize = 64 * 1024;
 
+/// The longest wait for a control reply, whatever the host's HTTP client allows.
+/// A follower reads all that it retains for a leader before it answers a seal.
+const CONTROL_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 #[doc(hidden)]
 pub async fn read_frame<R>(io: &mut R) -> anyhow::Result<Option<Vec<u8>>>
 where
@@ -166,9 +174,11 @@ where
     W: tokio::io::AsyncWrite + Unpin,
 {
     use tokio::io::AsyncWriteExt;
-    io.write_all(&u32::try_from(payload.len())?.to_le_bytes())
+    let header = u32::try_from(payload.len())?.to_le_bytes();
+    // One write for both. Sent apart, they are two packets, and each of them
+    // can wake the reader.
+    io.write_all_buf(&mut bytes::Buf::chain(&header[..], payload))
         .await?;
-    io.write_all(payload).await?;
     io.flush().await?;
     Ok(())
 }
@@ -225,7 +235,7 @@ pub async fn serve_log_stream<IO>(mut io: IO, store: Arc<FollowerStore>) -> anyh
 where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut buf: Vec<u8> = Vec::new();
     // A delivered frame for another fragment or beyond this commit's byte
     // budget opens the next batch without being dropped or reordered.
@@ -298,9 +308,14 @@ where
         let entries = batch.entry_count();
         let answers = store.append_batch(batch).await;
         let append_done = mono_us();
+        let mut replies = Vec::new();
         for resp in &answers {
-            write_frame(&mut io, &serde_json::to_vec(resp)?).await?;
+            let reply = serde_json::to_vec(resp)?;
+            replies.extend_from_slice(&u32::try_from(reply.len())?.to_le_bytes());
+            replies.extend_from_slice(&reply);
         }
+        io.write_all(&replies).await?;
+        io.flush().await?;
         let ack_done = mono_us();
         info!(
             event = "log_serve_cycle",
@@ -316,8 +331,17 @@ where
     }
 }
 
+/// How often the posture watch looks at the followers.
+const POSTURE_TICK_MS: u64 = 250;
+
 /// The posture watch's retry interval while a repair can still make progress.
 const REPAIR_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How often one pass tries to open an ensemble that a renewal of the lease
+/// keeps overtaking.
+const OPEN_ATTEMPTS: usize = 3;
+
+const LEASE_CHANGED: &str = "owner guard changed before log publication";
 
 /// The longest the posture watch waits between ensemble passes that found no
 /// peer to recruit. Equal to the maintenance tick, which also runs a pass, and
@@ -591,6 +615,10 @@ const RECOVERY_HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(5
 /// so again in the log.
 const RECOVERY_WAIT_REPORT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// How long a graceful stop may take to delete the bundles of the log that it
+/// sealed. What it leaves, the next session examines row by row.
+const SEALED_BUNDLES_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// What a recovery does when another node holds a live claim on the log.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RecoverMode {
@@ -818,11 +846,13 @@ pub struct OwnLog {
 }
 
 impl OwnLog {
+    /// Answers false if the lease changed after `log` was reserved against it.
+    /// The write then only renewed the lease, with the log that it had before.
     async fn write(
         &self,
         log: Option<crate::ownership_store::NodeLogWire>,
         timeout: std::time::Duration,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         let _serialized = self.write_lock.lock().await;
         let mut rx = self.ownership.applied_log();
         let seq = self.ownership.set_own_log(log.clone());
@@ -831,11 +861,7 @@ impl OwnLog {
             .saturating_add(crate::replication_options::duration_ms(timeout));
         loop {
             if rx.borrow_and_update().1 >= seq {
-                anyhow::ensure!(
-                    self.current() == log,
-                    "owner guard changed before log publication"
-                );
-                return Ok(());
+                return Ok(self.current() == log);
             }
             crate::asyncrt::select_biased! {
                 "an applied-log change wins a tie so a completed write does not time out";
@@ -931,6 +957,15 @@ impl LiveLogTransition<'_> {
     }
 
     async fn write(&self, log: Option<crate::ownership_store::NodeLogWire>) -> anyhow::Result<()> {
+        anyhow::ensure!(self.publish(log).await?, LEASE_CHANGED);
+        Ok(())
+    }
+
+    /// Like `write`, but answers false if the lease changed first.
+    async fn publish(
+        &self,
+        log: Option<crate::ownership_store::NodeLogWire>,
+    ) -> anyhow::Result<bool> {
         self.transitions
             .own_log
             .write(log, self.transitions.publish_timeout)
@@ -1612,6 +1647,9 @@ pub struct FollowerStore {
     /// holds only the guard, so it never waits for upkeep.
     upkeep_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     upkeep_due: tokio::sync::Notify,
+    /// The buffer that a full journal file is read back into, kept for the next
+    /// one. A new buffer of that size costs a page fault for every page.
+    journal_image: Mutex<Vec<u8>>,
     /// From then on, every append publishes its own end.
     upkeep_stopped: std::sync::atomic::AtomicBool,
     tail_transfers: Arc<tokio::sync::Semaphore>,
@@ -1662,6 +1700,7 @@ impl FollowerStore {
             guards: Mutex::new(HashMap::new()),
             upkeep_locks: Mutex::new(HashMap::new()),
             upkeep_due: tokio::sync::Notify::new(),
+            journal_image: Mutex::default(),
             upkeep_stopped: std::sync::atomic::AtomicBool::new(false),
             tail_transfers: Arc::new(tokio::sync::Semaphore::new(2)),
             synced_namespaces: Mutex::new(std::collections::BTreeSet::new()),
@@ -2199,14 +2238,22 @@ impl FollowerStore {
     /// stream announcing an epoch is not authority: a fenced leader could
     /// invent one above our seal mark and talk past the fence, so the view
     /// change is verified against the leader's folded node lease before any entry at
-    /// the new epoch is accepted.
-    async fn adopt(&self, leader: &str, epoch: u64, first_seq: u64) -> bool {
-        let Some(bucket) = &self.bucket else {
-            return false;
-        };
-        let record = match read_record(bucket, leader).await {
-            Ok(Some(folded)) => folded.record,
-            _ => return false,
+    /// the new epoch is accepted. `checked` is that record if this append has
+    /// read it already: the leader waits for every read of a slow store.
+    async fn adopt(
+        &self,
+        leader: &str,
+        epoch: u64,
+        first_seq: u64,
+        checked: Option<log_tier::LogRecord>,
+    ) -> bool {
+        let record = match (checked, &self.bucket) {
+            (Some(record), _) => record,
+            (None, Some(bucket)) => match read_record(bucket, leader).await {
+                Ok(Some(folded)) => folded.record,
+                _ => return false,
+            },
+            (None, None) => return false,
         };
         let member = record.ensemble.contains(&self.node);
         let Ok(state) = self.load(leader) else {
@@ -2353,14 +2400,18 @@ impl FollowerStore {
         };
         // The folded lease binds the digest to this exact owner session
         // and epoch. Recheck even on the fast path for an adopted fragment.
+        let mut checked = None;
         if let Some(profile) = &self.profile {
-            let accepted = match &self.bucket {
-                Some(bucket) => {
-                    matches!(read_record(bucket,&leader).await,Ok(Some(ref folded)) if leader.contains('/') && profile.accepts(folded,&self.node,epoch))
+            let folded = match &self.bucket {
+                Some(bucket) if leader.contains('/') => {
+                    read_record(bucket, &leader).await.ok().flatten()
                 }
-                None => false,
+                _ => None,
             };
-            if !accepted {
+            checked = folded
+                .filter(|folded| profile.accepts(folded, &self.node, epoch))
+                .map(|folded| folded.record);
+            if checked.is_none() {
                 return refusals(frames.len(), FollowerState::default());
             }
         }
@@ -2391,7 +2442,7 @@ impl FollowerStore {
                 .map(|entry| entry.seq)
                 .next()
                 .unwrap_or(0);
-            if !self.adopt(&leader, epoch, first).await {
+            if !self.adopt(&leader, epoch, first, checked).await {
                 // A refusal here degrades the leader to bucket acks; the
                 // silent version cost the lab an unattributed 85 s window.
                 warn!(
@@ -2432,7 +2483,8 @@ impl FollowerStore {
             sealed_to: state.sealed_to,
         };
         let dir = self.dir(&leader);
-        if self.filesystem.create_dir_all(&dir).is_err() {
+        // An open journal already has its files in this folder.
+        if settled.is_some() && self.filesystem.create_dir_all(&dir).is_err() {
             return refusals(frames.len(), state);
         }
         // The accepted prefix of every frame in the burst persists as ONE
@@ -3371,11 +3423,16 @@ fn degrade_shared(degraded: &std::sync::atomic::AtomicBool, epoch: u64, why: &st
     }
 }
 
+/// The longest one append may take. Bounded by the eviction backstop, not the
+/// generic client timeout: an append slower than the backstop triggers the
+/// evict regardless, and a gray follower must not pin the in-flight batch (and
+/// with it the reconfigure barrier) for ten seconds.
+fn append_limit_ms(policy: &cellar_logic::log_evict::EvictionPolicy) -> u64 {
+    policy.backstop_ms.saturating_add(100)
+}
+
 /// The append POST: a binary body (the entries dominate it), a JSON
-/// response. Bounded by the eviction backstop, not the generic client
-/// timeout: an append slower than the backstop triggers the evict
-/// regardless, and a gray follower must not pin the in-flight batch
-/// (and with it the reconfigure barrier) for ten seconds.
+/// response, within [`append_limit_ms`].
 async fn post_append_to(
     transport: &Arc<dyn LogTransport>,
     policy: &cellar_logic::log_evict::EvictionPolicy,
@@ -3383,7 +3440,7 @@ async fn post_append_to(
     req: &AppendReq,
     following: &[LaneJob],
 ) -> AppendSend {
-    let deadline = std::time::Duration::from_millis(policy.backstop_ms.saturating_add(100));
+    let deadline = std::time::Duration::from_millis(append_limit_ms(policy));
     let encode_started = mono_us();
     let body = encode_lane_append(req, following);
     let encode_us = mono_us().saturating_sub(encode_started);
@@ -3490,9 +3547,10 @@ fn resolve_append(
         write_ms,
         "append round trip completed"
     );
-    let last = batch.last_seq();
+    let (epoch, last) = (batch.first.req.epoch, batch.last_seq());
     let outcome = match resp {
-        AppendSend::Answered(resp) if append_confirms(batch.first.req.epoch, last, &resp) => {
+        AppendSend::Answered(resp) if append_confirms(epoch, last, &resp) => {
+            health.lock().unwrap().append_confirmed(&member.node, epoch);
             Some(resp.end)
         }
         AppendSend::Incapable(error) => {
@@ -3511,7 +3569,15 @@ fn resolve_append(
                 .append_incapable(policy, &member.node, done);
             None
         }
-        AppendSend::Answered(_) | AppendSend::Failed(_) => None,
+        // A follower with a full disk refuses at once, so its latency looks
+        // healthy, and a rebuild would take the same one again.
+        AppendSend::Failed(_) | AppendSend::Answered(_) => {
+            health
+                .lock()
+                .unwrap()
+                .append_failed(policy, &member.node, epoch, done);
+            None
+        }
     };
     // One health sample per POST. A short or wrong-epoch answer cannot
     // confirm the combined append. Each original round still needs its
@@ -3797,10 +3863,6 @@ impl StreamConnection {
         }
     }
 
-    fn record_matched_response(&mut self) {
-        self.progress = self.progress.after_response();
-    }
-
     async fn retire(self) -> RetiredStream {
         let Self {
             write,
@@ -3815,18 +3877,142 @@ impl StreamConnection {
     }
 }
 
+/// The follower end of one stream lane, and what the lane records about it.
+///
+/// The kernel of a frozen follower still accepts a connection and a few
+/// frames, so only time tells it from a slow one. Every wait for it has a
+/// deadline, a little past the eviction backstop, and a stop ends it at once.
+struct StreamPeer<'a> {
+    member: &'a Member,
+    transport: &'a Arc<dyn LogTransport>,
+    policy: &'a cellar_logic::log_evict::EvictionPolicy,
+    health: &'a Arc<Mutex<cellar_logic::log_evict::FollowerHealth>>,
+    tuning: &'a LaneTuning,
+    limit_ms: u64,
+    stop: &'a crate::ltx_repl::StopToken,
+}
+
+impl StreamPeer<'_> {
+    /// When a wait that begins now has to end.
+    fn deadline(&self) -> u64 {
+        mono_ms().saturating_add(self.limit_ms)
+    }
+
+    /// When the oldest unanswered frame must have its answer.
+    fn head_deadline(&self, inflight: &std::collections::VecDeque<StreamInFlight>) -> Option<u64> {
+        let head = inflight.iter().find(|entry| entry.job.is_some())?;
+        Some(head.head_started?.saturating_add(self.limit_ms))
+    }
+
+    /// The follower owes something from now on, unless it already did. The
+    /// watch evicts it, or suspects this node, by the age of that debt.
+    fn append_started(&self, now: u64) {
+        let mut health = self.health.lock().unwrap();
+        health.append_started(&self.member.node, now);
+    }
+
+    fn resolve(
+        &self,
+        batch: impl Into<LaneBatch>,
+        started: u64,
+        write_ms: u64,
+        answer: AppendSend,
+    ) {
+        resolve_append(
+            self.member,
+            self.policy,
+            self.health,
+            self.tuning,
+            batch,
+            started,
+            write_ms,
+            answer,
+        );
+    }
+
+    fn report_expired(&self, step: &'static str) {
+        warn!(
+            event = "log_stream_expired",
+            member = self.member.node,
+            limit_ms = self.limit_ms,
+            step,
+            "append stream closed: the follower did not keep up in time"
+        );
+    }
+
+    async fn dial(&self, deadline: u64) -> anyhow::Result<StreamConnection> {
+        let dialed =
+            self.transport
+                .open_stream(&self.member.node, &self.member.addr, "/peer/log/stream");
+        let io = self.wait("dial", deadline, dialed).await?;
+        let (read, write) = tokio::io::split(io);
+        let (responses, reader) = reply_reader::spawn(read)?;
+        Ok(StreamConnection::new(write, responses, reader))
+    }
+
+    /// A failed write can leave a part of the frame behind, so the caller
+    /// retires the connection.
+    async fn write(
+        &self,
+        conn: &mut StreamConnection,
+        frame: &[u8],
+        deadline: u64,
+    ) -> anyhow::Result<()> {
+        self.wait("write", deadline, write_frame(&mut conn.write, frame))
+            .await
+    }
+
+    async fn wait<T>(
+        &self,
+        step: &'static str,
+        deadline: u64,
+        work: impl std::future::Future<Output = anyhow::Result<T>>,
+    ) -> anyhow::Result<T> {
+        crate::asyncrt::select_biased! {
+            "a stop signal that ties a wait for the follower releases the lane first";
+            _ = self.stop.stopped() => Err(anyhow::anyhow!("append lane stopped")),
+            done = crate::asyncrt::timeout_at(deadline, work) => match done {
+                Ok(done) => done,
+                Err(elapsed) => {
+                    self.report_expired(step);
+                    Err(anyhow::Error::new(elapsed).context("append stream stalled"))
+                }
+            },
+        }
+    }
+}
+
+/// How the write of one frame ended.
+enum FrameWrite {
+    Done,
+    /// The stream ended, or an answer broke its protocol.
+    Broken,
+    /// The follower neither took the frame nor answered an older one in time.
+    Expired,
+}
+
+/// A failed append and every round queued behind it. Their sequences follow a
+/// gap now, which the follower refuses, and asking a silent one again would
+/// cost each of them a whole limit.
+fn with_queued(
+    job: LaneJob,
+    jobs: &mut tokio::sync::mpsc::UnboundedReceiver<LaneJob>,
+) -> LaneBatch {
+    let mut batch = LaneBatch::from(job);
+    while let Ok(queued) = jobs.try_recv() {
+        batch.following.push(queued);
+    }
+    batch
+}
+
 /// Arm the service clock on the current head — the first unresolved
 /// frame — and give the health ledger its start sample.
-fn arm_head(
-    member: &Member,
-    health: &Arc<Mutex<cellar_logic::log_evict::FollowerHealth>>,
-    inflight: &mut std::collections::VecDeque<StreamInFlight>,
-) {
+fn arm_head(peer: &StreamPeer<'_>, inflight: &mut std::collections::VecDeque<StreamInFlight>) {
     if let Some(head) = inflight.iter_mut().find(|entry| entry.job.is_some()) {
         if head.head_started.is_none() {
             let now = mono_ms();
             head.head_started = Some(now);
-            health.lock().unwrap().append_started(&member.node, now);
+            peer.append_started(now);
         }
     }
 }
@@ -3842,8 +4028,11 @@ fn arm_head(
 /// no progress since the last dial fails every outstanding job instead,
 /// which degrades the shipper exactly as a failed append does today. A
 /// head frame stalled past the hedge deadline is raced by a one-shot
-/// duplicate. A peer that refuses ordered streams is classified as incapable;
-/// the configured lane never silently changes transport modes.
+/// duplicate. One that stays unanswered for as long as an HTTP append may
+/// take fails every outstanding job without a replay: the eviction backstop
+/// is behind it, and the rounds hold up a replacement ensemble. A peer that
+/// refuses ordered streams is classified as incapable; the configured lane
+/// never silently changes transport modes.
 async fn stream_lane(
     member: &Member,
     transport: &Arc<dyn LogTransport>,
@@ -3857,18 +4046,17 @@ async fn stream_lane(
     let mut inflight: std::collections::VecDeque<StreamInFlight> =
         std::collections::VecDeque::new();
     let mut hedge_rx: Option<futures_util::future::BoxFuture<'static, AppendSend>> = None;
-
-    async fn dial(
-        member: &Member,
-        transport: &Arc<dyn LogTransport>,
-    ) -> anyhow::Result<StreamConnection> {
-        let io = transport
-            .open_stream(&member.node, &member.addr, "/peer/log/stream")
-            .await?;
-        let (read, write) = tokio::io::split(io);
-        let (responses, reader) = reply_reader::spawn(read)?;
-        Ok(StreamConnection::new(write, responses, reader))
-    }
+    let peer = StreamPeer {
+        member,
+        transport,
+        policy,
+        health,
+        tuning,
+        // The watch has to see a silent follower before the lane gives up on
+        // it: only the watch can tell that all of them fell silent at once.
+        limit_ms: append_limit_ms(policy).saturating_add(POSTURE_TICK_MS),
+        stop,
+    };
 
     async fn retire_connection(conn: &mut Option<StreamConnection>) {
         if let Some(conn) = conn.take() {
@@ -3876,23 +4064,98 @@ async fn stream_lane(
         }
     }
 
-    /// Fail every unanswered frame; the round futures then fail and the
-    /// shipper degrades through the existing path.
-    fn fail_all(
-        member: &Member,
-        policy: &cellar_logic::log_evict::EvictionPolicy,
-        health: &Arc<Mutex<cellar_logic::log_evict::FollowerHealth>>,
-        tuning: &LaneTuning,
+    /// Match an answer with the oldest frame. False if the stream broke its
+    /// protocol: an answer without a frame, or one that does not parse.
+    fn settle_answer(
+        peer: &StreamPeer<'_>,
         inflight: &mut std::collections::VecDeque<StreamInFlight>,
+        progress: &mut StreamProgress,
+        payload: &[u8],
+    ) -> bool {
+        let Some(mut entry) = inflight.pop_front() else {
+            return false;
+        };
+        *progress = progress.after_response();
+        let mut parsed = true;
+        // Without a job, the hedge has answered this frame already. The
+        // stream's duplicate then only frees the FIFO slot.
+        if let Some(job) = entry.job.take() {
+            let answer = serde_json::from_slice::<AppendResp>(payload);
+            parsed = answer.is_ok();
+            peer.resolve(
+                job,
+                entry.head_started.unwrap_or(entry.started),
+                entry.write_ms,
+                match answer {
+                    Ok(answer) => AppendSend::Answered(answer),
+                    Err(error) => AppendSend::Failed(error.into()),
+                },
+            );
+        }
+        if parsed {
+            arm_head(peer, inflight);
+        }
+        parsed
+    }
+
+    /// Write one frame, and count the answers that come in meanwhile: a
+    /// follower that takes large frames slowly keeps up. `inflight` holds only
+    /// what this stream has sent. Without an unanswered frame, `deadline` is
+    /// the limit of the write.
+    async fn write_and_settle(
+        peer: &StreamPeer<'_>,
+        conn: &mut StreamConnection,
+        inflight: &mut std::collections::VecDeque<StreamInFlight>,
+        frame: &[u8],
+        mut deadline: u64,
+    ) -> FrameWrite {
+        let StreamConnection {
+            write,
+            responses,
+            progress,
+            ..
+        } = conn;
+        let mut writing = std::pin::pin!(write_frame(write, frame));
+        loop {
+            // If the head's deadline passes during the write, the head is a
+            // round that has failed already.
+            if let Some(head) = peer.head_deadline(inflight) {
+                deadline = head;
+            } else {
+                // The follower has to take this frame before anything else.
+                peer.append_started(mono_ms());
+            }
+            let answer = crate::asyncrt::select_biased! {
+                "a finished frame wins a tie with an answer, which the lane reads next";
+                done = peer.wait("write", deadline, &mut writing) => {
+                    return match done {
+                        Ok(()) => FrameWrite::Done,
+                        Err(_) if mono_ms() >= deadline => FrameWrite::Expired,
+                        Err(_) => FrameWrite::Broken,
+                    };
+                },
+                answer = responses.recv(), if !inflight.is_empty() => answer,
+            };
+            let settled =
+                answer.is_some_and(|payload| settle_answer(peer, inflight, progress, &payload));
+            if !settled {
+                return FrameWrite::Broken;
+            }
+            deadline = peer.deadline();
+        }
+    }
+
+    /// Fail every unanswered frame and what is queued behind them; the round
+    /// futures then fail and the shipper degrades through the existing path.
+    fn fail_all(
+        peer: &StreamPeer<'_>,
+        inflight: &mut std::collections::VecDeque<StreamInFlight>,
+        jobs: &mut tokio::sync::mpsc::UnboundedReceiver<LaneJob>,
     ) {
         for entry in inflight.drain(..) {
             if let Some(job) = entry.job {
-                resolve_append(
-                    member,
-                    policy,
-                    health,
-                    tuning,
-                    job,
+                peer.resolve(
+                    with_queued(job, jobs),
                     entry.started,
                     entry.write_ms,
                     AppendSend::Failed(anyhow::anyhow!("append stream failed")),
@@ -3910,20 +4173,19 @@ async fn stream_lane(
                 job = jobs.recv() => job,
             };
             let Some(job) = job else { return };
-            match dial(member, transport).await {
-                Ok(established) => conn = Some(established),
+            // The dial is a part of this append, for the ledger as well: a
+            // follower that never completes one must reach the backstop.
+            let started = mono_ms();
+            let deadline = peer.deadline();
+            peer.append_started(started);
+            let mut established = match peer.dial(deadline).await {
+                Ok(established) => established,
                 Err(error) => {
                     let incapable = error
                         .downcast_ref::<PeerHttpError>()
                         .is_some_and(|http| matches!(http.status.as_u16(), 404 | 405 | 501));
-                    let started = mono_ms();
-                    health.lock().unwrap().append_started(&member.node, started);
-                    resolve_append(
-                        member,
-                        policy,
-                        health,
-                        tuning,
-                        job,
+                    peer.resolve(
+                        with_queued(job, jobs),
                         started,
                         0,
                         if incapable {
@@ -3934,26 +4196,21 @@ async fn stream_lane(
                     );
                     continue;
                 }
-            }
-            // Fall through with the job still to write.
-            let write = &mut conn.as_mut().expect("just established").write;
+            };
             let frame = encode_append(&job.req);
             let started = mono_ms();
-            if write_frame(write, &frame).await.is_err() {
-                retire_connection(&mut conn).await;
-                health.lock().unwrap().append_started(&member.node, started);
-                resolve_append(
-                    member,
-                    policy,
-                    health,
-                    tuning,
-                    job,
+            if let Err(error) = peer.write(&mut established, &frame, deadline).await {
+                let write_ms = mono_ms().saturating_sub(started);
+                established.retire().await;
+                peer.resolve(
+                    with_queued(job, jobs),
                     started,
-                    mono_ms().saturating_sub(started),
-                    AppendSend::Failed(anyhow::anyhow!("append stream write failed")),
+                    write_ms,
+                    AppendSend::Failed(error.context("append stream write failed")),
                 );
                 continue;
             }
+            conn = Some(established);
             inflight.push_back(StreamInFlight {
                 _reservation: job.req.clone(),
                 job: Some(job),
@@ -3964,7 +4221,7 @@ async fn stream_lane(
                 head_started: None,
                 hedged: false,
             });
-            arm_head(member, health, &mut inflight);
+            arm_head(&peer, &mut inflight);
             continue;
         }
 
@@ -3983,6 +4240,12 @@ async fn stream_lane(
         } else {
             None
         };
+        let expires = peer.head_deadline(&inflight);
+        let hedge_first = match (hedge_deadline, expires) {
+            (Some(hedge), Some(expires)) => hedge < expires,
+            (hedge, _) => hedge.is_some(),
+        };
+        let wake = if hedge_first { hedge_deadline } else { expires };
         // The head-stall ledger (the overload-stability design): a head
         // outstanding past half the backstop is on its way to evicting a
         // member, and this is the leader's only view of WHERE the frame
@@ -4019,22 +4282,24 @@ async fn stream_lane(
             Response(Option<Vec<u8>>),
             HedgeFire,
             HedgeAnswer(AppendSend),
+            Expired,
             Stopped,
         }
         let hedge_side = async {
             crate::asyncrt::select_biased! {
-                "an armed hedge deadline wins a tie with the preceding hedge answer";
+                "a deadline of the head wins a tie with the preceding hedge answer";
                 fired = async {
-                    match hedge_deadline {
-                        Some(deadline) => {
-                            let wait = deadline.saturating_sub(mono_ms());
-                            crate::asyncrt::sleep(std::time::Duration::from_millis(wait)).await
-                        }
+                    match wake {
+                        Some(deadline) => crate::asyncrt::sleep_until(deadline).await,
                         None => std::future::pending().await,
                     }
                 } => {
                     let () = fired;
-                    LaneEvent::HedgeFire
+                    if hedge_first {
+                        LaneEvent::HedgeFire
+                    } else {
+                        LaneEvent::Expired
+                    }
                 },
                 answer = async {
                     match &mut hedge_rx {
@@ -4071,131 +4336,64 @@ async fn stream_lane(
 
         match event {
             LaneEvent::Stopped => {
-                fail_all(member, policy, health, tuning, &mut inflight);
+                fail_all(&peer, &mut inflight, jobs);
                 retire_connection(&mut conn).await;
                 return;
+            }
+            LaneEvent::Expired => {
+                peer.report_expired("answer");
+                hedge_rx = None;
+                fail_all(&peer, &mut inflight, jobs);
+                retire_connection(&mut conn).await;
             }
             LaneEvent::Job(None) => {
                 retire_connection(&mut conn).await;
                 return;
             }
             LaneEvent::Job(Some(job)) => {
-                let write = &mut conn.as_mut().expect("connected").write;
                 let frame = encode_append(&job.req);
                 let started = mono_ms();
-                let written = write_frame(write, &frame).await;
-                let write_ms = mono_ms().saturating_sub(started);
-                match written {
-                    Ok(()) => {
-                        inflight.push_back(StreamInFlight {
-                            _reservation: job.req.clone(),
-                            job: Some(job),
-                            frame,
-                            started,
-                            write_ms,
-                            stall_reported: false,
-                            head_started: None,
-                            hedged: false,
-                        });
-                        arm_head(member, health, &mut inflight);
-                    }
-                    Err(_) => {
-                        inflight.push_back(StreamInFlight {
-                            _reservation: job.req.clone(),
-                            job: Some(job),
-                            frame,
-                            started,
-                            write_ms,
-                            stall_reported: false,
-                            head_started: None,
-                            hedged: false,
-                        });
-                        conn = reconnect(
-                            conn.take().expect("connected"),
-                            member,
-                            transport,
-                            policy,
-                            health,
-                            tuning,
-                            &mut inflight,
-                        )
-                        .await;
-                    }
-                }
-            }
-            LaneEvent::Response(Some(payload)) => {
-                let Some(mut entry) = inflight.pop_front() else {
-                    // A response with no frame outstanding is a protocol
-                    // violation; drop the stream and let redial sort it out.
-                    conn = reconnect(
-                        conn.take().expect("connected"),
-                        member,
-                        transport,
-                        policy,
-                        health,
-                        tuning,
-                        &mut inflight,
-                    )
-                    .await;
-                    continue;
-                };
-                conn.as_mut().expect("connected").record_matched_response();
-                let Some(job) = entry.job.take() else {
-                    // The hedge already answered this frame; the stream's
-                    // duplicate only frees the FIFO slot.
-                    arm_head(member, health, &mut inflight);
-                    continue;
-                };
-                let service_started = entry.head_started.unwrap_or(entry.started);
-                match serde_json::from_slice::<AppendResp>(&payload) {
-                    Ok(resp) => {
-                        resolve_append(
-                            member,
-                            policy,
-                            health,
-                            tuning,
-                            job,
-                            service_started,
-                            entry.write_ms,
-                            AppendSend::Answered(resp),
-                        );
-                        arm_head(member, health, &mut inflight);
-                    }
-                    Err(error) => {
-                        resolve_append(
-                            member,
-                            policy,
-                            health,
-                            tuning,
-                            job,
-                            service_started,
-                            entry.write_ms,
-                            AppendSend::Failed(error.into()),
-                        );
-                        conn = reconnect(
-                            conn.take().expect("connected"),
-                            member,
-                            transport,
-                            policy,
-                            health,
-                            tuning,
-                            &mut inflight,
-                        )
-                        .await;
-                    }
-                }
-            }
-            LaneEvent::Response(None) => {
-                conn = reconnect(
-                    conn.take().expect("connected"),
-                    member,
-                    transport,
-                    policy,
-                    health,
-                    tuning,
+                let written = write_and_settle(
+                    &peer,
+                    conn.as_mut().expect("connected"),
                     &mut inflight,
+                    &frame,
+                    peer.deadline(),
                 )
                 .await;
+                inflight.push_back(StreamInFlight {
+                    _reservation: job.req.clone(),
+                    job: Some(job),
+                    frame,
+                    started,
+                    write_ms: mono_ms().saturating_sub(started),
+                    stall_reported: false,
+                    head_started: None,
+                    hedged: false,
+                });
+                match written {
+                    FrameWrite::Done => arm_head(&peer, &mut inflight),
+                    FrameWrite::Expired => {
+                        hedge_rx = None;
+                        fail_all(&peer, &mut inflight, jobs);
+                        retire_connection(&mut conn).await;
+                    }
+                    FrameWrite::Broken => {
+                        let broken = conn.take().expect("connected");
+                        conn = reconnect(broken, &peer, &mut inflight, jobs).await;
+                    }
+                }
+            }
+            LaneEvent::Response(answer) => {
+                let progress = &mut conn.as_mut().expect("connected").progress;
+                let settled = answer
+                    .is_some_and(|payload| settle_answer(&peer, &mut inflight, progress, &payload));
+                // Drop a stream that ended or broke its protocol, and let the
+                // redial sort it out.
+                if !settled {
+                    let broken = conn.take().expect("connected");
+                    conn = reconnect(broken, &peer, &mut inflight, jobs).await;
+                }
             }
             LaneEvent::HedgeFire => {
                 if let Some(entry) = inflight
@@ -4237,7 +4435,7 @@ async fn stream_lane(
                     // rule): a duplicate that failed fast or answered
                     // Incapable proves nothing about what the follower
                     // holds, and the stream's own answer — bounded by the
-                    // reconnect deadline — owns the verdict.
+                    // head's deadline — owns the verdict.
                     let last = entry
                         .job
                         .as_ref()
@@ -4258,28 +4456,10 @@ async fn stream_lane(
                     // queue shares one deadline. `reconnect` permits one ordered
                     // replay only when this stream previously returned a frame.
                     let retired = conn.take().expect("connected").retire().await;
-                    resolve_append(
-                        member,
-                        policy,
-                        health,
-                        tuning,
-                        job,
-                        service_started,
-                        write_ms,
-                        resp,
-                    );
-                    conn = redial_after_retire(
-                        retired,
-                        member,
-                        transport,
-                        policy,
-                        health,
-                        tuning,
-                        &mut inflight,
-                    )
-                    .await;
+                    peer.resolve(job, service_started, write_ms, resp);
+                    conn = redial_after_retire(retired, &peer, &mut inflight, jobs).await;
                 } else {
-                    arm_head(member, health, &mut inflight);
+                    arm_head(&peer, &mut inflight);
                 }
             }
         }
@@ -4292,54 +4472,55 @@ async fn stream_lane(
     /// instead of looping.
     async fn reconnect(
         established: StreamConnection,
-        member: &Member,
-        transport: &Arc<dyn LogTransport>,
-        policy: &cellar_logic::log_evict::EvictionPolicy,
-        health: &Arc<Mutex<cellar_logic::log_evict::FollowerHealth>>,
-        tuning: &LaneTuning,
+        peer: &StreamPeer<'_>,
         inflight: &mut std::collections::VecDeque<StreamInFlight>,
+        jobs: &mut tokio::sync::mpsc::UnboundedReceiver<LaneJob>,
     ) -> Option<StreamConnection> {
         let retired = established.retire().await;
-        redial_after_retire(retired, member, transport, policy, health, tuning, inflight).await
+        redial_after_retire(retired, peer, inflight, jobs).await
     }
 
     async fn redial_after_retire(
         retired: RetiredStream,
-        member: &Member,
-        transport: &Arc<dyn LogTransport>,
-        policy: &cellar_logic::log_evict::EvictionPolicy,
-        health: &Arc<Mutex<cellar_logic::log_evict::FollowerHealth>>,
-        tuning: &LaneTuning,
+        peer: &StreamPeer<'_>,
         inflight: &mut std::collections::VecDeque<StreamInFlight>,
+        jobs: &mut tokio::sync::mpsc::UnboundedReceiver<LaneJob>,
     ) -> Option<StreamConnection> {
         if !retired.permits_replay() {
-            fail_all(member, policy, health, tuning, inflight);
+            fail_all(peer, inflight, jobs);
             return None;
         }
         // Hedge-resolved slots have no response coming on the new stream.
         inflight.retain(|entry| entry.job.is_some());
-        // The retransmission restarts every frame's service; a stale head
-        // clock would bill the outage to the follower's health.
-        for entry in inflight.iter_mut() {
+        // Nothing waits for a new stream, so the next append opens it. A dial
+        // that hangs then costs what is queued behind it only one limit.
+        if inflight.is_empty() {
+            return None;
+        }
+        // The dial is a part of the next answer, for the ledger as well.
+        peer.append_started(mono_ms());
+        let mut deadline = peer.deadline();
+        let Ok(mut conn) = peer.dial(deadline).await else {
+            fail_all(peer, inflight, jobs);
+            return None;
+        };
+        let mut unsent = std::mem::take(inflight);
+        while let Some(mut entry) = unsent.pop_front() {
+            // The retransmission restarts the frame's service; a stale head
+            // clock would bill the outage to the follower's health.
             entry.head_started = None;
-        }
-        match dial(member, transport).await {
-            Ok(mut conn) => {
-                for entry in inflight.iter() {
-                    if write_frame(&mut conn.write, &entry.frame).await.is_err() {
-                        conn.retire().await;
-                        fail_all(member, policy, health, tuning, inflight);
-                        return None;
-                    }
-                }
-                arm_head(member, health, inflight);
-                Some(conn)
+            let written = write_and_settle(peer, &mut conn, inflight, &entry.frame, deadline).await;
+            inflight.push_back(entry);
+            if !matches!(written, FrameWrite::Done) {
+                inflight.append(&mut unsent);
+                conn.retire().await;
+                fail_all(peer, inflight, jobs);
+                return None;
             }
-            Err(_) => {
-                fail_all(member, policy, health, tuning, inflight);
-                None
-            }
+            arm_head(peer, inflight);
+            deadline = peer.deadline();
         }
+        Some(conn)
     }
 }
 
@@ -4513,6 +4694,16 @@ const EPOCH_GC_SETTLED_RETRY_MS: u64 = 60 * 60 * 1000;
 /// still keeps one tick from listing the bucket thousands of times.
 pub(crate) const EPOCH_GC_CELLS_PER_PASS: usize = 32;
 
+/// One node record as a dead-leader sweep last saw it.
+struct SweptRecord {
+    /// The entity tag in the listing, which changes with every write. Not every
+    /// provider lists the token that a conditional write needs.
+    tag: String,
+    /// The record needs nothing for as long as its tag stays: its node is
+    /// retired without a log, or its log is sealed and its bundles are gone.
+    settled: bool,
+}
+
 /// Everything node-log recovery needs from the node: the bucket, the signed
 /// peer client, address resolution, and the raw per-cell upload.
 pub struct NodeLogManager {
@@ -4563,9 +4754,8 @@ pub struct NodeLogManager {
     /// cycle proved any object reclaimable, the last idle delay,
     /// and when the next cycle may start.
     other_generation_gc_idle: std::sync::Mutex<IdleSweep>,
-    // Only dead, logless records qualify. The next sweep must see the
-    // same provider token before it can skip a GET for that node.
-    retired_without_log: Mutex<HashMap<String, String>>,
+    /// What the last dead-leader sweep saw of every other node's record.
+    swept: Mutex<HashMap<String, SweptRecord>>,
     /// Sessions whose bundle subtree one sweep pass confirmed empty:
     /// a permanent tombstone (dead-lease GC never deletes a folded
     /// record) must not cost a bundle LIST on every sweep tick forever
@@ -4590,13 +4780,6 @@ pub struct NodeLogManager {
     /// the quarantine out. Outlives every shipper swap.
     health: Arc<Mutex<cellar_logic::log_evict::FollowerHealth>>,
     policy: Arc<cellar_logic::log_evict::EvictionPolicy>,
-    /// A correlated member stall latched self-suspicion: every ensemble
-    /// member stuck at once means our own connectivity is the suspect,
-    /// so recruitment parks — no reopen CAS churn into a partition —
-    /// until any peer answers anything successfully. Cleared by a probe
-    /// or append Ok; 37 doomed epochs in one 45 s partition taught the
-    /// alternative.
-    suspect_self: Arc<std::sync::atomic::AtomicBool>,
     /// When we last said that the fleet posture is requested and not
     /// achieved. `maintain` runs on a ticker and used to return silently
     /// whenever it found no peer to recruit, so a fleet that never formed an
@@ -4839,17 +5022,41 @@ impl DurabilityOwner {
     /// This method has no deadline. Use [`Self::quiesce_and_seal_within`] during
     /// a bounded process shutdown.
     pub async fn quiesce_and_seal(&mut self) {
+        if self.seal().await {
+            self.retire_sealed_bundles(SEALED_BUNDLES_LIMIT).await;
+        }
+    }
+
+    async fn seal(&mut self) -> bool {
         let Some(stack) = &self.stack else {
-            return;
+            return false;
         };
         // Close first takes the live-transition guard and prevents new
         // publications. An already-admitted maintenance pass must finish
         // installing its published epoch: stopping it first can leave the
         // record ahead of the shipper, making the graceful seal refuse and
         // an immediate restart wait for the predecessor lease to expire.
-        stack.manager.close_gracefully().await;
+        let sealed = stack.manager.close_gracefully().await;
         stack.node_log_tasks.stop.request_stop();
         stack.node_log_tasks.roots.join().await;
+        sealed
+    }
+
+    /// Delete the bundles of the log that this session has just sealed, as a
+    /// sweep does for a dead one. A successor would first have to prove each of
+    /// their rows covered. It could not for a deleted facet, whose objects are
+    /// gone, and would keep those bundles for good.
+    async fn retire_sealed_bundles(&self, limit: std::time::Duration) {
+        let Some(stack) = &self.stack else {
+            return;
+        };
+        let session = &stack.manager.session;
+        let retired = crate::asyncrt::timeout(limit, stack.manager.gc_sealed_session(session));
+        match retired.await {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => eprintln!("node-log close: sealed bundles stay: {error:#}"),
+            Err(_) => eprintln!("node-log close: sealed bundles stay: no time left"),
+        }
     }
 
     /// Quiesces the durability stack within the specified remaining time.
@@ -4858,10 +5065,15 @@ impl DurabilityOwner {
     /// fallback and returns `false` after a timeout.
     #[must_use]
     pub async fn quiesce_and_seal_within(&mut self, remaining: std::time::Duration) -> bool {
-        if crate::asyncrt::timeout(remaining, self.quiesce_and_seal())
-            .await
-            .is_ok()
-        {
+        let deadline = mono_ms().saturating_add(crate::replication_options::duration_ms(remaining));
+        if let Ok(sealed) = crate::asyncrt::timeout(remaining, self.seal()).await {
+            if sealed {
+                // The quiesce is complete whatever becomes of the bundles, and
+                // the rest of the shutdown keeps half of the time.
+                let left = deadline.saturating_sub(mono_ms()) / 2;
+                let limit = SEALED_BUNDLES_LIMIT.min(std::time::Duration::from_millis(left));
+                self.retire_sealed_bundles(limit).await;
+            }
             true
         } else {
             // Cancellation can drop a join while it holds an admitted task
@@ -4999,16 +5211,11 @@ impl crate::ltx_repl::Shipper for NodeLogManager {
             .as_ref()
             .filter(|shipper| shipper.epoch == expected_epoch)
             .map(|shipper| shipper.ship_batch(batch, covered_seq));
-        let suspect_self = self.suspect_self.clone();
         Box::pin(async move {
-            let shipped = match round {
+            match round {
                 Some(round) => round.await,
                 None => crate::ltx_repl::ShipCompletion::unreserved(None),
-            };
-            if shipped.last_seq().is_some() {
-                suspect_self.store(false, Ordering::SeqCst);
             }
-            shipped
         })
     }
 
@@ -5205,7 +5412,6 @@ impl NodeLogManager {
             )),
             policy: Arc::new(options.eviction.clone()),
             options,
-            suspect_self: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             shortfall_logged_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             peer_shortfall: std::sync::atomic::AtomicBool::new(false),
             peer_shortfall_at_ms: std::sync::atomic::AtomicU64::new(0),
@@ -5227,7 +5433,7 @@ impl NodeLogManager {
             recovery_gather_peak_bytes: std::sync::atomic::AtomicU64::new(0),
             predecessors_clean: std::sync::atomic::AtomicBool::new(false),
             recovery_locks: Mutex::new(BTreeMap::new()),
-            retired_without_log: Mutex::new(HashMap::new()),
+            swept: Mutex::new(HashMap::new()),
             gc_confirmed_empty: Mutex::new(std::collections::HashSet::new()),
             epoch_gc_due: Mutex::new(BTreeMap::new()),
             declared_bundle_losses: Mutex::new(BTreeSet::new()),
@@ -5307,8 +5513,8 @@ impl NodeLogManager {
         // without quarantining anyone, so the pool is intact the moment
         // connectivity returns.
         if health.correlated_stall(&self.policy, &members, now) {
+            health.suspect_self(now);
             drop(health);
-            self.suspect_self.store(true, Ordering::SeqCst);
             shipper.degrade("correlated member stall; suspecting ourselves");
             return true;
         }
@@ -5375,7 +5581,6 @@ impl NodeLogManager {
             let shipper = shipper.clone();
             let node = member.node.clone();
             let health = self.health.clone();
-            let suspect_self = self.suspect_self.clone();
             let stop = self.task_stop.clone();
             self.child_tasks
                 .spawn_owned("node_log_follower_probe", async move {
@@ -5411,9 +5616,7 @@ impl NodeLogManager {
                     // would — an idle ensemble must not keep a 0.2.x member
                     // recruit-eligible just because no writes arrive.
                     match outcome {
-                        AppendSend::Answered(_) => {
-                            suspect_self.store(false, Ordering::SeqCst);
-                        }
+                        AppendSend::Answered(_) => health.lock().unwrap().answered(),
                         AppendSend::Incapable(error) => {
                             warn!(
                                 member = node,
@@ -5431,6 +5634,34 @@ impl NodeLogManager {
         }
     }
 
+    /// Which of these nodes answer an empty append to the ensemble that `ended`.
+    /// It changes nothing, and a node that was no member refuses it.
+    async fn answering(&self, ended: &FleetShipper, nodes: Vec<Member>) -> Vec<Member> {
+        let req = AppendReq {
+            leader: ended.node.clone(),
+            epoch: ended.epoch,
+            truncate_to: 0,
+            entries: Vec::new(),
+        };
+        let asked = nodes.iter().map(|node| ended.post_append(node, &req));
+        let answers = futures_util::future::join_all(asked).await;
+        let now = mono_ms();
+        let mut health = self.health.lock().unwrap();
+        let mut answering = Vec::new();
+        for (node, answer) in nodes.into_iter().zip(answers) {
+            match answer {
+                AppendSend::Answered(_) => answering.push(node),
+                AppendSend::Incapable(_) => {
+                    health.append_incapable(&self.policy, &node.node, now);
+                }
+                AppendSend::Failed(_) => {
+                    health.stayed_silent(&self.policy, &node.node, ended.epoch, now);
+                }
+            }
+        }
+        answering
+    }
+
     async fn post<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(
         &self,
         node: &str,
@@ -5438,10 +5669,12 @@ impl NodeLogManager {
         path: &str,
         req: &Req,
     ) -> anyhow::Result<Resp> {
-        let bytes = self
+        let answer = self
             .transport
-            .post(node, addr, path, serde_json::to_vec(req)?, None)
-            .await?;
+            .post(node, addr, path, serde_json::to_vec(req)?, None);
+        let bytes = crate::asyncrt::timeout(CONTROL_LIMIT, answer)
+            .await
+            .with_context(|| format!("peer {node} did not answer {path}"))??;
         Ok(serde_json::from_slice(&bytes)?)
     }
 
@@ -6190,12 +6423,12 @@ impl NodeLogManager {
     /// with no gather at all — without this, a routine restart hands
     /// recovery a whole epoch of already-drained bundles to re-fold.
     /// Best-effort: any failure leaves the record Open, and recovery
-    /// does what it always does.
-    pub async fn close_gracefully(&self) {
+    /// does what it always does. Answers whether it sealed the record.
+    pub async fn close_gracefully(&self) -> bool {
         let shipper = {
             let mut transition = self.live_log.lock().await;
             if !transition.begin_quiescing() {
-                return;
+                return false;
             }
             // Quiesce the sink before degrading the shipper. The lifecycle
             // guard makes both decisions visible before any maintenance or
@@ -6203,7 +6436,9 @@ impl NodeLogManager {
             self.closing.store(true, Ordering::SeqCst);
             self.inner.lock().unwrap().clone()
         };
-        let Some(shipper) = shipper else { return };
+        let Some(shipper) = shipper else {
+            return false;
+        };
         shipper.degrade("graceful shutdown");
         // Coverage counters cannot see a captured round until its completion
         // is applied or discarded. Let the ship loop release those reservations
@@ -6241,11 +6476,11 @@ impl NodeLogManager {
         // and buffered stdout may never flush before exit.
         let Some(current) = transition.current() else {
             eprintln!("node-log close: no folded log; nothing to seal");
-            return;
+            return false;
         };
         let Ok(record) = log_from_wire(&current) else {
             eprintln!("node-log close: folded log unreadable; left as is");
-            return;
+            return false;
         };
         let may_have_fleet_acks = current.may_have_fleet_acks;
         // "Tiered" includes bundle coverage, but a sealed
@@ -6289,7 +6524,7 @@ impl NodeLogManager {
                 self.ltx.all_tails_tiered(),
                 per_cell_complete,
             );
-            return;
+            return false;
         }
         let sealed = log_tier::LogRecord {
             state: LogState::Sealed,
@@ -6298,8 +6533,14 @@ impl NodeLogManager {
         let mut closing = log_to_wire(&sealed, may_have_fleet_acks);
         closing.binding = transition.current().and_then(|log| log.binding);
         match transition.write(Some(closing)).await {
-            Ok(()) => eprintln!("node-log close: sealed epoch {}", sealed.epoch),
-            Err(error) => eprintln!("node-log close: seal not durable: {error:#}"),
+            Ok(()) => {
+                eprintln!("node-log close: sealed epoch {}", sealed.epoch);
+                true
+            }
+            Err(error) => {
+                eprintln!("node-log close: seal not durable: {error:#}");
+                false
+            }
         }
     }
 
@@ -6377,8 +6618,8 @@ impl NodeLogManager {
             log_tier::Shortfall::NoEligiblePeer => warn!(
                 live_peers,
                 "fleet durability requested and no peer is eligible; writes \
-                 wait for the bucket. Every live peer is quarantined for \
-                 incapability or has not been recruited yet"
+                 wait for the bucket. Every live peer failed its last \
+                 appends, cannot serve them, or has not been recruited yet"
             ),
         }
     }
@@ -6511,13 +6752,14 @@ impl NodeLogManager {
         if profile.is_none() && self.healthy() && self.ensemble_width() >= self.followers.target() {
             return Ok(());
         }
-        // Self-suspicion parks recruitment: opening epochs into our own
-        // partition churns records and proves nothing. Any successful
-        // peer response lifts it.
-        if self.suspect_self.load(Ordering::SeqCst) {
-            return Ok(());
+        let search = self.health.lock().unwrap().search(mono_ms());
+        let hanging = match search {
+            Search::Nobody => return Ok(()),
+            Search::Others => self.inner.lock().unwrap().clone(),
+            Search::Anyone => None,
         }
-        let peers = self.ownership.read_capacity_leases().await?;
+        .filter(|ended| !ended.is_active());
+        let mut peers = self.ownership.read_capacity_leases().await?;
         let now = crate::ownership_store::now_ms();
         let mono = mono_ms();
         let mut eligible_until = u64::MAX;
@@ -6529,7 +6771,14 @@ impl NodeLogManager {
             .iter()
             .filter(|peer| peer.node != self.node && peer.expires_ms > now)
             .count();
-        let members: Vec<Member> = if let Some(profile) = profile {
+        if let Some(hanging) = &hanging {
+            // Their probes tell when they are back.
+            peers.retain(|peer| {
+                let same = |member: &Member| member.node == peer.node && member.addr == peer.addr;
+                !hanging.members.iter().any(same)
+            });
+        }
+        let mut members: Vec<Member> = if let Some(profile) = profile {
             let owner = peers.iter().find(|wire| {
                 wire.node == self.node
                     && Some(wire.generation.as_str()) == self.ownership.process_generation()
@@ -6537,15 +6786,16 @@ impl NodeLogManager {
             eligible_until = owner.and_then(|w| profile.expiry(w, now)).unwrap_or(0);
             let current = self.inner.lock().unwrap().clone();
             compared_epoch = current.as_ref().map(|s| s.epoch);
-            let candidates = peers
-                .iter()
-                .filter(|peer| {
-                    peer.node != self.node
-                        && profile.expiry(peer, now).is_some()
-                        && !self.health.lock().unwrap().quarantined(&peer.node, mono)
-                })
-                .map(|peer| (peer.node.as_str(), peer))
-                .collect::<BTreeMap<_, _>>();
+            let active = current.as_ref().filter(|s| s.is_active());
+            let candidates = recruitment::candidates(
+                &self.node,
+                &peers,
+                profile,
+                active.map_or(&[], |s| &s.members),
+                &self.health.lock().unwrap(),
+                now,
+                mono,
+            );
             self.balance.lock().unwrap().observe(
                 mono,
                 !self.healthy() || self.ensemble_width() < self.followers.target(),
@@ -6573,23 +6823,16 @@ impl NodeLogManager {
                 })
                 .collect()
         } else {
-            peers
-                .into_iter()
-                .filter(|peer| peer.node != self.node && peer.expires_ms > now)
-                // Only a follower that cannot serve appends at all sits out a
-                // term. A gray one is recruitable again at once, because the
-                // latency rule can judge it again and the swap rate cap is what
-                // bounds flapping.
-                .filter(|peer| !self.health.lock().unwrap().quarantined(&peer.node, mono))
-                // Replication factor and the in-sync floor are separate numbers:
-                // recruit to the target, serve on one.
-                .take(self.followers.target())
-                .map(|peer| Member {
-                    node: peer.node,
-                    addr: peer.addr,
-                })
-                .collect()
+            // Replication factor and the in-sync floor are separate numbers:
+            // recruit to the target, serve on one.
+            let health = self.health.lock().unwrap();
+            recruitment::choose(&self.node, &peers, self.followers, &health, now, mono)
         };
+        let mut asked = None;
+        if let Some(hanging) = &hanging {
+            asked = Some(members.len());
+            members = self.answering(hanging, members).await;
+        }
         // Peer discovery is intentionally outside the transition guard.
         // Recheck the lifecycle after that await, then keep the snapshot,
         // publication, and successor installation in one critical section.
@@ -6618,14 +6861,23 @@ impl NodeLogManager {
                     current
                         .eligible_until
                         .store(eligible_until, Ordering::Release);
-                    if members.len() < self.followers.target() {
+                    // In a protected fleet only the next pass can extend this
+                    // again, so the watch must not put it off.
+                    if profile.is_none() && members.len() < self.followers.target() {
                         self.note_peer_shortfall();
                     }
                     return Ok(());
                 }
                 // Deactivate first: acks fall to the bucket and pacing
                 // stops, so the drain below converges.
-                current.degraded.store(true, Ordering::SeqCst);
+                if !current.degraded.swap(true, Ordering::SeqCst) {
+                    info!(
+                        epoch = current.epoch,
+                        members = current.members.len(),
+                        eligible = members.len(),
+                        "log ensemble no longer current; acks ride the bucket until its successor opens"
+                    );
+                }
                 self.ltx.wake_bucket();
                 // The reconfiguration barrier is a core decision: a batch
                 // between capture and credit is invisible to the coverage
@@ -6641,7 +6893,14 @@ impl NodeLogManager {
             }
         }
         if !self.followers.permits(members.len()) {
-            self.note_peer_shortfall();
+            match asked {
+                // Only some of them are silent, so the next pass asks others.
+                Some(asked) if (1..asked).contains(&members.len()) => {}
+                // Not a shortfall for the watch, which would then be slow to
+                // see that a member answers again.
+                Some(_) => self.health.lock().unwrap().suspect_self(mono_ms()),
+                None => self.note_peer_shortfall(),
+            }
             self.report_fleet_shortfall(live_peers, mono);
             return Ok(());
         }
@@ -6702,29 +6961,39 @@ impl NodeLogManager {
         // the remote write. A pass stopped before this point cannot publish.
         // A write admitted here can finish after fallback, so dead-session
         // recovery remains responsible for that remote Open record.
-        if self.task_stop.is_stopped() {
-            return Ok(());
-        }
-        if eligible_until <= crate::ownership_store::now_ms() {
-            return Ok(());
-        }
-        let mut opening = log_to_wire(&record, false);
-        if let Some(profile) = profile {
-            crate::fleet_admission::prepare(
-                &self.bucket,
-                profile,
-                &self.node,
-                self.ownership
-                    .process_generation()
-                    .context("missing protected generation")?,
-                &mut opening,
-            )
-            .await?;
-            if self.task_stop.is_stopped() || eligible_until <= crate::ownership_store::now_ms() {
+        let ended =
+            || self.task_stop.is_stopped() || eligible_until <= crate::ownership_store::now_ms();
+        let mut attempts = 0;
+        loop {
+            if ended() {
                 return Ok(());
             }
+            let mut opening = log_to_wire(&record, false);
+            if let Some(profile) = profile {
+                crate::fleet_admission::prepare(
+                    &self.bucket,
+                    profile,
+                    &self.node,
+                    self.ownership
+                        .process_generation()
+                        .context("missing protected generation")?,
+                    &mut opening,
+                )
+                .await?;
+                if ended() {
+                    return Ok(());
+                }
+            }
+            if transition.publish(Some(opening)).await? {
+                break;
+            }
+            // A renewal ended the reservation. The write that found out has
+            // renewed the lease again, so the next renewal is as far away as
+            // it can be. A later pass would meet it halfway: with a slow
+            // store, reserving takes about as long as the time between two.
+            attempts += 1;
+            anyhow::ensure!(attempts < OPEN_ATTEMPTS, LEASE_CHANGED);
         }
-        transition.write(Some(opening)).await?;
         #[cfg(all(test, cellar_internal_tests))]
         self.pause_maintenance_install_for_world().await;
         info!(
@@ -6733,7 +7002,7 @@ impl NodeLogManager {
             "log ensemble open; fleet acks enabled"
         );
         self.balance.lock().unwrap().installed(mono_ms());
-        self.health.lock().unwrap().reset();
+        self.health.lock().unwrap().reset(record.epoch);
         let hedge = self.options.hedge;
         // Local shutdown publishes stop before it takes `inner`. Keep the
         // stop recheck and successor installation under that same mutex: an
@@ -7654,11 +7923,16 @@ impl NodeLogManager {
     /// unbounded time; the sweep bounds that exposure at roughly one tick
     /// past lease expiry. Every survivor sweeps; racing recoverers collapse
     /// onto the CAS like every other recovery race.
+    ///
+    /// The listing answers for almost every record, so a healthy fleet pays
+    /// one LIST a tick and not one GET for every pair of its nodes.
     pub async fn sweep_dead_leaders(&self) -> anyhow::Result<()> {
         let now = crate::ownership_store::now_ms();
         let nodes = self.bucket.list("nodes/").await?;
-        let previous = std::mem::take(&mut *self.retired_without_log.lock().unwrap());
-        let mut retired = HashMap::new();
+        let listed_ms = crate::ownership_store::now_ms();
+        let lease_ttl_ms = self.ownership.lease_ttl_ms();
+        let previous = std::mem::take(&mut *self.swept.lock().unwrap());
+        let mut swept = HashMap::new();
         for meta in nodes {
             let Some(node) = meta
                 .location
@@ -7673,20 +7947,35 @@ impl NodeLogManager {
             if node == self.node {
                 continue;
             }
-            // LIST still discovers replacements on every tick. Missing tokens,
-            // changed generations and all folded logs require a fresh read.
-            if let Some(known) = previous.get(&node) {
-                let listed = self.bucket.backend().token(meta.e_tag, meta.version);
-                if listed.as_ref().ok() == Some(known) {
-                    retired.insert(node, known.clone());
+            // LIST still discovers replacements on every tick. A record that
+            // this node sees for the first time, or without a tag, is read.
+            let modified_ms = meta.last_modified.timestamp_millis();
+            let tag = meta.e_tag.filter(|tag| !tag.is_empty());
+            if let (Some(known), Some(tag)) = (previous.get(&node), &tag) {
+                let settled = known.settled && known.tag == *tag;
+                // Its owner renewed it, or a recovery works on it. A dead
+                // node's record stops changing, so even a store with a wrong
+                // clock hides one for a single tick at most.
+                let renewed = known.tag != *tag
+                    && crate::ownership_store::written_within_a_lease(
+                        modified_ms,
+                        listed_ms,
+                        lease_ttl_ms,
+                    );
+                if settled || renewed {
+                    let tag = tag.clone();
+                    swept.insert(node, SweptRecord { tag, settled });
                     continue;
                 }
             }
             let Ok(Some((wire, token))) = read_node_record(&self.bucket, &node).await else {
                 continue;
             };
-            if wire.expires_ms == 0 && wire.log.is_none() {
-                retired.insert(node, token);
+            let settled = wire.expires_ms == 0 && wire.log.is_none();
+            if let Some(tag) = tag {
+                swept.insert(node.clone(), SweptRecord { tag, settled });
+            }
+            if settled {
                 continue;
             }
             let Ok(Some(folded)) = folded_record(wire, token, "") else {
@@ -7714,15 +8003,21 @@ impl NodeLogManager {
                 // log/ grows one record per restart for the fleet's
                 // lifetime, and every sweep and takeover LIST scales with
                 // restart history.
-                if dead && !self.gc_confirmed_empty.lock().unwrap().contains(&session) {
-                    match self.gc_sealed_session(&session).await {
-                        Ok(empty) => {
-                            if empty {
-                                self.gc_confirmed_empty.lock().unwrap().insert(session);
-                            }
+                if !dead {
+                    continue;
+                }
+                let confirmed = self.gc_confirmed_empty.lock().unwrap().contains(&session);
+                let empty = confirmed
+                    || match self.gc_sealed_session(&session).await {
+                        Ok(empty) => empty,
+                        Err(error) => {
+                            warn!(session, %error, "sealed-session GC failed");
+                            false
                         }
-                        Err(error) => warn!(session, %error, "sealed-session GC failed"),
-                    }
+                    };
+                if empty {
+                    self.gc_confirmed_empty.lock().unwrap().insert(session);
+                    swept.entry(node).and_modify(|known| known.settled = true);
                 }
                 continue;
             }
@@ -7732,9 +8027,11 @@ impl NodeLogManager {
             info!(session, "eager recovery: dead session with an open log");
             if let Err(error) = self.recover(&session).await {
                 warn!(session, %error, "eager node-log recovery failed");
+                // The attempt itself wrote the record, which now looks new.
+                swept.remove(&node);
             }
         }
-        *self.retired_without_log.lock().unwrap() = retired;
+        *self.swept.lock().unwrap() = swept;
         Ok(())
     }
 
@@ -7871,11 +8168,14 @@ fn spawn_maintenance(
         return;
     }
     roots.spawn_owned("node_log_posture_watch", async move {
-        let mut tick = crate::asyncrt::interval(std::time::Duration::from_millis(250));
+        let mut tick = crate::asyncrt::interval(std::time::Duration::from_millis(POSTURE_TICK_MS));
         tick.set_missed_tick_behavior(crate::asyncrt::MissedTickBehavior::Delay);
         let mut repair_since: Option<u64> = None;
         let mut last_repair_try = mono_ms().saturating_sub(2_000);
         let mut repair_interval = REPAIR_RETRY;
+        // When a follower that rests may come back. That is worth a pass,
+        // however long the interval has grown.
+        let mut next_return = None;
         loop {
             crate::asyncrt::select_biased! {
                 "a stop signal that ties the posture tick prevents another repair attempt";
@@ -7929,19 +8229,24 @@ fn spawn_maintenance(
             } else {
                 last_repair_try
             };
-            if mono_ms().saturating_sub(last_try) >= repair_interval.as_millis() as u64 {
-                last_repair_try = mono_ms();
+            let now = mono_ms();
+            if now.saturating_sub(last_try) >= repair_interval.as_millis() as u64
+                || next_return.is_some_and(|at| at <= now)
+            {
+                last_repair_try = now;
                 let epoch_before = crate::ltx_repl::Shipper::epoch(&*watcher);
                 if let Err(error) = watcher.maintain().await {
                     warn!(%error, "posture repair failed");
                 }
+                next_return = watcher.health.lock().unwrap().next_return(now);
                 let stepped = crate::ltx_repl::Shipper::epoch(&*watcher) != epoch_before;
                 repair_interval = if watcher.peer_shortfall.load(Ordering::SeqCst) {
                     // No live peer would improve the ensemble: a lone node,
-                    // a two-node fleet, or every peer quarantined. Each pass
-                    // lists `nodes/` and reads every lease, so widen the wait
-                    // up to the maintenance tick instead of paying that every
-                    // second. A peer that starts is recruited within the cap.
+                    // a two-node fleet, or every other peer rests or is
+                    // quarantined. Each pass lists `nodes/` and reads every
+                    // lease, so widen the wait up to the maintenance tick
+                    // instead of paying that every second. A peer that starts
+                    // is recruited within the cap.
                     (repair_interval * 2).min(SHORTFALL_RETRY_CAP)
                 } else if watcher.healthy() {
                     REPAIR_RETRY
@@ -8073,6 +8378,16 @@ impl NodeLogManager {
                 // A BUCKET read on purpose: the hazard is a peer's
                 // recovery CAS fencing this record, which the
                 // in-process copy cannot see.
+                //
+                // The hazard of this node's own seal is in process. It lists
+                // the bundles after it sets `closing`, so its list holds this
+                // one only if the PUT ended before. A flush that began just
+                // before `closing` can end after the list. Crediting it would
+                // acknowledge rows that the sealed record calls complete, so
+                // they take the per-cell path instead.
+                if self.closing.load(Ordering::SeqCst) {
+                    return BundleOutcome::Retry;
+                }
                 let credit = log_tier::bundle_credit_allowed(
                     read_record(&self.bucket, &self.session)
                         .await

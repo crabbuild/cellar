@@ -80,6 +80,50 @@ samples open epochs and follower membership, then checks ownership,
 replica files and server health. These observations cannot identify the
 winning durability proof for every write or establish power-loss safety.
 
+## Compare every primitive side by side
+
+[The duel](duel.py) keeps one lab and runs all fleets in the same guests. Its
+[client](duel.go) loads one fleet at a time in short slices and a random order,
+so a busy Mac slows every fleet alike. Both applications answer the same
+routes: [native Rust](../cell_primitives.rs) and [JavaScript](primitives/index.js).
+
+| Cases | Operation |
+| --- | --- |
+| `create`, `counter`, `hot`, `wide` | The first write to a new cell, and counters in 96 cells, in one or in thousands |
+| `cellkv`, `cellsql` | One cell's keys, and its two-table SQL transaction |
+| `kv`, `sql`, `sql-batch` | A KV namespace and a shared SQL database |
+| `queue`, `workflow`, `alarm`, `blob` | Send, start, chained alarms, and objects |
+
+```sh
+lab="$HOME/.duel-$RANDOM" # on the internal SSD, with a short path
+python3 "$kit/duel.py" up "$lab" --archives DIR
+python3 "$kit/duel.py" push "$lab" main="$work/bin/baseline" new="$work/bin/candidate"
+python3 "$kit/duel.py" run "$lab" --fleets new/main/cello --out new.json \
+  --cases counter,kv-put,sql-put --modes load
+python3 "$kit/duel.py" report new.json --subject new --reference main
+python3 "$kit/duel.py" down "$lab"
+```
+
+A fleet is `NAME[@TAG][:SETTING=VALUE,...]`, so one binary can run with several
+settings.
+
+| Option | Effect |
+| --- | --- |
+| `--modes load`, `one` | Many clients through every server, or one client through the owner |
+| `--scale 4` | Four times the clients |
+| `--idle 6000` | Keep that many cells open, as on a large node. Only `wide` and `wide-get` call them |
+| `--fill 64` | First put 2 MiB of other rows into each KV, SQL and `cellkv` database |
+| `--gap 2000` | Wait after each slice, and count the work that a server put off. Use this for `queue`, `workflow` and `alarm` |
+| `DUEL_RAM=1`, a setting | Keep the servers' data in memory, to separate CPU from disk cost |
+| `DUEL_STORE_PORT=PORT`, a setting | Reach the store through a relay on the Mac, for example one that adds the delay of cloud storage |
+
+The report divides the rates within each block and gives the median ratio with an
+exact 95% interval, so one stall of a busy host cannot decide the result.
+
+The client never repeats a write and stops at a failed or wrong answer. At the
+end it reads acknowledged counters, orders and values back through another
+server.
+
 ## Read the output
 
 Keep the manifest, checksums and raw trial JSON together. The

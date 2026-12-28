@@ -245,6 +245,46 @@ async fn a_node_remembers_only_the_retirement_records_it_has_seen() -> Result<()
     Ok(())
 }
 
+#[tokio::test]
+async fn only_the_start_that_follows_a_restore_skips_the_record() -> Result<()> {
+    let objects = Arc::new(object_store::memory::InMemory::new());
+    let store = Store::new(
+        Some((objects.clone(), "tenant/".into())),
+        std::path::Path::new("unused"),
+    );
+    // An unreadable record tells a start that asks for it from one that does not.
+    objects
+        .put(&key("tenant/", "Parent:alice"), b"invalid".to_vec().into())
+        .await?;
+    assert!(store.admit_start("Parent:alice", 3).await.is_err());
+
+    store.restored("Parent:alice", 3);
+    store.admit_start("Parent:alice", 3).await?;
+    // The same epoch starts again only after a swap or a failed stop.
+    assert!(store.admit_start("Parent:alice", 3).await.is_err());
+
+    // A restore speaks for its own cell and epoch, and for nothing later.
+    store.restored("Parent:alice", 4);
+    assert!(store
+        .admit_start("Parent:alice/facets/one", 4)
+        .await
+        .is_err());
+    assert!(store.admit_start("Parent:alice", 5).await.is_err());
+    assert!(store.admit_start("Parent:alice", 4).await.is_err());
+
+    // Cells that never start cannot fill the memory. Dropping an entry only
+    // makes the start read the record.
+    store.restored("Parent:alice", 6);
+    for index in 1..RESTORED_CAPACITY {
+        store.restored(&format!("Parent:{index}"), 1);
+    }
+    assert_eq!(store.restored.lock().unwrap().len(), RESTORED_CAPACITY);
+    store.restored("Parent:last", 1);
+    assert_eq!(store.restored.lock().unwrap().len(), 1);
+    assert!(store.admit_start("Parent:alice", 6).await.is_err());
+    Ok(())
+}
+
 #[test]
 fn a_node_forgets_its_oldest_retirement_records_first() {
     let store = Store::new(None, std::path::Path::new("unused"));
