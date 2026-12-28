@@ -16,7 +16,9 @@ pub(super) const MAX_MIB: usize = 32;
 const MAGIC: [u8; 4] = *b"DSK1";
 pub(super) const MAX_REPLY: usize = FRAME + 4 + 52 + MAX_MIB * 256 * (4096 + 72);
 
-pub(super) fn pack(mut header: Vec<u8>, disk: Option<(Disk, usize)>) -> Result<Vec<u8>> {
+type DiskWithQuota = (Disk, usize);
+
+pub(super) fn pack(mut header: Vec<u8>, disk: Option<DiskWithQuota>) -> Result<Vec<u8>> {
     let Some((disk, quota)) = disk else {
         return Ok(header);
     };
@@ -54,7 +56,7 @@ pub(super) fn unpack(
     mut bytes: &[u8],
     profile: Option<Profile>,
     max: usize,
-) -> Result<(&[u8], Option<(Disk, usize)>)> {
+) -> Result<(&[u8], Option<DiskWithQuota>)> {
     if !bytes.starts_with(&MAGIC) {
         return Ok((bytes, None));
     }
