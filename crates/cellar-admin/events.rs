@@ -2,7 +2,11 @@
 
 //! Browser event workspaces reuse owner-routed native operator protocols.
 
-use crate::{api::ApiError, audit::Begin, Console, Permission, Principal};
+use crate::{
+    api::ApiError,
+    audit::{fingerprint, Begin},
+    Console, Permission, Principal,
+};
 use axum::{
     extract::{Path, Query, State},
     Extension, Json,
@@ -53,30 +57,6 @@ fn operation_id(id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn intent(
-    console: &Console,
-    principal: &Principal,
-    fleet: &str,
-    id: &str,
-    target: &str,
-    action: &str,
-    body: &impl Serialize,
-) -> anyhow::Result<Begin> {
-    operation_id(id)?;
-    let fingerprint = fingerprint(body)?;
-    // First, so that a request which cannot be kept leaves no record of a change.
-    console
-        .audit
-        .remember_event(fleet, &principal.id, id, body)?;
-    console
-        .audit
-        .begin(id, fleet, &principal.id, target, action, &fingerprint)
-}
-
-fn fingerprint(body: &impl Serialize) -> anyhow::Result<String> {
-    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(body)?)))
-}
-
 pub(crate) async fn outbox(
     State(console): State<Arc<Console>>,
     Extension(principal): Extension<Principal>,
@@ -120,11 +100,10 @@ pub(crate) async fn outbox(
     }
     let target = format!("outbox/{scope}");
     let mut operation = if body.action.is_write() {
-        match intent(
-            &console,
-            &principal,
-            &fleet,
+        match console.audit.begin_event(
             &body.operation_id,
+            &fleet,
+            &principal.id,
             &target,
             body.action.audit_action(),
             &body,
@@ -214,11 +193,10 @@ pub(crate) async fn stream(
         .validate(&body.resource_id, &body.operation_id)?;
     let target = format!("stream/{application}/{binding}/{}", body.resource_id);
     let mut operation = if body.action.is_write() {
-        match intent(
-            &console,
-            &principal,
-            &fleet,
+        match console.audit.begin_event(
             &body.operation_id,
+            &fleet,
+            &principal.id,
             &target,
             body.action.audit_action(),
             &body,
