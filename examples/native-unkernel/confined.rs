@@ -79,7 +79,10 @@ fn main() -> Result<()> {
     #[cfg(target_os = "linux")]
     {
         use std::{
-            os::unix::{fs::DirBuilderExt, process::CommandExt},
+            os::unix::{
+                fs::{DirBuilderExt, FileTypeExt},
+                process::CommandExt,
+            },
             process::Command,
         };
         if flag.as_deref() == Some(std::ffi::OsStr::new("--inside")) {
@@ -97,14 +100,14 @@ fn main() -> Result<()> {
             std::fs::DirBuilder::new().mode(0o700).create(&cache)?;
             let mut worker = Command::new("/worker");
             worker.arg(kernel).arg(cache).arg(seconds.to_string());
-            if let Some(mode) = args.next() {
-                ensure!(mode == "--session");
-                worker.arg(mode);
-            }
+            ensure!(args.next().as_deref() == Some(std::ffi::OsStr::new("--session")));
+            worker.arg("--confined-session");
             ensure!(args.next().is_none());
             return Err(worker.exec().into());
         }
-        ensure!(args.next().is_none());
+        ensure!(
+            flag.as_deref() == Some(std::ffi::OsStr::new("--session")) && args.next().is_none()
+        );
         let launcher = std::env::current_exe()?;
         let executable = launcher.with_file_name("unkernel-worker");
         let mut command = Command::new("/usr/bin/bwrap");
@@ -157,13 +160,21 @@ fn main() -> Result<()> {
             .arg(&launcher)
             .args(["/entry", "--ro-bind"])
             .arg(kernel)
-            .args(["/kernel", "--", "/entry", "/kernel", "/tmp/cache"])
-            .arg(seconds.to_string())
-            .arg("--inside");
-        if let Some(mode) = flag {
-            ensure!(mode == "--session");
-            command.arg(mode);
+            .arg("/kernel");
+        // Only the private Ethernet port is visible to the child. No host
+        // cache, SQLite directory, environment or host network namespace.
+        let port = std::env::current_dir()?.join("port");
+        if port.try_exists()? {
+            ensure!(std::fs::symlink_metadata(&port)?.is_dir());
+            ensure!(std::fs::symlink_metadata(port.join("router"))?
+                .file_type()
+                .is_socket());
+            command.arg("--bind").arg(port).arg("/tmp/port");
         }
+        command
+            .args(["--", "/entry", "/kernel", "/tmp/cache"])
+            .arg(seconds.to_string())
+            .args(["--inside", "--session"]);
         Err(command.exec().into())
     }
     #[cfg(not(target_os = "linux"))]

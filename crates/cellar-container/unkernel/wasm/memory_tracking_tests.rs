@@ -205,3 +205,30 @@ fn dirty_and_full_captures_agree_across_cow_siblings_and_reuse() -> Result<()> {
     compare(&mut tb, &b, &fb, &[], 0)?;
     Ok(())
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn capture_needs_only_one_backing_and_releases_partial_reservations() -> Result<()> {
+    use crate::unkernel::{governor::test_account, ResourceLimit, RuntimeLimits};
+    let account = test_account(RuntimeLimits::default().checkpoint_memory_mib(1))?;
+    let engine = Engine::new(Config::new().shared_memory(true).wasm_threads(true))?;
+    let ram = SharedMemory::new(&engine, MemoryType::shared(16, 16)?)?;
+    let flags = SharedMemory::new(&engine, MemoryType::shared(1, 1)?)?;
+    let payload = vec![17; 768 << 10];
+    host::put(&ram, 0, &payload)?;
+    let capture = || Tracker::default().capture(&ram, Some(&flags), 0, 0, Some(account.clone()));
+    let saved = capture()?;
+    assert!(saved.image.is_some());
+    assert_eq!(saved.retained(), payload.len());
+    let mut wire = Vec::new();
+    saved.encode(&mut wire)?;
+    assert_eq!(&wire[..payload.len()], &payload);
+    assert!(wire[payload.len()..].iter().all(|b| *b == 0));
+    assert_eq!(
+        capture().unwrap_err().downcast_ref(),
+        Some(&ResourceLimit::CheckpointMemory)
+    );
+    drop(saved);
+    Pages::new(Some(account)).grow(1 << 20)?;
+    Ok(())
+}

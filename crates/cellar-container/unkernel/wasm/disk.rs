@@ -93,7 +93,7 @@ impl Template {
     }
 }
 
-pub(in crate::unkernel) const MAX_VOLUME_MIB: usize = 256;
+pub(in crate::unkernel) const MAX_VOLUME_MIB: usize = 512;
 
 /// One 1 MiB logical region per chunk. A write in a sparse hole cannot
 /// move pages in later regions. Only materialized pages consume storage.

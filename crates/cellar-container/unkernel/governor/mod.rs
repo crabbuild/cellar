@@ -76,7 +76,8 @@ impl RuntimeLimits {
         self
     }
 
-    /// Sampled thread CPU time summed across all vCPUs, including boot.
+    /// Sampled CPU time summed across all vCPUs, including boot.
+    /// A supervised guest pays for its whole child process, including setup.
     /// A disposable job has one guest. A resident VM shares this budget
     /// across commands until retirement. Requires a thread CPU clock.
     pub fn cpu_time_per_guest(mut self, duration: Duration) -> Self {
@@ -97,6 +98,7 @@ pub enum ResourceLimit {
     CellMemory,
     CheckpointMemory,
     WorkspaceRetention,
+    VolumeRetention,
     CpuTime,
 }
 
@@ -175,11 +177,7 @@ impl Unkernel {
         reserve_mib: usize,
     ) -> Result<usize> {
         let config = &self.host.config;
-        let image = match &config.runtime {
-            Runtime::Wasmtime(image) => image,
-            #[cfg(feature = "unkernel")]
-            Runtime::Node { .. } => anyhow::bail!(Validation),
-        };
+        let image = config.runtime.image().ok_or(Validation)?;
         let limits = config.governor.as_ref().ok_or(Validation)?.limits;
         let ram = (config.memory_mib as usize) << 20;
         let cpus = image.virtual_cpus() as usize;
@@ -360,6 +358,15 @@ impl Account {
         .err()
     }
 
+    pub(super) fn admit_process(self, mib: u32, cpus: u32) -> Result<Arc<Lease>> {
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        ensure!(
+            self.host.limits.cpu.is_none() && self.host.limits.rate.is_none(),
+            "worker CPU metering requires Linux or macOS"
+        );
+        self.admit(mib, cpus)
+    }
+
     pub(super) fn admit(self, mib: u32, cpus: u32) -> Result<Arc<Lease>> {
         let allocation = Allocation::guest(mib, cpus);
         self.reserve(allocation)?;
@@ -431,6 +438,9 @@ impl Drop for Pages {
         }
     }
 }
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(super) use tests::account as test_account;
 
 #[cfg(test)]
 #[path = "../governor_tests.rs"]

@@ -4,14 +4,17 @@
 //! Recovery always requires an existing SQLite head and fresh authority.
 use super::request::{prepare, Prepared};
 use super::{sandbox::Sandbox, Unkernel, Workspace, WorkspaceFenced};
-use crate::Validation;
+use crate::{unkernel::IsolatedWorker, Validation};
 use anyhow::{ensure, Context as _, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use cellar::sdk::{
     linux_sandbox::{Outcome, Reply, Request, MAX_MESSAGE, MAX_PAYLOAD},
     CellIdentity, Context,
 };
-use std::{collections::HashMap, sync::OnceLock};
+use std::{
+    collections::HashMap,
+    sync::{Arc, OnceLock},
+};
 use tokio::sync::Mutex;
 
 /// Install one instance in each owning cell, sharing a governed provider
@@ -19,6 +22,8 @@ use tokio::sync::Mutex;
 /// caller before dispatch. Inspection never creates a missing sandbox.
 pub struct SandboxManager {
     provider: Unkernel,
+    worker: Option<Arc<IsolatedWorker>>,
+    gateway: bool,
     owner: OnceLock<CellIdentity>,
     warm: Mutex<HashMap<String, Workspace>>,
 }
@@ -27,9 +32,31 @@ impl SandboxManager {
     pub fn new(provider: Unkernel) -> Self {
         Self {
             provider,
+            worker: None,
+            gateway: false,
             owner: OnceLock::new(),
             warm: Mutex::default(),
         }
+    }
+
+    /// Use a fresh supervised child for every command, upload and download.
+    /// Share the worker across activations to enforce its process limit.
+    /// Child failure never falls back to embedded execution. The parent
+    /// retains the checkpoint key and owns all SQLite operations.
+    pub fn isolated(provider: Unkernel, worker: Arc<IsolatedWorker>) -> Result<Self> {
+        worker.check_provider(&provider)?;
+        Ok(Self {
+            worker: Some(worker),
+            ..Self::new(provider)
+        })
+    }
+
+    /// Require the owning cell's current gateway grant for every Exec.
+    /// Uploads and downloads stay offline. No request can select a policy.
+    /// Without this opt-in every managed operation runs offline.
+    pub fn with_gateway(mut self) -> Self {
+        self.gateway = true;
+        self
     }
 
     /// Execute once. A successful mutation waits for the owning cell's
@@ -89,7 +116,9 @@ impl SandboxManager {
         match command {
             Prepared::Create | Prepared::Inspect => {}
             Prepared::Exec(job) => {
-                let output = sandbox.run(*job).await?;
+                let job = *job;
+                let job = if self.gateway { job.gateway() } else { job };
+                let output = sandbox.run_on(self.worker.as_deref(), job).await?;
                 reply.result = Outcome::Executed {
                     exit_code: output.exit_code,
                     stdout_base64: STANDARD.encode(output.stdout),
@@ -97,10 +126,19 @@ impl SandboxManager {
                 };
             }
             Prepared::Upload { path, bytes } => {
-                sandbox.write_file(&path, bytes).await?;
+                sandbox
+                    .write_on(self.worker.as_deref(), &path, bytes)
+                    .await?;
             }
             Prepared::Download { path } => {
-                let bytes = sandbox.read_file(&path, MAX_PAYLOAD).await?;
+                let bytes = match &self.worker {
+                    Some(worker) => {
+                        sandbox
+                            .read_file_isolated(worker, &path, MAX_PAYLOAD)
+                            .await?
+                    }
+                    None => sandbox.read_file(&path, MAX_PAYLOAD).await?,
+                };
                 reply.result = Outcome::File {
                     base64: STANDARD.encode(bytes),
                 };

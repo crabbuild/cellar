@@ -213,6 +213,7 @@ struct Settled {
     cycle: u64,
     elapsed_us: u64,
     rss_bytes: u64,
+    libc: Option<cellar::memory::LibcMallocStats>,
 }
 
 // Run once after the last timed cycle, while the same host is still live.
@@ -462,11 +463,14 @@ fn main() -> Result<()> {
                 let done = cycles >= 2 && elapsed.as_secs() >= seconds;
                 let minute = elapsed.as_secs() / 60;
                 if minute >= next_minute || done {
-                    samples.push(Settled {
+                    let sample = Settled {
                         cycle: cycles,
                         elapsed_us: micros(elapsed),
                         rss_bytes: settled,
-                    });
+                        libc: cellar::memory::libc_malloc_stats(),
+                    };
+                    cellar::note!("unkernel soak {}", serde_json::to_string(&sample)?);
+                    samples.push(sample);
                     next_minute = minute + 1;
                 }
                 if done {

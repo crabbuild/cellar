@@ -360,7 +360,7 @@ dependencies = [
 
 [[package]]
 name = "cellar-admin"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -384,7 +384,7 @@ dependencies = [
 
 [[package]]
 name = "cellar-axum"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -428,7 +428,7 @@ dependencies = [
 
 [[package]]
 name = "cellar-container"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -476,7 +476,7 @@ dependencies = [
 
 [[package]]
 name = "cellar-egress"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -491,7 +491,7 @@ dependencies = [
 
 [[package]]
 name = "cellar-guest"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -509,7 +509,7 @@ dependencies = [
 
 [[package]]
 name = "cellar-javascript"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -546,11 +546,11 @@ dependencies = [
 
 [[package]]
 name = "cellar-logic"
-version = "0.4.0"
+version = "0.4.1"
 
 [[package]]
 name = "cellar-ltx"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -574,7 +574,7 @@ dependencies = [
 
 [[package]]
 name = "cellar-main"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -652,7 +652,7 @@ dependencies = [
 
 [[package]]
 name = "cellar-native"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -721,7 +721,7 @@ dependencies = [
 
 [[package]]
 name = "cellar-python"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -759,7 +759,7 @@ dependencies = [
 
 [[package]]
 name = "cellar-raft"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bytes",
  "cellar-raft-proto",
@@ -773,7 +773,7 @@ dependencies = [
 
 [[package]]
 name = "cellar-raft-engine"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "byteorder",
  "crc32fast",

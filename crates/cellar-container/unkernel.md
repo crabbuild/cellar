@@ -107,9 +107,7 @@ before calling `reconcile_job`. A reservation never authorizes another execution
 
 ## Persistent data in native jobs
 
-Use [Job::volume](unkernel/job.rs) to attach one cell-owned ext4 disk at
-`/data`. A new name starts from the kernel's empty template. Jobs without this
-option keep their original disposable filesystem.
+[Job::volume](unkernel/job.rs) attaches an optional cell-owned ext4 disk at `/data`. A new name starts empty.
 
 ```rust,no_run
 use cellar::sdk::Context;
@@ -122,19 +120,18 @@ async fn append(compute: &Unkernel, context: &Context) -> anyhow::Result<JobStat
 }
 ```
 
-On exit zero, Cellar syncs the guest, stops it and publishes the changed blocks
-in `unkernel_volumes`. A concurrent write or restore rejects a stale writer.
-A nonzero exit or interrupted command discards its private disk.
+Cellar syncs and stops a successful guest before publishing. Failed, interrupted or stale writers discard their changes.
+SQLite shares checksummed 1 MiB regions across up to 64 snapshots per disk and reclaims unused regions.
 
-Use `Image::with_data_disk` with a pinned [1–32 GiB template](../../tools/qualification/unkernel/data_disk.py) or the built-in 4 GiB disk.
-`Config::volume_limit_mib` caps changes including ext4 metadata at 1–256 MiB (default 8 MiB), separate from RAM.
-SQLite groups sparse pages into checksummed 1 MiB regions. Up to 64 snapshots
-per disk share regions. Publication and deletion reclaim unreferenced data.
+| API | Per-volume behavior |
+| --- | --- |
+| `Image::with_data_disk` | Pinned [1–32 GiB template](../../tools/qualification/unkernel/data_disk.py) or built-in 4 GiB disk |
+| `Config::volume_limit_mib` | 1–512 MiB of changed blocks including ext4 metadata, separate from guest RAM. Defaults to 8 MiB |
+| `Config::volume_retention_mib` | Optional cap on distinct region payloads including snapshots. Excludes SQLite overhead. `ResourceLimit::VolumeRetention` rolls back publication |
+| `Unkernel::volume_usage` | Generation, snapshot count and retained bytes |
 
-With `run_once`, the volume update and completion receipt share a transaction.
-A missing acknowledgement can still mean both committed. Check the receipt
-before taking further action. Reconciliation cannot supply a missing successful
-disk update. Remote effects such as POSTs remain separate.
+`run_once` commits disk changes and the receipt together. Check the receipt after a lost reply.
+Reconciliation cannot reconstruct a missing disk update. Remote effects such as POSTs remain separate.
 
 ### Disk snapshots
 
@@ -445,6 +442,6 @@ cargo nextest run --locked -p cellar-container -p cellar-javascript \
 The [upstream SDK](https://github.com/pithings/unkernel) and Linux kernel are
 distributed separately. Review their distribution terms before packaging them.
 
-[IsolatedWorker](unkernel/worker.rs) runs buffered offline jobs in fresh
-processes with deadlines and separate capacity accounting. See the
-[worker example](../../examples/native-unkernel/README.md#prepare-a-cold-launch) for limits.
+Run streaming jobs with `Unkernel::run_isolated` or `Workspace::run_isolated`.
+The parent owns policy, accounting and publication. See the
+[worker guide](workspaces.md#supervised-process-workers) for limits.
