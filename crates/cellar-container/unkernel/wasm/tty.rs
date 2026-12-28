@@ -83,7 +83,7 @@ pub(super) async fn connect(client: &Client, port: u16) -> Result<Stream> {
     option(&mut buf, 134, &port.to_le_bytes())?;
     let (stream, features, _) = open(client, buf).await?;
     ensure!(features & 2 != 0, "guest does not support CONNECT");
-    Ok(stream)
+    Ok(stream.into_tcp())
 }
 
 pub(super) fn env(options: &Value) -> Result<Env> {

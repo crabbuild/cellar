@@ -1,0 +1,79 @@
+// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+use super::*;
+use futures_util::FutureExt;
+use tokio::io::AsyncWriteExt;
+
+fn packet(port: u32, op: u16, flags: u32) -> [u8; 44] {
+    let mut h = [0; 44];
+    h[16..20].copy_from_slice(&PORT.to_le_bytes());
+    h[20..24].copy_from_slice(&port.to_le_bytes());
+    h[30..32].copy_from_slice(&op.to_le_bytes());
+    h[32..36].copy_from_slice(&flags.to_le_bytes());
+    h[36..40].copy_from_slice(&WINDOW.to_le_bytes());
+    h
+}
+
+async fn connection() -> Result<(Bus, Stream)> {
+    let (client, mut bus) = Bus::new();
+    bus.init(3, 8192);
+    let mut open = std::pin::pin!(client.connect());
+    assert!(futures_util::poll!(&mut open).is_pending());
+    bus.pump(Duration::ZERO)?;
+    let req = bus.pop().unwrap();
+    let port = u32::from_le_bytes(req[16..20].try_into()?);
+    bus.send(packet(port, RESPONSE, 0), &[])?;
+    Ok((bus, open.now_or_never().unwrap()?.into_tcp()))
+}
+
+#[tokio::test]
+async fn peer_fin_delivers_buffered_data_and_keeps_reverse_path_writable() -> Result<()> {
+    let (mut bus, mut stream) = connection().await?;
+    let port = stream.port;
+    bus.send(packet(port, DATA, 0), b"hello")?;
+    bus.send(packet(port, SHUTDOWN, SHUTDOWN_SEND), &[])?;
+    assert_eq!(
+        stream.next().now_or_never().unwrap().unwrap(),
+        &b"hello"[..]
+    );
+    assert_eq!(stream.next().now_or_never(), Some(None));
+    bus.pump(Duration::ZERO)?;
+    let credit = bus.pop().unwrap();
+    assert_eq!(&credit[30..32], &CREDIT_UPDATE.to_le_bytes());
+    {
+        let mut write = std::pin::pin!(stream.write_all(b"payload"));
+        assert!(futures_util::poll!(&mut write).is_pending());
+        bus.pump(Duration::ZERO)?;
+        write.now_or_never().unwrap()?;
+    }
+    drop(stream);
+    bus.pump(Duration::ZERO)?;
+    let data = bus.pop().unwrap();
+    assert_eq!(&data[44..], b"payload");
+    let end = bus.pop().unwrap();
+    assert_eq!(&end[30..32], &SHUTDOWN.to_le_bytes());
+    assert_eq!(&end[32..36], &(SHUTDOWN_RCV | SHUTDOWN_SEND).to_le_bytes());
+    assert!(bus.sockets.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn peer_receive_shutdown_refuses_writes_but_still_delivers_reads() -> Result<()> {
+    let (mut bus, mut stream) = connection().await?;
+    let port = stream.port;
+    bus.send(packet(port, SHUTDOWN, SHUTDOWN_RCV), &[])?;
+    {
+        let mut write = std::pin::pin!(stream.write_all(b"late"));
+        assert!(futures_util::poll!(&mut write).is_pending());
+        bus.pump(Duration::ZERO)?;
+        let error = write.now_or_never().unwrap().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    }
+    bus.send(packet(port, DATA, 0), b"last")?;
+    bus.send(packet(port, SHUTDOWN, SHUTDOWN_SEND), &[])?;
+    assert_eq!(stream.next().now_or_never().unwrap().unwrap(), &b"last"[..]);
+    assert_eq!(stream.next().now_or_never(), Some(None));
+    assert_eq!(&bus.pop().unwrap()[30..32], &RESET.to_le_bytes());
+    assert!(bus.sockets.is_empty());
+    Ok(())
+}
