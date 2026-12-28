@@ -36,13 +36,19 @@ impl KvEdit {
     }
 }
 
+/// The limits of a key. A caller that breaks them has sent nothing.
+pub(super) fn check_key(key: &str) -> Result<()> {
+    ensure!(
+        !key.is_empty() && key.len() <= 512,
+        unsent(anyhow!("key must contain 1–512 bytes"))
+    );
+    Ok(())
+}
+
 impl FleetClient {
     /// Bounded console inspection. Larger values retain metadata but omit bytes.
     pub async fn kv_inspect(&self, namespace: &str, key: &str) -> Result<Value> {
-        ensure!(
-            !key.is_empty() && key.len() <= 512,
-            "key must contain 1–512 bytes"
-        );
+        check_key(key)?;
         self.call(
             crate::engine_api::kv_cell_scope(
                 namespace,
@@ -60,10 +66,7 @@ impl FleetClient {
 
     /// Read the current shared-group history for an identified edit.
     pub async fn kv_edit_history(&self, namespace: &str, key: &str) -> Result<Option<[u8; 32]>> {
-        ensure!(
-            !key.is_empty() && key.len() <= 512,
-            "key must contain 1–512 bytes"
-        );
+        check_key(key)?;
         let reply = self
             .call(
                 crate::engine_api::kv_cell_scope(
@@ -102,11 +105,8 @@ impl FleetClient {
         edit: KvEdit,
         identity: Option<EditIdentity>,
     ) -> Result<Value> {
-        edit.validate()?;
-        ensure!(
-            !key.is_empty() && key.len() <= 512,
-            "key must contain 1–512 bytes"
-        );
+        edit.validate().map_err(unsent)?;
+        check_key(key)?;
         let mut body = json!({"op":"edit","key":key,"value":edit.value_base64,"tag":edit.tag,"metadata":edit.metadata,"condition":edit.condition,"expiration_mode":edit.expiration});
         if let Some(identity) = identity {
             body["op"] = json!("edit-identified");
@@ -129,11 +129,8 @@ impl FleetClient {
         key: &str,
         condition: RevisionCondition,
     ) -> Result<Value> {
-        condition.validate()?;
-        ensure!(
-            !key.is_empty() && key.len() <= 512,
-            "key must contain 1–512 bytes"
-        );
+        condition.validate().map_err(unsent)?;
+        check_key(key)?;
         self.call(
             crate::engine_api::kv_cell_scope(
                 namespace,

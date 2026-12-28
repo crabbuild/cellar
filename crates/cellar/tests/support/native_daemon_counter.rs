@@ -5,6 +5,7 @@
 // Process orchestration runs outside the cell execution boundary and uses
 // host wall-clock deadlines while child nodes own their execution domains.
 use anyhow::{bail, Context as _, Result};
+use cellar::fleet::management::{FailedChange, FleetClient, NodeAction, PageRequest};
 use cellar::{bucket::Bucket, sdk::ExecutionDomain};
 use reqwest::{Client, Method};
 use serde_json::{json, Value};
@@ -545,6 +546,21 @@ async fn exercise(mode: DurabilityMode) -> Result<()> {
             counter(&client, node, "tenant-acme", false).await?,
             (2, "v2".into())
         );
+    }
+    let fleet = FleetClient::new(bucket.clone(), false);
+    let nodes = fleet.nodes(PageRequest::default()).await?.items;
+    assert_eq!(nodes.len(), 2);
+    for node in nodes {
+        let error = fleet
+            .node_action(&node.id, &node.generation, NodeAction::Reload)
+            .await
+            .unwrap_err();
+        let text = error.to_string();
+        assert!(
+            text.contains("no compiled application registered"),
+            "{text}"
+        );
+        assert_eq!(FailedChange::of(&error), FailedChange::Refused);
     }
     // Move ownership through the real graceful drain. The surviving process
     // restores the committed SQLite state from the retained replication path.

@@ -209,7 +209,11 @@ fn read_operation_result(
     status(&row)
 }
 
-async fn retire(context: &Context, body: &Value) -> Result<Value> {
+async fn retire(
+    context: &Context,
+    body: &Value,
+    commits: &mut crate::storage::CommitWatch,
+) -> Result<Value> {
     let caller = store::authority(context, Action::Administer)?;
     let encoded = body["request"]
         .as_str()
@@ -223,6 +227,8 @@ async fn retire(context: &Context, body: &Value) -> Result<Value> {
         if let Some(SqlValue::Text(result)) = prior.get("result") {
             return Ok(serde_json::from_str(result)?);
         }
+        // An earlier request was accepted. What fails now does not refuse it.
+        *commits = crate::storage::CommitWatch::blind();
         return reconcile(context, &caller.resource.id, Driver::Ingress).await;
     }
     if store::text(&row, "lifecycle")? != "active" {
@@ -825,13 +831,17 @@ impl Cell for Catalog {
                 ));
             };
             let body = broker::body(&args)?;
+            let mut commits = crate::storage::CommitWatch::blind();
             let result = match method.as_str() {
                 super::catalog_inventory::METHOD => super::catalog_inventory::list(&context, &body),
                 super::retirement_proof::METHOD => {
                     super::retirement_proof::inspect(&context, &body)
                 }
                 "__catalogConfigure" => configure(&context, &body, &self.successors).await,
-                "__catalogRetire" => retire(&context, &body).await,
+                "__catalogRetire" => {
+                    commits = broker::operator_commits(&context)?;
+                    retire(&context, &body, &mut commits).await
+                }
                 "__catalogRetirementStatus" => retirement_status(&context, &body),
                 "__catalogStatus" => configuration_status(&context),
                 "__catalogResolve" => resolve(&context),
@@ -841,7 +851,7 @@ impl Cell for Catalog {
                     "unknown catalog operation",
                 )),
             };
-            broker::reply(result)
+            broker::reply(result, commits.unchanged())
         })
     }
 }

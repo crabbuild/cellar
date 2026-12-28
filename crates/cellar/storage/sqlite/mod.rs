@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 mod cached;
 mod command;
+mod commits;
 mod eager_sql;
 #[cfg(test)]
 pub(crate) use cached::watch_compilations;
@@ -39,6 +40,7 @@ pub(crate) use command::schedule_unreferenced as schedule_raft_unreferenced;
 pub(crate) use command::schedule_work as schedule_raft_work;
 pub(crate) use command::{ActiveCommand, CommandDatabase};
 pub use command::{CommandInputs, CommandTransaction};
+pub(crate) use commits::CommitWatch;
 pub(crate) mod raft_facets;
 pub use raft_facets::FacetDatabase;
 pub(crate) mod cell_queue;
@@ -160,6 +162,8 @@ struct OpenCell {
     replicated_wake: bool,
     replicated: bool,
     backing: StorageBacking,
+    /// How many commits began since an operator first watched this connection.
+    commits: std::cell::OnceCell<Arc<AtomicU64>>,
     /// The committed-write position the first event of this activation
     /// started at. cellar's own activation writes sit at or below it, so a
     /// read-only answer reports what it observed only above it, and a reader
@@ -1099,6 +1103,7 @@ fn finish_open(
                 replicated_wake,
                 replicated,
                 backing,
+                commits: std::cell::OnceCell::new(),
                 published_position: None,
             },
         )
@@ -3183,6 +3188,9 @@ fn sql_transaction_control(
     };
 
     result.map_err(|(result_code, error)| {
+        if operation == SqlTransactionOperation::Commit {
+            commits::failed(scope);
+        }
         let message = match error {
             Some(error) if operation == SqlTransactionOperation::Begin => error.to_string(),
             Some(error) if !matches!(error, rusqlite::Error::SqliteFailure(_, _)) => {
@@ -3637,6 +3645,9 @@ pub fn transaction_control(
         })
     })
     .unwrap_or_else(|| Err(format!("no db for {scope}")));
+    if result.is_err() && action == "commit" {
+        commits::failed(scope);
+    }
     let result = result.map(|()| None);
     if result.is_ok() && !nested && matches!(action, "commit" | "rollback" | "rollback_explicit") {
         let published = publish_alarm_if_transaction_dirty(scope);

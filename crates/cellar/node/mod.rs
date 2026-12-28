@@ -390,6 +390,28 @@ fn response(status: StatusCode, body: impl Into<Bytes>) -> HttpReply {
         .expect("static HTTP response")
 }
 
+/// Refuses an operator request before any cell or service saw it.
+fn refused(status: StatusCode, reason: impl Into<String>) -> HttpReply {
+    let body = crate::refusal::body(reason.into(), true);
+    response(status, body.to_string())
+}
+
+/// Refuses an operator request that carries no valid signature of the fleet.
+fn refused_signature(error: peer_auth::VerifyError) -> HttpReply {
+    // A request that arrives twice may have run the first time.
+    let refused = !matches!(error, peer_auth::VerifyError::Replay);
+    let body = crate::refusal::body(error.message(), refused);
+    response(error.status(), body.to_string())
+}
+
+/// Refuses a request for a cell before the cell saw it.
+fn refused_in_maintenance() -> HttpReply {
+    let mut body = crate::refusal::body("the node is in maintenance", true);
+    body["ok"] = false.into();
+    body["maintenance"] = true.into();
+    response(StatusCode::SERVICE_UNAVAILABLE, body.to_string())
+}
+
 fn asset_response(response: axum::response::Response) -> HttpReply {
     response.map(|body| body.map_err(std::io::Error::other).boxed_unsync())
 }
@@ -1035,6 +1057,7 @@ async fn adopt_deployment(
             version: pointer.version,
             prefix: pointer.prefix,
             error: "this node has no Worker runtime".to_string(),
+            untouched: true,
         };
     };
     let current = runtime.generation();
@@ -1046,6 +1069,7 @@ async fn adopt_deployment(
                     version: pointer.version,
                     prefix: pointer.prefix,
                     error: format!("read cron configuration: {error:#}"),
+                    untouched: true,
                 }
             }
         };
@@ -1064,6 +1088,7 @@ async fn adopt_deployment(
         version: pointer.version.clone(),
         prefix: pointer.prefix.clone(),
         error,
+        untouched: true,
     };
     let graph =
         match DeploymentGraph::load(&deployment.bucket, node.to_string(), &deployment.assets).await
@@ -1090,7 +1115,13 @@ async fn adopt_deployment(
         Err(error) => return failed(format!("generation build panicked: {error}")),
     };
     if let Err(error) = event_resources::activate(app.clone(), &generation).await {
-        return failed(format!("{error:#}"));
+        // Some of its event resources may exist by now.
+        return ReloadOutcome::Failed {
+            version: pointer.version.clone(),
+            prefix: pointer.prefix.clone(),
+            error: format!("{error:#}"),
+            untouched: false,
+        };
     }
     let adopted = runtime.adopt(generation);
     // Tell the core, so resident cells move to the new generation at their
@@ -1154,6 +1185,7 @@ fn start_pointer_watcher(
                         version: String::new(),
                         prefix: String::new(),
                         error: format!("{error:#}"),
+                        untouched: true,
                     }
                 }
                 Ok((pointer, schedule)) => {
@@ -1205,6 +1237,7 @@ fn start_pointer_watcher(
                     version,
                     prefix,
                     error,
+                    ..
                 } => {
                     if failed.as_ref() != Some(&outcome) {
                         tracing::error!(
@@ -1282,6 +1315,7 @@ async fn internal_reload(app: AppHandle) -> HttpReply {
             version,
             prefix,
             error,
+            ..
         }) => (
             StatusCode::UNPROCESSABLE_ENTITY,
             serde_json::json!({
@@ -2132,16 +2166,30 @@ where
         })
 }
 
-fn body_read_error(context: &str, error: BodyReadError) -> HttpReply {
-    match error {
-        BodyReadError::TooLarge => {
-            response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large")
+impl BodyReadError {
+    fn describe(self, context: &str) -> (StatusCode, String) {
+        match self {
+            Self::TooLarge => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request body too large".into(),
+            ),
+            Self::Invalid(error) => (
+                StatusCode::BAD_REQUEST,
+                format!("invalid {context} body: {error}"),
+            ),
         }
-        BodyReadError::Invalid(error) => response(
-            StatusCode::BAD_REQUEST,
-            format!("invalid {context} body: {error}"),
-        ),
     }
+}
+
+fn body_read_error(context: &str, error: BodyReadError) -> HttpReply {
+    let (status, reason) = error.describe(context);
+    response(status, reason)
+}
+
+/// Refuses an operator request whose body never arrived whole.
+fn refused_body(context: &str, error: BodyReadError) -> HttpReply {
+    let (status, reason) = error.describe(context);
+    refused(status, reason)
 }
 
 fn request_body_limit_error(error: &anyhow::Error) -> bool {
@@ -3550,7 +3598,7 @@ async fn signed_request(
     .await
     {
         Ok(Ok(body)) => body,
-        Ok(Err(error)) => return Err(Box::new(peer_response(body_read_error(label, error)))),
+        Ok(Err(error)) => return Err(Box::new(peer_response(refused_body(label, error)))),
         Err(_) => {
             let mut reply = rpc_deadline::response();
             // The unread request cannot be reused as another HTTP/1
@@ -3574,7 +3622,7 @@ async fn signed_request(
             &body,
             app.peer_auth.source(),
         )
-        .map_err(|error| Box::new(peer_response(response(error.status(), error.message()))))?;
+        .map_err(|error| Box::new(peer_response(refused_signature(error))))?;
     Ok((parts, body))
 }
 
@@ -3591,10 +3639,7 @@ async fn handle_internal(
         || path == "/peer/tunnel"
     {
         let Some(guard) = app.admit_peer_application() else {
-            return Ok(peer_response(response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "{\"ok\":false,\"maintenance\":true}",
-            )));
+            return Ok(peer_response(refused_in_maintenance()));
         };
         Some(guard)
     } else {
@@ -3703,9 +3748,9 @@ async fn handle_internal(
             // request could drive a user's Durable Object through a route
             // whose only contract is an operator protocol.
             if !crate::deploy::is_reserved_scope(&scope) {
-                return Ok(peer_response(response(
+                return Ok(peer_response(refused(
                     StatusCode::FORBIDDEN,
-                    "{\"error\":\"only a runtime class is served on /runtime/; use /do/ for a Durable Object\"}",
+                    "only a runtime class is served on /runtime/; use /do/ for a Durable Object",
                 )));
             }
             let (parts, body) = match signed_request(&app, request, "operator cell", deadline).await
@@ -3731,9 +3776,9 @@ async fn handle_internal(
                 } else if key == "name" && name.is_none() && !value.is_empty() {
                     name = Some(value.into_owned());
                 } else {
-                    return Ok(peer_response(response(
+                    return Ok(peer_response(refused(
                         StatusCode::BAD_REQUEST,
-                        "{\"error\":\"invalid operator query\"}",
+                        "invalid operator query",
                     )));
                 }
             }

@@ -2,12 +2,13 @@
 
 use std::time::Duration;
 
-use super::{FleetClient, Reachable, Subject};
+use super::{FailedChange, FleetClient, Reachable, Subject};
 use crate::{
     deployment_cron,
     protocol::{DeployPointer, Manifest},
+    refusal::unsent,
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -101,7 +102,53 @@ impl FleetClient {
         expected_revision: Option<&str>,
         expressions: Vec<String>,
     ) -> Result<CronConfiguration> {
-        deployment_cron::validate(&expressions)?;
+        let (current, document) = self
+            .cron_change(
+                application,
+                deployment_revision,
+                expected_revision,
+                &expressions,
+            )
+            .await
+            .map_err(unsent)?;
+        let revision = self
+            .bucket
+            .put_cas(
+                &deployment_cron::key(&current.prefix, &current.declared_expressions),
+                document,
+                expected_revision,
+            )
+            .await
+            .map_err(|error| {
+                if crate::bucket::cas_write_did_not_commit(&error) {
+                    FailedChange::Refused.with(error.context("the bucket refused the schedule"))
+                } else {
+                    error
+                }
+            })?
+            .ok_or_else(|| {
+                FailedChange::Refused
+                    .with(anyhow!("cron configuration changed; refresh before saving"))
+            })?;
+        // Return the exact write receipt. Callers must observe the current selector
+        // and node revisions separately; this does not assert propagation.
+        Ok(CronConfiguration {
+            revision: Some(revision),
+            expressions,
+            ..current
+        })
+    }
+
+    /// Checks a new schedule against the deployment that the operator saw, and
+    /// returns that configuration with the document to store.
+    async fn cron_change(
+        &self,
+        application: &str,
+        deployment_revision: &str,
+        expected_revision: Option<&str>,
+        expressions: &[String],
+    ) -> Result<(CronConfiguration, Vec<u8>)> {
+        deployment_cron::validate(expressions)?;
         ensure!(
             self.declared.is_none(),
             "declared applications compile their schedules; redeploy to change them"
@@ -119,28 +166,13 @@ impl FleetClient {
             current.revision.as_deref() == expected_revision,
             "cron configuration changed; refresh before saving"
         );
-        let document = deployment_cron::Schedule {
+        let document = serde_json::to_vec(&deployment_cron::Schedule {
             version: 1,
             application: application.into(),
             prefix: current.prefix.clone(),
-            expressions: expressions.clone(),
-        };
-        let revision = self
-            .bucket
-            .put_cas(
-                &deployment_cron::key(&current.prefix, &current.declared_expressions),
-                serde_json::to_vec(&document)?,
-                expected_revision,
-            )
-            .await?
-            .context("cron configuration changed; refresh before saving")?;
-        // Return the exact write receipt. Callers must observe the current selector
-        // and node revisions separately; this does not assert propagation.
-        Ok(CronConfiguration {
-            revision: Some(revision),
-            expressions,
-            ..current
-        })
+            expressions: expressions.to_vec(),
+        })?;
+        Ok((current, document))
     }
 }
 

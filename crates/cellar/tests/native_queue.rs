@@ -504,6 +504,24 @@ async fn run() -> Result<()> {
     assert!(bounded["observedAt"].is_number());
     assert_eq!(bounded["messages"][0]["deliveryAttempts"], 0);
     assert_eq!(bounded["messages"][0]["lease"]["active"], false);
+    // A redrive also writes to other queues, so its errors prove nothing.
+    for (body, outcome) in [
+        (json!({"op":"wat"}), json!("not_committed")),
+        (json!({"op":"redrive","limit":0}), Value::Null),
+    ] {
+        let reply = runtime
+            .fetch_cell(
+                scope(Q),
+                None,
+                request("", serde_json::to_vec(&body)?),
+                None,
+            )
+            .await?;
+        assert_eq!(reply.status, 400, "accepted {body}");
+        let reply: Value = serde_json::from_slice(&reply.body)?;
+        assert!(reply["error"].is_string());
+        assert_eq!(reply["outcome"], outcome, "{body}: {reply}");
+    }
     let ids = peek["messages"]
         .as_array()
         .unwrap()

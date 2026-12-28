@@ -749,7 +749,7 @@ async fn retained_read_fits_padded_records_and_framing_under_the_reply_limit() -
         let mut caller = status_caller(&definition)?;
         caller.action = Action::Read;
         let wire_len = |page| -> Result<usize> {
-            let crate::application::Output::Rpc(value) = super::super::broker::reply(Ok(page))? else {
+            let crate::application::Output::Rpc(value) = super::super::broker::reply(Ok(page), false)? else {
                 anyhow::bail!("expected a stream RPC reply")
             };
             Ok(crate::application::consensus::native_rpc::encode_response(&value)?.len())
