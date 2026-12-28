@@ -8,6 +8,8 @@ use futures_util::stream::BoxStream;
 use object_store::path::Path;
 use object_store::{GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore};
 use object_store::{PutMultipartOptions, PutOptions, PutPayload, PutResult};
+use std::future::Future;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn deployment() -> anyhow::Result<(Profile, NodeLeaseWire)> {
     deployment_of(&["b"])
@@ -280,17 +282,27 @@ impl LogTransport for NoFollower {
     }
 }
 
-/// A renewal of the leader's lease ends the reservation of its followers. With
-/// a slow store the next pass only meets the next renewal, so one pass has to
-/// start over by itself.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_opening_that_a_renewal_overtakes_starts_over_at_once() -> anyhow::Result<()> {
-    use crate::fleet_admission::Registry;
+/// The log of node "a" in a fleet with a policy.
+struct Leader {
+    bucket: Arc<Bucket>,
+    policy: FleetDurabilityPolicy,
+    manager: Arc<NodeLogManager>,
+    /// As often as this says, an ordinary renewal of the lease lands between
+    /// the reservation of the followers and the write that would use it.
+    overtaken: Arc<AtomicUsize>,
+}
+
+/// Run a check on a leader that wants two followers and needs `minimum`. Only
+/// the nodes in `live` have a lease.
+async fn with_leader<Check: Future<Output = anyhow::Result<()>>>(
+    minimum: usize,
+    live: &[&str],
+    check: impl FnOnce(Leader) -> Check,
+) -> anyhow::Result<()> {
     use crate::ltx_replication::Replication;
     use crate::ownership_store::BucketOwnership;
     use crate::sdk::{ReplicaStorage, ReplicaStorageOptions, ReplicationOptions};
     use cellar_logic::{CasGuard, LeaseCasOutcome, NodeLeaseRecord};
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     async fn renew(
         ownership: &BucketOwnership,
@@ -311,10 +323,11 @@ async fn an_opening_that_a_renewal_overtakes_starts_over_at_once() -> anyhow::Re
             let bucket = Arc::new(Bucket::open_dev(&directory.path().join("objects.sqlite"))?);
             let (profile, lease) = deployment_of(&["b", "c"])?;
             let mut policy = profile.policy;
+            policy.minimum_followers = minimum;
             policy.observation_ms = 60_000;
             policy.provision(&bucket).await?;
             let digest = policy.digest()?;
-            for node in ["b", "c"] {
+            for &node in live {
                 let mut lease = lease.clone();
                 lease.node = node.into();
                 lease.lineage = policy.nodes[node].disk.clone();
@@ -351,8 +364,7 @@ async fn an_opening_that_a_renewal_overtakes_starts_over_at_once() -> anyhow::Re
             };
             let mut etag = renew(&ownership, CasGuard::Absent, &record).await?;
 
-            // The writer of the lease. As often as asked, an ordinary renewal
-            // lands between the reservation and the write that would use it.
+            // The writer of the lease.
             let overtaken = Arc::new(AtomicUsize::new(0));
             let (nudge, mut nudged) = tokio::sync::mpsc::unbounded_channel();
             let writer = (ownership.clone(), bucket.clone(), overtaken.clone());
@@ -403,23 +415,12 @@ async fn an_opening_that_a_renewal_overtakes_starts_over_at_once() -> anyhow::Re
                 LogOptions::default(),
             )?);
             let mut owner = DurabilityOwner::new(manager.clone(), false);
-            let result = async {
-                overtaken.store(OPEN_ATTEMPTS, Ordering::SeqCst);
-                let refused = manager.maintain().await.map_err(|error| error.to_string());
-                ensure!(refused == Err(LEASE_CHANGED.into()), "{refused:?}");
-                ensure!(manager.ensemble_width() == 0);
-                ensure!(overtaken.load(Ordering::SeqCst) == 0);
-
-                overtaken.store(OPEN_ATTEMPTS - 1, Ordering::SeqCst);
-                manager.maintain().await?;
-                ensure!(manager.ensemble_width() == 2);
-                for node in ["b", "c"] {
-                    let disk = &policy.nodes[node].disk;
-                    let (registry, _) = Registry::read(&bucket, node, disk, &digest).await?;
-                    ensure!(registry.incoming.len() == 1, "an ended reservation stayed");
-                }
-                Ok(())
-            }
+            let result = check(Leader {
+                bucket,
+                policy,
+                manager,
+                overtaken,
+            })
             .await;
             owner.shutdown_local().await;
             result
@@ -427,6 +428,56 @@ async fn an_opening_that_a_renewal_overtakes_starts_over_at_once() -> anyhow::Re
         .await;
     domain.shutdown().await;
     result?
+}
+
+/// A renewal of the leader's lease ends the reservation of its followers. With
+/// a slow store the next pass only meets the next renewal, so one pass has to
+/// start over by itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_opening_that_a_renewal_overtakes_starts_over_at_once() -> anyhow::Result<()> {
+    use crate::fleet_admission::Registry;
+
+    with_leader(2, &["b", "c"], |leader| async move {
+        let Leader {
+            bucket,
+            policy,
+            manager,
+            overtaken,
+        } = leader;
+        overtaken.store(OPEN_ATTEMPTS, Ordering::SeqCst);
+        let refused = manager.maintain().await.map_err(|error| error.to_string());
+        ensure!(refused == Err(LEASE_CHANGED.into()), "{refused:?}");
+        ensure!(manager.ensemble_width() == 0);
+        ensure!(overtaken.load(Ordering::SeqCst) == 0);
+
+        overtaken.store(OPEN_ATTEMPTS - 1, Ordering::SeqCst);
+        manager.maintain().await?;
+        ensure!(manager.ensemble_width() == 2);
+        let digest = policy.digest()?;
+        for node in ["b", "c"] {
+            let disk = &policy.nodes[node].disk;
+            let (registry, _) = Registry::read(&bucket, node, disk, &digest).await?;
+            ensure!(registry.incoming.len() == 1, "an ended reservation stayed");
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Each pass extends the time for which a leader may use its followers. The
+/// watch makes its passes rarer when one tells it that a peer is missing, and
+/// the ensemble then ran out of time between two of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pass_that_keeps_a_short_ensemble_does_not_slow_the_watch() -> anyhow::Result<()> {
+    with_leader(1, &["b"], |leader| async move {
+        for _ in 0..2 {
+            leader.manager.maintain().await?;
+            ensure!(leader.manager.ensemble_width() == 1);
+            ensure!(!leader.manager.peer_shortfall.load(Ordering::SeqCst));
+        }
+        Ok(())
+    })
+    .await
 }
 
 #[test]

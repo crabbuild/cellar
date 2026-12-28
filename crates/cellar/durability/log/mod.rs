@@ -6835,7 +6835,9 @@ impl NodeLogManager {
                     current
                         .eligible_until
                         .store(eligible_until, Ordering::Release);
-                    if members.len() < self.followers.target() {
+                    // In a protected fleet only the next pass can extend this
+                    // again, so the watch must not put it off.
+                    if profile.is_none() && members.len() < self.followers.target() {
                         self.note_peer_shortfall();
                     }
                     return Ok(());
