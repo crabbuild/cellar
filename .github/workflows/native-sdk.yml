@@ -21,6 +21,7 @@ on:
           - linux-governor
           - linux-scale
           - linux-kvm
+          - linux-supplement
           - linux-coverage
           - linux-contracts
           - linux-sandbox
@@ -87,6 +88,29 @@ jobs:
   checks:
     if: github.event_name == 'schedule' || inputs.mode == 'nightly' || inputs.mode == 'qualification'
     uses: ./.github/workflows/ci.yml
+  unkernel_supplement:
+    if: inputs.mode == 'linux-supplement'
+    name: Private worker root and public DNS
+    runs-on: ubuntu-22.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build both clients and fetch the verified Alpine root
+        id: build
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          python3 tools/qualification/unkernel/fetch.py --distros
+          cargo build --locked -p cellar-container --features unkernel-wasmtime --example unkernel-worker --example unkernel-gateway
+      - name: Boot private Alpine roots in independent worker processes
+        run: |
+          set -euo pipefail
+          cargo test --locked -p cellar-container --features unkernel-wasmtime --example unkernel-worker -- --exact root_contract::private_root_across_workers | tee "$RUNNER_TEMP/root.log"
+          grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/root.log"
+      - name: Verify public DNS resolution, HTTP and accounting in Linux
+        if: always() && steps.build.outcome == 'success' && !cancelled()
+        run: timeout 180 target/debug/examples/unkernel-gateway --public-dns
   kvm_loops:
     if: inputs.mode == 'linux-kvm'
     name: Linux ARM64 KVM loop qualification

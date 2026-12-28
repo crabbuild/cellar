@@ -511,3 +511,68 @@ fn main() -> Result<()> {
     std::io::stdout().lock().write_all(&bytes)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod root_contract {
+    use super::*;
+
+    struct Reader(Unkernel, IsolatedWorker);
+
+    impl Cell for Reader {
+        fn invoke(self: Arc<Self>, ctx: Context, event: Invocation) -> HandlerFuture<Output> {
+            Box::pin(async move {
+                if !matches!(event, Invocation::Fetch(_)) {
+                    return Ok(Output::Done);
+                }
+                for _ in 0..2 {
+                    let job = Job::new([
+                        "sh",
+                        "-ec",
+                        r#"test ! -e /etc/job-marker; touch /etc/job-marker; . /etc/os-release; printf %s "$ID""#,
+                    ]);
+                    let result = self.0.run_isolated(&ctx, &self.1, job).await?;
+                    ensure!(
+                        result.exit_code == 0 && result.stdout == b"alpine",
+                        "{result:?}"
+                    );
+                }
+                Ok(Output::Http(
+                    Response::from_json(&json!("alpine"))?.into_http(&ctx)?,
+                ))
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn private_root_across_workers() -> Result<()> {
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()?;
+        let artifacts = repo.join("tools/qualification/unkernel");
+        let root = artifacts.join("alpine.erofs");
+        let kernel = artifacts.join("unkernel.wasm");
+        let cache = tempfile::tempdir()?;
+        let directory = tempfile::tempdir()?;
+        let image = Image::compile_cached(&std::fs::read(&kernel)?, cache.path())?.with_rootfs(
+            std::fs::read(&root)?,
+            "562fe5903b78ff621cb06ba89c16a07a62eb951fbbad3a2873975a09541c28bc",
+        )?;
+        let worker = IsolatedWorker::new(
+            CLASS,
+            repo.join("target/debug/examples/unkernel-worker"),
+            kernel,
+            cache.path().into(),
+            1,
+            Duration::from_secs(120),
+        )?
+        .with_root(root, &image)?;
+        let config = Config::wasmtime(CLASS, Arc::new(image), Ownership::LocalChecksAndExpiry)?
+            .limits(1, 96, Duration::from_secs(120))?;
+        let reader = Arc::new(Reader(Unkernel::new(config), worker));
+        let host = Host::start(directory.path().into(), 1, 270, move || reader.clone()).await?;
+        let result = host.call("reader", "GET", Default::default()).await;
+        host.shutdown().await?;
+        ensure!(result? == "alpine");
+        Ok(())
+    }
+}
