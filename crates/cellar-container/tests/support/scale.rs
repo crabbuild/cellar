@@ -273,7 +273,15 @@ async fn transfer_file(ctx: &Context, provider: &Unkernel, write: bool) -> Resul
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "release scale, writes beyond 512 MiB and reopens after restart"]
 async fn extended_volume() -> Result<()> {
-    restart_pair(image()?, 256, "extended").await
+    // Hash the full 576 MiB payload twice on recovery using the production
+    // speed profile. Keep large_io on the default compilation profile.
+    let cache = tempfile::tempdir()?;
+    let kernel = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tools/qualification/unkernel/unkernel.wasm"),
+    )?;
+    let image = Image::compile_cached_serial(&kernel, cache.path(), 1)?;
+    restart_pair(Arc::new(image), 256, "extended").await
 }
 
 async fn extended(ctx: &Context, provider: &Unkernel, write: bool) -> Result<()> {

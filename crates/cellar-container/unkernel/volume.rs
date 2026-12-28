@@ -91,7 +91,7 @@ fn read(db: &Storage, name: &str, snapshot: &str, limit: usize) -> Result<Option
             if limit <= 8 {
                 mounted.load_region(header, bytes, key)?;
             } else {
-                mounted.attach(header, bytes, key, Some(db))?;
+                mounted.attach(header, bytes, key, true)?;
             }
             manifest.update(key);
         }

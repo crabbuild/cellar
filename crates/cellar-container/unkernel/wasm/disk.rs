@@ -96,13 +96,13 @@ impl Template {
 pub(in crate::unkernel) const MAX_VOLUME_MIB: usize = 32 * 1024;
 
 // A large volume keeps one bitmap and digest per committed region.
-// Clean regions are faulted from the existing immutable chunk table. A
-// private sparse file holds only modified regions, never published paths.
+// A vCPU has no cell invocation authority. While the owning cell verifies
+// SQLite chunks, stage their packed pages in a private sparse file. A clean
+// digest permits reuse on publish without trusting the scratch file.
 #[derive(Default)]
 struct Overlay {
     regions: BTreeMap<u32, Region>,
     count: usize,
-    source: Option<Box<dyn RegionSource>>,
     spill: Option<std::fs::File>,
     cached: Option<(u32, Box<[u8]>)>,
     small: Pages,
@@ -155,42 +155,26 @@ fn first(n: u32) -> u32 {
     n / REGION * REGION
 }
 
-// Keep the cell activation graph out of every guest's Send and Sync proofs.
-// The source owns its storage handle and can only fetch immutable chunks.
-trait RegionSource: Send {
-    fn read_region(&self, key: &[u8; 32]) -> Result<(Vec<u8>, Vec<u8>)>;
-}
-
-impl RegionSource for cellar::sdk::Storage {
-    fn read_region(&self, key: &[u8; 32]) -> Result<(Vec<u8>, Vec<u8>)> {
-        use cellar::sdk::storage::SqlValue;
-        let mut cursor = self.sql_cursor(
-            "SELECT header,data FROM unkernel_volume_chunks WHERE digest=?",
-            &[SqlValue::Blob(key.to_vec())],
-        )?;
-        let row = cursor
-            .next_raw()?
-            .context("volume region no longer available")?;
-        let columns: [SqlValue; 2] = row
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("invalid volume region"))?;
-        let [SqlValue::Blob(header), SqlValue::Blob(data)] = columns else {
-            anyhow::bail!("invalid volume region")
-        };
-        Ok((header, data))
-    }
-}
-
 impl Overlay {
+    fn scratch(&mut self) -> Result<&mut std::fs::File> {
+        if self.spill.is_none() {
+            self.spill = Some(tempfile::tempfile()?);
+        }
+        self.spill.as_mut().context("missing volume scratch")
+    }
+
     fn load_clean(&mut self, at: u32, key: [u8; 32]) -> Result<()> {
         if self.cached.as_ref().is_some_and(|(index, _)| *index == at) {
             return Ok(());
         }
-        let source = self.source.as_ref().context("missing chunk store")?;
-        let (header, data) = source.read_region(&key)?;
-        verify(&header, &data, &key)?;
+        use std::io::{Seek, SeekFrom};
         let region = &self.regions[&at];
-        ensure!(header == region.header(at), "changed volume header");
+        let count: usize = region.map.iter().map(|b| b.count_ones() as usize).sum();
+        let file = self.spill.as_mut().context("missing volume scratch")?;
+        file.seek(SeekFrom::Start(u64::from(at) * PAGE as u64))?;
+        let mut data = vec![0; count * PAGE];
+        file.read_exact(&mut data)?;
+        verify(&region.header(at), &data, &key)?;
         let mut buffer = vec![0; REGION as usize * PAGE].into_boxed_slice();
         let mut blocks = data.as_chunks::<PAGE>().0.iter();
         for (i, page) in buffer.as_chunks_mut::<PAGE>().0.iter_mut().enumerate() {
@@ -226,18 +210,24 @@ impl Overlay {
         let at = first(n);
         let was = self.regions.get(&at).is_some_and(|r| r.has(n));
         if large {
-            if self.spill.is_none() {
-                self.spill = Some(tempfile::tempfile()?);
-            }
             if let Some(key) = self.regions.get(&at).and_then(|r| r.key) {
                 self.load_clean(at, key)?;
                 let (_, data) = self.cached.take().context("missing volume region")?;
-                let file = self.spill.as_mut().context("missing volume scratch")?;
-                file.seek(SeekFrom::Start(u64::from(at) * PAGE as u64))?;
-                file.write_all(&data)?;
+                // Expand a packed region only on its first modification.
+                // Dense regions already use the logical page offsets.
+                let region = &self.regions[&at];
+                if region.map != [u8::MAX; 32] {
+                    let file = self.spill.as_mut().context("missing volume scratch")?;
+                    for (i, block) in data.as_chunks::<PAGE>().0.iter().enumerate() {
+                        if region.has(i as u32) {
+                            file.seek(SeekFrom::Start((u64::from(at) + i as u64) * PAGE as u64))?;
+                            file.write_all(block)?;
+                        }
+                    }
+                }
             }
             if !remove {
-                let file = self.spill.as_mut().context("missing volume scratch")?;
+                let file = self.scratch()?;
                 file.seek(SeekFrom::Start(u64::from(n) * PAGE as u64))?;
                 file.write_all(page)?;
             }
@@ -288,7 +278,7 @@ impl Disk {
         bytes: &[u8],
         digest: &[u8],
     ) -> Result<()> {
-        self.attach(header, bytes, digest, None)
+        self.attach(header, bytes, digest, false)
     }
 
     pub(in crate::unkernel) fn attach(
@@ -296,7 +286,7 @@ impl Disk {
         header: &[u8],
         bytes: &[u8],
         digest: &[u8],
-        source: Option<&cellar::sdk::Storage>,
+        committed: bool,
     ) -> Result<()> {
         verify(header, bytes, digest)?;
         let at = u32::from_le_bytes(header[..4].try_into()?);
@@ -314,8 +304,11 @@ impl Disk {
             "unordered volume regions"
         );
         let large = self.limit > 8 * REGION as usize;
-        if let Some(db) = source.filter(|_| large) {
-            pages.source.get_or_insert_with(|| Box::new(db.clone()));
+        if large && committed {
+            use std::io::{Seek, SeekFrom, Write};
+            let file = pages.scratch()?;
+            file.seek(SeekFrom::Start(u64::from(at) * PAGE as u64))?;
+            file.write_all(bytes)?;
             pages.count += bytes.len() / PAGE;
             pages.regions.insert(
                 at,
@@ -460,34 +453,27 @@ mod tests {
     };
 
     #[test]
-    fn clean_regions_verify_sources_before_caching_sparse_pages() -> Result<()> {
-        struct Source(Vec<u8>, Vec<u8>);
-
-        impl RegionSource for Source {
-            fn read_region(&self, _: &[u8; 32]) -> Result<(Vec<u8>, Vec<u8>)> {
-                Ok((self.0.clone(), self.1.clone()))
-            }
-        }
-
+    fn clean_regions_reject_corrupt_scratch_before_caching() -> Result<()> {
+        use std::io::{Seek, SeekFrom, Write};
+        let disk = Disk::new(16, BASE);
         let mut map = [0u8; 32];
         map[0] = 0b101;
-        let mut region = Region { map, key: None };
-        let header = region.header(REGION);
-        let data = [vec![3; PAGE], vec![7; PAGE]].concat();
-        let key = Sha256::new()
+        let header = Region { map, key: None }.header(REGION);
+        let bytes = [vec![3; PAGE], vec![7; PAGE]].concat();
+        let key: [u8; 32] = Sha256::new()
             .chain_update(&header)
-            .chain_update(&data)
+            .chain_update(&bytes)
             .finalize()
             .into();
-        region.key = Some(key);
-        let mut overlay = Overlay {
-            source: Some(Box::new(Source(header.clone(), vec![0; data.len()]))),
-            regions: BTreeMap::from([(REGION, region)]),
-            ..Overlay::default()
-        };
+        disk.attach(&header, &bytes, &key, true)?;
+        let mut overlay = disk.pages.lock().unwrap();
+        let start = SeekFrom::Start(u64::from(REGION) * PAGE as u64);
+        overlay.scratch()?.seek(start)?;
+        overlay.scratch()?.write_all(&[0])?;
         assert!(overlay.load_clean(REGION, key).is_err());
         assert!(overlay.cached.is_none());
-        overlay.source = Some(Box::new(Source(header, data)));
+        overlay.scratch()?.seek(start)?;
+        overlay.scratch()?.write_all(&bytes)?;
         overlay.load_clean(REGION, key)?;
         let (_, cached) = overlay.cached.as_ref().unwrap();
         let (pages, tail) = cached.as_chunks::<PAGE>();
@@ -495,6 +481,44 @@ mod tests {
         assert_eq!(pages[0], [3; PAGE]);
         assert_eq!(pages[1], ZERO);
         assert_eq!(pages[2], [7; PAGE]);
+        Ok(())
+    }
+
+    #[test]
+    fn committed_regions_reopen_without_cell_storage_and_reuse_clean_digests() -> Result<()> {
+        let data = Data {
+            template: Arc::new(Template(Pages::new(), BASE)),
+            disk: Disk::new(16, BASE),
+        };
+        let region = REGION as usize * PAGE;
+        for (offset, byte) in [(0, 3), (PAGE * 2, 7), (region * 2, 8)] {
+            data.transfer(offset, &mut [byte], true)?;
+        }
+        let reopened = Data {
+            template: data.template.clone(),
+            disk: Disk::new(16, BASE),
+        };
+        let mut keys = Vec::new();
+        data.disk.finish(|key, header, bytes| {
+            reopened.disk.attach(&header, &bytes, &key, true)?;
+            keys.push(key);
+            Ok(())
+        })?;
+        reopened.transfer(PAGE, &mut [4], true)?;
+        for (offset, byte) in [(0, 3), (PAGE, 4), (PAGE * 2, 7), (region * 2, 8)] {
+            let mut buf = [0];
+            reopened.transfer(offset, &mut buf, false)?;
+            assert_eq!(buf, [byte]);
+        }
+        let mut emitted = Vec::new();
+        reopened.disk.publish(|key, payload| {
+            emitted.push((key, payload.is_some()));
+            Ok(())
+        })?;
+        assert_eq!(emitted.len(), 2);
+        assert_ne!(emitted[0].0, keys[0]);
+        assert!(emitted[0].1);
+        assert_eq!(emitted[1], (keys[1].clone(), false));
         Ok(())
     }
 
