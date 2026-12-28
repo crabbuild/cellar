@@ -78,7 +78,7 @@ impl<'a> Tcp<'a> {
         if self.flows.iter().any(|flow| flow.route == route) {
             return Ok(());
         }
-        let Some(target) = grant.target(Protocol::Tcp, route.remote) else {
+        let Some(target) = grant.target(Protocol::Tcp, route.remote, asyncrt::instant()) else {
             grant.count(|s| s.denied += 1);
             return Ok(());
         };
