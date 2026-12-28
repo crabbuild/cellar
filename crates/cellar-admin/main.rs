@@ -8,7 +8,7 @@
 use anyhow::{Context, Result};
 use cellar_admin::{AuditStore, Console, Fleet, FleetInfo, Permission, Principal};
 use serde::Deserialize;
-use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf};
+use std::{collections::BTreeMap, future::Future, net::SocketAddr, path::PathBuf, pin::pin};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -134,17 +134,36 @@ async fn main() -> Result<()> {
             })
         })
         .await??;
+    // For a load balancer or supervisor. It says that this process answers, not
+    // that a fleet is healthy, and it needs no token.
+    let router = router.route(
+        "/.well-known/cellar/health",
+        axum::routing::get(|| async { axum::Json(serde_json::json!({"ok": true})) }),
+    );
+    let stop = stop_requested()?;
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     eprintln!(
         "Cellar dashboard listening on http://{}",
         listener.local_addr()?
     );
     let result = axum::serve(listener, router)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
+        .with_graceful_shutdown(stop)
         .await;
     domain.shutdown().await;
     result?;
     Ok(())
+}
+
+/// Resolves on Ctrl-C, or on the SIGTERM that systemd, Docker and Kubernetes send.
+/// Requests that are running then still finish, so their outcome gets recorded.
+fn stop_requested() -> Result<impl Future<Output = ()> + Send + 'static> {
+    #[cfg(unix)]
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    Ok(async move {
+        let interrupt = pin!(tokio::signal::ctrl_c());
+        #[cfg(unix)]
+        futures_util::future::select(interrupt, pin!(terminate.recv())).await;
+        #[cfg(not(unix))]
+        let _ = interrupt.await;
+    })
 }

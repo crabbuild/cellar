@@ -7,11 +7,19 @@
 //! Persist intent before dispatch; interrupted calls remain outcome_unknown.
 
 use anyhow::{ensure, Context, Result};
-use rusqlite::{params, Connection, OptionalExtension};
-use serde::Serialize;
-use std::{path::Path, sync::Mutex};
+use cellar::fleet::management::Page;
+use rusqlite::{params, params_from_iter, types::Value, Connection, OpenFlags, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 
-pub struct AuditStore(Mutex<Connection>);
+pub struct AuditStore {
+    connection: Mutex<Connection>,
+    path: PathBuf,
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Operation {
@@ -28,6 +36,30 @@ pub struct Operation {
 pub enum Begin {
     Started(Operation),
     Existing(Operation),
+}
+
+/// Which records of a fleet to read, newest first.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OperationQuery {
+    /// From 1 to 100 records. The default is 100.
+    limit: Option<usize>,
+    /// The `next_cursor` of the page before.
+    cursor: Option<String>,
+    /// Statuses to keep, separated by commas.
+    status: Option<String>,
+    /// Text in the target, action, actor or operation ID, in any letter case.
+    search: Option<String>,
+    /// Keeps the records that started at most this many milliseconds ago.
+    within_ms: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct OperationPage {
+    #[serde(flatten)]
+    page: Page<Operation>,
+    /// The whole log of the fleet by status, whatever the query keeps.
+    counts: BTreeMap<String, u64>,
 }
 
 #[derive(Debug)]
@@ -52,9 +84,13 @@ impl AuditStore {
                 status TEXT NOT NULL, started_at INTEGER NOT NULL, finished_at INTEGER,
                 PRIMARY KEY (fleet, actor, id)
             );
+            CREATE INDEX IF NOT EXISTS operations_by_start ON operations(fleet,started_at,id,actor,status);
             CREATE TABLE IF NOT EXISTS event_intents (fleet TEXT NOT NULL, actor TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(fleet,actor,id));",
         )?;
-        Ok(Self(Mutex::new(connection)))
+        Ok(Self {
+            connection: Mutex::new(connection),
+            path: path.into(),
+        })
     }
 
     pub fn begin(
@@ -68,7 +104,7 @@ impl AuditStore {
     ) -> Result<Begin> {
         ensure!(crate::valid_id(id), "invalid operation ID");
         let mut connection = self
-            .0
+            .connection
             .lock()
             .map_err(|_| anyhow::anyhow!("audit store unavailable"))?;
         let tx = connection.transaction()?;
@@ -113,7 +149,7 @@ impl AuditStore {
     pub fn finish(&self, operation: &mut Operation, status: &str) -> Result<()> {
         let finished = now();
         let connection = self
-            .0
+            .connection
             .lock()
             .map_err(|_| anyhow::anyhow!("audit store unavailable"))?;
         connection.execute(
@@ -156,7 +192,7 @@ impl AuditStore {
         } else {
             "failed"
         };
-        self.0.lock().map_err(|_| anyhow::anyhow!("audit store unavailable"))?.execute(
+        self.connection.lock().map_err(|_| anyhow::anyhow!("audit store unavailable"))?.execute(
             "UPDATE operations SET status=?,finished_at=? WHERE fleet=? AND actor=? AND id=? AND target=? AND action='stop'",
             params![status,receipt.observed_at,fleet,actor,operation,format!("node/{}@{}",receipt.node,receipt.generation)],
         )?;
@@ -200,7 +236,7 @@ impl AuditStore {
             ),
             "invalid event audit action"
         );
-        let changed = self.0.lock().map_err(|_| anyhow::anyhow!("audit store unavailable"))?.execute(
+        let changed = self.connection.lock().map_err(|_| anyhow::anyhow!("audit store unavailable"))?.execute(
             "UPDATE operations SET status=?,finished_at=? WHERE fleet=? AND actor=? AND id=? AND target=? AND action=? AND fingerprint=? AND (status!='succeeded' OR ?='succeeded')",
             params![status,now(),fleet,actor,id,target,action,fingerprint,status],
         )?;
@@ -216,7 +252,7 @@ impl AuditStore {
     ) -> Result<()> {
         let body = serde_json::to_string(body)?;
         ensure!(body.len() <= 16 << 10, "event intent exceeds bounds");
-        self.0
+        self.connection
             .lock()
             .map_err(|_| anyhow::anyhow!("audit store unavailable"))?
             .execute(
@@ -233,7 +269,7 @@ impl AuditStore {
         id: &str,
     ) -> Result<Option<serde_json::Value>> {
         let body: Option<String> = self
-            .0
+            .connection
             .lock()
             .map_err(|_| anyhow::anyhow!("audit store unavailable"))?
             .query_row(
@@ -248,7 +284,7 @@ impl AuditStore {
 
     pub fn list(&self, fleet: &str) -> Result<Vec<Operation>> {
         let connection = self
-            .0
+            .connection
             .lock()
             .map_err(|_| anyhow::anyhow!("audit store unavailable"))?;
         let mut statement = connection.prepare("SELECT id,fleet,actor,target,action,status,started_at,finished_at FROM operations WHERE fleet=? ORDER BY started_at DESC, id DESC LIMIT 100")?;
@@ -258,6 +294,88 @@ impl AuditStore {
             .context("read operations")?;
         Ok(values)
     }
+
+    /// One page of a fleet's log. It reads on a connection of its own, so a long
+    /// search never makes a change wait to be recorded.
+    pub(crate) fn page(&self, fleet: &str, query: &OperationQuery) -> Result<OperationPage> {
+        let limit = query.limit.unwrap_or(100);
+        ensure!(
+            (1..=100).contains(&limit),
+            "limit must be between 1 and 100"
+        );
+        ensure!(
+            [&query.cursor, &query.status, &query.search]
+                .into_iter()
+                .flatten()
+                .all(|text| text.len() <= 512),
+            "cursor, status and search take at most 512 bytes each"
+        );
+        let observed_at = now();
+        let mut sql = String::from("SELECT id,fleet,actor,target,action,status,started_at,finished_at FROM operations WHERE fleet=?");
+        let mut values: Vec<Value> = vec![fleet.to_string().into()];
+        if let Some(span) = query.within_ms {
+            sql.push_str(" AND started_at>=?");
+            values.push(i64::try_from(observed_at.saturating_sub(span))?.into());
+        }
+        if let Some(cursor) = &query.cursor {
+            let (started_at, id, actor) = parse_cursor(cursor).context("invalid cursor")?;
+            sql.push_str(" AND (started_at,id,actor)<(?,?,?)");
+            values.push(started_at.into());
+            values.push(id.to_string().into());
+            values.push(actor.to_string().into());
+        }
+        if let Some(statuses) = &query.status {
+            sql.push_str(" AND status IN (SELECT value FROM json_each(?))");
+            let statuses: Vec<_> = statuses.split(',').collect();
+            values.push(serde_json::to_string(&statuses)?.into());
+        }
+        if let Some(text) = &query.search {
+            // The console shows `queue_purge` as "Queue purge", so both forms match.
+            sql.push_str(" AND instr(lower(target||char(10)||actor||char(10)||id||char(10)||action||char(10)||replace(action,'_',' ')),?)>0");
+            values.push(text.to_ascii_lowercase().into());
+        }
+        sql.push_str(" ORDER BY started_at DESC,id DESC,actor DESC LIMIT ?");
+        values.push(i64::try_from(limit + 1)?.into());
+
+        let connection = Connection::open_with_flags(
+            &self.path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        let mut items = connection
+            .prepare(&sql)?
+            .query_map(params_from_iter(values), decode)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .context("read operations")?;
+        let more = items.len() > limit;
+        items.truncate(limit);
+        let next_cursor = items.last().filter(|_| more).map(cursor_after);
+        let counts = connection
+            .prepare("SELECT status,COUNT(*) FROM operations WHERE fleet=? GROUP BY status")?
+            .query_map([fleet], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()
+            .context("count operations")?;
+        Ok(OperationPage {
+            page: Page {
+                items,
+                coverage: if more { "partial" } else { "complete" },
+                next_cursor,
+                observed_at,
+                warnings: Vec::new(),
+            },
+            counts,
+        })
+    }
+}
+
+/// Names the last record of a page, so that newer records never shift the next one.
+fn cursor_after(last: &Operation) -> String {
+    format!("{}.{}.{}", last.started_at, last.id, last.actor)
+}
+
+fn parse_cursor(cursor: &str) -> Option<(i64, &str, &str)> {
+    let (started_at, record) = cursor.split_once('.')?;
+    let (id, actor) = record.split_once('.')?;
+    Some((started_at.parse().ok()?, id, actor))
 }
 
 fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<Operation> {
@@ -334,6 +452,200 @@ mod tests {
         )?;
         audit.finish(&mut operation, "outcome_unknown")?;
         assert_eq!(operation.status, "succeeded");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod page_tests {
+    use super::*;
+
+    const MINUTE: u64 = 60_000;
+
+    fn record(
+        audit: &AuditStore,
+        id: &str,
+        actor: &str,
+        (action, target): (&str, &str),
+        status: &str,
+        started_at: u64,
+    ) -> Result<()> {
+        let Begin::Started(mut operation) =
+            audit.begin(id, "fleet", actor, target, action, "request")?
+        else {
+            anyhow::bail!("new intent expected")
+        };
+        audit.finish(&mut operation, status)?;
+        audit.connection.lock().unwrap().execute(
+            "UPDATE operations SET started_at=? WHERE id=?",
+            params![started_at, id],
+        )?;
+        Ok(())
+    }
+
+    fn ids(page: &OperationPage) -> Vec<&str> {
+        page.page
+            .items
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn pages_visit_every_record_once_while_the_log_grows() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let audit = AuditStore::open(&directory.path().join("audit.sqlite"))?;
+        let start = now() - 10 * MINUTE;
+        // Records of one millisecond, and one ID of two people, still have an order.
+        for (id, actor, started_at) in [
+            ("old", "alice", start - MINUTE),
+            ("shared", "alice", start),
+            ("shared", "bob", start),
+            ("a", "alice", start + MINUTE),
+            ("b", "alice", start + MINUTE),
+            ("c", "alice", start + MINUTE),
+        ] {
+            record(
+                &audit,
+                id,
+                actor,
+                ("sql", "shop/DB"),
+                "succeeded",
+                started_at,
+            )?;
+        }
+        audit.begin("elsewhere", "other", "alice", "shop/DB", "sql", "request")?;
+
+        let mut query = OperationQuery {
+            limit: Some(2),
+            ..Default::default()
+        };
+        let mut seen = Vec::new();
+        loop {
+            let page = audit.page("fleet", &query)?;
+            for item in &page.page.items {
+                seen.push(format!("{}/{}", item.id, item.actor));
+            }
+            // A change that is made while somebody pages stays out of later pages.
+            audit.begin(
+                &format!("new-{}", seen.len()),
+                "fleet",
+                "alice",
+                "shop/DB",
+                "sql",
+                "request",
+            )?;
+            query.cursor = page.page.next_cursor.clone();
+            assert_eq!(
+                page.page.coverage,
+                if query.cursor.is_some() {
+                    "partial"
+                } else {
+                    "complete"
+                }
+            );
+            if query.cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(
+            seen,
+            [
+                "c/alice",
+                "b/alice",
+                "a/alice",
+                "shared/bob",
+                "shared/alice",
+                "old/alice"
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn filters_narrow_the_page_and_never_the_counts() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let audit = AuditStore::open(&directory.path().join("audit.sqlite"))?;
+        let ago = |minutes| now() - minutes * MINUTE;
+        let purge = ("queue_purge", "shop/EMAILS");
+        let end = ("workflow_terminate", "shop/CHECKOUT/Order_42");
+        record(&audit, "purge", "alice", purge, "succeeded", ago(90))?;
+        record(&audit, "end", "bob", end, "failed", ago(30))?;
+        record(&audit, "end-again", "alice", end, "outcome_unknown", ago(5))?;
+
+        let find = |status: Option<&str>, search: Option<&str>, within_ms| {
+            audit.page(
+                "fleet",
+                &OperationQuery {
+                    status: status.map(Into::into),
+                    search: search.map(Into::into),
+                    within_ms,
+                    ..Default::default()
+                },
+            )
+        };
+        for (status, search, within_ms, expected) in [
+            (None, None, None, vec!["end-again", "end", "purge"]),
+            (
+                Some("failed,outcome_unknown"),
+                None,
+                None,
+                vec!["end-again", "end"],
+            ),
+            (Some("accepted"), None, None, vec![]),
+            (None, None, Some(60 * MINUTE), vec!["end-again", "end"]),
+            // The action as it is stored and as the console shows it.
+            (None, Some("queue_purge"), None, vec!["purge"]),
+            (None, Some("Queue purge"), None, vec!["purge"]),
+            (None, Some("order_42"), None, vec!["end-again", "end"]),
+            (None, Some("BOB"), None, vec!["end"]),
+            (None, Some("again"), None, vec!["end-again"]),
+            // The text is not a pattern, so nothing in it is special.
+            (None, Some("%"), None, vec![]),
+            (Some("failed"), Some("alice"), None, vec![]),
+        ] {
+            let page = find(status, search, within_ms)?;
+            assert_eq!(ids(&page), expected, "{status:?} {search:?} {within_ms:?}");
+            assert_eq!(
+                page.counts,
+                BTreeMap::from([
+                    ("failed".into(), 1),
+                    ("outcome_unknown".into(), 1),
+                    ("succeeded".into(), 1),
+                ])
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn queries_outside_the_limits_are_refused() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let audit = AuditStore::open(&directory.path().join("audit.sqlite"))?;
+        let cursor = |text: &str| OperationQuery {
+            cursor: Some(text.into()),
+            ..Default::default()
+        };
+        for query in [
+            OperationQuery {
+                limit: Some(0),
+                ..Default::default()
+            },
+            OperationQuery {
+                limit: Some(101),
+                ..Default::default()
+            },
+            OperationQuery {
+                search: Some("x".repeat(513)),
+                ..Default::default()
+            },
+            cursor(""),
+            cursor("12"),
+            cursor("12.id"),
+            cursor("soon.id.actor"),
+        ] {
+            assert!(audit.page("fleet", &query).is_err(), "{query:?}");
+        }
         Ok(())
     }
 }

@@ -3,7 +3,10 @@
 // Management-server static assets are outside every node execution domain.
 #![allow(clippy::disallowed_methods)]
 
-use crate::{audit::Begin, Console, Fleet, Permission, Principal};
+use crate::{
+    audit::{Begin, OperationQuery},
+    Console, Fleet, Permission, Principal,
+};
 use axum::{
     extract::{Path, Query, State},
     http::{header, StatusCode, Uri},
@@ -299,10 +302,18 @@ pub(crate) async fn operations(
     State(console): State<Arc<Console>>,
     Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
+    Query(query): Query<OperationQuery>,
 ) -> Result<Json<Value>, ApiError> {
     fleet(&console, &principal, &id, Permission::MetadataRead)?;
+    let reader = console.clone();
+    let page = console
+        .domain
+        .blocking(move || reader.audit.page(&id, &query))
+        .map_err(anyhow::Error::from)?
+        .await
+        .map_err(anyhow::Error::from)??;
     Ok(Json(
-        json!({"items": console.audit.list(&id)?, "coverage": "latest_100"}),
+        serde_json::to_value(page).map_err(anyhow::Error::from)?,
     ))
 }
 
@@ -408,6 +419,22 @@ impl ResourceAction {
         }
     }
 
+    /// What the audit log calls this change. "queue" and "workflow" each cover
+    /// several changes, so their label also names the one that was made.
+    fn label(&self) -> anyhow::Result<String> {
+        let command = serde_json::to_value(self)?;
+        let action = command["action"].as_str().unwrap_or("operation");
+        Ok(
+            match command["operation"]
+                .as_str()
+                .or(command["command"]["operation"].as_str())
+            {
+                Some(operation) => format!("{action}_{operation}"),
+                None => action.into(),
+            },
+        )
+    }
+
     fn kind(&self) -> &str {
         match self {
             Self::Sql { .. } | Self::SqlMigrations { .. } => "sql",
@@ -420,6 +447,15 @@ impl ResourceAction {
             _ => "kv",
         }
     }
+}
+
+/// The log keeps the ID, so it takes nothing but one. The cell applies its own,
+/// narrower limits.
+fn valid_instance(id: &str) -> bool {
+    (1..=256).contains(&id.len())
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c))
 }
 
 pub(crate) async fn resource_action(
@@ -486,13 +522,22 @@ pub(crate) async fn resource_action(
             "{:x}",
             Sha256::digest(serde_json::to_vec(&request).map_err(anyhow::Error::from)?)
         );
-        let action = serde_json::to_value(&request.command).map_err(anyhow::Error::from)?;
+        let mut target = format!("{}/{}", app.name, binding.name);
+        if let ResourceAction::Workflow { instance, .. } = &request.command {
+            if !valid_instance(instance) {
+                return Err(ApiError(
+                    StatusCode::BAD_REQUEST,
+                    "invalid workflow instance ID".into(),
+                ));
+            }
+            target = format!("{target}/{instance}");
+        }
         match console.audit.begin(
             &request.operation_id,
             &id,
             &principal.id,
-            &format!("{}/{}", app.name, binding.name),
-            action["action"].as_str().unwrap_or("operation"),
+            &target,
+            &request.command.label()?,
             &fingerprint,
         )? {
             Begin::Started(operation) => Some(operation),
@@ -667,8 +712,15 @@ pub(crate) async fn asset(State(console): State<Arc<Console>>, uri: Uri) -> Resp
         Some("png") => "image/png",
         _ => "application/octet-stream",
     };
+    // The build puts a hash of the content in these names, so a file never changes.
+    // The page that names them must stay fresh, or an upgrade would not arrive.
+    let cache = if path.starts_with(root.join("assets")) {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
     match tokio::fs::read(path).await {
-        Ok(bytes) => ([(header::CONTENT_TYPE, content_type), (header::CACHE_CONTROL, "no-cache"), (header::CONTENT_SECURITY_POLICY, "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], bytes).into_response(),
+        Ok(bytes) => ([(header::CONTENT_TYPE, content_type), (header::CACHE_CONTROL, cache), (header::CONTENT_SECURITY_POLICY, "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], bytes).into_response(),
         Err(_) => StatusCode::NOT_FOUND.into_response(),
     }
 }
