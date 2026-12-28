@@ -111,6 +111,31 @@ def compare_profiles(baseline, optimized):
     return ratios
 
 
+def relative_to_reference(summary):
+    """Ratios below one favor Cellar. Keep unlike operations separate."""
+    reference = summary["wasmkernel"]
+    report = {}
+    for name in ("cellar", "optimized"):
+        candidate = summary[name]
+        if candidate["observations"] != reference["observations"]:
+            raise ValueError("unequal paired observations")
+        ratios = {}
+        for metric in METRICS:
+            ratios[metric] = {}
+            for percentile in ("p50", "p95", "p99"):
+                value = candidate[metric][percentile]
+                denominator = reference[metric][percentile]
+                if min(value, denominator) <= 0:
+                    raise ValueError(f"invalid timing for {metric}")
+                ratios[metric][percentile] = value / denominator
+        for metric in ("mean_peak_mib", "mean_cpu_seconds"):
+            if min(candidate[metric], reference[metric]) <= 0:
+                raise ValueError(f"invalid resource usage for {metric}")
+            ratios[metric] = candidate[metric] / reference[metric]
+        report[name] = ratios
+    return report
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scratch", type=Path, required=True, help="private benchmark directory")
@@ -135,7 +160,8 @@ def main():
                           reference=REVISION, reference_set=SET, kernel_sha256=digest(kernel),
                           binaries={k: digest(v[0]) for k, v in binaries.items()},
                           metrics=METRICS, runs=runs,
-                          summary=summary, optimized_over_baseline=ratios),
+                          summary=summary, optimized_over_baseline=ratios,
+                          relative_to_wasmkernel=relative_to_reference(summary)),
                      indent=2))
 
 
