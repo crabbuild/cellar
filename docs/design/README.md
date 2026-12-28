@@ -57,6 +57,7 @@ flowchart LR
 | --- | --- | --- |
 | [Mounted filesystem](mounted-filesystem.md) | Opening a cell's files through an operating system mount | Proposed |
 | [Cloud deployment](cloud-deployment.md) | Provisioning and autoscaling nodes on any cloud | Proposed |
+| [Optional PGlite databases](pglite-wal.md) | Selecting PostgreSQL per SQL binding and proving writes through physical WAL | Proposed |
 
 [Decision records](../adr/README.md) hold the constraints that outlive one design. The
 [documentation standard](../25-documentation-maintenance.md#write-a-design-document)
