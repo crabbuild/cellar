@@ -333,7 +333,7 @@ impl Slot {
         // its permit is required; holding the host's async worker is not.
         #[cfg(not(cellar_internal_tests))]
         {
-            crate::asyncrt::blocking_region(turn)
+            crate::asyncrt::turn_region(turn)
         }
         #[cfg(cellar_internal_tests)]
         {

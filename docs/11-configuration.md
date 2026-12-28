@@ -262,6 +262,9 @@ The runtime admits requests and runs handlers. The Rust fields are in
 
 A background task keeps its application slot after the reply leaves.
 
+A node sends and receives up to 4,096 RPC calls at once, in 256 MiB for each
+direction. Every call reserves at least 64 KiB, so raise both limits together.
+
 | Budget | Variables |
 | --- | --- |
 | RPC calls that this node sends | `CELLAR_MAX_OUTBOUND_RPC_REQUESTS`, `CELLAR_MAX_OUTBOUND_RPC_BYTES` |

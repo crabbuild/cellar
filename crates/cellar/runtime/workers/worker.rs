@@ -41,8 +41,6 @@ pub(crate) trait WorkerBackend: Any + Send {
 
     fn turn_retire_input_gates(&mut self, entry: &InFlight);
 
-    fn turn_abandon_input_gates(&mut self, entry: &InFlight);
-
     fn turn_deliver(
         &mut self,
         entry: &mut InFlight,
@@ -83,6 +81,7 @@ pub(crate) trait WorkerBackend: Any + Send {
         &mut self,
         job: CellJob,
         trace: Option<crate::telemetry::TraceContext>,
+        alarms: Option<crate::runtime::AlarmReporter>,
     ) -> (Option<InFlight>, Vec<Op>);
 
     fn turn_poll(&mut self, entry: &mut InFlight) -> Vec<Op>;
@@ -141,10 +140,6 @@ impl Worker {
         self.backend.turn_retire_input_gates(entry)
     }
 
-    pub(crate) fn turn_abandon_input_gates(&mut self, entry: &InFlight) {
-        self.backend.turn_abandon_input_gates(entry)
-    }
-
     pub fn turn_deliver(
         &mut self,
         entry: &mut InFlight,
@@ -200,8 +195,9 @@ impl Worker {
         &mut self,
         job: CellJob,
         trace: Option<crate::telemetry::TraceContext>,
+        alarms: Option<crate::runtime::AlarmReporter>,
     ) -> (Option<InFlight>, Vec<Op>) {
-        self.backend.turn_begin_cell(job, trace)
+        self.backend.turn_begin_cell(job, trace, alarms)
     }
 
     pub fn turn_poll(&mut self, entry: &mut InFlight) -> Vec<Op> {

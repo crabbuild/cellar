@@ -10,6 +10,7 @@ use cellar::engine_api::{
 use cellar::fleet::LoadedDeployment;
 use cellar::generation::{DeploymentGraph, Generation, GenerationOptions};
 use cellar::runtime::RuntimeManager;
+use cellar::sdk::ExecutionDomain;
 use futures_util::TryStreamExt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -312,6 +313,128 @@ async fn fetch(runtime: &RuntimeManager, path: &str) -> Result<HttpResponse> {
             None,
         )
         .await
+}
+
+/// Arms an alarm that is due at once, and answers it. The answer stores
+/// something if the flag is set.
+struct Reminder(Arc<AtomicBool>);
+
+impl Cell for Reminder {
+    fn invoke(self: Arc<Self>, context: Context, event: Invocation) -> HandlerFuture<Output> {
+        Box::pin(async move {
+            let storage = context.storage()?;
+            if matches!(event, Invocation::Fetch(_)) {
+                storage.set_alarm(0)?;
+                return Ok(response("armed"));
+            }
+            if self.0.load(Ordering::SeqCst) {
+                storage.put_json("answered", &serde_json::json!(true))?;
+            }
+            Ok(Output::Done)
+        })
+    }
+}
+
+/// On a full disk the alarm of a finished handler stays in the database. Its
+/// next firing must not follow at once, because the handler can have effects
+/// outside its cell.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_alarm_that_storage_cannot_settle_waits_before_it_fires_again() -> Result<()> {
+    let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
+    let result = domain.run(fire_an_alarm_that_stays()).await;
+    domain.shutdown().await;
+    result?
+}
+
+async fn fire_an_alarm_that_stays() -> Result<()> {
+    const CELL: &str = "Counter:test";
+    let stores = Arc::new(AtomicBool::new(false));
+    let flag = stores.clone();
+    let application = Registry::new(|_, _| Box::pin(async { Ok(Output::Done) }))
+        .cell("Counter", move |_, _| Ok(Arc::new(Reminder(flag.clone()))))?;
+    let directory = tempfile::tempdir()?;
+    let bucket = cellar::bucket::Bucket::open_dev(&directory.path().join("bucket.sqlite"))?;
+    let flusher = Arc::new(cellar::wake::WakeFlusher::new());
+    cellar::wake_entry::set_arm_gate(cellar::wake_entry::ArmGate {
+        bucket,
+        flusher: flusher.clone(),
+    });
+    let data = directory.path().join("cells");
+    let runtime = RuntimeManager::start(
+        Generation::build_native(
+            1,
+            graph(),
+            GenerationOptions {
+                node: "test".into(),
+                region: "test".into(),
+            },
+            std::collections::HashMap::from([(
+                "native-test".into(),
+                Arc::new(application) as Arc<dyn cellar::application::Application>,
+            )]),
+        )?,
+        RuntimeOptions {
+            data_dir: data.clone(),
+            replication: None,
+            wake: Some(flusher),
+            alarm_observer: Arc::new(|_, _| {}),
+            node: "test".into(),
+            region: "test".into(),
+            bucket: None,
+        },
+    )?;
+    let fresh = cellar_logic::RestoreSpec {
+        epoch: 1,
+        fresh: true,
+        took_over: false,
+        resume_local: false,
+        prior: None,
+    };
+    runtime.restore_cell(CELL, &fresh).await?;
+    runtime.start_cell(CELL.into(), 1, true).await?;
+    runtime.publish_cell(CELL, 1)?;
+    assert_eq!(fetch(&runtime, "/arm").await?.body, b"armed");
+    cellar::asyncrt::timeout(Duration::from_secs(5), async {
+        while runtime.alarm(CELL) != Some(0) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+
+    let database = rusqlite::Connection::open(data.join(CELL).join("ltx/e1/db.sqlite"))?;
+    database.execute_batch(
+        "CREATE TRIGGER full_disk BEFORE DELETE ON __sys_cell_alarm
+         BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END",
+    )?;
+    let started = cellar::asyncrt::mono_ms();
+    let (left, ..) = runtime.fire_alarm(1, CELL.into(), 0).await?;
+    assert_eq!(left.at_ms(), Some(0), "the alarm was consumed");
+    let waited = cellar::asyncrt::mono_ms() - started;
+    assert!(
+        waited >= 500,
+        "the alarm could fire again after {waited} ms"
+    );
+
+    // Work that shares one deadline, such as several sandboxes to clean up,
+    // goes on at once, because each firing stores what it has done. A busy
+    // machine can take long for one of them, but not for each.
+    stores.store(true, Ordering::SeqCst);
+    let mut fastest = u64::MAX;
+    for operation in 2..12 {
+        let started = cellar::asyncrt::mono_ms();
+        let (left, ..) = runtime.fire_alarm(operation, CELL.into(), 0).await?;
+        assert_eq!(left.at_ms(), Some(0));
+        fastest = fastest.min(cellar::asyncrt::mono_ms() - started);
+        if fastest < 500 {
+            break;
+        }
+    }
+    assert!(fastest < 500, "work that makes progress had to wait");
+
+    database.execute_batch("DROP TRIGGER full_disk")?;
+    let (left, ..) = runtime.fire_alarm(12, CELL.into(), 0).await?;
+    assert_eq!(left.at_ms(), None);
+    Ok(())
 }
 
 // A single runtime owns the process execution domain. Crucially, this test

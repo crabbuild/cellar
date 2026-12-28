@@ -146,6 +146,7 @@ async fn start(
             id_sc: encode(id)?,
             props_sc: encode(props)?,
             parent,
+            closed: Default::default(),
         },
     )
     .await
@@ -173,6 +174,7 @@ async fn invoke(
                     order: None,
                 },
                 None,
+                None,
             )
         })
         .await;
@@ -190,8 +192,7 @@ async fn call(slot: &Arc<Slot>, scope: &str) -> Result<Vec<u8>> {
         );
     }
     let response = receive.await??;
-    slot.turn(|worker| worker.turn_abandon_input_gates(&entry))
-        .await;
+    crate::host_gates::abandon_context_input_gates(&entry.context);
     entry.abandon();
     Ok(response.body)
 }
@@ -505,6 +506,7 @@ pub(crate) async fn check_native_facet_lifecycles() -> Result<()> {
             id_sc: encode(&id)?,
             props_sc: encode(&props)?,
             parent: parent.clone(),
+            closed: Default::default(),
         },
         authority.clone(),
     );
@@ -522,6 +524,30 @@ pub(crate) async fn check_native_facet_lifecycles() -> Result<()> {
         "stale source opened a child after closure"
     );
     authority.source_admission(0, false);
+    // A call that was still starting when its facet was aborted or deleted
+    // must not open the database, which a replacement can hold by now.
+    let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let outlived = crate::host_facets::prepare_native_facet(
+        FacetHost::Own(slot.clone()),
+        FacetStart {
+            source_generation: 0,
+            class_name: "Facet".into(),
+            parent_scope: root.into(),
+            owner: "outlived".into(),
+            name: "source-late".into(),
+            id_sc: encode(&id)?,
+            props_sc: encode(&props)?,
+            parent: parent.clone(),
+            closed: closed.clone(),
+        },
+        authority.clone(),
+    );
+    closed.store(true, Ordering::Release);
+    assert!(outlived.await.err().unwrap().contains("facet was aborted"));
+    assert!(
+        asyncrt::fs().metadata(&unopened).is_err(),
+        "an aborted call opened its database"
+    );
     let late = crate::host_facets::prepare_native_facet(
         FacetHost::Own(slot.clone()),
         FacetStart {
@@ -533,6 +559,7 @@ pub(crate) async fn check_native_facet_lifecycles() -> Result<()> {
             id_sc: encode(&id)?,
             props_sc: encode(&props)?,
             parent: parent.clone(),
+            closed: Default::default(),
         },
         authority.clone(),
     );
@@ -593,8 +620,7 @@ pub(crate) async fn check_native_facet_lifecycles() -> Result<()> {
     assert_eq!(observed.pending_drops.load(Ordering::SeqCst), 1);
     drop(ops);
     drop(more);
-    slot.turn(|worker| worker.turn_abandon_input_gates(&pending))
-        .await;
+    crate::host_gates::abandon_context_input_gates(&pending.context);
     pending.abandon();
     crate::host_facets::release_root_facets(root, 7, crate::host_facets::RootRelease::Stop)
         .await
@@ -681,6 +707,7 @@ async fn check_erasure_cannot_reopen_source() -> Result<()> {
             id_sc: encode(&StructuredValue::from_json(serde_json::json!("blocked"))?)?,
             props_sc: encode(&StructuredValue::from_json(serde_json::json!({}))?)?,
             parent,
+            closed: Default::default(),
         },
         activation,
     )

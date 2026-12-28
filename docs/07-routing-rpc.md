@@ -19,8 +19,8 @@ flowchart TD
 ```
 
 - **The ownership record decides.** Nodes cache routes to avoid reading it for every
-  call. A cached route is only a hint, and the owner checks itself before it runs
-  anything.
+  call, and keep them while the owner tells them that its lease goes on. A cached route
+  is only a hint, and the owner checks itself before it runs anything.
 - **The caller does not move.** A forwarded call is authenticated between nodes, and
   your code looks the same on every node.
 - **Takeover waits for recovery.** Until the old owner's writes are recovered, calls
@@ -79,6 +79,8 @@ Invocation::CellRpc { method, args } => {
 - Refuse method names that you do not know. Cellar passes every name to your code.
 - `call_with_limits` bounds the size of arguments and results. A result that is too
   large fails after the method ran, so its writes stay.
+- Calls that you start together can arrive in any order. If the order matters, await one
+  before you start the next.
 
 The [RPC example](../examples/rpc/README.md) runs this code.
 

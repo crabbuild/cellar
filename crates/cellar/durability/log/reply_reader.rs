@@ -21,6 +21,8 @@ pub(super) fn spawn(
     read: ReadHalf<LogStreamIo>,
 ) -> anyhow::Result<(Responses, crate::asyncrt::TaskHandle<()>)> {
     let (send, receive) = channel();
+    // The follower answers a burst in one write. Read it the same way.
+    let read = tokio::io::BufReader::new(read);
     let reader = crate::asyncrt::try_spawn(pump(read, send))?;
     Ok((receive, reader))
 }

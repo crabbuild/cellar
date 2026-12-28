@@ -19,6 +19,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::Weak;
 
 use crate::ltx_replication::Replication;
 
@@ -34,17 +35,47 @@ struct FacetRoot {
     /// The root began to stop. Its facets neither open nor delete until the
     /// stop fails before any facet stopped (`resume`): a facet stopped at
     /// this epoch would otherwise restart its lineage inside an epoch its
-    /// eviction sealed, and an open that finished after the stop's snapshot
-    /// would outlive the root.
+    /// eviction sealed.
     stopping: bool,
+    /// The stop has listed the streams that it stops. One that joined them
+    /// later would outlive the root.
+    listed: bool,
     /// Serializes the root's first opens: two activations of one stream
     /// would unlink the file the first one's connection writes.
     opening: Arc<tokio::sync::Mutex<()>>,
+    /// Orders the first opens and the deletions below one name of the root.
+    /// A deletion can take long, so no other name waits for it.
+    changing: HashMap<String, Weak<tokio::sync::Mutex<()>>>,
+}
+
+impl FacetRoot {
+    fn changing(&mut self, names: &[String]) -> anyhow::Result<Arc<tokio::sync::Mutex<()>>> {
+        let name = names.first().context("a facet stream needs a name")?;
+        self.changing.retain(|_, change| change.strong_count() > 0);
+        if let Some(change) = self.changing.get(name).and_then(Weak::upgrade) {
+            return Ok(change);
+        }
+        let change = Arc::default();
+        self.changing.insert(name.clone(), Arc::downgrade(&change));
+        Ok(change)
+    }
 }
 
 /// The facet streams of every resident root on this node.
 #[derive(Clone, Default)]
 pub(crate) struct FacetStreams(Arc<Mutex<HashMap<String, FacetRoot>>>);
+
+/// A root that still opens and deletes facets in this epoch.
+fn resident<'a>(
+    roots: &'a mut HashMap<String, FacetRoot>,
+    root: &str,
+    epoch: u64,
+) -> anyhow::Result<&'a mut FacetRoot> {
+    roots
+        .get_mut(root)
+        .filter(|entry| entry.epoch == epoch && !entry.stopping)
+        .ok_or_else(|| anyhow!("{root} epoch {epoch} is not resident"))
+}
 
 impl FacetStreams {
     /// A root's activation: its facets activate later with `spec`.
@@ -56,7 +87,9 @@ impl FacetStreams {
                 spec: Some(spec.clone()),
                 streams: BTreeSet::new(),
                 stopping: false,
+                listed: false,
                 opening: Arc::default(),
+                changing: HashMap::new(),
             },
         );
     }
@@ -78,38 +111,26 @@ impl FacetStreams {
         }
         let facet = crate::engine_api::facet_cell(root, names);
         let path = db_path(&facet, epoch);
-        let resident = |roots: &HashMap<String, FacetRoot>| {
-            roots
-                .get(root)
-                .filter(|entry| entry.epoch == epoch && !entry.stopping)
-                .map(|entry| {
-                    (
-                        entry.streams.contains(&facet),
-                        entry.spec.clone(),
-                        entry.opening.clone(),
-                    )
-                })
-                .ok_or_else(|| anyhow!("{root} epoch {epoch} is not resident"))
-        };
-        let opening = {
-            let roots = self.0.lock().expect("facet streams poisoned");
-            let (open, _, opening) = resident(&roots)?;
-            if open {
+        let (changing, opening) = {
+            let mut roots = self.0.lock().expect("facet streams poisoned");
+            let entry = resident(&mut roots, root, epoch)?;
+            if entry.streams.contains(&facet) {
                 return Ok((path, false));
             }
-            opening
+            (entry.changing(names)?, entry.opening.clone())
         };
+        let _changing = changing.lock().await;
         let _opening = opening.lock().await;
         if let Some(authority) = authority {
             authority.check()?;
         }
         let spec = {
-            let roots = self.0.lock().expect("facet streams poisoned");
-            let (open, spec, _) = resident(&roots)?;
-            if open {
+            let mut roots = self.0.lock().expect("facet streams poisoned");
+            let entry = resident(&mut roots, root, epoch)?;
+            if entry.streams.contains(&facet) {
                 return Ok((path, false));
             }
-            spec
+            entry.spec.clone()
         };
         let restored = match (replication, spec) {
             (Some(replication), Some(mut spec)) => {
@@ -138,21 +159,15 @@ impl FacetStreams {
                 false
             }
         };
-        if let Some(failure) = authority.and_then(|authority| authority.check().err()) {
-            if let Some(replication) = replication {
-                replication.ltx().discard(&facet, epoch);
-            }
-            return Err(failure);
-        }
         let mut roots = self.0.lock().expect("facet streams poisoned");
-        match roots
+        let stopping = match roots
             .get_mut(root)
-            .filter(|entry| entry.epoch == epoch && !entry.stopping)
+            .filter(|entry| entry.epoch == epoch && !entry.listed)
         {
             Some(entry) => {
                 entry.streams.insert(facet);
+                entry.stopping
             }
-            // The root stopped while the stream activated.
             None => {
                 drop(roots);
                 if let Some(replication) = replication {
@@ -160,14 +175,56 @@ impl FacetStreams {
                 }
                 anyhow::bail!("{root} epoch {epoch} stopped while its facet opened");
             }
+        };
+        drop(roots);
+        // A stop or an abort that came meanwhile refuses this call and keeps
+        // the stream: the stop ends it with the others, and if the stop fails,
+        // the next call finds it. After a clean reload the file is all that
+        // resumes this epoch, so it must not go with the call.
+        anyhow::ensure!(
+            !stopping,
+            "{root} epoch {epoch} began to stop while its facet opened"
+        );
+        if let Some(authority) = authority {
+            authority.check()?;
         }
         Ok((path, restored))
     }
 
+    /// The lock that orders the opens and deletions below one name.
+    fn changing(
+        &self,
+        root: &str,
+        epoch: u64,
+        names: &[String],
+    ) -> anyhow::Result<Arc<tokio::sync::Mutex<()>>> {
+        let mut roots = self.0.lock().expect("facet streams poisoned");
+        resident(&mut roots, root, epoch)?.changing(names)
+    }
+
+    /// Take the resident streams at and below `facet` out of their root.
+    fn take(&self, root: &str, epoch: u64, facet: &str) -> anyhow::Result<Vec<String>> {
+        let below = format!("{facet}/");
+        let mut roots = self.0.lock().expect("facet streams poisoned");
+        let entry = resident(&mut roots, root, epoch)?;
+        let doomed: Vec<String> = entry
+            .streams
+            .iter()
+            .filter(|stream| *stream == facet || stream.starts_with(&below))
+            .cloned()
+            .collect();
+        for stream in &doomed {
+            entry.streams.remove(stream);
+        }
+        Ok(doomed)
+    }
+
     /// Delete a facet's stream and every stream below it, resident or not,
     /// locally and in the bucket. `local` is the facet's local directory.
-    /// Only the root's resident owner deletes: a delete that runs after the
-    /// root moved would remove what the new owner writes.
+    /// Only the root's resident owner deletes, and it leaves the objects of
+    /// later epochs, which a new owner writes if the root moves meanwhile. An
+    /// open below this name that already began finishes first, so its stream
+    /// goes as well.
     pub(crate) async fn delete(
         &self,
         replication: Option<&Replication>,
@@ -176,31 +233,16 @@ impl FacetStreams {
         epoch: u64,
         names: &[String],
     ) -> anyhow::Result<()> {
+        let changing = self.changing(root, epoch, names)?;
+        let _changing = changing.lock().await;
         let facet = crate::engine_api::facet_cell(root, names);
-        let below = format!("{facet}/");
-        let doomed: Vec<String> = {
-            let mut roots = self.0.lock().expect("facet streams poisoned");
-            let entry = roots
-                .get_mut(root)
-                .filter(|entry| entry.epoch == epoch && !entry.stopping)
-                .ok_or_else(|| anyhow!("{root} epoch {epoch} is not resident"))?;
-            let doomed: Vec<String> = entry
-                .streams
-                .iter()
-                .filter(|stream| **stream == facet || stream.starts_with(&below))
-                .cloned()
-                .collect();
-            for stream in &doomed {
-                entry.streams.remove(stream);
-            }
-            doomed
-        };
+        let doomed = self.take(root, epoch, &facet)?;
         match replication {
             Some(replication) => {
                 for stream in &doomed {
                     replication.ltx().delete_local(stream, epoch);
                 }
-                replication.ltx().delete_streams(&facet).await
+                replication.ltx().delete_streams(&facet, epoch).await
             }
             None => {
                 let local = local(&facet);
@@ -228,40 +270,16 @@ impl FacetStreams {
             !names.is_empty(),
             "facet cleanup cannot delete its root stream"
         );
-        let opening = self
-            .0
-            .lock()
-            .expect("facet streams poisoned")
-            .get(root)
-            .filter(|entry| entry.epoch == epoch && !entry.stopping)
-            .map(|entry| entry.opening.clone())
-            .ok_or_else(|| anyhow!("{root} epoch {epoch} is not resident"))?;
-        let _opening = opening.lock().await;
+        let changing = self.changing(root, epoch, names)?;
+        let _changing = changing.lock().await;
         let facet = crate::engine_api::facet_cell(root, names);
-        let below = format!("{facet}/");
-        let doomed = {
-            let mut roots = self.0.lock().expect("facet streams poisoned");
-            let entry = roots
-                .get_mut(root)
-                .filter(|entry| entry.epoch == epoch && !entry.stopping)
-                .ok_or_else(|| anyhow!("{root} epoch {epoch} is not resident"))?;
-            let doomed = entry
-                .streams
-                .iter()
-                .filter(|stream| **stream == facet || stream.starts_with(&below))
-                .cloned()
-                .collect::<Vec<_>>();
-            for stream in &doomed {
-                entry.streams.remove(stream);
-            }
-            doomed
-        };
+        let doomed = self.take(root, epoch, &facet)?;
         match replication {
             Some(replication) => {
                 for stream in &doomed {
                     replication.ltx().delete_local(stream, epoch);
                 }
-                replication.ltx().delete_streams_batch(&facet).await
+                replication.ltx().delete_streams_batch(&facet, epoch).await
             }
             None => {
                 let filesystem = crate::asyncrt::fs();
@@ -274,13 +292,21 @@ impl FacetStreams {
         }
     }
 
-    /// The root begins to stop: see `FacetRoot::stopping`. Answers the
-    /// streams the stop must stop, after which no open can add one.
+    /// The root begins to stop: see `FacetRoot::stopping`.
+    pub(crate) fn begin_stop(&self, root: &str, epoch: u64) {
+        let mut roots = self.0.lock().expect("facet streams poisoned");
+        if let Some(entry) = roots.get_mut(root).filter(|entry| entry.epoch == epoch) {
+            entry.stopping = true;
+        }
+    }
+
+    /// The streams that the root's stop must stop. No open can add one now.
     pub(crate) fn stopping(&self, root: &str, epoch: u64) -> Vec<String> {
         let mut roots = self.0.lock().expect("facet streams poisoned");
         match roots.get_mut(root).filter(|entry| entry.epoch == epoch) {
             Some(entry) => {
                 entry.stopping = true;
+                entry.listed = true;
                 entry.streams.iter().cloned().collect()
             }
             None => Vec::new(),
@@ -313,7 +339,7 @@ impl FacetStreams {
         F: FnMut(String) -> FF,
         FF: std::future::Future<Output = anyhow::Result<()>>,
     {
-        self.stopping(root, epoch);
+        self.begin_stop(root, epoch);
         if root_resident {
             if let Err(error) = stop_root().await {
                 self.resume(root, epoch);
@@ -350,6 +376,7 @@ impl FacetStreams {
             .filter(|entry| entry.epoch == epoch)
         {
             entry.stopping = false;
+            entry.listed = false;
         }
     }
 
@@ -385,5 +412,158 @@ impl FacetStreams {
         if roots.get(root).is_some_and(|entry| entry.epoch == epoch) {
             roots.remove(root);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host_channels::FacetOpenAuthority;
+    use futures_util::FutureExt as _;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    const ROOT: &str = "Account:notes";
+
+    fn names(path: &str) -> Vec<String> {
+        path.split('/').map(String::from).collect()
+    }
+
+    /// Run `work` with a root in epoch one, which keeps its facets below a
+    /// directory of its own.
+    async fn with_root<F>(
+        work: impl FnOnce(FacetStreams, Arc<dyn Fn(&str, u64) -> PathBuf + Send + Sync>) -> F,
+    ) -> anyhow::Result<()>
+    where
+        F: std::future::Future<Output = anyhow::Result<()>>,
+    {
+        let directory = tempfile::tempdir()?;
+        let below = directory.path().to_owned();
+        let place = Arc::new(move |cell: &str, epoch: u64| {
+            below.join(cell).join(format!("{epoch}/cell.sqlite"))
+        });
+        let streams = FacetStreams::default();
+        let spec = cellar_logic::RestoreSpec {
+            epoch: 1,
+            fresh: true,
+            took_over: false,
+            resume_local: false,
+            prior: None,
+        };
+        streams.register(ROOT, &spec);
+        let domain = crate::asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+        let result = domain.run(work(streams, place)).await;
+        domain.shutdown().await;
+        result?
+    }
+
+    /// The restore of a clean reload uses up the file it resumes. No second
+    /// restore can follow in this epoch, so the stream has to stay.
+    #[tokio::test]
+    async fn an_abort_during_the_first_open_leaves_the_stream_for_the_next() -> anyhow::Result<()> {
+        with_root(|streams, place| async move {
+            let checks = AtomicUsize::new(0);
+            let aborted = FacetOpenAuthority {
+                validate: Arc::new(move || {
+                    anyhow::ensure!(checks.fetch_add(1, Ordering::SeqCst) < 2, "aborted");
+                    Ok(())
+                }),
+            };
+            let page = names("page");
+            let refused = streams
+                .open(None, &*place, ROOT, 1, &page, Some(&aborted))
+                .await;
+            assert_eq!(refused.unwrap_err().to_string(), "aborted");
+            let stream = crate::engine_api::facet_cell(ROOT, &page);
+            assert_eq!(streams.stopping(ROOT, 1), [stream]);
+            Ok(())
+        })
+        .await
+    }
+
+    /// The stop ends a stream whose open it met, or keeps it if the stop fails.
+    /// Only after it listed the streams that it ends, the open has to undo its
+    /// work.
+    #[tokio::test]
+    async fn an_open_that_meets_a_stop_leaves_its_stream_to_the_stop() -> anyhow::Result<()> {
+        use crate::sdk::{ReplicaStorage, ReplicaStorageOptions, ReplicationOptions};
+        use object_store::memory::InMemory;
+        use object_store::throttle::{ThrottleConfig, ThrottledStore};
+        let directory = tempfile::tempdir()?;
+        let place = |cell: &str, epoch: u64| {
+            let below = format!("{cell}/ltx/e{epoch}/db.sqlite");
+            directory.path().join(below)
+        };
+        let work = async {
+            // The open waits here while the root begins to stop.
+            let slow = ThrottleConfig {
+                wait_list_per_call: std::time::Duration::from_millis(50),
+                ..Default::default()
+            };
+            let replication = Replication::start(
+                directory.path(),
+                ReplicaStorage::new(
+                    Arc::new(ThrottledStore::new(InMemory::new(), slow)),
+                    ReplicaStorageOptions::default(),
+                )?,
+                ReplicationOptions {
+                    flush_interval: std::time::Duration::ZERO,
+                    compaction: None,
+                    ..Default::default()
+                },
+            )?;
+            let page = names("page");
+            for listed in [false, true] {
+                let root = format!("Account:{listed}");
+                let stream = crate::engine_api::facet_cell(&root, &page);
+                let streams = FacetStreams::default();
+                let spec = cellar_logic::RestoreSpec {
+                    epoch: 2,
+                    fresh: false,
+                    took_over: false,
+                    resume_local: false,
+                    prior: None,
+                };
+                streams.register(&root, &spec);
+                let open = || streams.open(Some(&replication), place, &root, 2, &page, None);
+                let mut first = Box::pin(open());
+                assert!((&mut first).now_or_never().is_none());
+                streams.begin_stop(&root, 2);
+                if listed {
+                    assert!(streams.stopping(&root, 2).is_empty());
+                }
+                assert!(first.await.is_err());
+                assert_eq!(replication.ltx().is_resident(&stream, 2), !listed);
+                assert!(open().await.is_err());
+                let kept: Vec<_> = (!listed).then_some(stream).into_iter().collect();
+                assert_eq!(streams.stopping(&root, 2), kept);
+                streams.resume(&root, 2);
+                assert_eq!(streams.resident(&root, 2), kept);
+                if !listed {
+                    open().await?;
+                }
+            }
+            anyhow::Ok(())
+        };
+        let domain = crate::asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+        let result = domain.run(work).await;
+        domain.shutdown().await;
+        result?
+    }
+
+    #[tokio::test]
+    async fn a_deletion_holds_up_no_facet_of_another_name() -> anyhow::Result<()> {
+        with_root(|streams, place| async move {
+            let (page, inner, other) = (names("page"), names("page/inner"), names("other"));
+            let change = streams.changing(ROOT, 1, &page)?;
+            let deleting = change.lock().await;
+            let mut below = Box::pin(streams.open(None, &*place, ROOT, 1, &inner, None));
+            assert!((&mut below).now_or_never().is_none());
+            streams.open(None, &*place, ROOT, 1, &other, None).await?;
+            drop(deleting);
+            below.await?;
+            Ok(())
+        })
+        .await
     }
 }

@@ -1,11 +1,15 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! One immutable, flat 9P2000.L export. Paths never reach a host filesystem.
+//! A single flat 9P2000.L export. Guest names never reach a host filesystem.
+use super::share::{self, File, Files};
 use crate::Validation;
 use anyhow::{ensure, Result};
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
 
 const LIMIT: usize = 64 << 10;
 const ROOT: usize = 0;
@@ -16,7 +20,10 @@ const UNSUPPORTED: u32 = 95;
 
 #[derive(Clone)]
 pub(in crate::unkernel) struct Input {
-    files: Arc<[(String, Bytes)]>,
+    files: Arc<Mutex<Files>>,
+    pub(in crate::unkernel) writable: bool,
+    create: bool,
+    pub(in crate::unkernel) live: bool,
     pub(in crate::unkernel) digest: [u8; 32],
 }
 
@@ -46,9 +53,65 @@ impl Input {
             digest.update(contents);
         }
         Ok(Self {
-            files: sorted.into_iter().collect(),
+            files: Arc::new(Mutex::new(
+                sorted
+                    .into_iter()
+                    .map(|(n, b)| (n, File::Frozen(b)))
+                    .collect(),
+            )),
+            writable: false,
+            create: false,
+            live: false,
             digest: digest.finalize().into(),
         })
+    }
+
+    pub(in crate::unkernel) fn private(files: Vec<(String, Vec<u8>)>) -> Result<Self> {
+        let mut budget = share::MAX;
+        ensure!(files.len() <= 128, Validation);
+        for (name, bytes) in &files {
+            ensure!(share::valid(name), Validation);
+            budget = budget.checked_sub(bytes.len()).ok_or(Validation)?;
+        }
+        Ok(Self {
+            files: Arc::new(Mutex::new(
+                files
+                    .into_iter()
+                    .map(|(name, b)| (name, File::Private(b)))
+                    .collect(),
+            )),
+            writable: true,
+            create: true,
+            live: false,
+            digest: [0; 32],
+        })
+    }
+
+    #[cfg(unix)]
+    pub(in crate::unkernel) fn live(
+        root: &std::fs::File,
+        names: &[String],
+        writable: bool,
+    ) -> Result<Self> {
+        Ok(Self {
+            files: Arc::new(Mutex::new(share::grant(root, names, writable)?)),
+            writable,
+            create: false,
+            live: true,
+            digest: [0; 32],
+        })
+    }
+
+    pub(in crate::unkernel) fn contents(&self) -> Result<Vec<(String, Vec<u8>)>> {
+        ensure!(self.create, Validation);
+        let mut files = self.files.lock().unwrap();
+        std::mem::take(&mut *files)
+            .into_iter()
+            .map(|(name, file)| match file {
+                File::Private(data) => Ok((name, data)),
+                _ => anyhow::bail!(Validation),
+            })
+            .collect()
     }
 }
 
@@ -195,7 +258,9 @@ impl Server {
         }
         let fid = input.word()?;
         let id = *self.fids.get(&fid).ok_or(NOT_FOUND)?;
-        let files = &self.input.files;
+        let directory = self.input.files.clone();
+        let mut files = directory.lock().unwrap();
+        let writable = self.input.writable;
         match kind {
             110 => {
                 // Twalk
@@ -206,8 +271,9 @@ impl Server {
                     1 if id == ROOT => {
                         let name = input.text()?;
                         files
-                            .binary_search_by(|entry| entry.0.as_str().cmp(name))
-                            .map_err(|_| NOT_FOUND)?
+                            .iter()
+                            .position(|entry| entry.0 == name)
+                            .ok_or(NOT_FOUND)?
                             + 1
                     }
                     _ => return Err(NOT_FOUND),
@@ -225,9 +291,19 @@ impl Server {
             24 => {
                 // Tgetattr, Linux basic attributes
                 let (mode, len) = if id == ROOT {
-                    (0o40555u32, 0u64)
+                    (
+                        if self.input.create {
+                            0o40700u32
+                        } else {
+                            0o40555u32
+                        },
+                        0u64,
+                    )
                 } else {
-                    (0o100444, files[id - 1].1.len() as u64)
+                    (
+                        if writable { 0o100600 } else { 0o100444 },
+                        files[id - 1].1.len().map_err(|_| 5u32)? as u64,
+                    )
                 };
                 out.extend(0x7ffu64.to_le_bytes());
                 qid(out, id);
@@ -256,8 +332,12 @@ impl Server {
             }
             12 => {
                 // Tlopen
-                if input.word()? & (3 | 0o100 | 0o1000 | 0o2000) != 0 {
+                let flags = input.word()?;
+                if flags & (3 | 0o100 | 0o1000 | 0o2000) != 0 && (!writable || id == ROOT) {
                     return Err(READ_ONLY);
+                }
+                if flags & 0o1000 != 0 {
+                    share::change(&mut files, id - 1, 0, None).map_err(|_| 5u32)?;
                 }
                 qid(out, id);
                 out.extend(0u32.to_le_bytes());
@@ -265,10 +345,59 @@ impl Server {
             116 if id != ROOT => {
                 // Tread
                 let (offset, count) = input.range(self.limit)?;
-                let bytes = files[id - 1].1.get(offset..).unwrap_or_default();
-                let n = bytes.len().min(count);
-                out.extend((n as u32).to_le_bytes());
-                out.extend(&bytes[..n]);
+                let bytes = files[id - 1].1.read(offset, count).map_err(|_| 5u32)?;
+                out.extend((bytes.len() as u32).to_le_bytes());
+                out.extend(bytes);
+            }
+            14 if self.input.create && id == ROOT => {
+                // Tlcreate creates a regular file and retargets this fid.
+                let name = input.text()?;
+                let _flags = input.word()?;
+                let mode = input.word()?;
+                let _gid = input.word()?;
+                if !share::valid(name)
+                    || files.len() >= 128
+                    || !input.0.is_empty()
+                    || mode & 0o170000 != 0 && mode & 0o170000 != 0o100000
+                {
+                    return Err(INVALID);
+                }
+                if files.iter().any(|(n, _)| n == name) {
+                    return Err(17);
+                }
+                files.push((name.to_owned(), File::Private(Vec::new())));
+                self.fids.insert(fid, files.len());
+                qid(out, files.len());
+                out.extend(0u32.to_le_bytes());
+            }
+            118 if writable && id != ROOT => {
+                let (offset, count) = input.range(self.limit)?;
+                if input.0.len() != count {
+                    return Err(INVALID);
+                }
+                share::change(&mut files, id - 1, offset, Some(input.0)).map_err(|_| 28u32)?;
+                out.extend((count as u32).to_le_bytes());
+            }
+            26 if writable && id != ROOT => {
+                // Tsetattr. Support size and the accompanying kernel time hints.
+                let mask = input.word()?;
+                input.take(12)?;
+                let len = u64::from_le_bytes(input.take(8)?.try_into().map_err(|_| INVALID)?);
+                input.take(32)?;
+                if mask & 8 == 0 || mask & !0x78 != 0 || !input.0.is_empty() {
+                    return Err(UNSUPPORTED);
+                }
+                share::change(
+                    &mut files,
+                    id - 1,
+                    usize::try_from(len).map_err(|_| INVALID)?,
+                    None,
+                )
+                .map_err(|_| 28u32)?;
+            }
+            50 if writable && id != ROOT => {
+                input.word()?;
+                files[id - 1].1.sync().map_err(|_| 5u32)?;
             }
             40 if id == ROOT => {
                 // Treaddir
@@ -291,10 +420,10 @@ impl Server {
                 // Tstatfs
                 out.extend(0x01021997u32.to_le_bytes());
                 out.extend(4096u32.to_le_bytes());
-                let blocks: u64 = files
-                    .iter()
-                    .map(|(_, data)| data.len().div_ceil(4096) as u64)
-                    .sum();
+                let mut blocks = 0u64;
+                for (_, file) in files.iter() {
+                    blocks += file.len().map_err(|_| 5u32)?.div_ceil(4096) as u64;
+                }
                 for v in [blocks, 0, 0, files.len() as u64 + 1, 0, 1] {
                     out.extend(v.to_le_bytes());
                 }

@@ -307,7 +307,7 @@ def run(args):
         str(p.relative_to(ROOT)): checksum(p) for p in ROOT.rglob("*")
         if p.is_file() and p.suffix in {".go", ".rs", ".py", ".js", ".json", ".sh", ".yaml"}
     }
-    with laboratory(args, meta, ROOT / "primitives") as lab:
+    with laboratory(args, meta, ROOT / "workloads") as lab:
         save(args.out / "manifest.json", meta)
         files = {"manifest.json": checksum(args.out / "manifest.json")}
         for spec in meta["plan"]:

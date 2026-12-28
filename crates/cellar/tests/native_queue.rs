@@ -196,6 +196,13 @@ async fn worker(context: Context, invocation: Invocation, signals: Arc<Signals>)
                 assert!(error.to_string().contains("wake-entry gate"));
                 return Ok(response(json!("wake failure checked")));
             }
+            if request.url.ends_with("/later") {
+                let sent = context
+                    .queue("GROUP")?
+                    .send(&context, Body::Text("later".into()), Default::default())
+                    .await?;
+                return Ok(response(json!(sent.metrics.backlog_count as i64)));
+            }
             if request.url.ends_with("/two") {
                 producer
                     .send_batch(
@@ -390,6 +397,17 @@ fn database(directory: &std::path::Path, queue: &str) -> std::path::PathBuf {
     directory.join(scope(queue)).join("ltx/e1/db.sqlite")
 }
 
+/// Every installation of an alarm draws a new generation.
+fn alarm_generation(directory: &std::path::Path, queue: &str) -> Result<i64> {
+    Ok(
+        rusqlite::Connection::open(database(directory, queue))?.query_row(
+            "SELECT generation FROM __sys_cell_alarm",
+            [],
+            |row| row.get(0),
+        )?,
+    )
+}
+
 fn dummy() -> QueueBatch {
     QueueBatch {
         queue: Q.into(),
@@ -450,7 +468,7 @@ async fn run() -> Result<()> {
         RuntimeOptions {
             data_dir: data.clone(),
             replication: None,
-            wake: Some(flusher),
+            wake: Some(flusher.clone()),
             alarm_observer: Arc::new(|_, _| {}),
             node: "test".into(),
             region: "test".into(),
@@ -849,18 +867,30 @@ async fn run() -> Result<()> {
         "producer acknowledgement must publish a wake entry"
     );
     operator(&runtime, GROUP, json!({"op":"purge"})).await?;
+    // The entry of an earlier send would find the next alarm too.
+    flusher.forget(&scope(GROUP), u64::MAX);
     let db = rusqlite::Connection::open(&bucket_path)?;
     db.execute_batch("CREATE TRIGGER refuse_wake BEFORE INSERT ON __sys_local_objects BEGIN SELECT RAISE(FAIL,'injected wake PUT failure'); END;")?;
     assert_eq!(
         call_worker(&runtime, "wake-failure").await?,
         "wake failure checked"
     );
+    let objects = bucket.list("").await?.len();
     db.execute_batch("DROP TRIGGER refuse_wake")?;
     assert_eq!(
         operator(&runtime, GROUP, json!({"op":"info"})).await?["stored"],
         1,
         "failed discovery acknowledgement must retain its committed message"
     );
+    // The alarm of that message serves the next ones too. The first event after
+    // the refusal publishes its entry, and later messages need no other.
+    let installed = alarm_generation(&data, GROUP)?;
+    assert_eq!(bucket.list("").await?.len(), objects + 1);
+    for stored in 2..=3 {
+        assert_eq!(call_worker(&runtime, "later").await?, stored);
+        assert_eq!(alarm_generation(&data, GROUP)?, installed);
+        assert_eq!(bucket.list("").await?.len(), objects + 1);
+    }
     // Time fixtures are installed only while the cell is retired. Visibility
     // must expire immediately, before bounded alarm reclamation finishes.
     runtime.swap_out_cell(&scope(GROUP), 1).await?;

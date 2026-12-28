@@ -90,6 +90,27 @@ async fn quotas_follow_the_last_native_owner_and_remove_peer_entries() -> anyhow
 }
 
 #[tokio::test]
+async fn default_quotas_admit_a_thousand_calls_from_two_peers() -> anyhow::Result<()> {
+    let domain = crate::asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+    domain
+        .run(async {
+            let services = crate::asyncrt::services();
+            let call = |index: usize| {
+                let peer = ["first", "second"][index % 2];
+                services.admit_rpc_tunnel(peer)?.request()
+            };
+            let calls: Option<Vec<_>> = (0..1000).map(call).collect();
+            assert!(calls.is_some(), "{:?}", services.inbound_rpc_usage());
+            assert_eq!(services.inbound_rpc_usage().active_requests, 1000);
+            drop(calls);
+            assert_eq!(services.inbound_rpc_usage(), Usage::default());
+        })
+        .await?;
+    domain.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn active_work_prevents_idle_retirement_until_its_last_owner_drops() -> anyhow::Result<()> {
     let domain = crate::asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
     domain.services().configure_runtime(RuntimePolicy {
