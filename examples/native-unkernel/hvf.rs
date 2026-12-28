@@ -12,6 +12,10 @@ use host::{Host, CLASS};
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
 
+const RAM_MIB: usize = 256;
+const LIVE_MIB: usize = RAM_MIB + 32; // HVF shadow page tables
+const CHECKPOINT_MIB: usize = 128;
+
 struct Probe(Arc<Unkernel>, Arc<Image>, usize);
 
 impl Cell for Probe {
@@ -49,6 +53,8 @@ impl Cell for Probe {
                 );
                 exits.push(n);
             }
+            let live = self.0.resource_usage().context("missing governor")?;
+            ensure!(live.peak_memory_bytes == LIVE_MIB << 20 && live.memory_bytes == 0);
             // The only copy of this data is in guest tmpfs. Retire the
             // VM before every restore so warm reuse cannot satisfy the test.
             let before = self.1.native_syscalls();
@@ -77,12 +83,19 @@ impl Cell for Probe {
             let durable_exits = self.1.native_syscalls() - before;
             ensure!(durable_exits > 0 && self.0.active_guests() == 0);
             let usage = self.0.resource_usage().context("missing governor")?;
-            ensure!(usage.peak_memory_bytes == 288 << 20 && usage.memory_bytes == 0);
+            ensure!(usage.peak_memory_bytes > live.peak_memory_bytes);
+            ensure!(usage.peak_memory_bytes <= (LIVE_MIB + CHECKPOINT_MIB) << 20);
+            ensure!(
+                usage.peak_checkpoint_bytes > 0
+                    && usage.peak_checkpoint_bytes <= CHECKPOINT_MIB << 20
+            );
+            ensure!(usage.memory_bytes == 0 && usage.checkpoint_bytes == 0);
             ensure!(usage.guests == 0 && usage.vcpus == 0);
             Ok(Output::Http(
                 Response::from_json(
                     &json!({"engine":"hvf","syscall_exits":exits,"durable_syscall_exits":durable_exits,"boot_run_retire_us":elapsed,
-                        "cache_hit": self.1.cache_hit(), "peak_reserved_bytes": usage.peak_memory_bytes}),
+                        "cache_hit": self.1.cache_hit(), "live_reserved_bytes": live.peak_memory_bytes,
+                        "peak_checkpoint_bytes": usage.peak_checkpoint_bytes, "peak_reserved_bytes": usage.peak_memory_bytes}),
                 )?
                 .into_http(&ctx)?,
             ))
@@ -113,8 +126,13 @@ fn main() -> Result<()> {
     let cfg = Config::wasmtime(CLASS, image.clone(), Ownership::LocalChecksAndExpiry)?
         .checkpoint_key([37; 32])
         .workspace_idle_timeout(Duration::ZERO)?
-        .limits(1, 256, Duration::from_secs(90))?
-        .resource_limits(RuntimeLimits::default().total_memory_mib(288).max_vcpus(1))?;
+        .limits(1, RAM_MIB as u32, Duration::from_secs(90))?
+        .resource_limits(
+            RuntimeLimits::default()
+                .total_memory_mib(LIVE_MIB + CHECKPOINT_MIB)
+                .checkpoint_memory_mib(CHECKPOINT_MIB)
+                .max_vcpus(1),
+        )?;
     let runtime = Arc::new(Unkernel::new(cfg));
     let directory = tempfile::tempdir()?;
     let result = tokio::runtime::Builder::new_multi_thread()
