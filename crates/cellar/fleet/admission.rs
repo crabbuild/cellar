@@ -356,8 +356,10 @@ pub(crate) async fn verify(bucket: &Bucket, wire: &NodeLeaseWire) -> Result<()> 
     )?;
     ensure!(request.binding == *binding, "invalid reservation identity");
     if log.state != "sealed" {
-        for (target, disk) in &binding.targets {
-            let (state, _) = Registry::read(bucket, target, disk, policy).await?;
+        // A follower checks this with every append, while the leader waits.
+        let targets = binding.targets.iter();
+        let reads = targets.map(|(target, disk)| Registry::read(bucket, target, disk, policy));
+        for (state, _) in futures_util::future::try_join_all(reads).await? {
             ensure!(
                 state.incoming.get(&binding.intent) == Some(&request),
                 "missing incoming reservation"

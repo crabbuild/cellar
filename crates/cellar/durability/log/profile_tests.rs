@@ -1,20 +1,32 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+use super::super::{AppendReq, Entry, FollowerStore};
 use super::*;
+use crate::ownership_store::{now_ms, NodeLogWire};
+use futures_util::stream::BoxStream;
+use object_store::path::Path;
+use object_store::{GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore};
+use object_store::{PutMultipartOptions, PutOptions, PutPayload, PutResult};
 
 fn deployment() -> anyhow::Result<(Profile, NodeLeaseWire)> {
+    deployment_of(&["b"])
+}
+
+/// Node "a" with these followers, and the lease of node "b".
+fn deployment_of(followers: &[&str]) -> anyhow::Result<(Profile, NodeLeaseWire)> {
+    let width = followers.len();
     let policy = FleetDurabilityPolicy {
         revision: 1,
-        minimum_followers: 1,
-        target_followers: 1,
+        minimum_followers: width,
+        target_followers: width,
         distinct_zones: true,
         observation_ms: 50,
         max_rows: 10,
         max_bytes: 1024,
         max_age_ms: 100,
-        nodes: ["a", "b"]
-            .into_iter()
+        nodes: std::iter::once(&"a")
+            .chain(followers)
             .enumerate()
-            .map(|(i, n)| {
+            .map(|(i, &n)| {
                 (
                     n.into(),
                     FleetDisk {
@@ -30,7 +42,7 @@ fn deployment() -> anyhow::Result<(Profile, NodeLeaseWire)> {
     let profile = Profile {
         digest: policy.digest()?,
         policy,
-        followers: FollowerPolicy::new(1, 1).unwrap(),
+        followers: FollowerPolicy::new(width, width).unwrap(),
         spool: Default::default(),
         receiver: Default::default(),
         commit_buffers: crate::replication_work::Pool::new(1),
@@ -49,6 +61,168 @@ fn deployment() -> anyhow::Result<(Profile, NodeLeaseWire)> {
         load: Default::default(),
     };
     Ok((profile, lease))
+}
+
+/// Open epoch 7 of node "a"'s log in this bucket. Returns the name under which
+/// "a" leads it.
+async fn open_log(bucket: &Bucket, followers: &[&str]) -> anyhow::Result<(Arc<Profile>, String)> {
+    let (mut profile, mut lease) = deployment_of(followers)?;
+    profile.policy.observation_ms = 60_000;
+    profile.digest = profile.policy.digest()?;
+    profile.commit_buffers = crate::replication_work::Pool::new(1 << 20);
+    profile.policy.provision(bucket).await?;
+    lease.profile = Some(profile.digest.clone());
+    lease.expires_ms = u64::MAX;
+    lease.load.sampled_ms = now_ms();
+    let lease_of = |node: &str| {
+        let mut lease = lease.clone();
+        lease.node = node.into();
+        lease.lineage = profile.policy.nodes[node].disk.clone();
+        lease
+    };
+    let mut owner = lease_of("a");
+    for lease in followers.iter().map(|node| lease_of(node)) {
+        let key = format!("nodes/{}.json", lease.node);
+        bucket.put(&key, serde_json::to_vec(&lease)?).await?;
+    }
+    bucket
+        .put("nodes/a.json", serde_json::to_vec(&owner)?)
+        .await?;
+    let mut log = NodeLogWire {
+        epoch: 7,
+        state: "open".into(),
+        ensemble: followers.iter().map(|&node| node.into()).collect(),
+        binding: None,
+        tiered: 0,
+        may_have_fleet_acks: false,
+        claimant: None,
+        claimed_ms: None,
+    };
+    crate::fleet_admission::prepare(bucket, &profile, "a", &owner.generation, &mut log).await?;
+    owner.log = Some(log);
+    bucket
+        .put("nodes/a.json", serde_json::to_vec(&owner)?)
+        .await?;
+    let leader = format!("a/{}/{}", owner.lineage, owner.generation);
+    Ok((Arc::new(profile), leader))
+}
+
+fn frame(leader: &str, seq: u64) -> AppendReq {
+    AppendReq {
+        leader: leader.into(),
+        epoch: 7,
+        truncate_to: 0,
+        entries: vec![Entry {
+            seq,
+            cell: "cell".into(),
+            cell_epoch: 1,
+            txid: seq,
+            bytes: vec![7; 100],
+        }],
+    }
+}
+
+/// A store that notes what is read. It answers the read of a disk's admission
+/// record only when it has a second one to answer.
+#[derive(Debug)]
+struct PairedReads {
+    store: Arc<dyn ObjectStore>,
+    paths: std::sync::Mutex<Vec<String>>,
+    pair: tokio::sync::Barrier,
+}
+
+impl std::fmt::Display for PairedReads {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("paired reads")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for PairedReads {
+    async fn put_opts(
+        &self,
+        path: &Path,
+        payload: PutPayload,
+        options: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        self.store.put_opts(path, payload, options).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        path: &Path,
+        options: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.store.put_multipart_opts(path, options).await
+    }
+
+    async fn get_opts(&self, path: &Path, options: GetOptions) -> object_store::Result<GetResult> {
+        self.paths.lock().unwrap().push(path.to_string());
+        if path.as_ref().starts_with("fleet/incoming/") {
+            self.pair.wait().await;
+        }
+        self.store.get_opts(path, options).await
+    }
+
+    async fn delete(&self, path: &Path) -> object_store::Result<()> {
+        self.store.delete(path).await
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.store.list(prefix)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        self.store.list_with_delimiter(prefix).await
+    }
+
+    async fn copy(&self, from: &Path, to: &Path) -> object_store::Result<()> {
+        self.store.copy(from, to).await
+    }
+
+    async fn copy_if_not_exists(&self, from: &Path, to: &Path) -> object_store::Result<()> {
+        self.store.copy_if_not_exists(from, to).await
+    }
+}
+
+/// The leader gives a follower a fixed time for an append, and closes the
+/// ensemble when it passes. The first append of an epoch must not need more
+/// round trips to a slow store than every other one.
+#[tokio::test]
+async fn an_append_reads_the_record_of_its_leader_once() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let domain = crate::sdk::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let result = domain
+        .run(async {
+            let mut bucket = Bucket::open_dev(&directory.path().join("objects.sqlite"))?;
+            let (profile, leader) = open_log(&bucket, &["b", "c"]).await?;
+            let reads = Arc::new(PairedReads {
+                store: bucket.store.clone(),
+                paths: Default::default(),
+                pair: tokio::sync::Barrier::new(2),
+            });
+            bucket.store = reads.clone();
+            let store = FollowerStore::new(directory.path(), Some(Arc::new(bucket)), "b")
+                .with_profile(Some(&profile));
+            let disk =
+                |node: &str| format!("fleet/incoming/{}.json", profile.policy.nodes[node].disk);
+            let expected = [disk("b"), disk("c"), "nodes/a.json".into()];
+            for seq in 1..=2 {
+                let appended = store.append(frame(&leader, seq));
+                let limit = std::time::Duration::from_secs(10);
+                let answer = crate::asyncrt::timeout(limit, appended)
+                    .await
+                    .context("the admission records were read one after another")?;
+                assert!(answer.ok);
+                let mut paths = std::mem::take(&mut *reads.paths.lock().unwrap());
+                paths.sort();
+                assert_eq!(paths, expected);
+            }
+            anyhow::Ok(())
+        })
+        .await;
+    domain.shutdown().await;
+    result?
 }
 
 #[test]
@@ -78,63 +252,17 @@ fn protected_fleet_excludes_stale_topology_and_reused_disk_names() -> anyhow::Re
 
 #[tokio::test]
 async fn an_append_that_failed_leaves_its_room_to_others() -> anyhow::Result<()> {
-    use super::super::{AppendReq, Entry, FollowerStore, STAGED_BATCH};
-    use crate::ownership_store::{now_ms, NodeLogWire};
+    use super::super::STAGED_BATCH;
     use cellar_ltx::{DirectFileSystem, FileSystem as _};
     let directory = tempfile::tempdir()?;
     let domain = crate::sdk::ExecutionDomain::new(tokio::runtime::Handle::current());
     let result = domain
         .run(async {
             let bucket = Arc::new(Bucket::open_dev(&directory.path().join("objects.sqlite"))?);
-            let (mut profile, mut follower) = deployment()?;
-            profile.policy.observation_ms = 60_000;
-            profile.digest = profile.policy.digest()?;
-            profile.commit_buffers = crate::replication_work::Pool::new(1 << 20);
-            profile.policy.provision(&bucket).await?;
-            follower.profile = Some(profile.digest.clone());
-            follower.expires_ms = u64::MAX;
-            follower.load.sampled_ms = now_ms();
-            let mut owner = follower.clone();
-            owner.node = "a".into();
-            owner.lineage = profile.policy.nodes["a"].disk.clone();
-            for lease in [&follower, &owner] {
-                let key = format!("nodes/{}.json", lease.node);
-                bucket.put(&key, serde_json::to_vec(lease)?).await?;
-            }
-            let mut log = NodeLogWire {
-                epoch: 7,
-                state: "open".into(),
-                ensemble: vec!["b".into()],
-                binding: None,
-                tiered: 0,
-                may_have_fleet_acks: false,
-                claimant: None,
-                claimed_ms: None,
-            };
-            let generation = &owner.generation;
-            crate::fleet_admission::prepare(&bucket, &profile, "a", generation, &mut log).await?;
-            owner.log = Some(log);
-            bucket
-                .put("nodes/a.json", serde_json::to_vec(&owner)?)
-                .await?;
-            let leader = format!("a/{}/{}", owner.lineage, owner.generation);
-            let profile = Arc::new(profile);
+            let (profile, leader) = open_log(&bucket, &["b"]).await?;
             let store = FollowerStore::new(directory.path(), Some(bucket), "b")
                 .with_profile(Some(&profile));
-            let append = |seq| {
-                store.append(AppendReq {
-                    leader: leader.clone(),
-                    epoch: 7,
-                    truncate_to: 0,
-                    entries: vec![Entry {
-                        seq,
-                        cell: "cell".into(),
-                        cell_epoch: 1,
-                        txid: seq,
-                        bytes: vec![7; 100],
-                    }],
-                })
-            };
+            let append = |seq| store.append(frame(&leader, seq));
             let files = || profile.spool.lock().unwrap().sample()["files"].clone();
             assert!(append(1).await.ok);
             assert_eq!(files(), 1);
@@ -167,7 +295,6 @@ async fn protected_fleet_freeze_races_delayed_publication_and_requires_exclusion
         FleetClient, RaftStopProof, RetirementRequest, StopMode, StopProof, StopReceipt,
     };
     use crate::fleet_admission::{self as admission, Registry};
-    use crate::ownership_store::NodeLogWire;
     let directory = tempfile::tempdir()?;
     let domain = crate::sdk::ExecutionDomain::new(tokio::runtime::Handle::current());
     let result = domain

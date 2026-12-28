@@ -2224,14 +2224,22 @@ impl FollowerStore {
     /// stream announcing an epoch is not authority: a fenced leader could
     /// invent one above our seal mark and talk past the fence, so the view
     /// change is verified against the leader's folded node lease before any entry at
-    /// the new epoch is accepted.
-    async fn adopt(&self, leader: &str, epoch: u64, first_seq: u64) -> bool {
-        let Some(bucket) = &self.bucket else {
-            return false;
-        };
-        let record = match read_record(bucket, leader).await {
-            Ok(Some(folded)) => folded.record,
-            _ => return false,
+    /// the new epoch is accepted. `checked` is that record if this append has
+    /// read it already: the leader waits for every read of a slow store.
+    async fn adopt(
+        &self,
+        leader: &str,
+        epoch: u64,
+        first_seq: u64,
+        checked: Option<log_tier::LogRecord>,
+    ) -> bool {
+        let record = match (checked, &self.bucket) {
+            (Some(record), _) => record,
+            (None, Some(bucket)) => match read_record(bucket, leader).await {
+                Ok(Some(folded)) => folded.record,
+                _ => return false,
+            },
+            (None, None) => return false,
         };
         let member = record.ensemble.contains(&self.node);
         let Ok(state) = self.load(leader) else {
@@ -2378,14 +2386,18 @@ impl FollowerStore {
         };
         // The folded lease binds the digest to this exact owner session
         // and epoch. Recheck even on the fast path for an adopted fragment.
+        let mut checked = None;
         if let Some(profile) = &self.profile {
-            let accepted = match &self.bucket {
-                Some(bucket) => {
-                    matches!(read_record(bucket,&leader).await,Ok(Some(ref folded)) if leader.contains('/') && profile.accepts(folded,&self.node,epoch))
+            let folded = match &self.bucket {
+                Some(bucket) if leader.contains('/') => {
+                    read_record(bucket, &leader).await.ok().flatten()
                 }
-                None => false,
+                _ => None,
             };
-            if !accepted {
+            checked = folded
+                .filter(|folded| profile.accepts(folded, &self.node, epoch))
+                .map(|folded| folded.record);
+            if checked.is_none() {
                 return refusals(frames.len(), FollowerState::default());
             }
         }
@@ -2416,7 +2428,7 @@ impl FollowerStore {
                 .map(|entry| entry.seq)
                 .next()
                 .unwrap_or(0);
-            if !self.adopt(&leader, epoch, first).await {
+            if !self.adopt(&leader, epoch, first, checked).await {
                 // A refusal here degrades the leader to bucket acks; the
                 // silent version cost the lab an unattributed 85 s window.
                 warn!(
@@ -6822,7 +6834,14 @@ impl NodeLogManager {
                 }
                 // Deactivate first: acks fall to the bucket and pacing
                 // stops, so the drain below converges.
-                current.degraded.store(true, Ordering::SeqCst);
+                if !current.degraded.swap(true, Ordering::SeqCst) {
+                    info!(
+                        epoch = current.epoch,
+                        members = current.members.len(),
+                        eligible = members.len(),
+                        "log ensemble no longer current; acks ride the bucket until its successor opens"
+                    );
+                }
                 self.ltx.wake_bucket();
                 // The reconfiguration barrier is a core decision: a batch
                 // between capture and credit is invisible to the coverage
