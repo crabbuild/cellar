@@ -696,7 +696,7 @@ impl NativeWorker {
     fn start(&mut self, start: Start) -> (Option<InFlight>, Vec<Op>) {
         let _clock = cellar_native::web::WallClockGuard::enter(primitive_wall_ms);
         let Start {
-            mut verified_name,
+            verified_name,
             rpc_cancellation,
             rpc_deadline_ms,
             authority,
@@ -742,31 +742,32 @@ impl NativeWorker {
                 activation.resources.failure.lock().unwrap().is_some()
             });
             if failed {
-                // An activation reset can invalidate the prior turn's view.
-                verified_name = None;
                 self.retire_facet_descendants(scope);
                 let old = self.activations.remove(scope).expect("reset activation");
                 retire_activation(&old);
                 self.instances.remove(scope);
                 old.drain_resources();
                 storage::reset_native_resources(scope);
-                let (source_generation, source_closed, erasure_closed) =
-                    match storage::outbox_control::source_admission(scope).and_then(
-                        |(generation, closed)| {
-                            Ok((
-                                generation,
-                                closed,
-                                storage::sandbox_erasure::load(scope)?.is_some(),
-                            ))
-                        },
-                    ) {
-                        Ok(value) => value,
-                        Err(error) => {
-                            self.activations.insert(scope.clone(), old);
-                            answer.fail(error);
-                            return (None, Vec::new());
-                        }
-                    };
+                // The name of this event can be in what the reset rolled back.
+                let named = verified_name
+                    .as_deref()
+                    .map_or(Ok(()), |name| storage::set_actor_name(scope, name));
+                let (source_generation, source_closed, erasure_closed) = match named
+                    .and_then(|()| storage::outbox_control::source_admission(scope))
+                    .and_then(|(generation, closed)| {
+                        Ok((
+                            generation,
+                            closed,
+                            storage::sandbox_erasure::load(scope)?.is_some(),
+                        ))
+                    }) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        self.activations.insert(scope.clone(), old);
+                        answer.fail(error);
+                        return (None, Vec::new());
+                    }
+                };
                 let resources = crate::application::storage::Resources::default();
                 resources
                     .source_generation

@@ -75,13 +75,17 @@ impl Cell for Ledger {
 
 type Reply = oneshot::Receiver<Result<HttpResponse>>;
 
-fn begin(worker: &mut NativeWorker, path: &str) -> (Option<InFlight>, Vec<Op>, Reply) {
+fn begin(
+    worker: &mut NativeWorker,
+    name: Option<&str>,
+    path: &str,
+) -> (Option<InFlight>, Vec<Op>, Reply) {
     let (reply, receive) = oneshot::channel();
     let (entry, ops) = worker.begin_cell(
         CellJob::Fetch {
             request_id: Some(crate::engine_api::next_request_id()),
             scope: SCOPE.into(),
-            name: None,
+            name: name.map(str::to_owned),
             url: format!("http://ledger/{path}"),
             method: "POST".into(),
             body: Vec::new().into(),
@@ -102,7 +106,11 @@ fn finish(worker: &mut NativeWorker, mut entry: InFlight) {
 
 /// Run an event that ends in its first turn.
 fn request(worker: &mut NativeWorker, path: &str) -> Result<String> {
-    let (entry, _ops, mut reply) = begin(worker, path);
+    named_request(worker, None, path)
+}
+
+fn named_request(worker: &mut NativeWorker, name: Option<&str>, path: &str) -> Result<String> {
+    let (entry, _ops, mut reply) = begin(worker, name, path);
     if let Some(entry) = entry {
         finish(worker, entry);
     }
@@ -181,7 +189,7 @@ async fn a_reset_ends_the_transaction_that_a_failed_instance_left_open() -> Resu
     in_a_domain(async {
         let directory = tempfile::tempdir()?;
         let (mut worker, instances) = ledger(&directory.path().join("cell.sqlite"))?;
-        let (held, _ops, mut reply) = begin(&mut worker, "hold");
+        let (held, _ops, mut reply) = begin(&mut worker, None, "hold");
         let mut held = held.expect("the event waits inside its transaction");
         assert!(reply.try_recv().is_err());
 
@@ -191,8 +199,13 @@ async fn a_reset_ends_the_transaction_that_a_failed_instance_left_open() -> Resu
             assert!(storage::sync_sample(SCOPE)?.unwrap().in_transaction);
             worker.activations[SCOPE].fail("the instance failed".into());
         }
-        assert_eq!(request(&mut worker, "write")?, "2");
+        assert_eq!(named_request(&mut worker, Some("reset"), "write")?, "2");
         assert_eq!(instances.load(Ordering::SeqCst), 2);
+        {
+            let _cells = worker.cells.install();
+            let name = storage::get_actor_name(SCOPE)?;
+            assert_eq!(name.as_deref(), Some("reset"), "the rollback took the name");
+        }
 
         worker.poll(&mut held);
         assert!(reply.try_recv()?.is_err());

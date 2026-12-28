@@ -702,8 +702,9 @@ async fn an_upload_that_outlives_the_start_of_a_close_is_not_credited() -> anyho
             crate::asyncrt::sleep(std::time::Duration::from_millis(50)).await;
             manager.closing.store(true, Ordering::SeqCst);
         };
-        let (outcome, ()) =
-            futures_util::future::join(manager.put_bundle(flushed(2)?), close).await;
+        // The close comes first in every poll, also after a pause of this task.
+        let ((), outcome) =
+            futures_util::future::join(close, manager.put_bundle(flushed(2)?)).await;
         anyhow::ensure!(
             matches!(outcome, BundleOutcome::Retry),
             "a closing log took credit for a late bundle"

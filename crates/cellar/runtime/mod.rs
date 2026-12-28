@@ -70,6 +70,10 @@ const REAP_INTERVAL: Duration = Duration::from_secs(30);
 /// How long a reclaim waits before it retries when admission holds the pool.
 const RECLAIM_RETRY: Duration = Duration::from_millis(10);
 
+/// How long an alarm waits to fire again when storage could not record that it
+/// has fired. The core waits as long after a firing that failed.
+const UNSETTLED_ALARM_PAUSE: Duration = Duration::from_millis(500);
+
 /// How often a suspended request re-reads its cancellation flag. Matches the
 /// blocking run loop's own cap, which exists for the same reason: a client
 /// disconnect is raised on another thread and has nothing to wake this one.
@@ -2081,6 +2085,7 @@ impl RuntimeManager {
         // Reserve the event before its effect task can be queued. Shutdown
         // must see an alarm whose driver has not reached its first poll.
         let isolate = self.cell_isolate(&cell);
+        let fired = self.with_alarm_snapshot(&cell, |alarm| alarm);
         let runtime = self.clone();
         async move {
             let isolate = isolate?;
@@ -2113,7 +2118,7 @@ impl RuntimeManager {
                 crate::host_gates::abort_request_for_shutdown(request_id);
             }
             let result = receive.await.context("cell isolate dropped alarm result")?;
-            match result {
+            let (alarm, wrote) = match result {
                 // A handler that returned settled its claim inside its completion
                 // turn (`Answer::Alarm`), so the snapshot and the delta it replied
                 // with are already final and nothing below reads the drive's
@@ -2128,7 +2133,7 @@ impl RuntimeManager {
                 // that succeeded as a stuck one (denoland/celld#228).
                 Ok((alarm, wrote)) => {
                     watch_detached_alarm_drive(drive, &cell, op);
-                    Ok((alarm, runtime.alarm_covered(&cell, alarm), wrote))
+                    (alarm, wrote)
                 }
                 Err(error) => {
                     // A cancelled or failed alarm settles its claim in the drive's
@@ -2154,13 +2159,23 @@ impl RuntimeManager {
                     // failed before or between turns had its record written by
                     // the final turn, whose sample is the later one.
                     let alarm = runtime.with_alarm_snapshot(&cell, |alarm| alarm);
-                    Ok((
+                    (
                         alarm,
-                        runtime.alarm_covered(&cell, alarm),
                         final_write.max(crate::engine_api::failed_write_position(&error)),
-                    ))
+                    )
                 }
+            };
+            // A handler that ended has consumed or moved its alarm, unless the
+            // database could not record that, for example on a full disk. The
+            // next firing would follow at once and repeat all else that the
+            // handler does, so it waits.
+            if alarm.source().is_some()
+                && alarm.at_ms() == Some(scheduled_ms)
+                && alarm.same_installation(fired)
+            {
+                asyncrt::sleep(UNSETTLED_ALARM_PAUSE).await;
             }
+            Ok((alarm, runtime.alarm_covered(&cell, alarm), wrote))
         }
     }
 
@@ -4223,3 +4238,7 @@ fn install_container_specs(generation: &Generation) {
         let _ = spawn_host(handle, crate::container::prewarm());
     }
 }
+
+#[cfg(test)]
+#[path = "container_stop_tests.rs"]
+mod container_stop_tests;
