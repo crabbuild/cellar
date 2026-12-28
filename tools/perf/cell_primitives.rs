@@ -42,7 +42,10 @@ const PUT_ITEM: &str =
     "INSERT INTO items VALUES(?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value";
 const GET_ITEM: &str = "SELECT value FROM items WHERE id=?";
 
-pub fn graph() -> DeploymentGraph {
+/// `retry_after` is for runs that break servers: a batch that fails comes back
+/// after that many seconds, up to 100 times. With 0 it is gone after four tries
+/// in a row, as in the comparison with Cello.
+pub fn graph(retry_after: u32) -> DeploymentGraph {
     let named = |prefix: &str, count: usize| -> Vec<(String, String)> {
         (0..count)
             .map(|index| {
@@ -82,10 +85,10 @@ pub fn graph() -> DeploymentGraph {
                     queue: queue.clone(),
                     max_batch_size: 10,
                     max_batch_timeout: 0,
-                    max_retries: 3,
+                    max_retries: if retry_after == 0 { 3 } else { 100 },
                     dead_letter_queue: None,
                     max_concurrency: Some(2),
-                    retry_delay: None,
+                    retry_delay: (retry_after > 0).then_some(retry_after),
                 })
                 .collect(),
             queue_bindings: queues

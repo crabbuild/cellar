@@ -1,7 +1,8 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! Durable entity write workload for the RustFS performance harness.
-//! `CELLAR_PERF_PRIMITIVES=true` adds the routes of `cell_primitives.rs`.
+//! `CELLAR_PERF_PRIMITIVES=true` adds the routes of `cell_primitives.rs`, and
+//! `CELLAR_PERF_QUEUE_RETRY_S` lets its queues outlast a server that breaks.
 #![recursion_limit = "256"]
 
 use anyhow::{bail, Result};
@@ -108,7 +109,8 @@ fn primitives(node: Arc<str>) -> Result<Arc<dyn Application>> {
 
 fn main() -> Result<()> {
     if embedded::setting("CELLAR_PERF_PRIMITIVES", false)? {
-        return embedded::run(cell_primitives::graph(), primitives);
+        let retry_after = embedded::setting("CELLAR_PERF_QUEUE_RETRY_S", 0)?;
+        return embedded::run(cell_primitives::graph(retry_after), primitives);
     }
     embedded::run(deployment::graph(), application)
 }
