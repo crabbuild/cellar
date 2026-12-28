@@ -422,7 +422,7 @@ fn cuts_follow_the_database_through_any_order_of_commits_reads_and_checkpoints()
         let mut db = Db::open_replicated_with_host(&path, aged_host(), None).unwrap();
         db.min_checkpoint_page_n = 16;
         db.truncate_page_n = 0;
-        let mut others = Others::open(&path, seed);
+        let others = Others::open(&path, seed);
         others
             .writer
             .execute_batch(
