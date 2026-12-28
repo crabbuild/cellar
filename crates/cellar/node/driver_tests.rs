@@ -936,6 +936,8 @@ async fn dispatches_do_not_wait_for_each_other_in_the_driver() -> anyhow::Result
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+// The domain starts each dispatch, and the test waits for it outside.
+#[allow(clippy::async_yields_async)]
 async fn a_dispatch_ends_with_its_wait_and_reports_its_panic() -> anyhow::Result<()> {
     struct Held(mpsc::UnboundedSender<()>);
 

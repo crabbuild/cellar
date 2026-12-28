@@ -351,11 +351,12 @@ async fn a_follower_that_refuses_is_the_last_choice_for_a_while() -> anyhow::Res
         for round in std::mem::take(&mut lane.first) {
             assert_eq!(soon("a refused round", round).await??, None);
         }
-        let now = mono_ms();
-        let health = lane.health.lock().unwrap();
-        assert!(health.doubtful(FOLLOWER, now));
-        assert!(!health.quarantined(FOLLOWER, now), "it can serve others");
-        drop(health);
+        {
+            let now = mono_ms();
+            let health = lane.health.lock().unwrap();
+            assert!(health.doubtful(FOLLOWER, now));
+            assert!(!health.quarantined(FOLLOWER, now), "it can serve others");
+        }
         drop(lane.jobs);
         soon("the lane", lane.task).await??;
         Ok(())

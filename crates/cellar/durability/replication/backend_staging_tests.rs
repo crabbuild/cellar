@@ -3,6 +3,9 @@
 //! A capture stages each cut in a local file. Uploads read those files without
 //! holding up the next capture, and a merge removes the ones that it covers.
 
+// The tests look at the staged files, and lose some, from outside the node.
+#![allow(clippy::disallowed_methods)]
+
 use super::eviction_tests::Bucket;
 use super::hydration_tests::{activation, in_domain, within_limit};
 use super::*;

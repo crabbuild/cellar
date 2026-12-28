@@ -404,6 +404,7 @@ async fn with_leased_log(
                 object_store::throttle::ThrottleConfig::default(),
             ));
             slow.store = throttle.clone();
+            slow.cas_store = throttle.clone();
             let manager = Arc::new(NodeLogManager::new(
                 &ownership.log_session()?,
                 Arc::new(slow),
