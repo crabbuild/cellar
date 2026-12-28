@@ -104,7 +104,13 @@ jobs:
           rustup toolchain install "$RUST_VERSION" --profile minimal
           python3 tools/qualification/unkernel/fetch.py --distros
           cargo build --locked -p cellar-container --features unkernel-wasmtime --example unkernel-worker --example unkernel-gateway
+      - name: Verify worker packet retirement, disk rollback, and supervised recovery
+        if: always() && steps.build.outcome == 'success' && !cancelled()
+        run: |
+          cargo test --locked -p cellar-container --features unkernel-wasmtime --lib unkernel::worker::
+          target/debug/examples/unkernel-worker "$PWD/tools/qualification/unkernel/unkernel.wasm" "$(mktemp -d)" 180 --self-test
       - name: Boot private Alpine roots in independent worker processes
+        if: always() && steps.build.outcome == 'success' && !cancelled()
         run: |
           set -euo pipefail
           cargo test --locked -p cellar-container --features unkernel-wasmtime --example unkernel-worker -- --exact root_contract::private_root_across_workers | tee "$RUNNER_TEMP/root.log"
