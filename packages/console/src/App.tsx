@@ -3,9 +3,11 @@
 import { useEffect, useState } from "react"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { RouterProvider } from "react-router-dom"
+import { toast } from "sonner"
 import { SignIn, SignInAgain, type Credentials } from "@/components/sign-in"
 import { Toaster } from "@/components/ui/sonner"
 import { TooltipProvider } from "@/components/ui/tooltip"
+import { SignOutDialog } from "@/components/unsaved-changes"
 import { onUnauthorized } from "@/lib/api"
 import { SessionContext } from "@/lib/session"
 import { Workspaces } from "@/lib/workspaces"
@@ -16,6 +18,8 @@ type Auth = Credentials & { workspaces: Workspaces }
 export default function App() {
   const [auth, setAuth] = useState<Auth | null>(null)
   const [expired, setExpired] = useState(false)
+  // What signing out would lose, while the operator decides.
+  const [leaving, setLeaving] = useState<string[] | null>(null)
   const [client] = useState(
     () =>
       new QueryClient({
@@ -31,6 +35,7 @@ export default function App() {
   )
   const session = auth?.session
   const token = auth?.token
+  const workspaces = auth?.workspaces
   useEffect(
     () =>
       onUnauthorized((refused) => {
@@ -48,19 +53,37 @@ export default function App() {
       })
   }, [client, session])
 
+  useEffect(() => {
+    if (!workspaces) return
+    // A reload or a closed tab loses the same work as signing out.
+    const warn = (event: BeforeUnloadEvent) => {
+      if (workspaces.unsaved().length) event.preventDefault()
+    }
+    window.addEventListener("beforeunload", warn)
+    return () => window.removeEventListener("beforeunload", warn)
+  }, [workspaces])
+
+  const signOut = () => {
+    setLeaving(null)
+    setExpired(false)
+    client.clear()
+    toast.dismiss()
+    workspaces?.close()
+    setAuth(null)
+  }
   const signIn = (credentials: Credentials) => {
     setExpired(false)
     if (auth?.session.user === credentials.session.user)
       setAuth({ ...auth, ...credentials })
     else {
-      client.clear()
+      signOut()
       setAuth({ ...credentials, workspaces: new Workspaces() })
     }
   }
   const logout = () => {
-    setExpired(false)
-    client.clear()
-    setAuth(null)
+    const lost = workspaces?.unsaved() ?? []
+    if (lost.length) setLeaving(lost)
+    else signOut()
   }
   return (
     <TooltipProvider>
@@ -75,7 +98,14 @@ export default function App() {
             <SignInAgain
               user={auth.session.user}
               onSignIn={signIn}
-              onSignOut={logout}
+              onSignOut={signOut}
+            />
+          ) : null}
+          {leaving ? (
+            <SignOutDialog
+              lost={leaving}
+              onStay={() => setLeaving(null)}
+              onLeave={signOut}
             />
           ) : null}
         </SessionContext.Provider>

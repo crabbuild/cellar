@@ -1,7 +1,6 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 import { useState } from "react"
-import { useLocation, useNavigate } from "react-router-dom"
 import { useQuery } from "@tanstack/react-query"
 import {
   ArrowUp,
@@ -32,6 +31,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
+import { ChangeFailure, ChangePending } from "@/components/change-outcome"
 import { ConfirmDialog } from "@/components/confirm-dialog"
 import {
   Feedback,
@@ -50,6 +50,7 @@ import {
   type ResourceTarget,
 } from "@/lib/resource"
 import { useSession } from "@/lib/session"
+import { usePlace } from "@/lib/workspaces"
 
 /** Bytes rendered inline; downloads carry everything that was read. */
 const PREVIEW_BYTES = 64 * 1024
@@ -77,12 +78,14 @@ type BlobDownload = BlobObject & {
   data_base64: string
 }
 
-/** Where the operator is in the bucket. */
+/** Where the operator is in the bucket. Keys can hold customer data, so this never
+ * becomes a part of the address. */
 type Place = {
   prefix: string
-  cursor: string | null
-  selected: string | null
+  cursor?: string
+  selected?: string
 }
+const start: Place = { prefix: "" }
 
 export default function BlobWorkspace({
   target,
@@ -94,27 +97,19 @@ export default function BlobWorkspace({
   canWrite: boolean
 }) {
   const { token } = useSession()
-  const navigate = useNavigate()
-  const location = useLocation()
-  // Keys can hold customer data. So a folder is an entry in this tab's history,
-  // where the back button finds it, and never a part of the address.
-  const {
-    prefix = "",
-    cursor = null,
-    selected = null,
-  } = (location.state ?? {}) as Partial<Place>
-  const visit = (place: Partial<Place>, replace = false) =>
-    void navigate(
-      { pathname: location.pathname, search: location.search },
-      { state: place, replace }
-    )
+  const [{ prefix, cursor, selected }, visit] = usePlace(start)
   const listing = useQuery({
     queryKey: ["blob", target, prefix, cursor],
     queryFn: ({ signal }) =>
       resourceRequest(
         token,
         target,
-        { action: "blob_list", prefix, cursor, delimiter: "/" },
+        {
+          action: "blob_list",
+          prefix,
+          cursor: cursor ?? null,
+          delimiter: "/",
+        },
         signal
       ).then((reply) => reply.result as BlobPage),
     enabled: canRead && Boolean(target.identity),
@@ -241,7 +236,7 @@ export default function BlobWorkspace({
           objectKey={selected}
           canWrite={canWrite}
           onDeleted={() => {
-            visit({ prefix, cursor }, true)
+            visit({ prefix, cursor }, { replace: true })
             void listing.refetch()
           }}
         />
@@ -339,6 +334,11 @@ function BlobObjectCard({
         </CardAction>
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
+        {remove.isPending ? (
+          <ChangePending />
+        ) : remove.error ? (
+          <ChangeFailure error={remove.error} />
+        ) : null}
         <Feedback query={object}>
           {object.data === null ? (
             <Nothing
@@ -419,7 +419,6 @@ function BlobObjectCard({
                 else toast.success("Object deleted")
                 onDeleted()
               },
-              onError: (error: Error) => toast.error(error.message),
             }
           )
         }}

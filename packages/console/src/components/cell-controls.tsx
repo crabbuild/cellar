@@ -3,7 +3,6 @@
 import { useState } from "react"
 import { useMutation, useQueryClient } from "@tanstack/react-query"
 import { LogOut } from "lucide-react"
-import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
 import {
   Card,
@@ -12,12 +11,19 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card"
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
+import { ChangeOutcome } from "@/components/change-outcome"
 import { ConfirmDialog } from "@/components/confirm-dialog"
-import { JsonView } from "@/components/console-ui"
 import { fleetPath, request, useApi, type Cell, type Node } from "@/lib/api"
 import { newId } from "@/lib/ids"
+import { useMissedFailure, type ResourceReply } from "@/lib/resource"
 import { useCan, useSession } from "@/lib/session"
+import { sentence } from "@/lib/status"
+
+/** What the owner did, once it answers. */
+const evicted = (reply?: ResourceReply) =>
+  (reply?.result as { outcome?: string } | null)?.outcome === "already_absent"
+    ? "The cell was not running, so there was nothing to evict."
+    : "The cell was evicted. The next request starts it again."
 
 export function CellControls({ fleet, cell }: { fleet: string; cell: Cell }) {
   const { token } = useSession()
@@ -35,7 +41,7 @@ export function CellControls({ fleet, cell }: { fleet: string; cell: Cell }) {
   } | null>(null)
   const mutation = useMutation({
     mutationFn: (selected: NonNullable<typeof target>) =>
-      request<{ result: unknown; replayed?: boolean }>(
+      request<ResourceReply>(
         token,
         fleetPath(fleet, `/nodes/${encodeURIComponent(selected.node)}/action`),
         {
@@ -47,12 +53,9 @@ export function CellControls({ fleet, cell }: { fleet: string; cell: Cell }) {
           }),
         }
       ),
-    onSuccess: (reply) => {
-      toast.success(
-        reply.replayed
-          ? "Operation already recorded; inspect Operations for its outcome"
-          : "Eviction completed; later requests may reactivate the cell"
-      )
+    onError: useMissedFailure(`Eviction of ${cell.scope}`),
+    // A lost reply says nothing, so look at the cell again in any case.
+    onSettled: () => {
       void cache.invalidateQueries({
         queryKey: [
           fleetPath(fleet, `/cells/${encodeURIComponent(cell.scope)}`),
@@ -62,7 +65,6 @@ export function CellControls({ fleet, cell }: { fleet: string; cell: Cell }) {
         queryKey: [fleetPath(fleet, "/operations")],
       })
     },
-    onError: (error: Error) => toast.error(error.message),
   })
   return (
     <Card>
@@ -99,19 +101,12 @@ export function CellControls({ fleet, cell }: { fleet: string; cell: Cell }) {
         </Button>
         {owner.error ? (
           <p className="text-sm text-muted-foreground">
-            Owner unavailable: {owner.error.message}
+            Owner unavailable: {sentence(owner.error.message)}
           </p>
         ) : null}
-        {mutation.error ? (
-          <Alert variant="destructive">
-            <AlertTitle>Eviction was not confirmed</AlertTitle>
-            <AlertDescription>
-              {mutation.error.message}. Refresh ownership before acting again. A
-              lost reply may leave an unknown outcome.
-            </AlertDescription>
-          </Alert>
-        ) : null}
-        {mutation.data ? <JsonView value={mutation.data} /> : null}
+        <ChangeOutcome change={mutation}>
+          {evicted(mutation.data)}
+        </ChangeOutcome>
         <ConfirmDialog
           open={target !== null}
           onClose={() => setTarget(null)}

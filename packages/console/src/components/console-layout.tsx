@@ -340,7 +340,8 @@ function FleetLayout({ selected }: { selected: Fleet }) {
         </header>
         <main className="console-content" id="main" ref={main} tabIndex={-1}>
           <Suspense fallback={<Loading />}>
-            <Outlet />
+            {/* No filter, draft or row of one fleet may show under another. */}
+            <Outlet key={selected.id} />
           </Suspense>
         </main>
         <footer className="console-footer">

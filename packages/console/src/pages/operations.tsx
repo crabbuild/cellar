@@ -42,6 +42,7 @@ import { operationsCsv, targetPath, type OperationPage } from "@/lib/operations"
 import { download } from "@/lib/resource"
 import { useSession } from "@/lib/session"
 import {
+  counted,
   duration,
   operationStatus,
   unresolvedStatuses,
@@ -126,14 +127,15 @@ export default function Operations() {
         all.push(...reply.items)
         next = reply.next_cursor
       } while (next && all.length < EXPORT_LIMIT)
-      return { all, more: next !== null }
+      // The operator can be on another fleet's page by the time this ends.
+      return { name: `${fleet}-operations.csv`, all, more: next !== null }
     },
-    onSuccess: ({ all, more }) => {
-      download(`${fleet}-operations.csv`, operationsCsv(all), "text/csv")
+    onSuccess: ({ name, all, more }) => {
+      download(name, operationsCsv(all), "text/csv")
       toast.success(
         more
-          ? `Exported the newest ${all.length} operations. Narrow the filters to reach older ones.`
-          : `Exported ${all.length} operations`
+          ? `Exported the newest ${counted(all.length, "operation")}. Narrow the filters to reach older ones.`
+          : `Exported ${counted(all.length, "operation")}`
       )
     },
     onError: (error) => toast.error(`Export failed. ${error.message}`),
@@ -265,16 +267,8 @@ export default function Operations() {
             )}
             <Pager
               page={data.data}
-              cursor={cursor}
               noun="operation"
-              onMove={(next) =>
-                setParams((current) => {
-                  const params = new URLSearchParams(current)
-                  if (next) params.set("cursor", next)
-                  else params.delete("cursor")
-                  return params
-                })
-              }
+              busy={data.isPlaceholderData}
             />
           </Feedback>
         </CardContent>

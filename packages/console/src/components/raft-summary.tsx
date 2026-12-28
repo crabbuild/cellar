@@ -2,12 +2,7 @@
 
 import { Link } from "react-router-dom"
 import { ArrowRight, Box, Database, Layers3, Server } from "lucide-react"
-import {
-  Attention,
-  Metrics,
-  reviewIssue,
-  type Issue,
-} from "@/components/attention"
+import { Attention, Metrics, type Issue } from "@/components/attention"
 import { Button } from "@/components/ui/button"
 import {
   Card,
@@ -33,11 +28,13 @@ import { leaderOf, nodeTone, short, type RaftInventory } from "@/lib/raft"
  * placement, and each namespace's applied cells. */
 export function RaftSummary({
   data,
-  review,
+  issues: others,
+  checking,
 }: {
   data: RaftInventory
-  /** Recorded operations that someone should check. */
-  review: number
+  /** What the rest of the fleet reports. */
+  issues: Issue[]
+  checking: boolean
 }) {
   const live = data.groups.filter((g) => g.state === "live")
   const cells = live.reduce((sum, g) => sum + (g.local?.cells ?? 0), 0)
@@ -75,18 +72,25 @@ export function RaftSummary({
       count: unready,
       to: "../raft/topology",
     },
-    ...reviewIssue(review),
   ].filter(({ count }) => count > 0)
   return (
     <>
       <Attention
-        issues={issues}
+        issues={[...issues, ...others]}
+        checking={checking}
         calm={
-          data.nodes.length
-            ? "Nothing needs attention"
-            : "Ready for the first voter"
+          !data.nodes.length
+            ? "Ready for the first voter"
+            : data.truncated
+              ? "Nothing needs attention in the part shown"
+              : "Nothing needs attention"
         }
-        observed={`Catalog revision ${data.observed_revision.toLocaleString()} · replicas on separate ${data.replica_separation.replace("_", " ")}${data.live_samples ? "" : " · no live samples"}`}
+        observed={[
+          `Catalog revision ${data.observed_revision.toLocaleString()}`,
+          `replicas on separate ${data.replica_separation.replace("_", " ")}`,
+          ...(data.truncated ? ["only a part of a large catalog"] : []),
+          ...(data.live_samples ? [] : ["no live samples"]),
+        ].join(" · ")}
       />
       <Metrics
         items={[

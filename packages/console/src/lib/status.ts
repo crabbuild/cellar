@@ -91,6 +91,17 @@ export function words(name: string) {
   return text ? text[0].toUpperCase() + text.slice(1) : name
 }
 
+/** "1 key", "1,200 keys" */
+export function counted(count: number, one: string, many = `${one}s`) {
+  return `${count.toLocaleString()} ${count === 1 ? one : many}`
+}
+
+/** Ends a message of the server like a sentence, so that more text can follow. */
+export function sentence(message: string) {
+  const text = message.trim()
+  return /[.!?…]$/.test(text) ? text : `${text}.`
+}
+
 export function workflowStatus(status: string): { label: string; tone: Tone } {
   switch (status) {
     case "complete":

@@ -875,6 +875,12 @@ kbd {
   padding: var(--space-6) var(--space-4);
   color: var(--muted-foreground);
 }
+.palette-note {
+  flex-shrink: 0;
+  padding: var(--space-3) var(--space-4);
+  border-top: 1px solid var(--border);
+  font-size: var(--text-caption);
+}
 .palette-help {
   flex-shrink: 0;
   padding: var(--space-3) var(--space-4);
@@ -901,6 +907,12 @@ kbd {
 }
 .tone-icon[data-tone="active"] {
   color: var(--info);
+}
+/* An error can hold an address or a key of any length. */
+[data-slot="alert"],
+[data-sonner-toast] {
+  overflow-wrap: anywhere;
+  scroll-margin: var(--space-4);
 }
 .attention {
   display: flex;
@@ -1079,6 +1091,10 @@ kbd {
 [aria-sort] > .sort-head,
 [aria-sort] > .sort-head svg {
   color: var(--foreground);
+}
+/* Rows of the last page or filter, while the next ones load. */
+[data-slot="table"][aria-busy="true"] {
+  opacity: 0.55;
 }
 .pager {
   display: flex;
@@ -1445,6 +1461,10 @@ kbd {
   height: 100%;
   min-width: 0;
   overflow: auto;
+}
+.query-results-pane > [data-slot="alert"] {
+  width: auto;
+  margin: var(--space-3) var(--space-3) 0;
 }
 .workbench-status {
   justify-content: space-between;

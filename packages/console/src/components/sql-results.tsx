@@ -37,6 +37,7 @@ import {
 } from "@/components/ui/dialog"
 import { CopyValue, JsonView } from "@/components/console-ui"
 import { download } from "@/lib/resource"
+import { counted } from "@/lib/status"
 
 export type ResultSet = { columns: string[]; rows: unknown[][] }
 export type SqlResult = {
@@ -297,7 +298,7 @@ export function SqlResults({ value }: { value: unknown }) {
   return (
     <div className="sql-results">
       <div className="result-summary">
-        <span>{value.count ?? value.results.length} statements</span>
+        <span>{counted(value.count ?? value.results.length, "statement")}</span>
         <span>{value.duration?.toFixed(1) ?? "—"} ms</span>
         <span>Filtering, sorting and exports use returned rows only.</span>
       </div>

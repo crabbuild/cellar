@@ -108,11 +108,14 @@ because it can return rows.
 | Concurrent edit | A KV save fails if the key changed after you opened it. |
 | Wrong target | Node controls name the process they were shown for. A restarted node refuses them. |
 | Acceptance | `accepted` means that a node took the request. Only a final receipt means that the work is done. |
-| Failed read | The page says that it could not load. It never shows a failure as an empty fleet. |
+| Change under way | The page says so until the result arrives. A change that fails after the operator left the page is reported on the page they are on. |
+| Lost reply | The page says that the outcome is not known, and links to the operation log. It never calls the change a failure. |
+| Failed read | The page says that it could not load, and names the records that it could not read. It never shows a gap as an empty fleet. |
 | Auto-refresh | Off until you choose it. It repeats only fleet records, so an open page never starts a cold cell. |
 | Credentials | The browser keeps the token in memory only. The console stores a hash. |
 | Refused token | The page asks you to sign in again and keeps your drafts. It repeats no change. |
-| Private names | KV keys, object keys, file paths and SQL never appear in an address or in the operation log. Cell names and workflow instance IDs do. |
+| Unsaved work | A refused change keeps its draft. Signing out asks before a draft, or a Raft request with an unknown outcome, is lost. |
+| Private names | KV keys, object keys, file paths and SQL never appear in an address, in the browser's history or in the operation log. Cell names and workflow instance IDs do. |
 
 Before a change, the browser asks you to confirm it, and names the fleet, its environment
 and the exact target. To purge a queue, you also type its name. That protects you from a

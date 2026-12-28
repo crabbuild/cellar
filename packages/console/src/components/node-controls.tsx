@@ -9,7 +9,6 @@ import { NodeStopControls } from "@/components/node-stop-controls"
 import { useState } from "react"
 import { useMutation, useQueryClient } from "@tanstack/react-query"
 import { Activity, Pause, Play, RotateCw } from "lucide-react"
-import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
 import {
   Card,
@@ -19,10 +18,12 @@ import {
   CardTitle,
 } from "@/components/ui/card"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
+import { ChangeOutcome } from "@/components/change-outcome"
 import { ConfirmDialog } from "@/components/confirm-dialog"
-import { JsonView, Status, Time } from "@/components/console-ui"
+import { Status, Time } from "@/components/console-ui"
 import { fleetPath, request, type Node } from "@/lib/api"
 import { newId } from "@/lib/ids"
+import { useMissedFailure, type ResourceReply } from "@/lib/resource"
 import { useCan, useSession } from "@/lib/session"
 
 type Live = {
@@ -42,15 +43,27 @@ const labels: Record<Action, string> = {
   resume_balancing: "Resume balancing",
   reload: "Reload deployment",
 }
+/** What the node did, once it answers. */
+function outcome(action: Action, reply?: ResourceReply) {
+  if (action !== "reload")
+    return `${action === "pause_balancing" ? "Pause" : "Resume"} requested. The fleet sees it when the node next renews its lease.`
+  const { outcome, version } = (reply?.result ?? {}) as {
+    outcome?: string
+    version?: string
+  }
+  return `The node ${outcome === "unchanged" ? "already runs" : "now runs"} deployment ${version}.`
+}
+
 export function NodeControls({ fleet, node }: { fleet: string; node: Node }) {
   const { token } = useSession()
   const can = useCan(fleet)
   const cache = useQueryClient()
   const [live, setLive] = useState<Live | null>(null)
   const [confirmation, setConfirmation] = useState<Action | null>(null)
+  const missed = useMissedFailure(node.id)
   const mutation = useMutation({
     mutationFn: (action: Action) =>
-      request<{ result: unknown; replayed?: boolean }>(
+      request<ResourceReply>(
         token,
         fleetPath(fleet, `/nodes/${encodeURIComponent(node.id)}/action`),
         {
@@ -63,25 +76,17 @@ export function NodeControls({ fleet, node }: { fleet: string; node: Node }) {
         }
       ),
     onSuccess: (reply, action) => {
-      if (reply.replayed) {
-        toast.info(
-          "Operation already recorded. Check Operations for its outcome."
-        )
-        return
-      }
       if (action === "state") setLive(reply.result as Live)
-      else {
-        toast.success(
-          action === "reload"
-            ? "Reload request completed"
-            : "Balancing preference accepted; waiting for lease publication"
-        )
+    },
+    onError: (error, action) => {
+      if (action !== "state") missed(error)
+    },
+    onSettled: (_reply, _error, action) => {
+      if (action !== "state")
         void cache.invalidateQueries({
           queryKey: [fleetPath(fleet, "/operations")],
         })
-      }
     },
-    onError: (error: Error) => toast.error(error.message),
   })
   const observed = live?.generation === node.generation ? live : null
   return (
@@ -130,6 +135,17 @@ export function NodeControls({ fleet, node }: { fleet: string; node: Node }) {
             </Button>
           ))}
         </div>
+        {mutation.error && mutation.variables === "state" ? (
+          <Alert variant="destructive">
+            <AlertTitle>The node could not be inspected</AlertTitle>
+            <AlertDescription>{mutation.error.message}</AlertDescription>
+          </Alert>
+        ) : null}
+        {mutation.variables && mutation.variables !== "state" ? (
+          <ChangeOutcome change={mutation}>
+            {outcome(mutation.variables, mutation.data)}
+          </ChangeOutcome>
+        ) : null}
         {observed ? (
           <dl className="detail-grid">
             <dt>Node authority</dt>
@@ -168,18 +184,6 @@ export function NodeControls({ fleet, node }: { fleet: string; node: Node }) {
             current={node.lease_current && !mutation.error}
           />
         )}
-        {mutation.error ? (
-          <Alert variant="destructive">
-            <AlertTitle>Node action failed</AlertTitle>
-            <AlertDescription>
-              {mutation.error.message} A lost reply may leave the outcome
-              unknown; refresh before repeating a mutation.
-            </AlertDescription>
-          </Alert>
-        ) : null}
-        {mutation.data && mutation.variables !== "state" ? (
-          <JsonView value={mutation.data} />
-        ) : null}
         <NodeRetirement
           key={JSON.stringify([fleet, node.id, node.generation])}
           fleet={fleet}

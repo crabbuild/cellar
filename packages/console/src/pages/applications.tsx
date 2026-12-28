@@ -26,7 +26,7 @@ import { fleetPath, useApi, type Application, type Page } from "@/lib/api"
 
 export default function Applications() {
   const { fleet = "" } = useParams()
-  const [params, setParams] = useSearchParams()
+  const [params] = useSearchParams()
   const [search, setSearch] = useState("")
   const cursor = params.get("cursor")
   const data = useApi<Page<Application>>(
@@ -74,7 +74,7 @@ export default function Applications() {
           </div>
           <Feedback query={data}>
             {shown.length ? (
-              <Table>
+              <Table aria-busy={data.isPlaceholderData}>
                 <TableHeader>
                   <TableRow>
                     {[
@@ -132,13 +132,13 @@ export default function Applications() {
                     ? "Try another word, or clear the filter."
                     : "Publish a compiled application to this fleet, and it appears here."
                 }
+                unread={items.length ? [] : data.data?.warnings}
               />
             )}
             <Pager
               page={data.data}
-              cursor={cursor}
               noun="application"
-              onMove={(next) => setParams(next ? { cursor: next } : {})}
+              busy={data.isPlaceholderData}
             />
           </Feedback>
         </CardContent>

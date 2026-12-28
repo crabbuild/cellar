@@ -36,7 +36,7 @@ test files. They need no fleet, and they say nothing about a real one. Screensho
 
 | File | Covers |
 | --- | --- |
-| `operate.spec.ts` | Health, the operation log, sign-in, navigation, unsaved work, cell groups |
+| `operate.spec.ts` | Health, lost replies, the operation log, sign-in, navigation, unsaved work, cell groups |
 | `console.spec.ts` | Nodes, cells and the resource workspaces |
 | `events.spec.ts`, `workflow-inspection.spec.ts` | Event delivery, and workflow histories |
 
@@ -106,11 +106,13 @@ export default function NodeNames() {
 | Never retry a change automatically | A lost reply does not say whether the change happened |
 | Create the operation ID once, and resend it unchanged | A new ID can apply the change twice |
 | Ask with `ConfirmDialog`, then show the receipt | It names the fleet and the target. Accepted is not the same as finished |
+| Show a change with `ChangeOutcome`, or with `ChangePending` and `ChangeFailure` | It says what is under way, and tells a refusal from a change that may have happened |
+| Send a change with `useResourceAction`, or give it `useMissedFailure` | An operator who left the page would take a failed change for done |
 | Set `live` only on fleet metadata | A read that looks inside a cell starts it, so nothing may repeat it |
-| Keep keys, file paths and SQL out of the URL | They can hold customer data, and an address ends up in logs. Use the state of the history entry |
-| Guard a draft with `UnsavedChanges` | One wrong click must not lose it |
+| Keep keys, file paths and SQL out of the URL and the history state | They can hold customer data, and the browser remembers both after sign-out. Use `usePlace` |
+| Guard a draft with `UnsavedChanges`, or with `useKept` if it outlives the page | One wrong click must not lose it |
 | Show counters and offsets as strings | They can exceed what a JavaScript number holds |
-| Say what a list covers, with `Coverage` or `Pager` | A page of results is not the whole fleet |
+| Say what a list covers, with `Coverage` or `Pager`, and give its warnings to `Nothing` | A page of results is not the whole fleet, and an unreadable record is not a missing one |
 | Treat a hidden button as a convenience | The server checks every permission |
 
 Pages for Raft cell groups appear only when the server has a Raft connection. Wrap a

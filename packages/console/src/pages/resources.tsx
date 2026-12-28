@@ -104,7 +104,7 @@ export default function Resources({
 function ResourceList({ kind }: { kind: keyof typeof definitions }) {
   const [search, setSearch] = useState("")
   const { fleet = "" } = useParams()
-  const [params, setParams] = useSearchParams()
+  const [params] = useSearchParams()
   const data = useApi<Page<Application>>(
     fleetPath(fleet, `/applications?${params}`)
   )
@@ -243,16 +243,12 @@ function ResourceList({ kind }: { kind: keyof typeof definitions }) {
                         ? "Try another name or clear the filter to see all resources on this page."
                         : "Declare a resource binding in your application configuration, then publish the application to this fleet."
                     }
+                    unread={resources.length ? [] : data.data?.warnings}
                   />
                 </CardContent>
               </Card>
             )}
-            <Pager
-              page={data.data}
-              cursor={params.get("cursor")}
-              noun="application"
-              onMove={(cursor) => setParams(cursor ? { cursor } : {})}
-            />
+            <Pager page={data.data} noun="application" />
           </Feedback>
         </TabsContent>
       </Tabs>

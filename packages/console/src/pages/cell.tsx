@@ -13,6 +13,7 @@ import {
   Nothing,
   PageHeading,
   Refresh,
+  Status,
   Time,
 } from "@/components/console-ui"
 import { NodeHealth } from "@/components/node-health"
@@ -38,6 +39,10 @@ export default function CellPage() {
     { live: true }
   )
   const cell = data.data
+  const owner = useApi<Node>(
+    fleetPath(fleet, `/nodes/${encodeURIComponent(cell?.owner ?? "")}`),
+    { enabled: Boolean(cell?.owner), live: true }
+  )
   const key = `${fleet}:${id}`
   const inside = (subject: string, content: ReactNode) =>
     can("data_read") ? (
@@ -61,8 +66,11 @@ export default function CellPage() {
         <CopyValue value={id} />
         <Refresh
           live
-          onClick={() => void data.refetch()}
-          busy={data.isFetching}
+          onClick={() => {
+            void data.refetch()
+            if (cell?.owner) void owner.refetch()
+          }}
+          busy={data.isFetching || owner.isFetching}
         />
       </PageHeading>
       <Feedback query={data}>
@@ -81,13 +89,23 @@ export default function CellPage() {
               <TabsTrigger value="observation">Raw record</TabsTrigger>
             </TabsList>
             <TabsContent value="overview" className="page-stack">
-              <Ownership fleet={fleet} cell={cell} />
-              <CellBindings key={key} fleet={fleet} cell={cell} />
-              <CellControls
-                key={`${cell.scope}@${cell.owner}@${cell.epoch}`}
+              <Ownership
                 fleet={fleet}
                 cell={cell}
+                health={
+                  owner.data ? (
+                    <NodeHealth
+                      conditions={nodeConditions(
+                        owner.data,
+                        owner.dataUpdatedAt
+                      )}
+                    />
+                  ) : null
+                }
+                failure={owner.error}
               />
+              <CellBindings key={key} fleet={fleet} cell={cell} />
+              <CellControls key={key} fleet={fleet} cell={cell} />
             </TabsContent>
             <TabsContent value="outbox">
               {inside(
@@ -117,12 +135,20 @@ export default function CellPage() {
   )
 }
 
-function Ownership({ fleet, cell }: { fleet: string; cell: Cell }) {
+function Ownership({
+  fleet,
+  cell,
+  health,
+  failure,
+}: {
+  fleet: string
+  cell: Cell
+  /** How the owner was when it was last read. */
+  health: ReactNode
+  /** Why the owner could not be read now. */
+  failure: Error | null
+}) {
   const base = `/fleets/${encodeURIComponent(fleet)}`
-  const owner = useApi<Node>(
-    fleetPath(fleet, `/nodes/${encodeURIComponent(cell.owner ?? "")}`),
-    { enabled: Boolean(cell.owner), live: true }
-  )
   return (
     <Card>
       <CardHeader>
@@ -165,9 +191,12 @@ function Ownership({ fleet, cell }: { fleet: string; cell: Cell }) {
                 ) : (
                   "None now. The next request starts the cell on a node."
                 )}
-                {owner.data ? (
-                  <NodeHealth
-                    conditions={nodeConditions(owner.data, owner.dataUpdatedAt)}
+                {health}
+                {failure ? (
+                  <Status
+                    tone="warning"
+                    label={health ? "Health not refreshed" : "Health not read"}
+                    title={failure.message}
                   />
                 ) : null}
               </dd>

@@ -52,7 +52,7 @@ import {
   useTimeZone,
   type RefreshInterval,
 } from "@/lib/preferences"
-import type { Tone } from "@/lib/status"
+import { counted, sentence, type Tone } from "@/lib/status"
 import { ago, formatTime, useNow } from "@/lib/time"
 
 export function PageHeading({
@@ -138,7 +138,7 @@ export function Feedback({
                 : "Could not refresh this view"}
           </AlertTitle>
           <AlertDescription>
-            {error.message}{" "}
+            {sentence(error.message)}{" "}
             {denied ? (
               "Ask your console administrator for the permission."
             ) : !absent && dataUpdatedAt ? (
@@ -167,14 +167,24 @@ export function Feedback({
 }
 
 export function Nothing({
-  title = "Nothing here yet",
-  description,
+  unread = [],
   children,
+  ...text
 }: {
   title?: string
   description: string
+  /** The `warnings` of the page that came back empty. An empty list with gaps does
+   * not mean that there is nothing. */
+  unread?: string[]
   children?: ReactNode
 }) {
+  const { title = "Nothing here yet", description } = unread.length
+    ? {
+        title: "Not everything could be read",
+        description:
+          "This list is empty, but the console could not read some of the records. The notes below name them.",
+      }
+    : text
   return (
     <Empty>
       <EmptyHeader>
@@ -333,7 +343,7 @@ export function Coverage<T>({ page }: { page?: Page<T> }) {
         Observed <Time value={page.observed_at} />
       </span>
       <span>
-        {page.items.length} {page.items.length === 1 ? "record" : "records"} ·{" "}
+        {counted(page.items.length, "record")} ·{" "}
         {page.coverage === "complete"
           ? "Complete page set"
           : "Partial inventory"}

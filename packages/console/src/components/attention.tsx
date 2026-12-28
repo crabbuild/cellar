@@ -11,17 +11,27 @@ import {
   CardDescription,
   CardHeader,
 } from "@/components/ui/card"
-import { bySeverity, type Tone } from "@/lib/status"
+import type { OperationPage } from "@/lib/operations"
+import { bySeverity, unresolvedStatuses, type Tone } from "@/lib/status"
 
-export type Issue = { tone: Tone; label: string; count: number; to: string }
+export type Issue = {
+  tone: Tone
+  label: string
+  /** How many there are, if anyone knows. */
+  count?: number
+  to: string
+}
 
 /** The first thing on an overview: what to look at now, or that there is nothing. */
 export function Attention({
   issues,
+  checking,
   calm,
   observed,
 }: {
   issues: Issue[]
+  /** A part of what `issues` covers is still loading. */
+  checking: boolean
   /** The heading when nothing needs attention. */
   calm: string
   observed: ReactNode
@@ -31,8 +41,14 @@ export function Attention({
     <section className="attention" aria-labelledby="attention-title">
       <div>
         <h2 id="attention-title">
-          <ToneIcon tone={worstFirst[0]?.tone ?? "good"} />
-          {worstFirst.length ? "Needs attention" : calm}
+          <ToneIcon
+            tone={worstFirst[0]?.tone ?? (checking ? "neutral" : "good")}
+          />
+          {worstFirst.length
+            ? "Needs attention"
+            : checking
+              ? "Still checking the operations…"
+              : calm}
         </h2>
         <p>{observed}</p>
       </div>
@@ -43,7 +59,9 @@ export function Attention({
               <Link to={to}>
                 <ToneIcon tone={tone} />
                 <span>{label}</span>
-                <strong>{count.toLocaleString()}</strong>
+                {count === undefined ? null : (
+                  <strong>{count.toLocaleString()}</strong>
+                )}
                 <ArrowRight aria-hidden />
               </Link>
             </li>
@@ -54,7 +72,29 @@ export function Attention({
   )
 }
 
-export function reviewIssue(count: number): Issue[] {
+/** The recorded changes that someone should check. A log that cannot be read is an
+ * issue of its own, because its silence would look like good news. */
+export function reviewIssues({
+  data,
+  error,
+}: {
+  data?: OperationPage
+  error: Error | null
+}): Issue[] {
+  if (!data)
+    return error
+      ? [
+          {
+            tone: "warning",
+            label: "Operations could not be checked",
+            to: "../operations?view=review",
+          },
+        ]
+      : []
+  const count = unresolvedStatuses.reduce(
+    (sum, status) => sum + (data.counts?.[status] ?? 0),
+    0
+  )
   return count
     ? [
         {

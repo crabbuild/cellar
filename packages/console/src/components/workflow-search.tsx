@@ -10,6 +10,7 @@ import { Feedback, Status, Time } from "@/components/console-ui"
 import { resourceRequest, type ResourceTarget } from "@/lib/resource"
 import { useSession } from "@/lib/session"
 import type { WorkflowEvent } from "@/components/workflow-visual"
+import { counted } from "@/lib/status"
 
 type SearchPage = {
   instanceId: string
@@ -94,8 +95,9 @@ export function WorkflowHistorySearch({
         {search.data ? (
           <>
             <p className="workspace-caption">
-              {search.data.page.events.length} matches for “{search.data.query}”
-              · {search.data.page.scanned} events scanned on this page
+              {counted(search.data.page.events.length, "match", "matches")} for
+              “{search.data.query}” ·{" "}
+              {counted(search.data.page.scanned, "event")} scanned on this page
               {search.data.page.at_end
                 ? " · end of retained history at observation"
                 : " · more history can be searched"}

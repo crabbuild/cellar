@@ -136,6 +136,7 @@ export default function Outboxes() {
                 </Button>
                 {params.get("cursor") && (
                   <Button
+                    type="button"
                     variant="ghost"
                     onClick={() => {
                       params.delete("cursor")

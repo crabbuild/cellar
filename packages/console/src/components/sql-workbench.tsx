@@ -22,16 +22,17 @@ import {
 } from "@/components/ui/resizable"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { CodeEditor, type CodeEditorHandle } from "@/components/code-editor"
+import { ChangeFailure } from "@/components/change-outcome"
 import { ConfirmDialog } from "@/components/confirm-dialog"
 import { SqlBrowser, type SchemaObject } from "@/components/sql-browser"
 import { isSqlResult, SqlResults } from "@/components/sql-results"
-import { useWarnBeforeUnload } from "@/components/unsaved-changes"
 import { newId } from "@/lib/ids"
 import {
   resourceRequest,
   useResourceAction,
   type ResourceTarget,
 } from "@/lib/resource"
+import { outcomeUnknown } from "@/lib/api"
 import { useSession } from "@/lib/session"
 import { useKept } from "@/lib/workspaces"
 
@@ -40,7 +41,8 @@ type QueryTab = {
   name: string
   sql: string
   result?: unknown
-  error?: string
+  /** Why the last statement of this tab failed. */
+  failure?: { error: Error; readonly: boolean }
   runId?: string
 }
 type Run = {
@@ -58,6 +60,10 @@ const initialTabs: QueryTab[] = [
   { id: "query-1", name: "Query 1", sql: initialSql },
 ]
 const noRuns: Run[] = []
+const unsentSql = (tabs: QueryTab[]) =>
+  tabs.some(({ sql }) => sql.trim() && sql !== initialSql)
+    ? "The SQL workbench has statements in its tabs."
+    : null
 const schemaSql =
   "SELECT name, type, sql FROM sqlite_schema WHERE name NOT GLOB '__sys_*' AND name NOT GLOB 'sqlite_*' ORDER BY name LIMIT 100;\nSELECT m.name, p.name, p.type, p.pk FROM (SELECT name FROM sqlite_schema WHERE type IN ('table','view') AND name NOT GLOB '__sys_*' AND name NOT GLOB 'sqlite_*' ORDER BY name LIMIT 100) AS m JOIN pragma_table_info(m.name) AS p ORDER BY m.name, p.cid LIMIT 1000;"
 
@@ -74,7 +80,7 @@ export default function SqlWorkbench({
   const targetChanged = currentTarget.identity !== target.identity
   const { token } = useSession()
   const kept = JSON.stringify(["sql", target])
-  const [tabs, setTabs] = useKept(`${kept} tabs`, initialTabs)
+  const [tabs, setTabs] = useKept(`${kept} tabs`, initialTabs, unsentSql)
   const [active, setActive] = useKept(`${kept} active`, initialTabs[0].id)
   const [opened, setOpened] = useKept(`${kept} opened`, 1)
   const [history, setHistory] = useKept(`${kept} history`, noRuns)
@@ -89,7 +95,6 @@ export default function SqlWorkbench({
   const running = useRef(false)
   const action = useResourceAction(target)
   const current = tabs.find((tab) => tab.id === active) ?? tabs[0]
-  useWarnBeforeUnload(tabs.some(({ sql }) => sql.trim() && sql !== initialSql))
   const schemaQuery = useQuery({
     queryKey: [
       "sql-schema",
@@ -140,9 +145,11 @@ export default function SqlWorkbench({
       ),
     [schemaQuery.data]
   )
+  const busy = history.some(({ status }) => status === "running")
   const run = async (tab: string, sql: string, readonly: boolean) => {
     if (
       running.current ||
+      busy ||
       targetChanged ||
       !sql.trim() ||
       !(readonly ? canRead : canRead && canWrite)
@@ -157,7 +164,7 @@ export default function SqlWorkbench({
       )
     setTabs((tabs) =>
       tabs.map((item) =>
-        item.id === tab ? { ...item, error: undefined } : item
+        item.id === tab ? { ...item, failure: undefined } : item
       )
     )
     setHistory((items) =>
@@ -185,17 +192,16 @@ export default function SqlWorkbench({
         toast.success("SQL changes applied")
         void schemaQuery.refetch()
       }
-    } catch (error) {
-      const message =
-        error instanceof Error
-          ? error.message
-          : "Query did not return a result."
+    } catch (thrown) {
+      const error = thrown as Error
       setTabs((tabs) =>
         tabs.map((item) =>
-          item.id === tab ? { ...item, error: message } : item
+          item.id === tab ? { ...item, failure: { error, readonly } } : item
         )
       )
-      settle({ status: readonly ? "failed" : "unknown" })
+      settle({
+        status: !readonly && outcomeUnknown(error) ? "unknown" : "failed",
+      })
     } finally {
       running.current = false
     }
@@ -270,7 +276,7 @@ export default function SqlWorkbench({
             variant="ghost"
             size="icon-sm"
             aria-label={`Close ${current.name}`}
-            disabled={tabs.length === 1 || action.isPending}
+            disabled={tabs.length === 1 || busy}
             onClick={() => {
               const remaining = tabs.filter((tab) => tab.id !== active)
               setTabs(remaining)
@@ -299,7 +305,7 @@ export default function SqlWorkbench({
           <Button
             size="sm"
             disabled={
-              action.isPending ||
+              busy ||
               targetChanged ||
               !current.sql.trim() ||
               !(mode === "read" ? canRead : canRead && canWrite)
@@ -307,17 +313,12 @@ export default function SqlWorkbench({
             onClick={() => requestRun(editor.current?.query() ?? current.sql)}
           >
             <Play data-icon="inline-start" />
-            {action.isPending ? "Running…" : "Run statement"}
+            {busy ? "Running…" : "Run statement"}
           </Button>
           <Button
             size="sm"
             variant="outline"
-            disabled={
-              !canRead ||
-              targetChanged ||
-              action.isPending ||
-              !current.sql.trim()
-            }
+            disabled={!canRead || targetChanged || busy || !current.sql.trim()}
             onClick={() => {
               const query = editor.current?.query() ?? current.sql
               void run(current.id, `EXPLAIN QUERY PLAN ${query}`, true)
@@ -369,17 +370,16 @@ export default function SqlWorkbench({
             />
             <ResizablePanel minSize={160}>
               <div className="query-results-pane" aria-label="Query results">
-                {current.error ? (
+                {!current.failure ? null : current.failure.readonly ? (
                   <Alert variant="destructive">
-                    <AlertTitle>Query did not return success</AlertTitle>
+                    <AlertTitle>The query failed</AlertTitle>
                     <AlertDescription>
-                      {current.error}
-                      {mode === "write"
-                        ? " Inspect Operations before retrying a write; its outcome may be unknown."
-                        : ""}
+                      {current.failure.error.message}
                     </AlertDescription>
                   </Alert>
-                ) : null}
+                ) : (
+                  <ChangeFailure error={current.failure.error} />
+                )}
                 {current.result ? (
                   <SqlResults key={current.runId} value={current.result} />
                 ) : (
@@ -410,7 +410,11 @@ export default function SqlWorkbench({
               <Button
                 size="sm"
                 variant="ghost"
-                onClick={() => setHistory([])}
+                onClick={() =>
+                  setHistory((runs) =>
+                    runs.filter(({ status }) => status === "running")
+                  )
+                }
                 disabled={!history.length}
               >
                 Clear history

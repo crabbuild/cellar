@@ -2,7 +2,7 @@
 
 import { useMemo, useState } from "react"
 import { useQuery } from "@tanstack/react-query"
-import { Link, useLocation, useParams, useSearchParams } from "react-router-dom"
+import { Link, useParams, useSearchParams } from "react-router-dom"
 import {
   ArrowUp,
   Download,
@@ -71,16 +71,17 @@ import {
 } from "@/lib/filesystem"
 import { download } from "@/lib/resource"
 import { useSession } from "@/lib/session"
+import { counted } from "@/lib/status"
+import { usePlace } from "@/lib/workspaces"
 
 export default function Filesystem() {
   const { fleet = "" } = useParams()
   const { session } = useSession()
-  const [params, setParams] = useSearchParams()
+  const [params] = useSearchParams()
   const cls = params.get("class") ?? ""
   const scope = params.get("cell") ?? ""
-  // A path can name a customer's file. So, like a blob folder, it is an entry in this
-  // tab's history, and never a part of the address.
-  const { path = "/" } = (useLocation().state ?? {}) as { path?: string }
+  // A path can name a customer's file, so it never becomes a part of the address.
+  const [path, visit] = usePlace("/")
   const canRead = session.grants[fleet]?.includes("data_read") ?? false
   const apps = useApi<Page<Application>>(fleetPath(fleet, "/applications"))
   const classes = useMemo(
@@ -88,12 +89,12 @@ export default function Filesystem() {
       [...new Set(apps.data?.items.flatMap((app) => app.classes) ?? [])].sort(),
     [apps.data]
   )
-  const update = (next: Record<string, string | null>, path?: string) => {
+  const update = (next: Record<string, string | null>, path = "/") => {
     const merged = new URLSearchParams(params)
     for (const [key, value] of Object.entries(next))
       if (value === null) merged.delete(key)
       else merged.set(key, value)
-    setParams(merged, { state: path ? { path } : null })
+    visit(path, { search: merged.toString() })
   }
   return (
     <div className="page-stack">
@@ -259,6 +260,7 @@ function CellPicker({
             <Nothing
               title="No cells"
               description="No cell of this class has been created yet."
+              unread={cells.data?.warnings}
             />
           )}
           {cells.data?.warnings.map((warning) => (
@@ -436,7 +438,7 @@ function Browser({
         </CardTitle>
         <CardDescription>
           {reply?.op === "list"
-            ? `Revision ${reply.revision}${isFile ? " · file" : ` · ${reply.entries.length} entries on this page`}`
+            ? `Revision ${reply.revision}${isFile ? " · file" : ` · ${counted(reply.entries.length, "entry", "entries")} on this page`}`
             : "Directory listing"}
         </CardDescription>
         <CardAction className="flex gap-2">

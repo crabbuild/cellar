@@ -65,6 +65,32 @@ function search(commands: Command[], query: string) {
     .map(({ command }) => command)
 }
 
+/** What the search cannot find now, so that no match is not taken for no such node. */
+function searched(
+  sources: {
+    name: string
+    query: { data?: Page<unknown>; error: Error | null }
+  }[]
+) {
+  const those = (some: (query: (typeof sources)[number]["query"]) => boolean) =>
+    sources
+      .filter(({ query }) => some(query))
+      .map(({ name }) => name)
+      .join(" and ")
+  const failed = those(({ data, error }) => !data && error !== null)
+  const loading = those(({ data, error }) => !data && !error)
+  const cut = those(({ data }) => Boolean(data?.next_cursor))
+  const unread = those(({ data }) => Boolean(data?.warnings.length))
+  return [
+    failed && `The ${failed} could not be read, so they are missing here.`,
+    loading && `Still loading the ${loading}…`,
+    cut && `This searches only the first 100 ${cut}.`,
+    unread && `Some ${unread} could not be read.`,
+  ]
+    .filter(Boolean)
+    .join(" ")
+}
+
 /**
  * Jumps to a page, node, application, resource or cell from the keyboard. It reads
  * only fleet metadata, so opening it never starts a cell.
@@ -127,6 +153,10 @@ function Palette({
   const nodes = useApi<Page<Node>>(fleetPath(fleet, "/nodes?limit=100"), {
     enabled: !raft,
   })
+  const note = searched([
+    { name: "applications", query: apps },
+    ...(raft ? [] : [{ name: "nodes", query: nodes }]),
+  ])
   const base = `/fleets/${encodeURIComponent(fleet)}`
 
   const commands = useMemo<Command[]>(() => {
@@ -316,8 +346,13 @@ function Palette({
       </ul>
       {results.length === 0 ? (
         <p className="palette-empty" role="status">
-          Nothing matches. To open a cell, type its class and ID, such as
-          Customer:alpha.
+          {note ? "Nothing matches so far." : "Nothing matches."} To open a
+          cell, type its class and ID, such as Customer:alpha.
+        </p>
+      ) : null}
+      {note ? (
+        <p className="palette-note" role="status">
+          {note}
         </p>
       ) : null}
       <p className="palette-help" aria-hidden>

@@ -10,6 +10,7 @@ import { StopReceiptView, type StopLocator } from "@/components/stop-receipt"
 import { fleetPath, request, type Node } from "@/lib/api"
 import { newId } from "@/lib/ids"
 import { useCan, useSession } from "@/lib/session"
+import { sentence } from "@/lib/status"
 
 type Mode = "handoff" | "preserve"
 export function NodeStopControls({
@@ -83,8 +84,8 @@ export function NodeStopControls({
         <Alert variant="destructive">
           <AlertTitle>Stop acknowledgment was not confirmed</AlertTitle>
           <AlertDescription>
-            {stop.error.message} Check the durable receipt below before taking
-            another action.
+            {sentence(stop.error.message)} Check the durable receipt below
+            before taking another action.
           </AlertDescription>
         </Alert>
       ) : null}

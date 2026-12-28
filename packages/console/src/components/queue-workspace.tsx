@@ -52,6 +52,7 @@ import {
   type ResourceTarget,
 } from "@/lib/resource"
 import { useSession } from "@/lib/session"
+import { counted } from "@/lib/status"
 
 /** The most that the console asks a broker for in one request. */
 const LIMIT = 100
@@ -70,9 +71,6 @@ type Peek = {
   observedAt?: number
 }
 type Change = "pause" | "resume" | "redrive" | "purge"
-
-const count = (value: number, noun: string) =>
-  `${value.toLocaleString()} ${noun}${value === 1 ? "" : "s"}`
 
 const changes: Record<
   Change,
@@ -115,10 +113,10 @@ function outcome(change: Change, result: unknown) {
       return "Delivery is running"
     case "redrive":
       return redriven
-        ? `${count(redriven, "message")} sent back`
+        ? `${counted(redriven, "message")} sent back`
         : "This queue holds no dead letters to send back"
     case "purge":
-      return `${count(deleted ?? 0, "message")} deleted${
+      return `${counted(deleted ?? 0, "message")} deleted${
         leased
           ? `, and ${leased.toLocaleString()} more will go when a consumer finishes with them`
           : ""
@@ -363,7 +361,7 @@ export function QueueWorkspace({
                   [
                     "Backlog",
                     <>
-                      {count(info.data.backlogCount, "message")} at{" "}
+                      {counted(info.data.backlogCount, "message")} at{" "}
                       <Time value={info.data.observedAt} />
                     </>,
                   ],
@@ -448,7 +446,7 @@ function Messages({ page }: { page: Peek }) {
         </TableBody>
       </Table>
       <p className="observation">
-        <span>{count(messages.length, "message")}</span>
+        <span>{counted(messages.length, "message")}</span>
         {observedAt ? (
           <span>
             Observed <Time value={observedAt} />

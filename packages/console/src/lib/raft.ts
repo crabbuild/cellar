@@ -138,7 +138,9 @@ export class RaftError extends ApiError {
   readonly code: string
   readonly outcome: string
   constructor(failure: Failure, status: number) {
-    super(failure.message, status)
+    super(failure.message, status, {
+      outcomeUnknown: failure.outcome === "unknown",
+    })
     this.code = failure.code
     this.outcome = failure.outcome
   }
@@ -209,6 +211,17 @@ export function useRaftAvailable(fleet: string) {
 export function leaderOf(group: RaftGroup) {
   const leader = group.local?.leader
   return group.replicas.find((r) => r.member === leader)?.node ?? null
+}
+
+/** Names the catalog in a dialog that asks about a change to it. */
+export function catalogFact({
+  catalog_id,
+  observed_revision,
+}: Pick<RaftStatus, "catalog_id" | "observed_revision">): [string, string] {
+  return [
+    "Catalog",
+    `${short(catalog_id)} at revision ${observed_revision.toLocaleString()}`,
+  ]
 }
 
 export function short(id: string | null | undefined) {

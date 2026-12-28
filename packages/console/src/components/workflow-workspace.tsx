@@ -1,9 +1,22 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-import { useId, useRef, useState, type FormEvent, type ReactNode } from "react"
-import { useSearchParams } from "react-router-dom"
-import { useInfiniteQuery, useMutation, useQuery } from "@tanstack/react-query"
 import {
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type FormEvent,
+  type ReactNode,
+} from "react"
+import { useSearchParams } from "react-router-dom"
+import {
+  useInfiniteQuery,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query"
+import {
+  Clock3,
   History,
   List,
   Pause,
@@ -12,6 +25,7 @@ import {
   Search,
   Send,
   Square,
+  TriangleAlert,
 } from "lucide-react"
 import { ChangeOutcome } from "@/components/change-outcome"
 import { ChangeTarget, ConfirmDialog } from "@/components/confirm-dialog"
@@ -74,6 +88,7 @@ import {
   type ExecutionHistory,
 } from "@/components/workflow-visual"
 import type { Page } from "@/lib/api"
+import { newId } from "@/lib/ids"
 import { parseJson } from "@/lib/json"
 import {
   resourceRequest,
@@ -84,6 +99,7 @@ import { useSession } from "@/lib/session"
 import { sorted, type Sort } from "@/lib/sort"
 import { workflowStatus } from "@/lib/status"
 import { mergeHistory } from "@/lib/workflow-inspection"
+import { useKept } from "@/lib/workspaces"
 
 type Instance = {
   instanceId: string
@@ -165,18 +181,24 @@ export function WorkflowWorkspace({
   canWrite: boolean
 }) {
   const { token } = useSession()
+  const cache = useQueryClient()
   const section = useRef<HTMLDivElement>(null)
   const [search, setSearch] = useSearchParams()
   const opened = search.get("instance") ?? ""
   const [typed, setTyped] = useState(opened)
+  const here = useRef({ opened, typed })
+  useEffect(() => {
+    here.current = { opened, typed }
+  }, [opened, typed])
   const [after, setAfter] = useState("0")
   const [asked, setAsked] = useState<Control | null>(null)
   const [form, setForm] = useState<"start" | "event" | null>(null)
   const [rollback, setRollback] = useState(false)
   const [history, setHistory] = useState<ExecutionHistory | null>(null)
 
+  const statusOf = (id: string) => ["workflow", target, "status", id]
   const instance = useQuery({
-    queryKey: ["workflow", target, "status", opened],
+    queryKey: statusOf(opened),
     queryFn: async ({ signal }) => {
       const reply = await resourceRequest(
         token,
@@ -194,7 +216,8 @@ export function WorkflowWorkspace({
       return found
     },
     enabled: canRead && Boolean(opened),
-    staleTime: Infinity,
+    // Going back to an instance must not show how it was before.
+    gcTime: 0,
     retry: false,
   })
   const load = useMutation({
@@ -210,7 +233,6 @@ export function WorkflowWorkspace({
       return page
     },
     retry: false,
-    onSuccess: (page) => setHistory((previous) => mergeHistory(previous, page)),
   })
   const change = useResourceAction(target)
 
@@ -232,24 +254,42 @@ export function WorkflowWorkspace({
     section.current?.scrollIntoView({ block: "start" })
     section.current?.focus({ preventScroll: true })
   }
+  // Only the last history that was asked for counts, whichever answer comes first.
   const loadHistory = (id: string, cursor: number) =>
-    load.mutate({ id, cursor })
-  const send = (id: string, command: Record<string, unknown>) => {
-    const { operation } = command
-    change.mutate(
+    load.mutate(
+      { id, cursor },
       {
-        action: "workflow",
-        instance: id,
-        ...(operation === "start"
-          ? {}
-          : { expected_generation: instance.data?.generation ?? null }),
-        command,
-      },
-      {
-        onSuccess: () => canRead && open(id),
-        onError: () => canRead && open(id),
+        onSuccess: (page) =>
+          setHistory((previous) => mergeHistory(previous, page)),
       }
     )
+  /** Resolves to whether the change went through. `change` shows why it did not. */
+  const send = (id: string, command: Record<string, unknown>) => {
+    const { operation } = command
+    const from = here.current
+    return change
+      .mutateAsync(
+        {
+          action: "workflow",
+          instance: id,
+          ...(operation === "start"
+            ? {}
+            : { expected_generation: instance.data?.generation ?? null }),
+          command,
+        },
+        {
+          onSettled: () => {
+            // Show what was started, unless the operator went on to something else.
+            if (canRead && operation === "start" && here.current === from)
+              open(id)
+            else void cache.invalidateQueries({ queryKey: statusOf(id) })
+          },
+        }
+      )
+      .then(
+        () => true,
+        () => false
+      )
   }
   const current =
     instance.data?.instanceId === typed ? instance.data : undefined
@@ -351,6 +391,7 @@ export function WorkflowWorkspace({
               {current ? (
                 <InstanceState
                   instance={current}
+                  observedAt={instance.dataUpdatedAt}
                   busy={!canWrite || change.isPending || instance.isFetching}
                   title={
                     canWrite ? undefined : "Requires the data_write permission"
@@ -425,7 +466,7 @@ export function WorkflowWorkspace({
           confirm={`${controls[asked].label} instance`}
           destructive={asked === "terminate"}
           onConfirm={() => {
-            send(current.instanceId, {
+            void send(current.instanceId, {
               operation: asked,
               ...(asked === "terminate" && rollback ? { rollback } : {}),
             })
@@ -454,6 +495,7 @@ export function WorkflowWorkspace({
       ) : null}
       {form === "start" ? (
         <PayloadDialog
+          kept={JSON.stringify(["workflow start", target])}
           title="Start an instance"
           description="Creates an instance with the workflow’s own retention. The ID must not belong to an instance that is still kept."
           facts={[["Workflow", `${target.application} / ${target.binding}`]]}
@@ -470,6 +512,7 @@ export function WorkflowWorkspace({
         />
       ) : form === "event" && current ? (
         <PayloadDialog
+          kept={JSON.stringify(["workflow event", target, current.instanceId])}
           title="Send an event"
           description="A step that waits for this type of event receives the payload and goes on."
           facts={[
@@ -523,8 +566,9 @@ function Instances({
   onHistory: (instance: string) => void
 }) {
   const { token } = useSession()
-  // Each new round starts again at the first page.
-  const [round, setRound] = useState(0)
+  // Each new round starts again at the first page. Its name is new as well, so that
+  // coming back to this page never shows an earlier list as the present one.
+  const [round, setRound] = useState<string | null>(null)
   const [status, setStatus] = useState("all")
   const [text, setText] = useState("")
   const [sort, setSort] = useState<Sort<Column>>({ by: "created", down: true })
@@ -541,7 +585,7 @@ function Instances({
     },
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.next_cursor,
-    enabled: canRead && round > 0,
+    enabled: canRead && round !== null,
     staleTime: Infinity,
     retry: false,
   })
@@ -580,7 +624,7 @@ function Instances({
           <Button
             variant="outline"
             disabled={!canRead || list.isFetching}
-            onClick={() => setRound(round + 1)}
+            onClick={() => setRound(newId())}
           >
             <List data-icon="inline-start" />
             {round ? "Load again" : "Load instances"}
@@ -700,16 +744,31 @@ function Instances({
                     ? "The cells asked so far belong to other workflows of this application. Load more to go on."
                     : "This workflow has no instance that Cellar still keeps."
                 }
+                unread={warnings}
               />
             )}
             <div className="pager">
               <div className="observation">
                 <span>
-                  {items.length.toLocaleString()} loaded
-                  {list.hasNextPage ? " · more follow" : " · the complete list"}
+                  <Clock3 aria-hidden />
+                  Observed{" "}
+                  <Time
+                    value={Math.min(...pages.map((page) => page.observed_at))}
+                  />
+                </span>
+                <span>
+                  {items.length.toLocaleString()} loaded ·{" "}
+                  {list.hasNextPage
+                    ? "more follow"
+                    : warnings.length
+                      ? "some cells could not be read"
+                      : "the complete list"}
                 </span>
                 {warnings.map((warning) => (
-                  <span key={warning}>{warning}</span>
+                  <span key={warning}>
+                    <TriangleAlert aria-hidden />
+                    {warning}
+                  </span>
                 ))}
               </div>
               {list.hasNextPage ? (
@@ -731,12 +790,14 @@ function Instances({
 
 function InstanceState({
   instance,
+  observedAt,
   busy,
   title,
   onControl,
   onEvent,
 }: {
   instance: Instance
+  observedAt: number
   busy: boolean
   title?: string
   onControl: (control: Control) => void
@@ -754,6 +815,10 @@ function InstanceState({
         <dt>Status</dt>
         <dd>
           <Status {...workflowStatus(instance.status)} />
+        </dd>
+        <dt>Observed</dt>
+        <dd>
+          <Time value={observedAt} relative />
         </dd>
         <dt>Execution</dt>
         <dd className="flex items-center gap-1">
@@ -824,8 +889,20 @@ function InstanceState({
   )
 }
 
-/** Asks for a name and a JSON payload, beside the target that will receive them. */
+type Payload = { text: string; json: string }
+const noPayload: Payload = { text: "", json: "{}" }
+const unsentPayload = ({ text, json }: Payload) =>
+  text.trim() || json.trim() !== noPayload.json
+    ? "A payload for a workflow is not sent."
+    : null
+
+/**
+ * Asks for a name and a JSON payload, beside the target that will receive them.
+ *
+ * What was typed stays when the dialog closes, and comes back when sending it fails.
+ */
 function PayloadDialog({
+  kept,
   title,
   description,
   facts,
@@ -835,6 +912,8 @@ function PayloadDialog({
   onClose,
   onConfirm,
 }: {
+  /** The key of the draft. */
+  kept: string
   title: string
   description: string
   facts: [string, ReactNode][]
@@ -842,11 +921,12 @@ function PayloadDialog({
   payload: string
   confirm: string
   onClose: () => void
-  onConfirm: (name: string, payload: unknown) => void
+  /** Resolves to whether the change went through. */
+  onConfirm: (name: string, payload: unknown) => Promise<boolean>
 }) {
   const id = useId()
-  const [text, setText] = useState("")
-  const [json, setJson] = useState("{}")
+  const [draft, setDraft] = useKept(kept, noPayload, unsentPayload)
+  const { text, json } = draft
   const [submitted, setSubmitted] = useState(false)
   const parsed = parseJson(json)
   const nameError = !text.trim()
@@ -858,7 +938,10 @@ function PayloadDialog({
     event.preventDefault()
     setSubmitted(true)
     if (nameError || parsed.error !== undefined) return
-    onConfirm(text.trim(), parsed.value)
+    setDraft(noPayload)
+    void onConfirm(text.trim(), parsed.value).then((sent) => {
+      if (!sent) setDraft((now) => (now === noPayload ? draft : now))
+    })
     onClose()
   }
   return (
@@ -879,7 +962,7 @@ function PayloadDialog({
               autoComplete="off"
               spellCheck={false}
               aria-invalid={submitted && Boolean(nameError)}
-              onChange={(event) => setText(event.target.value)}
+              onChange={(event) => setDraft({ text: event.target.value, json })}
             />
             {submitted && nameError ? (
               <FieldError>{nameError}</FieldError>
@@ -895,7 +978,7 @@ function PayloadDialog({
               spellCheck={false}
               value={json}
               aria-invalid={submitted && parsed.error !== undefined}
-              onChange={(event) => setJson(event.target.value)}
+              onChange={(event) => setDraft({ text, json: event.target.value })}
             />
             {submitted && parsed.error !== undefined ? (
               <FieldError>{parsed.error}</FieldError>

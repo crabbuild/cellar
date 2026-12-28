@@ -39,9 +39,10 @@ import {
   Refresh,
   Status,
 } from "@/components/console-ui"
-import { RaftAction } from "@/components/raft-action"
+import { RaftAction, RaftRead } from "@/components/raft-action"
 import { newId } from "@/lib/ids"
 import {
+  catalogFact,
   nodeTone,
   short,
   useRaft,
@@ -72,6 +73,7 @@ export default function RaftNodes() {
             permission="fleet_register"
             size="default"
             path="/nodes"
+            facts={[catalogFact(data)]}
             template={() => ({
               catalog_id: data.catalog_id,
               request_id: newId(),
@@ -172,8 +174,7 @@ export default function RaftNodes() {
             key={node.node}
             fleet={fleet}
             node={node}
-            catalog={data.catalog_id}
-            revision={data.observed_revision}
+            inventory={data}
           />
         ) : null}
       </Feedback>
@@ -184,13 +185,11 @@ export default function RaftNodes() {
 function NodeControls({
   fleet,
   node,
-  catalog,
-  revision,
+  inventory,
 }: {
   fleet: string
   node: RaftNode
-  catalog: string
-  revision: number
+  inventory: RaftInventory
 }) {
   const card = useRef<HTMLDivElement>(null)
   // It opens below a list that can be long.
@@ -199,16 +198,22 @@ function NodeControls({
     card.current?.focus({ preventScroll: true })
   }, [])
   const path = (suffix: string) => `/nodes/${node.node}${suffix}`
+  const facts: [string, string][] = [
+    ["Node", `${node.label} (${node.node})`],
+    ["Process", node.process ?? "No boot"],
+    ["State", node.state],
+    catalogFact(inventory),
+  ]
   const operation = (operation_id = node.operation ?? newId()) => ({
-    catalog_id: catalog,
+    catalog_id: inventory.catalog_id,
     operation_id,
     request_id: newId(),
-    expected_revision: revision,
+    expected_revision: inventory.observed_revision,
   })
   const capacity = () => ({
-    catalog_id: catalog,
+    catalog_id: inventory.catalog_id,
     request_id: newId(),
-    expected_revision: revision,
+    expected_revision: inventory.observed_revision,
     attestation: "Paste the capacity attestation JSON for this exact boot",
   })
   return (
@@ -227,15 +232,14 @@ function NodeControls({
           different topology.
         </CardDescription>
         <CardAction>
-          <RaftAction
+          <RaftRead
             fleet={fleet}
             label="Inspect"
             icon={<Search data-icon="inline-start" />}
             title={`Node ${node.label}`}
             description="Rooted descriptor, state and the capacity attested for its current boot."
-            permission="metadata_read"
-            method="GET"
             path={path("")}
+            facts={facts}
           />
         </CardAction>
       </CardHeader>
@@ -266,6 +270,7 @@ function NodeControls({
               description="Record a capacity attestation for the node's current boot. A ready node is qualified but receives no replicas."
               permission="fleet_capacity"
               path={path("/qualify")}
+              facts={facts}
               template={capacity}
               disabled={!node.process}
             />
@@ -277,6 +282,7 @@ function NodeControls({
               description="Admit the node to receive replicas and leadership. Supply the same attestation used to qualify this boot."
               permission="fleet_capacity"
               path={path("/activate")}
+              facts={facts}
               template={capacity}
               disabled={!node.process}
             />
@@ -293,6 +299,7 @@ function NodeControls({
               description="Move leadership away and fence this exact process for a planned restart. Pending births finish or cancel as chosen."
               permission="fleet_maintenance"
               path={path("/prepare-maintenance")}
+              facts={facts}
               template={() => ({
                 operation: operation(newId()),
                 expected_process: node.process,
@@ -315,6 +322,7 @@ function NodeControls({
               }
               permission="fleet_maintenance"
               path={path("/maintenance-actions")}
+              facts={facts}
               template={() => ({
                 action: "stop",
                 operation: operation(),
@@ -331,6 +339,7 @@ function NodeControls({
               description="Cancel the planned maintenance fence. Use the fence ID from the maintenance status."
               permission="fleet_cancel"
               path={path("/cancel-maintenance")}
+              facts={facts}
               template={() => ({ operation: operation(), fence_id: "" })}
               disabled={!node.operation}
             />
@@ -347,6 +356,7 @@ function NodeControls({
               description="Exclude this node from placement and move every replica it holds to the remaining active nodes."
               permission="fleet_evacuate"
               path={path("/evacuate")}
+              facts={facts}
               template={() => operation(newId())}
               destructive
               disabled={node.state !== "Active"}
@@ -359,6 +369,7 @@ function NodeControls({
               description="Before finalization neither selector is needed. After it, supply the exact process and child fence ID from the evacuation status."
               permission="fleet_cancel"
               path={path("/cancel-evacuation")}
+              facts={facts}
               template={() => ({
                 operation: operation(),
                 expected_process: null,
@@ -374,6 +385,7 @@ function NodeControls({
               description="Verify that the evacuated node holds no needed replica and finalize it for a guarded stop."
               permission="fleet_remove"
               path={path("/prepare-removal")}
+              facts={facts}
               template={() => operation()}
               disabled={!node.operation}
             />
@@ -385,6 +397,7 @@ function NodeControls({
               description="Stop the exact process shown by the finalization receipt."
               permission="fleet_stop"
               path={path("/stop")}
+              facts={facts}
               template={() => ({
                 operation: operation(),
                 expected_process: node.process,
@@ -400,6 +413,7 @@ function NodeControls({
               description="Permanently retire the stopped node's identity. Supply the stop ID from the stop receipt."
               permission="fleet_remove"
               path={path("/remove")}
+              facts={facts}
               template={() => ({ operation: operation(), stop_id: "" })}
               destructive
               disabled={!node.operation}

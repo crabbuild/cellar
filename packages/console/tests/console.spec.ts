@@ -717,8 +717,8 @@ test("node controls discover capabilities and send the selected generation", asy
   const request = page.waitForRequest((r) => r.url().endsWith("/action"))
   await page.getByRole("button", { name: "Confirm node action" }).click()
   expect((await request).postDataJSON().action).toBe("pause_balancing")
-  await expect(page.locator(".json-view")).toContainText(
-    "awaiting_lease_publication"
+  await expect(page.getByRole("alert")).toHaveText(
+    "Pause requested. The fleet sees it when the node next renews its lease."
   )
 })
 
@@ -750,6 +750,9 @@ test("cell eviction captures its owner generation and epoch before dispatch", as
       generation: "gen-0",
       action: { evict: { scope: "Customer:alpha", epoch: 18 } },
     })
+  await expect(page.getByRole("alert")).toHaveText(
+    "The cell was evicted. The next request starts it again."
+  )
 })
 
 test("SQL explorer reads schema and retains migration pagination target", async ({

@@ -13,7 +13,7 @@ import {
 import {
   Attention,
   Metrics,
-  reviewIssue,
+  reviewIssues,
   type Issue,
 } from "@/components/attention"
 import {
@@ -62,7 +62,6 @@ import {
   nodeConditions,
   operationStatus,
   toneRank,
-  unresolvedStatuses,
   words,
 } from "@/lib/status"
 
@@ -87,10 +86,10 @@ export default function Overview() {
     fleetPath(fleet, "/operations?limit=5"),
     { live: true }
   )
-  const review = unresolvedStatuses.reduce(
-    (sum, status) => sum + (operations.data?.counts?.[status] ?? 0),
-    0
-  )
+  const review = {
+    issues: reviewIssues(operations),
+    checking: operations.isPending,
+  }
   return (
     <div className="page-stack">
       <PageHeading
@@ -99,7 +98,9 @@ export default function Overview() {
       >
         <Refresh
           live
-          busy={nodes.isFetching || inventory.isFetching || apps.isFetching}
+          busy={[nodes, inventory, apps, operations].some(
+            ({ isFetching }) => isFetching
+          )}
           onClick={() => {
             if (raft.unknown) void raft.status.refetch()
             else if (raft.available) void inventory.refetch()
@@ -116,13 +117,13 @@ export default function Overview() {
       ) : raft.available ? (
         <Feedback query={inventory}>
           {inventory.data ? (
-            <RaftSummary data={inventory.data} review={review} />
+            <RaftSummary data={inventory.data} {...review} />
           ) : null}
         </Feedback>
       ) : (
         <Feedback query={nodes}>
           {nodes.data ? (
-            <LeaseFleet nodes={nodes.data} apps={apps.data} review={review} />
+            <LeaseFleet nodes={nodes.data} apps={apps.data} {...review} />
           ) : null}
         </Feedback>
       )}
@@ -167,8 +168,12 @@ export default function Overview() {
                 <Nothing
                   title="No applications found"
                   description="Publish a compiled application to this fleet to inspect its deployment and bindings."
+                  unread={apps.data?.warnings}
                 />
               )}
+              {apps.data?.warnings.length ? (
+                <Coverage page={apps.data} />
+              ) : null}
             </Feedback>
           </CardContent>
         </Card>
@@ -232,11 +237,14 @@ function ViewAll({ to, children }: { to: string; children: ReactNode }) {
 function LeaseFleet({
   nodes,
   apps,
-  review,
+  issues,
+  checking,
 }: {
   nodes: Page<Node>
   apps?: Page<Application>
-  review: number
+  /** What the rest of the fleet reports. */
+  issues: Issue[]
+  checking: boolean
 }) {
   const rows = nodes.items.map((node) => ({
     node,
@@ -253,6 +261,9 @@ function LeaseFleet({
     0
   )
   const partial = nodes.next_cursor !== null
+  // The server names every node that it knows but could not read.
+  const unread = nodes.warnings.length
+  const known = nodes.items.length + unread
   const resources = apps?.items.reduce(
     (sum, app) =>
       sum + app.bindings.filter(({ kind }) => bindingType(kind).route).length,
@@ -272,21 +283,35 @@ function LeaseFleet({
       to: "../nodes?view=attention",
     })
   }
+  if (unread)
+    problems.set("unread", {
+      tone: "warning",
+      label: "Nodes that could not be read",
+      count: unread,
+      to: "../nodes",
+    })
   const worstFirst = rows.toSorted(
     (a, b) =>
       toneRank(a.conditions[0]?.tone ?? "good") -
         toneRank(b.conditions[0]?.tone ?? "good") ||
       (b.node.load.owned_cells ?? 0) - (a.node.load.owned_cells ?? 0)
   )
-  const scope = partial ? "On the first 100 nodes" : "Across the fleet"
+  const scope = partial
+    ? "On the first 100 nodes"
+    : unread
+      ? "On the nodes that could be read"
+      : "Across the fleet"
   return (
     <>
       <Attention
-        issues={[...problems.values(), ...reviewIssue(review)]}
+        issues={[...problems.values(), ...issues]}
+        checking={checking}
         calm={
-          nodes.items.length
-            ? "Nothing needs attention"
-            : "Ready for the first node"
+          !nodes.items.length
+            ? "Ready for the first node"
+            : partial
+              ? "Nothing needs attention on the first 100 nodes"
+              : "Nothing needs attention"
         }
         observed={
           <>
@@ -301,9 +326,9 @@ function LeaseFleet({
             label: "Nodes with a current lease",
             value: current.length.toLocaleString(),
             note:
-              current.length === nodes.items.length
+              current.length === known
                 ? scope
-                : `Of ${nodes.items.length.toLocaleString()} known nodes`,
+                : `Of ${known.toLocaleString()} known nodes`,
             icon: Server,
           },
           {
@@ -324,7 +349,11 @@ function LeaseFleet({
           {
             label: "Resources",
             value: resources?.toLocaleString() ?? "—",
-            note: "Databases, queues and other bindings",
+            note: apps?.next_cursor
+              ? "In the first 100 applications"
+              : apps?.warnings.length
+                ? "In the applications that could be read"
+                : "Databases, queues and other bindings",
             icon: Layers3,
           },
         ]}
@@ -403,6 +432,7 @@ function LeaseFleet({
             <Nothing
               title="No node observations"
               description="Start a Cellar application with this fleet’s bucket. Its lease appears here when it is published."
+              unread={nodes.warnings}
             />
           )}
           <Coverage page={nodes} />

@@ -7,6 +7,7 @@ import type { Workspaces } from "@/lib/workspaces"
 export const SessionContext = createContext<{
   token: string
   session: Session
+  /** Asks first if that would lose unsaved work. */
   logout: () => void
   workspaces: Workspaces
 } | null>(null)

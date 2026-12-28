@@ -34,6 +34,7 @@ import { elapsed } from "@/lib/time"
 import { WorkflowHistorySearch } from "@/components/workflow-search"
 import { WorkflowComparison } from "@/components/workflow-comparison"
 import type { ResourceTarget } from "@/lib/resource"
+import { counted } from "@/lib/status"
 
 export type Definition = {
   version: string
@@ -194,7 +195,8 @@ export function WorkflowDefinition({
           <>
             <div className="flex items-center justify-between gap-3">
               <p className="text-xs text-muted-foreground">
-                {nodes.length} nodes · {edges.length} connections
+                {counted(nodes.length, "node")} ·{" "}
+                {counted(edges.length, "connection")}
               </p>
               <div className="flex items-center gap-2">
                 <Button
@@ -522,7 +524,9 @@ export function WorkflowExecution({
       <p className="text-xs text-muted-foreground">
         {history.done && history.cursor === 0 && !history.clipped
           ? "All retained events loaded"
-          : "Partial history · load more events to extend this view"}
+          : history.cursor > 0
+            ? `Partial history · only what follows event ${history.cursor}`
+            : "Partial history · load more events to extend this view"}
         {history.clipped
           ? " · older events omitted at the browser display limit"
           : ""}

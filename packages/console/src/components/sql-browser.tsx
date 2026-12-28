@@ -24,6 +24,7 @@ import {
 } from "@/components/ui/table"
 import { resourceRequest, type ResourceTarget } from "@/lib/resource"
 import { useSession } from "@/lib/session"
+import { counted } from "@/lib/status"
 
 export type SchemaObject = {
   name: string
@@ -226,7 +227,7 @@ export function SqlBrowser({
                 <p className="workspace-caption">
                   {history.table} ·{" "}
                   {history.exists
-                    ? `${history.items.length} migrations on this page`
+                    ? `${counted(history.items.length, "migration")} on this page`
                     : "No history table exists"}
                 </p>
                 <Table>

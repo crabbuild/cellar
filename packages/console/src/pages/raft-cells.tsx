@@ -44,6 +44,7 @@ import {
   type RaftCellPage,
   type RaftInventory,
 } from "@/lib/raft"
+import { counted } from "@/lib/status"
 import { range } from "@/pages/raft-topology"
 
 const PAGE = 100
@@ -110,7 +111,7 @@ export default function RaftCells() {
             </CardTitle>
             <CardDescription>
               {page.data
-                ? `Group ${short(page.data.group)} · ${page.data.cells.toLocaleString()} cells applied at index ${page.data.applied} by the local ${page.data.role} replica`
+                ? `Group ${short(page.data.group)} · ${counted(page.data.cells, "cell")} applied at index ${page.data.applied} by the local ${page.data.role} replica`
                 : "Choose a live group to list its cells."}
             </CardDescription>
             <CardAction>

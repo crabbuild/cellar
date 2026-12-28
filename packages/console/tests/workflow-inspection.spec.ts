@@ -93,6 +93,10 @@ test("workflow browser history respects source identity and UTF-8 display budget
       instanceId: "two",
     }).events.map((e) => e.eventId)
   ).toEqual([2])
+  // A page from further on starts a new view, which then says where it begins.
+  const later = mergeHistory(first, page([event(8, "step_completed")], 7))
+  expect(later.events.map((e) => e.eventId)).toEqual([8])
+  expect(later.cursor).toBe(7)
   const payload = "界".repeat(300000)
   const all = Array.from({ length: 20 }, (_, index) =>
     event(index + 1, "step_completed", { output: payload })

@@ -7,6 +7,7 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Status, Time } from "@/components/console-ui"
 import { fleetPath, request } from "@/lib/api"
 import { useSession } from "@/lib/session"
+import { sentence } from "@/lib/status"
 
 export type StopLocator = {
   node: string
@@ -93,8 +94,8 @@ export function StopReceiptView({
         <Alert variant="destructive">
           <AlertTitle>Receipt could not be refreshed</AlertTitle>
           <AlertDescription>
-            {receipt.error.message} The last observation remains below; this
-            does not establish the stop outcome.
+            {sentence(receipt.error.message)} The last observation remains
+            below; this does not establish the stop outcome.
           </AlertDescription>
         </Alert>
       ) : null}

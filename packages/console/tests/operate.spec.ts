@@ -84,6 +84,14 @@ const session = {
 /** Any status other than 200. */
 const refuse = (status: number, error: string) =>
   new Response(JSON.stringify({ error }), { status })
+/** The connection breaks, so nobody knows what the server did. */
+const lost = Symbol("lost")
+/** Something that an answer waits for until the test calls `release`. */
+function hold() {
+  let release = () => {}
+  const released = new Promise<void>((resolve) => (release = resolve))
+  return { released, release }
+}
 
 /**
  * Opens an address as a signed-in operator. `answers` maps a path inside the fleet
@@ -112,7 +120,8 @@ async function open(
     const answer = known[path] ?? refuse(404, `No test fixture for ${path}`)
     const reply =
       typeof answer === "function" ? await answer(request, url) : answer
-    if (reply instanceof Response)
+    if (reply === lost) await route.abort()
+    else if (reply instanceof Response)
       await route.fulfill({
         status: reply.status,
         contentType: "application/json",
@@ -125,6 +134,14 @@ async function open(
   await page.getByRole("button", { name: "Connect to fleet console" }).click()
 }
 
+/** Waits until the page has drawn what it got. */
+const drawn = (page: Page) =>
+  page.evaluate(
+    () =>
+      new Promise((done) =>
+        requestAnimationFrame(() => requestAnimationFrame(done))
+      )
+  )
 const heading = (page: Page, name: string) =>
   page.getByRole("heading", { level: 1, name, exact: true })
 const token = (request: Request) => request.headers().authorization
@@ -257,6 +274,18 @@ test("operation pages go both ways, and another filter starts over", async ({
   await page.getByRole("radio", { name: /^Succeeded/ }).click()
   await expect(page).not.toHaveURL(/cursor=/)
   await expect(page.getByText("shop/NEWER")).toBeVisible()
+  await expect(page.getByText("page 1, more follow")).toBeVisible()
+
+  // The browser's own buttons and these two agree on the place in the list.
+  await next.click()
+  await expect(page.getByText("page 2, the last one")).toBeVisible()
+  await page.goBack()
+  await expect(page.getByText("page 1, more follow")).toBeVisible()
+  await expect(previous).toBeDisabled()
+  await page.goForward()
+  await expect(page.getByText("page 2, the last one")).toBeVisible()
+  await previous.click()
+  await expect(page.getByText("page 1, more follow")).toBeVisible()
 })
 
 test("an exported log holds every page and no live formula", async ({
@@ -438,11 +467,10 @@ test("an unsaved draft is not lost to a link or the back button", async ({
 test("SQL tabs and a late result are there when the operator comes back", async ({
   page,
 }) => {
-  let answer = () => {}
-  const answered = new Promise<void>((resolve) => (answer = resolve))
+  const report = hold()
   await open(page, "/fleets/main/sql/shop/DATABASE", {
     "/resources/action": async (request: Request) => {
-      if (/late_report/.test(request.postData() ?? "")) await answered
+      if (/late_report/.test(request.postData() ?? "")) await report.released
       return {
         result: { results: [{ columns: ["total"], rows: [["ninety-nine"]] }] },
         operation: { status: "succeeded" },
@@ -457,12 +485,107 @@ test("SQL tabs and a late result are there when the operator comes back", async 
   await expect(page.getByRole("button", { name: "Running…" })).toBeVisible()
   await page.getByRole("link", { name: "Queues", exact: true }).click()
   await expect(heading(page, "Queues")).toBeVisible()
-  answer()
+  report.release()
   await page.goBack()
   await expect(page.getByLabel("SQL statement", { exact: true })).toContainText(
     "late_report"
   )
   await expect(page.getByLabel("Query results")).toContainText("ninety-nine")
+})
+
+test("a write that still runs is not offered again after coming back", async ({
+  page,
+}) => {
+  const write = hold()
+  let writes = 0
+  await open(page, "/fleets/main/sql/shop/DATABASE", {
+    "/resources/action": async (request: Request) => {
+      if (request.postDataJSON().command.readonly)
+        return { result: { results: [] } }
+      writes++
+      await write.released
+      return lost
+    },
+  })
+  await page.getByLabel("Query mode").click()
+  await page.getByRole("option", { name: "Read and write" }).click()
+  await page
+    .getByLabel("SQL statement", { exact: true })
+    .fill("UPDATE stock SET left = left - 1")
+  await page.getByRole("button", { name: "Run statement" }).click()
+  await page.getByRole("button", { name: "Confirm operation" }).click()
+  const running = page.getByRole("button", { name: "Running…" })
+  await expect(running).toBeDisabled()
+  await page.getByRole("link", { name: "Queues", exact: true }).click()
+  await expect(heading(page, "Queues")).toBeVisible()
+  await page.goBack()
+  await expect(running).toBeDisabled()
+  write.release()
+  // The database can have the change, so the console does not call it a failure.
+  await expect(page.getByLabel("Query results")).toContainText(
+    "The outcome is not known"
+  )
+  await expect(
+    page.getByRole("button", { name: "Run statement" })
+  ).toBeEnabled()
+  expect(writes).toBe(1)
+})
+
+test("a key list follows a change, and a late answer never replaces a newer one", async ({
+  page,
+}) => {
+  const names = ["demo"]
+  const saving = hold()
+  const late = hold()
+  let lists = 0
+  await open(page, "/fleets/main/kv/shop/CACHE", {
+    "/resources/action": async (request: Request) => {
+      const { command } = request.postDataJSON()
+      if (command.action === "kv_list") {
+        const keys = names.map((name) => ({
+          name,
+          metadata: null,
+          expiration: null,
+        }))
+        if (++lists === 1) await late.released
+        return { result: { keys, complete: true } }
+      }
+      if (command.action === "kv_get")
+        return {
+          result: {
+            found: true,
+            revision: "2",
+            tag: "text",
+            value: "Back at noon",
+            metadata: "null",
+            expiration: null,
+          },
+        }
+      await saving.released
+      names.push(command.key)
+      return { result: { ok: true }, operation: operation(1) }
+    },
+  })
+  await page.getByRole("button", { name: "New key", exact: true }).click()
+  await page.getByLabel("Key", { exact: true }).fill("banner")
+  await page.getByLabel("Value", { exact: true }).fill("Back at noon")
+  await page.getByRole("button", { name: "Review changes" }).click()
+  await page.getByRole("button", { name: "Save changes" }).click()
+  await expect(page.getByText("The change is under way.")).toBeVisible()
+  // Asked for while the save still runs, this list cannot know the new key.
+  const asked = page.waitForRequest((request) =>
+    Boolean(request.postData()?.includes("kv_list"))
+  )
+  await page.getByRole("button", { name: "List keys", exact: true }).click()
+  const early = await asked
+  saving.release()
+  const explorer = page.getByLabel("Key explorer")
+  await expect(explorer).toContainText("2 keys on this page")
+  await expect(explorer).toContainText("banner")
+  late.release()
+  await (await early.response())!.finished()
+  await drawn(page)
+  await expect(explorer).toContainText("2 keys on this page")
 })
 
 test("blob folders follow the back button and stay out of the address", async ({
@@ -483,12 +606,154 @@ test("blob folders follow the back button and stay out of the address", async ({
     }),
   })
   const address = page.url()
-  await page.getByRole("button", { name: "customer-81/" }).click()
-  await expect(page.getByRole("button", { name: "2026/" })).toBeVisible()
+  const folder = page.getByRole("button", { name: "customer-81/" })
+  const inner = page.getByRole("button", { name: "2026/" })
+  await folder.click()
+  await expect(inner).toBeVisible()
   expect(page.url()).toBe(address)
   await page.goBack()
-  await expect(page.getByRole("button", { name: "customer-81/" })).toBeVisible()
+  await expect(folder).toBeVisible()
   await expect(page.getByLabel("Prefix")).toHaveValue("")
+
+  // The browser keeps this tab's history after sign-out, so no name may be in it.
+  await page.goForward()
+  await expect(inner).toBeVisible()
+  expect(
+    await page.evaluate(() => JSON.stringify(history.state))
+  ).not.toContain("customer-81")
+  await page.getByRole("button", { name: "Sign out" }).click()
+  await page.getByLabel("Dashboard access token").fill("test-only-token")
+  await page.getByRole("button", { name: "Connect to fleet console" }).click()
+  await expect(folder).toBeVisible()
+  await expect(inner).toHaveCount(0)
+})
+
+test("a slow change says that it is under way, and then what to do about it", async ({
+  page,
+}) => {
+  const address = `http://east-1.internal:9000/${"0123456789abcdef".repeat(6)}`
+  let answer = hold()
+  const fail = async (what: string) => {
+    await answer.released
+    return {
+      error: `reach the ${what} at ${address}`,
+      operation: operation(1, { status: "outcome_unknown" }),
+    }
+  }
+  const receipt = { key: "receipt-1", size: 9, etag: "e1", version: "1" }
+  await open(page, "/fleets/main/queues/shop/EMAILS", {
+    "/resources/action": (request: Request) => {
+      const { command } = request.postDataJSON()
+      if (command.operation === "info")
+        return { result: { backlogCount: 7, backlogBytes: 900 } }
+      if (command.action === "blob_list")
+        return { result: { objects: [receipt], prefixes: [] } }
+      if (command.action === "blob_get")
+        return { result: { ...receipt, data_base64: btoa("Paid") } }
+      return fail(command.action)
+    },
+    "/applications/shop/cron": (request: Request) =>
+      request.method() === "POST"
+        ? fail("schedule")
+        : {
+            application: "shop",
+            deployment_revision: "r1",
+            prefix: "shop",
+            revision: null,
+            expressions: ["0 9 * * *"],
+            primary: true,
+          },
+  })
+  const waiting = page.getByText("The change is under way.")
+  const alert = page.getByRole("alert")
+  // The advice comes before an error that any layer can have worded.
+  const settles = async (advice: string, error: string) => {
+    await expect(waiting).toBeVisible()
+    await expect(alert).toHaveCount(0)
+    answer.release()
+    await expect(alert).toHaveText(
+      `The outcome is not known${advice} See the recordError: ${error}.`
+    )
+    await expect(waiting).toHaveCount(0)
+    // Not even an address without a place to break makes a phone scroll sideways.
+    await page.setViewportSize({ width: 390, height: 844 })
+    expect(
+      await page.evaluate(() => document.documentElement.scrollWidth)
+    ).toBeLessThanOrEqual(390)
+    await page.setViewportSize({ width: 1280, height: 720 })
+    answer = hold()
+  }
+  const confirm = (name: string) =>
+    page.getByRole("alertdialog").getByRole("button", { name }).click()
+  const check =
+    "The change may have happened anyway. Check the result before you repeat it."
+
+  // On a phone, the button is far below the place that shows what became of it.
+  await page.setViewportSize({ width: 390, height: 600 })
+  await page.getByRole("button", { name: "Pause delivery" }).click()
+  await confirm("Pause delivery")
+  await expect(waiting).toBeInViewport()
+  await settles(check, `reach the queue at ${address}`)
+
+  await page.getByRole("link", { name: "Blob buckets", exact: true }).click()
+  await page.getByRole("link", { name: "Open workspace" }).click()
+  await page.getByRole("button", { name: "receipt-1" }).click()
+  await page.getByRole("button", { name: "Delete", exact: true }).click()
+  await confirm("Delete object")
+  await settles(check, `reach the blob_delete at ${address}`)
+
+  await page.getByRole("link", { name: "Cron schedules", exact: true }).click()
+  await page.getByRole("link", { name: "Open workspace" }).click()
+  await page.getByRole("button", { name: "Edit schedules" }).click()
+  await page.getByRole("button", { name: "Save schedules" }).click()
+  await confirm("Confirm schedule change")
+  await settles(
+    "Refresh the configuration to see what is saved now.",
+    `reach the schedule at ${address}`
+  )
+})
+
+test("a change that fails after the operator left is reported, but not after sign-out", async ({
+  page,
+}) => {
+  const answers = [hold(), hold()]
+  let changes = 0
+  await open(page, "/fleets/main/queues/shop/EMAILS", {
+    "/resources/action": async (request: Request) => {
+      if (request.postDataJSON().command.operation === "info")
+        return { result: { backlogCount: 7, backlogBytes: 900 } }
+      await answers[changes++].released
+      return refuse(403, "The queue belongs to another team.")
+    },
+  })
+  const change = async () => {
+    const pause = { name: "Pause delivery" }
+    const sent = page.waitForRequest((request) =>
+      Boolean(request.postData()?.includes('"pause"'))
+    )
+    await page.getByRole("button", pause).click()
+    await page.getByRole("alertdialog").getByRole("button", pause).click()
+    return sent
+  }
+  const report = page.getByText("shop / EMAILS: your change was not made")
+  await change()
+  await page.getByRole("link", { name: "Nodes", exact: true }).click()
+  await expect(heading(page, "Nodes")).toBeVisible()
+  answers[0].release()
+  await expect(report).toBeVisible()
+  await expect(page.getByText("belongs to another team")).toBeVisible()
+
+  // Whoever uses this browser next learns nothing about it.
+  await page.goBack()
+  const late = await change()
+  await page.getByRole("button", { name: "Sign out" }).click()
+  await expect(page.getByLabel("Dashboard access token")).toBeVisible()
+  // A message goes by itself after a while, so these do not wait for that.
+  await expect(report).toHaveCount(0, { timeout: 1000 })
+  answers[1].release()
+  await (await late.response())!.finished()
+  await drawn(page)
+  expect(await report.count()).toBe(0)
 })
 
 test("purging a queue needs its name, and terminating can roll back", async ({
@@ -654,6 +919,9 @@ test("resource lists page both ways, and files open from a cell's name", async (
   await expect(page.getByText("invoice.pdf")).toBeVisible()
   // The address names the cell, but not the files, which can name a customer.
   await expect(page).toHaveURL(/\?cell=Customer%3Aalpha&class=Customer$/)
+  expect(
+    await page.evaluate(() => JSON.stringify(history.state))
+  ).not.toContain("ada-lovelace")
   await page.goBack()
   await expect(page.getByRole("button", { name: "ada-lovelace" })).toBeVisible()
 })
@@ -689,6 +957,386 @@ test("a page that cannot load leaves the rest of the console usable", async ({
   ).toBeVisible()
   await page.getByRole("link", { name: "Nodes", exact: true }).click()
   await expect(page.getByRole("link", { name: /east-1/ })).toBeVisible()
+})
+
+test("what could not be read is named, and never passes for good news", async ({
+  page,
+}) => {
+  const gaps = (items: unknown[], warning: string) => ({
+    ...pageOf(items),
+    warnings: [warning],
+  })
+  await open(page, "/", {
+    "/nodes": gaps([node("east-1")], "Node west-9 has an unreadable lease."),
+    "/applications": gaps([], "Application shop has an unreadable release."),
+    "/operations": () => refuse(400, "The log is locked."),
+  })
+  const attention = page.getByRole("region", { name: "Needs attention" })
+  await expect(attention.getByRole("link")).toHaveText([
+    /Nodes that could not be read\s*1/,
+    /Operations could not be checked/,
+  ])
+  await expect(page.getByText("Not everything could be read")).toBeVisible()
+  await expect(page.getByText("No applications found")).toHaveCount(0)
+
+  await page.keyboard.press("ControlOrMeta+k")
+  await page
+    .getByRole("combobox", { name: "Search the console" })
+    .fill("no such thing")
+  await expect(
+    page.getByText("Some applications and nodes could not be read.")
+  ).toBeVisible()
+  await page.keyboard.press("Escape")
+
+  await attention.getByRole("link", { name: /Nodes that/ }).click()
+  await expect(
+    page.getByText("1 node · some records could not be read")
+  ).toBeVisible()
+  await expect(page.getByText("Node west-9 has an")).toBeVisible()
+})
+
+test("open files show a limit that exists, and nothing when no one counted", async ({
+  page,
+}) => {
+  const nodes = [
+    node("capped-1", { open_fds: 512, fd_limit: 1024 }),
+    // What an unlimited process reports, and what a host that cannot count does.
+    node("endless-1", { open_fds: 512, fd_limit: 2 ** 63 }),
+    node("uncounted-1", { open_fds: 0, fd_limit: 2 ** 63 }),
+  ]
+  await open(page, "/fleets/main/nodes", {
+    "/nodes": pageOf(nodes),
+    ...Object.fromEntries(nodes.map((one) => [`/nodes/${one.id}`, one])),
+  })
+  for (const [id, files] of [
+    ["capped-1", "512 of 1,024"],
+    ["endless-1", "512 · no limit"],
+    ["uncounted-1", null],
+  ] as const) {
+    await page.getByRole("link", { name: id }).click()
+    await expect(heading(page, id)).toBeVisible()
+    await expect(page.getByText("Memory · RSS")).toBeVisible()
+    const row = page.getByText("Open files", { exact: true })
+    if (files) {
+      await expect(row).toBeVisible()
+      await expect(page.getByText(files, { exact: true })).toBeVisible()
+    } else await expect(row).toHaveCount(0)
+    await page.getByRole("link", { name: "Nodes", exact: true }).first().click()
+    await expect(heading(page, "Nodes")).toBeVisible()
+  }
+})
+
+test("a fleet that answers slowly never shows what the last one had", async ({
+  page,
+}) => {
+  const lab = hold()
+  const logOf = (target: string) => ({
+    ...pageOf([operation(1, { target })]),
+    counts: { succeeded: 1 },
+  })
+  await open(page, "/fleets/main/operations", {
+    "/operations": logOf("shop/PRODUCTION"),
+    "/fleets/lab/operations": async () => {
+      await lab.released
+      return logOf("shop/STAGING")
+    },
+  })
+  const last = page.getByText("shop/PRODUCTION")
+  await expect(last).toBeVisible()
+  await page.getByLabel("Select fleet").click()
+  await page.getByRole("option", { name: /Shop lab/ }).click()
+  await expect(page).toHaveURL(/\/fleets\/lab\/operations$/)
+  await expect(page.getByRole("status", { name: "Loading" })).toBeVisible()
+  await expect(last).toHaveCount(0)
+  // An export now would put these records under the name of the other fleet.
+  await expect(page.getByRole("button", { name: "Export CSV" })).toBeDisabled()
+  lab.release()
+  await expect(page.getByText("shop/STAGING")).toBeVisible()
+})
+
+test("a lost reply is no refusal, and the log is read again to find out", async ({
+  page,
+}) => {
+  const log: unknown[] = []
+  let answer: unknown = lost
+  await open(page, "/fleets/main/operations", {
+    "/operations": () => ({ ...pageOf(log), counts: {} }),
+    "/nodes/east-1": node("east-1"),
+    "/nodes/east-1/action": (request: Request) => {
+      const { action, operation_id } = request.postDataJSON()
+      if (action === "state")
+        return {
+          result: {
+            generation: "east-1-boot",
+            authoritative: true,
+            fleet_ready: true,
+            draining: false,
+            observed_at: now,
+            capabilities: { balancing: true, reload: true },
+            deployment: null,
+          },
+        }
+      log.push(operation(1, { id: operation_id, action, target: "east-1" }))
+      return answer
+    },
+  })
+  const alert = page.getByRole("alert")
+  const reload = async () => {
+    await page.getByRole("button", { name: "Reload deployment" }).click()
+    await page.getByRole("button", { name: "Confirm node action" }).click()
+  }
+  await expect(heading(page, "Operations")).toBeVisible()
+  await page.getByRole("link", { name: "Nodes", exact: true }).click()
+  await page.getByRole("link", { name: /east-1/ }).click()
+  await page.getByRole("button", { name: "Inspect live state" }).click()
+  await reload()
+  await expect(alert).toContainText("The outcome is not known")
+  await alert.getByRole("link", { name: "Open Operations" }).click()
+  await expect(page.getByRole("row", { name: /Reload.*east-1/ })).toBeVisible()
+
+  answer = refuse(403, "This node belongs to another team.")
+  await page.goBack()
+  await page.getByRole("button", { name: "Inspect live state" }).click()
+  await reload()
+  await expect(alert).toContainText("The change was not made")
+  await expect(alert).toContainText("This node belongs to another team.")
+
+  answer = {
+    result: { outcome: "unchanged", version: "v1" },
+    operation: operation(1),
+  }
+  await reload()
+  await expect(alert).toContainText("The node already runs deployment v1.")
+  await alert.getByRole("link", { name: "See the record" }).click()
+  await expect(page).toHaveURL(new RegExp(`search=${operation(1).id}`))
+})
+
+test("a cell is reread with its owner, and its eviction stays explained", async ({
+  page,
+}) => {
+  const cell = {
+    scope: "Order:order-42",
+    class: "Order",
+    kind: "application",
+    owner: "east-1" as string | null,
+    epoch: 3,
+    observed_at: now,
+  }
+  let healthy = true
+  await open(page, "/fleets/main/cells/Order%3Aorder-42", {
+    "/cells/Order:order-42": () => cell,
+    "/nodes/east-1": () =>
+      healthy
+        ? node("east-1", { pressured: true })
+        : refuse(400, "The bucket did not answer."),
+    "/nodes/east-1/action": () => {
+      if (cell.epoch === 4)
+        return { result: { completed: true, outcome: "already_absent" } }
+      cell.owner = null
+      return lost
+    },
+  })
+  const refresh = page.getByRole("button", { name: "Refresh", exact: true })
+  await expect(page.getByText("Memory pressure")).toBeVisible()
+  healthy = false
+  await refresh.click()
+  await expect(page.getByText("Health not refreshed")).toBeVisible()
+  healthy = true
+  await refresh.click()
+  await expect(page.getByText("Health not refreshed")).toHaveCount(0)
+
+  await page.getByRole("button", { name: "Evict cell", exact: true }).click()
+  await page.getByRole("button", { name: "Confirm eviction" }).click()
+  await expect(page.getByText("None now. The next request")).toBeVisible()
+  await expect(page.getByRole("alert")).toContainText(
+    "The outcome is not known"
+  )
+
+  Object.assign(cell, { owner: "east-1", epoch: 4 })
+  await refresh.click()
+  await page.getByRole("button", { name: "Evict cell", exact: true }).click()
+  await page.getByRole("button", { name: "Confirm eviction" }).click()
+  await expect(page.getByRole("alert")).toHaveText(
+    "The cell was not running, so there was nothing to evict."
+  )
+})
+
+test("a button in a search form does only what it says", async ({ page }) => {
+  await open(page, "/fleets/main/outboxes?prefix=Order%3A&cursor=more", {
+    "/cells": pageOf([]),
+  })
+  const prefix = page.getByLabel("Cell scope prefix")
+  await prefix.fill("Customer:")
+  await page.getByRole("button", { name: "First page" }).click()
+  await expect(page).toHaveURL(/\/outboxes\?prefix=Order%3A$/)
+  await prefix.press("Enter")
+  await expect(page).toHaveURL(/\/outboxes\?prefix=Customer%3A$/)
+})
+
+/** Answers for the workflow CHECKOUT. `asked` holds every command. */
+function workflow(
+  asked: Record<string, unknown>[],
+  answer: (instance: string, operation: string) => unknown
+) {
+  return async (request: Request) => {
+    const { action, instance, command } = request.postDataJSON().command
+    asked.push({ action, instance, ...command })
+    const special = await answer(instance, command?.operation)
+    if (special) return special
+    if (action === "workflow_list")
+      return {
+        result: pageOf(
+          ["order-1", "order-2"].map((instanceId) => ({
+            instanceId,
+            status: "running",
+            createdMs: now,
+            generation: "run-1",
+          }))
+        ),
+      }
+    if (command.operation === "history")
+      return {
+        result: {
+          instanceId: instance,
+          cursor: 0,
+          done: true,
+          definitions: {},
+          events: [
+            {
+              eventId: 1,
+              timestamp: now,
+              instanceId: instance,
+              generation: "run-1",
+              type: "workflow_started",
+            },
+          ],
+        },
+      }
+    return command.operation === "status"
+      ? {
+          result: {
+            instanceId: instance,
+            status: "running",
+            generation: "run-1",
+          },
+        }
+      : { result: null, operation: { id: "0".repeat(32), status: "succeeded" } }
+  }
+}
+
+test("a workflow page shows the present state of what was asked for last", async ({
+  page,
+}) => {
+  const asked: Record<string, unknown>[] = []
+  const slow = hold()
+  let status = "running"
+  await open(page, "/fleets/main/workflows/shop/CHECKOUT", {
+    "/resources/action": workflow(asked, async (instance, operation) => {
+      if (instance === "order-1" && operation === "history") await slow.released
+      if (operation === "status")
+        return { result: { instanceId: instance, status, generation: "run-1" } }
+    }),
+  })
+  const region = page.getByRole("region", { name: "Instance", exact: true })
+  await page.getByRole("button", { name: "Load instances" }).click()
+  await page.getByRole("button", { name: "order-1", exact: true }).click()
+  await expect(region).toContainText("Running")
+  await page.getByRole("button", { name: "order-2", exact: true }).click()
+  await expect(page.getByLabel("Instance ID")).toHaveValue("order-2")
+  await expect(region).toContainText("Running")
+  // Back at the first one, only an answer from now will do.
+  status = "complete"
+  await page.getByRole("button", { name: "order-1", exact: true }).click()
+  await expect(region).toContainText("Complete")
+
+  // Two executions at once: the one that was asked for last stays on screen.
+  const explorer = page.getByLabel("Workflow execution explorer")
+  await page.getByRole("button", { name: "View execution of order-1" }).click()
+  await page.getByRole("button", { name: "View execution of order-2" }).click()
+  await expect(explorer).toContainText("order-2 · 1 loaded events")
+  const late = page.waitForResponse((response) =>
+    /"order-1".*"history"/.test(response.request().postData() ?? "")
+  )
+  slow.release()
+  await late
+  await expect(explorer).toContainText("order-2 · 1 loaded events")
+
+  // The list of an earlier visit is not shown as the present one.
+  await page.getByRole("link", { name: "Queues", exact: true }).click()
+  await expect(heading(page, "Queues")).toBeVisible()
+  await page.goBack()
+  await page.getByRole("button", { name: "Load instances" }).click()
+  await expect(page.getByText("2 loaded · the complete list")).toBeVisible()
+  expect(asked.filter(({ action }) => action === "workflow_list")).toHaveLength(
+    2
+  )
+})
+
+test("starting an instance opens it, unless the operator has moved on", async ({
+  page,
+}) => {
+  const asked: Record<string, unknown>[] = []
+  const starts = [hold(), hold()]
+  let started = 0
+  await open(page, "/fleets/main/workflows/shop/CHECKOUT", {
+    "/resources/action": workflow(asked, async (_, operation) => {
+      if (operation === "start") await starts[started++].released
+    }),
+  })
+  const instance = page.getByLabel("Instance ID")
+  const start = async (id: string) => {
+    await page.getByRole("button", { name: "Start instance…" }).click()
+    const dialog = page.getByRole("dialog", { name: "Start an instance" })
+    await dialog.getByLabel("ID", { exact: true }).fill(id)
+    await dialog.getByRole("button", { name: "Start instance" }).click()
+    await expect(dialog).toHaveCount(0)
+  }
+  await start("order-8")
+  starts[0].release()
+  await expect(page.getByText("order-8 was started")).toBeVisible()
+  await expect(instance).toHaveValue("order-8")
+
+  await start("order-9")
+  await instance.fill("order-1")
+  await page.getByRole("button", { name: "Inspect instance" }).click()
+  starts[1].release()
+  await expect(page.getByText("order-9 was started")).toBeVisible()
+  await expect(instance).toHaveValue("order-1")
+})
+
+test("a refused payload is kept, and signing out asks before it is lost", async ({
+  page,
+}) => {
+  await open(page, "/fleets/main/workflows/shop/CHECKOUT", {
+    "/resources/action": workflow([], (_, operation) =>
+      operation === "start"
+        ? refuse(400, "The parameters do not fit this workflow.")
+        : null
+    ),
+  })
+  const form = page.getByRole("dialog", { name: "Start an instance" })
+  const id = form.getByLabel("ID", { exact: true })
+  const parameters = form.getByLabel("Parameters (JSON)")
+  await page.getByRole("button", { name: "Start instance…" }).click()
+  await id.fill("order-7")
+  await parameters.fill('{"items": 3}')
+  await form.getByRole("button", { name: "Start instance" }).click()
+  await expect(page.getByText("The change was not made")).toBeVisible()
+
+  await page.getByRole("button", { name: "Sign out" }).click()
+  const ask = page.getByRole("alertdialog", {
+    name: "Sign out without saving?",
+  })
+  await expect(ask).toContainText("A payload for a workflow is not sent.")
+  await ask.getByRole("button", { name: "Stay signed in" }).click()
+  await page.getByRole("button", { name: "Start instance…" }).click()
+  await expect(id).toHaveValue("order-7")
+  await expect(parameters).toHaveValue('{"items": 3}')
+  await form.getByRole("button", { name: "Cancel" }).click()
+
+  await page.getByRole("button", { name: "Sign out" }).click()
+  await ask.getByRole("button", { name: "Discard and sign out" }).click()
+  await expect(page.getByLabel("Dashboard access token")).toBeVisible()
 })
 
 const id = (digit: string) => digit.repeat(32)
@@ -827,4 +1475,122 @@ test("a failed Raft probe does not pass for a fleet without nodes", async ({
   answers = true
   await alert.getByRole("button", { name: "Try again" }).click()
   await expect(heading(page, "Raft nodes")).toBeVisible()
+})
+
+/** The Raft fleet for someone who can change it. */
+const operators = {
+  ...raft,
+  "/session": {
+    ...session,
+    grants: {
+      ...session.grants,
+      main: [
+        ...session.grants.main,
+        "fleet_maintenance",
+        "fleet_capacity",
+        "fleet_topology",
+      ],
+    },
+  },
+}
+
+test("a Raft change names its target, and keeps its request until it is settled", async ({
+  page,
+}) => {
+  const sent: string[] = []
+  await open(page, `/fleets/main/nodes?node=${id("2")}`, {
+    ...operators,
+    [`/raft/nodes/${id("2")}/prepare-maintenance`]: (request: Request) => {
+      sent.push(request.postData() ?? "")
+      return sent.length === 1 ? lost : { phase: "fenced" }
+    },
+  })
+  const prepare = page.getByRole("button", { name: "Prepare maintenance" })
+  const dialog = page.getByRole("dialog", {
+    name: "Prepare planned maintenance",
+  })
+  await prepare.click()
+  await expect(dialog).toContainText(/Fleet: main · Shop.*Production/)
+  await expect(dialog).toContainText(`Node: voter-2 (${id("2")})`)
+  await expect(dialog).toContainText(`Process: ${id("f")}`)
+  await expect(dialog).toContainText("Catalog: cccccccc… at revision 12,345")
+  await dialog.getByRole("button", { name: "Submit" }).click()
+  await expect(dialog.getByRole("alert")).toContainText(
+    "The outcome is not known"
+  )
+
+  // The request survives a closed dialog and another page, but not a sign-out.
+  await page.keyboard.press("Escape")
+  await page.getByRole("button", { name: "Sign out" }).click()
+  const ask = page.getByRole("alertdialog", {
+    name: "Sign out without saving?",
+  })
+  await expect(ask).toContainText("“Prepare planned maintenance” was sent")
+  await ask.getByRole("button", { name: "Stay signed in" }).click()
+  await page.getByRole("link", { name: "Groups & replicas" }).click()
+  await expect(heading(page, "Cell groups")).toBeVisible()
+  await page.goBack()
+  await prepare.click()
+  await dialog.getByRole("button", { name: "Retry unchanged" }).click()
+  await expect(dialog).toContainText("fenced")
+  expect(sent[1]).toBe(sent[0])
+
+  // Once it is settled, the next request is a new one.
+  await page.keyboard.press("Escape")
+  await prepare.click()
+  await dialog.getByRole("button", { name: "Submit" }).click()
+  await expect(dialog).toContainText("fenced")
+  const [, second, third] = sent.map((body) => JSON.parse(body))
+  expect(third.operation.request_id).toMatch(/^[a-f0-9]{32}$/)
+  expect(third.operation.request_id).not.toBe(second.operation.request_id)
+})
+
+test("a refused Raft request says so, and waking repeats the plan of the park", async ({
+  page,
+}) => {
+  const base = `/raft/namespaces/${id("a")}/parks/${id("9")}`
+  const parked: unknown[] = []
+  await open(page, "/fleets/main/raft/operations", {
+    ...operators,
+    [`${base}/park`]: (request: Request) => {
+      parked.push(request.postDataJSON())
+      return parked.length === 1
+        ? new Response(
+            JSON.stringify({
+              error: {
+                code: "revision_changed",
+                outcome: "not_submitted",
+                message: "The catalog changed. Read it again.",
+              },
+            }),
+            { status: 503 }
+          )
+        : { state: "parked" }
+    },
+    [`${base}/wake`]: (request: Request) => {
+      expect(request.postDataJSON()).toEqual(parked[1])
+      return { state: "live" }
+    },
+  })
+  await page.getByLabel("Live group").click()
+  await page.getByRole("option", { name: /^bbbbbbbb/ }).click()
+  await page.getByLabel("Operation ID (blank for a new one)").fill(id("9"))
+  const dialog = page.getByRole("dialog")
+  await page.getByRole("button", { name: "Park", exact: true }).click()
+  await expect(dialog).toContainText(`Group: ${id("b")}`)
+  await expect(dialog).toContainText(`Operation: ${id("9")}`)
+  await dialog.getByRole("button", { name: "Submit" }).click()
+  await expect(dialog.getByRole("alert")).toContainText(
+    "The change was not made"
+  )
+  await expect(dialog.getByRole("alert")).toContainText("revision_changed")
+  await dialog.getByRole("button", { name: "Start a new request" }).click()
+  await dialog.getByRole("button", { name: "Submit" }).click()
+  await expect(dialog).toContainText("parked")
+  expect(parked[1]).not.toEqual(parked[0])
+  await page.keyboard.press("Escape")
+
+  await page.getByRole("button", { name: "Wake", exact: true }).click()
+  await dialog.getByRole("button", { name: "Submit" }).click()
+  await expect(dialog).toContainText('"live"')
 })

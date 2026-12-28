@@ -49,7 +49,7 @@ import {
 import { Metrics } from "@/components/attention"
 import { bytes } from "@/lib/api"
 import { short, useRaft, type RaftGroup, type RaftInventory } from "@/lib/raft"
-import { words } from "@/lib/status"
+import { counted, words } from "@/lib/status"
 
 export function range(group: RaftGroup) {
   return `[${group.lower ?? "−∞"}, ${group.upper ?? "+∞"})`
@@ -116,7 +116,7 @@ export default function RaftTopology() {
                 {
                   label: "Live groups",
                   value: live.length.toLocaleString(),
-                  note: `Of ${data.groups.length.toLocaleString()} recorded, in ${data.namespaces.length} namespaces`,
+                  note: `Of ${data.groups.length.toLocaleString()} recorded, in ${counted(data.namespaces.length, "namespace")}`,
                   icon: Layers3,
                 },
                 {

@@ -15,7 +15,6 @@ import {
 } from "@/components/ui/card"
 import { Textarea } from "@/components/ui/textarea"
 import { Field, FieldLabel, FieldDescription } from "@/components/ui/field"
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import {
   Table,
   TableBody,
@@ -24,11 +23,13 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
+import { ChangeFailure, ChangePending } from "@/components/change-outcome"
 import { ConfirmDialog } from "@/components/confirm-dialog"
 import { Feedback, Status, Time } from "@/components/console-ui"
 import { UnsavedChanges } from "@/components/unsaved-changes"
 import { fleetPath, request, useApi, type Page } from "@/lib/api"
 import { newId } from "@/lib/ids"
+import { useMissedFailure } from "@/lib/resource"
 import { useSession } from "@/lib/session"
 
 type Configuration = {
@@ -95,10 +96,12 @@ export function CronConfiguration({
       setDraft(null)
       observations.reset()
       void cache.invalidateQueries({ queryKey: [path] })
+    },
+    onError: useMissedFailure(`Schedule of ${application}`),
+    onSettled: () =>
       void cache.invalidateQueries({
         queryKey: [fleetPath(fleet, "/operations")],
-      })
-    },
+      }),
   })
   const observations = useMutation({
     mutationFn: (cursor: string | null) =>
@@ -159,6 +162,7 @@ export function CronConfiguration({
                         id="cron-expressions"
                         className="min-h-36 font-mono"
                         value={draft.text}
+                        readOnly={save.isPending}
                         maxLength={16448}
                         onChange={(e) =>
                           setDraft({ ...draft, text: e.target.value })
@@ -226,14 +230,12 @@ export function CronConfiguration({
               </>
             ) : null}
           </Feedback>
-          {save.error ? (
-            <Alert variant="destructive">
-              <AlertTitle>Schedule save was not confirmed</AlertTitle>
-              <AlertDescription>
-                {save.error.message} Refresh configuration and inspect
-                Operations before retrying.
-              </AlertDescription>
-            </Alert>
+          {save.isPending ? (
+            <ChangePending />
+          ) : save.error ? (
+            <ChangeFailure error={save.error}>
+              Refresh the configuration to see what is saved now.{" "}
+            </ChangeFailure>
           ) : null}
         </CardContent>
       </Card>

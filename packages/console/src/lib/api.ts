@@ -1,6 +1,6 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-import { keepPreviousData, useQuery } from "@tanstack/react-query"
+import { useQuery } from "@tanstack/react-query"
 import type { Definition } from "@/components/workflow-visual"
 import type { EventBinding } from "@/lib/events"
 import { useRefreshInterval } from "@/lib/preferences"
@@ -126,17 +126,32 @@ export class ApiError extends Error {
   readonly status: number
   /** The record of the change, if the console had already recorded it. */
   readonly operation?: Operation
-  constructor(message: string, status: number, operation?: Operation | null) {
+  /** A change can have happened although this error came back for it. */
+  readonly outcomeUnknown: boolean
+  constructor(
+    message: string,
+    status: number,
+    {
+      operation,
+      // A proxy can give up on a change that it already passed on.
+      outcomeUnknown = status >= 500 && status !== 501,
+    }: { operation?: Operation; outcomeUnknown?: boolean } = {}
+  ) {
     super(message)
     this.status = status
-    this.operation = operation ?? undefined
+    this.operation = operation
+    this.outcomeUnknown = outcomeUnknown
   }
+}
+
+/** Whether a failed change can have happened anyway. Never offer to repeat it, or
+ * call it undone, without this. */
+export function outcomeUnknown(error: Error) {
+  return !(error instanceof ApiError) || error.outcomeUnknown
 }
 
 /** Longer than any management call the server makes, so its answer comes first. */
 const READ_TIMEOUT_MS = 60_000
-const unknownOutcome =
-  "If you were making a change, it may have happened anyway. Check Operations before you repeat it."
 
 const expiryListeners = new Set<(token: string) => void>()
 /** Calls back with the token that the console no longer accepts. */
@@ -162,7 +177,7 @@ export async function send(
     signals.filter((item) => item instanceof AbortSignal)
   )
   const lost = (reason: string, status = 0) =>
-    new ApiError(read ? reason : `${reason} ${unknownOutcome}`, status)
+    new ApiError(reason, status, { outcomeUnknown: !read })
   let response: Response
   try {
     response = await fetch(`/api/v1${path}`, {
@@ -207,12 +222,19 @@ export async function request<T>(
   // `operation` beside the error. In any other reply, `error` describes the record:
   // a cell without an owner is still a cell.
   const failed = Boolean(data?.error) && "operation" in data
-  if (!response.ok || failed)
+  if (!response.ok || failed) {
+    const operation = (data?.operation ?? undefined) as Operation | undefined
     throw new ApiError(
       data?.error ?? `Request failed (HTTP ${response.status}).`,
       response.status,
-      data?.operation
+      operation && {
+        operation,
+        outcomeUnknown: !["rejected", "not_submitted"].includes(
+          operation.status
+        ),
+      }
     )
+  }
   return data as T
 }
 
@@ -222,7 +244,8 @@ export type ReadOptions = {
   enabled?: boolean
   /** Follow the auto-refresh setting. */
   live?: boolean
-  /** Show the last page while the next one loads. */
+  /** Show the last page of the same list while another one loads. Mark it with
+   * `aria-busy`, and tell `Pager`. */
   keep?: boolean
 }
 
@@ -243,13 +266,19 @@ export function useApi<T>(
 ) {
   const { token } = useSession()
   return useQuery<T>({
-    queryKey: [path],
+    // The filters come second, so that invalidating a path covers all of them.
+    queryKey: path.split("?"),
     queryFn: ({ signal }) => request(token, path, { signal }),
     enabled,
     staleTime: 15_000,
     refetchInterval: useLive(live),
     refetchOnWindowFocus: live,
-    placeholderData: keep ? keepPreviousData : undefined,
+    placeholderData: (previous, query) => {
+      const same = keep && query?.queryKey[0] === path.split("?")[0]
+      // An empty page would say that nothing matches a filter nobody checked yet.
+      const page = previous as Page<unknown> | undefined
+      return same && page?.items.length ? previous : undefined
+    },
     retry: false,
   })
 }

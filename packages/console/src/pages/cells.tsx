@@ -129,6 +129,7 @@ export default function Cells() {
               Find cells
             </Button>
             <Button
+              type="button"
               variant="outline"
               disabled={!exact}
               onClick={() => void navigate(encodeURIComponent(scope))}
@@ -143,7 +144,7 @@ export default function Cells() {
           </form>
           <Feedback query={data}>
             {data.data?.items.length ? (
-              <Table>
+              <Table aria-busy={data.isPlaceholderData}>
                 <TableHeader>
                   <TableRow>
                     {["Cell", "Kind", "Owner", "Epoch"].map((label) => (
@@ -188,6 +189,7 @@ export default function Cells() {
                     ? `Nothing in the bucket starts with “${applied}”. A cell appears after its first owner takes it.`
                     : "A cell appears here after its first owner takes it."
                 }
+                unread={data.data?.warnings}
               >
                 {applied ? (
                   <Button variant="outline" onClick={() => find("")}>
@@ -196,18 +198,7 @@ export default function Cells() {
                 ) : null}
               </Nothing>
             )}
-            <Pager
-              key={applied}
-              page={data.data}
-              cursor={cursor}
-              noun="cell"
-              onMove={(next) =>
-                setParams({
-                  ...(applied ? { prefix: applied } : {}),
-                  ...(next ? { cursor: next } : {}),
-                })
-              }
-            />
+            <Pager page={data.data} noun="cell" busy={data.isPlaceholderData} />
           </Feedback>
         </CardContent>
       </Card>

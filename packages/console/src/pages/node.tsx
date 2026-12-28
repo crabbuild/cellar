@@ -181,10 +181,13 @@ function Condition({
 }
 
 function Load({ node: { load } }: { node: Node }) {
-  const files =
-    load.open_fds !== undefined && load.fd_limit
-      ? { open: load.open_fds, limit: load.fd_limit }
-      : null
+  // Hosts count their files on Linux only. A limit beyond any count is no limit.
+  const files = load.open_fds
+    ? {
+        open: load.open_fds,
+        limit: Number.isSafeInteger(load.fd_limit) ? load.fd_limit : undefined,
+      }
+    : null
   return (
     <Card>
       <CardHeader>
@@ -223,14 +226,22 @@ function Load({ node: { load } }: { node: Node }) {
             <>
               <dt>Open files</dt>
               <dd>
-                {files.open.toLocaleString()} of {files.limit.toLocaleString()}
-                <div className="placement-track" aria-hidden>
-                  <div
-                    style={{
-                      width: `${Math.min(100, (files.open / files.limit) * 100)}%`,
-                    }}
-                  />
-                </div>
+                {files.open.toLocaleString()}
+                {files.limit ? (
+                  <>
+                    {" "}
+                    of {files.limit.toLocaleString()}
+                    <div className="placement-track" aria-hidden>
+                      <div
+                        style={{
+                          width: `${Math.min(100, (files.open / files.limit) * 100)}%`,
+                        }}
+                      />
+                    </div>
+                  </>
+                ) : (
+                  " · no limit"
+                )}
               </dd>
             </>
           ) : null}

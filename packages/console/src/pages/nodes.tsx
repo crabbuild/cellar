@@ -1,7 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 import { useState } from "react"
-import { Link, useParams, useSearchParams } from "react-router-dom"
+import { Link, useLocation, useParams, useSearchParams } from "react-router-dom"
 import { Server } from "lucide-react"
 import { AddNodeGuide } from "@/components/add-node-guide"
 import {
@@ -52,6 +52,7 @@ const values: Record<Column, (row: Row) => string | number | null> = {
 export default function Nodes() {
   const { fleet = "" } = useParams()
   const [params, setParams] = useSearchParams()
+  const { state } = useLocation()
   const [search, setSearch] = useState("")
   const [sort, setSort] = useState<Sort<Column>>({ by: "node", down: false })
   const cursor = params.get("cursor")
@@ -62,15 +63,16 @@ export default function Nodes() {
     live: true,
     keep: true,
   })
-  const update = (name: string, value: string | null, replace = false) =>
+  const show = (view: string) =>
     setParams(
       (current) => {
         const next = new URLSearchParams(current)
-        if (value) next.set(name, value)
-        else next.delete(name)
+        if (view === "attention") next.set("view", view)
+        else next.delete("view")
         return next
       },
-      { replace }
+      // Both views are about the same page, so the way back to earlier ones stays.
+      { replace: true, state }
     )
 
   const rows = (data.data?.items ?? []).map((node) => ({
@@ -80,6 +82,7 @@ export default function Nodes() {
   const needing = rows.filter(({ conditions }) =>
     conditions.some(needsAttention)
   )
+  const unread = data.data?.warnings ?? []
   const text = search.trim().toLowerCase()
   const shown = sorted(
     (attention ? needing : rows).filter(({ node, conditions }) =>
@@ -116,8 +119,7 @@ export default function Nodes() {
               value={attention ? "attention" : "all"}
               aria-label="Show nodes"
               onValueChange={(value) => {
-                if (value)
-                  update("view", value === "attention" ? value : null, true)
+                if (value) show(value)
               }}
             >
               <ToggleGroupItem value="all">
@@ -142,7 +144,7 @@ export default function Nodes() {
           </div>
           <Feedback query={data}>
             {shown.length ? (
-              <Table>
+              <Table aria-busy={data.isPlaceholderData}>
                 <TableHeader>
                   <TableRow>
                     <SortHead column="node" {...head}>
@@ -226,6 +228,7 @@ export default function Nodes() {
               <Nothing
                 title={cursor ? "No more nodes" : "No nodes yet"}
                 description="A node appears here when it starts with this fleet’s bucket and takes its lease."
+                unread={unread}
               />
             ) : (
               <Nothing
@@ -237,26 +240,23 @@ export default function Nodes() {
                 description={
                   text
                     ? "Try another word, or clear the filter."
-                    : "Their leases are current, and they report nothing unusual."
+                    : unread.length
+                      ? "The nodes that could be read have a current lease and report nothing unusual. The notes below name the others."
+                      : "Their leases are current, and they report nothing unusual."
                 }
               >
                 <Button
                   variant="outline"
                   onClick={() => {
                     setSearch("")
-                    update("view", null, true)
+                    show("all")
                   }}
                 >
                   Show all nodes
                 </Button>
               </Nothing>
             )}
-            <Pager
-              page={data.data}
-              cursor={cursor}
-              noun="node"
-              onMove={(next) => update("cursor", next)}
-            />
+            <Pager page={data.data} noun="node" busy={data.isPlaceholderData} />
           </Feedback>
         </CardContent>
       </Card>

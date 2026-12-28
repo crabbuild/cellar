@@ -43,6 +43,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog"
+import { ChangeFailure, ChangePending } from "@/components/change-outcome"
 import { CodeEditor } from "@/components/code-editor"
 import { ConfirmDialog } from "@/components/confirm-dialog"
 import { DateTimePicker } from "@/components/date-time-picker"
@@ -73,7 +74,10 @@ import {
   type KvSnapshot,
 } from "@/lib/kv-values"
 import { useSession } from "@/lib/session"
+import { counted } from "@/lib/status"
 
+/** The keys with a prefix that follow the key `after`. */
+type KeyRange = { prefix: string; after: string }
 type KeyPage = {
   keys: { name: string; metadata: string | null; expiration: number | null }[]
   complete: boolean
@@ -95,44 +99,43 @@ export default function KvWorkspace({
   const targetChanged = currentTarget.identity !== target.identity
   const { token } = useSession()
   const [prefix, setPrefix] = useState("")
-  const [listedPrefix, setListedPrefix] = useState("")
-  const [keys, setKeys] = useState<KeyPage | null>(null)
+  const [keys, setKeys] = useState<(KeyRange & KeyPage) | null>(null)
+  /** The last list that was asked for. A change reads it again, and the late answer
+   * to an older one is dropped. */
+  const listing = useRef<KeyRange | null>(null)
   const [key, setKey] = useState("")
   const [snapshot, setSnapshot] = useState<KvSnapshot | null>(null)
   const [view, setView] = useState<KvEncoding>("text")
   const [draft, setDraft] = useState<KvDraft | null>(null)
   const [review, setReview] = useState<Review | null>(null)
   const [discard, setDiscard] = useState<(() => void) | null>(null)
-  const [error, setError] = useState<string | null>(null)
+  /** An `Error` is a change that failed, and a text is anything else. */
+  const [error, setError] = useState<Error | string | null>(null)
   const [conflict, setConflict] = useState(false)
   const [latest, setLatest] = useState<KvSnapshot | null>(null)
   const readSequence = useRef(0)
   const mutationBusy = useRef(false)
   const action = useResourceAction(target)
   const list = useMutation({
-    mutationFn: async ({
-      prefix,
-      after,
-    }: {
-      prefix: string
-      after: string
-    }) => {
+    mutationFn: async (range: KeyRange) => {
       const reply = await resourceRequest(token, target, {
         action: "kv_list",
-        prefix,
-        after,
+        ...range,
       })
       const result = reply.result as KeyPage
       if (!Array.isArray(result?.keys) || typeof result.complete !== "boolean")
         throw new Error("The namespace returned an unreadable key list.")
-      return { prefix, result }
+      return result
     },
-    onSuccess: ({ prefix, result }) => {
-      setListedPrefix(prefix)
-      setKeys(result)
+    onSuccess: (result, range) => {
+      if (listing.current === range) setKeys({ ...range, ...result })
     },
     retry: false,
   })
+  const listKeys = (range: KeyRange) => {
+    listing.current = range
+    list.mutate(range)
+  }
   const read = useMutation({
     mutationFn: async (key: string) =>
       kvSnapshot(
@@ -275,14 +278,13 @@ export default function KvWorkspace({
       setSnapshot(null)
       toast.success(review.kind === "save" ? "Key saved" : "Key deleted")
       await load(key)
-      if (keys) list.mutate({ prefix: listedPrefix, after: "" })
-    } catch (error) {
-      setError(
-        error instanceof Error
-          ? error.message
-          : "The operation did not return success."
-      )
-      setConflict(error instanceof ApiError && error.status === 409)
+      if (listing.current) listKeys({ ...listing.current })
+    } catch (thrown) {
+      const error = thrown as Error
+      // A conflict is no failure to look into. It has its own way on, below.
+      const conflict = error instanceof ApiError && error.status === 409
+      setConflict(conflict)
+      setError(conflict ? error.message : error)
     } finally {
       mutationBusy.current = false
     }
@@ -380,7 +382,7 @@ export default function KvWorkspace({
           <Button
             variant="outline"
             disabled={!canRead || list.isPending}
-            onClick={() => list.mutate({ prefix, after: "" })}
+            onClick={() => listKeys({ prefix, after: "" })}
           >
             <Search data-icon="inline-start" />
             List keys
@@ -396,8 +398,8 @@ export default function KvWorkspace({
           {keys ? (
             <>
               <p className="workspace-caption">
-                {keys.keys.length} keys on this page · prefix{" "}
-                {listedPrefix || "(all keys)"}
+                {counted(keys.keys.length, "key")} on this page · prefix{" "}
+                {keys.prefix || "(all keys)"}
               </p>
               <ul className="kv-key-list">
                 {keys.keys.map((item) => (
@@ -429,7 +431,11 @@ export default function KvWorkspace({
                 ))}
               </ul>
               {!keys.keys.length ? (
-                <p className="workbench-empty">No keys match this prefix.</p>
+                <p className="workbench-empty">
+                  {keys.after
+                    ? "No more keys. List keys again to start over."
+                    : "No keys match this prefix."}
+                </p>
               ) : null}
               {!keys.complete && keys.keys.length ? (
                 <Button
@@ -437,8 +443,8 @@ export default function KvWorkspace({
                   size="sm"
                   disabled={list.isPending}
                   onClick={() =>
-                    list.mutate({
-                      prefix: listedPrefix,
+                    listKeys({
+                      prefix: keys.prefix,
                       after: keys.keys.at(-1)!.name,
                     })
                   }
@@ -511,19 +517,18 @@ export default function KvWorkspace({
             </AlertDescription>
           </Alert>
         ) : null}
-        {error ? (
+        {action.isPending ? (
+          <ChangePending />
+        ) : error instanceof Error ? (
+          <ChangeFailure error={error} />
+        ) : error ? (
           <Alert variant="destructive">
             <AlertTitle>
               {conflict
                 ? "Key changed while you edited"
                 : "Could not complete this action"}
             </AlertTitle>
-            <AlertDescription>
-              {error}
-              {action.isError && !conflict
-                ? " Check Operations before retrying a write; its outcome may be unknown."
-                : ""}
-            </AlertDescription>
+            <AlertDescription>{error}</AlertDescription>
           </Alert>
         ) : null}
         {conflict && draft ? (

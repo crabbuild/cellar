@@ -57,6 +57,7 @@ import {
   type Lane,
   type EventReply,
 } from "@/lib/events"
+import { counted } from "@/lib/status"
 
 export function CellOutbox({ fleet, scope }: { fleet: string; scope: string }) {
   const { token, session } = useSession()
@@ -158,7 +159,7 @@ export function CellOutbox({ fleet, scope }: { fleet: string; scope: string }) {
                     <CardDescription>
                       Observed{" "}
                       <EventTime value={data.observation.observed_ms} /> ·{" "}
-                      {data.lanes.length} lanes on this page
+                      {counted(data.lanes.length, "lane")} on this page
                     </CardDescription>
                   </CardHeader>
                   <CardContent>
