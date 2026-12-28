@@ -97,6 +97,30 @@ impl Cell for Workspace {
             }
             let fs = context.fs()?;
             match path.as_str() {
+                "/overwrite" => {
+                    // No maintenance runs inside this turn. Replacing the
+                    // same chunk must not fill the discarded-range quota.
+                    let path = "/overwrite";
+                    fs.write_file(path, b"seed")?;
+                    let file = fs.open(path, OpenOptions::read_only())?;
+                    let initial = file.fstat()?;
+                    for i in 0..=fs.capabilities()?.limits.max_discarded_ranges {
+                        let bytes = [i as u8; 256];
+                        fs.write_file(path, &bytes)?;
+                        assert_eq!(fs.read_file(path)?, bytes);
+                    }
+                    let overwritten = file.fstat()?;
+                    assert_eq!(overwritten.inode, initial.inode);
+                    assert_ne!(overwritten.version, initial.version);
+                    fs.write_file(path, b"end")?;
+                    assert_eq!(fs.read_file(path)?, b"end");
+                    fs.truncate(path, 5)?;
+                    assert_eq!(fs.read_file(path)?, b"end\0\0");
+                    fs.write_file(path, b"")?;
+                    assert!(fs.read_file(path)?.is_empty());
+                    file.close()?;
+                    Ok(response("overwritten"))
+                }
                 "/transactions" => {
                     contracts::transactions(&context).await?;
                     Ok(response("transactions"))
@@ -512,6 +536,10 @@ async fn run(clock: Arc<AtomicI64>) -> Result<()> {
             .await?
             .body,
         b"transactions"
+    );
+    assert_eq!(
+        fetch(&runtime, "Workspace:one", "/overwrite").await?.body,
+        b"overwritten"
     );
     assert_eq!(
         fetch(&runtime, "Workspace:one", "/metadata").await?.body,
