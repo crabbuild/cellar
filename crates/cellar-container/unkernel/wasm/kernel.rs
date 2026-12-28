@@ -38,6 +38,7 @@ enum Profile {
 pub struct Image {
     cpus: u32,
     hardware: bool,
+    paired_flags: bool,
     #[cfg(feature = "unkernel-hvf")]
     native: Arc<super::hvf::Control>,
     engine: Engine,
@@ -164,6 +165,9 @@ impl Image {
                 anyhow::bail!("native guest execution unavailable: {reason}");
             }
         }
+        // A paired mark conservatively dirties the next page. Use it only
+        // on the single-CPU speed profile, where no other CPU writes flags.
+        let paired_flags = profile == Profile::Serial && cpus == 1;
         let shared_init = cpus > 1 || hardware;
         ensure!((1..=16).contains(&cpus), "expected 1 to 16 virtual CPUs");
         let smp = (cpus > 1)
@@ -211,7 +215,7 @@ impl Image {
         // A hardware guest must never consume the portable profile's rewrite.
         let path = directory
             .filter(|_| !hardware)
-            .map(|dir| super::cache::path(dir, cpus > 1));
+            .map(|dir| super::cache::path(dir, cpus > 1, paired_flags));
         let rewritten = path.as_deref().and_then(super::cache::load);
         let rewrite_hit = rewritten.is_some();
         let mut initrd = None;
@@ -308,7 +312,12 @@ impl Image {
                     if hardware || (shared_init && code.is_empty()) {
                         code.raw(body.as_bytes());
                     } else {
-                        super::dirty::instrument(body, params[code.len() as usize], &mut code)?;
+                        super::dirty::instrument(
+                            body,
+                            params[code.len() as usize],
+                            paired_flags,
+                            &mut code,
+                        )?;
                     }
                     if code.len() == functions {
                         module.section(&code);
@@ -347,6 +356,7 @@ impl Image {
         }
         Ok(Self {
             cpus,
+            paired_flags,
             hardware,
             #[cfg(feature = "unkernel-hvf")]
             native: Arc::default(),
@@ -427,7 +437,8 @@ impl Image {
         let memory = SharedMemory::new(&self.engine, MemoryType::shared(mib * 16, mib * 16)?)?;
         let mut host = Host::new(bus, stop.clone(), self.initrd.clone());
         {
-            let pages = mib.div_ceil(256);
+            // Reserve one sentinel byte for a paired mark on the final page.
+            let pages = (mib * 256 + u32::from(self.paired_flags)).div_ceil(65536);
             host.dirty = Some(SharedMemory::new(
                 &self.engine,
                 MemoryType::shared(pages, pages)?,
